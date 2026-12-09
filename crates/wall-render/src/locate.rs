@@ -55,10 +55,12 @@ pub fn format_where(described: &WallFrame, cursor: Point, platform: Platform) ->
         "viewport w={vw:.2} h={vh:.2} scale={:.2}",
         described.scale_factor
     ));
-    let (platform_name, chord, copy_chord, paste_chord, ctrl_click_menu) = match platform {
-        Platform::Mac => ("mac", "cmd", "cmd+c", "cmd+v", true),
-        Platform::Other => ("other", "ctrl+alt", "ctrl+shift+c", "ctrl+shift+v", false),
+    // One set of keys on every platform (`wall_core::chord`); `cmd` is Super off macOS.
+    let platform_name = match platform {
+        Platform::Mac => "mac",
+        Platform::Other => "other",
     };
+    let (chord, copy_chord, paste_chord, ctrl_click_menu) = ("cmd", "cmd+c", "cmd+v", true);
     lines.push(format!(
         "platform {platform_name} chord={chord} copy={copy_chord} paste={paste_chord} ctrl_click_menu={ctrl_click_menu}"
     ));
@@ -236,8 +238,7 @@ mod tests {
         assert!(report.contains("titlebar t1 rect="));
 
         let other_report = format_where(&wall.frame(), Point::new(800.0, 500.0), Platform::Other);
-        assert!(other_report.contains(
-            "platform other chord=ctrl+alt copy=ctrl+shift+c paste=ctrl+shift+v ctrl_click_menu=false"
-        ));
+        assert!(other_report
+            .contains("platform other chord=cmd copy=cmd+c paste=cmd+v ctrl_click_menu=true"));
     }
 }

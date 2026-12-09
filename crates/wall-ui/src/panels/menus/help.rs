@@ -135,11 +135,9 @@ impl HelpPanelState {
     }
 }
 
-fn is_toggle_help_chord(platform: Platform, modifiers: egui::Modifiers) -> bool {
-    match platform {
-        Platform::Mac => modifiers.mac_cmd || modifiers.command,
-        Platform::Other => modifiers.ctrl && modifiers.alt && !modifiers.mac_cmd,
-    }
+/// `⌘`/Super ([`crate::ui::winit_mods_to_egui`] gives Super as `⌘` everywhere).
+fn is_toggle_help_chord(modifiers: egui::Modifiers) -> bool {
+    modifiers.mac_cmd || modifiers.command
 }
 
 /// Draw the help panel into `ctx` and append any triggered `wall.help` verbs to `out`.
@@ -199,7 +197,7 @@ pub fn show(
                     } => {
                         let is_slash =
                             *key == egui::Key::Slash || *physical_key == Some(egui::Key::Slash);
-                        if is_slash && is_toggle_help_chord(input.platform, *modifiers) {
+                        if is_slash && is_toggle_help_chord(*modifiers) {
                             chord_slash_pressed = true;
                         } else if state.search_focused && *key == egui::Key::Escape {
                             escape_pressed = true;

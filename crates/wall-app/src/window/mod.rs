@@ -16,10 +16,10 @@
 //!    logical size, desktop position, OS fullscreen/zoom state, and monitor
 //!    beside `wall-<ns>.json`, falling back cleanly when a monitor is unplugged
 //!    or rearranged.
-//! 4. **Native OS fullscreen & zoom vs `wall.fullscreen`** — handles `⌃⌘F` on
-//!    macOS and `F11` elsewhere for OS window fullscreen (`Fullscreen::Borderless`),
-//!    keeping it distinct from `wall.fullscreen` (`⌘↵` / `Ctrl+Alt+↵`) and
-//!    `wall.fullscreen.pane` (`⌘⇧↵` / `Ctrl+Alt+⇧+↵`).
+//! 4. **Native OS fullscreen & zoom vs `wall.fullscreen`** — handles `⌃⌘F`
+//!    (`Ctrl+Super+F` off macOS) for OS window fullscreen (`Fullscreen::Borderless`),
+//!    keeping it distinct from `wall.fullscreen` (`⌘↵`) and
+//!    `wall.fullscreen.pane` (`⌘⇧↵`).
 //! 5. **Window focus (`Focused(bool)`)** — draws the focused terminal's cursor
 //!    hollow and pauses cursor-blink wakeups while the OS window is not key,
 //!    and releases stuck modifiers, active drags, and close-holds on blur.
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use wall_core::geom::Point;
-use wall_core::input::{KeyEvent, Mods, Platform};
+use wall_core::input::{KeyEvent, Mods};
 use wall_core::layout::ResizeCursor;
 use wall_core::pointer::{Buttons, CursorIcon, PointerEvent};
 use wall_core::wall::{screen_lookup, Wall};
@@ -222,35 +222,22 @@ pub fn sync_viewport_and_style(
     })
 }
 
-/// True when a key press is the host platform's native OS window fullscreen
-/// shortcut (`⌃⌘F` on macOS, plain `F11` on Linux/Windows) — kept separate from
-/// `wall.fullscreen` (`⌘↵` / `Ctrl+Alt+↵`) and `wall.fullscreen.pane` (`⌘⇧↵` / `Ctrl+Alt+⇧+↵`).
+/// True when a key press is the native OS window fullscreen shortcut, `⌃⌘F`
+/// (`Ctrl+Super+F` off macOS) — kept separate from `wall.fullscreen` (`⌘↵`) and
+/// `wall.fullscreen.pane` (`⌘⇧↵`).
 pub fn is_os_fullscreen_shortcut(
-    platform: Platform,
     modifiers: ModifiersState,
     code: KeyCode,
     state: ElementState,
     repeat: bool,
 ) -> bool {
-    if !matches!(state, ElementState::Pressed) || repeat {
-        return false;
-    }
-    match platform {
-        Platform::Mac => {
-            modifiers.super_key()
-                && modifiers.control_key()
-                && !modifiers.alt_key()
-                && !modifiers.shift_key()
-                && matches!(code, KeyCode::KeyF)
-        }
-        Platform::Other => {
-            !modifiers.super_key()
-                && !modifiers.control_key()
-                && !modifiers.alt_key()
-                && !modifiers.shift_key()
-                && matches!(code, KeyCode::F11)
-        }
-    }
+    matches!(state, ElementState::Pressed)
+        && !repeat
+        && modifiers.super_key()
+        && modifiers.control_key()
+        && !modifiers.alt_key()
+        && !modifiers.shift_key()
+        && matches!(code, KeyCode::KeyF)
 }
 
 /// Live window citizenship state owned by `App`.
@@ -487,7 +474,7 @@ impl WindowLifecycle {
         }
     }
 
-    /// Handle native OS window fullscreen key (`⌃⌘F` on macOS, `F11` elsewhere).
+    /// Handle native OS window fullscreen key (`⌃⌘F`, `Ctrl+Super+F` off macOS).
     /// Returns `true` when consumed.
     pub fn handle_os_fullscreen_key(
         &mut self,
@@ -498,8 +485,7 @@ impl WindowLifecycle {
         let PhysicalKey::Code(code) = event.physical_key else {
             return false;
         };
-        if !is_os_fullscreen_shortcut(Platform::host(), modifiers, code, event.state, event.repeat)
-        {
+        if !is_os_fullscreen_shortcut(modifiers, code, event.state, event.repeat) {
             return false;
         }
         if let Some(win) = window {
@@ -519,7 +505,7 @@ impl WindowLifecycle {
 
     /// Handle `WindowEvent::Focused(focused)`: tracks OS key-window state and,
     /// on blur, clears stuck modifiers/buttons and cancels any active drag or
-    /// held close-chord (`⌘X` / `Ctrl+Alt+X`).
+    /// held close-chord (`⌘X` / `Super+X`).
     pub fn on_focused(
         &mut self,
         focused: bool,
@@ -620,6 +606,7 @@ mod tests {
     use super::*;
     use glam::Vec2;
     use glyph_font::{FamilyId, FontAtlas};
+    use wall_core::input::Platform;
     use wall_core::layout::Size;
     use wall_core::model::{CellGeometry, WallEffect};
     use wall_core::wall::{TerminalAppeared, WallOptions as RulesOptions};
@@ -854,7 +841,6 @@ mod tests {
         ctrl_cmd.set(ModifiersState::SUPER, true);
         ctrl_cmd.set(ModifiersState::CONTROL, true);
         assert!(is_os_fullscreen_shortcut(
-            Platform::Mac,
             ctrl_cmd,
             KeyCode::KeyF,
             ElementState::Pressed,
@@ -864,42 +850,28 @@ mod tests {
         let mut cmd_only = ModifiersState::empty();
         cmd_only.set(ModifiersState::SUPER, true);
         assert!(!is_os_fullscreen_shortcut(
-            Platform::Mac,
             cmd_only,
             KeyCode::KeyF,
             ElementState::Pressed,
             false,
         ));
         assert!(!is_os_fullscreen_shortcut(
-            Platform::Mac,
             cmd_only,
             KeyCode::Enter,
             ElementState::Pressed,
             false,
         ));
         assert!(!is_os_fullscreen_shortcut(
-            Platform::Mac,
             ctrl_cmd,
             KeyCode::KeyF,
             ElementState::Pressed,
             true,
         ));
 
-        // Linux/Windows: plain F11 toggles OS fullscreen; Ctrl+Alt+Enter (wall.fullscreen) does not.
-        assert!(is_os_fullscreen_shortcut(
-            Platform::Other,
+        // F11 is not the shortcut on any platform (the Mac's keys everywhere).
+        assert!(!is_os_fullscreen_shortcut(
             ModifiersState::empty(),
             KeyCode::F11,
-            ElementState::Pressed,
-            false,
-        ));
-        let mut ctrl_alt = ModifiersState::empty();
-        ctrl_alt.set(ModifiersState::CONTROL, true);
-        ctrl_alt.set(ModifiersState::ALT, true);
-        assert!(!is_os_fullscreen_shortcut(
-            Platform::Other,
-            ctrl_alt,
-            KeyCode::Enter,
             ElementState::Pressed,
             false,
         ));

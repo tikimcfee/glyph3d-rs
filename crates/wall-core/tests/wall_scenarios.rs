@@ -3055,30 +3055,24 @@ fn double_click_frames_pane_focus_and_other_platform_chords() {
     h.settle();
     assert!((h.wall.camera().zoom() - fit_zoom).abs() < 0.2);
 
-    // 2. Non-macOS platform (Ctrl+Alt wall chord, Ctrl+Shift+C/V copy & paste).
+    // 2. Non-macOS platform: the same keys, Super for ⌘ (wall chord, Super+C/V copy & paste).
     let mut linux = Harness::with_platform(Platform::Other);
     let l1 = linux.spawn();
     linux.run_ok("wall.fit");
     linux.settle();
 
-    let mods_ctrl_alt = Mods {
-        ctrl: true,
-        alt: true,
-        ..MODS_NONE
-    };
-    let mods_ctrl_shift = Mods {
-        ctrl: true,
-        shift: true,
+    let mods_super = Mods {
+        meta: true,
         ..MODS_NONE
     };
 
-    // Ctrl+Alt+D splits on non-Mac.
-    linux.key_press("d", "KeyD", mods_ctrl_alt);
+    // Super+D splits on non-Mac.
+    linux.key_press("d", "KeyD", mods_super);
     linux.settle();
     assert!(linux.wall.terminal("t2").is_some());
     assert_eq!(linux.frame().groups.len(), 1);
 
-    // Repaint l1's resized screen, double-click "linux", Ctrl+Shift+C copies, Ctrl+Shift+V pastes.
+    // Repaint l1's resized screen, double-click "linux", Super+C copies, Super+V pastes.
     linux.set_screen_lines(&l1, &["linux clipboard test"]);
     linux.run_ok(&format!("terminal.focus {l1}"));
     linux.now_ms += 1_000.0;
@@ -3086,11 +3080,11 @@ fn double_click_frames_pane_focus_and_other_platform_chords() {
     linux.click_world(word_pt, MODS_NONE);
     linux.click_world(word_pt, MODS_NONE);
     linux.clipboard.clear();
-    linux.key_press("C", "KeyC", mods_ctrl_shift);
+    linux.key_press("c", "KeyC", mods_super);
     assert_eq!(linux.clipboard, "linux");
 
     linux.pasted.clear();
-    linux.key_press("V", "KeyV", mods_ctrl_shift);
+    linux.key_press("v", "KeyV", mods_super);
     assert_eq!(linux.pasted, vec![(l1, "linux".to_owned())]);
 }
 
@@ -4886,7 +4880,7 @@ fn link_hover_underline_cursor_and_open_url_on_mac_and_linux() {
     h.pump();
     assert_eq!(h.opened_urls, vec!["mailto:a@b.dev"]);
 
-    // 2. Linux (`Platform::Other`): `Ctrl` opens links, `Meta` does not.
+    // 2. Linux (`Platform::Other`): Super opens links as `⌘` does, `Ctrl` does not.
     let mut hl = Harness::with_platform(Platform::Other);
     let lt1 = hl.spawn();
     hl.run_ok(&format!("terminal.resize {lt1} 40 4"));
@@ -4908,7 +4902,7 @@ fn link_hover_underline_cursor_and_open_url_on_mac_and_linux() {
             y: lpt.y,
             button: None,
             buttons: Buttons(0),
-            mods: MODS_META,
+            mods: MODS_CTRL,
             time_ms: hl.now_ms,
         },
         &hl.screens,
@@ -4922,9 +4916,9 @@ fn link_hover_underline_cursor_and_open_url_on_mac_and_linux() {
             .expect("lt1")
             .hovered_link,
         None,
-        "Meta must not activate links on Linux"
+        "Ctrl must not activate links on Linux"
     );
-    hl.wall.modifiers_changed(MODS_CTRL, &hl.screens);
+    hl.wall.modifiers_changed(MODS_META, &hl.screens);
     hl.pump();
     assert_eq!(
         hl.frame()
@@ -4944,7 +4938,7 @@ fn link_hover_underline_cursor_and_open_url_on_mac_and_linux() {
             y: lpt.y,
             button: Some(Button::Left),
             buttons: Buttons::from_button(Button::Left),
-            mods: MODS_CTRL,
+            mods: MODS_META,
             time_ms: hl.now_ms + 10.0,
         },
         &hl.screens,
@@ -4956,7 +4950,7 @@ fn link_hover_underline_cursor_and_open_url_on_mac_and_linux() {
             y: lpt.y,
             button: Some(Button::Left),
             buttons: Buttons(0),
-            mods: MODS_CTRL,
+            mods: MODS_META,
             time_ms: hl.now_ms + 20.0,
         },
         &hl.screens,

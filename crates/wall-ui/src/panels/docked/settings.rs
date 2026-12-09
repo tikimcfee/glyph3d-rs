@@ -78,8 +78,8 @@ pub fn show(
     }
     state.wants_keyboard = !state.blurred;
 
-    // Close chord (`⌘,` on macOS, `Ctrl+Alt+,` on Linux/Windows) closes from anywhere in the window.
-    if ctx.input(|i| is_close_settings_chord(i, input.platform)) {
+    // Close chord (`⌘,` on macOS, `Super+,` on Linux/Windows) closes from anywhere in the window.
+    if ctx.input(is_close_settings_chord) {
         ctx.input_mut(|i| {
             i.events.retain(|ev| {
                 !matches!(

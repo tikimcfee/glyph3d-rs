@@ -4,7 +4,6 @@
 use wall_core::geom::Point;
 use wall_core::input::KeyEvent;
 #[cfg(feature = "egui-ui")]
-use wall_core::input::Platform;
 use wall_core::pointer::Buttons;
 use wall_core::wall::screen_lookup;
 use winit::dpi::PhysicalPosition;
@@ -179,8 +178,7 @@ impl App {
                 eff_mods,
             );
             let menu_open = self.wall.as_ref().is_some_and(|w| w.menu().is_some());
-            let wall_chord_bypass =
-                !menu_open && chord_bypasses_panel_input(Platform::host(), &mapped);
+            let wall_chord_bypass = !menu_open && chord_bypasses_panel_input(&mapped);
             !wall_chord_bypass
                 && (self
                     .wall

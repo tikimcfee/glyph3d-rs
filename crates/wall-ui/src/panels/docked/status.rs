@@ -50,7 +50,7 @@ pub struct StatusInput {
     /// callers whose canvas chrome renders `WallFrame::status_notice` set `false` to avoid
     /// drawing two stacked banners).
     pub show_notice: bool,
-    /// Host platform (`Mac` vs `Linux`/`Other`) for `⌘S` / `Ctrl+Alt+S` tooltips.
+    /// Host platform (`Mac` vs `Linux`/`Other`) for `⌘S` / `Super+S` tooltips.
     pub platform: Platform,
 }
 

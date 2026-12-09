@@ -124,7 +124,7 @@ pub struct BarButtonsInput<'a> {
     /// Monotonic frame timestamp in seconds.
     pub now_secs: f64,
     /// Optional `[0.0, 1.0]` close-hold progress owned externally by `wall-core`
-    /// (`TerminalFrame::close_hold_progress` during keyboard `⌘X` / `Ctrl+Alt+X` hold).
+    /// (`TerminalFrame::close_hold_progress` during keyboard `⌘X` / `Super+X` hold).
     /// Paints the close ring without running a second timer or emitting `wall.close`.
     pub external_hold_progress: Option<f32>,
     /// Optional screen-space terminal body rectangle used to anchor a small top-right

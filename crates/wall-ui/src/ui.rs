@@ -635,6 +635,9 @@ pub struct WallUi {
     /// Metadata from the last run, paired with the cached offscreen UI texture
     /// painted again by [`Self::reuse_ready`] + [`Self::paint_reused`].
     kept: Option<KeptUi>,
+    /// The modifiers held, as winit last reported them (off macOS `egui_winit`
+    /// is shown others: [`for_egui_winit`]).
+    mods: ModifiersState,
 }
 
 /// Metadata kept alongside the cached offscreen `egui` texture for zero-upload
@@ -681,6 +684,7 @@ impl WallUi {
             active: false,
             pending_free: Vec::new(),
             kept: None,
+            mods: ModifiersState::empty(),
         }
     }
 
@@ -922,13 +926,29 @@ impl WallUi {
         if matches!(event, WindowEvent::RedrawRequested) {
             return UiEventOutcome::default();
         }
+        if let WindowEvent::ModifiersChanged(m) = event {
+            self.mods = m.state();
+        }
         if !self.active {
             if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
                 let _ = self.state.on_window_event(window, event);
             }
             return UiEventOutcome::default();
         }
-        let resp = self.state.on_window_event(window, event);
+        let resp = if cfg!(target_os = "macos") {
+            self.state.on_window_event(window, event)
+        } else {
+            let from = self.state.egui_input_mut().events.len();
+            let resp = match event {
+                WindowEvent::ModifiersChanged(m) => {
+                    let shown = WindowEvent::ModifiersChanged(for_egui_winit(m.state()).into());
+                    self.state.on_window_event(window, &shown)
+                }
+                _ => self.state.on_window_event(window, event),
+            };
+            restore_command_mods(&mut self.state.egui_input_mut().events, from, self.mods);
+            resp
+        };
         UiEventOutcome {
             consumed: resp.consumed,
             wants_keyboard: self.ctx.egui_wants_keyboard_input(),
@@ -1157,20 +1177,49 @@ pub fn winit_button_to_egui(button: MouseButton) -> Option<egui::PointerButton> 
     }
 }
 
-/// Convert winit [`ModifiersState`] into [`egui::Modifiers`].
+/// Convert winit [`ModifiersState`] into [`egui::Modifiers`] as the Mac has
+/// them, on every platform: Super is `⌘` (`mac_cmd` and `command`), and Ctrl
+/// is only Ctrl. The wall keeps one set of keys everywhere (`wall_core::chord`).
 pub fn winit_mods_to_egui(mods: ModifiersState) -> egui::Modifiers {
-    let mac = cfg!(target_os = "macos");
     egui::Modifiers {
         alt: mods.alt_key(),
         ctrl: mods.control_key(),
         shift: mods.shift_key(),
-        mac_cmd: mac && mods.super_key(),
-        command: if mac {
-            mods.super_key()
-        } else {
-            mods.control_key()
-        },
+        mac_cmd: mods.super_key(),
+        command: mods.super_key(),
     }
+}
+
+/// The modifiers `egui_winit` is told of, off macOS. It takes Ctrl as the
+/// command key there (cut, copy, paste, and whether a key types text), so
+/// Super stands in Ctrl's place: `Super+C` copies and `Ctrl+C` does not, as on
+/// the Mac. [`restore_command_mods`] then puts the real modifiers back on the
+/// events it pushed.
+fn for_egui_winit(mods: ModifiersState) -> ModifiersState {
+    let mut m = mods;
+    m.set(ModifiersState::CONTROL, mods.super_key());
+    m.remove(ModifiersState::SUPER);
+    m
+}
+
+/// Rewrite the events `egui_winit` pushed from `events[from..]` with the Mac's
+/// modifiers for `real` ([`winit_mods_to_egui`]), and drop the text a key typed
+/// while Ctrl was held, which `egui_winit` (shown Super in Ctrl's place by
+/// [`for_egui_winit`]) could not tell was a command.
+fn restore_command_mods(events: &mut Vec<egui::Event>, from: usize, real: ModifiersState) {
+    let mods = winit_mods_to_egui(real);
+    let pushed = events.split_off(from.min(events.len()));
+    events.extend(pushed.into_iter().filter_map(|mut ev| {
+        match &mut ev {
+            egui::Event::Key { modifiers, .. }
+            | egui::Event::PointerButton { modifiers, .. }
+            | egui::Event::MouseWheel { modifiers, .. }
+            | egui::Event::ModifiersChanged(modifiers) => *modifiers = mods,
+            egui::Event::Text(_) if real.control_key() => return None,
+            _ => {}
+        }
+        Some(ev)
+    }));
 }
 
 /// Convert winit [`PhysicalKey`] / [`Key`] into [`egui::Key`] for scripted input.
@@ -1291,6 +1340,9 @@ pub fn wall_ui_font_path() -> PathBuf {
 /// proportional is DejaVu Sans first, then Meslo and Cousine.
 /// Also usable in headless panel tests (`egui::Context::default()`).
 pub fn configure_wall_context(ctx: &egui::Context, wall: &WallSettings) {
+    // The Mac's text-editing keys on every platform, read off the modifiers
+    // [`winit_mods_to_egui`] gives (Super is `⌘`).
+    ctx.set_os(egui::os::OperatingSystem::Mac);
     install_wall_fonts(ctx);
     apply_wall_style(ctx, wall);
 }
@@ -1615,6 +1667,48 @@ pub fn show_debug_hud(ctx: &egui::Context, open: &mut bool, input: &DebugHudInpu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn super_is_command_and_ctrl_is_only_ctrl_for_egui() {
+        use super::{for_egui_winit, restore_command_mods, winit_mods_to_egui};
+        use winit::keyboard::ModifiersState as M;
+
+        let sup = winit_mods_to_egui(M::SUPER);
+        assert!(sup.mac_cmd && sup.command && !sup.ctrl);
+        let ctrl = winit_mods_to_egui(M::CONTROL);
+        assert!(ctrl.ctrl && !ctrl.command && !ctrl.mac_cmd);
+
+        // egui_winit (which takes Ctrl as command off macOS) is shown Super as Ctrl,
+        // and real Ctrl not at all.
+        assert_eq!(for_egui_winit(M::SUPER | M::SHIFT), M::CONTROL | M::SHIFT);
+        assert_eq!(for_egui_winit(M::CONTROL | M::ALT), M::ALT);
+
+        let key = |modifiers| egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let shown = winit_mods_to_egui(for_egui_winit(M::CONTROL));
+        let mut events = vec![
+            egui::Event::Text("kept".into()),
+            key(shown),
+            egui::Event::Text("a".into()),
+        ];
+        restore_command_mods(&mut events, 1, M::CONTROL);
+        assert_eq!(events, vec![egui::Event::Text("kept".into()), key(ctrl)]);
+
+        let mut events = vec![key(shown), egui::Event::Text("a".into())];
+        restore_command_mods(&mut events, 0, M::SHIFT);
+        assert_eq!(
+            events,
+            vec![
+                key(winit_mods_to_egui(M::SHIFT)),
+                egui::Event::Text("a".into())
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]

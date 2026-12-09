@@ -24,7 +24,7 @@ pub struct SettingsInput {
     /// Screen-space rectangle assigned by `wall_core::dock` when docked `Left` or `Right`.
     /// When `None`, derived from the egui viewport and `DOCK_WIDTHS.settings` (`380`).
     pub dock_rect: Option<egui::Rect>,
-    /// Host platform (`Mac` vs `Linux`/`Other`) for close-chord tooltips and `⌘,` / `Ctrl+Alt+,`.
+    /// Host platform (`Mac` vs `Linux`/`Other`) for close-chord tooltips and `⌘,` / `Super+,`.
     pub platform: Platform,
     /// Optional caller-supplied per-knob refusal messages (merged over [`SettingsState::refused`]).
     pub refused: BTreeMap<String, String>,
@@ -194,17 +194,14 @@ pub(super) fn emit_config_edit(
     ));
 }
 
-pub(super) fn is_close_settings_chord(i: &egui::InputState, platform: Platform) -> bool {
+pub(super) fn is_close_settings_chord(i: &egui::InputState) -> bool {
     i.events.iter().any(|ev| match ev {
         egui::Event::Key {
             key: egui::Key::Comma,
             pressed: true,
             modifiers,
             ..
-        } => match platform {
-            Platform::Mac => modifiers.mac_cmd || modifiers.command,
-            Platform::Other => modifiers.ctrl && modifiers.alt && !modifiers.mac_cmd,
-        },
+        } => modifiers.mac_cmd || modifiers.command,
         _ => false,
     })
 }

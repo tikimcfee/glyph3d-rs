@@ -1377,7 +1377,7 @@ fn block_modifiers_select_rectangular_block_and_alt_drag_still_moves_terminal() 
         (
             Platform::Other,
             Mods {
-                ctrl: true,
+                meta: true,
                 alt: true,
                 ..Mods::default()
             },

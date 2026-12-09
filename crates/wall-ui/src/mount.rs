@@ -233,7 +233,7 @@ impl Panels {
         //    when surrendering focus from a `TextEdit`, before `palette::show` or
         //    `settings::show` runs; restore `Key::Escape` when their search box
         //    just surrendered focus so `Escape` clears query then closes.
-        // 2. Toggle `Palette` closed on `⌘K` (`Ctrl+Alt+K` elsewhere) while open.
+        // 2. Toggle `Palette` closed on `⌘K` (`Super+K` elsewhere) while open.
         let frame_nr = ctx.cumulative_frame_nr();
         if self.last_key_frame != Some(frame_nr) {
             self.last_key_frame = Some(frame_nr);
@@ -266,7 +266,7 @@ impl Panels {
                         if self.palette.open
                             && !just_opened_palette
                             && is_k
-                            && is_palette_chord(platform, *modifiers)
+                            && is_palette_chord(*modifiers)
                         {
                             close_palette_chord = true;
                         }
@@ -338,7 +338,7 @@ impl Panels {
         };
 
         // 0a. Hovered terminal title-bar buttons (`panels::bar_buttons`), plus
-        //     keyboard close-hold progress ring (`⌘X` / `Ctrl+Alt+X`).
+        //     keyboard close-hold progress ring (`⌘X` / `Super+X`).
         let key_hold = described.terminals.iter().find_map(|t| {
             t.close_hold_progress
                 .map(|p| (t.id.as_str(), p as f32, t.body_rect))
@@ -1260,13 +1260,9 @@ fn measure_termd_chip_width(ctx: &egui::Context, status: &TermdStatus) -> f32 {
     })
 }
 
-fn is_palette_chord(platform: Platform, modifiers: egui::Modifiers) -> bool {
-    match platform {
-        Platform::Mac => {
-            (modifiers.mac_cmd || modifiers.command) && !modifiers.ctrl && !modifiers.alt
-        }
-        Platform::Other => modifiers.ctrl && modifiers.alt && !modifiers.mac_cmd,
-    }
+/// `⌘`/Super alone ([`crate::ui::winit_mods_to_egui`] gives Super as `⌘` everywhere).
+fn is_palette_chord(modifiers: egui::Modifiers) -> bool {
+    (modifiers.mac_cmd || modifiers.command) && !modifiers.ctrl && !modifiers.alt
 }
 
 fn dock_rect(viewport: egui::Rect, side: DockSide, offset: f64, width: f64) -> Option<egui::Rect> {
@@ -1874,7 +1870,7 @@ mod tests {
         let mut panels = Panels::new();
         wall.set_now_ms(5_000.0);
 
-        let chord = chord_mods(wall.platform());
+        let chord = chord_mods();
         let _ = wall.key(
             &KeyEvent {
                 code: "KeyX".to_owned(),

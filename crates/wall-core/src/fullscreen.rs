@@ -164,7 +164,7 @@ pub fn dock_state_from_store(store: &WallStore) -> DockState {
 
 /// Everything [`WallFullscreen`] asks of the wall, camera, groups, and store.
 pub trait FullscreenHost {
-    /// Platform for formatting reload chord notices (`⌘↵` vs `Ctrl+Alt+↵`).
+    /// Platform for formatting reload chord notices (`⌘↵` vs `Super+↵`).
     fn platform(&self) -> Platform {
         Platform::host()
     }

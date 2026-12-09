@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use wall_core::config::OptionAsAlt;
-use wall_core::input::{KeyEvent, Mods, Platform};
+use wall_core::input::{KeyEvent, Mods};
 use wall_core::keymap::FieldFocus;
 #[cfg(feature = "egui-ui")]
 use wall_core::keymap::KeyDecision;
@@ -18,23 +18,21 @@ use super::App;
 
 /// Whether `key` is a wall-level chord that must bypass a focused panel search box
 /// (`SettingsPanel`, `HelpPanel`, `Palette`) when no context menu is open.
-pub(super) fn chord_bypasses_panel_input(platform: Platform, key: &KeyEvent) -> bool {
+pub(super) fn chord_bypasses_panel_input(key: &KeyEvent) -> bool {
     if wall_core::chord::focus_history_dir(key).is_some()
         || wall_core::chord::group_cycle_dir(key).is_some()
     {
         return true;
     }
-    if !wall_core::chord::is_chord(platform, key) {
+    if !wall_core::chord::is_chord(key) {
         return false;
     }
-    // On macOS, `⌘A` (Select All), `⌘X` (Cut), and `⌘+Arrow` (line start/end) belong
+    // `⌘A`/`Super+A` (Select All), `⌘X` (Cut), and `⌘+Arrow` (line start/end) belong
     // to a focused `egui::TextEdit` search/input box (`WallKeys.js` `inField` rule).
-    if matches!(platform, Platform::Mac)
-        && matches!(
-            key.code.as_str(),
-            "KeyA" | "KeyX" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
-        )
-    {
+    if matches!(
+        key.code.as_str(),
+        "KeyA" | "KeyX" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
+    ) {
         return false;
     }
     wall_core::keymap::KEYMAP.iter().any(|c| c.code == key.code)
@@ -183,8 +181,8 @@ impl App {
         if self.is_ime_composing() && key.pressed {
             return;
         }
-        let host_chord = wall_core::chord::chord_mods(Platform::host());
-        // Quitting is the window's, not the wall's (Command+Q on macOS, Ctrl+Alt+Q elsewhere).
+        let host_chord = wall_core::chord::chord_mods();
+        // Quitting is the window's, not the wall's (Command+Q on macOS, Super+Q elsewhere).
         if key.pressed && !key.repeat && key.code == "KeyQ" && key.mods == host_chord {
             self.quit = true;
             return;
@@ -216,7 +214,7 @@ impl App {
             }
         }
         let bypass_panel_focus = wall.menu().is_none()
-            && chord_bypasses_panel_input(Platform::host(), &key)
+            && chord_bypasses_panel_input(&key)
             && !matches!(key.code.as_str(), "BracketLeft" | "BracketRight")
             && wall_core::chord::group_cycle_dir(&key).is_none();
         let saved_focus = bypass_panel_focus.then(|| {

@@ -20,8 +20,8 @@
 //!   bars rearrange or resize splits.
 //! - **Text selection**: body presses focus the terminal and count clicks within
 //!   `click_repeat_ms` and [`DRAG_SLOP_PX`] (`1` = cell stream, `2` = word, `3` = line,
-//!   `4` wraps to `1`), supporting platform block-selection modifiers (`⌘⌥` on macOS,
-//!   `Ctrl+Alt` / `Super+Alt` elsewhere).
+//!   `4` wraps to `1`), supporting the block-selection modifiers (`⌘⌥` on macOS,
+//!   `Super+Alt` elsewhere).
 //! - **Drafting-grid snapping**: moves, border resizes, group drags, and outer split
 //!   resizes snap to [`crate::snap`] when `snap` is enabled, live-inverted whenever
 //!   `Ctrl` goes down or up mid-drag (never for tiled members).
@@ -250,10 +250,10 @@ impl Default for ZoomKeys {
 /// (unified with [`crate::chord::inverts_snap`]).
 pub use crate::chord::inverts_snap;
 
-/// Whether `mods` requests rectangular column-block text selection on `platform`
+/// Whether `mods` requests rectangular column-block text selection
 /// (delegates to [`crate::chord::block_selects`]).
-pub const fn block_selects(mods: Mods, platform: Platform) -> bool {
-    crate::chord::block_selects(platform, mods)
+pub const fn block_selects(mods: Mods) -> bool {
+    crate::chord::block_selects(mods)
 }
 
 /// Terminal program DECSET mouse-reporting mode (unified with [`crate::mouse::MouseTracking`]).
@@ -1427,9 +1427,8 @@ impl WallPointer {
         if !matches!(event.button, Some(Button::Left | Button::Middle)) {
             return;
         }
-        // On macOS, Ctrl+left-click is the OS secondary click (handled by the context menu).
-        if config.platform == Platform::Mac && event.mods.ctrl && event.button == Some(Button::Left)
-        {
+        // Ctrl+left-click is a secondary click (handled by the context menu), as on macOS.
+        if event.mods.ctrl && event.button == Some(Button::Left) {
             return;
         }
 
@@ -1564,7 +1563,7 @@ impl WallPointer {
                 );
             }
             CanvasHit::Terminal { id, part } => {
-                let is_block = block_selects(event.mods, config.platform);
+                let is_block = block_selects(event.mods);
                 if *part == HitPart::Body && (!event.mods.alt || is_block) {
                     self.start_text(host, event, id, is_block, config.click_repeat_ms);
                 } else if *part == HitPart::Title && !event.mods.alt && host.is_split_member(id) {
@@ -1671,7 +1670,7 @@ impl WallPointer {
         fullscreen: FullscreenState,
         at: Option<CanvasHit>,
     ) {
-        let is_block = block_selects(event.mods, config.platform);
+        let is_block = block_selects(event.mods);
         match fullscreen {
             FullscreenState::Single { id: fs_id } => {
                 if host.focused_id() != Some(fs_id.as_str()) {
@@ -2934,8 +2933,7 @@ impl WallPointer {
         screen_y: f64,
         mods: Mods,
     ) {
-        let config = host.config();
-        let is_block = block_selects(mods, config.platform);
+        let is_block = block_selects(mods);
         let hit = host.hit(host.to_world(screen_x, screen_y));
         let hovered_id = match &hit {
             Some(CanvasHit::Terminal { id, .. }) => Some(id.as_str()),

@@ -198,9 +198,8 @@ pub(super) fn draw_group_row(
     )));
     // A right-click anywhere on the header (its tools too) opens the group's
     // menu where the pointer is, as on the canvas: rename, layout, ungroup...
-    // On a Mac a Ctrl+click is a right-click here too.
-    let ctrl_click =
-        platform == Platform::Mac && body_hit.clicked() && ui.input(|i| i.modifiers.ctrl);
+    // A Ctrl+click is a right-click here too, as on the Mac.
+    let ctrl_click = body_hit.clicked() && ui.input(|i| i.modifiers.ctrl);
     let right_click = ui.rect_contains_pointer(row_rect)
         && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
     if ctrl_click || right_click {
@@ -803,9 +802,8 @@ pub(super) fn draw_entry_row(
     };
     // A right-click anywhere on the row (its tools too) opens its menu
     // where the pointer is: a terminal's own menu, as on the canvas, or an
-    // agent's. On a Mac a Ctrl+click is a right-click here as it is there.
-    let ctrl_click =
-        platform == Platform::Mac && row_hit.clicked() && ui.input(|i| i.modifiers.ctrl);
+    // agent's. A Ctrl+click is a right-click here as it is there, as on the Mac.
+    let ctrl_click = row_hit.clicked() && ui.input(|i| i.modifiers.ctrl);
     let right_click = ui.rect_contains_pointer(row_rect)
         && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
     if (ctrl_click || right_click) && !e.menu_cmd.is_empty() {
@@ -899,7 +897,7 @@ mod tests {
             press_at(&ctx, at, left, plain, 7.0, &mut state, &input),
             vec![format!("wall.attach {target}")]
         );
-        // On a Mac, Ctrl+click is the right-click it is on the canvas.
+        // Ctrl+click is the right-click it is on the canvas, on every platform.
         let ctrl = egui::Modifiers {
             ctrl: true,
             ..egui::Modifiers::NONE
@@ -918,11 +916,15 @@ mod tests {
         };
         assert_eq!(
             press_at(&ctx, t1, left, ctrl, 9.0, &mut state, &other),
-            vec!["wall.reveal t1"]
+            vec![format!(
+                "wall.menu row t1 {} {}",
+                t1.x.round(),
+                t1.y.round()
+            )]
         );
 
         // A group's header: the group's menu (rename, layout, ungroup...), and
-        // on a Mac a Ctrl+click there too, rather than framing the group.
+        // a Ctrl+click there too, rather than framing the group.
         let header = state.group_fold_rects["g1"].center() + egui::vec2(60.0, 0.0);
         let group_menu = vec![format!(
             "wall.menu group g1 {} {}",

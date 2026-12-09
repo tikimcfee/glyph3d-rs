@@ -66,11 +66,7 @@ SHOT_DIR="$REPO_ROOT/target/glyph-scratch/wall-smoke-panels"
 mkdir -p "$SHOT_DIR"
 rm -f "$SHOT_DIR"/*.png "$SHOT_DIR"/wall.log
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    CHORD="cmd"
-else
-    CHORD="ctrl+alt"
-fi
+CHORD=cmd # ⌘ on macOS, Super elsewhere: one set of keys (wall_core::chord)
 
 WALL_PID=""
 cleanup() {

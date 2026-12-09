@@ -980,7 +980,6 @@ fn is_nothing_yet_key(key: &str) -> bool {
 /// Map `event` to a [`TerminalKey`] for `termd`, or `None` when the key should be left alone
 /// (`keyEventFor` in `keyEncoding.js`: modifier-only keys, paste chords, and uncaptured `Escape`).
 pub fn terminal_key_for(
-    platform: Platform,
     event: &KeyEvent,
     capture_escape: bool,
     option_as_alt: OptionAsAlt,
@@ -989,7 +988,7 @@ pub fn terminal_key_for(
     if k.is_empty() || is_nothing_yet_key(k) {
         return None;
     }
-    if is_paste_chord(platform, event) {
+    if is_paste_chord(event) {
         return None;
     }
     if k == "Escape" && !capture_escape {
@@ -1196,19 +1195,14 @@ impl KeyDecision {
 /// Whether `event` matches an active wall shortcut that `WallKeys` claims across phases
 /// (`_claimsShortcut` in `WallKeys.js`): focus-history, group-cycle, or a [`KEYMAP`] entry
 /// in `mode` with `action.is_some()`.
-pub fn claims_shortcut(
-    platform: Platform,
-    event: &KeyEvent,
-    mode: KeyMode,
-    menu_open: bool,
-) -> bool {
+pub fn claims_shortcut(event: &KeyEvent, mode: KeyMode, menu_open: bool) -> bool {
     if menu_open {
         return false;
     }
     if focus_history_dir(event).is_some() || group_cycle_dir(event).is_some() {
         return true;
     }
-    if !is_chord(platform, event) {
+    if !is_chord(event) {
         return false;
     }
     chord_for(event, mode).is_some_and(|c| c.action.is_some())
@@ -1294,8 +1288,8 @@ fn is_global_nav_code(code: &str) -> bool {
     matches!(code, "BracketLeft" | "BracketRight")
 }
 
-fn is_context_menu_key(platform: Platform, event: &KeyEvent) -> bool {
-    if is_chord(platform, event) {
+fn is_context_menu_key(event: &KeyEvent) -> bool {
+    if is_chord(event) {
         return false;
     }
     if event.key == "ContextMenu" {
@@ -1310,12 +1304,12 @@ fn is_context_menu_key(platform: Platform, event: &KeyEvent) -> bool {
 
 /// Pure keyboard routing decision from `WallKeys._key` (when `event.pressed` is `true`)
 /// and `WallKeys._keyUp` (when `event.pressed` is `false`).
-pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) -> KeyDecision {
+pub fn decide_key(event: &KeyEvent, ctx: &KeyContext<'_>) -> KeyDecision {
     let mode = ctx.mode();
 
     if !event.pressed {
-        let release_close_hold = event.code == "KeyX" || !is_chord(platform, event);
-        if claims_shortcut(platform, event, mode, ctx.menu_open) {
+        let release_close_hold = event.code == "KeyX" || !is_chord(event);
+        if claims_shortcut(event, mode, ctx.menu_open) {
             return KeyDecision::Chord {
                 command: None,
                 blur_field: false,
@@ -1323,7 +1317,7 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
             };
         }
         if let Some(id) = ctx.down_terminal {
-            if let Some(key) = terminal_key_for(platform, event, true, ctx.option_as_alt) {
+            if let Some(key) = terminal_key_for(event, true, ctx.option_as_alt) {
                 return KeyDecision::TerminalKey {
                     terminal: id.to_string(),
                     key,
@@ -1350,7 +1344,7 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
                 release_close_hold: false,
             };
         }
-        if is_chord(platform, event) && is_global_nav_code(&event.code) {
+        if is_chord(event) && is_global_nav_code(&event.code) {
             if let Some(chord) = chord_for(event, mode) {
                 if let Some(action) = chord.action {
                     return KeyDecision::Chord {
@@ -1382,7 +1376,7 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
         };
     }
 
-    if is_copy_chord(platform, event) && ctx.focused_has_selection {
+    if is_copy_chord(event) && ctx.focused_has_selection {
         if let Some(id) = ctx.focused_id {
             return KeyDecision::Copy {
                 terminal: if event.repeat {
@@ -1394,7 +1388,7 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
         }
     }
 
-    if is_context_menu_key(platform, event) {
+    if is_context_menu_key(event) {
         return KeyDecision::Chord {
             command: Some(WallCommand::OpenMenu),
             blur_field: false,
@@ -1402,7 +1396,7 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
         };
     }
 
-    if is_chord(platform, event) {
+    if is_chord(event) {
         if let Some(chord) = chord_for(event, mode) {
             return match chord.action {
                 Some(action) => KeyDecision::Chord {
@@ -1413,11 +1407,9 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
                 None => KeyDecision::Palette,
             };
         }
-        if matches!(platform, Platform::Mac) {
-            return KeyDecision::Pass {
-                release_close_hold: false,
-            };
-        }
+        return KeyDecision::Pass {
+            release_close_hold: false,
+        };
     }
 
     let Some(id) = ctx.focused_id else {
@@ -1433,7 +1425,7 @@ pub fn decide_key(platform: Platform, event: &KeyEvent, ctx: &KeyContext<'_>) ->
         };
     };
 
-    let Some(key) = terminal_key_for(platform, event, true, ctx.option_as_alt) else {
+    let Some(key) = terminal_key_for(event, true, ctx.option_as_alt) else {
         return KeyDecision::Pass {
             release_close_hold: false,
         };
@@ -1471,26 +1463,21 @@ impl PressedKeys {
 
     /// Run [`decide_key`] while maintaining the press-to-release terminal map, mirroring
     /// `WallKeys._key` and `WallKeys._keyUp` (assuming `sendKey` accepts the press).
-    pub fn decide(
-        &mut self,
-        platform: Platform,
-        event: &KeyEvent,
-        ctx: &KeyContext<'_>,
-    ) -> KeyDecision {
+    pub fn decide(&mut self, event: &KeyEvent, ctx: &KeyContext<'_>) -> KeyDecision {
         if !event.pressed {
             let mode = ctx.mode();
-            if claims_shortcut(platform, event, mode, ctx.menu_open) {
-                return decide_key(platform, event, ctx);
+            if claims_shortcut(event, mode, ctx.menu_open) {
+                return decide_key(event, ctx);
             }
             let down = self.down.remove(&event.code);
             let release_ctx = KeyContext {
                 down_terminal: down.as_deref().or(ctx.down_terminal),
                 ..ctx.clone()
             };
-            return decide_key(platform, event, &release_ctx);
+            return decide_key(event, &release_ctx);
         }
 
-        let decision = decide_key(platform, event, ctx);
+        let decision = decide_key(event, ctx);
         if let KeyDecision::TerminalKey { terminal, key, .. } = &decision {
             if !key.code.is_empty() {
                 self.down.insert(key.code.clone(), terminal.clone());
@@ -1538,8 +1525,8 @@ mod tests {
         assert!(!held(false, true, false) && !held(true, false, false) && !held(true, true, true));
     }
 
-    fn chord_key(platform: Platform, code: &str, shift: bool) -> KeyEvent {
-        let mut mods = chord_mods(platform);
+    fn chord_key(code: &str, shift: bool) -> KeyEvent {
+        let mut mods = chord_mods();
         mods.shift = shift;
         KeyEvent {
             code: code.to_string(),
@@ -1578,26 +1565,15 @@ mod tests {
         }
     }
 
-    fn copy_chord_ev(platform: Platform) -> KeyEvent {
-        match platform {
-            Platform::Mac => down(
-                "c",
-                "KeyC",
-                Mods {
-                    meta: true,
-                    ..Mods::default()
-                },
-            ),
-            Platform::Other => down(
-                "C",
-                "KeyC",
-                Mods {
-                    ctrl: true,
-                    shift: true,
-                    ..Mods::default()
-                },
-            ),
-        }
+    fn copy_chord_ev() -> KeyEvent {
+        down(
+            "c",
+            "KeyC",
+            Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        )
     }
 
     fn option_a(pressed: bool) -> KeyEvent {
@@ -1709,126 +1685,117 @@ mod tests {
 
     #[test]
     fn wall_keys_dispatches_from_the_table_across_platforms() {
-        for platform in [Platform::Mac, Platform::Other] {
-            let mut ran: Vec<WallCommand> = Vec::new();
-            let mut ctx = KeyContext {
-                selection_clear_on_typing: true,
-                ..KeyContext::default()
-            };
-            let apply =
-                |ev: &KeyEvent, ctx: &KeyContext<'_>, ran: &mut Vec<WallCommand>| -> KeyDecision {
-                    let d = decide_key(platform, ev, ctx);
-                    if let KeyDecision::Chord {
-                        command: Some(cmd), ..
-                    } = &d
-                    {
-                        ran.push(cmd.clone());
-                    }
-                    d
-                };
-
-            let next = apply(&chord_key(platform, "BracketRight", false), &ctx, &mut ran);
-            let prev_pane = apply(&chord_key(platform, "BracketLeft", false), &ctx, &mut ran);
-            let browser_tab_next =
-                apply(&chord_key(platform, "BracketRight", true), &ctx, &mut ran);
-            let browser_tab_prev = apply(&chord_key(platform, "BracketLeft", true), &ctx, &mut ran);
-
-            let back = apply(&ctrl_key("Comma", false), &ctx, &mut ran);
-            let fwd = apply(&ctrl_key("Period", true), &ctx, &mut ran);
-            let ctrl_prev_group = apply(&ctrl_key("BracketLeft", true), &ctx, &mut ran);
-            let ctrl_next_group = apply(&ctrl_key("BracketRight", true), &ctx, &mut ran);
-
-            apply(&chord_key(platform, "Comma", false), &ctx, &mut ran);
-            apply(&chord_key(platform, "Backslash", false), &ctx, &mut ran);
-            apply(&chord_key(platform, "Slash", false), &ctx, &mut ran);
-            apply(&chord_key(platform, "Enter", false), &ctx, &mut ran);
-            let canvas_minus = apply(&chord_key(platform, "Minus", false), &ctx, &mut ran);
-            assert!(canvas_minus.claimed());
-
-            ctx.fullscreen = true;
-            apply(&chord_key(platform, "Enter", true), &ctx, &mut ran);
-            apply(&chord_key(platform, "Minus", false), &ctx, &mut ran);
-            apply(&chord_key(platform, "Enter", false), &ctx, &mut ran);
-
-            let k = apply(&chord_key(platform, "KeyK", false), &ctx, &mut ran);
-            assert_eq!(k, KeyDecision::Palette);
-
-            assert_eq!(
-                ran,
-                vec![
-                    WallCommand::CycleFocus(CycleDir::Next),
-                    WallCommand::CycleFocus(CycleDir::Prev),
-                    WallCommand::StepFocusHistory(CycleDir::Prev),
-                    WallCommand::StepFocusHistory(CycleDir::Next),
-                    WallCommand::CycleGroupFocus(CycleDir::Prev),
-                    WallCommand::CycleGroupFocus(CycleDir::Next),
-                    verb(["wall.settings", "toggle"]),
-                    WallCommand::Spawn,
-                    verb(["wall.help", "toggle"]),
-                    WallCommand::FitAll,
-                    verb(["wall.fullscreen.pane", "toggle"]),
-                    verb(["wall.fullscreen.text", "smaller"]),
-                    verb(["wall.fullscreen", "toggle"]),
-                ]
-            );
-            assert!(next.claimed());
-            assert!(prev_pane.claimed());
-            assert!(!browser_tab_next.claimed());
-            assert!(!browser_tab_prev.claimed());
-            assert!(back.claimed());
-            assert!(fwd.claimed());
-            assert!(ctrl_prev_group.claimed());
-            assert!(ctrl_next_group.claimed());
-            assert!(!k.claimed());
-
-            // Shortcut claiming on keyup and inside a focused Help/Settings panel search input.
-            let bracket_right = chord_key(platform, "BracketRight", false);
-            assert!(claims_shortcut(
-                platform,
-                &bracket_right,
-                KeyMode::Fullscreen,
-                false
-            ));
-            let mut ku = bracket_right.clone();
-            ku.pressed = false;
-            let ku_dec = apply(&ku, &ctx, &mut ran);
-            assert!(ku_dec.claimed());
-            assert_eq!(ran.len(), 13);
-
-            let panel_ctx = KeyContext {
-                field_focus: FieldFocus::PanelControl,
-                ..ctx.clone()
-            };
-            let kd_in_panel = apply(&bracket_right, &panel_ctx, &mut ran);
-            assert_eq!(
-                kd_in_panel,
-                KeyDecision::Chord {
-                    command: Some(WallCommand::CycleFocus(CycleDir::Next)),
-                    blur_field: true,
-                    release_close_hold: false,
+        let mut ran: Vec<WallCommand> = Vec::new();
+        let mut ctx = KeyContext {
+            selection_clear_on_typing: true,
+            ..KeyContext::default()
+        };
+        let apply =
+            |ev: &KeyEvent, ctx: &KeyContext<'_>, ran: &mut Vec<WallCommand>| -> KeyDecision {
+                let d = decide_key(ev, ctx);
+                if let KeyDecision::Chord {
+                    command: Some(cmd), ..
+                } = &d
+                {
+                    ran.push(cmd.clone());
                 }
-            );
-            assert_eq!(ran.last(), Some(&WallCommand::CycleFocus(CycleDir::Next)));
+                d
+            };
 
-            let ctrl_in_panel = apply(&ctrl_key("BracketLeft", true), &panel_ctx, &mut ran);
-            assert_eq!(
-                ctrl_in_panel,
-                KeyDecision::Chord {
-                    command: Some(WallCommand::CycleGroupFocus(CycleDir::Prev)),
-                    blur_field: true,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                ran.last(),
-                Some(&WallCommand::CycleGroupFocus(CycleDir::Prev))
-            );
+        let next = apply(&chord_key("BracketRight", false), &ctx, &mut ran);
+        let prev_pane = apply(&chord_key("BracketLeft", false), &ctx, &mut ran);
+        let browser_tab_next = apply(&chord_key("BracketRight", true), &ctx, &mut ran);
+        let browser_tab_prev = apply(&chord_key("BracketLeft", true), &ctx, &mut ran);
 
-            // Ordinary chords and keys inside a focused panel input stay with the input.
-            let comma_in_panel =
-                decide_key(platform, &chord_key(platform, "Comma", false), &panel_ctx);
-            assert!(!comma_in_panel.claimed());
-        }
+        let back = apply(&ctrl_key("Comma", false), &ctx, &mut ran);
+        let fwd = apply(&ctrl_key("Period", true), &ctx, &mut ran);
+        let ctrl_prev_group = apply(&ctrl_key("BracketLeft", true), &ctx, &mut ran);
+        let ctrl_next_group = apply(&ctrl_key("BracketRight", true), &ctx, &mut ran);
+
+        apply(&chord_key("Comma", false), &ctx, &mut ran);
+        apply(&chord_key("Backslash", false), &ctx, &mut ran);
+        apply(&chord_key("Slash", false), &ctx, &mut ran);
+        apply(&chord_key("Enter", false), &ctx, &mut ran);
+        let canvas_minus = apply(&chord_key("Minus", false), &ctx, &mut ran);
+        assert!(canvas_minus.claimed());
+
+        ctx.fullscreen = true;
+        apply(&chord_key("Enter", true), &ctx, &mut ran);
+        apply(&chord_key("Minus", false), &ctx, &mut ran);
+        apply(&chord_key("Enter", false), &ctx, &mut ran);
+
+        let k = apply(&chord_key("KeyK", false), &ctx, &mut ran);
+        assert_eq!(k, KeyDecision::Palette);
+
+        assert_eq!(
+            ran,
+            vec![
+                WallCommand::CycleFocus(CycleDir::Next),
+                WallCommand::CycleFocus(CycleDir::Prev),
+                WallCommand::StepFocusHistory(CycleDir::Prev),
+                WallCommand::StepFocusHistory(CycleDir::Next),
+                WallCommand::CycleGroupFocus(CycleDir::Prev),
+                WallCommand::CycleGroupFocus(CycleDir::Next),
+                verb(["wall.settings", "toggle"]),
+                WallCommand::Spawn,
+                verb(["wall.help", "toggle"]),
+                WallCommand::FitAll,
+                verb(["wall.fullscreen.pane", "toggle"]),
+                verb(["wall.fullscreen.text", "smaller"]),
+                verb(["wall.fullscreen", "toggle"]),
+            ]
+        );
+        assert!(next.claimed());
+        assert!(prev_pane.claimed());
+        assert!(!browser_tab_next.claimed());
+        assert!(!browser_tab_prev.claimed());
+        assert!(back.claimed());
+        assert!(fwd.claimed());
+        assert!(ctrl_prev_group.claimed());
+        assert!(ctrl_next_group.claimed());
+        assert!(!k.claimed());
+
+        // Shortcut claiming on keyup and inside a focused Help/Settings panel search input.
+        let bracket_right = chord_key("BracketRight", false);
+        assert!(claims_shortcut(&bracket_right, KeyMode::Fullscreen, false));
+        let mut ku = bracket_right.clone();
+        ku.pressed = false;
+        let ku_dec = apply(&ku, &ctx, &mut ran);
+        assert!(ku_dec.claimed());
+        assert_eq!(ran.len(), 13);
+
+        let panel_ctx = KeyContext {
+            field_focus: FieldFocus::PanelControl,
+            ..ctx.clone()
+        };
+        let kd_in_panel = apply(&bracket_right, &panel_ctx, &mut ran);
+        assert_eq!(
+            kd_in_panel,
+            KeyDecision::Chord {
+                command: Some(WallCommand::CycleFocus(CycleDir::Next)),
+                blur_field: true,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(ran.last(), Some(&WallCommand::CycleFocus(CycleDir::Next)));
+
+        let ctrl_in_panel = apply(&ctrl_key("BracketLeft", true), &panel_ctx, &mut ran);
+        assert_eq!(
+            ctrl_in_panel,
+            KeyDecision::Chord {
+                command: Some(WallCommand::CycleGroupFocus(CycleDir::Prev)),
+                blur_field: true,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            ran.last(),
+            Some(&WallCommand::CycleGroupFocus(CycleDir::Prev))
+        );
+
+        // Ordinary chords and keys inside a focused panel input stay with the input.
+        let comma_in_panel = decide_key(&chord_key("Comma", false), &panel_ctx);
+        assert!(!comma_in_panel.claimed());
     }
 
     #[test]
@@ -1916,475 +1883,422 @@ mod tests {
 
     #[test]
     fn every_key_carries_option_as_alt_as_it_is_when_sent() {
-        for platform in [Platform::Mac, Platform::Other] {
-            let mut tracker = PressedKeys::new();
-            let mut sent: Vec<TerminalKey> = Vec::new();
-            let mut ctx = KeyContext {
-                focused_id: Some("t1"),
-                option_as_alt: OptionAsAlt::Auto,
-                selection_clear_on_typing: true,
-                ..KeyContext::default()
-            };
+        let mut tracker = PressedKeys::new();
+        let mut sent: Vec<TerminalKey> = Vec::new();
+        let mut ctx = KeyContext {
+            focused_id: Some("t1"),
+            option_as_alt: OptionAsAlt::Auto,
+            selection_clear_on_typing: true,
+            ..KeyContext::default()
+        };
 
-            for ev in [option_a(true), option_a(false)] {
-                if let KeyDecision::TerminalKey { key, .. } = tracker.decide(platform, &ev, &ctx) {
-                    sent.push(key);
-                }
-            }
-            let pairs: Vec<(TerminalKeyAction, OptionAsAlt)> =
-                sent.iter().map(|k| (k.action, k.option_as_alt)).collect();
-            assert_eq!(
-                pairs,
-                vec![
-                    (TerminalKeyAction::Press, OptionAsAlt::Auto),
-                    (TerminalKeyAction::Release, OptionAsAlt::Auto),
-                ]
-            );
-
-            ctx.option_as_alt = OptionAsAlt::parse("false").unwrap();
-            if let KeyDecision::TerminalKey { key, .. } =
-                tracker.decide(platform, &option_a(true), &ctx)
-            {
+        for ev in [option_a(true), option_a(false)] {
+            if let KeyDecision::TerminalKey { key, .. } = tracker.decide(&ev, &ctx) {
                 sent.push(key);
             }
-            let last = sent.last().unwrap();
-            assert_eq!(last.code, "KeyA");
-            assert_eq!(last.text, "å");
-            assert_eq!(last.mods, vec!["Alt"]);
-            assert_eq!(last.option_as_alt, OptionAsAlt::False);
-
-            ctx.option_as_alt = OptionAsAlt::True;
-            if let KeyDecision::TerminalKey { key, .. } =
-                tracker.decide(platform, &option_a(false), &ctx)
-            {
-                sent.push(key);
-            }
-            let last = sent.last().unwrap();
-            assert_eq!(last.action, TerminalKeyAction::Release);
-            assert_eq!(last.option_as_alt, OptionAsAlt::True);
         }
+        let pairs: Vec<(TerminalKeyAction, OptionAsAlt)> =
+            sent.iter().map(|k| (k.action, k.option_as_alt)).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (TerminalKeyAction::Press, OptionAsAlt::Auto),
+                (TerminalKeyAction::Release, OptionAsAlt::Auto),
+            ]
+        );
+
+        ctx.option_as_alt = OptionAsAlt::parse("false").unwrap();
+        if let KeyDecision::TerminalKey { key, .. } = tracker.decide(&option_a(true), &ctx) {
+            sent.push(key);
+        }
+        let last = sent.last().unwrap();
+        assert_eq!(last.code, "KeyA");
+        assert_eq!(last.text, "å");
+        assert_eq!(last.mods, vec!["Alt"]);
+        assert_eq!(last.option_as_alt, OptionAsAlt::False);
+
+        ctx.option_as_alt = OptionAsAlt::True;
+        if let KeyDecision::TerminalKey { key, .. } = tracker.decide(&option_a(false), &ctx) {
+            sent.push(key);
+        }
+        let last = sent.last().unwrap();
+        assert_eq!(last.action, TerminalKeyAction::Release);
+        assert_eq!(last.option_as_alt, OptionAsAlt::True);
     }
 
     #[test]
     fn copy_chord_copies_a_selection_with_none_is_program_or_browser_key_and_ctrl_c_always_is() {
-        for platform in [Platform::Mac, Platform::Other] {
-            let mut sent: Vec<TerminalKey> = Vec::new();
-            let mut ran: Vec<Vec<String>> = Vec::new();
-            let mut has_selection = false;
+        let mut sent: Vec<TerminalKey> = Vec::new();
+        let mut ran: Vec<Vec<String>> = Vec::new();
+        let mut has_selection = false;
 
-            let step = |ev: &KeyEvent,
-                        has_selection: &mut bool,
-                        sent: &mut Vec<TerminalKey>,
-                        ran: &mut Vec<Vec<String>>|
-             -> KeyDecision {
-                let ctx = KeyContext {
-                    focused_id: Some("t1"),
-                    focused_has_selection: *has_selection,
-                    selection_clear_on_typing: true,
-                    ..KeyContext::default()
-                };
-                let dec = decide_key(platform, ev, &ctx);
-                match &dec {
-                    KeyDecision::Copy { terminal: Some(id) } => {
-                        ran.push(vec!["wall.copy".into(), id.clone()]);
-                    }
-                    KeyDecision::TerminalKey {
-                        key,
-                        clear_selection,
-                        ..
-                    } => {
-                        sent.push(key.clone());
-                        if *clear_selection {
-                            *has_selection = false;
-                        }
-                    }
-                    _ => {}
-                }
-                dec
-            };
-
-            // Nothing selected: nothing is copied. Off macOS Ctrl+Shift+C reaches the program;
-            // on macOS ⌘C is left unclaimed for the browser/OS.
-            let bare = step(
-                &copy_chord_ev(platform),
-                &mut has_selection,
-                &mut sent,
-                &mut ran,
-            );
-            assert!(ran.is_empty());
-            match platform {
-                Platform::Mac => {
-                    assert!(sent.is_empty());
-                    assert!(!bare.claimed());
-                }
-                Platform::Other => {
-                    let last = sent.last().unwrap();
-                    assert_eq!(last.code, "KeyC");
-                    assert_eq!(last.mods, vec!["Shift", "Control"]);
-                }
-            }
-
-            // A selection: the chord copies it, claims the key, keeps the selection, and sends nothing.
-            has_selection = true;
-            let n = sent.len();
-            let chord = step(
-                &copy_chord_ev(platform),
-                &mut has_selection,
-                &mut sent,
-                &mut ran,
-            );
-            assert_eq!(ran, vec![vec!["wall.copy".to_string(), "t1".to_string()]]);
-            assert_eq!(sent.len(), n);
-            assert!(chord.claimed());
-            assert!(has_selection);
-
-            // Ctrl+C is SIGINT: reaches the program whether selected or not, and typing drops selection.
-            step(
-                &down(
-                    "c",
-                    "KeyC",
-                    Mods {
-                        ctrl: true,
-                        ..Mods::default()
-                    },
-                ),
-                &mut has_selection,
-                &mut sent,
-                &mut ran,
-            );
-            let last = sent.last().unwrap();
-            assert_eq!(last.code, "KeyC");
-            assert_eq!(last.key, "c");
-            assert_eq!(last.mods, vec!["Control"]);
-            assert_eq!(ran.len(), 1);
-            assert!(!has_selection);
-        }
-    }
-
-    #[test]
-    fn selection_clear_on_typing_off_leaves_selection_and_modifiers_alone_type_nothing() {
-        for platform in [Platform::Mac, Platform::Other] {
-            let mut has_selection = true;
-            let send = |ev: &KeyEvent, clear_on_typing: bool, has_selection: &mut bool| {
-                let ctx = KeyContext {
-                    focused_id: Some("t1"),
-                    focused_has_selection: *has_selection,
-                    selection_clear_on_typing: clear_on_typing,
-                    ..KeyContext::default()
-                };
-                if let KeyDecision::TerminalKey {
-                    clear_selection, ..
-                } = decide_key(platform, ev, &ctx)
-                {
-                    if clear_selection {
-                        *has_selection = false;
-                    }
-                }
-            };
-
-            send(
-                &down("a", "KeyA", Mods::default()),
-                false,
-                &mut has_selection,
-            );
-            assert!(has_selection);
-
-            let shift_only = down(
-                "Shift",
-                "ShiftLeft",
-                Mods {
-                    shift: true,
-                    ..Mods::default()
-                },
-            );
-            send(&shift_only, false, &mut has_selection);
-            send(&shift_only, true, &mut has_selection);
-            assert!(has_selection);
-
-            send(
-                &down("a", "KeyA", Mods::default()),
-                true,
-                &mut has_selection,
-            );
-            assert!(!has_selection);
-        }
-    }
-
-    #[test]
-    fn unshifted_ctrl_brackets_reach_terminal_while_ctrl_shift_brackets_cycle_groups() {
-        for platform in [Platform::Mac, Platform::Other] {
+        let step = |ev: &KeyEvent,
+                    has_selection: &mut bool,
+                    sent: &mut Vec<TerminalKey>,
+                    ran: &mut Vec<Vec<String>>|
+         -> KeyDecision {
             let ctx = KeyContext {
                 focused_id: Some("t1"),
+                focused_has_selection: *has_selection,
                 selection_clear_on_typing: true,
                 ..KeyContext::default()
             };
-            let mut groups: Vec<i32> = Vec::new();
-            let mut sent: Vec<(String, Vec<&'static str>)> = Vec::new();
-
-            for ev in [
-                down(
-                    "[",
-                    "BracketLeft",
-                    Mods {
-                        ctrl: true,
-                        ..Mods::default()
-                    },
-                ),
-                down(
-                    "]",
-                    "BracketRight",
-                    Mods {
-                        ctrl: true,
-                        ..Mods::default()
-                    },
-                ),
-                down(
-                    "{",
-                    "BracketLeft",
-                    Mods {
-                        ctrl: true,
-                        shift: true,
-                        ..Mods::default()
-                    },
-                ),
-                down(
-                    "}",
-                    "BracketRight",
-                    Mods {
-                        ctrl: true,
-                        shift: true,
-                        ..Mods::default()
-                    },
-                ),
-            ] {
-                match decide_key(platform, &ev, &ctx) {
-                    KeyDecision::Chord {
-                        command: Some(WallCommand::CycleGroupFocus(dir)),
-                        ..
-                    } => groups.push(dir.step()),
-                    KeyDecision::TerminalKey { key, .. } => {
-                        sent.push((key.code, key.mods));
+            let dec = decide_key(ev, &ctx);
+            match &dec {
+                KeyDecision::Copy { terminal: Some(id) } => {
+                    ran.push(vec!["wall.copy".into(), id.clone()]);
+                }
+                KeyDecision::TerminalKey {
+                    key,
+                    clear_selection,
+                    ..
+                } => {
+                    sent.push(key.clone());
+                    if *clear_selection {
+                        *has_selection = false;
                     }
-                    other => panic!("unexpected decision: {other:?}"),
                 }
+                _ => {}
             }
+            dec
+        };
 
-            assert_eq!(
-                sent,
-                vec![
-                    ("BracketLeft".to_string(), vec!["Control"]),
-                    ("BracketRight".to_string(), vec!["Control"]),
-                ]
-            );
-            assert_eq!(groups, vec![-1, 1]);
-        }
-    }
+        // Nothing selected: nothing is copied, and ⌘C/Super+C is left unclaimed for the OS.
+        let bare = step(&copy_chord_ev(), &mut has_selection, &mut sent, &mut ran);
+        assert!(ran.is_empty());
+        assert!(sent.is_empty());
+        assert!(!bare.claimed());
 
-    #[test]
-    fn guards_escape_menu_and_close_hold_release_behave_like_wall_keys() {
-        for platform in [Platform::Mac, Platform::Other] {
-            // Escape with no focused terminal clears a non-empty wall selection, and passes otherwise.
-            let esc = down("Escape", "Escape", Mods::default());
-            let empty_ctx = KeyContext::default();
-            assert!(!decide_key(platform, &esc, &empty_ctx).claimed());
+        // A selection: the chord copies it, claims the key, keeps the selection, and sends nothing.
+        has_selection = true;
+        let n = sent.len();
+        let chord = step(&copy_chord_ev(), &mut has_selection, &mut sent, &mut ran);
+        assert_eq!(ran, vec![vec!["wall.copy".to_string(), "t1".to_string()]]);
+        assert_eq!(sent.len(), n);
+        assert!(chord.claimed());
+        assert!(has_selection);
 
-            let sel_ctx = KeyContext {
-                has_wall_selection: true,
-                ..KeyContext::default()
-            };
-            assert_eq!(
-                decide_key(platform, &esc, &sel_ctx),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.select", "none"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-
-            // ContextMenu and Shift+F10 open the menu; while menu_open is true, keys pass.
-            let menu_ev = down("ContextMenu", "ContextMenu", Mods::default());
-            let shift_f10 = down(
-                "F10",
-                "F10",
-                Mods {
-                    shift: true,
-                    ..Mods::default()
-                },
-            );
-            assert_eq!(
-                decide_key(platform, &menu_ev, &empty_ctx),
-                KeyDecision::Chord {
-                    command: Some(WallCommand::OpenMenu),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(platform, &shift_f10, &empty_ctx),
-                KeyDecision::Chord {
-                    command: Some(WallCommand::OpenMenu),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            let menu_open_ctx = KeyContext {
-                menu_open: true,
-                ..KeyContext::default()
-            };
-            assert!(!decide_key(platform, &menu_ev, &menu_open_ctx).claimed());
-
-            // KeyX hold-to-close ignores key repeat, and releasing KeyX or dropping the chord releases hold.
-            let focused_ctx = KeyContext {
-                focused_id: Some("t1"),
-                ..KeyContext::default()
-            };
-            let hold_x = chord_key(platform, "KeyX", false);
-            assert_eq!(
-                decide_key(platform, &hold_x, &focused_ctx),
-                KeyDecision::Chord {
-                    command: Some(WallCommand::HoldClose("t1".into())),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            let mut repeat_x = hold_x.clone();
-            repeat_x.repeat = true;
-            assert_eq!(
-                decide_key(platform, &repeat_x, &focused_ctx),
-                KeyDecision::Chord {
-                    command: None,
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            let mut up_x = hold_x;
-            up_x.pressed = false;
-            let up_dec = decide_key(platform, &up_x, &focused_ctx);
-            assert!(up_dec.claimed());
-            assert!(up_dec.releases_close_hold());
-
-            // Group / ungroup, split / pane move, agent view, snap / grid / panels, and paste chord.
-            assert_eq!(
-                decide_key(platform, &chord_key(platform, "KeyG", false), &empty_ctx),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.group"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(platform, &chord_key(platform, "KeyG", false), &focused_ctx),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.group", "t1"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            let grouped_ctx = KeyContext {
-                focused_id: Some("t1"),
-                focused_group: Some("g-1"),
-                focused_in_split_or_tile: true,
-                has_wall_selection: true,
-                ..KeyContext::default()
-            };
-            assert_eq!(
-                decide_key(platform, &chord_key(platform, "KeyG", false), &grouped_ctx),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.group"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(platform, &chord_key(platform, "KeyG", true), &focused_ctx),
-                KeyDecision::Chord {
-                    command: None,
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(platform, &chord_key(platform, "KeyG", true), &grouped_ctx),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.ungroup", "g-1"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(
-                    platform,
-                    &chord_key(platform, "ArrowLeft", true),
-                    &focused_ctx
-                ),
-                KeyDecision::Chord {
-                    command: None,
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(
-                    platform,
-                    &chord_key(platform, "ArrowLeft", true),
-                    &grouped_ctx
-                ),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.pane.move", "left"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(platform, &chord_key(platform, "KeyA", false), &focused_ctx),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.agent", "t1", "toggle"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-            assert_eq!(
-                decide_key(platform, &chord_key(platform, "Minus", false), &focused_ctx),
-                KeyDecision::Chord {
-                    command: Some(verb(["wall.hide", "t1"])),
-                    blur_field: false,
-                    release_close_hold: false,
-                }
-            );
-
-            // Paste chord is never sent to the terminal, while Ctrl+V still reaches the program.
-            let paste = match platform {
-                Platform::Mac => down(
-                    "v",
-                    "KeyV",
-                    Mods {
-                        meta: true,
-                        ..Mods::default()
-                    },
-                ),
-                Platform::Other => down(
-                    "V",
-                    "KeyV",
-                    Mods {
-                        ctrl: true,
-                        shift: true,
-                        ..Mods::default()
-                    },
-                ),
-            };
-            assert!(!decide_key(platform, &paste, &focused_ctx).claimed());
-            let ctrl_v = down(
-                "v",
-                "KeyV",
+        // Ctrl+C is SIGINT: reaches the program whether selected or not, and typing drops selection.
+        step(
+            &down(
+                "c",
+                "KeyC",
                 Mods {
                     ctrl: true,
                     ..Mods::default()
                 },
-            );
-            assert!(matches!(
-                decide_key(platform, &ctrl_v, &focused_ctx),
-                KeyDecision::TerminalKey { .. }
-            ));
+            ),
+            &mut has_selection,
+            &mut sent,
+            &mut ran,
+        );
+        let last = sent.last().unwrap();
+        assert_eq!(last.code, "KeyC");
+        assert_eq!(last.key, "c");
+        assert_eq!(last.mods, vec!["Control"]);
+        assert_eq!(ran.len(), 1);
+        assert!(!has_selection);
+    }
+
+    #[test]
+    fn selection_clear_on_typing_off_leaves_selection_and_modifiers_alone_type_nothing() {
+        let mut has_selection = true;
+        let send = |ev: &KeyEvent, clear_on_typing: bool, has_selection: &mut bool| {
+            let ctx = KeyContext {
+                focused_id: Some("t1"),
+                focused_has_selection: *has_selection,
+                selection_clear_on_typing: clear_on_typing,
+                ..KeyContext::default()
+            };
+            if let KeyDecision::TerminalKey {
+                clear_selection, ..
+            } = decide_key(ev, &ctx)
+            {
+                if clear_selection {
+                    *has_selection = false;
+                }
+            }
+        };
+
+        send(
+            &down("a", "KeyA", Mods::default()),
+            false,
+            &mut has_selection,
+        );
+        assert!(has_selection);
+
+        let shift_only = down(
+            "Shift",
+            "ShiftLeft",
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        send(&shift_only, false, &mut has_selection);
+        send(&shift_only, true, &mut has_selection);
+        assert!(has_selection);
+
+        send(
+            &down("a", "KeyA", Mods::default()),
+            true,
+            &mut has_selection,
+        );
+        assert!(!has_selection);
+    }
+
+    #[test]
+    fn unshifted_ctrl_brackets_reach_terminal_while_ctrl_shift_brackets_cycle_groups() {
+        let ctx = KeyContext {
+            focused_id: Some("t1"),
+            selection_clear_on_typing: true,
+            ..KeyContext::default()
+        };
+        let mut groups: Vec<i32> = Vec::new();
+        let mut sent: Vec<(String, Vec<&'static str>)> = Vec::new();
+
+        for ev in [
+            down(
+                "[",
+                "BracketLeft",
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            ),
+            down(
+                "]",
+                "BracketRight",
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            ),
+            down(
+                "{",
+                "BracketLeft",
+                Mods {
+                    ctrl: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            ),
+            down(
+                "}",
+                "BracketRight",
+                Mods {
+                    ctrl: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            ),
+        ] {
+            match decide_key(&ev, &ctx) {
+                KeyDecision::Chord {
+                    command: Some(WallCommand::CycleGroupFocus(dir)),
+                    ..
+                } => groups.push(dir.step()),
+                KeyDecision::TerminalKey { key, .. } => {
+                    sent.push((key.code, key.mods));
+                }
+                other => panic!("unexpected decision: {other:?}"),
+            }
         }
+
+        assert_eq!(
+            sent,
+            vec![
+                ("BracketLeft".to_string(), vec!["Control"]),
+                ("BracketRight".to_string(), vec!["Control"]),
+            ]
+        );
+        assert_eq!(groups, vec![-1, 1]);
+    }
+
+    #[test]
+    fn guards_escape_menu_and_close_hold_release_behave_like_wall_keys() {
+        // Escape with no focused terminal clears a non-empty wall selection, and passes otherwise.
+        let esc = down("Escape", "Escape", Mods::default());
+        let empty_ctx = KeyContext::default();
+        assert!(!decide_key(&esc, &empty_ctx).claimed());
+
+        let sel_ctx = KeyContext {
+            has_wall_selection: true,
+            ..KeyContext::default()
+        };
+        assert_eq!(
+            decide_key(&esc, &sel_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.select", "none"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+
+        // ContextMenu and Shift+F10 open the menu; while menu_open is true, keys pass.
+        let menu_ev = down("ContextMenu", "ContextMenu", Mods::default());
+        let shift_f10 = down(
+            "F10",
+            "F10",
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(
+            decide_key(&menu_ev, &empty_ctx),
+            KeyDecision::Chord {
+                command: Some(WallCommand::OpenMenu),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&shift_f10, &empty_ctx),
+            KeyDecision::Chord {
+                command: Some(WallCommand::OpenMenu),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        let menu_open_ctx = KeyContext {
+            menu_open: true,
+            ..KeyContext::default()
+        };
+        assert!(!decide_key(&menu_ev, &menu_open_ctx).claimed());
+
+        // KeyX hold-to-close ignores key repeat, and releasing KeyX or dropping the chord releases hold.
+        let focused_ctx = KeyContext {
+            focused_id: Some("t1"),
+            ..KeyContext::default()
+        };
+        let hold_x = chord_key("KeyX", false);
+        assert_eq!(
+            decide_key(&hold_x, &focused_ctx),
+            KeyDecision::Chord {
+                command: Some(WallCommand::HoldClose("t1".into())),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        let mut repeat_x = hold_x.clone();
+        repeat_x.repeat = true;
+        assert_eq!(
+            decide_key(&repeat_x, &focused_ctx),
+            KeyDecision::Chord {
+                command: None,
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        let mut up_x = hold_x;
+        up_x.pressed = false;
+        let up_dec = decide_key(&up_x, &focused_ctx);
+        assert!(up_dec.claimed());
+        assert!(up_dec.releases_close_hold());
+
+        // Group / ungroup, split / pane move, agent view, snap / grid / panels, and paste chord.
+        assert_eq!(
+            decide_key(&chord_key("KeyG", false), &empty_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.group"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&chord_key("KeyG", false), &focused_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.group", "t1"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        let grouped_ctx = KeyContext {
+            focused_id: Some("t1"),
+            focused_group: Some("g-1"),
+            focused_in_split_or_tile: true,
+            has_wall_selection: true,
+            ..KeyContext::default()
+        };
+        assert_eq!(
+            decide_key(&chord_key("KeyG", false), &grouped_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.group"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&chord_key("KeyG", true), &focused_ctx),
+            KeyDecision::Chord {
+                command: None,
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&chord_key("KeyG", true), &grouped_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.ungroup", "g-1"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&chord_key("ArrowLeft", true), &focused_ctx),
+            KeyDecision::Chord {
+                command: None,
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&chord_key("ArrowLeft", true), &grouped_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.pane.move", "left"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&chord_key("KeyA", false), &focused_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.agent", "t1", "toggle"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+        assert_eq!(
+            decide_key(&chord_key("Minus", false), &focused_ctx),
+            KeyDecision::Chord {
+                command: Some(verb(["wall.hide", "t1"])),
+                blur_field: false,
+                release_close_hold: false,
+            }
+        );
+
+        // Paste chord is never sent to the terminal, while Ctrl+V still reaches the program.
+        let paste = down(
+            "v",
+            "KeyV",
+            Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        );
+        assert!(!decide_key(&paste, &focused_ctx).claimed());
+        let ctrl_v = down(
+            "v",
+            "KeyV",
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert!(matches!(
+            decide_key(&ctrl_v, &focused_ctx),
+            KeyDecision::TerminalKey { .. }
+        ));
     }
 }

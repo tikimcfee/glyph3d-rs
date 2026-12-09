@@ -158,12 +158,13 @@ pub fn context_policy(event: &ContextEvent) -> ContextDecision {
 }
 
 /// Whether a pointer press is a secondary click: right button anywhere, or
-/// Ctrl+left-click on macOS (`isSecondaryPress` in `wall/contextMenu.js`).
+/// Ctrl+left-click, the Mac's rule on every platform (`isSecondaryPress` in
+/// `wall/contextMenu.js`).
 ///
 /// A secondary press does not dismiss an already-open wall menu on `pointerdown`
 /// so the `contextmenu` event that follows can act as "right-click again".
-pub fn is_secondary_press(button: Button, mods: Mods, platform: Platform) -> bool {
-    button == Button::Right || (platform == Platform::Mac && button == Button::Left && mods.ctrl)
+pub fn is_secondary_press(button: Button, mods: Mods) -> bool {
+    button == Button::Right || (button == Button::Left && mods.ctrl)
 }
 
 /// Maximum columns or rows a terminal can have (`termd` carries dimensions as `u16`).
@@ -1934,16 +1935,15 @@ mod tests {
     }
 
     #[test]
-    fn secondary_press_right_button_or_ctrl_click_on_macos_only() {
+    fn secondary_press_is_right_button_or_ctrl_click() {
         let no_mods = Mods::default();
         let ctrl = Mods {
             ctrl: true,
             ..Mods::default()
         };
-        assert!(is_secondary_press(Button::Right, no_mods, Platform::Other));
-        assert!(is_secondary_press(Button::Left, ctrl, Platform::Mac));
-        assert!(!is_secondary_press(Button::Left, ctrl, Platform::Other));
-        assert!(!is_secondary_press(Button::Left, no_mods, Platform::Mac));
+        assert!(is_secondary_press(Button::Right, no_mods));
+        assert!(is_secondary_press(Button::Left, ctrl));
+        assert!(!is_secondary_press(Button::Left, no_mods));
     }
 
     #[test]
@@ -2616,7 +2616,7 @@ mod tests {
         });
         let cfg = MenuConfig::default();
 
-        // Tile group in fullscreen: exit fullscreen + fullscreen pane, no size row, Linux/Win chord details.
+        // Tile group in fullscreen: exit fullscreen + fullscreen pane, no size row, Linux/Win chord details (Super).
         let raw_term = menu_items(
             &MenuTarget::Terminal {
                 id: "t3".to_owned(),
@@ -2636,7 +2636,7 @@ mod tests {
         else {
             panic!("copy must be Action");
         };
-        assert_eq!(copy_detail.as_deref(), Some("Ctrl+Shift+C"));
+        assert_eq!(copy_detail.as_deref(), Some("Super+C"));
         let MenuItem::Action {
             detail: fs_off_detail,
             verb: fs_off_verb,
@@ -2645,7 +2645,7 @@ mod tests {
         else {
             panic!("fullscreen-off must be Action");
         };
-        assert_eq!(fs_off_detail.as_deref(), Some("Ctrl+Alt+↵"));
+        assert_eq!(fs_off_detail.as_deref(), Some("Super+↵"));
         assert_eq!(fs_off_verb, &strs(["wall.fullscreen", "off"]));
         let MenuItem::Action {
             detail: fs_pane_detail,
@@ -2655,7 +2655,7 @@ mod tests {
         else {
             panic!("fullscreen-pane must be Action");
         };
-        assert_eq!(fs_pane_detail.as_deref(), Some("Ctrl+Alt+Shift+↵"));
+        assert_eq!(fs_pane_detail.as_deref(), Some("Super+Shift+↵"));
         assert_eq!(fs_pane_verb, &strs(["wall.fullscreen.pane", "on", "t3"]));
 
         // Freeform group in fullscreen keeps its size row.

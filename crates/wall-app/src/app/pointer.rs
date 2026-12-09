@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use wall_core::config::CopyOnSelect;
 use wall_core::geom::Point;
-use wall_core::input::{Button, Mods, Platform};
+use wall_core::input::{Button, Mods};
 use wall_core::menu::Verdict;
 use wall_core::pointer::{Buttons, GestureKind, PointerEvent, WheelEvent, DRAG_SLOP_PX};
 use wall_core::router::CommandReply;
@@ -525,7 +525,7 @@ impl App {
             self.buttons &= !bit;
         }
         let ev = self.pointer(Some(b));
-        let secondary = wall_core::menu::is_secondary_press(b, ev.mods, Platform::host());
+        let secondary = wall_core::menu::is_secondary_press(b, ev.mods);
         if b == Button::Left && !secondary {
             if pressed {
                 if let Some(tid) = self.hit_scrollback_pill(ev.x, ev.y).map(str::to_owned) {

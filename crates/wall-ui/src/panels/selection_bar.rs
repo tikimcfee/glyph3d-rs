@@ -39,7 +39,7 @@ pub struct SelectionBarInput {
     pub selection_bounds: Option<egui::Rect>,
     /// True while a lasso drag is actively in flight (the bar waits until release).
     pub lassoing: bool,
-    /// Host platform for formatting the `⌘G` / `Ctrl+Alt+G` tooltip.
+    /// Host platform for formatting the `⌘G` / `Super+G` tooltip.
     pub platform: Platform,
 }
 

@@ -78,7 +78,7 @@ pub struct SidebarInput {
     /// Docked rectangle from [`sidebar_dock_rect`] when `side` is `Left` or `Right`.
     /// When `None` while docked, falls back to the outer `Left`/`Right` viewport edge.
     pub dock_rect: Option<egui::Rect>,
-    /// Platform used to format chord hints in button tooltips (`⌘B` vs `Ctrl+Alt+B`).
+    /// Platform used to format chord hints in button tooltips (`⌘B` vs `Super+B`).
     pub platform: Platform,
     /// Hold duration in milliseconds for the terminal `×` hold-to-close ring (`closeHoldMs`).
     pub close_hold_ms: u64,

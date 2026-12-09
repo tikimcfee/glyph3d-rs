@@ -71,7 +71,7 @@ pub struct TopbarState {
 pub struct TopbarInput<'a> {
     /// Display name of the wall (for example the namespace or wall title).
     pub wall_name: &'a str,
-    /// Platform conventions used to format chord hints (`⌘` vs `Ctrl+Alt`).
+    /// Platform conventions used to format chord hints (`⌘` vs `Super`).
     pub platform: Platform,
     /// When true, the topbar hides completely (`!state.fullscreen` in `wall/main.jsx`).
     pub fullscreen: bool,

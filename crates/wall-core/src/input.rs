@@ -13,8 +13,8 @@ pub struct Mods {
     pub meta: bool,
 }
 
-/// Which conventions apply: the wall's chord is Command on macOS and
-/// Ctrl+Alt elsewhere, and a few gestures differ the same way.
+/// Which platform's names to show: `⌘` on macOS, `Super` elsewhere. The keys
+/// themselves are one set everywhere (`crate::chord`), so no rule reads this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
     Mac,

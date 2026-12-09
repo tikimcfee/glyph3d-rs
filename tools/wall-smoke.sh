@@ -1250,12 +1250,8 @@ else
     record_fail "word/line click, copyOnSelect & mid-paste" "true=('$CLIP_AFTER_TRUE','$PRIM_AFTER_TRUE',mid=$MID_OK) clip='$CLIP_AFTER_CLIP' false=('$CLIP_AFTER_FALSE','$PRIM_AFTER_FALSE',ext=$EXT_OK)"
 fi
 
-# ── 24. Block selection (⌘⌥ / Ctrl+Alt), ⌥-drag move & Shift-drag over DECSET ─
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    BLOCK_MOD="cmd+alt"
-else
-    BLOCK_MOD="ctrl+alt"
-fi
+# ── 24. Block selection (⌘⌥ / Super+Alt), ⌥-drag move & Shift-drag over DECSET ─
+BLOCK_MOD=cmd+alt
 ctl wall.reveal t1 >/dev/null
 wait_settled >/dev/null
 ctl app.type $'clear; printf "LEFT_1111_RIGHT\\nLEFT_2222_RIGHT\\n"\n' >/dev/null

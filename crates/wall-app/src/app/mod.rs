@@ -29,7 +29,6 @@ use wall_core::config::OptionAsAlt;
 use wall_core::geom::Point;
 use wall_core::input::Mods;
 #[cfg(feature = "egui-ui")]
-use wall_core::input::Platform;
 use wall_core::pointer::Buttons;
 #[cfg(feature = "egui-ui")]
 use wall_core::wall::WallFrame as Described;
@@ -615,7 +614,7 @@ impl ApplicationHandler<Wake> for App {
                     .as_ref()
                     .map_or(OptionAsAlt::Auto, |w| w.config().option_as_alt);
                 let mapped = crate::keys::key_event(kev, self.modifiers, opt_alt);
-                !menu_open && chord_bypasses_panel_input(Platform::host(), &mapped)
+                !menu_open && chord_bypasses_panel_input(&mapped)
             }
             _ => false,
         };

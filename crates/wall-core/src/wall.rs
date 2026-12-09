@@ -3881,7 +3881,7 @@ impl WallCore {
 
     fn update_hovered_link(&mut self, mods: Mods, screens: &dyn ScreenLookup) {
         self.last_pointer_mods = mods;
-        let next = if is_link_open_mods(self.platform, mods) {
+        let next = if is_link_open_mods(mods) {
             self.last_pointer_screen
                 .and_then(|pt| self.link_at_screen_point(pt.x, pt.y, screens))
         } else {
@@ -8410,9 +8410,7 @@ impl Wall {
         self.router.context.last_pointer_screen = Some(Point::new(event.x, event.y));
         self.router.context.last_pointer_mods = event.mods;
         self.router.context.model.close_menu();
-        if event.button == Some(Button::Left)
-            && is_link_open_mods(self.router.context.platform, event.mods)
-        {
+        if event.button == Some(Button::Left) && is_link_open_mods(event.mods) {
             if let Some((tid, link)) = self
                 .router
                 .context
@@ -8852,8 +8850,7 @@ impl Wall {
                 selection_clear_on_typing: core.model.config().selection_clear_on_typing,
                 down_terminal: None,
             };
-            let platform = core.platform;
-            core.pressed_keys.decide(platform, event, &ctx)
+            core.pressed_keys.decide(event, &ctx)
         };
 
         if decision.releases_close_hold() {
@@ -8927,13 +8924,10 @@ impl Wall {
                 }
             }
             KeyDecision::Pass { .. } => {
-                // Native paste chord (Cmd+V on macOS, Ctrl+Shift+V elsewhere) asks the host
+                // Native paste chord (`⌘V` on macOS, `Super+V` elsewhere) asks the host
                 // for clipboard text when no UI text field has focus.
                 let core = &mut self.router.context;
-                if event.pressed
-                    && core.field_focus == FieldFocus::None
-                    && is_paste_chord(core.platform, event)
-                {
+                if event.pressed && core.field_focus == FieldFocus::None && is_paste_chord(event) {
                     if let Some(focused) = core.model.focused_id().map(str::to_owned) {
                         if core.model.accepts_terminal_input(&focused) {
                             core.model
