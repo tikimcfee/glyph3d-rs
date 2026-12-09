@@ -521,8 +521,22 @@ fn gate_cargo_test_under_relax(m: &Manifest, jobs: usize) -> bool {
     ok
 }
 
+/// The test count of the latest green cargo-test run in this process (0: none yet), for
+/// `glyph floor --raise`.
+static LAST_GREEN_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The count the latest green cargo-test run in this process reported, if any.
+pub(crate) fn last_green_count() -> Option<u32> {
+    match LAST_GREEN_COUNT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(n),
+    }
+}
+
 /// The floor's verdict on a green run: at least two binaries reporting, and
-/// at least `test_floor` tests run.
+/// at least `test_floor` tests run. The floor is main's: a branch carries it from its last
+/// merge of main and never raises it (two branches raising it was a conflict on every pair of
+/// landings); the landing lead raises it after landing (`glyph floor --raise`).
 fn floor_verdict(m: &Manifest, binaries: usize, total: u32) -> (bool, String) {
     let floor = m.settings.test_floor;
     if binaries < 2 {
@@ -544,14 +558,22 @@ fn floor_verdict(m: &Manifest, binaries: usize, total: u32) -> (bool, String) {
             ),
         );
     }
+    LAST_GREEN_COUNT.store(total, std::sync::atomic::Ordering::Relaxed);
     let mut s =
         format!("PASS  cargo test — {total} tests over {binaries} binaries (floor {floor})\n");
     if total > floor {
-        s.push_str(&format!(
-            "NOTE  the floor is behind: raise test_floor to {total} in build.toml\n"
-        ));
+        s.push_str(&above_floor_note(total, floor));
     }
     (true, s)
+}
+
+/// What a green run above the floor says: the landing lead raises it, the branch doesn't.
+fn above_floor_note(total: u32, floor: u32) -> String {
+    format!(
+        "NOTE  {} over main's floor: leave test_floor alone on a branch; the landing lead\n      \
+         raises it after landing (cargo glyph floor --raise)\n",
+        total - floor
+    )
 }
 
 /// This gate's verdict on the suite as relax ran it (`test --relax`):
@@ -864,6 +886,18 @@ pub(crate) fn run_gate(g: &Gate, m: &Manifest, inner: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A run above the floor tells the branch to leave the floor alone and names who raises
+    /// it; it never asks the branch to edit build.toml (every branch doing so conflicted).
+    #[test]
+    fn above_floor_note_leaves_the_floor_to_the_landing_lead() {
+        let note = super::above_floor_note(1790, 1780);
+        assert!(note.contains("10 over main's floor"), "{note}");
+        assert!(note.contains("leave test_floor alone"), "{note}");
+        assert!(note.contains("glyph floor --raise"), "{note}");
+        assert!(!note.contains("raise test_floor to"), "{note}");
+    }
+
     use super::*;
 
     /// What the zero-warning gates count, over each tool's own output (test

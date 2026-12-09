@@ -49,7 +49,8 @@ people using it except through landing, and that is where the bar is:
   `cargo nextest run --workspace`, `cargo test --workspace --doc`, and a clean tree
   afterwards. The lead runs it once per batch landing, on the integration branch's tip,
   after the batch's one review (`agent run --task <id> --dir <checkout> glyph3d-rs-check`).
-  Live walls relaunch once per landed batch, not per task.
+  After landing, the landing lead runs `cargo glyph floor --raise` once on main and commits
+  the raised `test_floor`. Live walls relaunch once per landed batch, not per task.
 - **What that check can't see**, so it's worth running yourself before you call
   work done: `cargo glyph gate cargo-doc` (rustdoc warnings) and
   `cargo glyph gate cargo-check-no-ui` (the `--no-default-features` builds);
@@ -60,7 +61,8 @@ people using it except through landing, and that is where the bar is:
   live check. Work outside the wall lands on a full `cargo glyph test`. A golden
   baseline changes only on purpose, with a note (`docs/agents/checks.md`, pixel-ab).
 - `build.toml [settings] test_floor` is a ratchet the `cargo-test` gate holds
-  (nextest can't count against it); it goes up by the tests that land.
+  (nextest can't count against it). It is main's: leave it alone on a branch (two branches
+  raising it conflicted on every pair of landings); the landing lead raises it after landing.
 - Targeted runs while iterating: `cargo nextest run -p <crate> <filter>` (debug,
   so debug assertions fire as they will in the landing check).
 - A performance change comes with a before/after number; a worry without one is

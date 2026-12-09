@@ -162,6 +162,8 @@
 # 1778 -> 1779 (+1, 2026-12-09): the gone-draft banner shows on the frame its open file goes.
 # Merged with main's spawn-request tests (1755 -> 1756 there, +1): 1779 + 1 = 1780.
 # 1780 -> 1782 (+2, 2026-12-09): a failed practice read is shown (wall-agents, wall-ui).
+# main's floor: a branch leaves this line alone (friction #149); the landing lead raises it once per
+# landed batch with `cargo glyph floor --raise` (git log has each raise).
 test_floor = 1782
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each

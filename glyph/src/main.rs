@@ -27,6 +27,7 @@
 mod artifacts;
 mod bounded;
 mod build_env;
+mod floor;
 mod gates;
 mod golden;
 mod manifest;
@@ -101,6 +102,12 @@ enum Cmd {
         /// (pixel-ab's `golden_equivalents_merge`) are skipped, and named.
         #[arg(long)]
         inner: bool,
+    },
+    /// The cargo-test floor (main's). `--raise`: run cargo-test and raise the floor to its
+    /// count, never lower; the landing lead runs it once per landed batch, on main.
+    Floor {
+        #[arg(long)]
+        raise: bool,
     },
     /// Check build.toml is internally consistent.
     Validate,
@@ -453,6 +460,7 @@ fn main() -> ExitCode {
                 false
             }
         },
+        Cmd::Floor { raise } => crate::floor::cmd_floor(&m, raise),
         Cmd::Validate => {
             let problems = validate(&m);
             if problems.is_empty() {

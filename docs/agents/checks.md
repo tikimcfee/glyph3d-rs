@@ -214,9 +214,14 @@ be one more thing to forget. Red when a test fails, when a whole test binary
 stops reporting, or when **fewer than `test_floor` tests actually run** — the
 floor lives in `build.toml [settings]`. That floor is a ratchet, not an
 equality: adding tests never reddens it, and when the real count rises above
-it every green run prints a NOTE naming the number to raise it to — so it
-cannot decay into a figure far below reality without saying so. Raise it in
-the same commit that adds the tests. The runner runs the binaries itself, not `cargo test` (2026-10-26): the
+it every green run prints a NOTE saying how far above it the count is — so it
+cannot decay into a figure far below reality without saying so. The floor is
+main's: a branch carries it from its last merge of main, is judged by it, and
+never edits it (when every branch raised it, any two landings conflicted on
+that one line, friction #149, 2026-12-09). The landing lead raises it once per
+landed batch, on main: `cargo glyph floor --raise` runs this gate and writes
+its count, never lower than the floor already there. A branch lowers it only
+on purpose, saying so in its commit. The runner runs the binaries itself, not `cargo test` (2026-10-26): the
 ones `cargo test --release --no-run` names, each from its package's
 directory with `CARGO_MANIFEST_DIR` set as cargo sets it, plus `cargo test
 --doc`, all at once (cargo ran them one after another: 29 s serially, 22 s
