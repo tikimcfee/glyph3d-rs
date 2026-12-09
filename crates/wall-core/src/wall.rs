@@ -328,7 +328,9 @@ pub struct TerminalAppeared {
 }
 
 impl TerminalAppeared {
-    /// A newly spawned terminal arriving in response to [`WallEffect::SpawnTerminal`].
+    /// A terminal newly appeared on the daemon. Answering a [`WallEffect::SpawnTerminal`] or
+    /// [`WallEffect::ReattachTerminal`], chain [`TerminalAppeared::answering`] with its
+    /// `request`; without it the terminal is one nobody here asked for.
     pub fn new(id: impl Into<String>, cols: u32, rows: u32) -> Self {
         Self {
             id: id.into(),
@@ -2897,14 +2899,20 @@ impl WallCore {
 
     fn terminal_appeared(&mut self, info: TerminalAppeared) -> LandedAs {
         let id = info.id;
+        // The request a terminal answers is taken (and so never left waiting) whatever else
+        // holds; an adopted terminal takes none of what was asked for.
+        let answered = info
+            .request
+            .and_then(|request| self.take_pending_spawn(request));
         let pending = if info.adopted {
             self.pending_named_spawns.retain(|(k, _)| k != &id);
             None
+        } else if answered.is_some() {
+            answered
         } else if let Some(pos) = self.pending_named_spawns.iter().position(|(k, _)| k == &id) {
             self.pending_named_spawns.remove(pos).map(|(_, p)| p)
         } else {
-            info.request
-                .and_then(|request| self.take_pending_spawn(request))
+            None
         };
         let track_flow = pending
             .as_ref()
@@ -9424,17 +9432,24 @@ impl Wall {
     }
 
     /// Forget spawn request `request` when the host can't start its terminal (or never got
-    /// to ask), so nothing waits for it.
-    pub fn cancel_pending_spawn(&mut self, request: u64) {
-        let _ = self.router.context.take_pending_spawn(request);
+    /// to ask), so nothing waits for it. `true` when a person had asked for it (worth telling
+    /// them it didn't happen).
+    pub fn cancel_pending_spawn(&mut self, request: u64) -> bool {
+        self.router
+            .context
+            .take_pending_spawn(request)
+            .is_some_and(|p| p.take_focus)
     }
 
     /// Discard pending spawn metadata keyed by `id` (used when an async named attach fails).
-    pub fn cancel_pending_spawn_for(&mut self, id: &str) {
-        self.router
-            .context
-            .pending_named_spawns
-            .retain(|(k, _)| k != id);
+    ///
+    /// `true` when a person had asked for it; `false` for a fleet attach
+    /// ([`Wall::auto_attach_terminal`]) or nothing pending.
+    pub fn cancel_pending_spawn_for(&mut self, id: &str) -> bool {
+        let named = &mut self.router.context.pending_named_spawns;
+        let asked = named.iter().any(|(k, p)| k == id && p.take_focus);
+        named.retain(|(k, _)| k != id);
+        asked
     }
 
     /// Re-key a named pending attach's placement/agent-view metadata onto `fallback_id` when a

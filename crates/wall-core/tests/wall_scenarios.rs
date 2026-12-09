@@ -1097,6 +1097,45 @@ fn spawn_answers_match_their_request_not_the_order_terminals_arrive() {
         (later_at.x + 500.0).abs() < 1e-3,
         "the later spawn lands at its own point, not the unanswered one's: {later_at:?}"
     );
+    assert_eq!(h.wall.focused_id(), Some("t-later"));
+
+    // A request is answered once: a second answer with its number takes nothing.
+    h.screens.insert("t-twice".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t-twice", 80, 24).answering(later));
+    let twice_at = h.wall.model().terminal("t-twice").expect("twice").position;
+    assert!((twice_at.x + 500.0).abs() > 1.0, "{twice_at:?}");
+    assert_eq!(h.wall.focused_id(), Some("t-later"));
+
+    // Cancelling one request leaves another in flight intact, and a late answer to the
+    // cancelled one takes nothing.
+    let _ = h.wall.run("wall.spawn 1200 400");
+    let cancelled = spawn_request(&h.wall.drain_effects());
+    let _ = h.wall.run("wall.spawn -900 400");
+    let kept = spawn_request(&h.wall.drain_effects());
+    assert!(
+        h.wall.cancel_pending_spawn(cancelled),
+        "a person asked for it"
+    );
+    assert!(!h.wall.cancel_pending_spawn(cancelled), "and it's gone now");
+    h.screens.insert("t-late".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t-late", 80, 24).answering(cancelled));
+    let late_at = h.wall.model().terminal("t-late").expect("late").position;
+    assert!((late_at.x - 1200.0).abs() > 1.0, "{late_at:?}");
+    assert_eq!(h.wall.focused_id(), Some("t-later"));
+    h.screens.insert("t-kept".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t-kept", 80, 24).answering(kept));
+    let kept_at = h.wall.model().terminal("t-kept").expect("kept").position;
+    assert!((kept_at.x + 900.0).abs() < 1e-3, "{kept_at:?}");
+
+    // A cancelled attach says whether a person asked for it: a fleet attach, no.
+    let fleet = "peer-b/agents/agent-fleet";
+    h.wall.auto_attach_terminal(fleet);
+    assert!(!h.wall.cancel_pending_spawn_for(fleet));
+    let _ = h.wall.run("terminal.attach peer-b/agents/agent-mine");
+    assert!(h.wall.cancel_pending_spawn_for("peer-b/agents/agent-mine"));
 }
 
 /// A terminal nobody at the wall asked for (another client's, a remote agent the fleet
@@ -9755,7 +9794,7 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
     assert!(!reply.is_err(), "{}", reply.text);
     let _ = h.wall.drain_effects();
 
-    // Concurrently request a plain local spawn (`pending_spawns` FIFO), and deliver it FIRST.
+    // Concurrently request a plain local spawn (`pending_spawns`), and deliver it FIRST.
     let spawn_reply = h.wall.run("terminal.spawn");
     assert!(!spawn_reply.is_err(), "{}", spawn_reply.text);
     let local = spawn_request(&h.wall.drain_effects());
@@ -9778,7 +9817,7 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
         "remote panel must still receive its own pending agent-view metadata"
     );
 
-    // Cancelling a second named pending attach must NOT pop an unrelated local spawn from FIFO.
+    // Cancelling a second named pending attach must NOT drop an unrelated local spawn.
     let _ = h.wall.run("terminal.attach host-b/rs-wall/missing");
     let _ = h.wall.run("wall.spawn 300 400");
     let at = spawn_request(&h.wall.drain_effects());

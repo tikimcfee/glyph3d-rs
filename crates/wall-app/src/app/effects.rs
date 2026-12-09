@@ -124,22 +124,23 @@ impl App {
             }
             other => {
                 let Terminals::Live(sessions) = terms else {
-                    // No terminals to ask yet (still connecting, or the fixed test pattern):
-                    // forget the request so nothing waits for it, and say so.
-                    let dropped = match &other {
+                    // No terminals to ask (still connecting, or the fixed test pattern): forget
+                    // the request so nothing waits for it, and tell the person who asked.
+                    let asked = match &other {
                         WallEffect::SpawnTerminal { request, .. }
                         | WallEffect::ReattachTerminal { request, .. } => {
-                            wall.cancel_pending_spawn(*request);
-                            true
+                            wall.cancel_pending_spawn(*request)
                         }
-                        WallEffect::AttachTerminal { id, .. } => {
-                            wall.cancel_pending_spawn_for(id);
-                            true
-                        }
+                        WallEffect::AttachTerminal { id, .. } => wall.cancel_pending_spawn_for(id),
                         _ => false,
                     };
-                    if dropped {
-                        wall.notify("terminals aren't connected yet: try again in a moment");
+                    if asked {
+                        wall.notify(match terms {
+                            Terminals::Connecting => {
+                                "terminals aren't connected yet: try again in a moment"
+                            }
+                            _ => "the test pattern has no terminals to start",
+                        });
                     }
                     return;
                 };
