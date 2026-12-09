@@ -5,20 +5,39 @@
 //! worker thread; backpressure propagates naturally to `termd-client`'s socket reader and
 //! `g3d-termd`'s per-subscription queue.
 
-use crate::session::CachedLease;
 use glyph_vt::Theme;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use termd_client::Event;
 
+/// Out-of-band control directives processed exclusively by `session_worker_loop` so the worker
+/// stays the single writer of `TerminalView` and ownership recovery state.
+#[derive(Clone, Debug)]
+pub(crate) enum WorkerControl {
+    /// Visibility change from per-panel `wall.hide`/`wall.show` or connection-wide window
+    /// occlude/unocclude. When `awaiting_unsuspend` is true, pre-hide state is stale and must not
+    /// trigger recall, durable reclaim, or resize until a post-unsuspend `EVENT state` with
+    /// `you.suspended == false` arrives.
+    Visibility {
+        panel_visible: bool,
+        window_suspended: bool,
+        awaiting_unsuspend: bool,
+    },
+    /// Explicit `release` initiated or answered (ok or wire error — reset point 3).
+    ClearOwnershipOnRelease,
+    /// `take(recall)` refused (`no_lease`, `owned`, `read_only`, `bad_request`, `unsupported` —
+    /// reset point 5).
+    RecallRefused,
+    /// `take(if_vacant)` durable wake reclaim refused.
+    DurableReclaimRefused,
+}
+
 struct QueueState {
     items: VecDeque<Event>,
     queued_bytes: usize,
     pending_theme: Option<Theme>,
-    pending_visible: Option<bool>,
-    pending_repaint_refused: bool,
-    pending_recall: Option<Option<CachedLease>>,
+    controls: VecDeque<WorkerControl>,
     closed: bool,
 }
 
@@ -36,9 +55,7 @@ impl SessionInbox {
                 items: VecDeque::with_capacity(64),
                 queued_bytes: 0,
                 pending_theme: None,
-                pending_visible: None,
-                pending_repaint_refused: false,
-                pending_recall: None,
+                controls: VecDeque::new(),
                 closed: false,
             }),
             not_empty: Condvar::new(),
@@ -52,7 +69,6 @@ impl SessionInbox {
     pub(crate) fn push(&self, event: Event) -> bool {
         let weight = event_byte_weight(&event);
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        // Always admit the first item when empty so a single large REPAINT (> max_bytes) never deadlocks.
         while !guard.closed
             && !guard.items.is_empty()
             && guard.queued_bytes + weight > self.max_bytes
@@ -68,12 +84,8 @@ impl SessionInbox {
         true
     }
 
-    /// Pushes `event` without waiting for room, past `max_bytes` if need be. Returns `false` if
-    /// the session was closed. For the hub's replay of frames stashed before the inbox was
-    /// installed: that runs under the routing lock and before the session thread reads, so a
-    /// blocking push there waits for a reader that cannot start and holds up every terminal's
-    /// routing (a flooding terminal's stash once hung the hub this way). The stash only grows
-    /// between a subscribe's reply and its registration, so admitting it whole is bounded.
+    /// Pushes `event` without waiting for room, past `max_bytes` if need be (for stashed early
+    /// frames replayed under the routing lock before the worker thread starts).
     pub(crate) fn push_unbounded(&self, event: Event) -> bool {
         let weight = event_byte_weight(&event);
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
@@ -111,13 +123,10 @@ impl SessionInbox {
         !guard.closed
             || !guard.items.is_empty()
             || guard.pending_theme.is_some()
-            || guard.pending_visible.is_some()
-            || guard.pending_repaint_refused
-            || guard.pending_recall.is_some()
+            || !guard.controls.is_empty()
     }
 
-    /// Queues a live [`Theme`] update for the session worker thread (replacing any older pending
-    /// update) and wakes it immediately without blocking the caller.
+    /// Queues a live [`Theme`] update for the session worker thread.
     pub(crate) fn set_theme(&self, theme: Theme) {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
         if guard.closed {
@@ -133,33 +142,20 @@ impl SessionInbox {
         guard.pending_theme.take()
     }
 
-    /// Queues a panel visibility transition (`panel_shown` / `panel_hidden`) for the session
-    /// worker thread and wakes it immediately without blocking the caller.
-    pub(crate) fn set_visible(&self, visible: bool) {
+    /// Queues a [`WorkerControl`] directive for `session_worker_loop` and wakes it immediately.
+    pub(crate) fn push_control(&self, ctrl: WorkerControl) {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
         if guard.closed {
             return;
         }
-        guard.pending_visible = Some(visible);
+        guard.controls.push_back(ctrl);
         self.not_empty.notify_one();
     }
 
-    /// Takes the latest pending panel visibility update queued by the host, if any.
-    pub(crate) fn take_visible(&self) -> Option<bool> {
+    /// Drains all queued [`WorkerControl`] directives in FIFO order.
+    pub(crate) fn drain_controls(&self, out: &mut Vec<WorkerControl>) {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        guard.pending_visible.take()
-    }
-
-    /// Signals the worker thread that an async `repaint` request was refused by the peer (with a
-    /// non-disconnect error), so once queued wire events drain it decides against its authoritative
-    /// `conn_state` and `skipped_while_hidden` whether to request a resubscribe.
-    pub(crate) fn note_repaint_refused(&self) {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        if guard.closed {
-            return;
-        }
-        guard.pending_repaint_refused = true;
-        self.not_empty.notify_one();
+        out.extend(guard.controls.drain(..));
     }
 
     /// Returns `true` while unread wire events remain queued in `items`.
@@ -172,46 +168,13 @@ impl SessionInbox {
             .is_empty()
     }
 
-    /// Consumes a pending refused-repaint signal once `items` is empty, ensuring any wire events
-    /// queued before the error reply (such as `EVENT link reconnecting` or a fresh `REPAINT`) are
-    /// applied to `conn_state` / `skipped_while_hidden` first.
-    pub(crate) fn take_repaint_refused_if_drained(&self) -> bool {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        if guard.items.is_empty() {
-            std::mem::take(&mut guard.pending_repaint_refused)
-        } else {
-            false
-        }
-    }
-
-    /// Arms (`Some(lease)`) or cancels (`None`) a same-generation transient lease recall to be
-    /// evaluated atomically by the session worker thread against its authoritative `visible`,
-    /// `conn_state`, and `pending_live` state.
-    pub(crate) fn set_pending_recall(&self, lease: Option<CachedLease>) {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        if guard.closed {
-            return;
-        }
-        guard.pending_recall = Some(lease);
-        self.not_empty.notify_one();
-    }
-
-    /// Takes the latest pending lease recall directive queued for the worker thread, if any.
-    pub(crate) fn take_pending_recall(&self) -> Option<Option<CachedLease>> {
-        let mut guard = self.state.lock().expect("inbox mutex poisoned");
-        guard.pending_recall.take()
-    }
-
-    /// Waits for at least one event, theme update, visibility change, recall directive, or
-    /// repaint-failure signal to arrive, `deadline` (when `Some`) to pass, or closure. Returns
-    /// `false` when closed and empty.
+    /// Waits for at least one event, theme update, or control directive to arrive, `deadline`
+    /// (when `Some`) to pass, or closure. Returns `false` when closed and empty.
     pub(crate) fn wait_for_activity(&self, deadline: Option<Instant>) -> bool {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
         while guard.items.is_empty()
             && guard.pending_theme.is_none()
-            && guard.pending_visible.is_none()
-            && !guard.pending_repaint_refused
-            && guard.pending_recall.is_none()
+            && guard.controls.is_empty()
             && !guard.closed
         {
             match deadline {
@@ -234,9 +197,7 @@ impl SessionInbox {
                         return !guard.closed
                             || !guard.items.is_empty()
                             || guard.pending_theme.is_some()
-                            || guard.pending_visible.is_some()
-                            || guard.pending_repaint_refused
-                            || guard.pending_recall.is_some();
+                            || !guard.controls.is_empty();
                     }
                 }
             }
@@ -244,9 +205,7 @@ impl SessionInbox {
         !guard.closed
             || !guard.items.is_empty()
             || guard.pending_theme.is_some()
-            || guard.pending_visible.is_some()
-            || guard.pending_repaint_refused
-            || guard.pending_recall.is_some()
+            || !guard.controls.is_empty()
     }
 
     /// Marks the inbox closed and wakes both producer and consumer threads immediately.
@@ -263,6 +222,7 @@ fn event_byte_weight(event: &Event) -> usize {
         Event::Output { bytes, .. } | Event::Repaint { bytes, .. } => bytes.len().max(64),
         Event::Title { title, .. } => 64 + title.len(),
         Event::Pwd { pwd, .. } => 64 + pwd.len(),
+        Event::State { .. } => 256,
         _ => 64,
     }
 }

@@ -21,9 +21,9 @@ use wall_render::style::WallStyle;
 #[cfg(target_os = "linux")]
 use super::clipboard::LinuxPrimaryClipboard;
 use super::{
-    epoch_now_ms, frame::RenderIds, is_local_agent_panel_id, map_panel_owner, map_panel_role,
-    map_panel_writer, panel_pad, preserved_live_ids, restored_local_exited_appeared,
-    restored_remote_failure_state, App, Gfx, Terminals, Wake, WORLD_CELL_HEIGHT,
+    epoch_now_ms, frame::RenderIds, is_local_agent_panel_id, panel_pad, preserved_live_ids,
+    restored_local_exited_appeared, restored_remote_failure_state, App, Gfx, Terminals, Wake,
+    WORLD_CELL_HEIGHT,
 };
 
 /// A daemon answers on the wall's namespace again (one the passive watcher found, or the
@@ -69,11 +69,11 @@ pub(super) fn adopt_returned_termd(
                     appeared = appeared.with_conn_state(state.clone());
                 }
                 if let Some(role) = sessions.role(id) {
-                    appeared = appeared.with_role(map_panel_role(role));
+                    appeared = appeared.with_role(role);
                 }
                 appeared = appeared
-                    .with_owner(sessions.owner(id).map(map_panel_owner))
-                    .with_last_writer(sessions.last_writer(id).map(map_panel_writer));
+                    .with_owner(sessions.owner(id).cloned())
+                    .with_last_writer(sessions.last_writer(id).cloned());
                 wall.terminal_appeared(appeared);
             }
             Err(e) => {
@@ -500,31 +500,31 @@ impl App {
 
     /// Lazily runs `agent bus status --json` once on a background thread when the wall first needs
     /// a remote terminal (boot restore or `AttachTerminal`), keeping idle walls at zero `agent`
-    /// invocations while still discovering custom `<rmuxai data dir>/bus/mux.sock` paths.
-    pub(super) fn ensure_mux_discovered(&mut self) {
-        if self.mux_discovery_started || self.exit_after.is_some() {
+    /// invocations while still discovering custom `<rmuxai data dir>/bus/stream.sock` paths.
+    pub(super) fn ensure_stream_discovered(&mut self) {
+        if self.stream_discovery_started || self.exit_after.is_some() {
             return;
         }
-        self.mux_discovery_started = true;
+        self.stream_discovery_started = true;
         let Some(prog) = self.agent_program.clone() else {
             return;
         };
-        if term_session::default_mux_socket_path(Some(&prog)).is_some_and(|p| p.exists()) {
+        if term_session::default_stream_socket_path(Some(&prog)).is_some_and(|p| p.exists()) {
             return;
         }
         let proxy = self.proxy.clone();
         let gate = self.wakes.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
-            .name("wall-mux-discover".into())
+            .name("wall-stream-discover".into())
             .spawn(move || {
-                let path = term_session::discover_mux_socket(Some(&prog));
+                let path = term_session::discover_stream_socket(Some(&prog));
                 let _ = tx.send(path);
                 if !gate.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     let _ = proxy.send_event(crate::wake::Wake);
                 }
             });
-        self.mux_socket_rx = Some(rx);
+        self.stream_socket_rx = Some(rx);
     }
 
     /// Attach `g3d-termd` sessions once the background connect/spawn/list/adopt thread completes.
@@ -538,9 +538,9 @@ impl App {
             Ok(mut ready) => {
                 let welcome = ready.sessions.hub().welcome().clone();
                 if let Some(path) =
-                    term_session::default_mux_socket_path(self.agent_program.as_deref())
+                    term_session::default_stream_socket_path(self.agent_program.as_deref())
                 {
-                    ready.sessions.set_remote_mux_socket(path);
+                    ready.sessions.set_remote_stream_socket(path);
                 }
                 if let Some(wall) = &self.wall {
                     ready
@@ -574,7 +574,7 @@ impl App {
                         appeared = appeared.with_conn_state(state.clone());
                     }
                     if let Some(role) = ready.sessions.role(&id) {
-                        appeared = appeared.with_role(map_panel_role(role));
+                        appeared = appeared.with_role(role);
                     }
                     appeared_list.push(appeared);
                 }
@@ -606,9 +606,10 @@ impl App {
                     ));
                 }
                 // Restore any saved remote `<host>/<ns>/<terminal>` panels non-blockingly through
-                // the single-flight mux bridge. Always include saved remote ids in `live_ids` so
-                // `store.prune` never deletes saved positions, names, or groups while the bridge is
-                // starting, unavailable, or offline; failed restores mount as `Lost` cards.
+                // `rmuxai` `stream.sock` (`1 RTT` pipelined `attach_batch` per `(host, ns)`).
+                // Always include saved remote ids in `live_ids` so `store.prune` never deletes
+                // saved positions, names, or groups while dialing; failed restores mount as `Lost`
+                // (A2 fail loud on `BusStreamUnavailable`) or `Reconnecting(HostOffline)`.
                 let saved_remote_ids: Vec<String> = self
                     .wall
                     .as_ref()
@@ -621,7 +622,7 @@ impl App {
                     })
                     .unwrap_or_default();
                 if !saved_remote_ids.is_empty() {
-                    self.ensure_mux_discovered();
+                    self.ensure_stream_discovered();
                 }
                 for remote_id in &saved_remote_ids {
                     live_ids.push(remote_id.clone());
@@ -638,11 +639,9 @@ impl App {
                                 u32::from(rows),
                             )
                             .with_conn_state(conn_state)
-                            .with_role(map_panel_role(role))
-                            .with_owner(ready.sessions.owner(remote_id).map(map_panel_owner))
-                            .with_last_writer(
-                                ready.sessions.last_writer(remote_id).map(map_panel_writer),
-                            );
+                            .with_role(role)
+                            .with_owner(ready.sessions.owner(remote_id).cloned())
+                            .with_last_writer(ready.sessions.last_writer(remote_id).cloned());
                             if let Some(title) = ready.sessions.default_title_for(remote_id) {
                                 appeared = appeared.with_title(title);
                             }
@@ -946,6 +945,7 @@ mod boot_extra_ns_tests {
                             instance: Some(format!("inst-{ns}")),
                             generation: Some(1),
                             holder: None,
+                            conn: None,
                         };
                         stream
                             .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))

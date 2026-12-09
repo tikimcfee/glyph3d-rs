@@ -20,6 +20,13 @@ pub enum Target {
     NamespaceIn { dir: PathBuf, ns: String },
     /// Explicit Unix socket path (`g3d-termd --socket <path>`).
     Socket(PathBuf),
+    /// Remote `(host, ns)` reached through `rmuxai`'s generic byte stream (`<bus_dir>/stream.sock`)
+    /// via the 1-line JSON `{"op":"dial","host":H,"service":"termd/<ns>"}\n` handshake.
+    BusStream {
+        socket_path: PathBuf,
+        host: String,
+        ns: String,
+    },
 }
 
 impl Target {
@@ -41,7 +48,32 @@ impl Target {
         Target::Socket(path.into())
     }
 
-    /// Validates namespace syntax and resolves the Unix socket path, rejecting paths past
+    /// Targets remote `g3d-termd` namespace `(host, ns)` through `rmuxai`'s `stream.sock`.
+    pub fn bus_stream(
+        socket_path: impl Into<PathBuf>,
+        host: impl Into<String>,
+        ns: impl Into<String>,
+    ) -> Self {
+        Target::BusStream {
+            socket_path: socket_path.into(),
+            host: host.into(),
+            ns: ns.into(),
+        }
+    }
+
+    /// Returns `Some((socket_path, host, ns))` when this target dials through `stream.sock`.
+    pub fn bus_stream_target(&self) -> Option<(&Path, &str, &str)> {
+        match self {
+            Target::BusStream {
+                socket_path,
+                host,
+                ns,
+            } => Some((socket_path.as_path(), host.as_str(), ns.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Validates namespace/host syntax and resolves the Unix socket path, rejecting paths past
     /// [`MAX_SOCKET_PATH_BYTES`].
     pub fn resolve_socket(&self) -> Result<PathBuf, String> {
         let path = match self {
@@ -59,6 +91,18 @@ impl Target {
                 }
                 path.clone()
             }
+            Target::BusStream {
+                socket_path,
+                host,
+                ns,
+            } => {
+                validate_name("host", host)?;
+                validate_name("namespace", ns)?;
+                if socket_path.as_os_str().is_empty() {
+                    return Err("bus stream socket path must not be empty".into());
+                }
+                socket_path.clone()
+            }
         };
         let byte_len = path.as_os_str().len();
         if byte_len > MAX_SOCKET_PATH_BYTES {
@@ -75,7 +119,9 @@ impl Target {
         match self {
             Target::Namespace(ns) => log_path(ns),
             Target::NamespaceIn { dir, ns } => dir.join(format!("termd-{ns}.log")),
-            Target::Socket(path) => PathBuf::from(format!("{}.log", path.display())),
+            Target::Socket(path) | Target::BusStream { socket_path: path, .. } => {
+                PathBuf::from(format!("{}.log", path.display()))
+            }
         }
     }
 
@@ -91,12 +137,13 @@ impl Target {
                     "--daemon".into(),
                 ]
             }
+            Target::BusStream { .. } => Vec::new(),
         }
     }
 
     pub(crate) fn explicit_termd_dir(&self) -> Option<&Path> {
         match self {
-            Target::Namespace(_) => None,
+            Target::Namespace(_) | Target::BusStream { .. } => None,
             Target::NamespaceIn { dir, .. } => Some(dir.as_path()),
             Target::Socket(path) => path
                 .parent()
@@ -125,31 +172,6 @@ pub fn validate_name(what: &str, name: &str) -> Result<(), String> {
             "{what} {name:?} must be 1 to 64 bytes of [A-Za-z0-9._-]"
         ))
     }
-}
-
-/// Validates a mux subscription identifier (`<host>/<ns>/<terminal>`, `<name>@<host>`, or a plain
-/// terminal identifier) when the server advertises the `"mux"` feature.
-pub fn validate_mux_id(id: &str) -> Result<(), String> {
-    if let Some((name, host)) = id.split_once('@') {
-        validate_name("agent name", name)?;
-        validate_name("host", host)?;
-        return Ok(());
-    }
-    if id.contains('/') {
-        let mut parts = id.split('/');
-        let (Some(host), Some(ns), Some(term), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(format!(
-                "mux terminal id {id:?} must be <host>/<ns>/<terminal> or <name>@<host>"
-            ));
-        };
-        validate_name("host", host)?;
-        validate_name("namespace", ns)?;
-        validate_name("terminal id", term)?;
-        return Ok(());
-    }
-    validate_name("terminal id", id)
 }
 
 /// Current effective/real user ID from the OS.
@@ -494,14 +516,15 @@ mod tests {
         assert!(validate_name("namespace", "bad/slash").is_err());
         assert!(validate_name("namespace", &"a".repeat(65)).is_err());
 
-        assert!(validate_mux_id("peer-a/rs-wall/t1").is_ok());
-        assert!(validate_mux_id("worker@peer-a").is_ok());
-        assert!(validate_mux_id("t1").is_ok());
-        assert!(validate_mux_id("peer-a/rs-wall").is_err());
-        assert!(validate_mux_id("peer-a/rs-wall/t1/extra").is_err());
-        assert!(validate_mux_id("@peer-a").is_err());
-        assert!(validate_mux_id("worker@").is_err());
-        assert!(validate_mux_id("").is_err());
+        assert!(Target::bus_stream("/tmp/b/stream.sock", "peer-a", "agents")
+            .resolve_socket()
+            .is_ok());
+        assert!(Target::bus_stream("/tmp/b/stream.sock", "bad/host", "agents")
+            .resolve_socket()
+            .is_err());
+        assert!(Target::bus_stream("/tmp/b/stream.sock", "peer-a", "bad/ns")
+            .resolve_socket()
+            .is_err());
 
         let long_path = PathBuf::from(format!("/tmp/{}.sock", "x".repeat(100)));
         assert!(Target::socket(long_path).resolve_socket().is_err());

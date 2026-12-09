@@ -187,33 +187,6 @@ impl Gfx {
     }
 }
 
-/// Maps a `term-session` subscription [`term_session::Role`] onto `wall-core`'s transport-free
-/// [`wall_core::conn::Role`].
-pub(super) const fn map_panel_role(role: term_session::Role) -> wall_core::conn::Role {
-    match role {
-        term_session::Role::Own => wall_core::conn::Role::Own,
-        term_session::Role::Attach => wall_core::conn::Role::Attach,
-        term_session::Role::Watch => wall_core::conn::Role::Watch,
-    }
-}
-
-/// Maps a `term-session` [`term_session::OwnerInfo`] onto `wall-core`'s [`wall_core::conn::OwnerInfo`].
-pub(super) fn map_panel_owner(owner: &term_session::OwnerInfo) -> wall_core::conn::OwnerInfo {
-    wall_core::conn::OwnerInfo {
-        conn: owner.conn,
-        client: owner.client.clone(),
-        transient: owner.transient,
-    }
-}
-
-/// Maps a `term-session` [`term_session::WriterInfo`] onto `wall-core`'s [`wall_core::conn::WriterInfo`].
-pub(super) fn map_panel_writer(writer: &term_session::WriterInfo) -> wall_core::conn::WriterInfo {
-    wall_core::conn::WriterInfo {
-        conn: writer.conn,
-        client: writer.client.clone(),
-    }
-}
-
 /// Returns `true` if `id` is a local `agents` extra-namespace panel id (`gx-<name>` or
 /// `agents/agent-<name>` for unclean or >61-char names).
 pub(super) fn is_local_agent_panel_id(id: &str) -> bool {
@@ -269,8 +242,8 @@ pub(super) fn preserved_live_ids(
     out
 }
 
-/// Optional unlinked-host SSH fallback remembered while an async remote mux attach is waiting for
-/// the bus `mux.sock` connection to come up or complete its subscribe RPC.
+/// Optional unlinked-host SSH fallback remembered while an async remote attach is waiting for
+/// bus `stream.sock` dial/subscribe completion.
 #[derive(Clone, Debug)]
 pub(super) struct PendingRemoteFallback {
     pub unlinked_fallback_argv: Option<Vec<String>>,
@@ -281,9 +254,13 @@ pub(super) struct PendingRemoteFallback {
 /// Maps a boot-restored remote attach failure into the non-live card state kept at the panel's
 /// saved canvas position so `store.prune` never deletes saved layout metadata.
 ///
-/// Missing/stopped `agent bus run` (`BridgeUnavailable`) is a link state
-/// (`Reconnecting(BusDropped)`), never a fatal error — `Sessions`'s passive `SocketWatcher`
-/// auto-attaches the panel as soon as `mux.sock` reappears.
+/// - `BusStreamUnavailable` (A2): fail loud (`Lost(BusStreamUnavailable)`), never silent endless
+///   `Reconnecting`.
+/// - `HostOffline`: transient link state (`Reconnecting(HostOffline)`); `BusLinkWatcher`
+///   auto-dials when `HostLink(up: true)` arrives.
+/// - `Timeout`: `Lost(Timeout)` with manual Retry only (zero auto-redial).
+/// - `NoTerminal { ended }`: exact `Ended` timestamp/exit when `g3d-termd` 1.10 returned
+///   `EndedInfo`, else approximate `Ended`.
 pub(super) fn restored_remote_failure_state(
     remote_id: &str,
     err: &term_session::RemoteAttachError,
@@ -291,14 +268,46 @@ pub(super) fn restored_remote_failure_state(
 ) -> wall_core::conn::PanelConnState {
     let host = wall_core::conn::remote_terminal_host(remote_id).map(str::to_owned);
     match err {
-        term_session::RemoteAttachError::NoTerminal(_) => wall_core::conn::PanelConnState::Ended {
-            exit: None,
-            ended_at_ms: Some(now_ms),
-            ended_at_approx: true,
-            dismissible: true,
+        term_session::RemoteAttachError::NoTerminal { ended, .. } => match ended {
+            Some(info) => wall_core::conn::PanelConnState::Ended {
+                exit: info
+                    .exit
+                    .as_ref()
+                    .map(|e| wall_core::conn::PanelExitInfo {
+                        code: e.code,
+                        signal: e.signal.clone(),
+                    }),
+                ended_at_ms: Some(info.at_ms),
+                ended_at_approx: false,
+                dismissible: true,
+            },
+            None => wall_core::conn::PanelConnState::Ended {
+                exit: None,
+                ended_at_ms: Some(now_ms),
+                ended_at_approx: true,
+                dismissible: true,
+            },
         },
         term_session::RemoteAttachError::NoHost(_) => wall_core::conn::PanelConnState::Lost {
             reason: wall_core::conn::LostReason::HostUnreachable,
+            host,
+            detail: err.to_string(),
+        },
+        term_session::RemoteAttachError::HostOffline(_) => {
+            wall_core::conn::PanelConnState::Reconnecting {
+                reason: wall_core::conn::ReconnectReason::HostOffline,
+                host,
+            }
+        }
+        term_session::RemoteAttachError::BusStreamUnavailable(_) => {
+            wall_core::conn::PanelConnState::Lost {
+                reason: wall_core::conn::LostReason::BusStreamUnavailable,
+                host,
+                detail: err.to_string(),
+            }
+        }
+        term_session::RemoteAttachError::Timeout(_) => wall_core::conn::PanelConnState::Lost {
+            reason: wall_core::conn::LostReason::Timeout,
             host,
             detail: err.to_string(),
         },
@@ -307,12 +316,6 @@ pub(super) fn restored_remote_failure_state(
             host,
             detail: err.to_string(),
         },
-        term_session::RemoteAttachError::BridgeUnavailable(_) => {
-            wall_core::conn::PanelConnState::Reconnecting {
-                reason: wall_core::conn::ReconnectReason::BusDropped,
-                host,
-            }
-        }
         term_session::RemoteAttachError::TooMany(_)
         | term_session::RemoteAttachError::BadRequest(_)
         | term_session::RemoteAttachError::Other(_) => wall_core::conn::PanelConnState::Lost {
@@ -337,14 +340,14 @@ struct App {
     wall: Option<Wall>,
     terms: Option<Terminals>,
     /// Resolved `agent` CLI program from `WallAgentsOptions`, used to discover `agent bus run`'s
-    /// mux socket path (`<rmuxai data dir>/bus/mux.sock`).
+    /// stream socket path (`<rmuxai data dir>/bus/stream.sock`).
     agent_program: Option<PathBuf>,
-    /// One-shot background `agent bus status --json` discovery result for the mux socket path
+    /// One-shot background `agent bus status --json` discovery result for the stream socket path
     /// (started lazily on first remote attach/restore so an idle wall spawns zero `agent` commands).
-    mux_socket_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
-    mux_discovery_started: bool,
+    stream_socket_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    stream_discovery_started: bool,
     /// Unlinked-host fallback args awaiting completion of non-blocking `AttachTerminal` requests
-    /// while `mux.sock` dials or subscribes off-thread.
+    /// while `stream.sock` dials or subscribes off-thread.
     pending_remote_attaches: HashMap<String, PendingRemoteFallback>,
     /// Tracks fleet host reachability transitions so a host returning `Alive` (or the fleet
     /// leaving stale) nudges `Sessions::probe_with_reason(Some("alive"))`.
@@ -1063,8 +1066,8 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         wall: None,
         terms: None,
         agent_program: None,
-        mux_socket_rx: None,
-        mux_discovery_started: false,
+        stream_socket_rx: None,
+        stream_discovery_started: false,
         pending_remote_attaches: HashMap::new(),
         fleet_sync: pump::FleetHostSync::default(),
         agents: None,

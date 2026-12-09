@@ -4321,6 +4321,7 @@ dependencies = [
  "glyph-vt",
  "libc",
  "log",
+ "serde",
  "serde_json",
  "term-cells",
  "termd-client",
@@ -4340,6 +4341,7 @@ dependencies = [
 name = "termd-client"
 version = "0.1.0"
 dependencies = [
+ "g3d-wire 0.1.0 (git+https://github.com/tikimcfee/g3d-termd?rev=e09c492fae82c517974ac4b19c28e8ac31234ccd)",
  "glyph-vt",
  "serde",
  "serde_json",

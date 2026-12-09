@@ -19,7 +19,7 @@ use glyph_vt::{Theme, Vt};
 use term_cells::{attrs, Cell, MouseFormat, MouseTracking, Screen};
 use termd_client::{
     find_termd, Capture, CaptureFormat, Colors, ConnectOptions, Create, Event, Key, Role,
-    Subscribe, Target, Termd, MAX_SOCKET_PATH_BYTES,
+    Subscribe, SubscribeExt, Target, Termd, MAX_SOCKET_PATH_BYTES,
 };
 
 const FORBIDDEN_NAMESPACES: [&str; 4] = ["wall", "agents", "default", "rs-wall"];
@@ -370,7 +370,7 @@ impl<'a> LiveSession<'a> {
                     self.last_seq = self.last_seq.max(seq);
                     self.exited = true;
                 }
-                Event::Closed { handle } if handle == self.handle => {
+                Event::Closed { handle, .. } if handle == self.handle => {
                     saw_any = true;
                     self.exited = true;
                 }
@@ -1531,7 +1531,7 @@ fn bench_flood_stream(
                     last_fill = Instant::now();
                 }
             }
-            Ok(Event::Exit { handle, .. }) | Ok(Event::Closed { handle })
+            Ok(Event::Exit { handle, .. }) | Ok(Event::Closed { handle, .. })
                 if handle == sub.handle =>
             {
                 while let Ok(ev) = client.events().try_recv() {

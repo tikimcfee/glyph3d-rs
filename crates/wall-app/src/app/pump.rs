@@ -7,15 +7,14 @@ use term_cells::Screen;
 use wall_agents::{BusAgentChange, BusHostAlive, DepartedReads};
 use wall_core::bus::AgentsSnapshot;
 use wall_core::status::TermdState;
-use wall_core::wall::{ScreenFillDelta, TerminalAppeared, Wall};
+use wall_core::wall::{ScreenFillDelta, TerminalAppeared, TerminalStateUpdate, Wall};
 
 use term_session::{News, Sessions};
 
 use super::{
     epoch_now_ms,
     lifecycle::{adopt_returned_termd, revive_gone_termd},
-    local_agent_panel_id, map_panel_owner, map_panel_role, map_panel_writer,
-    restored_remote_failure_state, App, PendingRemoteFallback, Terminals,
+    local_agent_panel_id, restored_remote_failure_state, App, PendingRemoteFallback, Terminals,
 };
 
 /// Tracks fleet host reachability, initial/reconnect/host-back seed gates, and early events
@@ -453,12 +452,9 @@ fn apply_remote_attached_items(
     for item in items {
         pending_remote_attaches.remove(&item.id);
         if wall.model().terminal(&item.id).is_some() {
-            wall.terminal_role(&item.id, map_panel_role(item.role));
-            wall.terminal_owner(&item.id, sessions.owner(&item.id).map(map_panel_owner));
-            wall.terminal_writer(
-                &item.id,
-                sessions.last_writer(&item.id).map(map_panel_writer),
-            );
+            wall.terminal_role(&item.id, item.role);
+            wall.terminal_owner(&item.id, sessions.owner(&item.id).cloned());
+            wall.terminal_writer(&item.id, sessions.last_writer(&item.id).cloned());
             wall.terminal_conn_state(&item.id, item.conn_state);
             wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
         } else {
@@ -472,9 +468,9 @@ fn apply_remote_attached_items(
                 TerminalAppeared::new(item.id.clone(), u32::from(item.cols), u32::from(item.rows))
             }
             .with_conn_state(item.conn_state)
-            .with_role(map_panel_role(item.role))
-            .with_owner(sessions.owner(&item.id).map(map_panel_owner))
-            .with_last_writer(sessions.last_writer(&item.id).map(map_panel_writer));
+            .with_role(item.role)
+            .with_owner(sessions.owner(&item.id).cloned())
+            .with_last_writer(sessions.last_writer(&item.id).cloned());
             if let Some(title) = sessions.default_title_for(&item.id) {
                 appeared = appeared.with_title(title);
             }
@@ -496,10 +492,10 @@ fn apply_external_appeared(wall: &mut Wall, sessions: &mut Sessions) -> bool {
                     // Swap in place (e.g. local `gx-*` `[exited]` card resumed/revived)
                     // without disturbing its canvas position or group cell.
                     if let Some(role) = sessions.role(&id) {
-                        wall.terminal_role(&id, map_panel_role(role));
+                        wall.terminal_role(&id, role);
                     }
-                    wall.terminal_owner(&id, sessions.owner(&id).map(map_panel_owner));
-                    wall.terminal_writer(&id, sessions.last_writer(&id).map(map_panel_writer));
+                    wall.terminal_owner(&id, sessions.owner(&id).cloned());
+                    wall.terminal_writer(&id, sessions.last_writer(&id).cloned());
                     if let Some(state) = sessions.conn_state(&id) {
                         wall.terminal_conn_state(&id, state.clone());
                     }
@@ -514,11 +510,11 @@ fn apply_external_appeared(wall: &mut Wall, sessions: &mut Sessions) -> bool {
                         appeared = appeared.with_conn_state(state.clone());
                     }
                     if let Some(role) = sessions.role(&id) {
-                        appeared = appeared.with_role(map_panel_role(role));
+                        appeared = appeared.with_role(role);
                     }
                     appeared = appeared
-                        .with_owner(sessions.owner(&id).map(map_panel_owner))
-                        .with_last_writer(sessions.last_writer(&id).map(map_panel_writer));
+                        .with_owner(sessions.owner(&id).cloned())
+                        .with_last_writer(sessions.last_writer(&id).cloned());
                     wall.terminal_appeared(appeared);
                 }
                 any = true;
@@ -627,15 +623,9 @@ fn apply_fleet_lifecycle_pump(
                     role,
                 }) => {
                     if wall.model().terminal(&remote_id).is_some() {
-                        wall.terminal_role(&remote_id, map_panel_role(role));
-                        wall.terminal_owner(
-                            &remote_id,
-                            sessions.owner(&remote_id).map(map_panel_owner),
-                        );
-                        wall.terminal_writer(
-                            &remote_id,
-                            sessions.last_writer(&remote_id).map(map_panel_writer),
-                        );
+                        wall.terminal_role(&remote_id, role);
+                        wall.terminal_owner(&remote_id, sessions.owner(&remote_id).cloned());
+                        wall.terminal_writer(&remote_id, sessions.last_writer(&remote_id).cloned());
                         wall.terminal_conn_state(&remote_id, conn_state);
                         wall.terminal_resized(&remote_id, u32::from(cols), u32::from(rows));
                     } else {
@@ -653,9 +643,9 @@ fn apply_fleet_lifecycle_pump(
                             )
                         }
                         .with_conn_state(conn_state)
-                        .with_role(map_panel_role(role))
-                        .with_owner(sessions.owner(&remote_id).map(map_panel_owner))
-                        .with_last_writer(sessions.last_writer(&remote_id).map(map_panel_writer));
+                        .with_role(role)
+                        .with_owner(sessions.owner(&remote_id).cloned())
+                        .with_last_writer(sessions.last_writer(&remote_id).cloned());
                         if let Some(title) = sessions.default_title_for(&remote_id) {
                             appeared = appeared.with_title(title);
                         }
@@ -677,16 +667,10 @@ fn apply_fleet_lifecycle_pump(
                 Ok((cols, rows)) => {
                     if wall.model().terminal(&local_id).is_some() {
                         if let Some(role) = sessions.role(&local_id) {
-                            wall.terminal_role(&local_id, map_panel_role(role));
+                            wall.terminal_role(&local_id, role);
                         }
-                        wall.terminal_owner(
-                            &local_id,
-                            sessions.owner(&local_id).map(map_panel_owner),
-                        );
-                        wall.terminal_writer(
-                            &local_id,
-                            sessions.last_writer(&local_id).map(map_panel_writer),
-                        );
+                        wall.terminal_owner(&local_id, sessions.owner(&local_id).cloned());
+                        wall.terminal_writer(&local_id, sessions.last_writer(&local_id).cloned());
                         if let Some(state) = sessions.conn_state(&local_id) {
                             wall.terminal_conn_state(&local_id, state.clone());
                         }
@@ -704,13 +688,11 @@ fn apply_fleet_lifecycle_pump(
                             appeared = appeared.with_conn_state(state.clone());
                         }
                         if let Some(role) = sessions.role(&local_id) {
-                            appeared = appeared.with_role(map_panel_role(role));
+                            appeared = appeared.with_role(role);
                         }
                         appeared = appeared
-                            .with_owner(sessions.owner(&local_id).map(map_panel_owner))
-                            .with_last_writer(
-                                sessions.last_writer(&local_id).map(map_panel_writer),
-                            );
+                            .with_owner(sessions.owner(&local_id).cloned())
+                            .with_last_writer(sessions.last_writer(&local_id).cloned());
                         wall.terminal_appeared(appeared);
                     }
                     out.mutated = true;
@@ -763,6 +745,22 @@ struct SessionNewsOutcome {
     remote_attach_failed: Vec<RemoteAttachFailedItem>,
 }
 
+fn fallback_title_for_id(id: &str) -> Option<String> {
+    if let Some(name) = id.strip_prefix("gx-").filter(|s| !s.is_empty()) {
+        return Some(name.to_owned());
+    }
+    if let Some(name) = id.strip_prefix("agents/agent-").filter(|s| !s.is_empty()) {
+        return Some(name.to_owned());
+    }
+    let (host, ns, terminal) = wall_core::conn::parse_remote_terminal_id(id)?;
+    if ns == "agents" {
+        if let Some(agent_name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty()) {
+            return Some(format!("{agent_name}@{host}"));
+        }
+    }
+    Some(format!("{terminal}@{host}"))
+}
+
 fn apply_session_news<'a>(
     wall: &mut Wall,
     news: Vec<News>,
@@ -808,49 +806,44 @@ fn apply_session_news<'a>(
                     }
                 }
             }
-            News::Resized { id, cols, rows } => {
-                wall.terminal_resized(&id, u32::from(cols), u32::from(rows));
-                out.heard = true;
-                out.ui_heard = true;
-            }
-            News::Title { id, title } => {
-                wall.terminal_title(&id, title);
-                out.heard = true;
-                out.ui_heard = true;
-            }
-            News::Modes { id, modes } => {
-                wall.terminal_modes(&id, modes);
-                out.heard = true;
+            News::State { id, state } => {
+                let fallback_title = state.title.is_empty().then(|| fallback_title_for_id(&id));
+                let title = if state.title.is_empty() {
+                    Some(
+                        fallback_title
+                            .as_ref()
+                            .and_then(|o| o.as_deref())
+                            .unwrap_or(""),
+                    )
+                } else {
+                    Some(state.title.as_str())
+                };
+                let base_modes = screen_for(&id)
+                    .map(|s| s.modes)
+                    .or_else(|| wall.model().terminal(&id).map(|t| t.modes))
+                    .unwrap_or_default();
+                let modes = term_session::merge_wire_modes(base_modes, state.modes);
+                let changed = wall.terminal_state_updated(
+                    &id,
+                    TerminalStateUpdate {
+                        role: state.you.role,
+                        owner: state.owner,
+                        last_writer: state.last_writer,
+                        cols: u32::from(state.cols),
+                        rows: u32::from(state.rows),
+                        title,
+                        modes: Some(modes),
+                    },
+                );
+                if changed {
+                    out.heard = true;
+                    out.ui_heard = true;
+                }
             }
             News::ConnState { id, state } => {
                 if wall.terminal_conn_state(&id, state) {
                     out.heard = true;
                     out.ui_heard = true;
-                }
-            }
-            News::Role {
-                id,
-                role,
-                owner,
-                reason,
-            } => {
-                log::debug!("terminal {id} role -> {role:?} (owner={owner:?}, reason={reason:?})");
-                if wall.terminal_role(&id, map_panel_role(role)) {
-                    out.heard = true;
-                    out.ui_heard = true;
-                }
-            }
-            News::Owner { id, owner } => {
-                log::debug!("terminal {id} owner -> {owner:?}");
-                if wall.terminal_owner(&id, owner.as_ref().map(map_panel_owner)) {
-                    out.heard = true;
-                    out.ui_heard = true;
-                }
-            }
-            News::Writer { id, writer } => {
-                log::debug!("terminal {id} writer -> {writer:?}");
-                if wall.terminal_writer(&id, writer.as_ref().map(map_panel_writer)) {
-                    out.heard = true;
                 }
             }
             News::TakeRefused {
@@ -860,7 +853,7 @@ fn apply_session_news<'a>(
                 owner,
             } => {
                 let reason = if code == term_session::code::OWNED {
-                    wall_core::conn::ResizeRejectReason::Owned(owner.as_ref().map(map_panel_owner))
+                    wall_core::conn::ResizeRejectReason::Owned(owner.clone())
                 } else if code == "not_owner" {
                     wall_core::conn::ResizeRejectReason::NotOwner
                 } else if code == "too_large" {
@@ -1158,11 +1151,11 @@ impl App {
         let mut ui_heard = false;
         let mut ended_any = false;
         if let (Some(wall), Some(Terminals::Live(sessions))) = (&mut self.wall, &mut self.terms) {
-            if let Some(ref rx) = self.mux_socket_rx {
+            if let Some(ref rx) = self.stream_socket_rx {
                 if let Ok(found) = rx.try_recv() {
-                    self.mux_socket_rx = None;
+                    self.stream_socket_rx = None;
                     if let Some(path) = found {
-                        sessions.set_remote_mux_socket(path);
+                        sessions.set_remote_stream_socket(path);
                     }
                 }
             }
@@ -1260,13 +1253,36 @@ impl App {
                         }
                         wall.terminal_appeared(appeared);
                     }
+                } else if matches!(
+                    item.error,
+                    term_session::RemoteAttachError::HostOffline(_)
+                ) {
+                    // Direct `terminal.attach <host>/<ns>/<terminal>` while peer host is offline:
+                    // mount in `Reconnecting(HostOffline)` and keep queued on `BusLinkWatcher`.
+                    let host = wall_core::conn::remote_terminal_host(&item.id).map(str::to_owned);
+                    let recon = wall_core::conn::PanelConnState::Reconnecting {
+                        reason: wall_core::conn::ReconnectReason::HostOffline,
+                        host,
+                    };
+                    if wall.model().terminal(&item.id).is_some() {
+                        wall.terminal_conn_state(&item.id, recon);
+                    } else {
+                        let mut appeared = TerminalAppeared::new(item.id.clone(), 80, 24)
+                            .with_role(wall_core::conn::Role::Attach)
+                            .with_conn_state(recon);
+                        if let Some(title) = sessions.default_title_for(&item.id) {
+                            appeared = appeared.with_title(title);
+                        }
+                        wall.terminal_appeared(appeared);
+                    }
+                    let _ = sessions.attach_remote_restored(&item.id);
                 } else if item.error.allows_unlinked_fallback() {
                     if let Some(fb) = pending
                         .and_then(|p| p.unlinked_fallback_argv.map(|argv| (argv, p.cols, p.rows)))
                     {
                         let (fallback_argv, cols, rows) = fb;
                         log::info!(
-                            "remote mux attach of {} unavailable ({}); falling back to unlinked attach shell",
+                            "remote stream attach of {} unavailable ({}); falling back to unlinked attach shell",
                             item.id,
                             item.error
                         );
@@ -1298,30 +1314,6 @@ impl App {
                                 wall.notify(&format!("could not attach {}: {spawn_err}", item.id));
                             }
                         }
-                    } else if matches!(
-                        item.error,
-                        term_session::RemoteAttachError::BridgeUnavailable(_)
-                    ) {
-                        // Direct `terminal.attach <host>/<ns>/<terminal>` while `agent bus run` is
-                        // down: missing `mux.sock` is a link state, never a dead failure. Mount in
-                        // `Reconnecting(BusDropped)` and keep queued on `SocketWatcher`.
-                        let host = wall_core::conn::remote_terminal_host(&item.id).map(str::to_owned);
-                        let recon = wall_core::conn::PanelConnState::Reconnecting {
-                            reason: wall_core::conn::ReconnectReason::BusDropped,
-                            host,
-                        };
-                        if wall.model().terminal(&item.id).is_some() {
-                            wall.terminal_conn_state(&item.id, recon);
-                        } else {
-                            let mut appeared = TerminalAppeared::new(item.id.clone(), 80, 24)
-                                .with_role(wall_core::conn::Role::Attach)
-                                .with_conn_state(recon);
-                            if let Some(title) = sessions.default_title_for(&item.id) {
-                                appeared = appeared.with_title(title);
-                            }
-                            wall.terminal_appeared(appeared);
-                        }
-                        let _ = sessions.attach_remote_restored(&item.id);
                     } else {
                         wall.cancel_pending_spawn_for(&item.id);
                         log::warn!(
@@ -1477,17 +1469,19 @@ impl App {
         )
     }
 
-    /// Synchronizes per-terminal `panel_shown` / `panel_hidden` visibility state against window
-    /// visibility and per-panel `wall.hide` state (zero timers; no allocations when steady).
+    /// Synchronizes window-wide `Op::Suspend { all: true }` and per-panel `wall.hide`/`wall.show`
+    /// visibility state (1 frame per active hub on window minimize/occlude; zero allocations when
+    /// steady).
     pub(super) fn sync_panel_visibility(&mut self) {
         let window_visible = self.agents_see_window();
         let (Some(wall), Some(Terminals::Live(sessions))) = (&self.wall, &mut self.terms) else {
             return;
         };
+        sessions.set_window_suspended(!window_visible);
         let changes: Vec<(String, bool)> = sessions
             .ids()
             .filter_map(|id| {
-                let shown = window_visible && !wall.model().store().hidden(id);
+                let shown = !wall.model().store().hidden(id);
                 (sessions.is_panel_visible(id) != Some(shown)).then(|| (id.to_owned(), shown))
             })
             .collect();
@@ -1771,15 +1765,33 @@ mod tests {
         );
         assert_eq!(wall.termd().state(), TermdState::Unreachable);
 
-        // 6. `News::Role` updates `wall-core` panel role, and `restored_remote_failure_state`
+        // 6. `News::State` updates `wall-core` panel role, and `restored_remote_failure_state`
         //    preserves boot-restored panels as `Lost` / dismissible `Ended` cards.
         apply_session_news(
             &mut wall,
-            vec![News::Role {
+            vec![News::State {
                 id: "t1".into(),
-                role: term_session::Role::Attach,
-                owner: None,
-                reason: None,
+                state: Box::new(term_session::StateEvent {
+                    ver: 1,
+                    generation: 1,
+                    created_at: 1,
+                    cols: 80,
+                    rows: 24,
+                    modes: term_session::WireModes::default(),
+                    title: String::new(),
+                    pwd: String::new(),
+                    owner: None,
+                    last_writer: None,
+                    you: term_session::StateYou {
+                        conn: 1,
+                        role: term_session::Role::Attach,
+                        transient: false,
+                        lease: None,
+                        viewport: None,
+                        suspended: false,
+                    },
+                    reason: None,
+                }),
             }],
             7_000,
             no_screen,
@@ -1805,12 +1817,37 @@ mod tests {
         assert!(matches!(
             restored_remote_failure_state(
                 "peer-a/rs-wall/t1",
-                &term_session::RemoteAttachError::NoTerminal("gone".into()),
+                &term_session::RemoteAttachError::NoTerminal {
+                    message: "gone".into(),
+                    ended: None,
+                },
                 7_000,
             ),
             PanelConnState::Ended {
                 ended_at_ms: Some(7_000),
                 ended_at_approx: true,
+                dismissible: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            restored_remote_failure_state(
+                "peer-a/rs-wall/t1",
+                &term_session::RemoteAttachError::NoTerminal {
+                    message: "gone".into(),
+                    ended: Some(term_session::EndedInfo {
+                        at_ms: 6_500,
+                        exit: Some(termd_client::msg::ExitStatus {
+                            code: Some(0),
+                            signal: None,
+                        }),
+                    }),
+                },
+                7_000,
+            ),
+            PanelConnState::Ended {
+                ended_at_ms: Some(6_500),
+                ended_at_approx: false,
                 dismissible: true,
                 ..
             }
@@ -1837,22 +1874,46 @@ mod tests {
             wall.snapshot().notice
         );
 
-        // 8. Missing `mux.sock` (`BridgeUnavailable`) restores as a link state
-        //    `Reconnecting(BusDropped)`, never a fatal `Lost` card.
+        // 8. A2 fail loud (`BusStreamUnavailable` -> `Lost(BusStreamUnavailable)`),
+        //    transient `HostOffline` -> `Reconnecting(HostOffline)`, `Timeout` -> `Lost(Timeout)`.
         assert!(matches!(
             restored_remote_failure_state(
                 "peer-a/rs-wall/t1",
-                &term_session::RemoteAttachError::BridgeUnavailable("bus down".into()),
+                &term_session::RemoteAttachError::BusStreamUnavailable("stream.sock absent".into()),
+                8_000,
+            ),
+            PanelConnState::Lost {
+                reason: LostReason::BusStreamUnavailable,
+                host: Some(h),
+                ..
+            } if h == "peer-a"
+        ));
+        assert!(matches!(
+            restored_remote_failure_state(
+                "peer-a/rs-wall/t1",
+                &term_session::RemoteAttachError::HostOffline("peer offline".into()),
                 8_000,
             ),
             PanelConnState::Reconnecting {
-                reason: ReconnectReason::BusDropped,
+                reason: ReconnectReason::HostOffline,
                 host: Some(h),
             } if h == "peer-a"
         ));
+        assert!(matches!(
+            restored_remote_failure_state(
+                "peer-a/rs-wall/t1",
+                &term_session::RemoteAttachError::Timeout("dial timed out".into()),
+                8_000,
+            ),
+            PanelConnState::Lost {
+                reason: LostReason::Timeout,
+                host: Some(h),
+                ..
+            } if h == "peer-a"
+        ));
 
-        // 9. Protocol 1.9 `News::Owner`, `News::Writer`, and `News::TakeRefused { code: "owned" }`
-        //    update wall-core owner/writer metadata, surface the owning client name in notice,
+        // 9. Protocol 1.10 `News::State` + `News::TakeRefused { code: "owned" }` update
+        //    wall-core owner/writer metadata atomically, surface the owning client name in notice,
         //    and open the 2-step resize-confirm card when a vacant-looking Attach resize races
         //    with another device's take.
         wall.terminal_conn_state(
@@ -1869,19 +1930,35 @@ mod tests {
         apply_session_news(
             &mut wall,
             vec![
-                News::Owner {
+                News::State {
                     id: "t1".into(),
-                    owner: Some(term_session::OwnerInfo {
-                        conn: 5,
-                        client: "mobile".into(),
-                        transient: true,
-                    }),
-                },
-                News::Writer {
-                    id: "t1".into(),
-                    writer: Some(term_session::WriterInfo {
-                        conn: 5,
-                        client: "mobile".into(),
+                    state: Box::new(term_session::StateEvent {
+                        ver: 2,
+                        generation: 1,
+                        created_at: 1,
+                        cols: 80,
+                        rows: 24,
+                        modes: term_session::WireModes::default(),
+                        title: String::new(),
+                        pwd: String::new(),
+                        owner: Some(term_session::OwnerInfo {
+                            conn: 5,
+                            client: "mobile".into(),
+                            transient: true,
+                        }),
+                        last_writer: Some(term_session::WriterInfo {
+                            conn: 5,
+                            client: "mobile".into(),
+                        }),
+                        you: term_session::StateYou {
+                            conn: 1,
+                            role: term_session::Role::Attach,
+                            transient: false,
+                            lease: None,
+                            viewport: None,
+                            suspended: false,
+                        },
+                        reason: None,
                     }),
                 },
                 News::TakeRefused {
@@ -2763,20 +2840,17 @@ mod tests {
                 features.push("link_state".to_string());
             }
             let welcome = termd_client::Welcome {
-                proto: [1, 8],
-                daemon: if mux {
-                    "agent-screen-mux/test".into()
-                } else {
-                    "g3d-termd/mock".into()
-                },
+                proto: [1, 10],
+                daemon: "g3d-termd/mock".into(),
                 engine: "mock-vt".into(),
-                ns: (!mux).then(|| "mock".into()),
+                ns: Some("mock".into()),
                 pid: Some(std::process::id()),
                 features,
                 max_frame: 16 << 20,
                 instance: Some(instance.into()),
                 generation: Some(generation),
                 holder: None,
+                conn: Some(1),
             };
             let _ = s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
         }
@@ -2946,7 +3020,7 @@ mod tests {
         let (cols, rows) = sessions.adopt("gx-coder").unwrap();
         wall.terminal_appeared(
             TerminalAppeared::adopted("gx-coder", u32::from(cols), u32::from(rows))
-                .with_role(map_panel_role(sessions.role("gx-coder").unwrap())),
+                .with_role(sessions.role("gx-coder").unwrap()),
         );
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
         assert!(wall.run("wall.group gx-coder t1").text.starts_with("OK"));
@@ -3216,20 +3290,17 @@ mod tests {
                 features.push("link_state".to_string());
             }
             let welcome = termd_client::Welcome {
-                proto: [1, 8],
-                daemon: if mux {
-                    "agent-screen-mux/test".into()
-                } else {
-                    "g3d-termd/mock".into()
-                },
+                proto: [1, 10],
+                daemon: "g3d-termd/mock".into(),
                 engine: "mock-vt".into(),
-                ns: (!mux).then(|| "mock".into()),
+                ns: Some("mock".into()),
                 pid: Some(std::process::id()),
                 features,
                 max_frame: 16 << 20,
                 instance: Some(instance.into()),
                 generation: Some(generation),
                 holder: None,
+                conn: Some(1),
             };
             let _ = s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
         }
@@ -3248,7 +3319,7 @@ mod tests {
         }
         let prim_target = Target::namespace_in(&dir, "prim");
         let prim_sock = prim_target.resolve_socket().unwrap();
-        let mux_sock = dir.join("mux.sock");
+        let stream_sock = dir.join("stream.sock");
 
         let prim_listener = UnixListener::bind(&prim_sock).unwrap();
         let prim_stop = Arc::new(AtomicBool::new(false));
@@ -3286,51 +3357,113 @@ mod tests {
             }
         });
 
-        let mux_listener = UnixListener::bind(&mux_sock).unwrap();
+        let stream_listener = UnixListener::bind(&stream_sock).unwrap();
+        let stream_stop = Arc::new(AtomicBool::new(false));
+        let stream_stop_bg = Arc::clone(&stream_stop);
         let (sub_seen_tx, sub_seen_rx) = mpsc::channel::<()>();
         let (release_reply_tx, release_reply_rx) = mpsc::channel::<()>();
-        let mux_server = std::thread::spawn(move || {
-            let (mut s, _) = mux_listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_frame(&mut s, &mut dec);
-            send_welcome(&mut s, "mux-1", 1, true);
-            let mut next_h = 20u32;
-            while let Some(f) = read_frame(&mut s, &mut dec) {
-                if f.ty != ty::REQUEST {
-                    continue;
-                }
-                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap_or_default();
-                let req = v["req"].as_u64().unwrap_or(0);
-                if v["op"].as_str() == Some("subscribe") {
-                    let tid = v["id"].as_str().unwrap_or("");
-                    if tid == "peer-b/agents/agent-ephemeral" {
-                        let _ = sub_seen_tx.send(());
-                        // Hold subscribe reply until after `removed(cleanup)` runs on Pump 2!
-                        let _ = release_reply_rx.recv_timeout(Duration::from_secs(5));
+        let release_rx = Arc::new(Mutex::new(Some(release_reply_rx)));
+        let stream_server = std::thread::spawn(move || {
+            stream_listener.set_nonblocking(true).ok();
+            let mut handlers = Vec::new();
+            while !stream_stop_bg.load(Ordering::Acquire) {
+                match stream_listener.accept() {
+                    Ok((mut s, _)) => {
+                        s.set_nonblocking(false).ok();
+                        let sub_seen_tx = sub_seen_tx.clone();
+                        let release_rx = Arc::clone(&release_rx);
+                        handlers.push(std::thread::spawn(move || {
+                            let mut line = Vec::new();
+                            let mut byte = [0u8; 1];
+                            while let Ok(1) = s.read(&mut byte) {
+                                line.push(byte[0]);
+                                if byte[0] == b'\n' {
+                                    break;
+                                }
+                            }
+                            let req_json: serde_json::Value =
+                                serde_json::from_slice(&line).unwrap_or_default();
+                            match req_json["op"].as_str() {
+                                Some("watch_links") => {
+                                    let _ = s.write_all(
+                                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-b\",\"up\":true,\"ver\":1}\n",
+                                    );
+                                    let mut sink = [0u8; 64];
+                                    while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+                                }
+                                Some("dial") => {
+                                    let _ = s.write_all(b"{\"ok\":true}\n");
+                                    let mut dec = FrameDecoder::default();
+                                    let _ = read_frame(&mut s, &mut dec);
+                                    send_welcome(&mut s, "peer-b-agents-1", 1, false);
+                                    let mut next_h = 20u32;
+                                    while let Some(f) = read_frame(&mut s, &mut dec) {
+                                        if f.ty != ty::REQUEST {
+                                            continue;
+                                        }
+                                        let v: serde_json::Value =
+                                            serde_json::from_slice(&f.payload).unwrap_or_default();
+                                        let req = v["req"].as_u64().unwrap_or(0);
+                                        if v["op"].as_str() == Some("subscribe") {
+                                            let tid = v["id"].as_str().unwrap_or("");
+                                            if tid == "agent-ephemeral" {
+                                                let _ = sub_seen_tx.send(());
+                                                if let Some(rx) = release_rx.lock().unwrap().take()
+                                                {
+                                                    let _ =
+                                                        rx.recv_timeout(Duration::from_secs(5));
+                                                }
+                                            }
+                                            let h = next_h;
+                                            next_h += 1;
+                                            send_json(
+                                                &mut s,
+                                                ty::REPLY,
+                                                0,
+                                                serde_json::json!({
+                                                    "req": req,
+                                                    "ok": true,
+                                                    "handle": h,
+                                                    "role": "attach",
+                                                    "seq": 1,
+                                                    "cols": 80,
+                                                    "rows": 24,
+                                                    "instance": "peer-b-agents-1",
+                                                    "generation": 1,
+                                                    "created_at": 1
+                                                }),
+                                            );
+                                            send_repaint(&mut s, h, tid.as_bytes());
+                                        } else {
+                                            send_json(
+                                                &mut s,
+                                                ty::REPLY,
+                                                0,
+                                                serde_json::json!({"req": req, "ok": true}),
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let _ = s.write_all(b"{\"ok\":true}\n");
+                                }
+                            }
+                        }));
                     }
-                    let h = next_h;
-                    next_h += 1;
-                    send_json(
-                        &mut s,
-                        ty::REPLY,
-                        0,
-                        serde_json::json!({"req": req, "ok": true, "handle": h, "role": "attach", "seq": 1, "cols": 80, "rows": 24, "instance": "inst", "generation": 1}),
-                    );
-                    send_repaint(&mut s, h, tid.as_bytes());
-                } else {
-                    send_json(
-                        &mut s,
-                        ty::REPLY,
-                        0,
-                        serde_json::json!({"req": req, "ok": true}),
-                    );
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => break,
                 }
+            }
+            for h in handlers {
+                let _ = h.join();
             }
         });
 
         let wake = Arc::new(WakeSig::default());
         let mut sessions = Sessions::open_targets(&prim_target, &[], wake.waker()).unwrap();
-        sessions.set_remote_mux_socket(mux_sock);
+        sessions.set_remote_stream_socket(stream_sock);
         let mut wall = Wall::new(
             WallStore::with_storage(Box::new(NullStorage), "mp-remote-cleanup"),
             WallOptions::default(),
@@ -3473,7 +3606,8 @@ mod tests {
         );
 
         drop(sessions);
-        let _ = mux_server.join();
+        stream_stop.store(true, Ordering::Release);
+        let _ = stream_server.join();
         prim_stop.store(true, Ordering::Release);
         let _ = prim_server.join();
         let _ = std::fs::remove_dir_all(&dir);

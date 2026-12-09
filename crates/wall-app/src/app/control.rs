@@ -462,11 +462,11 @@ impl App {
                         appeared = appeared.with_conn_state(state.clone());
                     }
                     if let Some(role) = sessions.role(id) {
-                        appeared = appeared.with_role(super::map_panel_role(role));
+                        appeared = appeared.with_role(role);
                     }
                     appeared = appeared
-                        .with_owner(sessions.owner(id).map(super::map_panel_owner))
-                        .with_last_writer(sessions.last_writer(id).map(super::map_panel_writer));
+                        .with_owner(sessions.owner(id).cloned())
+                        .with_last_writer(sessions.last_writer(id).cloned());
                     wall.terminal_appeared(appeared);
                 }
                 for id in &preserve_ids {

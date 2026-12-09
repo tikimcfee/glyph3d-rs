@@ -1259,14 +1259,15 @@ fn sessions_wall_seam_end_to_end() {
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             let (_changed, news) = sessions.pump();
             for n in news {
-                match n {
-                    News::Title { id: tid, title } if tid == "t1" && title == "seam-shell" => {
-                        saw_title = true;
+                if let News::State { id: tid, state } = n {
+                    if tid == "t1" {
+                        if state.title == "seam-shell" {
+                            saw_title = true;
+                        }
+                        if state.modes.bracketed_paste {
+                            saw_modes = true;
+                        }
                     }
-                    News::Modes { id: tid, modes } if tid == "t1" && modes.bracketed_paste => {
-                        saw_modes = true;
-                    }
-                    _ => {}
                 }
             }
             ready.exists()
@@ -1343,23 +1344,21 @@ fn sessions_wall_seam_end_to_end() {
         "key + paste did not echo in FIFO order onto t1"
     );
 
-    // Resize -> `News::Resized`.
+    // Resize -> `News::State` carrying authoritative `(72, 14)`.
     seen = wake.current();
     sessions.resize("t1", 72, 14);
     let mut saw_resized = false;
     assert!(
         wait_for(&wake, &mut seen, Duration::from_secs(10), || {
             let (_, news) = sessions.pump();
-            if news.contains(&News::Resized {
-                id: "t1".into(),
-                cols: 72,
-                rows: 14,
+            if news.iter().any(|n| {
+                matches!(n, News::State { id, state } if id == "t1" && state.cols == 72 && state.rows == 14)
             }) {
                 saw_resized = true;
             }
             saw_resized && sessions.screen("t1").map(|s| (s.cols, s.rows)) == Some((72, 14))
         }),
-        "Sessions::pump did not emit News::Resized(72, 14)"
+        "Sessions::pump did not emit News::State(72, 14)"
     );
 
     // Check what `Sessions` + `termd` do when a second `Sessions` adopts with `Role::Own`:
@@ -1650,9 +1649,12 @@ fn primary_grow_resize_pulls_scrollback_coalesced_and_burst_settles() {
     let burst_settled = wait_for(&wake, &mut seen, Duration::from_secs(10), || {
         let (_, news) = sessions.pump();
         for n in news {
-            if let News::Resized { id, cols, rows } = n {
+            if let News::State { id, state } = n {
                 if id == bid {
-                    resized_events.push((cols, rows));
+                    let dims = (state.cols, state.rows);
+                    if resized_events.last().copied() != Some(dims) {
+                        resized_events.push(dims);
+                    }
                 }
             }
         }

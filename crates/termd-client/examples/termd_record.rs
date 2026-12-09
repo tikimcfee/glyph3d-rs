@@ -23,7 +23,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use termd_client::{
-    find_termd, ConnectOptions, Create, Event, Flow, Role, Subscribe, Target, Termd,
+    find_termd, ConnectOptions, Create, Event, Flow, Role, Subscribe, SubscribeExt, Target, Termd,
     MAX_SOCKET_PATH_BYTES,
 };
 
@@ -400,7 +400,7 @@ fn run(args: Args) -> Result<(), String> {
             Ok(Event::Exit { handle, .. }) if handle == sub.handle => {
                 exited = true;
             }
-            Ok(Event::Closed { handle }) if handle == sub.handle => {
+            Ok(Event::Closed { handle, .. }) if handle == sub.handle => {
                 break;
             }
             Ok(Event::Disconnected { message, .. }) => {

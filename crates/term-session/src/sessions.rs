@@ -1,60 +1,60 @@
 //! Window-facing [`Sessions`] collection and [`News`] events matching `crates/wall-app/src/app/`'s
-//! seam (`out/wall-port/briefs/S-term-session.md`).
+//! seam.
 //!
 //! Each adopted or spawned terminal runs its [`glyph_vt::Vt`] emulator on its own background OS
 //! thread ([`TerminalSession`]). On the window thread:
 //! - [`Sessions::pump`] swaps finished, frame-coalesced [`Screen`] rows into each session's
-//!   window-owned `front_screen` and emits [`News`] transitions (`Resized`, `Title`, `Modes`,
-//!   `Ended`, `Disconnected`).
+//!   window-owned `front_screen` and emits [`News`] transitions (`Filled`, `State`, `ConnState`,
+//!   `TakeRefused`, `Notice`, `Ended`, `Status`, `Reconnecting`, `Reconnected`, `Disconnected`,
+//!   `RemoteAttached`, `RemoteAttachFailed`).
 //! - [`Sessions::screen`] returns a plain `&Screen` borrow into that window-owned `front_screen`
 //!   with zero locking, valid until the next [`Sessions::pump`].
-//! - Input and control calls (`key`, `paste`, `mouse`, `scroll`, `resize`, `kill`, `repaint`)
-//!   dispatch onto the hub's background IO worker so socket round-trips and `kill_grace` waits
+//! - Input and control calls (`key`, `paste`, `mouse`, `scroll`, `resize`, `kill`, `repaint`,
+//!   `set_window_suspended`) dispatch onto each hub's background IO worker so socket round-trips
 //!   never stall the window's event loop.
-//! - When `g3d-termd` stops (`DaemonEvent::Gone`), [`Sessions`] passively watches for a daemon
-//!   returning on the same [`Target`] (`SessionHub::connect_with`, never restarting a stopped
-//!   daemon behind the user's back) and surfaces the restored hub via [`Sessions::take_reconnected`].
-//!   A person asking for a new terminal is not "behind the user's back": the host then calls
-//!   [`Sessions::revive`], which starts a fresh daemon and hands it over the same way.
+//! - Remote terminals connect through a uniform per-`(host, ns)` [`SessionHub`] pool dialing
+//!   `rmuxai`'s generic byte-stream socket (`<bus_dir>/stream.sock`, [`Target::BusStream`]), driven
+//!   by [`BusLinkWatcher`] (`watch_links` + passive `SocketWatcher`, zero timers) with 1-RTT
+//!   pipelined [`SessionHub::attach_batch`] on connect and reconnect.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use term_cells::{Modes, Screen};
 use termd_client::{
-    code, Flow, Key, KeyAction, Mouse, MouseAction, MouseButton, OptionAsAlt, OwnerInfo,
-    ReleaseReply, RemoteTermInfo, Role, Subscribe, SyncReply, TakeOptions, TakeReply, Target, View,
-    WriterInfo,
+    code, subscribe_raw, EndedInfo, Flow, Key, KeyAction, Mouse, MouseAction, MouseButton,
+    OptionAsAlt, OwnerInfo, ReleaseReply, Role, StateEvent, Subscribe, SyncReply, TakeOptions,
+    TakeReply, Target, View, WriterInfo,
 };
 use wall_core::conn::{
-    is_remote_terminal_id, parse_remote_terminal_id, LostReason, PanelConnState, ReconnectReason,
+    is_remote_terminal_id, parse_remote_terminal_id, LostReason, PanelConnState, PanelExitInfo,
+    ReconnectReason,
 };
 use wall_core::keymap::{self, TerminalKey, TerminalKeyAction};
 use wall_core::mouse::MouseAction as WallMouseAction;
 use wall_core::pointer::{ProgramMouseButton, TerminalMouseEvent};
 
+use crate::bus_links::{probe_bus_stream, BusLinkEvent, BusLinkWatcher, RemoteAttachError};
 use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
-use crate::hub::{DaemonEvent, HubOptions, SessionHub, SpawnOptions};
-use crate::remote::{connect_mux_socket, RemoteAttachError};
-use crate::session::{CachedLease, ExitInfo, ScrollbackState, TerminalSession};
+use crate::hub::{DaemonEvent, HubOptions, SessionHub, SessionSeed, SpawnOptions};
+use crate::session::{CachedLease, ExitInfo, ScrollbackState, StateCursor, TerminalSession};
 
 /// The namespace the native wall keeps its terminals in (`rs-wall`, separate from the browser
 /// wall's `wall` namespace so two owners do not fight over terminal sizes).
 pub const NAMESPACE: &str = "rs-wall";
 
-/// What happened to a terminal or the daemon since the last [`Sessions::pump`], for the wall's
-/// state machine (`wall_core::wall::Wall`) to hear.
+/// What happened to a terminal or daemon since the last [`Sessions::pump`], for `wall-core`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum News {
     /// Its screen was refilled by its emulator thread since the last [`Sessions::pump`].
     /// `rewritten_cols` holds per-row `(lo, hi)` in-place rewritten spans aligned to the
-    /// published screen's row indices and trimmed of trailing `(0, 0)` rows (empty when no
-    /// cells were rewritten in place). `vt_errors` counts malformed UTF-8 and malformed/aborted
-    /// VT escape sequences parsed across the fills accumulated into this event.
+    /// published screen's row indices and trimmed of trailing `(0, 0)` rows. `vt_errors` counts
+    /// malformed UTF-8 and malformed/aborted VT escape sequences parsed across the fills
+    /// accumulated into this event.
     Filled {
         id: String,
         resized: bool,
@@ -63,33 +63,13 @@ pub enum News {
         rewritten_cols: Vec<(u16, u16)>,
         vt_errors: u64,
     },
-    /// The terminal is now this size (its owner resized it).
-    Resized { id: String, cols: u16, rows: u16 },
-    /// The program updated its `OSC 0`/`2` window title.
-    Title { id: String, title: String },
-    /// The modes a host routes input by (`alt_screen`, `mouse`, `bracketed_paste`, …) changed.
-    Modes { id: String, modes: Modes },
+    /// Atomic authoritative terminal state snapshot from `g3d-termd` 1.10 `EVENT state`
+    /// (size, title, pwd, modes, role, owner, last_writer, suspended).
+    State { id: String, state: Box<StateEvent> },
     /// Per-panel connection state transitioned (`Live`, `Reconnecting`, `Lost`, or `Ended`).
     ConnState { id: String, state: PanelConnState },
-    /// The subscription's role (and optional owner label / wire reason such as `"upgrade"`)
-    /// changed.
-    Role {
-        id: String,
-        role: Role,
-        owner: Option<String>,
-        reason: Option<String>,
-    },
-    /// (1.9, feature `owner_meta`) Current terminal owner changed (`None` when vacant).
-    Owner {
-        id: String,
-        owner: Option<OwnerInfo>,
-    },
-    /// (1.9, feature `writer_meta`) Edge-triggered most recent interactive writer (`None` when cleared).
-    Writer {
-        id: String,
-        writer: Option<WriterInfo>,
-    },
-    /// Structured refusal from an asynchronous `take` (e.g. `code: "owned"` with `owner`).
+    /// Structured refusal from an asynchronous `take` or `resize` (separate Reply -> Refusal
+    /// channel; never mutates `TerminalView`).
     TakeRefused {
         id: String,
         code: String,
@@ -113,8 +93,7 @@ pub enum News {
         code: Option<String>,
         message: String,
     },
-    /// A queued non-blocking remote terminal attach succeeded once the wall-owned mux bridge came
-    /// online.
+    /// A queued non-blocking remote terminal attach succeeded over bus `stream.sock`.
     RemoteAttached {
         id: String,
         cols: u16,
@@ -123,29 +102,27 @@ pub enum News {
         role: Role,
         restored: bool,
     },
-    /// A queued non-blocking remote terminal attach failed (either the mux bridge could not start
-    /// or the remote host refused the subscribe).
+    /// A queued non-blocking remote terminal attach failed.
     RemoteAttachFailed {
         id: String,
         error: RemoteAttachError,
         restored: bool,
     },
-    /// User-visible asynchronous notice for terminal `id` (for example, a refused `take` before
-    /// resize because another viewer owns the PTY).
+    /// User-visible asynchronous notice for terminal `id`.
     Notice { id: String, message: String },
 }
 
 /// Immediate outcome of [`Sessions::attach_remote`] / [`Sessions::attach_remote_restored`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteAttachOutcome {
-    /// Subscribed immediately on the already-running mux bridge (or already tracked).
+    /// Already tracked locally as a non-ended session.
     Attached {
         cols: u16,
         rows: u16,
         conn_state: PanelConnState,
         role: Role,
     },
-    /// The bus `mux.sock` connection or off-thread subscribe RPC is in flight; completion arrives
+    /// Bus `stream.sock` dial or pipelined `attach_batch` RPC is in flight; completion arrives
     /// via [`News::RemoteAttached`] or [`News::RemoteAttachFailed`].
     Pending,
 }
@@ -153,20 +130,22 @@ pub enum RemoteAttachOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SessionOrigin {
     Primary,
-    Extra { idx: usize, raw_id: String },
-    Remote { host: String, requested_role: Role },
+    Extra {
+        idx: usize,
+        raw_id: String,
+    },
+    Remote {
+        host: String,
+        ns: String,
+        terminal: String,
+        requested_role: Role,
+    },
 }
 
 struct TrackedSession {
     session: TerminalSession,
     origin: SessionOrigin,
-    reported_size: (u16, u16),
-    reported_osc_title: String,
-    reported_modes: Modes,
-    reported_role: Role,
-    reported_role_seq: u64,
-    reported_owner: Option<OwnerInfo>,
-    reported_writer: Option<WriterInfo>,
+    reported_state_cursor: Option<StateCursor>,
     reported_conn_state: PanelConnState,
     logged_exit: bool,
     logged_error: Option<(String, String)>,
@@ -174,23 +153,11 @@ struct TrackedSession {
 
 impl TrackedSession {
     fn new(session: TerminalSession, origin: SessionOrigin) -> Self {
-        let reported_size = (session.screen().cols, session.screen().rows);
-        let reported_modes = session.modes();
-        let reported_role = session.role();
-        let reported_role_seq = session.role_seq();
-        let reported_owner = session.owner().cloned();
-        let reported_writer = session.last_writer().cloned();
         let reported_conn_state = session.conn_state().clone();
         Self {
             session,
             origin,
-            reported_size,
-            reported_osc_title: String::new(),
-            reported_modes,
-            reported_role,
-            reported_role_seq,
-            reported_owner,
-            reported_writer,
+            reported_state_cursor: None,
             reported_conn_state,
             logged_exit: false,
             logged_error: None,
@@ -198,53 +165,74 @@ impl TrackedSession {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MuxSubKind {
-    Attach { restored: bool },
-    Resubscribe,
-}
-
-struct MuxSubRequest {
-    id: String,
-    host: String,
-    role: Role,
-    kind: MuxSubKind,
-}
-
-struct MuxSubOutcome {
-    req: MuxSubRequest,
-    result: Result<TerminalSession, termd_client::Error>,
-}
-
 #[derive(Clone, Debug)]
-struct PendingRemoteAttach {
-    id: String,
+struct PendingRemoteSub {
+    wall_id: String,
     host: String,
+    ns: String,
+    terminal: String,
     role: Role,
     restored: bool,
-    notified_bus_down: bool,
+    resubscribe: bool,
+    last_created_at: Option<u64>,
+    seed: SessionSeed,
+    notified_unavailable: bool,
 }
 
 #[derive(Default)]
-struct RemoteState {
-    /// Configured path of `agent bus run`'s mux Unix socket (`<rmuxai data dir>/bus/mux.sock`).
-    socket_path: Arc<Mutex<Option<PathBuf>>>,
+struct RemoteNsHub {
     hub: Option<SessionHub>,
-    hub_gen: u64,
-    mux_tx: Option<mpsc::Sender<MuxSubRequest>>,
-    sub_outcomes: Arc<Mutex<VecDeque<(u64, MuxSubOutcome)>>>,
-    /// Passive `SocketWatcher` (inotify/kqueue) handoff when `mux.sock` appears or returns.
-    reconnected_hub: Arc<Mutex<Option<SessionHub>>>,
-    watching_reconnect: Arc<AtomicBool>,
-    watch_wake: Arc<Mutex<Option<WatchWake>>>,
-    /// Incremented whenever a dial attempt in `term-mux-watch` fails (socket absent/refused),
-    /// paired with `last_dial_error` so `pump()` surfaces bus-down without blocking or polling.
-    dial_fail_gen: Arc<AtomicU64>,
-    seen_dial_fail_gen: u64,
-    last_dial_error: Arc<Mutex<Option<RemoteAttachError>>>,
-    pending_attaches: Vec<PendingRemoteAttach>,
-    in_flight_attaches: BTreeMap<String, PendingRemoteAttach>,
-    in_flight_resubs: BTreeSet<String>,
+    gen: u64,
+    dialing: bool,
+    subscribing: bool,
+    pending: BTreeMap<String, PendingRemoteSub>,
+    in_flight: BTreeMap<String, PendingRemoteSub>,
+}
+
+enum RemoteNsOutcome {
+    Dialed {
+        host: String,
+        ns: String,
+        gen: u64,
+        hub: SessionHub,
+    },
+    DialFailed {
+        host: String,
+        ns: String,
+        gen: u64,
+        error: RemoteAttachError,
+    },
+    BatchAttached {
+        host: String,
+        ns: String,
+        gen: u64,
+        items: Vec<(PendingRemoteSub, Result<TerminalSession, termd_client::Error>)>,
+    },
+    BatchTransportFailed {
+        host: String,
+        ns: String,
+        gen: u64,
+        reqs: Vec<PendingRemoteSub>,
+        error: RemoteAttachError,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct HostLinkStatus {
+    up: bool,
+    reason: Option<String>,
+}
+
+#[derive(Default)]
+struct RemotePool {
+    socket_path: Option<PathBuf>,
+    watcher: Option<BusLinkWatcher>,
+    bus_up: bool,
+    ever_served: bool,
+    stream_unavailable: Option<String>,
+    host_links: BTreeMap<String, HostLinkStatus>,
+    hubs: BTreeMap<(String, String), RemoteNsHub>,
+    outcomes: Arc<Mutex<VecDeque<RemoteNsOutcome>>>,
 }
 
 struct ExtraNamespace {
@@ -254,14 +242,8 @@ struct ExtraNamespace {
     reconnected_hub: Arc<Mutex<Option<SessionHub>>>,
     watching_reconnect: Arc<AtomicBool>,
     watch_wake: Arc<Mutex<Option<WatchWake>>>,
-    /// Monotonic withdrawal epoch: bumped on live detach (`detach_extra_namespace`) so any
-    /// background reconnect watcher exits immediately without publishing a stale hub.
     epoch: Arc<AtomicU64>,
     detached_raw_ids: BTreeSet<String>,
-    /// Saved wall ids recorded by [`Sessions::list_for_boot`] when this extra namespace was
-    /// unreachable at boot (e.g. `agents` termd mid-upgrade or stopped). Applied once on the
-    /// first successful connect so pre-existing unsaved agents are parked in `detached_raw_ids`
-    /// instead of flooding the canvas.
     boot_saved_wall_ids: Option<BTreeSet<String>>,
 }
 
@@ -292,19 +274,19 @@ pub fn wall_id_for_extra(ns: &str, raw_id: &str) -> String {
     format!("{ns}/{raw_id}")
 }
 
-/// All live terminals attached in one primary `g3d-termd` namespace (plus optional extra
-/// namespaces such as `agents`), keyed by canvas terminal `id`, with one background emulator
-/// thread per terminal.
+/// All live terminals attached across the primary `g3d-termd` namespace, optional local extra
+/// namespaces (`agents`, …), and remote `(host, ns)` namespaces dialed over `rmuxai` `stream.sock`.
 pub struct Sessions {
     target: Target,
     options: Box<HubOptions>,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Declared before `hub`/`extras`/`remote` so every `TerminalSession` drops and unsubscribes
-    /// cleanly before its underlying hub or bridge child tears down.
+    /// cleanly before its underlying hub tears down.
     live: BTreeMap<String, TrackedSession>,
     hub: SessionHub,
     extras: Vec<ExtraNamespace>,
-    remote: RemoteState,
+    remote: RemotePool,
+    window_suspended: bool,
     primary_detached_ids: BTreeSet<String>,
     external_appeared: BTreeSet<String>,
     detached_ended: Vec<String>,
@@ -313,12 +295,7 @@ pub struct Sessions {
     watching_reconnect: Arc<AtomicBool>,
     watch_wake: Arc<Mutex<Option<WatchWake>>>,
     reconnect_socket_absent: Arc<AtomicBool>,
-    /// Which passive watch of the primary target is current. A watcher thread publishes a
-    /// hub only while this still holds the value it started with, so [`Self::revive`] can
-    /// withdraw one that is mid-wait.
     reconnect_epoch: Arc<AtomicU64>,
-    /// The primary daemon went away and none has been handed over since
-    /// ([`Self::take_reconnected`]): `hub` is a dead connection.
     primary_gone: bool,
     dropped: Arc<AtomicBool>,
 }
@@ -338,29 +315,23 @@ impl Drop for Sessions {
                 }
             }
         }
-        if let Ok(mut guard) = self.remote.watch_wake.lock() {
-            if let Some(w) = guard.take() {
-                w.trigger();
-            }
-        }
+        self.remote.watcher = None;
         self.live.clear();
-        self.remote.mux_tx = None;
-        if let Some(ref rhub) = self.remote.hub {
-            rhub.shutdown();
+        for ns_hub in self.remote.hubs.values() {
+            if let Some(ref h) = ns_hub.hub {
+                h.shutdown();
+            }
         }
     }
 }
 
 impl Sessions {
-    /// Connects to `namespace`, starting its `g3d-termd` daemon if none runs. `wake` is called
-    /// whenever a terminal publishes a coalesced screen update or a daemon lifecycle event arrives.
+    /// Connects to `namespace`, starting its `g3d-termd` daemon if none runs.
     pub fn open(namespace: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
         Self::open_with_extra(namespace, &[], wake)
     }
 
-    /// Connects to primary `namespace` (starting `g3d-termd` if absent) and passively attaches to
-    /// each extra namespace in `extra_namespaces` (never starting extra daemons; watching for them
-    /// in the background if not yet running).
+    /// Connects to primary `namespace` and passively attaches to each extra namespace.
     pub fn open_with_extra(
         namespace: &str,
         extra_namespaces: &[String],
@@ -389,15 +360,13 @@ impl Sessions {
             .map_err(|e| format!("termd namespace `{namespace}`: {e}"))
     }
 
-    /// Connects to an explicit [`Target`] (such as `Target::namespace_in` in scratch tests),
-    /// starting `g3d-termd` if needed.
+    /// Connects to an explicit [`Target`], starting `g3d-termd` if needed.
     pub fn open_target(target: &Target, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
         Self::open_with(target, default_wall_hub_options(), wake)
             .map_err(|e| format!("termd target: {e}"))
     }
 
-    /// Connects to an explicit primary [`Target`] plus named extra [`Target`]s (used by isolated
-    /// multi-namespace scratch tests).
+    /// Connects to an explicit primary [`Target`] plus named extra [`Target`]s.
     pub fn open_targets(
         target: &Target,
         extra_targets: &[(String, Target)],
@@ -453,7 +422,8 @@ impl Sessions {
             live: BTreeMap::new(),
             hub,
             extras,
-            remote: RemoteState::default(),
+            remote: RemotePool::default(),
+            window_suspended: false,
             primary_detached_ids: BTreeSet::new(),
             external_appeared: BTreeSet::new(),
             detached_ended: Vec::new(),
@@ -479,14 +449,13 @@ impl Sessions {
         &self.hub
     }
 
-    /// Controls whether every pushed primary `status_follow` tick wakes the window (e.g. while the
-    /// Status panel is open showing live `out_bps` / RSS) or only structural status changes.
+    /// Controls whether every pushed primary `status_follow` tick wakes the window or only
+    /// structural status changes.
     pub fn set_live_status_updates(&self, live: bool) {
         self.hub.set_status_wake_all(live);
     }
 
-    /// Whether the passive reconnect watcher is active and the namespace socket is absent
-    /// or refusing connections (`ENOENT` / `ECONNREFUSED`).
+    /// Whether the passive reconnect watcher is active and the primary socket is absent/refusing.
     pub fn is_reconnect_socket_absent(&self) -> bool {
         self.watching_reconnect.load(Ordering::Acquire)
             && (self.reconnect_socket_absent.load(Ordering::Acquire)
@@ -500,8 +469,7 @@ impl Sessions {
             .any(|e| e.name == name && e.hub.is_some())
     }
 
-    /// Canonical extra namespace specs (`"name"` or `"role=namespace"`) currently configured, in
-    /// attachment order.
+    /// Canonical extra namespace specs (`"name"` or `"role=namespace"`), in attachment order.
     pub fn extra_namespaces(&self) -> Vec<String> {
         self.extras
             .iter()
@@ -509,14 +477,17 @@ impl Sessions {
             .collect()
     }
 
-    /// Passively attach an extra namespace (`name` or `role=namespace`) at runtime without
-    /// blocking the caller or starting any daemon (`t120`).
-    ///
-    /// Dials off-thread via the event-driven `SocketWatcher` (connecting immediately if the
-    /// daemon is already up, or watching for its socket if not). Pass `saved_wall_ids = Some(...)`
-    /// for `"agents"` so pre-existing unsaved agents are parked detached instead of flooding the
-    /// canvas; pass `None` to adopt every live terminal in the namespace. Returns `false` if the
-    /// spec is invalid, matches the primary namespace, or is already attached.
+    /// Whether `watch_links` on local `stream.sock` currently reports the bus serving.
+    pub fn is_bus_stream_serving(&self) -> bool {
+        self.remote.bus_up
+    }
+
+    /// Last link liveness reported by `watch_links` for `host`, if known.
+    pub fn bus_host_link_up(&self, host: &str) -> Option<bool> {
+        self.remote.host_links.get(host).map(|st| st.up)
+    }
+
+    /// Passively attach an extra namespace (`name` or `role=namespace`) at runtime.
     pub fn attach_extra_namespace(
         &mut self,
         spec: &str,
@@ -576,9 +547,7 @@ impl Sessions {
         true
     }
 
-    /// Detach an extra namespace (`name` or `role=namespace`) at runtime (`t120`),
-    /// cancelling its background socket watcher and closing its client hub **without killing any
-    /// PTY or daemon**. Returns the canvas wall IDs of every session unmounted from that namespace.
+    /// Detach an extra namespace (`name` or `role=namespace`) at runtime without killing any PTY.
     pub fn detach_extra_namespace(&mut self, spec: &str) -> Vec<String> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -592,7 +561,6 @@ impl Sessions {
             return Vec::new();
         };
 
-        // 1. Cancel any background reconnect watcher before removing the slot.
         self.extras[pos].epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.extras[pos].watch_wake.lock() {
             if let Some(w) = guard.take() {
@@ -605,7 +573,6 @@ impl Sessions {
             }
         }
 
-        // 2. Drop queued appearance notifications belonging to this extra namespace.
         let removed_extra_ref = &self.extras;
         self.external_appeared.retain(|wid| {
             !matches!(
@@ -614,7 +581,6 @@ impl Sessions {
             )
         });
 
-        // 3. Unmount every tracked live session from this namespace (unsubscribe only, never kill).
         let detached_ids: Vec<String> = self
             .live
             .iter()
@@ -627,7 +593,6 @@ impl Sessions {
             self.live.remove(wid);
         }
 
-        // 4. Shut down the client hub and remove the extra slot, keeping remaining indices aligned.
         let removed = self.extras.remove(pos);
         if let Some(hub) = removed.hub {
             hub.shutdown();
@@ -642,7 +607,7 @@ impl Sessions {
         detached_ids
     }
 
-    /// Underlying [`TerminalSession`] for `id`, if currently adopted.
+    /// Underlying [`TerminalSession`] for `id`, if currently tracked.
     pub fn session(&self, id: &str) -> Option<&TerminalSession> {
         self.live.get(id).map(|t| &t.session)
     }
@@ -657,12 +622,12 @@ impl Sessions {
         self.live.get(id).map(|t| t.session.role())
     }
 
-    /// Current terminal owner reported by `EVENT owner` (protocol 1.9), if tracked and owned.
+    /// Current terminal owner reported by `EVENT state`, if tracked and owned.
     pub fn owner(&self, id: &str) -> Option<&OwnerInfo> {
         self.live.get(id).and_then(|t| t.session.owner())
     }
 
-    /// Most recent interactive writer reported by `EVENT writer` (protocol 1.9), if tracked.
+    /// Most recent interactive writer reported by `EVENT state`, if tracked.
     pub fn last_writer(&self, id: &str) -> Option<&WriterInfo> {
         self.live.get(id).and_then(|t| t.session.last_writer())
     }
@@ -679,21 +644,24 @@ impl Sessions {
             .is_some_and(|t| t.session.is_transient_owner())
     }
 
-    /// Whether panel `id` is currently marked visible (`panel_shown` vs `panel_hidden`).
+    /// Whether panel `id` itself is shown (`wall.show` vs `wall.hide`).
     pub fn is_panel_visible(&self, id: &str) -> Option<bool> {
-        self.live.get(id).map(|t| t.session.is_visible())
+        self.live.get(id).map(|t| t.session.is_panel_visible())
     }
 
-    /// Queues an asynchronous 1.9 `take` on `id` (`News::Role` / `News::Owner` / `News::TakeRefused`
-    /// arrive on [`Self::pump`]).
+    /// Whether the entire window is currently suspended (`Op::Suspend { all: true }`).
+    pub fn is_window_suspended(&self) -> bool {
+        self.window_suspended
+    }
+
+    /// Queues an asynchronous `take` on `id` (`News::State` / `News::TakeRefused` arrive on pump).
     pub fn take(&mut self, id: &str, opts: TakeOptions) {
         if let Some(tracked) = self.live.get(id) {
             tracked.session.send_take(opts);
         }
     }
 
-    /// Synchronous 1.9 `take` on `id`, returning [`TakeReply`] or a wire refusal (`code::OWNED`
-    /// carrying `error.owner()`).
+    /// Synchronous `take` on `id`.
     pub fn take_sync(
         &mut self,
         id: &str,
@@ -708,15 +676,14 @@ impl Sessions {
         tracked.session.take(opts)
     }
 
-    /// Queues an asynchronous 1.9 `release` on `id`, demoting in place to `attach` (`lossy`) and
-    /// clearing any cached transient lease token.
+    /// Queues an asynchronous `release` on `id`.
     pub fn release(&mut self, id: &str, restore: Option<(u16, u16)>) {
         if let Some(tracked) = self.live.get(id) {
             tracked.session.send_release(restore);
         }
     }
 
-    /// Synchronous 1.9 `release` on `id`.
+    /// Synchronous `release` on `id`.
     pub fn release_sync(
         &mut self,
         id: &str,
@@ -731,15 +698,14 @@ impl Sessions {
         tracked.session.release(restore)
     }
 
-    /// Queues a coalesced advisory 1.9 `viewport` update `(cols, rows)` on `id` (never resizes
-    /// the PTY; `unsupported` on 1.8 peers is ignored silently).
+    /// Queues a coalesced advisory `viewport` update `(cols, rows)` on `id`.
     pub fn viewport(&mut self, id: &str, cols: u16, rows: u16) {
         if let Some(tracked) = self.live.get(id) {
             tracked.session.send_viewport(cols, rows);
         }
     }
 
-    /// Synchronous advisory 1.9 `viewport` update on `id`.
+    /// Synchronous advisory `viewport` update on `id`.
     pub fn viewport_sync(&self, id: &str, cols: u16, rows: u16) -> Result<(), termd_client::Error> {
         let Some(tracked) = self.live.get(id) else {
             return Err(termd_client::Error::Wire(termd_client::WireError::new(
@@ -750,7 +716,7 @@ impl Sessions {
         tracked.session.viewport(cols, rows)
     }
 
-    /// Synchronous 1.9 `sync` barrier ordered behind all prior input on `id`.
+    /// Synchronous `sync` barrier ordered behind all prior input on `id`.
     pub fn sync_input(&self, id: &str) -> Result<SyncReply, termd_client::Error> {
         let Some(tracked) = self.live.get(id) else {
             return Err(termd_client::Error::Wire(termd_client::WireError::new(
@@ -761,569 +727,178 @@ impl Sessions {
         tracked.session.sync()
     }
 
-    /// Marks panel `id` hidden (`panel_hidden`): durable `Role::Own` is untouched, VT parsing and
-    /// screen publishes pause (zero wakeups on hidden floods), and transient leases release
-    /// immediately.
+    /// Marks individual panel `id` hidden (`wall.hide`).
     pub fn panel_hidden(&mut self, id: &str) {
         self.set_panel_visible(id, false);
     }
 
-    /// Marks panel `id` visible (`panel_shown`): resumes VT parsing and requests an authoritative
-    /// `REPAINT` so zero stale frames render.
+    /// Marks individual panel `id` shown (`wall.show`).
     pub fn panel_shown(&mut self, id: &str) {
         self.set_panel_visible(id, true);
     }
 
-    /// Sets panel `id`'s visibility (`true` = `panel_shown`, `false` = `panel_hidden`).
+    /// Sets individual panel `id`'s visibility (`true` = `wall.show`, `false` = `wall.hide`),
+    /// sending per-handle `Op::Suspend` when effective visibility changes.
     pub fn set_panel_visible(&mut self, id: &str, visible: bool) {
         if let Some(tracked) = self.live.get(id) {
             tracked.session.set_visible(visible);
         }
-    }
-
-    /// Updates visibility for every tracked panel (e.g. window occluded/minimized vs shown).
-    pub fn set_all_panels_visible(&mut self, visible: bool) {
-        for tracked in self.live.values() {
-            tracked.session.set_visible(visible);
-        }
-    }
-
-    /// Configures the path of `agent bus run`'s mux Unix socket (`<rmuxai data dir>/bus/mux.sock`)
-    /// that the wall dials directly on demand without spawning or supervising any child process.
-    pub fn set_remote_mux_socket(&mut self, socket_path: PathBuf) {
-        let changed = {
-            let mut guard = self
-                .remote
-                .socket_path
-                .lock()
-                .expect("remote socket_path mutex poisoned");
-            let changed = guard.as_ref() != Some(&socket_path);
-            *guard = Some(socket_path);
-            changed
-        };
-        if changed && self.remote.hub.is_none() {
-            if let Ok(guard) = self.remote.watch_wake.lock() {
-                if let Some(w) = guard.as_ref() {
-                    w.trigger();
-                }
+        // Keep any queued remote re-subscribe seed aligned with panel visibility.
+        for ns_hub in self.remote.hubs.values_mut() {
+            if let Some(req) = ns_hub.pending.get_mut(id) {
+                req.seed.panel_visible = visible;
             }
         }
     }
 
-    fn install_remote_hub(&mut self, hub: SessionHub) {
-        self.remote.mux_tx = None;
-        if let Some(prev) = self.remote.hub.take() {
-            prev.shutdown();
-        }
-        self.remote.in_flight_resubs.clear();
-        for (_, req) in std::mem::take(&mut self.remote.in_flight_attaches) {
-            if !self.remote.pending_attaches.iter().any(|p| p.id == req.id) {
-                self.remote.pending_attaches.push(req);
-            }
-        }
-        hub.set_theme(self.options.theme.clone());
-        self.remote.hub_gen = self.remote.hub_gen.wrapping_add(1);
-        if let Ok(mut guard) = self.remote.sub_outcomes.lock() {
-            guard.clear();
-        }
-
-        let (tx, rx) = mpsc::channel::<MuxSubRequest>();
-        let worker_hub = hub.clone_handle();
-        let outcomes = Arc::clone(&self.remote.sub_outcomes);
-        let wake = Arc::clone(&self.wake);
-        let hub_gen = self.remote.hub_gen;
-        match thread::Builder::new()
-            .name("term-mux-sub".into())
-            .spawn(move || {
-                while let Ok(req) = rx.recv() {
-                    let result = worker_hub.attach_with_options(&Subscribe {
-                        history_rows: Some(0),
-                        flow: Some(Flow::Lossy),
-                        ..Subscribe::raw(&req.id, req.role)
-                    });
-                    if let Ok(mut guard) = outcomes.lock() {
-                        guard.push_back((hub_gen, MuxSubOutcome { req, result }));
-                    }
-                    wake();
-                }
-            }) {
-            Ok(_) => {
-                self.remote.mux_tx = Some(tx);
-            }
-            Err(err) => {
-                log::warn!("failed to spawn term-mux-sub worker: {err}");
-                self.remote.mux_tx = None;
-            }
-        }
-        self.remote.hub = Some(hub);
-    }
-
-    fn enqueue_mux_attach(&mut self, req: PendingRemoteAttach) -> Result<(), RemoteAttachError> {
-        if let Some(existing) = self.remote.in_flight_attaches.get_mut(&req.id) {
-            existing.role = req.role;
-            existing.restored = existing.restored && req.restored;
-            return Ok(());
-        }
-        let Some(ref tx) = self.remote.mux_tx else {
-            return Err(RemoteAttachError::BridgeUnavailable(
-                "remote mux subscribe worker is unavailable".into(),
-            ));
-        };
-        let sub_req = MuxSubRequest {
-            id: req.id.clone(),
-            host: req.host.clone(),
-            role: req.role,
-            kind: MuxSubKind::Attach {
-                restored: req.restored,
-            },
-        };
-        tx.send(sub_req).map_err(|_| {
-            RemoteAttachError::BridgeUnavailable("remote mux subscribe worker closed".into())
-        })?;
-        self.remote.in_flight_attaches.insert(req.id.clone(), req);
-        Ok(())
-    }
-
-    fn enqueue_mux_resub(&mut self, id: String, host: String, role: Role) {
-        if !self.remote.in_flight_resubs.insert(id.clone()) {
-            return;
-        }
-        let Some(ref tx) = self.remote.mux_tx else {
-            self.remote.in_flight_resubs.remove(&id);
-            return;
-        };
-        if tx
-            .send(MuxSubRequest {
-                id: id.clone(),
-                host,
-                role,
-                kind: MuxSubKind::Resubscribe,
-            })
-            .is_err()
-        {
-            self.remote.in_flight_resubs.remove(&id);
-        }
-    }
-
-    /// Resubscribes a session whose explicit `repaint` was refused so it receives a fresh
-    /// authoritative `REPAINT` without stealing or escalating ownership.
-    fn resubscribe_after_repaint_refusal(&mut self, id: &str, news: &mut Vec<News>) -> bool {
-        let Some(origin) = self.live.get(id).map(|t| t.origin.clone()) else {
-            return false;
-        };
-        if let SessionOrigin::Remote {
-            host,
-            requested_role,
-        } = origin
-        {
-            self.enqueue_mux_resub(id.to_owned(), host, requested_role);
-            return false;
-        }
-
-        let Some(mut prev) = self.live.remove(id) else {
-            return false;
-        };
-        let prev_role = prev.session.role();
-        let prev_transient = prev.session.is_transient_owner();
-        let prev_lease = prev.session.cached_lease().cloned();
-        let prev_visible = prev.session.is_visible();
-        let prev_repaint_unsupported = prev.session.is_repaint_unsupported();
-        let prev_conn_state = prev.reported_conn_state.clone();
-        let prev_reported_role = prev.reported_role;
-        let prev_owner = prev.reported_owner.clone();
-        let prev_writer = prev.reported_writer.clone();
-        let prev_size = prev.reported_size;
-
-        // Unsubscribe synchronously BEFORE re-subscribing: `g3d-termd` allows at most one
-        // subscription per terminal per connection and rejects an overlapping subscribe with
-        // `already_subscribed`.
-        prev.session.unsubscribe_sync();
-        drop(prev);
-
-        // Never escalate a transient lease into durable `Role::Own` across resubscribe.
-        let resub_role = if prev_transient {
-            Role::Attach
-        } else {
-            prev_role
-        };
-
-        let (res, next_origin, is_agents_extra) = match origin {
-            SessionOrigin::Primary => {
-                let res = if resub_role == Role::Own {
-                    self.hub.attach_owner(id, None)
-                } else {
-                    self.hub
-                        .attach_with_options(&Subscribe::raw(id, resub_role))
-                };
-                (res, SessionOrigin::Primary, false)
-            }
-            SessionOrigin::Extra { idx, raw_id } => {
-                let Some(extra) = self.extras.get(idx) else {
-                    news.push(News::Ended { id: id.to_owned() });
-                    return false;
-                };
-                let ns_name = extra.name.clone();
-                let Some(ref ehub) = extra.hub else {
-                    news.push(News::Ended { id: id.to_owned() });
-                    return false;
-                };
-                let res = ehub.attach_with_options(&Subscribe {
-                    flow: Some(Flow::Lossy),
-                    ..Subscribe::raw(&raw_id, resub_role)
-                });
-                (
-                    res,
-                    SessionOrigin::Extra { idx, raw_id },
-                    ns_name == "agents",
-                )
-            }
-            SessionOrigin::Remote { .. } => unreachable!("handled above"),
-        };
-
-        match res {
-            Ok(mut session) => {
-                if is_agents_extra {
-                    session.set_dismissible_on_close(true);
-                }
-                if prev_repaint_unsupported {
-                    session.mark_repaint_unsupported();
-                }
-                if !prev_visible {
-                    session.set_visible(false);
-                } else if prev_transient {
-                    if let Some(lease) = prev_lease {
-                        session.arm_lease_recall(lease);
-                    }
-                }
-                let pumped = session.pump();
-                let mut next = TrackedSession::new(session, next_origin);
-                let next_size = (next.session.screen().cols, next.session.screen().rows);
-                if next_size != prev_size && next.session.conn_state().is_live() {
-                    next.reported_size = next_size;
-                    news.push(News::Resized {
-                        id: id.to_owned(),
-                        cols: next_size.0,
-                        rows: next_size.1,
-                    });
-                } else {
-                    next.reported_size = prev_size;
-                }
-                if next.session.conn_state() != &prev_conn_state {
-                    let next_state = next.session.conn_state().clone();
-                    next.reported_conn_state = next_state.clone();
-                    news.push(News::ConnState {
-                        id: id.to_owned(),
-                        state: next_state,
-                    });
-                } else {
-                    next.reported_conn_state = prev_conn_state;
-                }
-                let next_role = next.session.role();
-                let next_role_seq = next.session.role_seq();
-                let next_role_reason = next.session.role_reason().map(str::to_owned);
-                if next_role != prev_reported_role || next_role_reason.is_some() {
-                    next.reported_role = next_role;
-                    next.reported_role_seq = next_role_seq;
-                    news.push(News::Role {
-                        id: id.to_owned(),
-                        role: next_role,
-                        owner: next.session.owner().map(|o| o.client.clone()),
-                        reason: next_role_reason,
-                    });
-                } else {
-                    next.reported_role = prev_reported_role;
-                    next.reported_role_seq = next_role_seq;
-                }
-                if let Some(delta) = next.session.take_fill_delta() {
-                    news.push(News::Filled {
-                        id: id.to_owned(),
-                        resized: delta.resized,
-                        scrolled_top: delta.scrolled_top,
-                        within_margins: delta.within_margins,
-                        rewritten_cols: delta.rewritten_cols,
-                        vt_errors: delta.vt_errors,
-                    });
-                }
-                if next.session.owner() != prev_owner.as_ref() {
-                    let next_owner = next.session.owner().cloned();
-                    next.reported_owner = next_owner.clone();
-                    news.push(News::Owner {
-                        id: id.to_owned(),
-                        owner: next_owner,
-                    });
-                } else {
-                    next.reported_owner = prev_owner;
-                }
-                if next.session.last_writer() != prev_writer.as_ref() {
-                    let next_writer = next.session.last_writer().cloned();
-                    next.reported_writer = next_writer.clone();
-                    news.push(News::Writer {
-                        id: id.to_owned(),
-                        writer: next_writer,
-                    });
-                } else {
-                    next.reported_writer = prev_writer;
-                }
-                self.live.insert(id.to_owned(), next);
-                pumped
-            }
-            Err(err) => {
-                log::warn!("resubscribe {id} after refused repaint failed: {err}");
-                news.push(News::Ended { id: id.to_owned() });
-                false
-            }
-        }
-    }
-
-    /// Connects eagerly to an existing `agent bus run` mux Unix socket and remembers its path for
-    /// passive reconnect watching on EOF (used by tests and proxy harnesses).
-    pub fn connect_remote_socket(&mut self, socket_path: PathBuf) -> Result<(), RemoteAttachError> {
-        let hub = connect_mux_socket(
-            &Target::socket(&socket_path),
-            (*self.options).clone(),
-            Arc::clone(&self.wake),
-        )?;
-        *self
-            .remote
-            .socket_path
-            .lock()
-            .expect("remote socket_path mutex poisoned") = Some(socket_path);
-        self.install_remote_hub(hub);
-        let pending = std::mem::take(&mut self.remote.pending_attaches);
-        for req in pending {
-            if !self.live.contains_key(&req.id) {
-                if let Err(err) = self.enqueue_mux_attach(req.clone()) {
-                    self.pending_news.push(News::RemoteAttachFailed {
-                        id: req.id,
-                        error: err,
-                        restored: req.restored,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn remote_socket_path(&self) -> Option<PathBuf> {
-        self.remote.socket_path.lock().ok().and_then(|g| g.clone())
-    }
-
-    /// Starts (or wakes) the passive kernel `SocketWatcher` (inotify/kqueue) thread dialing
-    /// `agent bus run`'s `<data dir>/bus/mux.sock`. Zero timers, zero child processes: sleeps in
-    /// the kernel until `mux.sock` appears/changes or an OS wake, network, `Alive`, or user retry
-    /// triggers `watch_wake`.
-    fn start_remote_mux_watcher(&self) {
-        if self.dropped.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(initial_socket_path) = self.remote_socket_path() else {
-            return;
-        };
-        if self
-            .remote
-            .watching_reconnect
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            // Watcher is already active: nudge it immediately so a fresh attach/retry/probe dials
-            // right away without waiting for another fs event.
-            if let Ok(guard) = self.remote.watch_wake.lock() {
-                if let Some(w) = guard.as_ref() {
-                    w.trigger();
-                }
-            }
-            return;
-        }
-        let socket_path_slot = Arc::clone(&self.remote.socket_path);
-        let options = (*self.options).clone();
-        let wake = Arc::clone(&self.wake);
-        let slot = Arc::clone(&self.remote.reconnected_hub);
-        let watching = Arc::clone(&self.remote.watching_reconnect);
-        let watch_wake_slot = Arc::clone(&self.remote.watch_wake);
-        let dial_fail_gen = Arc::clone(&self.remote.dial_fail_gen);
-        let last_dial_error = Arc::clone(&self.remote.last_dial_error);
-        let dropped = Arc::clone(&self.dropped);
-
-        let watching_err = Arc::clone(&watching);
-        if let Err(err) = thread::Builder::new()
-            .name("term-mux-watch".into())
-            .spawn(move || {
-                let mut current_path = initial_socket_path;
-                let mut watcher = match SocketWatcher::new(current_path.clone(), None) {
-                    Ok((watcher, watch_wake)) => {
-                        if let Ok(mut guard) = watch_wake_slot.lock() {
-                            if dropped.load(Ordering::Acquire) {
-                                watching.store(false, Ordering::Release);
-                                return;
-                            }
-                            *guard = Some(watch_wake);
-                        }
-                        watcher
-                    }
-                    Err(err) => {
-                        log::warn!("term-mux-watch: could not open fs watcher: {err}");
-                        if let Ok(mut guard) = last_dial_error.lock() {
-                            *guard = Some(RemoteAttachError::BridgeUnavailable(format!(
-                                "mux socket watcher: {err}"
-                            )));
-                        }
-                        dial_fail_gen.fetch_add(1, Ordering::AcqRel);
-                        watching.store(false, Ordering::Release);
-                        wake();
-                        return;
-                    }
-                };
-
-                loop {
-                    if dropped.load(Ordering::Acquire) {
-                        break;
-                    }
-                    // Pick up an updated discovered path if `agent bus status --json` finished
-                    // with a non-default data directory while we were watching.
-                    if let Ok(guard) = socket_path_slot.lock() {
-                        if let Some(ref latest) = *guard {
-                            if *latest != current_path {
-                                if let Ok((next_w, next_wake)) =
-                                    SocketWatcher::new(latest.clone(), None)
-                                {
-                                    if let Ok(mut wg) = watch_wake_slot.lock() {
-                                        *wg = Some(next_wake);
-                                    }
-                                    watcher = next_w;
-                                    current_path = latest.clone();
-                                }
-                            }
-                        }
-                    }
-                    // Arm directory watch BEFORE dialing so a concurrent bind stays queued.
-                    watcher.arm();
-                    let sock_sig = path_signature(&current_path);
-                    match connect_mux_socket(
-                        &Target::socket(&current_path),
-                        options.clone(),
-                        Arc::clone(&wake),
-                    ) {
-                        Ok(new_hub) => {
-                            if !dropped.load(Ordering::Acquire) {
-                                if let Ok(mut guard) = slot.lock() {
-                                    *guard = Some(new_hub);
-                                }
-                                if let Ok(mut guard) = last_dial_error.lock() {
-                                    *guard = None;
-                                }
-                            }
-                            if let Ok(mut guard) = watch_wake_slot.lock() {
-                                *guard = None;
-                            }
-                            watching.store(false, Ordering::Release);
-                            wake();
-                            return;
-                        }
-                        Err(err) => {
-                            if let Ok(mut guard) = last_dial_error.lock() {
-                                *guard = Some(err);
-                            }
-                            dial_fail_gen.fetch_add(1, Ordering::AcqRel);
-                            wake();
-                        }
-                    }
-
-                    // Sleep in the kernel until `mux.sock` appears/changes or an explicit event
-                    // (`wake`, `network`, `alive`, `retry`, new attach) nudges us. On platforms
-                    // whose directory watch has no child filename (macOS kqueue), ignore sibling
-                    // bus-dir churn while `mux.sock` itself is still absent.
-                    loop {
-                        match watcher.wait() {
-                            WatchEvent::Closed => {
-                                if let Ok(mut guard) = watch_wake_slot.lock() {
-                                    *guard = None;
-                                }
-                                watching.store(false, Ordering::Release);
-                                return;
-                            }
-                            WatchEvent::Woken => break,
-                            WatchEvent::Changed => {
-                                if sock_sig.is_none() && path_signature(&current_path).is_none() {
-                                    watcher.arm();
-                                    continue;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Ok(mut guard) = watch_wake_slot.lock() {
-                    *guard = None;
-                }
-                watching.store(false, Ordering::Release);
-            })
-        {
-            log::warn!("failed to spawn term-mux-watch thread: {err}");
-            watching_err.store(false, Ordering::Release);
-        }
-    }
-
-    /// Attaches a remote terminal (`<host>/<ns>/<terminal>` or `<name>@<host>`) over
-    /// `agent bus run`'s mux socket with [`Role::Attach`] and [`Flow::Lossy`].
+    /// Sets window-wide suspension (minimize / occlude vs restore).
     ///
-    /// Never blocks the window thread dialing `mux.sock` or waiting on a remote bus subscribe RPC:
-    /// returns [`RemoteAttachOutcome::Attached`] immediately only if `remote_id` is already tracked
-    /// locally, else queues the subscribe onto the background mux worker (starting the passive
-    /// `SocketWatcher` dialer if not yet connected) and returns [`RemoteAttachOutcome::Pending`],
-    /// delivering [`News::RemoteAttached`] or [`News::RemoteAttachFailed`] on [`Self::pump`].
+    /// - On `suspended == true`: releases transient leases locally, then sends ONE connection-wide
+    ///   `Op::Suspend { all: Some(true), suspended: true }` per active hub.
+    /// - On `suspended == false`: marks every visible panel `awaiting_unsuspend_state = true` so
+    ///   pre-hide `role`/`owner`/`size` are never acted upon, then sends ONE connection-wide
+    ///   `Op::Suspend { all: Some(true), suspended: false }` per active hub when all panels on
+    ///   that hub are shown (or per-handle `suspended: false` for only the shown panels when some
+    ///   panels on that hub are individually hidden).
+    pub fn set_window_suspended(&mut self, suspended: bool) {
+        if self.window_suspended == suspended {
+            return;
+        }
+        self.window_suspended = suspended;
+        for tracked in self.live.values() {
+            tracked.session.note_window_suspended(suspended);
+        }
+        for ns_hub in self.remote.hubs.values_mut() {
+            for req in ns_hub.pending.values_mut() {
+                req.seed.window_suspended = suspended;
+            }
+        }
+
+        // Helper to emit 1 connection-wide `Op::Suspend { all: true }` when possible.
+        let dispatch_for_hub = |hub: &SessionHub, handles: &[(u32, bool)]| {
+            if handles.is_empty() {
+                return;
+            }
+            if suspended {
+                hub.send_suspend_all(true);
+            } else if handles.iter().all(|&(_, pv)| pv) {
+                hub.send_suspend_all(false);
+            } else {
+                for &(h, pv) in handles {
+                    if pv {
+                        hub.send_suspend_handle(h, false);
+                    }
+                }
+            }
+        };
+
+        let primary_handles: Vec<(u32, bool)> = self
+            .live
+            .values()
+            .filter(|t| matches!(t.origin, SessionOrigin::Primary) && !t.session.is_ended())
+            .map(|t| (t.session.handle(), t.session.is_panel_visible()))
+            .collect();
+        dispatch_for_hub(&self.hub, &primary_handles);
+
+        for (idx, extra) in self.extras.iter().enumerate() {
+            let Some(ref ehub) = extra.hub else {
+                continue;
+            };
+            let handles: Vec<(u32, bool)> = self
+                .live
+                .values()
+                .filter(|t| {
+                    matches!(t.origin, SessionOrigin::Extra { idx: i, .. } if i == idx)
+                        && !t.session.is_ended()
+                })
+                .map(|t| (t.session.handle(), t.session.is_panel_visible()))
+                .collect();
+            dispatch_for_hub(ehub, &handles);
+        }
+
+        for ((host, ns), ns_hub) in &self.remote.hubs {
+            let Some(ref rhub) = ns_hub.hub else {
+                continue;
+            };
+            let handles: Vec<(u32, bool)> = self
+                .live
+                .values()
+                .filter(|t| {
+                    matches!(
+                        &t.origin,
+                        SessionOrigin::Remote { host: h, ns: n, .. } if h == host && n == ns
+                    ) && !t.session.is_ended()
+                })
+                .map(|t| (t.session.handle(), t.session.is_panel_visible()))
+                .collect();
+            dispatch_for_hub(rhub, &handles);
+        }
+    }
+
+    /// Alias for [`Self::set_window_suspended`] (`visible == !suspended`).
+    pub fn set_all_panels_visible(&mut self, visible: bool) {
+        self.set_window_suspended(!visible);
+    }
+
+    /// Configures `rmuxai`'s generic byte-stream socket (`<bus_dir>/stream.sock`) and starts (or
+    /// updates) the passive zero-timer [`BusLinkWatcher`].
+    pub fn set_remote_stream_socket(&mut self, socket_path: PathBuf) {
+        let changed = self.remote.socket_path.as_ref() != Some(&socket_path);
+        self.remote.socket_path = Some(socket_path.clone());
+        if let Some(ref watcher) = self.remote.watcher {
+            if changed {
+                watcher.update_socket_path(socket_path);
+            }
+        } else {
+            self.remote.watcher = Some(BusLinkWatcher::start(socket_path, Arc::clone(&self.wake)));
+        }
+    }
+
+    /// Attaches a remote terminal (`<host>/<ns>/<terminal>`) over bus `stream.sock` with
+    /// [`Role::Attach`] and [`Flow::Lossy`].
     pub fn attach_remote(
         &mut self,
         remote_id: &str,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        self.attach_remote_inner(remote_id, Role::Attach, false)
+        self.attach_remote_inner(remote_id, Role::Attach, false, false)
     }
 
-    /// Attaches a remote terminal over `agent bus run`'s mux socket with an explicit subscription
-    /// `role` ([`Role::Attach`] or [`Role::Watch`]) and [`Flow::Lossy`].
-    ///
-    /// `mux.sock` rejects [`Role::Own`] on `subscribe` (callers promote via `take` after
-    /// attaching), so [`Role::Own`] returns [`RemoteAttachError::BadRequest`].
+    /// Attaches a remote terminal over bus `stream.sock` with an explicit [`Role`] (`Attach` or
+    /// `Watch`; `Role::Own` is rejected with `BadRequest`).
     pub fn attach_remote_with_role(
         &mut self,
         remote_id: &str,
         role: Role,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        self.attach_remote_inner(remote_id, role, false)
+        self.attach_remote_inner(remote_id, role, false, false)
     }
 
-    /// Attaches a remote terminal in read-only [`Role::Watch`] mode over `agent bus run`'s mux
-    /// socket with [`Flow::Lossy`].
+    /// Attaches a remote terminal in read-only [`Role::Watch`] mode over bus `stream.sock`.
     pub fn attach_remote_watch(
         &mut self,
         remote_id: &str,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        self.attach_remote_inner(remote_id, Role::Watch, false)
+        self.attach_remote_inner(remote_id, Role::Watch, false, false)
     }
 
-    /// Same as [`Self::attach_remote`], tagged as a boot-restore attach so a missing `mux.sock`
-    /// keeps the panel mounted in `Reconnecting(BusDropped)` and auto-attaches once the bus returns.
+    /// Boot-restore remote attach over bus `stream.sock`.
     pub fn attach_remote_restored(
         &mut self,
         remote_id: &str,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        self.attach_remote_inner(remote_id, Role::Attach, true)
+        self.attach_remote_inner(remote_id, Role::Attach, true, false)
     }
 
-    /// Same as [`Self::attach_remote_with_role`], tagged as a boot-restore attach so a missing
-    /// `mux.sock` keeps the panel mounted in `Reconnecting(BusDropped)` and auto-attaches once the
-    /// bus returns.
+    /// Boot-restore remote attach with an explicit [`Role`].
     pub fn attach_remote_restored_with_role(
         &mut self,
         remote_id: &str,
         role: Role,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        self.attach_remote_inner(remote_id, role, true)
+        self.attach_remote_inner(remote_id, role, true, false)
     }
 
-    /// Replaces any existing tracked remote session for `remote_id` in place (used when an agent
-    /// is resumed/revived via `removed(replaced)` + `spawned` while its panel or `[exited]` card
-    /// is still mounted or pending boot restore), queuing a fresh off-thread mux subscribe without
-    /// disturbing canvas layout.
+    /// Replaces any existing tracked remote session for `remote_id` in place.
     pub fn replace_remote(
         &mut self,
         remote_id: &str,
@@ -1332,39 +907,29 @@ impl Sessions {
         self.replace_remote_with_role(remote_id, Role::Attach, restored)
     }
 
-    /// Same as [`Self::replace_remote`], subscribing with an explicit [`Role`] ([`Role::Attach`]
-    /// or [`Role::Watch`]). Validates `remote_id`, `role`, and mux availability before touching
-    /// any existing live or pending session so a rejected call is side-effect-free.
+    /// Replaces any existing tracked remote session for `remote_id` with an explicit [`Role`].
     pub fn replace_remote_with_role(
         &mut self,
         remote_id: &str,
         role: Role,
         restored: bool,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        validate_remote_attach_target(remote_id, role)?;
-        if self.remote.hub.is_some() {
-            if self.remote.mux_tx.is_none() {
-                return Err(RemoteAttachError::BridgeUnavailable(
-                    "remote mux subscribe worker is unavailable".into(),
-                ));
-            }
-        } else if self.remote_socket_path().is_none() {
-            return Err(RemoteAttachError::BridgeUnavailable(
-                "remote mux socket is not configured".into(),
+        let (host, ns, _) = validate_remote_attach_target(remote_id, role)?;
+        let (host, ns) = (host.to_owned(), ns.to_owned());
+        if self.remote.socket_path.is_none() {
+            return Err(RemoteAttachError::BusStreamUnavailable(
+                "remote bus stream.sock is not configured".into(),
             ));
         }
         self.live.remove(remote_id);
-        self.remote.pending_attaches.retain(|p| p.id != remote_id);
-        self.remote.in_flight_attaches.remove(remote_id);
-        self.remote.in_flight_resubs.remove(remote_id);
-        self.attach_remote_inner(remote_id, role, restored)
+        if let Some(ns_hub) = self.remote.hubs.get_mut(&(host, ns)) {
+            ns_hub.pending.remove(remote_id);
+            ns_hub.in_flight.remove(remote_id);
+        }
+        self.attach_remote_inner(remote_id, role, restored, false)
     }
 
-    /// Clears any stale detach marker for extra-namespace terminal `id` (used when an explicit
-    /// bus `spawned` event beats `agents` termd publishing `agent-<name>` so `status_follow`
-    /// adopts or resumes it in place as soon as the PTY appears). If this extra namespace is still
-    /// awaiting its first post-boot connect filter, also allowlists `id` so the newly spawned
-    /// agent is never parked detached when the daemon comes up.
+    /// Clears any stale detach marker for extra-namespace terminal `id`.
     pub fn allow_extra_appear(&mut self, id: &str) {
         if let Some((idx, raw_id)) = self.resolve_extra_id(id) {
             self.extras[idx].detached_raw_ids.remove(&raw_id);
@@ -1379,9 +944,10 @@ impl Sessions {
         remote_id: &str,
         role: Role,
         restored: bool,
+        force_dial: bool,
     ) -> Result<RemoteAttachOutcome, RemoteAttachError> {
-        let parsed = validate_remote_attach_target(remote_id, role)?;
-        let host = parsed.0;
+        let (host, ns, terminal) = validate_remote_attach_target(remote_id, role)?;
+        let (host, ns, terminal) = (host.to_owned(), ns.to_owned(), terminal.to_owned());
         if let Some(tracked) = self.live.get(remote_id) {
             if !tracked.session.conn_state().is_ended() {
                 let s = tracked.session.screen();
@@ -1392,70 +958,543 @@ impl Sessions {
                     role: tracked.session.role(),
                 });
             }
-            // Existing entry is a stale `[exited]` card: replace it with a fresh subscribe.
             self.live.remove(remote_id);
         }
-        let req = PendingRemoteAttach {
-            id: remote_id.to_owned(),
-            host: host.to_owned(),
-            role,
-            restored,
-            notified_bus_down: false,
-        };
-        if self.remote.hub.is_some() {
-            self.enqueue_mux_attach(req)?;
-            return Ok(RemoteAttachOutcome::Pending);
-        }
-
-        if self.remote_socket_path().is_none() {
-            return Err(RemoteAttachError::BridgeUnavailable(
-                "remote mux socket is not configured".into(),
+        let Some(sock) = self.remote.socket_path.clone() else {
+            return Err(RemoteAttachError::BusStreamUnavailable(
+                "remote bus stream.sock is not configured".into(),
             ));
+        };
+        if self.remote.watcher.is_none() {
+            self.remote.watcher = Some(BusLinkWatcher::start(sock, Arc::clone(&self.wake)));
         }
 
-        if let Some(existing) = self
+        // If `stream.sock` already failed at boot before ever serving (A2 fail loud), report
+        // immediately rather than pretending we are reconnecting.
+        if !force_dial && !self.remote.ever_served {
+            if let Some(detail) = self.remote.stream_unavailable.clone() {
+                let err = RemoteAttachError::BusStreamUnavailable(detail);
+                if !restored {
+                    return Err(err);
+                }
+                let ns_hub = self
+                    .remote
+                    .hubs
+                    .entry((host.clone(), ns.clone()))
+                    .or_default();
+                ns_hub.pending.insert(
+                    remote_id.to_owned(),
+                    PendingRemoteSub {
+                        wall_id: remote_id.to_owned(),
+                        host,
+                        ns,
+                        terminal,
+                        role,
+                        restored: true,
+                        resubscribe: false,
+                        last_created_at: None,
+                        seed: SessionSeed {
+                            panel_visible: true,
+                            window_suspended: self.window_suspended,
+                            saved_lease: None,
+                            was_durable_owner: false,
+                            dismissible_on_close: true,
+                        },
+                        notified_unavailable: true,
+                    },
+                );
+                self.pending_news.push(News::RemoteAttachFailed {
+                    id: remote_id.to_owned(),
+                    error: err,
+                    restored: true,
+                });
+                (self.wake)();
+                return Ok(RemoteAttachOutcome::Pending);
+            }
+        }
+
+        // If `watch_links` already told us this host is offline, skip a futile dial.
+        if !force_dial {
+            if let Some(link) = self.remote.host_links.get(&host).filter(|st| !st.up) {
+                let detail = link
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("host '{host}' is offline"));
+                let err = RemoteAttachError::HostOffline(detail);
+                if restored {
+                    let ns_hub = self
+                        .remote
+                        .hubs
+                        .entry((host.clone(), ns.clone()))
+                        .or_default();
+                    ns_hub.pending.insert(
+                        remote_id.to_owned(),
+                        PendingRemoteSub {
+                            wall_id: remote_id.to_owned(),
+                            host,
+                            ns,
+                            terminal,
+                            role,
+                            restored: true,
+                            resubscribe: false,
+                            last_created_at: None,
+                            seed: SessionSeed {
+                                panel_visible: true,
+                                window_suspended: self.window_suspended,
+                                saved_lease: None,
+                                was_durable_owner: false,
+                                dismissible_on_close: true,
+                            },
+                            notified_unavailable: true,
+                        },
+                    );
+                }
+                self.pending_news.push(News::RemoteAttachFailed {
+                    id: remote_id.to_owned(),
+                    error: err,
+                    restored,
+                });
+                (self.wake)();
+                return Ok(RemoteAttachOutcome::Pending);
+            }
+        }
+
+        let ns_hub = self
             .remote
-            .pending_attaches
-            .iter_mut()
-            .find(|p| p.id == remote_id)
-        {
+            .hubs
+            .entry((host.clone(), ns.clone()))
+            .or_default();
+        if let Some(existing) = ns_hub.in_flight.get_mut(remote_id) {
             existing.role = role;
             existing.restored = existing.restored && restored;
-            existing.notified_bus_down = false;
-        } else {
-            self.remote.pending_attaches.push(req);
+            return Ok(RemoteAttachOutcome::Pending);
         }
-        self.start_remote_mux_watcher();
+        match ns_hub.pending.get_mut(remote_id) {
+            Some(existing) => {
+                existing.role = role;
+                existing.restored = existing.restored && restored;
+                existing.notified_unavailable = false;
+            }
+            None => {
+                ns_hub.pending.insert(
+                    remote_id.to_owned(),
+                    PendingRemoteSub {
+                        wall_id: remote_id.to_owned(),
+                        host: host.clone(),
+                        ns: ns.clone(),
+                        terminal,
+                        role,
+                        restored,
+                        resubscribe: false,
+                        last_created_at: None,
+                        seed: SessionSeed {
+                            panel_visible: true,
+                            window_suspended: self.window_suspended,
+                            saved_lease: None,
+                            was_durable_owner: false,
+                            dismissible_on_close: true,
+                        },
+                        notified_unavailable: false,
+                    },
+                );
+            }
+        }
+
+        if ns_hub.hub.is_some() {
+            self.flush_remote_pending(&host, &ns);
+        } else {
+            self.start_remote_dial(&host, &ns, force_dial);
+        }
         Ok(RemoteAttachOutcome::Pending)
     }
 
-    /// Lists terminals in remote `(host, ns)` (including `"*"` for all served namespaces) through
-    /// `agent bus run`'s mux socket. If not yet connected, starts the passive dialer and returns
-    /// `BridgeUnavailable` without blocking.
-    pub fn list_remote(
+    fn start_remote_dial(&mut self, host: &str, ns: &str, force: bool) {
+        if self.dropped.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(sock) = self.remote.socket_path.clone() else {
+            return;
+        };
+        if !force {
+            if self.remote.host_links.get(host).is_some_and(|st| !st.up) {
+                return;
+            }
+            if self.remote.stream_unavailable.is_some() && !self.remote.ever_served {
+                return;
+            }
+        }
+        let key = (host.to_owned(), ns.to_owned());
+        let Some(ns_hub) = self.remote.hubs.get_mut(&key) else {
+            return;
+        };
+        if ns_hub.hub.is_some() || ns_hub.dialing || ns_hub.pending.is_empty() {
+            return;
+        }
+        ns_hub.dialing = true;
+        let gen = ns_hub.gen;
+        let opts = (*self.options).clone();
+        let outcomes = Arc::clone(&self.remote.outcomes);
+        let wake = Arc::clone(&self.wake);
+        let host_owned = host.to_owned();
+        let ns_owned = ns.to_owned();
+        let thread_name = format!("term-bus-dial:{host}/{ns}");
+
+        if let Err(err) = thread::Builder::new().name(thread_name).spawn(move || {
+            let target = Target::bus_stream(sock, host_owned.clone(), ns_owned.clone());
+            let outcome = match SessionHub::connect_with(&target, opts, Arc::clone(&wake)) {
+                Ok(hub) => RemoteNsOutcome::Dialed {
+                    host: host_owned,
+                    ns: ns_owned,
+                    gen,
+                    hub,
+                },
+                Err(err) => RemoteNsOutcome::DialFailed {
+                    host: host_owned,
+                    ns: ns_owned,
+                    gen,
+                    error: RemoteAttachError::from_termd_error(err),
+                },
+            };
+            if let Ok(mut guard) = outcomes.lock() {
+                guard.push_back(outcome);
+            }
+            wake();
+        }) {
+            ns_hub.dialing = false;
+            log::warn!("failed to spawn term-bus-dial thread for {host}/{ns}: {err}");
+        }
+    }
+
+    fn flush_remote_pending(&mut self, host: &str, ns: &str) {
+        if self.dropped.load(Ordering::Acquire) {
+            return;
+        }
+        let key = (host.to_owned(), ns.to_owned());
+        let Some(ns_hub) = self.remote.hubs.get_mut(&key) else {
+            return;
+        };
+        if ns_hub.subscribing || ns_hub.pending.is_empty() {
+            return;
+        }
+        let Some(ref hub) = ns_hub.hub else {
+            return;
+        };
+
+        let batch: Vec<PendingRemoteSub> = std::mem::take(&mut ns_hub.pending)
+            .into_values()
+            .collect();
+        for req in &batch {
+            ns_hub.in_flight.insert(req.wall_id.clone(), req.clone());
+        }
+        ns_hub.subscribing = true;
+        let gen = ns_hub.gen;
+        let worker_hub = hub.clone_handle();
+        let outcomes = Arc::clone(&self.remote.outcomes);
+        let wake = Arc::clone(&self.wake);
+        let host_owned = host.to_owned();
+        let ns_owned = ns.to_owned();
+        let thread_name = format!("term-bus-sub:{host}/{ns}");
+
+        if let Err(err) = thread::Builder::new().name(thread_name).spawn(move || {
+            let sub_items: Vec<(String, Subscribe, SessionSeed)> = batch
+                .iter()
+                .map(|req| {
+                    let mut sub = subscribe_raw(&req.terminal, req.role);
+                    sub.history_rows = Some(0);
+                    sub.flow = Some(Flow::Lossy);
+                    sub.last_created_at = req.last_created_at;
+                    (req.wall_id.clone(), sub, req.seed.clone())
+                })
+                .collect();
+            let outcome = match worker_hub.attach_batch(&sub_items) {
+                Ok(results) => {
+                    let items = batch.into_iter().zip(results).collect();
+                    RemoteNsOutcome::BatchAttached {
+                        host: host_owned,
+                        ns: ns_owned,
+                        gen,
+                        items,
+                    }
+                }
+                Err(err) => RemoteNsOutcome::BatchTransportFailed {
+                    host: host_owned,
+                    ns: ns_owned,
+                    gen,
+                    reqs: batch,
+                    error: RemoteAttachError::from_termd_error(err),
+                },
+            };
+            if let Ok(mut guard) = outcomes.lock() {
+                guard.push_back(outcome);
+            }
+            wake();
+        }) {
+            ns_hub.subscribing = false;
+            log::warn!("failed to spawn term-bus-sub thread for {host}/{ns}: {err}");
+        }
+    }
+
+    fn teardown_remote_ns_hub(
         &mut self,
         host: &str,
         ns: &str,
-    ) -> Result<Vec<RemoteTermInfo>, RemoteAttachError> {
-        let Some(ref hub) = self.remote.hub else {
-            self.start_remote_mux_watcher();
-            return Err(RemoteAttachError::BridgeUnavailable(
-                "agent bus mux socket is not connected".into(),
-            ));
-        };
-        hub.list_remote(host, ns)
-            .map_err(RemoteAttachError::from_termd_error)
+        recon_state: Option<PanelConnState>,
+        requeue_live: bool,
+        news: &mut Vec<News>,
+        any_screen_changed: &mut bool,
+    ) {
+        let key = (host.to_owned(), ns.to_owned());
+        if let Some(ns_hub) = self.remote.hubs.get_mut(&key) {
+            ns_hub.gen = ns_hub.gen.wrapping_add(1);
+            ns_hub.dialing = false;
+            ns_hub.subscribing = false;
+            if let Some(prev) = ns_hub.hub.take() {
+                prev.shutdown();
+            }
+            for (wid, mut req) in std::mem::take(&mut ns_hub.in_flight) {
+                req.notified_unavailable = false;
+                ns_hub.pending.entry(wid).or_insert(req);
+            }
+        }
+
+        let affected: Vec<String> = self
+            .live
+            .iter()
+            .filter_map(|(wid, t)| match &t.origin {
+                SessionOrigin::Remote {
+                    host: h, ns: n, ..
+                } if h == host && n == ns && !t.session.conn_state().is_ended() => {
+                    Some(wid.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        for wid in affected {
+            let Some(tracked) = self.live.get_mut(&wid) else {
+                continue;
+            };
+            let (terminal, requested_role) = match &tracked.origin {
+                SessionOrigin::Remote {
+                    terminal,
+                    requested_role,
+                    ..
+                } => (terminal.clone(), *requested_role),
+                _ => continue,
+            };
+            if requeue_live {
+                let seed = SessionSeed {
+                    panel_visible: tracked.session.is_panel_visible(),
+                    window_suspended: self.window_suspended,
+                    saved_lease: tracked.session.cached_lease().cloned(),
+                    was_durable_owner: tracked.session.was_durable_owner(),
+                    dismissible_on_close: true,
+                };
+                let last_created_at = tracked.session.created_at();
+                let ns_hub = self.remote.hubs.entry(key.clone()).or_default();
+                ns_hub.pending.insert(
+                    wid.clone(),
+                    PendingRemoteSub {
+                        wall_id: wid.clone(),
+                        host: host.to_owned(),
+                        ns: ns.to_owned(),
+                        terminal,
+                        role: requested_role,
+                        restored: true,
+                        resubscribe: true,
+                        last_created_at,
+                        seed,
+                        notified_unavailable: false,
+                    },
+                );
+            }
+            if let Some(ref next_state) = recon_state {
+                if tracked.session.set_conn_state_and_clear(next_state.clone()) {
+                    *any_screen_changed = true;
+                }
+                if tracked.reported_conn_state != *next_state {
+                    tracked.reported_conn_state = next_state.clone();
+                    news.push(News::ConnState {
+                        id: wid,
+                        state: next_state.clone(),
+                    });
+                }
+            }
+        }
     }
 
-    /// Wakes every active reconnect watcher, aborts any blocked `dial_for_reconnect` immediately,
-    /// and sends a non-blocking stream-0 `probe` to the remote mux socket if connected.
+    fn enqueue_non_live_remote_panels_for_host(&mut self, host: &str) {
+        let to_rearm: Vec<(String, String, String, Role, Option<u64>, SessionSeed)> = self
+            .live
+            .iter()
+            .filter_map(|(wid, t)| match &t.origin {
+                SessionOrigin::Remote {
+                    host: h,
+                    ns,
+                    terminal,
+                    requested_role,
+                } if h == host
+                    && !t.session.conn_state().is_live()
+                    && !t.session.conn_state().is_ended() =>
+                {
+                    Some((
+                        wid.clone(),
+                        ns.clone(),
+                        terminal.clone(),
+                        *requested_role,
+                        t.session.created_at(),
+                        SessionSeed {
+                            panel_visible: t.session.is_panel_visible(),
+                            window_suspended: self.window_suspended,
+                            saved_lease: t.session.cached_lease().cloned(),
+                            was_durable_owner: t.session.was_durable_owner(),
+                            dismissible_on_close: true,
+                        },
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+
+        for (wid, ns, terminal, role, last_created_at, seed) in to_rearm {
+            let ns_hub = self
+                .remote
+                .hubs
+                .entry((host.to_owned(), ns.clone()))
+                .or_default();
+            ns_hub.pending.entry(wid.clone()).or_insert(PendingRemoteSub {
+                wall_id: wid,
+                host: host.to_owned(),
+                ns,
+                terminal,
+                role,
+                restored: true,
+                resubscribe: true,
+                last_created_at,
+                seed,
+                notified_unavailable: false,
+            });
+        }
+    }
+
+    fn apply_remote_dial_error(
+        &mut self,
+        host: &str,
+        ns: &str,
+        error: RemoteAttachError,
+        news: &mut Vec<News>,
+        any_screen_changed: &mut bool,
+    ) {
+        let key = (host.to_owned(), ns.to_owned());
+        let recoverable_wait = match &error {
+            RemoteAttachError::HostOffline(_) => true,
+            RemoteAttachError::BusStreamUnavailable(_) => self.remote.ever_served,
+            // Timeout NEVER auto-redials; manual retry or HostLink(up) redials.
+            RemoteAttachError::Timeout(_)
+            | RemoteAttachError::NoHost(_)
+            | RemoteAttachError::Refused(_)
+            | RemoteAttachError::NoTerminal { .. }
+            | RemoteAttachError::TooMany(_)
+            | RemoteAttachError::BadRequest(_)
+            | RemoteAttachError::Other(_) => false,
+        };
+        let keep_boot_unavailable = matches!(error, RemoteAttachError::BusStreamUnavailable(_))
+            && !self.remote.ever_served;
+
+        let Some(ns_hub) = self.remote.hubs.get_mut(&key) else {
+            return;
+        };
+        let drained: Vec<PendingRemoteSub> = std::mem::take(&mut ns_hub.pending)
+            .into_values()
+            .collect();
+        let mut keep = BTreeMap::new();
+
+        for mut req in drained {
+            if req.resubscribe {
+                let next_state = match &error {
+                    RemoteAttachError::HostOffline(_) => PanelConnState::Reconnecting {
+                        reason: ReconnectReason::HostOffline,
+                        host: Some(host.to_owned()),
+                    },
+                    RemoteAttachError::BusStreamUnavailable(_) if self.remote.ever_served => {
+                        PanelConnState::Reconnecting {
+                            reason: ReconnectReason::BusDropped,
+                            host: Some(host.to_owned()),
+                        }
+                    }
+                    RemoteAttachError::BusStreamUnavailable(detail) => PanelConnState::Lost {
+                        reason: LostReason::BusStreamUnavailable,
+                        host: Some(host.to_owned()),
+                        detail: detail.clone(),
+                    },
+                    RemoteAttachError::Timeout(detail) => PanelConnState::Lost {
+                        reason: LostReason::Timeout,
+                        host: Some(host.to_owned()),
+                        detail: detail.clone(),
+                    },
+                    RemoteAttachError::NoHost(detail) => PanelConnState::Lost {
+                        reason: LostReason::HostUnreachable,
+                        host: Some(host.to_owned()),
+                        detail: detail.clone(),
+                    },
+                    RemoteAttachError::Refused(detail) => PanelConnState::Lost {
+                        reason: LostReason::Refused,
+                        host: Some(host.to_owned()),
+                        detail: detail.clone(),
+                    },
+                    other => PanelConnState::Lost {
+                        reason: LostReason::BridgeFailed,
+                        host: Some(host.to_owned()),
+                        detail: other.to_string(),
+                    },
+                };
+                if let Some(tracked) = self.live.get_mut(&req.wall_id) {
+                    if tracked.session.set_conn_state_and_clear(next_state.clone()) {
+                        *any_screen_changed = true;
+                    }
+                    if tracked.reported_conn_state != next_state {
+                        tracked.reported_conn_state = next_state.clone();
+                        news.push(News::ConnState {
+                            id: req.wall_id.clone(),
+                            state: next_state,
+                        });
+                    }
+                }
+                if recoverable_wait || keep_boot_unavailable {
+                    req.notified_unavailable = true;
+                    keep.insert(req.wall_id.clone(), req);
+                }
+            } else if (recoverable_wait || keep_boot_unavailable) && req.restored {
+                if !req.notified_unavailable {
+                    req.notified_unavailable = true;
+                    news.push(News::RemoteAttachFailed {
+                        id: req.wall_id.clone(),
+                        error: error.clone(),
+                        restored: true,
+                    });
+                }
+                keep.insert(req.wall_id.clone(), req);
+            } else {
+                news.push(News::RemoteAttachFailed {
+                    id: req.wall_id,
+                    error: error.clone(),
+                    restored: req.restored,
+                });
+            }
+        }
+        if let Some(ns_hub) = self.remote.hubs.get_mut(&key) {
+            ns_hub.pending = keep;
+        }
+    }
+
+    /// Wakes every active reconnect watcher, aborts any blocked `dial_for_reconnect`, nudges
+    /// `BusLinkWatcher`, and sends a non-blocking `probe` to `stream.sock` if configured.
     pub fn probe(&self) {
         self.probe_with_reason(None);
     }
 
-    /// Same as [`Self::probe`], forwarding an optional event reason (`"wake"`, `"network"`,
-    /// `"alive"`, or `"retry"`) to the mux socket's stream-0 `probe` op or waking its passive
-    /// `SocketWatcher` when the bus is down.
+    /// Same as [`Self::probe`], forwarding an optional reason (`"wake"`, `"network"`, `"manual"`,
+    /// `"retry"`, `"alive"`). Never blocks the window thread.
     pub fn probe_with_reason(&self, reason: Option<&str>) {
         let _ = self.hub.redial();
         if let Ok(guard) = self.watch_wake.lock() {
@@ -1473,25 +1512,25 @@ impl Sessions {
                 }
             }
         }
-        if let Some(ref rhub) = self.remote.hub {
-            let _ = rhub.redial();
-            rhub.send_probe(reason);
-        } else if self.remote_socket_path().is_some()
-            && (self.live.values().any(|t| {
-                matches!(t.origin, SessionOrigin::Remote { .. })
-                    && !t.session.conn_state().is_ended()
-            }) || !self.remote.pending_attaches.is_empty())
-        {
-            self.start_remote_mux_watcher();
+        for ns_hub in self.remote.hubs.values() {
+            if let Some(ref rhub) = ns_hub.hub {
+                let _ = rhub.redial();
+            }
+        }
+        if let Some(ref watcher) = self.remote.watcher {
+            watcher.nudge();
+        }
+        if let Some(sock) = self.remote.socket_path.clone() {
+            let reason_owned = reason.unwrap_or("manual").to_owned();
+            let _ = thread::Builder::new()
+                .name("term-bus-probe".into())
+                .spawn(move || {
+                    let _ = probe_bus_stream(&sock, &reason_owned);
+                });
         }
     }
 
-    /// Triggers an immediate event-driven retry for terminal `id` (zero timers): if the session
-    /// is armed in `pending_live` (waiting on a missed `REPAINT`), requests a fresh `REPAINT`
-    /// right away; for remote panels, wakes the passive `mux.sock` dialer when disconnected,
-    /// re-subscribes a `Lost` handle (or a boot-restored panel not yet in `live`) off-thread, or
-    /// queues a stream-0 `probe`; for local/extra panels, aborts any blocked holder dial via
-    /// [`SessionHub::redial`] and wakes the fs reconnect watcher.
+    /// Triggers an immediate event-driven retry for terminal `id` (zero timers).
     pub fn retry_terminal(&mut self, id: &str) {
         if let Some(tracked) = self.live.get(id) {
             if tracked.session.is_pending_live() {
@@ -1501,54 +1540,83 @@ impl Sessions {
         let origin = self.live.get(id).map(|t| t.origin.clone());
         if let Some(SessionOrigin::Remote {
             host,
+            ns,
+            terminal,
             requested_role,
         }) = origin
         {
-            let is_lost = self
+            if let Some(ref watcher) = self.remote.watcher {
+                watcher.nudge();
+            }
+            if let Some(sock) = self.remote.socket_path.clone() {
+                let _ = thread::Builder::new()
+                    .name("term-bus-probe".into())
+                    .spawn(move || {
+                        let _ = probe_bus_stream(&sock, "manual");
+                    });
+            }
+            let needs_resub = self
                 .live
                 .get(id)
-                .is_some_and(|t| t.session.conn_state().is_lost());
-            if self.remote.hub.is_none() {
-                if let Some(tracked) = self.live.get_mut(id) {
-                    if tracked.session.conn_state().is_lost() {
-                        let recon = PanelConnState::Reconnecting {
-                            reason: ReconnectReason::BusDropped,
-                            host: Some(host),
-                        };
-                        tracked.session.set_conn_state_and_clear(recon);
-                    }
-                }
-                self.start_remote_mux_watcher();
-                (self.wake)();
-                return;
-            }
-            if is_lost {
-                if let Some(tracked) = self.live.get_mut(id) {
+                .is_some_and(|t| !t.session.is_live() && !t.session.conn_state().is_ended());
+            if needs_resub {
+                let (seed, last_created_at) = {
+                    let tracked = self.live.get_mut(id).expect("checked above");
+                    let seed = SessionSeed {
+                        panel_visible: tracked.session.is_panel_visible(),
+                        window_suspended: self.window_suspended,
+                        saved_lease: tracked.session.cached_lease().cloned(),
+                        was_durable_owner: tracked.session.was_durable_owner(),
+                        dismissible_on_close: true,
+                    };
+                    let created_at = tracked.session.created_at();
                     let recon = PanelConnState::Reconnecting {
                         reason: ReconnectReason::BusDropped,
                         host: Some(host.clone()),
                     };
-                    tracked.session.set_conn_state_and_clear(recon);
+                    tracked.session.set_conn_state_and_clear(recon.clone());
+                    if tracked.reported_conn_state != recon {
+                        tracked.reported_conn_state = recon.clone();
+                        self.pending_news.push(News::ConnState {
+                            id: id.to_owned(),
+                            state: recon,
+                        });
+                    }
+                    (seed, created_at)
+                };
+                let key = (host.clone(), ns.clone());
+                let ns_hub = self.remote.hubs.entry(key).or_default();
+                ns_hub.pending.insert(
+                    id.to_owned(),
+                    PendingRemoteSub {
+                        wall_id: id.to_owned(),
+                        host: host.clone(),
+                        ns: ns.clone(),
+                        terminal,
+                        role: requested_role,
+                        restored: true,
+                        resubscribe: true,
+                        last_created_at,
+                        seed,
+                        notified_unavailable: false,
+                    },
+                );
+                if ns_hub.hub.is_some() {
+                    self.flush_remote_pending(&host, &ns);
+                } else {
+                    self.start_remote_dial(&host, &ns, true);
                 }
-                self.enqueue_mux_resub(id.to_owned(), host, requested_role);
                 (self.wake)();
-                return;
-            }
-            if let Some(ref rhub) = self.remote.hub {
-                let _ = rhub.redial();
-                rhub.send_probe(Some("retry"));
             }
             return;
         }
         if origin.is_none() && is_remote_terminal_id(id) {
-            let role = self
-                .remote
-                .pending_attaches
-                .iter()
-                .find(|p| p.id == id)
+            let role = parse_remote_terminal_id(id)
+                .and_then(|(h, n, _)| self.remote.hubs.get(&(h.to_owned(), n.to_owned())))
+                .and_then(|hub| hub.pending.get(id))
                 .map(|p| p.role)
                 .unwrap_or(Role::Attach);
-            match self.attach_remote_restored_with_role(id, role) {
+            match self.attach_remote_inner(id, role, true, true) {
                 Ok(RemoteAttachOutcome::Pending) => {}
                 Ok(RemoteAttachOutcome::Attached {
                     cols,
@@ -1582,9 +1650,6 @@ impl Sessions {
         } {
             if let Some(ref ehub) = self.extras[idx].hub {
                 let _ = ehub.redial();
-                if ehub.welcome().has_feature("mux") || ehub.welcome().has_feature("link_state") {
-                    ehub.send_probe(Some("retry"));
-                }
             }
             if let Ok(guard) = self.extras[idx].watch_wake.lock() {
                 if let Some(w) = guard.as_ref() {
@@ -1594,9 +1659,6 @@ impl Sessions {
             return;
         }
         let _ = self.hub.redial();
-        if self.hub.welcome().has_feature("mux") || self.hub.welcome().has_feature("link_state") {
-            self.hub.send_probe(Some("retry"));
-        }
         if let Ok(guard) = self.watch_wake.lock() {
             if let Some(w) = guard.as_ref() {
                 w.trigger();
@@ -1604,14 +1666,14 @@ impl Sessions {
         }
     }
 
-    /// Drops the local session handle for `id` without sending `kill` to any daemon (used when
-    /// dismissing a remote `[exited]` card or `Lost` panel; dropping `TerminalSession` sends
-    /// `unsubscribe` on mux/extra handles so the bridge frees its handle, and records primary/extra
-    /// detached ids so subsequent `status_follow` ticks never silently re-add the dismissed panel).
+    /// Drops the local session handle for `id` without sending `kill` to any daemon.
     pub fn dismiss(&mut self, id: &str) {
-        self.remote.pending_attaches.retain(|p| p.id != id);
-        self.remote.in_flight_attaches.remove(id);
-        self.remote.in_flight_resubs.remove(id);
+        if let Some((host, ns, _)) = parse_remote_terminal_id(id) {
+            if let Some(ns_hub) = self.remote.hubs.get_mut(&(host.to_owned(), ns.to_owned())) {
+                ns_hub.pending.remove(id);
+                ns_hub.in_flight.remove(id);
+            }
+        }
         let origin = self.live.get(id).map(|t| t.origin.clone());
         match origin {
             Some(SessionOrigin::Remote { .. }) => {
@@ -1639,10 +1701,9 @@ impl Sessions {
         }
     }
 
-    /// Initial display title for `id` when adopted onto the wall: its program's `OSC 0`/`2` title
-    /// if non-empty, else `<name>` for a local `rmuxai` `gx-<name>` session from `"agents"`,
-    /// `<name>@<host>` for a remote agent `<host>/agents/agent-<name>`, `<terminal>@<host>` for a
-    /// remote plain shell `<host>/<ns>/<terminal>`, else `None` (so `Wall` falls back to `id`).
+    /// Initial display title for `id`: its `OSC 0`/`2` title if non-empty, else `<name>` for a
+    /// local `agents` session, `<name>@<host>` / `<terminal>@<host>` for remote terminals, else
+    /// `None`.
     pub fn default_title_for(&self, id: &str) -> Option<String> {
         if let Some(tracked) = self.live.get(id) {
             let osc = tracked.session.osc_title();
@@ -1680,9 +1741,7 @@ impl Sessions {
         resolve_extra_id_in(&self.extras, wall_id)
     }
 
-    /// If a stopped primary daemon has returned and our passive watcher connected to it, swaps in
-    /// the new [`SessionHub`] and returns the sorted list of live terminal ids so the host can
-    /// re-adopt them at their saved spots and clear its offline state.
+    /// Swaps in a reconnected primary [`SessionHub`] and returns its sorted live terminal ids.
     pub fn take_reconnected(&mut self) -> Option<Vec<String>> {
         let next_hub = self
             .reconnected_hub
@@ -1693,8 +1752,6 @@ impl Sessions {
         self.primary_gone = false;
         self.hub.set_theme(self.options.theme.clone());
         let ids = self.list().unwrap_or_default();
-        // Any primary session that stayed mounted during `brain_failed` whose terminal did not
-        // survive recovery is removed cleanly so the host unmounts it on the next pump.
         let missing_primary: Vec<String> = self
             .live
             .iter()
@@ -1710,28 +1767,16 @@ impl Sessions {
         Some(ids)
     }
 
-    /// Whether the primary daemon is gone (it left on purpose, or was lost) and none has
-    /// been handed over since: a [`Self::spawn`] now could only fail on the dead connection.
+    /// Whether the primary daemon is gone and none has been handed over since.
     pub fn primary_gone(&self) -> bool {
         self.primary_gone
     }
 
-    /// Starts a fresh `g3d-termd` on the primary target, for a host whose user asked for a
-    /// new terminal while the namespace is gone. Returns `Ok(true)` when a daemon is ready
-    /// for [`Self::take_reconnected`] (the fresh one, or one the passive watcher had already
-    /// found), `Ok(false)` when the primary was never gone.
-    ///
-    /// Until 2026-11-27 nothing did this: the wall's outage notice said "a new terminal
-    /// starts a fresh termd", and a new terminal failed on the dead connection instead.
-    ///
-    /// Blocks for the daemon's start (tens of milliseconds; the connect options' startup
-    /// timeout at most).
+    /// Starts a fresh `g3d-termd` on the primary target when the primary namespace is gone.
     pub fn revive(&mut self) -> Result<bool, String> {
         if !self.primary_gone {
             return Ok(false);
         }
-        // Withdraw the passive watcher first: from here on it publishes nothing, so the hub
-        // handed over is the one decided below and no second one replaces it later.
         self.reconnect_epoch.fetch_add(1, Ordering::AcqRel);
         self.watching_reconnect.store(false, Ordering::Release);
         if let Ok(mut guard) = self.watch_wake.lock() {
@@ -1759,7 +1804,6 @@ impl Sessions {
                         .expect("reconnected_hub mutex poisoned") = Some(hub);
                 }
                 Err(e) => {
-                    // Keep watching: a daemon someone starts later is still picked up.
                     self.start_passive_reconnect_watcher(false);
                     return Err(format!("could not start a fresh termd: {e}"));
                 }
@@ -1769,10 +1813,7 @@ impl Sessions {
         Ok(true)
     }
 
-    /// Drains terminal ids that appeared externally in the primary or any extra namespace
-    /// (discovered via `status_follow` or extra-daemon connect) and are either not yet in
-    /// `self.live` or currently holding a dismissible `[exited]` card waiting to be resumed in
-    /// place.
+    /// Drains externally appeared terminal ids in primary or extra namespaces.
     pub fn take_external_appeared(&mut self) -> Vec<String> {
         let ids: Vec<String> = self
             .external_appeared
@@ -1853,8 +1894,6 @@ impl Sessions {
             return;
         };
         let log_path = watch_log.then(|| target.log_path());
-        // This watch, of however many this target has had: a later epoch means it was
-        // withdrawn (`Sessions::revive`), and whatever it finds is not to be published.
         let mine = epoch.load(Ordering::Acquire);
         let thread_label = thread_name.to_owned();
 
@@ -1891,11 +1930,8 @@ impl Sessions {
                         break;
                     }
                     if epoch.load(Ordering::Acquire) != mine {
-                        // Withdrawn: `watching` and `wake_slot` now belong to whoever withdrew it.
                         return;
                     }
-                    // Arm watches BEFORE dialing so any socket creation or log update racing
-                    // with `connect_with` stays queued in the kernel fd and wakes `wait()`.
                     watcher.arm();
                     if let Some(lp) = log_path.as_deref() {
                         log_offset = file_len(lp);
@@ -1912,8 +1948,6 @@ impl Sessions {
                                     && socket_path.exists()
                                     && attempt < 3 =>
                             {
-                                // Bridge the microsecond `bind()` -> `listen()` window right after
-                                // `IN_CREATE`/`NOTE_WRITE` fires on a freshly bound socket.
                                 attempt += 1;
                                 thread::yield_now();
                                 continue;
@@ -1926,9 +1960,6 @@ impl Sessions {
                         Ok(new_hub) => {
                             let _ = new_hub.status_follow(Some(500));
                             {
-                                // Decided under the slot's lock, which the withdrawer takes
-                                // after moving the epoch: either this hub lands before it
-                                // looks, or it is dropped here.
                                 let mut held = slot.lock().expect("reconnected_hub mutex poisoned");
                                 if epoch.load(Ordering::Acquire) != mine {
                                     return;
@@ -1969,9 +2000,6 @@ impl Sessions {
                         }
                     }
 
-                    // Wait for a genuine recovery event. When watching the daemon log for
-                    // `brain_failed` recovery, ignore unrelated log writes (such as our own
-                    // failed connection being logged) so we never spin on daemon log output.
                     loop {
                         match watcher.wait() {
                             WatchEvent::Closed => {
@@ -1995,8 +2023,6 @@ impl Sessions {
                                     if saw_recovery {
                                         break;
                                     }
-                                    // Unrelated log write (or dir noise) while socket stayed the
-                                    // same: re-arm and keep sleeping instead of spinning.
                                     watcher.arm();
                                     continue;
                                 }
@@ -2032,8 +2058,7 @@ impl Sessions {
         Ok(ids)
     }
 
-    /// The ids of the terminals held by the primary daemon and any connected extra namespaces
-    /// (excluding terminals the user explicitly dismissed/detached on this wall), sorted.
+    /// The ids of live terminals held by primary and connected extra namespaces, sorted.
     pub fn list(&self) -> Result<Vec<String>, String> {
         let mut ids: Vec<String> = self
             .primary_list()?
@@ -2058,12 +2083,7 @@ impl Sessions {
         Ok(ids)
     }
 
-    /// Boot-time terminal list: returns all live primary-namespace terminals plus ONLY those
-    /// extra-namespace (`agents`, etc.) terminals whose wall id appears in `saved_ids` (restoring
-    /// what was open from saved state instead of adopting every running agent at boot). Any other
-    /// extra-namespace terminals already running at boot are seeded into `detached_raw_ids` so
-    /// `status_follow` does not flood the canvas, while newly spawned agents after boot appear
-    /// automatically via [`Self::take_external_appeared`].
+    /// Boot-time terminal list: all primary terminals plus ONLY saved extra-namespace terminals.
     pub fn list_for_boot(&mut self, saved_ids: &BTreeSet<String>) -> Result<Vec<String>, String> {
         let mut ids: Vec<String> = self
             .primary_list()?
@@ -2072,9 +2092,6 @@ impl Sessions {
             .collect();
         for extra in &mut self.extras {
             let Some(ref ehub) = extra.hub else {
-                // Extra daemon wasn't reachable at boot (e.g. mid-upgrade or stopped): defer the
-                // saved-only boot filter until its first successful connect so pre-existing
-                // unsaved agents never flood the canvas when it comes up.
                 extra.boot_saved_wall_ids = Some(saved_ids.clone());
                 continue;
             };
@@ -2100,14 +2117,12 @@ impl Sessions {
         Ok(ids)
     }
 
-    /// The ids of the terminals this `Sessions` instance is currently drawing.
+    /// The ids of the terminals this `Sessions` instance is currently tracking.
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.live.keys().map(String::as_str)
     }
 
-    /// Adopts terminal `id`: primary terminals join as size owner (`Role::Own`), while
-    /// extra-namespace terminals (`agents`, etc.) join as [`Role::Attach`] + [`Flow::Lossy`] so
-    /// the wall never steals an agent's PTY size or blocks its output. Returns its `(cols, rows)`.
+    /// Adopts terminal `id` (primary as `Role::Own`, extra namespaces as `Role::Attach` + `Lossy`).
     pub fn adopt(&mut self, id: &str) -> Result<(u16, u16), String> {
         self.external_appeared.remove(id);
         self.primary_detached_ids.remove(id);
@@ -2117,49 +2132,52 @@ impl Sessions {
             let Some(ref ehub) = self.extras[idx].hub else {
                 return Err(format!("extra termd namespace `{ns_name}` is not running"));
             };
+            let seed = SessionSeed {
+                panel_visible: true,
+                window_suspended: self.window_suspended,
+                saved_lease: None,
+                was_durable_owner: false,
+                dismissible_on_close: ns_name == "agents",
+            };
             let session = ehub
-                .attach_with_options(&Subscribe {
-                    flow: Some(Flow::Lossy),
-                    ..Subscribe::raw(&raw_id, Role::Attach)
-                })
+                .attach_with_seed(
+                    &Subscribe {
+                        flow: Some(Flow::Lossy),
+                        ..subscribe_raw(&raw_id, Role::Attach)
+                    },
+                    seed,
+                )
                 .map_err(|e| format!("termd ({ns_name}) subscribe {raw_id}: {e}"))?;
-            if ns_name == "agents" {
-                session.set_dismissible_on_close(true);
-            }
             let dims = (session.screen().cols, session.screen().rows);
             let mut next = TrackedSession::new(session, SessionOrigin::Extra { idx, raw_id });
             if let Some(prev) = self.live.get(id) {
                 next.reported_conn_state = prev.reported_conn_state.clone();
-                next.reported_role = prev.reported_role;
-                next.reported_owner = prev.reported_owner.clone();
-                next.reported_writer = prev.reported_writer.clone();
             }
             self.live.insert(id.to_owned(), next);
             return Ok(dims);
         }
 
+        let seed = SessionSeed {
+            panel_visible: true,
+            window_suspended: self.window_suspended,
+            saved_lease: None,
+            was_durable_owner: false,
+            dismissible_on_close: false,
+        };
         let session = self
             .hub
-            .attach_owner(id, None)
+            .attach_with_seed(&subscribe_raw(id, Role::Own), seed)
             .map_err(|e| format!("termd subscribe {id}: {e}"))?;
         let dims = (session.screen().cols, session.screen().rows);
         let mut next = TrackedSession::new(session, SessionOrigin::Primary);
         if let Some(prev) = self.live.get(id) {
-            // Preserve previously reported connection state/role when re-adopting a panel that
-            // stayed mounted (e.g. across `brain_failed` recovery) so the next `pump()` emits
-            // `News::ConnState` returning to `Live`.
             next.reported_conn_state = prev.reported_conn_state.clone();
-            next.reported_role = prev.reported_role;
-            next.reported_owner = prev.reported_owner.clone();
-            next.reported_writer = prev.reported_writer.clone();
         }
         self.live.insert(id.to_owned(), next);
         Ok(dims)
     }
 
-    /// Re-attaches an extra-namespace terminal `id` (such as `gx-<name>` when a user picks a
-    /// closed agent from the sidebar or palette), clearing its raw id from `detached_raw_ids` and
-    /// adopting it with [`Role::Attach`] and [`Flow::Lossy`]. Returns its `(cols, rows)`.
+    /// Re-attaches an extra-namespace terminal `id`.
     pub fn reattach(&mut self, id: &str) -> Result<(u16, u16), String> {
         if let Some(tracked) = self.live.get(id) {
             if !tracked.session.conn_state().is_ended() {
@@ -2182,9 +2200,7 @@ impl Sessions {
         }
     }
 
-    /// Starts a terminal (the account's login shell when `argv` is `None`) in the primary
-    /// namespace under the first free `tN` id, pipelining `create` and `subscribe` in one socket
-    /// write, and adopts it as size owner. Returns `(id, cols, rows)`.
+    /// Starts a terminal in the primary namespace under the first free `tN` id.
     pub fn spawn(
         &mut self,
         argv: Option<Vec<String>>,
@@ -2219,13 +2235,12 @@ impl Sessions {
         Ok((id, dims.0, dims.1))
     }
 
-    /// Latest swapped-in [`Screen`] of terminal `id`, held directly on the window thread with zero
-    /// locking until the next [`Self::pump`].
+    /// Latest swapped-in [`Screen`] of terminal `id`.
     pub fn screen(&self, id: &str) -> Option<&Screen> {
         self.live.get(id).map(|t| t.session.screen())
     }
 
-    /// Stream selection text of a cell range of terminal `id` (`col` in `0..=cols`, end-exclusive).
+    /// Stream selection text of a cell range of terminal `id`.
     pub fn text(&self, id: &str, col0: u16, row0: u16, col1: u16, row1: u16) -> Option<String> {
         self.live
             .get(id)
@@ -2251,7 +2266,7 @@ impl Sessions {
         self.live.get(id).map(|t| t.session.row_text(row))
     }
 
-    /// `OSC 8` hyperlink URI at `(col, row)` (`0`-based) on terminal `id`, if the cell carries one.
+    /// `OSC 8` hyperlink URI at `(col, row)` (`0`-based) on terminal `id`.
     pub fn link_at(&self, id: &str, col: u16, row: u16) -> Option<String> {
         self.live.get(id).and_then(|t| t.session.link_at(col, row))
     }
@@ -2286,8 +2301,7 @@ impl Sessions {
         self.live.get_mut(id).map_or(0, |t| t.session.take_bell())
     }
 
-    /// Drains unread bell counts across every live terminal, returning `(id, count)` for each
-    /// terminal that rang at least once since the last drain.
+    /// Drains unread bell counts across every live terminal.
     pub fn take_bells(&mut self) -> Vec<(String, u64)> {
         let mut out = Vec::new();
         for (id, tracked) in &mut self.live {
@@ -2304,18 +2318,19 @@ impl Sessions {
         self.live.get(id).and_then(|t| t.session.exit_status())
     }
 
-    /// Swaps in any coalesced screens published by session worker threads since the last call and
-    /// collects [`News`] for the wall. Never parses VT bytes on the window thread.
-    ///
-    /// The returned `bool` is `true` iff at least one terminal's [`Screen`] changed.
+    /// Swaps in any coalesced screens and authoritative `EVENT state` snapshots published by
+    /// session worker threads, polls daemon/bus link events, and collects [`News`] for the wall.
+    /// Never parses VT bytes or dials sockets on the window thread.
     pub fn pump(&mut self) -> (bool, Vec<News>) {
         let mut news = std::mem::take(&mut self.pending_news);
         for id in self.detached_ended.drain(..) {
             news.push(News::Ended { id });
         }
+        let mut any_screen_changed = false;
         let mut daemon_gone: Option<(Option<String>, String)> = None;
         let mut latest_status: Option<serde_json::Value> = None;
 
+        // 1. Primary hub daemon events.
         for ev in self.hub.poll_daemon_events() {
             match ev {
                 DaemonEvent::Reconnecting {
@@ -2371,9 +2386,6 @@ impl Sessions {
         if let Some(doc) = latest_status {
             news.push(News::Status(doc));
         }
-        // After the status document, as on the wire: a namespace that leaves says so in its
-        // last document (`daemon.exiting`) and then closes, and the host reads the close by
-        // what that document said. Until 2026-11-27 the close was handed over first.
         let daemon_gone = match daemon_gone {
             Some((code, message)) => {
                 news.push(News::Disconnected {
@@ -2385,6 +2397,7 @@ impl Sessions {
             None => None,
         };
 
+        // 2. Extra local namespace hubs (`agents`, ...).
         let mut extra_gone: Vec<(usize, Option<String>, String)> = Vec::new();
         for idx in 0..self.extras.len() {
             let arrived_hub = self.extras[idx]
@@ -2403,8 +2416,6 @@ impl Sessions {
                         .detached_raw_ids
                         .retain(|r| alive_raw.contains(r));
                     let ns_name = self.extras[idx].name.clone();
-                    // Re-subscribe any preserved extra panels (e.g. across `brain_failed`) that
-                    // survived recovery; drop any that disappeared while the brain was down.
                     let preserved: Vec<(String, String)> = self
                         .live
                         .iter()
@@ -2432,7 +2443,7 @@ impl Sessions {
                                                 .session
                                                 .set_conn_state_and_clear(ended.clone())
                                             {
-                                                // screen cleared on transition to Ended card
+                                                any_screen_changed = true;
                                             }
                                             tracked.reported_conn_state = ended.clone();
                                             news.push(News::ConnState {
@@ -2447,8 +2458,6 @@ impl Sessions {
                                 }
                             }
                         } else if ns_name == "agents" {
-                            // Local agent exited while `agents` termd was down: keep it mounted
-                            // as a dismissible `[exited]` card until cleanup or explicit Dismiss.
                             let ended = PanelConnState::Ended {
                                 exit: None,
                                 ended_at_ms: Some(epoch_now_ms()),
@@ -2457,7 +2466,9 @@ impl Sessions {
                             };
                             if let Some(tracked) = self.live.get_mut(&wid) {
                                 if !tracked.session.conn_state().is_ended() {
-                                    let _ = tracked.session.set_conn_state_and_clear(ended.clone());
+                                    if tracked.session.set_conn_state_and_clear(ended.clone()) {
+                                        any_screen_changed = true;
+                                    }
                                     tracked.reported_conn_state = ended.clone();
                                     news.push(News::ConnState {
                                         id: wid,
@@ -2531,9 +2542,6 @@ impl Sessions {
                                     let wall_id = wall_id_for_extra(&ns_name, raw_id);
                                     if let Some(tracked) = self.live.get_mut(&wall_id) {
                                         if tracked.session.conn_state().is_ended() {
-                                            // Agent resumed/revived with the same `agent-<name>`
-                                            // id while its `[exited]` card was mounted: clear any
-                                            // stale detach mark and swap back to Live in place.
                                             self.extras[idx].detached_raw_ids.remove(raw_id);
                                             self.external_appeared.insert(wall_id);
                                         } else if let Some(sb_rows) =
@@ -2569,10 +2577,9 @@ impl Sessions {
             }
         }
 
-        let mut any_screen_changed = false;
+        // 3. Pump every tracked session (`front_screen`, atomic `News::State`, `ConnState`, notices,
+        //    refusals).
         let mut closed_ids = Vec::new();
-        let mut resub_for_repaint: Vec<String> = Vec::new();
-
         for (id, tracked) in &mut self.live {
             let prev_gen = tracked.session.screen().generation;
             let pumped = tracked.session.pump();
@@ -2588,59 +2595,18 @@ impl Sessions {
                 });
             }
 
-            let role = tracked.session.role();
-            let role_seq = tracked.session.role_seq();
-            let role_reason = tracked.session.role_reason().map(str::to_owned);
-            if role != tracked.reported_role
-                || (role_reason.is_some() && role_seq != tracked.reported_role_seq)
-            {
-                tracked.reported_role = role;
-                tracked.reported_role_seq = role_seq;
-                news.push(News::Role {
-                    id: id.clone(),
-                    role,
-                    owner: tracked.session.owner().map(|o| o.client.clone()),
-                    reason: role_reason,
-                });
-            } else {
-                tracked.reported_role_seq = role_seq;
-            }
-
-            if tracked.session.owner() != tracked.reported_owner.as_ref() {
-                tracked.reported_owner = tracked.session.owner().cloned();
-                news.push(News::Owner {
-                    id: id.clone(),
-                    owner: tracked.reported_owner.clone(),
-                });
-            }
-
-            if tracked.session.last_writer() != tracked.reported_writer.as_ref() {
-                tracked.reported_writer = tracked.session.last_writer().cloned();
-                news.push(News::Writer {
-                    id: id.clone(),
-                    writer: tracked.reported_writer.clone(),
-                });
-            }
-
-            if tracked.session.take_needs_resubscribe()
-                && !tracked.session.is_closed()
-                && !tracked.session.conn_state().is_ended()
-            {
-                resub_for_repaint.push(id.clone());
+            if tracked.session.state_cursor() != tracked.reported_state_cursor.as_ref() {
+                if let Some(ev) = tracked.session.state_event() {
+                    tracked.reported_state_cursor = tracked.session.state_cursor().cloned();
+                    news.push(News::State {
+                        id: id.clone(),
+                        state: Box::new(ev.clone()),
+                    });
+                }
             }
 
             if !pumped {
                 continue;
-            }
-
-            let dims = (tracked.session.screen().cols, tracked.session.screen().rows);
-            if dims != tracked.reported_size {
-                tracked.reported_size = dims;
-                news.push(News::Resized {
-                    id: id.clone(),
-                    cols: dims.0,
-                    rows: dims.1,
-                });
             }
 
             if let Some(delta) = tracked.session.take_fill_delta() {
@@ -2651,25 +2617,6 @@ impl Sessions {
                     within_margins: delta.within_margins,
                     rewritten_cols: delta.rewritten_cols,
                     vt_errors: delta.vt_errors,
-                });
-            }
-
-            if tracked.session.osc_title() != tracked.reported_osc_title {
-                tracked
-                    .reported_osc_title
-                    .clone_from(&tracked.session.osc_title().to_owned());
-                news.push(News::Title {
-                    id: id.clone(),
-                    title: tracked.reported_osc_title.clone(),
-                });
-            }
-
-            let modes = tracked.session.modes();
-            if modes != tracked.reported_modes {
-                tracked.reported_modes = modes;
-                news.push(News::Modes {
-                    id: id.clone(),
-                    modes,
                 });
             }
 
@@ -2716,429 +2663,585 @@ impl Sessions {
                 news.push(News::Ended { id: id.clone() });
             }
         }
-
         for id in closed_ids {
             self.live.remove(&id);
         }
 
-        for id in resub_for_repaint {
-            if self.resubscribe_after_repaint_refusal(&id, &mut news) {
-                any_screen_changed = true;
+        // 4. Remote bus `watch_links` events (`stream.sock` liveness + peer host link state).
+        let bus_events = self
+            .remote
+            .watcher
+            .as_ref()
+            .map(BusLinkWatcher::poll_events)
+            .unwrap_or_default();
+        for ev in bus_events {
+            match ev {
+                BusLinkEvent::StreamUnavailable { detail } => {
+                    self.remote.bus_up = false;
+                    self.remote.stream_unavailable = Some(detail.clone());
+                    let keys: Vec<(String, String)> = self.remote.hubs.keys().cloned().collect();
+                    if self.remote.ever_served {
+                        for (host, ns) in keys {
+                            let recon = PanelConnState::Reconnecting {
+                                reason: ReconnectReason::BusDropped,
+                                host: Some(host.clone()),
+                            };
+                            self.teardown_remote_ns_hub(
+                                &host,
+                                &ns,
+                                Some(recon),
+                                true,
+                                &mut news,
+                                &mut any_screen_changed,
+                            );
+                        }
+                    } else {
+                        // A2 fail loud: `stream.sock` absent/refusing before ever serving.
+                        for (host, ns) in keys {
+                            self.apply_remote_dial_error(
+                                &host,
+                                &ns,
+                                RemoteAttachError::BusStreamUnavailable(detail.clone()),
+                                &mut news,
+                                &mut any_screen_changed,
+                            );
+                        }
+                    }
+                }
+                BusLinkEvent::Bus { up: true, .. } => {
+                    self.remote.bus_up = true;
+                    self.remote.ever_served = true;
+                    self.remote.stream_unavailable = None;
+                    let hosts: BTreeSet<String> = self
+                        .live
+                        .values()
+                        .filter_map(|t| match &t.origin {
+                            SessionOrigin::Remote { host, .. }
+                                if !t.session.conn_state().is_ended() =>
+                            {
+                                Some(host.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for host in hosts {
+                        if self.remote.host_links.get(&host).is_none_or(|st| st.up) {
+                            self.enqueue_non_live_remote_panels_for_host(&host);
+                        }
+                    }
+                    let keys: Vec<(String, String)> = self.remote.hubs.keys().cloned().collect();
+                    for (host, ns) in keys {
+                        if let Some(ns_hub) = self.remote.hubs.get_mut(&(host.clone(), ns.clone()))
+                        {
+                            for req in ns_hub.pending.values_mut() {
+                                req.notified_unavailable = false;
+                            }
+                        }
+                        if self.remote.host_links.get(&host).is_none_or(|st| st.up) {
+                            self.start_remote_dial(&host, &ns, false);
+                        }
+                    }
+                }
+                BusLinkEvent::Bus {
+                    up: false,
+                    was_serving,
+                } => {
+                    self.remote.bus_up = false;
+                    if was_serving || self.remote.ever_served {
+                        self.remote.ever_served = true;
+                        let keys: Vec<(String, String)> =
+                            self.remote.hubs.keys().cloned().collect();
+                        for (host, ns) in keys {
+                            let recon = PanelConnState::Reconnecting {
+                                reason: ReconnectReason::BusDropped,
+                                host: Some(host.clone()),
+                            };
+                            self.teardown_remote_ns_hub(
+                                &host,
+                                &ns,
+                                Some(recon),
+                                true,
+                                &mut news,
+                                &mut any_screen_changed,
+                            );
+                        }
+                    } else {
+                        // `stream.sock` accepted `watch_links`, just waiting for local bus ready.
+                        self.remote.ever_served = true;
+                    }
+                }
+                BusLinkEvent::HostLink {
+                    host,
+                    up,
+                    reason,
+                    ver: _,
+                } => {
+                    self.remote.host_links.insert(
+                        host.clone(),
+                        HostLinkStatus {
+                            up,
+                            reason: reason.clone(),
+                        },
+                    );
+                    if !up {
+                        let keys: Vec<(String, String)> = self
+                            .remote
+                            .hubs
+                            .keys()
+                            .filter(|(h, _)| h == &host)
+                            .cloned()
+                            .collect();
+                        let detail = reason
+                            .clone()
+                            .unwrap_or_else(|| format!("host '{host}' is offline"));
+                        for (h, ns) in keys {
+                            let recon = PanelConnState::Reconnecting {
+                                reason: ReconnectReason::HostOffline,
+                                host: Some(h.clone()),
+                            };
+                            self.teardown_remote_ns_hub(
+                                &h,
+                                &ns,
+                                Some(recon),
+                                true,
+                                &mut news,
+                                &mut any_screen_changed,
+                            );
+                            self.apply_remote_dial_error(
+                                &h,
+                                &ns,
+                                RemoteAttachError::HostOffline(detail.clone()),
+                                &mut news,
+                                &mut any_screen_changed,
+                            );
+                        }
+                    } else {
+                        self.enqueue_non_live_remote_panels_for_host(&host);
+                        let keys: Vec<(String, String)> = self
+                            .remote
+                            .hubs
+                            .keys()
+                            .filter(|(h, _)| h == &host)
+                            .cloned()
+                            .collect();
+                        for (h, ns) in keys {
+                            let has_hub = self
+                                .remote
+                                .hubs
+                                .get_mut(&(h.clone(), ns.clone()))
+                                .is_some_and(|ns_hub| {
+                                    for req in ns_hub.pending.values_mut() {
+                                        req.notified_unavailable = false;
+                                    }
+                                    ns_hub.hub.is_some()
+                                });
+                            if has_hub {
+                                self.flush_remote_pending(&h, &ns);
+                            } else {
+                                self.start_remote_dial(&h, &ns, false);
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Drain completed off-thread mux subscribe / re-subscribe outcomes from the active mux hub.
-        let sub_outcomes: Vec<(u64, MuxSubOutcome)> = self
+        // 5. Drain completed off-thread remote dials and pipelined `attach_batch` runs.
+        let outcomes: Vec<RemoteNsOutcome> = self
             .remote
-            .sub_outcomes
+            .outcomes
             .lock()
-            .expect("sub_outcomes mutex poisoned")
+            .expect("remote outcomes mutex poisoned")
             .drain(..)
             .collect();
-        for (gen, outcome) in sub_outcomes {
-            if gen != self.remote.hub_gen {
-                continue;
-            }
-            let req = outcome.req;
-            match req.kind {
-                MuxSubKind::Attach { restored } => {
-                    let Some(in_flight) = self.remote.in_flight_attaches.remove(&req.id) else {
-                        // Dismissed/cancelled while subscribe was in flight: drop `session` cleanly.
-                        continue;
+        for outcome in outcomes {
+            match outcome {
+                RemoteNsOutcome::Dialed { host, ns, gen, hub } => {
+                    let key = (host.clone(), ns.clone());
+                    let accepted = match self.remote.hubs.get_mut(&key) {
+                        Some(ns_hub) if ns_hub.gen == gen => {
+                            ns_hub.dialing = false;
+                            hub.set_theme(self.options.theme.clone());
+                            ns_hub.hub = Some(hub);
+                            true
+                        }
+                        _ => {
+                            hub.shutdown();
+                            false
+                        }
                     };
-                    let restored = in_flight.restored && restored;
-                    match outcome.result {
-                        Ok(mut session) => {
-                            if session.pump() {
-                                any_screen_changed = true;
-                            }
-                            let cols = session.screen().cols;
-                            let rows = session.screen().rows;
-                            let conn_state = session.conn_state().clone();
-                            let role = session.role();
-                            let mut tracked = TrackedSession::new(
-                                session,
-                                SessionOrigin::Remote {
-                                    host: req.host,
-                                    requested_role: req.role,
-                                },
-                            );
-                            let early_title = (!tracked.session.osc_title().is_empty())
-                                .then(|| tracked.session.osc_title().to_owned());
-                            if let Some(ref title) = early_title {
-                                tracked.reported_osc_title = title.clone();
-                            }
-                            let initial_fill = tracked.session.take_fill_delta();
-                            self.live.insert(req.id.clone(), tracked);
-                            news.push(News::RemoteAttached {
-                                id: req.id.clone(),
-                                cols,
-                                rows,
-                                conn_state,
-                                role,
-                                restored,
-                            });
-                            if let Some(delta) = initial_fill {
-                                news.push(News::Filled {
-                                    id: req.id.clone(),
-                                    resized: delta.resized,
-                                    scrolled_top: delta.scrolled_top,
-                                    within_margins: delta.within_margins,
-                                    rewritten_cols: delta.rewritten_cols,
-                                    vt_errors: delta.vt_errors,
-                                });
-                            }
-                            if let Some(title) = early_title {
-                                news.push(News::Title { id: req.id, title });
-                            }
-                        }
-                        Err(err) => {
-                            news.push(News::RemoteAttachFailed {
-                                id: req.id,
-                                error: RemoteAttachError::from_termd_error(err),
-                                restored,
-                            });
-                        }
+                    if accepted {
+                        self.remote.ever_served = true;
+                        self.remote.stream_unavailable = None;
+                        self.flush_remote_pending(&host, &ns);
                     }
                 }
-                MuxSubKind::Resubscribe => {
-                    self.remote.in_flight_resubs.remove(&req.id);
-                    if !self.live.contains_key(&req.id) {
-                        // Dismissed while re-subscribe was in flight: drop cleanly.
+                RemoteNsOutcome::DialFailed {
+                    host,
+                    ns,
+                    gen,
+                    error,
+                } => {
+                    let key = (host.clone(), ns.clone());
+                    let matches_gen = match self.remote.hubs.get_mut(&key) {
+                        Some(ns_hub) if ns_hub.gen == gen => {
+                            ns_hub.dialing = false;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if matches_gen {
+                        if matches!(error, RemoteAttachError::BusStreamUnavailable(_))
+                            && !self.remote.ever_served
+                        {
+                            self.remote.stream_unavailable = Some(error.to_string());
+                        }
+                        self.apply_remote_dial_error(
+                            &host,
+                            &ns,
+                            error,
+                            &mut news,
+                            &mut any_screen_changed,
+                        );
+                    }
+                }
+                RemoteNsOutcome::BatchTransportFailed {
+                    host,
+                    ns,
+                    gen,
+                    reqs,
+                    error,
+                } => {
+                    let key = (host.clone(), ns.clone());
+                    let matches_gen = match self.remote.hubs.get_mut(&key) {
+                        Some(ns_hub) if ns_hub.gen == gen => {
+                            ns_hub.gen = ns_hub.gen.wrapping_add(1);
+                            ns_hub.subscribing = false;
+                            if let Some(prev) = ns_hub.hub.take() {
+                                prev.shutdown();
+                            }
+                            for req in reqs {
+                                if ns_hub.in_flight.remove(&req.wall_id).is_some() {
+                                    ns_hub.pending.entry(req.wall_id.clone()).or_insert(req);
+                                }
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if matches_gen {
+                        self.apply_remote_dial_error(
+                            &host,
+                            &ns,
+                            error,
+                            &mut news,
+                            &mut any_screen_changed,
+                        );
+                    }
+                }
+                RemoteNsOutcome::BatchAttached {
+                    host,
+                    ns,
+                    gen,
+                    items,
+                } => {
+                    let key = (host.clone(), ns.clone());
+                    let valid = match self.remote.hubs.get_mut(&key) {
+                        Some(ns_hub) if ns_hub.gen == gen => {
+                            ns_hub.subscribing = false;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !valid {
                         continue;
                     }
-                    match outcome.result {
-                        Ok(mut new_session) => {
-                            if new_session.pump() {
-                                any_screen_changed = true;
-                            }
-                            let prev = self.live.remove(&req.id).map(|t| {
-                                (
-                                    t.reported_conn_state.clone(),
-                                    t.reported_role,
-                                    t.reported_owner.clone(),
-                                    t.reported_writer.clone(),
-                                    t.reported_size,
-                                    t.reported_osc_title.clone(),
-                                    t.session.cached_lease().cloned(),
-                                    t.session.is_visible(),
-                                    t.session.is_repaint_unsupported(),
-                                )
-                            });
-                            let mut next = TrackedSession::new(
-                                new_session,
-                                SessionOrigin::Remote {
-                                    host: req.host,
-                                    requested_role: req.role,
-                                },
-                            );
-                            if let Some((
-                                prev_state,
-                                prev_role,
-                                prev_owner,
-                                prev_writer,
-                                prev_size,
-                                prev_title,
-                                prev_lease,
-                                prev_visible,
-                                prev_repaint_unsupported,
-                            )) = prev
-                            {
-                                let next_size =
-                                    (next.session.screen().cols, next.session.screen().rows);
-                                if next_size != prev_size && next.session.conn_state().is_live() {
-                                    next.reported_size = next_size;
-                                    news.push(News::Resized {
-                                        id: req.id.clone(),
-                                        cols: next_size.0,
-                                        rows: next_size.1,
+                    for (req, result) in items {
+                        let in_flight = self
+                            .remote
+                            .hubs
+                            .get_mut(&key)
+                            .and_then(|ns_hub| ns_hub.in_flight.remove(&req.wall_id));
+                        let Some(in_flight) = in_flight else {
+                            // Dismissed/cancelled while subscribe was in flight: drop cleanly.
+                            continue;
+                        };
+                        let restored = in_flight.restored && req.restored;
+                        if !req.resubscribe {
+                            match result {
+                                Ok(mut session) => {
+                                    if session.pump() {
+                                        any_screen_changed = true;
+                                    }
+                                    let cols = session.screen().cols;
+                                    let rows = session.screen().rows;
+                                    let conn_state = session.conn_state().clone();
+                                    let role = session.role();
+                                    let initial_fill = session.take_fill_delta();
+                                    let early_state = session.state_event().cloned();
+                                    let early_cursor = early_state
+                                        .as_ref()
+                                        .and_then(|_| session.state_cursor().cloned());
+                                    let mut tracked = TrackedSession::new(
+                                        session,
+                                        SessionOrigin::Remote {
+                                            host: req.host,
+                                            ns: req.ns,
+                                            terminal: req.terminal,
+                                            requested_role: req.role,
+                                        },
+                                    );
+                                    tracked.reported_state_cursor = early_cursor;
+                                    self.live.insert(req.wall_id.clone(), tracked);
+                                    news.push(News::RemoteAttached {
+                                        id: req.wall_id.clone(),
+                                        cols,
+                                        rows,
+                                        conn_state,
+                                        role,
+                                        restored,
                                     });
-                                } else {
-                                    next.reported_size = prev_size;
+                                    if let Some(delta) = initial_fill {
+                                        news.push(News::Filled {
+                                            id: req.wall_id.clone(),
+                                            resized: delta.resized,
+                                            scrolled_top: delta.scrolled_top,
+                                            within_margins: delta.within_margins,
+                                            rewritten_cols: delta.rewritten_cols,
+                                            vt_errors: delta.vt_errors,
+                                        });
+                                    }
+                                    if let Some(state) = early_state {
+                                        news.push(News::State {
+                                            id: req.wall_id,
+                                            state: Box::new(state),
+                                        });
+                                    }
                                 }
-                                if prev_repaint_unsupported {
-                                    next.session.mark_repaint_unsupported();
-                                }
-                                if !prev_visible {
-                                    next.session.set_visible(false);
-                                } else if let Some(lease) = prev_lease {
-                                    // Hand recall to the worker thread via `SessionInbox` so it is
-                                    // evaluated atomically against `visible`, `conn_state`, and
-                                    // `pending_live` (never missing `EVENT link live`).
-                                    next.session.arm_lease_recall(lease);
-                                }
-                                if next.session.conn_state() != &prev_state {
-                                    let next_state = next.session.conn_state().clone();
-                                    next.reported_conn_state = next_state.clone();
-                                    news.push(News::ConnState {
-                                        id: req.id.clone(),
-                                        state: next_state,
-                                    });
-                                } else {
-                                    next.reported_conn_state = prev_state;
-                                }
-                                let next_role = next.session.role();
-                                let next_role_seq = next.session.role_seq();
-                                let next_role_reason =
-                                    next.session.role_reason().map(str::to_owned);
-                                if next_role != prev_role || next_role_reason.is_some() {
-                                    next.reported_role = next_role;
-                                    next.reported_role_seq = next_role_seq;
-                                    news.push(News::Role {
-                                        id: req.id.clone(),
-                                        role: next_role,
-                                        owner: next.session.owner().map(|o| o.client.clone()),
-                                        reason: next_role_reason,
-                                    });
-                                } else {
-                                    next.reported_role = prev_role;
-                                    next.reported_role_seq = next_role_seq;
-                                }
-                                if let Some(delta) = next.session.take_fill_delta() {
-                                    news.push(News::Filled {
-                                        id: req.id.clone(),
-                                        resized: delta.resized,
-                                        scrolled_top: delta.scrolled_top,
-                                        within_margins: delta.within_margins,
-                                        rewritten_cols: delta.rewritten_cols,
-                                        vt_errors: delta.vt_errors,
-                                    });
-                                }
-                                if next.session.owner() != prev_owner.as_ref() {
-                                    let next_owner = next.session.owner().cloned();
-                                    next.reported_owner = next_owner.clone();
-                                    news.push(News::Owner {
-                                        id: req.id.clone(),
-                                        owner: next_owner,
-                                    });
-                                } else {
-                                    next.reported_owner = prev_owner;
-                                }
-                                if next.session.last_writer() != prev_writer.as_ref() {
-                                    let next_writer = next.session.last_writer().cloned();
-                                    next.reported_writer = next_writer.clone();
-                                    news.push(News::Writer {
-                                        id: req.id.clone(),
-                                        writer: next_writer,
-                                    });
-                                } else {
-                                    next.reported_writer = prev_writer;
-                                }
-                                let next_title = next.session.osc_title().to_owned();
-                                if !next_title.is_empty() && next_title != prev_title {
-                                    next.reported_osc_title = next_title.clone();
-                                    news.push(News::Title {
-                                        id: req.id.clone(),
-                                        title: next_title,
-                                    });
-                                } else {
-                                    next.reported_osc_title = prev_title;
-                                }
-                            }
-                            self.live.insert(req.id, next);
-                        }
-                        Err(err) if err.is_code(code::NO_TERMINAL) => {
-                            let ended = PanelConnState::Ended {
-                                exit: None,
-                                ended_at_ms: Some(epoch_now_ms()),
-                                ended_at_approx: true,
-                                dismissible: true,
-                            };
-                            if let Some(tracked) = self.live.get_mut(&req.id) {
-                                if tracked.session.set_conn_state_and_clear(ended.clone()) {
-                                    any_screen_changed = true;
-                                }
-                                if tracked.reported_conn_state != ended {
-                                    tracked.reported_conn_state = ended.clone();
-                                    news.push(News::ConnState {
-                                        id: req.id,
-                                        state: ended,
+                                Err(err) => {
+                                    news.push(News::RemoteAttachFailed {
+                                        id: req.wall_id,
+                                        error: RemoteAttachError::from_termd_error(err),
+                                        restored,
                                     });
                                 }
                             }
-                        }
-                        Err(err) => {
-                            let reason = match err.code() {
-                                Some(code::REFUSED) => LostReason::Refused,
-                                Some(code::BRAIN_FAILED) => LostReason::BrainFailed,
-                                Some(code::NAMESPACE_RESET) => LostReason::NamespaceReset,
-                                _ => LostReason::BridgeFailed,
-                            };
-                            let lost = PanelConnState::Lost {
-                                reason,
-                                host: Some(req.host),
-                                detail: err.to_string(),
-                            };
-                            if let Some(tracked) = self.live.get_mut(&req.id) {
-                                if tracked.session.set_conn_state_and_clear(lost.clone()) {
-                                    any_screen_changed = true;
+                        } else {
+                            if !self.live.contains_key(&req.wall_id) {
+                                continue;
+                            }
+                            match result {
+                                Ok(mut new_session) => {
+                                    if new_session.pump() {
+                                        any_screen_changed = true;
+                                    }
+                                    let prev_conn_state = self
+                                        .live
+                                        .remove(&req.wall_id)
+                                        .map(|t| t.reported_conn_state);
+                                    let initial_fill = new_session.take_fill_delta();
+                                    let early_state = new_session.state_event().cloned();
+                                    let early_cursor = early_state
+                                        .as_ref()
+                                        .and_then(|_| new_session.state_cursor().cloned());
+                                    let mut next = TrackedSession::new(
+                                        new_session,
+                                        SessionOrigin::Remote {
+                                            host: req.host,
+                                            ns: req.ns,
+                                            terminal: req.terminal,
+                                            requested_role: req.role,
+                                        },
+                                    );
+                                    next.reported_state_cursor = early_cursor;
+                                    if prev_conn_state.as_ref() != Some(next.session.conn_state()) {
+                                        let next_state = next.session.conn_state().clone();
+                                        next.reported_conn_state = next_state.clone();
+                                        news.push(News::ConnState {
+                                            id: req.wall_id.clone(),
+                                            state: next_state,
+                                        });
+                                    } else if let Some(prev) = prev_conn_state {
+                                        next.reported_conn_state = prev;
+                                    }
+                                    if let Some(delta) = initial_fill {
+                                        news.push(News::Filled {
+                                            id: req.wall_id.clone(),
+                                            resized: delta.resized,
+                                            scrolled_top: delta.scrolled_top,
+                                            within_margins: delta.within_margins,
+                                            rewritten_cols: delta.rewritten_cols,
+                                            vt_errors: delta.vt_errors,
+                                        });
+                                    }
+                                    if let Some(state) = early_state {
+                                        news.push(News::State {
+                                            id: req.wall_id.clone(),
+                                            state: Box::new(state),
+                                        });
+                                    }
+                                    self.live.insert(req.wall_id, next);
                                 }
-                                if tracked.reported_conn_state != lost {
-                                    tracked.reported_conn_state = lost.clone();
-                                    news.push(News::ConnState {
-                                        id: req.id,
-                                        state: lost,
-                                    });
+                                Err(err) if err.is_code(code::NO_TERMINAL) => {
+                                    let ended = ended_state_from_info(err.ended());
+                                    if let Some(tracked) = self.live.get_mut(&req.wall_id) {
+                                        if tracked.session.set_conn_state_and_clear(ended.clone()) {
+                                            any_screen_changed = true;
+                                        }
+                                        if tracked.reported_conn_state != ended {
+                                            tracked.reported_conn_state = ended.clone();
+                                            news.push(News::ConnState {
+                                                id: req.wall_id,
+                                                state: ended,
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let next_state = match err.code() {
+                                        Some(code::TIMEOUT) => PanelConnState::Lost {
+                                            reason: LostReason::Timeout,
+                                            host: Some(req.host),
+                                            detail: err.to_string(),
+                                        },
+                                        Some(code::REFUSED | code::NOT_FOUND) => {
+                                            PanelConnState::Lost {
+                                                reason: LostReason::Refused,
+                                                host: Some(req.host),
+                                                detail: err.to_string(),
+                                            }
+                                        }
+                                        Some(code::BRAIN_FAILED) => PanelConnState::Lost {
+                                            reason: LostReason::BrainFailed,
+                                            host: Some(req.host),
+                                            detail: err.to_string(),
+                                        },
+                                        Some(code::NAMESPACE_RESET) => PanelConnState::Lost {
+                                            reason: LostReason::NamespaceReset,
+                                            host: Some(req.host),
+                                            detail: err.to_string(),
+                                        },
+                                        Some(code::HOST_OFFLINE | code::NOT_READY) => {
+                                            PanelConnState::Reconnecting {
+                                                reason: ReconnectReason::HostOffline,
+                                                host: Some(req.host),
+                                            }
+                                        }
+                                        Some(code::BUS_DOWN) => PanelConnState::Reconnecting {
+                                            reason: ReconnectReason::BusDropped,
+                                            host: Some(req.host),
+                                        },
+                                        _ => PanelConnState::Lost {
+                                            reason: LostReason::BridgeFailed,
+                                            host: Some(req.host),
+                                            detail: err.to_string(),
+                                        },
+                                    };
+                                    if let Some(tracked) = self.live.get_mut(&req.wall_id) {
+                                        if tracked
+                                            .session
+                                            .set_conn_state_and_clear(next_state.clone())
+                                        {
+                                            any_screen_changed = true;
+                                        }
+                                        if tracked.reported_conn_state != next_state {
+                                            tracked.reported_conn_state = next_state.clone();
+                                            news.push(News::ConnState {
+                                                id: req.wall_id,
+                                                state: next_state,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    self.flush_remote_pending(&host, &ns);
                 }
             }
         }
 
-        // Complete any passive `term-mux-watch` connect/reconnect to `agent bus run`'s `mux.sock`:
-        // install the hub + off-thread subscribe worker, enqueue re-subscribes for non-ended remote
-        // panels (keeping `[exited]` cards untouched), and enqueue any queued attaches.
-        let arrived_mux = self
-            .remote
-            .reconnected_hub
-            .lock()
-            .expect("reconnected_hub mutex poisoned")
-            .take();
-        if let Some(new_hub) = arrived_mux {
-            self.remote.seen_dial_fail_gen = self.remote.dial_fail_gen.load(Ordering::Acquire);
-            self.install_remote_hub(new_hub);
-            let to_resub: Vec<(String, String, Role)> = self
-                .live
-                .iter()
-                .filter_map(|(id, t)| match &t.origin {
-                    SessionOrigin::Remote {
-                        host,
-                        requested_role,
-                    } if !t.session.conn_state().is_ended() => {
-                        Some((id.clone(), host.clone(), *requested_role))
-                    }
-                    _ => None,
-                })
-                .collect();
-            for (id, host, requested_role) in to_resub {
-                self.enqueue_mux_resub(id, host, requested_role);
-            }
-
-            let pending = std::mem::take(&mut self.remote.pending_attaches);
-            for req in pending {
-                if let Some(tracked) = self.live.get(&req.id) {
-                    let s = tracked.session.screen();
-                    news.push(News::RemoteAttached {
-                        id: req.id,
-                        cols: s.cols,
-                        rows: s.rows,
-                        conn_state: tracked.session.conn_state().clone(),
-                        role: tracked.session.role(),
-                        restored: req.restored,
-                    });
-                    continue;
-                }
-                let req_id = req.id.clone();
-                let restored = req.restored;
-                if let Err(error) = self.enqueue_mux_attach(req) {
-                    news.push(News::RemoteAttachFailed {
-                        id: req_id,
-                        error,
-                        restored,
-                    });
-                }
-            }
-        } else if self.remote.hub.is_none() {
-            // If `mux.sock` dial just saw the bus absent/down, notify newly queued attaches:
-            // restored panels stay queued in `pending_attaches` so they auto-attach once
-            // `SocketWatcher` sees `mux.sock` appear, while fresh non-restored attaches report
-            // `BridgeUnavailable` so the host can run an unlinked fallback or show Reconnecting.
-            let fail_gen = self.remote.dial_fail_gen.load(Ordering::Acquire);
-            if fail_gen != self.remote.seen_dial_fail_gen {
-                self.remote.seen_dial_fail_gen = fail_gen;
-                let err = self
-                    .remote
-                    .last_dial_error
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .unwrap_or_else(|| {
-                        RemoteAttachError::BridgeUnavailable("agent bus is not running".into())
-                    });
-                let mut keep = Vec::new();
-                for mut req in std::mem::take(&mut self.remote.pending_attaches) {
-                    if req.restored {
-                        if !req.notified_bus_down {
-                            req.notified_bus_down = true;
-                            news.push(News::RemoteAttachFailed {
-                                id: req.id.clone(),
-                                error: err.clone(),
-                                restored: true,
-                            });
-                        }
-                        keep.push(req);
-                    } else {
-                        news.push(News::RemoteAttachFailed {
-                            id: req.id,
-                            error: err.clone(),
-                            restored: false,
-                        });
+        // 6. Poll connection-level `DaemonEvent::Gone` on every connected remote `(host, ns)` hub.
+        let mut remote_gone: Vec<(String, String, Option<String>, String)> = Vec::new();
+        for ((host, ns), ns_hub) in &self.remote.hubs {
+            if let Some(ref rhub) = ns_hub.hub {
+                for ev in rhub.poll_daemon_events() {
+                    if let DaemonEvent::Gone { code, message, .. } = ev {
+                        remote_gone.push((host.clone(), ns.clone(), code, message));
                     }
                 }
-                self.remote.pending_attaches = keep;
             }
+        }
+        for (host, ns, gone_code, gone_msg) in remote_gone {
+            log::info!("remote stream {host}/{ns} closed (code={gone_code:?}): {gone_msg}");
+            let (next_state, requeue_live) = match gone_code.as_deref() {
+                Some(code::TIMEOUT) => (
+                    PanelConnState::Lost {
+                        reason: LostReason::Timeout,
+                        host: Some(host.clone()),
+                        detail: gone_msg,
+                    },
+                    false,
+                ),
+                Some(code::REFUSED | code::NOT_FOUND) => (
+                    PanelConnState::Lost {
+                        reason: LostReason::Refused,
+                        host: Some(host.clone()),
+                        detail: gone_msg,
+                    },
+                    false,
+                ),
+                Some(code::BRAIN_FAILED) => (
+                    PanelConnState::Lost {
+                        reason: LostReason::BrainFailed,
+                        host: Some(host.clone()),
+                        detail: gone_msg,
+                    },
+                    false,
+                ),
+                Some(code::NAMESPACE_RESET) => (
+                    PanelConnState::Lost {
+                        reason: LostReason::NamespaceReset,
+                        host: Some(host.clone()),
+                        detail: gone_msg,
+                    },
+                    false,
+                ),
+                Some(code::EXITING) => (
+                    PanelConnState::Ended {
+                        exit: None,
+                        ended_at_ms: Some(epoch_now_ms()),
+                        ended_at_approx: true,
+                        dismissible: true,
+                    },
+                    false,
+                ),
+                Some(code::BUS_DOWN) => (
+                    PanelConnState::Reconnecting {
+                        reason: ReconnectReason::BusDropped,
+                        host: Some(host.clone()),
+                    },
+                    true,
+                ),
+                _ => (
+                    PanelConnState::Reconnecting {
+                        reason: ReconnectReason::HostOffline,
+                        host: Some(host.clone()),
+                    },
+                    true,
+                ),
+            };
+            self.teardown_remote_ns_hub(
+                &host,
+                &ns,
+                Some(next_state),
+                requeue_live,
+                &mut news,
+                &mut any_screen_changed,
+            );
         }
 
-        // Poll mux connection lifecycle: EOF on `mux.sock` (bus restart/install or write timeout)
-        // clears every non-ended remote panel into `Reconnecting(BusDropped)` (preserving `[exited]`
-        // cards) and passively watches `mux.sock`'s dir via `SocketWatcher` until it reappears.
-        let mut remote_mux_gone: Option<String> = None;
-        if let Some(ref rhub) = self.remote.hub {
-            for ev in rhub.poll_daemon_events() {
-                if let DaemonEvent::Gone { message, .. } = ev {
-                    remote_mux_gone = Some(message);
-                }
-            }
-        }
-        if let Some(msg) = remote_mux_gone {
-            log::info!("remote mux socket dropped ({msg}); watching for bus reconnect");
-            self.remote.hub_gen = self.remote.hub_gen.wrapping_add(1);
-            self.remote.mux_tx = None;
-            if let Some(prev) = self.remote.hub.take() {
-                prev.shutdown();
-            }
-            self.remote.in_flight_resubs.clear();
-            let in_flight: Vec<PendingRemoteAttach> =
-                std::mem::take(&mut self.remote.in_flight_attaches)
-                    .into_values()
-                    .collect();
-            for mut req in in_flight {
-                req.notified_bus_down = false;
-                if !self.remote.pending_attaches.iter().any(|p| p.id == req.id) {
-                    self.remote.pending_attaches.push(req);
-                }
-            }
-            let mut has_live_remote = false;
-            for (id, tracked) in &mut self.live {
-                let SessionOrigin::Remote { ref host, .. } = tracked.origin else {
-                    continue;
-                };
-                if tracked.session.conn_state().is_ended() {
-                    continue;
-                }
-                has_live_remote = true;
-                let recon = PanelConnState::Reconnecting {
-                    reason: ReconnectReason::BusDropped,
-                    host: Some(host.clone()),
-                };
-                if tracked.session.set_conn_state_and_clear(recon.clone()) {
-                    any_screen_changed = true;
-                }
-                if tracked.reported_conn_state != recon {
-                    tracked.reported_conn_state = recon.clone();
-                    news.push(News::ConnState {
-                        id: id.clone(),
-                        state: recon,
-                    });
-                }
-            }
-            if has_live_remote || !self.remote.pending_attaches.is_empty() {
-                self.start_remote_mux_watcher();
-            }
-        }
-
+        // 7. Extra namespace gone handling.
         for (idx, gone_code, gone_msg) in extra_gone {
             if gone_code.as_deref() == Some(code::BRAIN_FAILED) {
                 let lost_state = PanelConnState::Lost {
@@ -3163,9 +3266,6 @@ impl Sessions {
                 }
                 self.start_extra_reconnect_watcher(idx, true);
             } else if self.extras[idx].name == "agents" {
-                // Non-`brain_failed` stop of `agents` extra-ns termd: keep mounted agent panels
-                // as cleared dismissible `[exited]` cards until explicit cleanup, user Dismiss,
-                // or `agents` termd returning with those sessions alive.
                 let ended = PanelConnState::Ended {
                     exit: None,
                     ended_at_ms: Some(epoch_now_ms()),
@@ -3207,11 +3307,9 @@ impl Sessions {
             }
         }
 
+        // 8. Primary daemon gone handling.
         if let Some((gone_code, gone_msg)) = daemon_gone {
             if gone_code.as_deref() == Some(code::BRAIN_FAILED) {
-                // `brain_failed`: the holder is still alive with every shell frozen in its kernel
-                // PTY. Keep primary panels mounted with cleared cell grids in `Lost(BrainFailed)`
-                // and watch for rescue/recovery without unmounting them.
                 let lost_state = PanelConnState::Lost {
                     reason: LostReason::BrainFailed,
                     host: None,
@@ -3235,11 +3333,6 @@ impl Sessions {
                 self.primary_gone = true;
                 self.start_passive_reconnect_watcher(true);
             } else {
-                // Any remaining primary-namespace sessions whose socket dropped at EOF before
-                // `EVENT closed` arrived belong to the dead primary daemon: unmount them cleanly
-                // (preserving their saved spots in `WallStore`, while leaving extra-namespace and
-                // remote sessions intact) and watch the socket directory for a daemon returning on
-                // `target`.
                 let lingering: Vec<String> = self
                     .live
                     .iter()
@@ -3255,12 +3348,6 @@ impl Sessions {
                 for id in lingering {
                     news.insert(0, News::Ended { id });
                 }
-                // Wire order: a namespace ends its terminals, then says it is leaving, then
-                // closes. A terminal's own end reaches this pump through its session's worker
-                // thread, the document and the close through the hub, so when all three land
-                // in one pump the end could be handed over last (seen 2026-11-27 against a
-                // daemon whose stop tells its connections at once; the one before it took
-                // 200 ms, which hid this). Every end goes first.
                 let (ended, rest): (Vec<News>, Vec<News>) = std::mem::take(&mut news)
                     .into_iter()
                     .partition(|n| matches!(n, News::Ended { .. }));
@@ -3273,13 +3360,15 @@ impl Sessions {
         (any_screen_changed, news)
     }
 
-    /// Ends a primary-namespace terminal `id` (and its process tree) in `g3d-termd`, or — when
-    /// `id` belongs to an extra namespace (`agents`, etc.) or a remote host over the mux bridge —
-    /// detaches/unsubscribes the wall's viewer handle without killing the running process.
+    /// Ends a primary-namespace terminal `id`, or detaches an extra-namespace / remote handle
+    /// without killing the running process.
     pub fn kill(&mut self, id: &str) {
-        self.remote.pending_attaches.retain(|p| p.id != id);
-        self.remote.in_flight_attaches.remove(id);
-        self.remote.in_flight_resubs.remove(id);
+        if let Some((host, ns, _)) = parse_remote_terminal_id(id) {
+            if let Some(ns_hub) = self.remote.hubs.get_mut(&(host.to_owned(), ns.to_owned())) {
+                ns_hub.pending.remove(id);
+                ns_hub.in_flight.remove(id);
+            }
+        }
         if let Some(tracked) = self.live.get(id) {
             match &tracked.origin {
                 SessionOrigin::Remote { .. } => {
@@ -3313,50 +3402,18 @@ impl Sessions {
         self.hub.send_kill(id);
     }
 
-    /// Requests terminal `id` to resize to `cols` by `rows` on behalf of passive/owner layout
-    /// (`take = false`); non-owner (`Attach`/`Watch`) panels are ignored so passive layout never
-    /// steals PTY ownership.
+    /// Requests terminal `id` to resize to `cols` by `rows` (`take = false`; non-owner ignored).
     pub fn resize(&mut self, id: &str, cols: u16, rows: u16) {
         self.resize_with_take(id, cols, rows, false);
     }
 
-    /// Requests terminal `id` to resize to `cols` by `rows`; the new size arrives as
-    /// [`News::Resized`].
-    ///
-    /// - Local/extra `Role::Own`: sends `resize` directly.
-    /// - Local/extra `Role::Attach`: sends `take` followed by `resize` ONLY when `take == true`
-    ///   (an explicit user resize); passive resizes (`take == false`) are dropped even if
-    ///   `wall-core` and `term-session` roles momentarily disagree.
-    /// - Remote mux handles (Phase 1 `take`/`resize` unsupported): ignored on passive resizes;
-    ///   surfaces one deduplicated user notice on explicit user resize (`take == true`).
-    /// - `Role::Watch`: always ignored.
+    /// Requests terminal `id` to resize to `cols` by `rows` across local, extra, and remote
+    /// `g3d-termd` 1.10 namespaces uniformly (`Role::Own` -> `resize`; `Role::Attach` with
+    /// `take == true` -> `take` then `resize`; `Role::Watch` -> ignored).
     pub fn resize_with_take(&mut self, id: &str, cols: u16, rows: u16, take: bool) {
         let Some(tracked) = self.live.get(id) else {
             return;
         };
-        if matches!(tracked.origin, SessionOrigin::Remote { .. }) {
-            let remote_supports_take = self
-                .remote
-                .hub
-                .as_ref()
-                .is_some_and(|h| h.welcome().has_feature("release"));
-            if !remote_supports_take {
-                if take {
-                    let already_queued = self
-                        .pending_news
-                        .iter()
-                        .any(|n| matches!(n, News::Notice { id: nid, .. } if nid == id));
-                    if !already_queued {
-                        self.pending_news.push(News::Notice {
-                            id: id.to_owned(),
-                            message: "remote resize is not supported yet".to_owned(),
-                        });
-                        (self.wake)();
-                    }
-                }
-                return;
-            }
-        }
         match tracked.session.role() {
             Role::Own => tracked.session.send_resize(cols, rows),
             Role::Attach if take => tracked.session.send_take_and_resize(cols, rows),
@@ -3364,13 +3421,13 @@ impl Sessions {
         }
     }
 
-    /// Sends a W3C-mapped [`TerminalKey`] to `id` (encoded by `g3d-termd` for the program's active
-    /// key modes).
+    /// Sends a W3C-mapped [`TerminalKey`] to `id`.
     pub fn key(&mut self, id: &str, k: &TerminalKey) {
         let Some(tracked) = self.live.get(id) else {
             return;
         };
         let key = Key {
+            handle: tracked.session.handle(),
             code: k.code.clone(),
             key: k.key.clone(),
             mods: k.mods.iter().map(|m| (*m).to_string()).collect(),
@@ -3389,8 +3446,7 @@ impl Sessions {
         tracked.session.send_key(key);
     }
 
-    /// Pastes `text` into terminal `id` (bracketed if the program requested DECSET 2004, streamed
-    /// in chunks on a background worker so large pastes never stall the window thread).
+    /// Pastes `text` into terminal `id`.
     pub fn paste(&mut self, id: &str, text: &str) {
         let Some(tracked) = self.live.get(id) else {
             return;
@@ -3404,6 +3460,7 @@ impl Sessions {
             return;
         };
         let m = Mouse {
+            handle: tracked.session.handle(),
             action: match ev.action {
                 WallMouseAction::Press => MouseAction::Press,
                 WallMouseAction::Release => MouseAction::Release,
@@ -3425,10 +3482,6 @@ impl Sessions {
     }
 
     /// Scrolls terminal `id` by `lines` at cell `(col, row)` (`lines < 0` scrolls up into history).
-    /// On the primary screen this moves this subscriber's scrollback `view` in `g3d-termd` (and a
-    /// zero delta jumps back to live output, bridging `wall.agent.jump <id> live`); on the
-    /// alternate screen there is no scrollback, so wheel notches at `(col, row)` are sent to the
-    /// program instead.
     pub fn scroll(&mut self, id: &str, lines: i32, col: f64, row: f64) {
         if lines == 0 {
             self.scroll_to_live(id);
@@ -3446,8 +3499,10 @@ impl Sessions {
             } else {
                 MouseButton::WheelDown
             };
+            let handle = tracked.session.handle();
             for _ in 0..lines.unsigned_abs().min(64) {
                 tracked.session.send_mouse(Mouse {
+                    handle,
                     action: MouseAction::Press,
                     button,
                     col,
@@ -3460,8 +3515,7 @@ impl Sessions {
         }
     }
 
-    /// Returns terminal `id`'s scrollback view immediately to live (`View::Live`, offset 0,
-    /// `at_bottom = true`). No-op while the terminal is ended or showing the alternate screen.
+    /// Returns terminal `id`'s scrollback view immediately to live (`View::Live`).
     pub fn scroll_live(&mut self, id: &str) {
         let Some(tracked) = self.live.get(id) else {
             return;
@@ -3472,7 +3526,7 @@ impl Sessions {
         tracked.session.send_view(View::Live);
     }
 
-    /// Alias for [`Self::scroll_live`] (`offset = 0`, `at_bottom = true`).
+    /// Alias for [`Self::scroll_live`].
     pub fn scroll_to_live(&mut self, id: &str) {
         self.scroll_live(id);
     }
@@ -3485,8 +3539,7 @@ impl Sessions {
         tracked.session.send_repaint();
     }
 
-    /// Updates `bold_is_bright` on the active [`glyph_vt::Theme`] for every live terminal,
-    /// future spawns/adoptions, and future reconnects, triggering an immediate re-fill and repaint.
+    /// Updates `bold_is_bright` on the active [`glyph_vt::Theme`] for every live terminal and hub.
     pub fn set_bold_is_bright(&mut self, bold_is_bright: bool) {
         if self.options.theme.bold_is_bright == bold_is_bright {
             return;
@@ -3499,8 +3552,10 @@ impl Sessions {
                 hub.set_theme(theme.clone());
             }
         }
-        if let Some(hub) = &self.remote.hub {
-            hub.set_theme(theme.clone());
+        for ns_hub in self.remote.hubs.values() {
+            if let Some(hub) = &ns_hub.hub {
+                hub.set_theme(theme.clone());
+            }
         }
         for tracked in self.live.values() {
             tracked.session.set_theme(theme.clone());
@@ -3510,6 +3565,26 @@ impl Sessions {
     /// Current `bold_is_bright` setting applied to terminal emulators.
     pub fn bold_is_bright(&self) -> bool {
         self.options.theme.bold_is_bright
+    }
+}
+
+fn ended_state_from_info(info: Option<&EndedInfo>) -> PanelConnState {
+    match info {
+        Some(ended) => PanelConnState::Ended {
+            exit: ended.exit.as_ref().map(|e| PanelExitInfo {
+                code: e.code,
+                signal: e.signal.clone(),
+            }),
+            ended_at_ms: Some(ended.at_ms),
+            ended_at_approx: false,
+            dismissible: true,
+        },
+        None => PanelConnState::Ended {
+            exit: None,
+            ended_at_ms: Some(epoch_now_ms()),
+            ended_at_approx: true,
+            dismissible: true,
+        },
     }
 }
 
@@ -3584,9 +3659,6 @@ fn path_signature(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((m.len(), 0))
 }
 
-/// Inspects bytes appended to `log_path` since `prev_offset`, returning `(saw_recovery, new_offset)`.
-/// Only a line indicating a brain restart/rescue wakes the `brain_failed` reconnect watcher,
-/// avoiding self-triggered hot loops when the daemon logs a rejected dial.
 fn log_grew_with_brain_recovery(path: &std::path::Path, prev_offset: u64) -> (bool, u64) {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -3596,7 +3668,6 @@ fn log_grew_with_brain_recovery(path: &std::path::Path, prev_offset: u64) -> (bo
     if len == prev_offset {
         return (false, len);
     }
-    // Truncated/rotated log: scan from 0 (bounded to 64 KiB).
     let start = if len < prev_offset { 0 } else { prev_offset };
     let to_read = (len - start).min(64 * 1024) as usize;
     if file.seek(SeekFrom::Start(start)).is_err() {
@@ -3609,9 +3680,6 @@ fn log_grew_with_brain_recovery(path: &std::path::Path, prev_offset: u64) -> (bo
     (recovered, start + n as u64)
 }
 
-/// Matches the holder's positive brain-ready / restart log lines from `g3d-hold` (`brain started:`,
-/// `holder serving`, `the candidate is ready`), deliberately rejecting failure lines such as
-/// `rescue FAILED`, `upgrade FAILED`, or `brain CRASHED`.
 fn is_brain_recovery_log_line(line: &str) -> bool {
     line.contains("brain started")
         || line.contains("holder serving")

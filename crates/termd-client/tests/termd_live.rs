@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termd_client::{
     code, find_termd, ConnectOptions, Create, Error, Event, Key, Mouse, MouseAction, MouseButton,
-    Role, Subscribe, TakeOptions, Target, Termd, View,
+    Role, Subscribe, SubscribeExt, TakeOptions, Target, Termd, View, WelcomeExt,
 };
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -714,6 +714,7 @@ fn mouse_view_scrollback_unsubscribe_and_status_follow_work() {
         .mouse(
             sub.handle,
             &Mouse {
+                handle: sub.handle,
                 action: MouseAction::Press,
                 button: MouseButton::Left,
                 col: 2.0,
@@ -767,7 +768,7 @@ fn kill_ends_in_exit_and_closed() {
             .unwrap()
         {
             Event::Exit { handle, .. } if handle == sub.handle => saw_exit = true,
-            Event::Closed { handle } if handle == sub.handle => {
+            Event::Closed { handle, .. } if handle == sub.handle => {
                 assert!(saw_exit, "Exit must precede Closed");
                 saw_closed = true;
             }
@@ -1472,7 +1473,7 @@ fn protocol_1_9_live_leases_if_vacant_release_viewport_sync_and_owner_writer() {
         .expect("explicit release");
     assert_eq!(
         (released.role, released.cols, released.rows),
-        (Role::Attach, Some(100), Some(30))
+        (Role::Attach, 100, 30)
     );
     let stale_recall = viewer2
         .take_with(

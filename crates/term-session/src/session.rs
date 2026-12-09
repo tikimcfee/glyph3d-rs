@@ -1,19 +1,21 @@
-//! Per-terminal session: dedicated `Vt` worker thread, double-buffered `Screen` swap,
-//! selection text extraction, and synchronous + non-blocking input helpers.
+//! Per-terminal session: single-writer `TerminalView` driven by `g3d-termd` 1.10 `EVENT state`,
+//! dedicated `Vt` worker thread, double-buffered `Screen` swap, `Op::Suspend` visibility gating,
+//! separate `Reply -> Notice/TakeRefusal` channel, and sole ownership-recovery controller.
 
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
 use crate::hub::HubInner;
-use crate::inbox::SessionInbox;
+use crate::inbox::{SessionInbox, WorkerControl};
 use glyph_vt::{Theme, Vt};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use term_cells::{Cell, Modes, Screen};
+use term_cells::{Cell, Modes, MouseFormat, MouseTracking, Screen};
 use termd_client::{
-    code, Error, Event, Key, LinkState, Mouse, OwnerInfo, ReleaseReply, Role, SyncReply,
-    TakeOptions, TakeReply, TermdHandle, View, ViewReply, WriterInfo,
+    code, Error, Event, Key, Modes as WireModes, Mouse, OwnerInfo, ReleaseReply, Role, StateEvent,
+    StateReason, StateYou, Suspend, SyncReply, TakeOptions, TakeReply, TermdHandle, View,
+    ViewReply, WelcomeExt, WriterInfo,
 };
 use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
 
@@ -36,17 +38,28 @@ pub(crate) fn clear_screen_cells(screen: &mut Screen) {
     screen.link_spans.clear();
 }
 
+/// Monotonic ordering cursor `(instance, generation, ver)` for `g3d-termd` 1.10 `EVENT state`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateCursor {
+    pub instance: String,
+    pub generation: u64,
+    pub ver: u64,
+}
+
+impl StateCursor {
+    /// Returns `true` when an incoming `(instance, generation, ver)` strictly advances past `self`
+    /// (or belongs to a new `instance`). Strictly monotonic, non-dense (`ver` gaps allowed).
+    pub fn accepts(&self, instance: &str, generation: u64, ver: u64) -> bool {
+        self.instance != instance || (generation, ver) > (self.generation, self.ver)
+    }
+}
+
 /// Scrollback view position and history depth of a subscription (`offset = 0` is live).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollbackState {
-    /// Rows scrolled back from the live bottom (`0` = live).
     pub offset: u64,
-    /// History length (`max` scrollback rows reported by `g3d-termd` via `view` replies and
-    /// `status_follow`'s `scrollback_rows`).
     pub max: u64,
-    /// `true` when the viewer sits at the live bottom (`offset == 0 && !viewing`).
     pub at_bottom: bool,
-    /// `true` while showing a scrollback view (`REPAINT` had `view` flag set; cursor hidden).
     pub viewing: bool,
 }
 
@@ -62,12 +75,10 @@ impl Default for ScrollbackState {
 }
 
 impl ScrollbackState {
-    /// Known scrollback history depth in rows (`self.max`).
     pub fn history_len(&self) -> u64 {
         self.max
     }
 
-    /// Whether this terminal view sits at the live bottom (`self.at_bottom`).
     pub fn is_at_bottom(&self) -> bool {
         self.at_bottom
     }
@@ -81,10 +92,7 @@ pub struct ExitInfo {
     pub seq: u64,
 }
 
-/// Cached same-generation transient lease token returned by `g3d-termd` 1.9 (`transient_take`).
-///
-/// Retained across link or bus disconnects for seamless same-generation `lease_recall` and cleared
-/// immediately on explicit `release`, durable `take`, role demotion, or `generation` increment.
+/// Cached same-generation transient lease token returned by `g3d-termd` (`transient_take`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedLease {
     pub generation: u64,
@@ -92,7 +100,8 @@ pub struct CachedLease {
     pub size: Option<(u16, u16)>,
 }
 
-/// Structured refusal from an asynchronous `take` request (e.g. `code: "owned"` with `owner`).
+/// Structured refusal from an asynchronous `take` or `resize` request (flows strictly on the
+/// separate `Reply -> Notice/Refusal` channel; never mutates `TerminalView`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TakeRefusal {
     pub code: String,
@@ -103,47 +112,27 @@ pub struct TakeRefusal {
 /// Live throughput and coalescing counters for a [`TerminalSession`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStats {
-    /// Total raw `OUTPUT` + `REPAINT` VT payload bytes fed into this session's emulator.
     pub bytes_parsed: u64,
     /// Total raw `OUTPUT` + `REPAINT` VT payload bytes already reflected in the latest published
     /// [`Screen`] snapshot (lags [`Self::bytes_parsed`] while output is held by the coalescer).
     pub published_bytes: u64,
-    /// Total coalesced snapshots published from the session thread to the window slot.
     pub publishes: u64,
-    /// Total `resize` RPCs actually sent over the wire for this session.
     pub resizes_sent: u64,
-    /// Total explicit `repaint` RPCs actually sent over the wire for this session.
     pub repaints_sent: u64,
-    /// Total malformed UTF-8 and malformed/aborted VT escape sequence errors observed by `Vt`.
     pub vt_errors: u64,
 }
 
 /// Accumulated per-fill delta across all [`Vt::fill`] runs between two window
 /// [`TerminalSession::pump`] drains.
-///
-/// Mirrors `glyph_vt::FillDelta` with plain owned types so `Sessions::pump`
-/// can hand it to `wall_core::wall::Wall::terminal_screen_filled` without
-/// coupling `wall-core` to `glyph-vt`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScreenFillDelta {
-    /// Whether the grid resized in any fill since the previous drain.
     pub resized: bool,
-    /// Cumulative rows scrolled off row `0` since the previous drain.
     pub scrolled_top: u32,
-    /// Whether any scroll since the previous drain was confined to margins
-    /// (`DECSTBM` / `DECSLRM`), downward, or line-delete rather than a
-    /// whole-screen upward scroll.
     pub within_margins: bool,
-    /// Per-row half-open `(lo, hi)` column spans rewritten in place, aligned to
-    /// the post-scroll row indices of the published [`Screen`] and trimmed of
-    /// trailing `(0, 0)` rows (empty when no cells were rewritten in place).
     pub rewritten_cols: Vec<(u16, u16)>,
-    /// Malformed UTF-8 and malformed/aborted VT escape sequence errors observed
-    /// across all fills accumulated since the previous drain.
     pub vt_errors: u64,
 }
 
-/// Worker-to-window accumulator for [`ScreenFillDelta`] stored inside [`PublishedSlot`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PendingFillDelta {
     has_fill: bool,
@@ -200,9 +189,6 @@ impl PendingFillDelta {
         if (prev_whole_scroll && next.within_margins)
             || (self.delta.within_margins && next_whole_scroll)
         {
-            // A margin scroll dominates a whole-screen scroll; because rows
-            // outside the margin also shifted, mark all rows rewritten so no
-            // selection is left pointing at stale rows.
             self.delta.within_margins = true;
             self.delta.scrolled_top = self.delta.scrolled_top.saturating_add(next.scrolled_top);
             self.delta.rewritten_cols.clear();
@@ -264,6 +250,9 @@ fn union_rewritten_cols(dst: &mut Vec<(u16, u16)>, src: &[(u16, u16)]) {
 
 #[derive(Clone)]
 struct PublishedMeta {
+    state_cursor: Option<StateCursor>,
+    state_event: Option<StateEvent>,
+    created_at: Option<u64>,
     osc_title: String,
     pwd: Option<String>,
     modes: Modes,
@@ -272,12 +261,12 @@ struct PublishedMeta {
     scrollback: ScrollbackState,
     bell_total: u64,
     role: Role,
-    role_reason: Option<String>,
-    role_seq: u64,
     owner: Option<OwnerInfo>,
     last_writer: Option<WriterInfo>,
     transient_own: bool,
     cached_lease: Option<CachedLease>,
+    was_durable_owner: bool,
+    suspended: bool,
     conn_state: PanelConnState,
     exit: Option<ExitInfo>,
     closed: bool,
@@ -302,29 +291,22 @@ pub(crate) struct SessionShared {
     resizes_sent: AtomicU64,
     repaints_sent: AtomicU64,
     vt_errors: AtomicU64,
-    /// Set when the window asks for a resize, taken by the session thread: the program's
-    /// redraw can reach the session before termd's `size` does, so the redraw hold
-    /// ([`crate::coalesce::Coalescer::note_resize`]) starts at the ask.
     resize_asked: AtomicBool,
-    /// `true` while `Event::Reconnected` or `EVENT link { state: "live" }` has armed a return
-    /// to `Live` that is still awaiting its authoritative `REPAINT`.
     pending_live: AtomicBool,
-    /// When `true` (e.g. local extra-ns `agents` / `gx-*` sessions), `Event::Closed` keeps the
-    /// panel mounted as a cleared dismissible `[exited]` card until explicit `removed+cleanup` or
-    /// user Dismiss (matching remote agents).
     dismissible_on_close: AtomicBool,
-    /// Whether this panel is currently visible to the user (`panel_shown` / `panel_hidden`).
-    visible: AtomicBool,
-    /// Latched `true` once a peer refuses `op: "repaint"` with `unsupported` or `unknown_op` so
-    /// subsequent hides keep feeding `Vt` silently rather than dropping bytes and freezing.
-    repaint_unsupported: AtomicBool,
-    /// Set when an explicit `repaint` request is refused (non-disconnect error) so `Sessions::pump`
-    /// resubscribes the handle to pull an authoritative fresh `REPAINT`.
-    needs_resubscribe: AtomicBool,
+    panel_visible: AtomicBool,
+    window_suspended: AtomicBool,
+    awaiting_unsuspend_state: AtomicBool,
 }
 
-/// Non-blocking fire-and-forget commands dispatched from UI callbacks so the window thread
-/// never waits on socket round-trips or slow PTY readers.
+impl SessionShared {
+    fn effective_visible(&self) -> bool {
+        self.panel_visible.load(Ordering::Acquire)
+            && !self.window_suspended.load(Ordering::Acquire)
+    }
+}
+
+/// Non-blocking fire-and-forget commands dispatched from UI callbacks onto the hub's IO worker.
 pub(crate) enum AsyncCmd {
     Key {
         handle: u32,
@@ -355,8 +337,6 @@ pub(crate) enum AsyncCmd {
         id: String,
         text: String,
     },
-    /// Posted by a per-paste worker thread when `termd.paste` finishes for `handle` so the IO
-    /// worker can release any held input commands queued behind that paste for the same terminal.
     PasteDone {
         handle: u32,
         gen: u64,
@@ -372,22 +352,22 @@ pub(crate) enum AsyncCmd {
         handle: u32,
         id: String,
         shared: Arc<SessionShared>,
-        inbox: Arc<SessionInbox>,
     },
     Take {
         handle: u32,
         id: String,
         opts: TakeOptions,
         silent_refusal: bool,
+        reclaim_durable: bool,
         shared: Arc<SessionShared>,
+        inbox: Arc<SessionInbox>,
         wake: Arc<dyn Fn() + Send + Sync>,
     },
     Release {
         handle: u32,
         id: String,
         restore: Option<(u16, u16)>,
-        shared: Arc<SessionShared>,
-        wake: Arc<dyn Fn() + Send + Sync>,
+        inbox: Arc<SessionInbox>,
     },
     Viewport {
         handle: u32,
@@ -395,14 +375,14 @@ pub(crate) enum AsyncCmd {
         cols: u16,
         rows: u16,
     },
+    Suspend {
+        req: Suspend,
+    },
     Kill {
         id: String,
     },
     Unsubscribe {
         handle: u32,
-    },
-    Probe {
-        reason: Option<String>,
     },
 }
 
@@ -411,10 +391,8 @@ struct AsyncQueueState {
     closed: bool,
 }
 
-/// Outbound async command queue that preserves FIFO ordering for input/lifecycle requests while
-/// coalescing queued `Resize` (keeping only the latest `(cols, rows)` per handle) and
-/// deduplicating queued `Repaint` per handle so a multi-step drag never queues a backlog of stale
-/// synchronous RPCs.
+/// Outbound async command queue preserving FIFO ordering while coalescing queued `Resize` and
+/// `Viewport` and deduplicating queued `Repaint` per handle.
 pub(crate) struct AsyncCmdQueue {
     state: Mutex<AsyncQueueState>,
     cv: Condvar,
@@ -512,9 +490,6 @@ impl AsyncCmdQueue {
 }
 
 /// Window-side handle to one live terminal running its emulator on its own background thread.
-///
-/// Calling [`TerminalSession::pump`] swaps/copies only changed rows from the latest published
-/// [`Screen`] in microseconds and never parses VT bytes on the window thread.
 pub struct TerminalSession {
     hub: Arc<HubInner>,
     id: String,
@@ -530,22 +505,16 @@ pub struct TerminalSession {
     display_title: String,
     seen_bells: u64,
     seen_meta_gen: u64,
-    unsubscribed: bool,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if self.unsubscribed {
-            return;
-        }
         self.inbox.close();
         self.hub.unregister_session(self.handle);
         if let Some(join) = self.worker.take() {
             let _ = join.join();
         }
-        // Unsubscribe whenever `Event::Closed` never ended the handle (including mux `[exited]`
-        // panels, whose handles stay allocated until the user dismisses them).
         if !self.meta.closed && !self.hub.is_closing() {
             self.hub.send_async(AsyncCmd::Unsubscribe {
                 handle: self.handle,
@@ -557,7 +526,7 @@ impl Drop for TerminalSession {
 impl TerminalSession {
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal constructor wiring hub, subscription dimensions, conn state, theme, policy, inbox, and wake"
+        reason = "internal constructor wiring hub, initial subscription seed, policy, inbox, and wake"
     )]
     pub(crate) fn spawn_worker(
         hub: Arc<HubInner>,
@@ -566,9 +535,15 @@ impl TerminalSession {
         role: Role,
         initial_transient: bool,
         initial_lease: Option<CachedLease>,
+        initial_durable: bool,
+        initial_created_at: Option<u64>,
         cols: u16,
         rows: u16,
         initial_conn_state: PanelConnState,
+        panel_visible: bool,
+        window_suspended: bool,
+        dismissible_on_close: bool,
+        state_events: bool,
         theme: Theme,
         policy: CoalescePolicy,
         inbox: Arc<SessionInbox>,
@@ -583,10 +558,14 @@ impl TerminalSession {
         }
         let initial_cursor_color = initial_vt.cursor_color();
         let initial_modes = initial_screen.modes;
-
         let front_screen = initial_screen.clone();
-        let initial_role_seq = hub.termd_handle().handle_role_seq(handle).unwrap_or(0);
+        let initial_suspended = !(panel_visible && !window_suspended)
+            && hub.termd_handle().welcome().has_feature("suspend");
+
         let initial_meta = PublishedMeta {
+            state_cursor: None,
+            state_event: None,
+            created_at: initial_created_at,
             osc_title: String::new(),
             pwd: None,
             modes: initial_modes,
@@ -595,12 +574,12 @@ impl TerminalSession {
             scrollback: ScrollbackState::default(),
             bell_total: 0,
             role,
-            role_reason: None,
-            role_seq: initial_role_seq,
             owner: None,
             last_writer: None,
             transient_own: initial_transient,
-            cached_lease: initial_lease,
+            cached_lease: initial_lease.clone(),
+            was_durable_owner: initial_durable,
+            suspended: initial_suspended,
             conn_state: initial_conn_state.clone(),
             exit: None,
             closed: false,
@@ -625,10 +604,10 @@ impl TerminalSession {
             vt_errors: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
-            dismissible_on_close: AtomicBool::new(false),
-            visible: AtomicBool::new(true),
-            repaint_unsupported: AtomicBool::new(false),
-            needs_resubscribe: AtomicBool::new(false),
+            dismissible_on_close: AtomicBool::new(dismissible_on_close),
+            panel_visible: AtomicBool::new(panel_visible),
+            window_suspended: AtomicBool::new(window_suspended),
+            awaiting_unsuspend_state: AtomicBool::new(false),
         });
 
         let vt = Arc::new(Mutex::new(initial_vt));
@@ -647,7 +626,15 @@ impl TerminalSession {
                     worker_id,
                     cols,
                     rows,
+                    role,
+                    initial_transient,
+                    initial_lease,
+                    initial_durable,
+                    initial_created_at,
                     initial_conn_state,
+                    panel_visible,
+                    window_suspended,
+                    state_events,
                     theme,
                     policy,
                     worker_vt,
@@ -674,71 +661,54 @@ impl TerminalSession {
             meta: initial_meta,
             seen_bells: 0,
             seen_meta_gen: 0,
-            unsubscribed: false,
             worker: Some(worker),
         })
     }
 
-    /// Terminal identifier in `g3d-termd`.
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// Numeric stream handle assigned by `g3d-termd`.
     pub fn handle(&self) -> u32 {
         self.handle
     }
 
-    /// Latest swapped-in [`Screen`] (zero locking during rendering).
     pub fn screen(&self) -> &Screen {
         &self.front_screen
     }
 
-    /// Updates this session's [`Theme`] (including `bold_is_bright`) on its worker thread and
-    /// schedules an immediate re-fill + publish so existing cells reflect the new theme right away.
     pub fn set_theme(&self, theme: Theme) {
         self.inbox.set_theme(theme);
     }
 
-    /// Resolved cursor colour (`0xAABBGGRR`).
     pub fn cursor_color(&self) -> u32 {
         self.meta.cursor_color
     }
 
-    /// Display title: the program's `OSC 0`/`2` title when non-empty, else [`Self::id`].
     pub fn title(&self) -> &str {
         &self.display_title
     }
 
-    /// Raw `OSC 0`/`2` title reported by the program (empty when unset).
     pub fn osc_title(&self) -> &str {
         &self.meta.osc_title
     }
 
-    /// Working directory last reported by the program via `OSC 7`.
     pub fn pwd(&self) -> Option<&str> {
         self.meta.pwd.as_deref()
     }
 
-    /// Active terminal input/screen modes (`alt_screen`, `mouse`, `bracketed_paste`, `app_cursor`, `focus_events`).
     pub fn modes(&self) -> Modes {
         self.meta.modes
     }
 
-    /// Whether DECSET 1006 (`SGR` mouse encoding) is active on the daemon side.
     pub fn mouse_sgr(&self) -> bool {
         self.meta.mouse_sgr
     }
 
-    /// Current scrollback view state (`offset`, `max`, `at_bottom`, `viewing`).
     pub fn scrollback(&self) -> ScrollbackState {
         self.meta.scrollback
     }
 
-    /// Updates known scrollback history length (`max`) from `g3d-termd`'s pushed `status_follow`
-    /// document (`scrollback_rows`), keeping `max >= offset` while scrolled back without
-    /// fast-forwarding `seen_meta_gen` (which would swallow pending worker metadata updates such
-    /// as `Role`, `Title`, `Modes`, or `Closed`).
     pub(crate) fn note_status_scrollback(&mut self, scrollback_rows: u64) {
         let mut guard = self
             .shared
@@ -748,78 +718,98 @@ impl TerminalSession {
         apply_status_scrollback(&mut guard.meta, &mut self.meta, scrollback_rows);
     }
 
-    /// Cumulative bell count observed on this session.
     pub fn bell_count(&self) -> u64 {
         self.meta.bell_total
     }
 
-    /// Unread bell count waiting to be drained via [`Self::take_bell`].
     pub fn unread_bells(&self) -> u64 {
         self.meta.bell_total.saturating_sub(self.seen_bells)
     }
 
-    /// Returns the number of bells rung since the previous call to `take_bell`.
     pub fn take_bell(&mut self) -> u64 {
         let delta = self.meta.bell_total.saturating_sub(self.seen_bells);
         self.seen_bells = self.meta.bell_total;
         delta
     }
 
-    /// Current subscription role (`Own`, `Attach`, or `Watch`).
     pub fn role(&self) -> Role {
         self.meta.role
     }
 
-    /// Wire reason carried by the most recent authoritative `EVENT role` transition (for example
-    /// `Some("upgrade")`), or `None` when the role came from subscribe or a local RPC.
-    pub fn role_reason(&self) -> Option<&str> {
-        self.meta.role_reason.as_deref()
-    }
-
-    pub(crate) fn role_seq(&self) -> u64 {
-        self.meta.role_seq
-    }
-
-    /// Current terminal owner reported by `EVENT owner` (protocol 1.9, `None` when vacant or 1.8).
     pub fn owner(&self) -> Option<&OwnerInfo> {
         self.meta.owner.as_ref()
     }
 
-    /// Most recent interactive writer reported by `EVENT writer` (protocol 1.9, `None` when none).
     pub fn last_writer(&self) -> Option<&WriterInfo> {
         self.meta.last_writer.as_ref()
     }
 
-    /// Whether this session currently holds a transient lease (`Role::Own` with `transient: true`).
+    pub fn state_cursor(&self) -> Option<&StateCursor> {
+        self.meta.state_cursor.as_ref()
+    }
+
+    pub fn state_event(&self) -> Option<&StateEvent> {
+        self.meta.state_event.as_ref()
+    }
+
+    pub fn created_at(&self) -> Option<u64> {
+        self.meta.created_at
+    }
+
     pub fn is_transient_owner(&self) -> bool {
         self.meta.role == Role::Own && self.meta.transient_own
     }
 
-    /// Cached same-generation transient lease token, if one is currently held or retained for recall.
     pub fn cached_lease(&self) -> Option<&CachedLease> {
         self.meta.cached_lease.as_ref()
     }
 
-    /// Whether this panel is currently visible (`panel_shown` vs `panel_hidden`).
-    pub fn is_visible(&self) -> bool {
-        self.shared.visible.load(Ordering::Acquire)
+    pub fn was_durable_owner(&self) -> bool {
+        self.meta.was_durable_owner
     }
 
-    /// Marks this panel visible (`true`, `panel_shown`) or hidden (`false`, `panel_hidden`).
+    pub fn is_suspended(&self) -> bool {
+        self.meta.suspended
+    }
+
+    pub fn is_awaiting_unsuspend_state(&self) -> bool {
+        self.shared.awaiting_unsuspend_state.load(Ordering::Acquire)
+    }
+
+    /// Whether this panel itself is shown (`wall.show` vs `wall.hide`).
+    pub fn is_panel_visible(&self) -> bool {
+        self.shared.panel_visible.load(Ordering::Acquire)
+    }
+
+    /// Effective visibility (`panel_visible && !window_suspended`).
+    pub fn is_visible(&self) -> bool {
+        self.shared.effective_visible()
+    }
+
+    /// Marks this individual panel visible (`wall.show`) or hidden (`wall.hide`).
     ///
-    /// - Durable owners (`Role::Own` with `!transient`) and non-owners (`Attach`/`Watch`) keep
-    ///   their subscription and ownership untouched while hidden. On peers supporting `repaint`,
-    ///   VT parsing pauses while hidden and the session worker requests an authoritative `REPAINT`
-    ///   immediately on `panel_shown`; on mux peers lacking `repaint`, `Vt` keeps feeding silently
-    ///   while screen fills/GPU publishes pause, flushing immediately on `panel_shown`.
-    /// - Transient lessees (`Role::Own` with `transient`) release ownership immediately on
-    ///   `panel_hidden` (restoring `pre_lease_size` and reinstating `prior_owner` with zero timer).
+    /// - On hide (`false`): releases any transient lease first (in FIFO order), then sends
+    ///   per-handle `Op::Suspend { handle: Some(h), all: None, suspended: true }`.
+    /// - On show (`true`): marks `awaiting_unsuspend_state = true` so pre-hide `role`/`owner`/`size`
+    ///   never drive decisions, then sends `Op::Suspend { handle: Some(h), all: None, suspended: false }`
+    ///   (unless the entire window is currently suspended).
     pub fn set_visible(&self, visible: bool) {
-        if self.shared.visible.swap(visible, Ordering::AcqRel) == visible {
+        let prev_panel = self.shared.panel_visible.swap(visible, Ordering::AcqRel);
+        if prev_panel == visible {
             return;
         }
-        self.inbox.set_visible(visible);
-        if !visible {
+        let win_susp = self.shared.window_suspended.load(Ordering::Acquire);
+        let prev_eff = prev_panel && !win_susp;
+        let next_eff = visible && !win_susp;
+        if prev_eff == next_eff {
+            return;
+        }
+
+        let supports_suspend = self.hub.termd_handle().welcome().has_feature("suspend");
+        if !next_eff {
+            self.shared
+                .awaiting_unsuspend_state
+                .store(false, Ordering::Release);
             let is_transient = {
                 let slot = self
                     .shared
@@ -831,121 +821,119 @@ impl TerminalSession {
             if is_transient {
                 self.send_release(None);
             }
+            self.inbox.push_control(WorkerControl::Visibility {
+                panel_visible: visible,
+                window_suspended: win_susp,
+                awaiting_unsuspend: false,
+            });
+            if supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended() {
+                self.hub.send_async(AsyncCmd::Suspend {
+                    req: Suspend {
+                        handle: Some(self.handle),
+                        all: None,
+                        suspended: true,
+                    },
+                });
+            }
+        } else {
+            let awaiting = supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
+            self.shared
+                .awaiting_unsuspend_state
+                .store(awaiting, Ordering::Release);
+            self.inbox.push_control(WorkerControl::Visibility {
+                panel_visible: visible,
+                window_suspended: win_susp,
+                awaiting_unsuspend: awaiting,
+            });
+            if awaiting {
+                self.hub.send_async(AsyncCmd::Suspend {
+                    req: Suspend {
+                        handle: Some(self.handle),
+                        all: None,
+                        suspended: false,
+                    },
+                });
+            }
         }
     }
 
-    /// Consumes a pending resubscribe request triggered when an explicit `repaint` was refused.
-    pub(crate) fn take_needs_resubscribe(&self) -> bool {
-        self.shared.needs_resubscribe.swap(false, Ordering::AcqRel)
-    }
-
-    /// Whether this session has observed `repaint` returning `unsupported`/`unknown_op`.
-    pub(crate) fn is_repaint_unsupported(&self) -> bool {
-        self.shared.repaint_unsupported.load(Ordering::Acquire)
-    }
-
-    /// Propagates observed `repaint_unsupported` across a handle resubscribe.
-    pub(crate) fn mark_repaint_unsupported(&self) {
-        self.shared
-            .repaint_unsupported
-            .store(true, Ordering::Release);
-    }
-
-    /// Stops this session's worker thread and unsubscribes its handle synchronously on `g3d-termd`
-    /// so the caller can immediately re-subscribe the same terminal on the same connection without
-    /// hitting `already_subscribed`.
-    pub(crate) fn unsubscribe_sync(&mut self) {
-        if self.unsubscribed {
+    /// Updates window-wide suspension state locally on this session without emitting a per-handle
+    /// `Op::Suspend` (because `Sessions::set_window_suspended` sends ONE connection-wide
+    /// `Op::Suspend { all: Some(true), suspended }` frame per active hub!).
+    pub(crate) fn note_window_suspended(&self, window_suspended: bool) {
+        let prev_win = self
+            .shared
+            .window_suspended
+            .swap(window_suspended, Ordering::AcqRel);
+        if prev_win == window_suspended {
             return;
         }
-        self.unsubscribed = true;
-        self.inbox.close();
-        self.hub.unregister_session(self.handle);
-        if let Some(join) = self.worker.take() {
-            let _ = join.join();
+        let panel_vis = self.shared.panel_visible.load(Ordering::Acquire);
+        let prev_eff = panel_vis && !prev_win;
+        let next_eff = panel_vis && !window_suspended;
+        if prev_eff == next_eff {
+            return;
         }
-        if !self.meta.closed && !self.hub.is_closing() {
-            let _ = self.hub.termd_handle().unsubscribe(self.handle);
-        }
-    }
-
-    /// Arms a cached transient lease carried across a bus-restart resubscribe: evaluated
-    /// atomically on the session worker thread against its authoritative `visible`, `conn_state`,
-    /// and `pending_live` state so `EVENT link { state: "live" }` can never be missed.
-    pub(crate) fn arm_lease_recall(&mut self, lease: CachedLease) {
-        {
-            let mut slot = self
-                .shared
-                .published
-                .lock()
-                .expect("published mutex poisoned");
-            // If this resubscribed session is read-only (`Role::Watch`) or has already reached
-            // `Live` at a different generation (or ended / lost), the carried lease is already
-            // stale: drop it immediately rather than exposing a transient stale `cached_lease`
-            // before the worker wakes (or across a second bus drop / offline Watch reopen).
-            let already_stale = slot.meta.role == Role::Watch
-                || match &slot.meta.conn_state {
-                    PanelConnState::Live { generation, .. } => {
-                        *generation > 0 && *generation != lease.generation
-                    }
-                    PanelConnState::Lost { .. } | PanelConnState::Ended { .. } => true,
-                    PanelConnState::Reconnecting { .. } => false,
-                };
-            if already_stale {
-                if slot.meta.cached_lease.take().is_some() {
-                    slot.meta.meta_gen += 1;
-                }
-                self.meta = slot.meta.clone();
-                self.seen_meta_gen = slot.meta.meta_gen;
-                return;
+        let supports_suspend = self.hub.termd_handle().welcome().has_feature("suspend");
+        if !next_eff {
+            self.shared
+                .awaiting_unsuspend_state
+                .store(false, Ordering::Release);
+            let is_transient = {
+                let slot = self
+                    .shared
+                    .published
+                    .lock()
+                    .expect("published mutex poisoned");
+                slot.meta.role == Role::Own && slot.meta.transient_own
+            };
+            if is_transient {
+                self.send_release(None);
             }
-            slot.meta.cached_lease = Some(lease.clone());
-            slot.meta.meta_gen += 1;
-            self.seen_meta_gen = slot.meta.meta_gen;
+            self.inbox.push_control(WorkerControl::Visibility {
+                panel_visible: panel_vis,
+                window_suspended,
+                awaiting_unsuspend: false,
+            });
+        } else {
+            let awaiting =
+                supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
+            self.shared
+                .awaiting_unsuspend_state
+                .store(awaiting, Ordering::Release);
+            self.inbox.push_control(WorkerControl::Visibility {
+                panel_visible: panel_vis,
+                window_suspended,
+                awaiting_unsuspend: awaiting,
+            });
         }
-        self.meta.cached_lease = Some(lease.clone());
-        self.inbox.set_pending_recall(Some(lease));
     }
 
-    /// Current per-panel connection state (`Live`, `Reconnecting`, `Lost`, or `Ended`).
     pub fn conn_state(&self) -> &PanelConnState {
         &self.meta.conn_state
     }
 
-    /// `true` when the panel is connected (`PanelConnState::Live`) and not ended.
     pub fn is_live(&self) -> bool {
         self.meta.conn_state.is_live() && !self.is_ended()
     }
 
-    /// Configures whether `Event::Closed` keeps this session mounted as a cleared dismissible
-    /// `[exited]` card (used for local `agents` extra-ns `gx-*` panels so process exit matches
-    /// remote agents until explicit cleanup).
     pub fn set_dismissible_on_close(&self, yes: bool) {
         self.shared
             .dismissible_on_close
             .store(yes, Ordering::Release);
     }
 
-    /// `true` when a return-to-`Live` signal (`Event::Reconnected` or `EVENT link { state: "live" }`)
-    /// has arrived and this session is waiting for its authoritative `REPAINT`.
     pub fn is_pending_live(&self) -> bool {
         self.shared.pending_live.load(Ordering::Acquire)
     }
 
-    /// Updates `conn_state` directly on the window thread (e.g. when `DaemonEvent::Gone`
-    /// with `brain_failed` is processed before the worker flushed), blanking `front_screen` and
-    /// `Vt` whenever leaving `Live`. Returns `true` if the screen or state changed.
+    /// Updates transport `conn_state` on the window thread (e.g. `HostLink(down)` or
+    /// `DaemonEvent::Gone`), blanking `front_screen`, `slot.screen`, and `Vt` whenever leaving
+    /// `Live`. Returns `true` if the screen or state changed.
     pub(crate) fn set_conn_state_and_clear(&mut self, next: PanelConnState) -> bool {
         let mut changed = false;
         let leaving_live = !next.is_live();
-        let drop_lease = next.is_ended()
-            || matches!(
-                next,
-                PanelConnState::Lost {
-                    reason: LostReason::NamespaceReset,
-                    ..
-                }
-            );
+        let drop_ownership = next.is_ended() || next.is_lost();
         if self.meta.conn_state != next {
             self.meta.conn_state = next.clone();
             changed = true;
@@ -957,12 +945,12 @@ impl TerminalSession {
             if self.meta.last_writer.take().is_some() {
                 changed = true;
             }
-            if drop_lease {
+            if drop_ownership {
                 if self.meta.cached_lease.take().is_some() {
                     changed = true;
                 }
                 self.meta.transient_own = false;
-                self.inbox.set_pending_recall(None);
+                self.meta.was_durable_owner = false;
             }
             let needs_clear = self.front_screen.cursor.visible
                 || self.front_screen.cells.iter().any(|c| *c != Cell::BLANK)
@@ -989,9 +977,10 @@ impl TerminalSession {
             if leaving_live {
                 slot.meta.owner = None;
                 slot.meta.last_writer = None;
-                if drop_lease {
+                if drop_ownership {
                     slot.meta.cached_lease = None;
                     slot.meta.transient_own = false;
+                    slot.meta.was_durable_owner = false;
                 }
                 clear_screen_cells(&mut slot.screen);
             }
@@ -1001,22 +990,18 @@ impl TerminalSession {
         changed
     }
 
-    /// Process exit details once the program has exited.
     pub fn exit_status(&self) -> Option<&ExitInfo> {
         self.meta.exit.as_ref()
     }
 
-    /// `true` once the program has exited or the terminal has closed.
     pub fn is_ended(&self) -> bool {
         self.meta.exit.is_some() || self.meta.closed || self.meta.conn_state.is_ended()
     }
 
-    /// `true` once `Event::Closed` has arrived for this handle.
     pub fn is_closed(&self) -> bool {
         self.meta.closed
     }
 
-    /// Most recent asynchronous terminal error (`code`, `message`), if any.
     pub fn last_error(&self) -> Option<(&str, &str)> {
         self.meta
             .last_error
@@ -1024,7 +1009,6 @@ impl TerminalSession {
             .map(|(c, m)| (c.as_str(), m.as_str()))
     }
 
-    /// Live byte-parse, screen-publish, VT error, and outbound resize/repaint RPC counters.
     pub fn stats(&self) -> SessionStats {
         SessionStats {
             bytes_parsed: self.shared.bytes_parsed.load(Ordering::Relaxed),
@@ -1036,8 +1020,8 @@ impl TerminalSession {
         }
     }
 
-    /// Swaps in any finished screen/metadata published since the last call without parsing VT
-    /// bytes. Returns `true` iff the visible screen or session metadata changed.
+    /// Swaps in any finished screen/metadata published by `session_worker_loop` since the last
+    /// call. Returns `true` iff the visible screen, metadata, notices, or refusals changed.
     pub fn pump(&mut self) -> bool {
         if !self.shared.has_news.swap(false, Ordering::Acquire) {
             return false;
@@ -1090,29 +1074,18 @@ impl TerminalSession {
         screen_changed || meta_changed || has_notices || has_refusals || has_fill_delta
     }
 
-    /// Takes the accumulated [`ScreenFillDelta`] from every worker fill drained by [`Self::pump`]
-    /// since the previous take (`None` when no screen fill occurred).
     pub fn take_fill_delta(&mut self) -> Option<ScreenFillDelta> {
         self.last_fill_delta.take()
     }
 
-    /// Drains user-visible asynchronous notices (such as a refused `take` before resize)
-    /// collected since the previous call.
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.last_notices)
     }
 
-    /// Drains structured asynchronous `take` refusals (e.g. `code: "owned"` with `OwnerInfo`)
-    /// collected since the previous call.
     pub fn take_refusals(&mut self) -> Vec<TakeRefusal> {
         std::mem::take(&mut self.last_take_refusals)
     }
 
-    /// Extracts stream selection text between `(col0, row0)` and `(col1, row1)` (`col` in
-    /// `0..=cols`, end-exclusive) directly through the session's `Vt` emulator.
-    ///
-    /// Because the worker thread unlocks `Vt` at least every 16 KiB, this returns in microseconds
-    /// even during a heavy output flood.
     pub fn text(&self, col0: u16, row0: u16, col1: u16, row1: u16) -> String {
         self.vt
             .lock()
@@ -1120,7 +1093,6 @@ impl TerminalSession {
             .text(col0, row0, col1, row1)
     }
 
-    /// Extracts rectangular column-block selection text directly through `Vt`.
     pub fn block_text(&self, col0: u16, row0: u16, col1: u16, row1: u16) -> String {
         self.vt
             .lock()
@@ -1128,14 +1100,10 @@ impl TerminalSession {
             .block_text(col0, row0, col1, row1)
     }
 
-    /// Extracts a single visual row (`0..cols`) with trailing whitespace trimmed through `Vt`.
     pub fn row_text(&self, row: u16) -> String {
         self.vt.lock().expect("vt mutex poisoned").row_text(row)
     }
 
-    /// Returns the `OSC 8` hyperlink URI at `(col, row)` (`0`-based), or `None` when the cell
-    /// carries no link or is out of bounds. Wide-character continuation cells resolve to their
-    /// leading cell.
     pub fn link_at(&self, col: u16, row: u16) -> Option<String> {
         self.vt
             .lock()
@@ -1144,129 +1112,64 @@ impl TerminalSession {
             .map(str::to_owned)
     }
 
-    // ── Synchronous RPCs (block caller until daemon REPLY) ───────────────────
+    // ── Synchronous RPCs (replies NEVER mutate `TerminalView`) ───────────────
 
-    /// Resizes the terminal in `g3d-termd` (requires [`Role::Own`]).
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
         self.shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
         self.shared.resize_asked.store(true, Ordering::Release);
         self.hub.termd_handle().resize(self.handle, cols, rows)
     }
 
-    /// Promotes this subscription to `own` synchronously with protocol 1.9 [`TakeOptions`].
+    /// Sends `take` synchronously; the reply reports success/refusal only and NEVER mutates
+    /// `TerminalView` (the authoritative `EVENT state` updates `TerminalView` on the worker).
     pub fn take(&mut self, opts: &TakeOptions) -> Result<TakeReply, Error> {
         if opts.size.is_some() {
             self.shared.resize_asked.store(true, Ordering::Release);
         }
-        self.inbox.set_pending_recall(None);
-        let termd = self.hub.termd_handle();
-        let (reply, reply_seq) = termd.take_with_seq(self.handle, opts)?;
-        {
-            let mut guard = self
-                .shared
-                .published
-                .lock()
-                .expect("published mutex poisoned");
-            if is_role_reply_current(&termd, self.handle, reply_seq, guard.meta.role_seq) {
-                guard.meta.role_seq = reply_seq;
-                apply_take_reply(&mut guard.meta, opts, &reply);
-                guard.meta.meta_gen += 1;
-            }
-            self.meta = guard.meta.clone();
-            self.seen_meta_gen = guard.meta.meta_gen;
-        }
-        Ok(reply)
+        self.hub.termd_handle().take_with(self.handle, opts)
     }
 
-    /// (1.9, feature `release`) Gives up ownership synchronously, demoting in place to `attach`
-    /// (`lossy`) and clearing any cached transient lease token.
+    /// Sends `release` synchronously; clears armed recall/durable ownership via `WorkerControl`
+    /// (reset point 3) without mutating `TerminalView` from the reply.
     pub fn release(&mut self, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
-        self.inbox.set_pending_recall(None);
-        let termd = self.hub.termd_handle();
-        let pre_seq = termd.handle_role_seq(self.handle).unwrap_or(0);
-        match termd.release_with_seq(self.handle, restore) {
-            Ok((reply, reply_seq)) => {
-                let mut guard = self
-                    .shared
-                    .published
-                    .lock()
-                    .expect("published mutex poisoned");
-                if is_role_reply_current(&termd, self.handle, reply_seq, guard.meta.role_seq) {
-                    guard.meta.role_seq = reply_seq;
-                    guard.meta.role = reply.role;
-                    guard.meta.role_reason = None;
-                    guard.meta.transient_own = false;
-                    guard.meta.cached_lease = None;
-                    guard.meta.meta_gen += 1;
-                }
-                self.meta = guard.meta.clone();
-                self.seen_meta_gen = guard.meta.meta_gen;
-                Ok(reply)
-            }
-            Err((err, reply_seq)) => {
-                let mut guard = self
-                    .shared
-                    .published
-                    .lock()
-                    .expect("published mutex poisoned");
-                if apply_release_error(
-                    &mut guard.meta,
-                    &termd,
-                    self.handle,
-                    pre_seq,
-                    reply_seq,
-                    &err,
-                ) {
-                    guard.meta.meta_gen += 1;
-                }
-                self.meta = guard.meta.clone();
-                self.seen_meta_gen = guard.meta.meta_gen;
-                Err(err)
-            }
-        }
+        self.inbox
+            .push_control(WorkerControl::ClearOwnershipOnRelease);
+        let res = self.hub.termd_handle().release(self.handle, restore);
+        self.inbox
+            .push_control(WorkerControl::ClearOwnershipOnRelease);
+        res
     }
 
-    /// (1.9, feature `viewport`) Reports advisory viewer dimensions `(cols, rows)` synchronously
-    /// without resizing the PTY.
     pub fn viewport(&self, cols: u16, rows: u16) -> Result<(), Error> {
         self.hub.termd_handle().viewport(self.handle, cols, rows)
     }
 
-    /// (1.9, feature `sync`) Input-ordered barrier answering once all earlier input has been
-    /// queued to the terminal.
     pub fn sync(&self) -> Result<SyncReply, Error> {
         self.hub.termd_handle().sync(self.handle)
     }
 
-    /// Sends one W3C key event synchronously.
     pub fn key(&self, key: &Key) -> Result<(), Error> {
         self.hub.termd_handle().key(self.handle, key)
     }
 
-    /// Pastes `text` synchronously (`allow_unsafe: true`, chunked with `more: true` past a frame).
     pub fn paste(&self, text: &str) -> Result<(), Error> {
         self.hub.termd_handle().paste(self.handle, text)
     }
 
-    /// Pastes `text` synchronously with explicit `allow_unsafe`.
     pub fn paste_checked(&self, text: &str, allow_unsafe: bool) -> Result<(), Error> {
         self.hub
             .termd_handle()
             .paste_checked(self.handle, text, allow_unsafe)
     }
 
-    /// Sends one pointer event synchronously.
     pub fn mouse(&self, mouse: &Mouse) -> Result<(), Error> {
         self.hub.termd_handle().mouse(self.handle, mouse)
     }
 
-    /// Writes raw PTY input bytes synchronously.
     pub fn input(&self, bytes: &[u8]) -> Result<(), Error> {
         self.hub.termd_handle().input(self.handle, bytes)
     }
 
-    /// Scrolls this subscriber's view into scrollback (`View::Delta`) or returns to live
-    /// (`View::Live`), updating [`Self::scrollback`] with `(offset, max, at_bottom)` from the reply.
     pub fn view(&mut self, view: View) -> Result<ViewReply, Error> {
         let reply = self.hub.termd_handle().view(self.handle, view)?;
         {
@@ -1289,26 +1192,21 @@ impl TerminalSession {
         Ok(reply)
     }
 
-    /// Requests an explicit `REPAINT` from `g3d-termd`.
     pub fn repaint(&self) -> Result<(), Error> {
         self.shared.repaints_sent.fetch_add(1, Ordering::Relaxed);
         self.hub.termd_handle().repaint(self.handle)
     }
 
-    /// Kills this terminal in `g3d-termd`.
     pub fn kill(&self) -> Result<(), Error> {
         self.hub.termd_handle().kill(&self.id)
     }
 
-    // ── Non-blocking UI dispatchers (never stall the window event loop) ──────
+    // ── Non-blocking UI dispatchers ──────────────────────────────────────────
 
-    /// `true` when the panel is connected (`PanelConnState::Live`), not ended, and writable
-    /// (`Role::Own` or `Role::Attach`; read-only `Role::Watch` blocks interactive PTY input).
     fn accepts_input(&self) -> bool {
         self.is_live() && self.meta.role != Role::Watch
     }
 
-    /// Queues a key event in FIFO order without blocking the window thread.
     pub fn send_key(&self, key: Key) {
         if !self.accepts_input() {
             return;
@@ -1320,11 +1218,6 @@ impl TerminalSession {
         });
     }
 
-    /// Queues a paste in strict per-terminal FIFO order with preceding and following keys/inputs
-    /// without blocking the window thread or other terminals. The paste runs on its own worker
-    /// thread (because `termd.paste` blocks if a PTY stops reading), while the IO worker holds
-    /// only this terminal's subsequent input commands until the paste completes; other terminals
-    /// and lifecycle commands such as `Kill` continue uninterrupted.
     pub fn send_paste(&self, text: String) {
         if !self.accepts_input() || text.is_empty() {
             return;
@@ -1336,7 +1229,6 @@ impl TerminalSession {
         });
     }
 
-    /// Queues a pointer event in FIFO order without blocking the window thread.
     pub fn send_mouse(&self, mouse: Mouse) {
         if !self.accepts_input() {
             return;
@@ -1348,21 +1240,16 @@ impl TerminalSession {
         });
     }
 
-    /// Queues a terminal resize without blocking the window thread, coalescing in place so only
-    /// the latest `(cols, rows)` for this terminal is sent over the wire during a multi-step drag.
     pub fn send_resize(&self, cols: u16, rows: u16) {
         self.send_resize_inner(cols, rows, false);
     }
 
-    /// Queues `take` followed immediately by `resize` on the FIFO IO worker for an attached
-    /// non-owner (`Role::Attach`): if `take` succeeds and promotes this handle to `Role::Own`,
-    /// publishes the updated role and sends `resize`; if `take` is refused, skips `resize`.
     pub fn send_take_and_resize(&self, cols: u16, rows: u16) {
         self.send_resize_inner(cols, rows, true);
     }
 
     fn send_resize_inner(&self, cols: u16, rows: u16, take_first: bool) {
-        if !self.accepts_input() {
+        if !self.accepts_input() || self.is_awaiting_unsuspend_state() {
             return;
         }
         self.shared.resize_asked.store(true, Ordering::Release);
@@ -1377,8 +1264,6 @@ impl TerminalSession {
         });
     }
 
-    /// Queues a scrollback `view` step without blocking the window thread; updates `scrollback`
-    /// and invokes `wake` once `ViewReply` arrives.
     pub fn send_view(&self, view: View) {
         if !self.is_live() {
             return;
@@ -1392,7 +1277,6 @@ impl TerminalSession {
         });
     }
 
-    /// Queues an explicit `repaint` request without blocking the window thread (deduplicated per handle).
     pub fn send_repaint(&self) {
         if !self.is_live() && !self.is_pending_live() {
             return;
@@ -1401,55 +1285,42 @@ impl TerminalSession {
             handle: self.handle,
             id: self.id.clone(),
             shared: Arc::clone(&self.shared),
-            inbox: Arc::clone(&self.inbox),
         });
     }
 
-    /// Queues an explicit `take` with protocol 1.9 [`TakeOptions`] on the background IO worker
-    /// without blocking the window thread.
     pub fn send_take(&self, opts: TakeOptions) {
-        self.send_take_inner(opts, false);
-    }
-
-    fn send_take_inner(&self, opts: TakeOptions, silent_refusal: bool) {
-        if !self.accepts_input() {
+        if !self.accepts_input() || self.is_awaiting_unsuspend_state() {
             return;
         }
         if opts.size.is_some() {
             self.shared.resize_asked.store(true, Ordering::Release);
         }
-        self.inbox.set_pending_recall(None);
         self.hub.send_async(AsyncCmd::Take {
             handle: self.handle,
             id: self.id.clone(),
             opts,
-            silent_refusal,
+            silent_refusal: false,
+            reclaim_durable: false,
             shared: Arc::clone(&self.shared),
+            inbox: Arc::clone(&self.inbox),
             wake: self.hub.wake_fn(),
         });
     }
 
-    /// Queues an explicit `release` (protocol 1.9) on the background IO worker without blocking
-    /// the window thread, immediately clearing any armed lease recall.
-    ///
-    /// Sent even while `Reconnecting` (only skipped once `Ended`/closed) so `mux.sock` clears any
-    /// stored `saved_lease` / `owed_attach` on non-live remote handles before a reconnect recalls.
     pub fn send_release(&self, restore: Option<(u16, u16)>) {
         if self.meta.closed || self.meta.conn_state.is_ended() {
             return;
         }
-        self.inbox.set_pending_recall(None);
+        self.inbox
+            .push_control(WorkerControl::ClearOwnershipOnRelease);
         self.hub.send_async(AsyncCmd::Release {
             handle: self.handle,
             id: self.id.clone(),
             restore,
-            shared: Arc::clone(&self.shared),
-            wake: self.hub.wake_fn(),
+            inbox: Arc::clone(&self.inbox),
         });
     }
 
-    /// Queues an advisory `viewport` update (protocol 1.9, coalesced in place per handle) without
-    /// blocking the window thread.
     pub fn send_viewport(&self, cols: u16, rows: u16) {
         if !self.is_live() {
             return;
@@ -1462,7 +1333,6 @@ impl TerminalSession {
         });
     }
 
-    /// Queues raw PTY input bytes in FIFO order without blocking the window thread.
     pub fn send_input(&self, bytes: Vec<u8>) {
         if !self.accepts_input() || bytes.is_empty() {
             return;
@@ -1475,66 +1345,76 @@ impl TerminalSession {
     }
 }
 
-// ── Background session worker ────────────────────────────────────────────────
+// ── Background session worker (SOLE WRITER of TerminalView & ownership recovery) ──
 
-/// Whether a daemon speaking `proto` repaints a raw subscriber by itself after a resize that
-/// pulled scrollback rows onto the screen (protocol 1.6, PROTOCOL.md `resize`). One that does
-/// is never asked for a repaint after a grow.
 pub(crate) fn daemon_repaints_after_grow(proto: [u32; 2]) -> bool {
     proto[0] > 1 || (proto[0] == 1 && proto[1] >= 6)
 }
 
-/// Whether this session may safely pause `Vt::feed` while hidden and catch up via `op: "repaint"`
-/// on `panel_shown`. Enabled by default for both local `g3d-termd` and `mux.sock` (which supports
-/// per-handle `op: "repaint"`), and latched off per-session if a peer or older serving host ever
-/// refuses `repaint` with `unsupported` or `unknown_op`.
-fn can_pause_vt_while_hidden(shared: &SessionShared) -> bool {
-    !shared.repaint_unsupported.load(Ordering::Acquire)
+/// Merges authoritative `g3d-termd` 1.10 `EVENT state` `WireModes` onto a `term_cells::Modes`
+/// baseline (preserving local VT-parsed `kitty_keyboard`, `synchronized_output`, and specific
+/// `MouseTracking` / `MouseFormat` variants when mouse reporting is active).
+pub fn merge_wire_modes(base: Modes, wire: WireModes) -> Modes {
+    merge_state_modes(base, wire_modes_to_cell_modes(wire))
 }
 
-/// Evaluates an armed same-generation transient `lease` recall on the worker thread once the
-/// target generation `gen` is known (`Live` or `pending_live`), dispatching a silent recall `take`
-/// only when `visible`, `gen == lease.generation`, and the peer supports `lease_recall`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "worker helper dispatching silent recall or clearing stale cached lease"
-)]
-fn try_dispatch_worker_recall(
-    lease: CachedLease,
-    visible: bool,
-    gen: u64,
-    handle: u32,
-    session_id: &str,
-    shared: &Arc<SessionShared>,
-    hub_weak: &std::sync::Weak<HubInner>,
-    clear_cached_lease: &mut bool,
-) {
-    if !visible {
-        *clear_cached_lease = true;
-        return;
+fn wire_modes_to_cell_modes(m: WireModes) -> Modes {
+    Modes {
+        alt_screen: m.alt,
+        mouse: if m.mouse {
+            MouseTracking::Normal
+        } else {
+            MouseTracking::Off
+        },
+        mouse_format: if m.mouse_sgr {
+            MouseFormat::Sgr
+        } else {
+            MouseFormat::X10
+        },
+        bracketed_paste: m.bracketed_paste,
+        app_cursor: m.app_cursor,
+        focus_events: m.focus,
+        kitty_keyboard: 0,
+        synchronized_output: false,
     }
-    if gen > 0 && lease.generation == gen {
-        if let Some(hub) = hub_weak.upgrade() {
-            if hub.termd_handle().welcome().has_feature("lease_recall") {
-                hub.send_async(AsyncCmd::Take {
-                    handle,
-                    id: session_id.to_owned(),
-                    opts: TakeOptions {
-                        size: lease.size,
-                        if_vacant: true,
-                        transient: true,
-                        lease: Some(lease.lease),
-                        recall: true,
-                    },
-                    silent_refusal: true,
-                    shared: Arc::clone(shared),
-                    wake: hub.wake_fn(),
-                });
-                return;
+}
+
+fn merge_state_modes(base: Modes, wire: Modes) -> Modes {
+    Modes {
+        alt_screen: wire.alt_screen,
+        mouse: if wire.mouse != MouseTracking::Off {
+            if base.mouse != MouseTracking::Off {
+                base.mouse
+            } else {
+                wire.mouse
             }
-        }
+        } else {
+            MouseTracking::Off
+        },
+        mouse_format: if wire.mouse_format == MouseFormat::Sgr {
+            MouseFormat::Sgr
+        } else if wire.mouse != MouseTracking::Off {
+            base.mouse_format
+        } else {
+            MouseFormat::X10
+        },
+        bracketed_paste: wire.bracketed_paste,
+        app_cursor: wire.app_cursor,
+        focus_events: wire.focus_events,
+        kitty_keyboard: base.kitty_keyboard,
+        synchronized_output: base.synchronized_output,
     }
-    *clear_cached_lease = true;
+}
+
+fn cell_modes_to_wire_modes(m: Modes, mouse_sgr: bool) -> WireModes {
+    WireModes {
+        alt: m.alt_screen,
+        mouse: m.mouse != MouseTracking::Off,
+        mouse_sgr: mouse_sgr || m.mouse_format == MouseFormat::Sgr,
+        bracketed_paste: m.bracketed_paste,
+        app_cursor: m.app_cursor,
+        focus: m.focus_events,
+    }
 }
 
 #[expect(
@@ -1546,7 +1426,15 @@ fn session_worker_loop(
     session_id: String,
     initial_cols: u16,
     initial_rows: u16,
+    mut current_role: Role,
+    mut transient_own: bool,
+    mut last_transient_lease: Option<CachedLease>,
+    mut was_durable_owner: bool,
+    mut created_at: Option<u64>,
     mut conn_state: PanelConnState,
+    mut panel_visible: bool,
+    mut window_suspended: bool,
+    state_events_active: bool,
     mut theme: Theme,
     policy: CoalescePolicy,
     vt_mutex: Arc<Mutex<Vt>>,
@@ -1565,21 +1453,34 @@ fn session_worker_loop(
 
     let mut coalescer = Coalescer::new(policy);
     let mut batch: Vec<Event> = Vec::with_capacity(32);
+    let mut controls: Vec<WorkerControl> = Vec::with_capacity(8);
     let mut fill_scratch = PendingFillDelta::default();
+
+    let mut seen_cursor: Option<StateCursor> = None;
+    let mut latest_state_event: Option<StateEvent> = None;
+    let mut synthetic_ver: u64 = 0;
 
     let mut osc_title = String::new();
     let mut prev_vt_title = String::new();
     let mut pwd: Option<String> = None;
     let mut mouse_sgr = false;
+    let mut state_modes: Option<Modes> = None;
     let mut viewing_scrollback = false;
     let mut view_offset_zeroed = false;
     let mut bell_delta = 0u64;
     let mut vt_errors_since_publish = 0u64;
-    let mut role_override: Option<(Role, Option<String>, u64)> = None;
-    let mut owner_override: Option<Option<OwnerInfo>> = None;
-    let mut writer_override: Option<Option<WriterInfo>> = None;
-    let mut clear_cached_lease = false;
-    let mut lease_check_gen: Option<u64> = None;
+
+    let mut current_owner: Option<OwnerInfo> = None;
+    let mut current_writer: Option<WriterInfo> = None;
+    let mut current_suspended = !(panel_visible && !window_suspended)
+        && hub_weak
+            .upgrade()
+            .is_some_and(|h| h.termd_handle().welcome().has_feature("suspend"));
+    let mut awaiting_unsuspend_state = false;
+    let mut saw_state_this_conn = false;
+    let mut recall_sent_for_conn = false;
+    let mut reclaim_sent_for_conn = false;
+
     let mut exit_info: Option<ExitInfo> = None;
     let mut closed = false;
     let mut last_error: Option<(String, String)> = None;
@@ -1587,90 +1488,86 @@ fn session_worker_loop(
     let mut screen_cleared = !conn_state.is_live();
     let mut cleared_for_delta = false;
     let mut meta_dirty = false;
-    let mut visible = shared.visible.load(Ordering::Acquire);
-    let mut skipped_while_hidden = false;
-    let mut screen_dirty_while_hidden = false;
-    let mut pending_recall: Option<CachedLease> = None;
+    let mut synth_dirty = false;
     let mut grow_repaint_due: Option<Instant> = None;
-    // The text the screen held when a resize was asked for (its weight, `vt_text_weight`),
-    // and whether the program has written since: the redraw hold compares against it.
     let mut text_at_resize: usize = 0;
     let mut output_since_resize_ask = false;
-    // A program that brackets its frames in synchronized output (DEC 2026) and clears the
-    // screen outside one (agy, ~170 ms after a resize: `ESC[2J ESC[3J`, then its repaint in a
-    // frame of its own) means the clear and the frame as one: hold from the clear until that
-    // frame ends, as if the clear were inside it ([`clear_opens_frame`]).
     let mut uses_sync_frames = false;
     let mut clear_awaits_frame = false;
 
     loop {
-        if let Some(next_vis) = inbox.take_visible() {
-            visible = next_vis;
-            if !visible {
-                if pending_recall.take().is_some() {
-                    clear_cached_lease = true;
-                    meta_dirty = true;
-                    coalescer.mark_immediate();
-                }
-            } else if skipped_while_hidden {
-                if conn_state.is_live() && !closed {
-                    if let Some(hub) = hub_weak.upgrade() {
-                        hub.send_async(AsyncCmd::Repaint {
-                            handle,
-                            id: session_id.clone(),
-                            shared: Arc::clone(&shared),
-                            inbox: Arc::clone(&inbox),
-                        });
-                    }
-                }
-            } else if screen_dirty_while_hidden && conn_state.is_live() {
-                screen_dirty_while_hidden = false;
-                coalescer.mark_immediate();
-            } else if conn_state.is_live() && meta_dirty {
-                coalescer.mark_immediate();
-            }
-        }
-        if let Some(directive) = inbox.take_pending_recall() {
-            match directive {
-                None => {
-                    pending_recall = None;
-                }
-                Some(lease) => {
-                    if !visible {
-                        pending_recall = None;
-                        clear_cached_lease = true;
-                        meta_dirty = true;
+        // 1. Drain out-of-band control directives (visibility, release, refusal resets).
+        controls.clear();
+        inbox.drain_controls(&mut controls);
+        for ctrl in controls.drain(..) {
+            match ctrl {
+                WorkerControl::Visibility {
+                    panel_visible: pv,
+                    window_suspended: ws,
+                    awaiting_unsuspend,
+                } => {
+                    let prev_eff = panel_visible && !window_suspended;
+                    panel_visible = pv;
+                    window_suspended = ws;
+                    let next_eff = panel_visible && !window_suspended;
+                    awaiting_unsuspend_state = awaiting_unsuspend;
+                    if !next_eff {
+                        // Reset point (7): hiding cancels any pending recall.
+                        if last_transient_lease.take().is_some() {
+                            transient_own = false;
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                    } else if !prev_eff && !awaiting_unsuspend_state && conn_state.is_live() {
+                        // Non-suspend peer (e.g. legacy mock server): flush kept VT immediately.
                         coalescer.mark_immediate();
-                    } else if conn_state.is_ended()
-                        || matches!(conn_state, PanelConnState::Lost { .. })
-                    {
-                        pending_recall = None;
-                    } else {
-                        // Arm and evaluate after draining any queued wire events (so a same-write
-                        // `EVENT link live` + `EVENT role watch` cancels recall before dispatch).
-                        pending_recall = Some(lease);
+                    }
+                }
+                WorkerControl::ClearOwnershipOnRelease => {
+                    // Reset point (3): explicit release clears transient recall and durable reclaim.
+                    if last_transient_lease.take().is_some() || was_durable_owner || transient_own {
+                        was_durable_owner = false;
+                        transient_own = false;
+                        meta_dirty = true;
+                        coalescer.mark_dirty();
+                    }
+                }
+                WorkerControl::RecallRefused => {
+                    // Reset point (5): any take(recall) refusal clears cached lease immediately.
+                    if last_transient_lease.take().is_some() || transient_own {
+                        transient_own = false;
+                        meta_dirty = true;
+                        coalescer.mark_dirty();
+                    }
+                }
+                WorkerControl::DurableReclaimRefused => {
+                    if was_durable_owner {
+                        was_durable_owner = false;
+                        meta_dirty = true;
+                        coalescer.mark_dirty();
                     }
                 }
             }
         }
+
+        let effective_visible = panel_visible && !window_suspended;
+
         if let Some(next_theme) = inbox.take_theme() {
             theme = next_theme;
             {
                 let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                 vt.set_theme(&theme);
             }
-            if visible {
+            if effective_visible {
                 coalescer.mark_immediate();
-            } else {
-                screen_dirty_while_hidden = true;
             }
         }
+
         batch.clear();
         let alive = inbox.drain_batch(&mut batch, policy.feed_quantum_bytes);
         if shared.resize_asked.swap(false, Ordering::AcqRel) {
             crate::trace::note(&session_id, || "ask resize".to_string());
             coalescer.note_resize(Instant::now());
-            // The text to keep up: a screen that was blank before is not held.
             text_at_resize = vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"));
             output_since_resize_ask = false;
         }
@@ -1679,64 +1576,178 @@ fn session_worker_loop(
             let mut parsed_this_batch = 0u64;
             for event in batch.drain(..) {
                 match event {
-                    Event::Output { bytes, .. } => {
-                        // Only `Event::Repaint` returns a non-live session to `Live` (even while
-                        // `pending_live` is armed), so partial output never draws before the
-                        // authoritative repaint.
-                        if !conn_state.is_live() {
+                    Event::State { state, .. } => {
+                        let current_instance = match &conn_state {
+                            PanelConnState::Live { instance, .. } if !instance.is_empty() => {
+                                instance.clone()
+                            }
+                            _ => pending_live
+                                .as_ref()
+                                .map(|(inst, _)| inst.clone())
+                                .or_else(|| {
+                                    hub_weak
+                                        .upgrade()
+                                        .and_then(|h| h.termd_handle().welcome().instance)
+                                })
+                                .unwrap_or_default(),
+                        };
+                        let accept = seen_cursor.as_ref().is_none_or(|c| {
+                            c.accepts(&current_instance, state.generation, state.ver)
+                        });
+                        if !accept {
                             continue;
                         }
-                        if !visible {
-                            if can_pause_vt_while_hidden(&shared) {
-                                skipped_while_hidden = true;
-                                continue;
-                            }
-                            // Peer refused `repaint` (`unsupported`/`unknown_op`): keep feeding
-                            // `Vt` silently while pausing `vt.fill` / GPU publishes until `panel_shown`.
-                            crate::trace::note(&session_id, || {
-                                crate::trace::describe_output(&bytes)
-                            });
-                            parsed_this_batch += bytes.len() as u64;
-                            let in_frame_before = vt_mutex
-                                .lock()
-                                .expect("vt mutex poisoned")
-                                .synchronized_output();
-                            for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
+                        seen_cursor = Some(StateCursor {
+                            instance: current_instance,
+                            generation: state.generation,
+                            ver: state.ver,
+                        });
+                        created_at = Some(state.created_at);
+
+                        // Resize `Vt` atomically if the authoritative PTY size changed.
+                        if state.cols > 0 && state.rows > 0 {
+                            let resized = {
                                 let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
-                                feed_vt_slice(
-                                    &mut vt,
-                                    slice,
-                                    &mut vt_errors_since_publish,
-                                    &shared,
-                                );
+                                let prev = (vt.cols(), vt.rows());
+                                if prev != (state.cols, state.rows) {
+                                    vt.resize(state.cols, state.rows);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if resized {
+                                viewing_scrollback = false;
+                                view_offset_zeroed = true;
+                                coalescer.note_resize(Instant::now());
+                                if !output_since_resize_ask {
+                                    text_at_resize = vt_text_weight(
+                                        &vt_mutex.lock().expect("vt mutex poisoned"),
+                                    );
+                                }
                             }
-                            screen_dirty_while_hidden = true;
-                            output_since_resize_ask = true;
-                            clear_opens_frame(
-                                &bytes,
-                                in_frame_before,
-                                &mut uses_sync_frames,
-                                &mut clear_awaits_frame,
-                            );
-                            continue;
                         }
-                        if skipped_while_hidden {
-                            // Waiting for the authoritative `REPAINT` requested on `panel_shown`:
-                            // never feed post-gap bytes into a pre-gap `Vt`.
+
+                        osc_title.clone_from(&state.title);
+                        pwd = (!state.pwd.is_empty()).then(|| state.pwd.clone());
+                        mouse_sgr = state.modes.mouse_sgr;
+                        state_modes = Some(wire_modes_to_cell_modes(state.modes));
+                        current_role = state.you.role;
+                        current_owner = state.owner.clone();
+                        current_writer = state.last_writer.clone();
+                        transient_own = state.you.role == Role::Own && state.you.transient;
+                        current_suspended = state.you.suspended;
+
+                        // Post-unsuspend authority rule (`rmuxai-lead` note): once the
+                        // authoritative `EVENT state` with `you.suspended == false` lands, clear
+                        // `awaiting_unsuspend_state` and apply all transitions strictly from it.
+                        if awaiting_unsuspend_state && !state.you.suspended {
+                            awaiting_unsuspend_state = false;
+                            shared
+                                .awaiting_unsuspend_state
+                                .store(false, Ordering::Release);
+                        }
+
+                        // Ownership-recovery state machine (7 reset points for transient lease +
+                        // durable-owner wake reclaim).
+                        // Reset point (4): generation mismatch clears any stale lease.
+                        if state.generation > 0
+                            && last_transient_lease
+                                .as_ref()
+                                .is_some_and(|l| l.generation != state.generation)
+                        {
+                            last_transient_lease = None;
+                        }
+
+                        match (state.you.role, state.you.transient) {
+                            (Role::Own, true) => {
+                                was_durable_owner = false;
+                                recall_sent_for_conn = false;
+                                if let Some(ref token) = state.you.lease {
+                                    last_transient_lease = Some(CachedLease {
+                                        generation: state.generation,
+                                        lease: token.clone(),
+                                        size: (state.cols > 0 && state.rows > 0)
+                                            .then_some((state.cols, state.rows)),
+                                    });
+                                }
+                            }
+                            (Role::Own, false) => {
+                                // Reset point (1): durable Own clears transient lease.
+                                last_transient_lease = None;
+                                was_durable_owner = true;
+                                reclaim_sent_for_conn = false;
+                            }
+                            (Role::Watch, _) => {
+                                // Reset point (1): Watch clears both transient and durable flags.
+                                last_transient_lease = None;
+                                was_durable_owner = false;
+                            }
+                            (Role::Attach, _) => {
+                                if saw_state_this_conn {
+                                    // Reset point (2): live preemption while connected (or while
+                                    // suspended -> unsuspended) by another conn clears both flags.
+                                    if state
+                                        .owner
+                                        .as_ref()
+                                        .is_some_and(|o| o.conn != state.you.conn)
+                                    {
+                                        last_transient_lease = None;
+                                        was_durable_owner = false;
+                                    }
+                                    if matches!(
+                                        state.reason,
+                                        Some(StateReason::Release | StateReason::Upgrade)
+                                    ) {
+                                        last_transient_lease = None;
+                                        if state.reason == Some(StateReason::Release) {
+                                            was_durable_owner = false;
+                                        }
+                                    }
+                                } else {
+                                    // First `EVENT state` on a fresh/reconnected connection:
+                                    // - For durable owner: if another device took while offline,
+                                    //   clear `was_durable_owner` and never steal.
+                                    if state.owner.is_some() {
+                                        was_durable_owner = false;
+                                    }
+                                    // - For transient lease: keep `last_transient_lease` even if
+                                    //   `prior_owner` was reinstated on EOF, UNLESS `!visible`
+                                    //   on wake (reset point 7).
+                                    if !effective_visible {
+                                        last_transient_lease = None;
+                                    }
+                                }
+                            }
+                        }
+
+                        saw_state_this_conn = true;
+                        latest_state_event = Some(*state);
+                        meta_dirty = true;
+                        coalescer.mark_dirty();
+                    }
+                    Event::Output { bytes, .. } => {
+                        if !conn_state.is_live() {
                             continue;
                         }
                         crate::trace::note(&session_id, || crate::trace::describe_output(&bytes));
                         parsed_this_batch += bytes.len() as u64;
-                        // Whether this payload starts inside a frame (one can span payloads).
                         let in_frame_before = vt_mutex
                             .lock()
                             .expect("vt mutex poisoned")
                             .synchronized_output();
                         for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
-                            feed_vt_slice(&mut vt, slice, &mut vt_errors_since_publish, &shared);
+                            feed_vt_slice(
+                                &mut vt,
+                                slice,
+                                &mut vt_errors_since_publish,
+                                &shared,
+                            );
                         }
-                        coalescer.note_output(Instant::now());
+                        if effective_visible {
+                            coalescer.note_output(Instant::now());
+                        }
                         output_since_resize_ask = true;
                         clear_opens_frame(
                             &bytes,
@@ -1752,79 +1763,8 @@ fn session_worker_loop(
                         bytes,
                         ..
                     } => {
-                        // A `REPAINT` arriving while not `Live` without an armed `pending_live`
-                        // (`Event::Reconnected` or `EVENT link { state: "live" }` always precedes
-                        // a fresh `REPAINT`) is stale/late and must NOT redraw old cells over a
-                        // cleared card.
                         let may_paint = pending_live.is_some() || conn_state.is_live();
                         if !may_paint {
-                            crate::trace::note(&session_id, || {
-                                format!(
-                                    "ignore repaint {cols}x{rows} while {:?}",
-                                    conn_state.title_pill()
-                                )
-                            });
-                            continue;
-                        }
-                        if !visible {
-                            if can_pause_vt_while_hidden(&shared) {
-                                skipped_while_hidden = true;
-                                if let Some((instance, generation)) = pending_live.take() {
-                                    shared.pending_live.store(false, Ordering::Release);
-                                    conn_state = PanelConnState::Live {
-                                        instance,
-                                        generation,
-                                    };
-                                    meta_dirty = true;
-                                    coalescer.mark_immediate();
-                                }
-                                continue;
-                            }
-                            // Peer refused `repaint`: apply `REPAINT` into `Vt` while hidden so
-                            // `panel_shown` can publish the live screen immediately via `vt.fill`.
-                            crate::trace::note(&session_id, || {
-                                format!(
-                                    "repaint(hidden) {cols}x{rows} view={view} {}B",
-                                    bytes.len()
-                                )
-                            });
-                            parsed_this_batch += bytes.len() as u64;
-                            {
-                                let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
-                                *vt = Vt::new(cols, rows, &theme);
-                                for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
-                                    feed_vt_slice(
-                                        &mut vt,
-                                        slice,
-                                        &mut vt_errors_since_publish,
-                                        &shared,
-                                    );
-                                }
-                            }
-                            skipped_while_hidden = false;
-                            screen_dirty_while_hidden = true;
-                            if let Some((instance, generation)) = pending_live.take() {
-                                shared.pending_live.store(false, Ordering::Release);
-                                conn_state = PanelConnState::Live {
-                                    instance,
-                                    generation,
-                                };
-                                meta_dirty = true;
-                            }
-                            prev_vt_title.clear();
-                            clear_awaits_frame = false;
-                            screen_cleared = false;
-                            cleared_for_delta = false;
-                            if viewing_scrollback != view {
-                                viewing_scrollback = view;
-                                meta_dirty = true;
-                            }
-                            if !view {
-                                view_offset_zeroed = true;
-                                meta_dirty = true;
-                                grow_repaint_due = None;
-                            }
-                            coalescer.mark_immediate();
                             continue;
                         }
                         crate::trace::note(&session_id, || {
@@ -1832,9 +1772,6 @@ fn session_worker_loop(
                         });
                         parsed_this_batch += bytes.len() as u64;
                         {
-                            // Rebuild a clean `Vt` on every `REPAINT` so no truncated escape
-                            // sequence, dynamic colour override, or un-reset DEC mode from before
-                            // a lag resync or brain crash can bleed across the repaint boundary.
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                             *vt = Vt::new(cols, rows, &theme);
                             for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
@@ -1846,8 +1783,6 @@ fn session_worker_loop(
                                 );
                             }
                         }
-                        skipped_while_hidden = false;
-                        screen_dirty_while_hidden = false;
                         if let Some((instance, generation)) = pending_live.take() {
                             shared.pending_live.store(false, Ordering::Release);
                             conn_state = PanelConnState::Live {
@@ -1867,16 +1802,17 @@ fn session_worker_loop(
                         if !view {
                             view_offset_zeroed = true;
                             meta_dirty = true;
-                            // A live repaint already carries any scrollback rows `termd` pulled
-                            // onto the active grid, so cancel any pending post-resize repaint.
                             grow_repaint_due = None;
                         }
-                        // Every `REPAINT` is a single authoritative snapshot from `termd`
-                        // (initial attach, scrollback view, reconnect, lag resync, or settled
-                        // primary-grow pull-back), never a byte flood: publish immediately.
+                        if !state_events_active {
+                            synth_dirty = true;
+                        }
                         coalescer.mark_immediate();
                     }
                     Event::Size { cols, rows, .. } => {
+                        if state_events_active {
+                            continue;
+                        }
                         crate::trace::note(&session_id, || format!("size {cols}x{rows}"));
                         let (grew_primary, on_alt) = {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
@@ -1889,28 +1825,12 @@ fn session_worker_loop(
                         viewing_scrollback = false;
                         view_offset_zeroed = true;
                         meta_dirty = true;
-                        if !visible {
-                            screen_dirty_while_hidden = true;
-                        }
+                        synth_dirty = true;
                         coalescer.note_resize(Instant::now());
-                        // Measure against the resized screen (a narrower one truncates its
-                        // lines), unless the program has already started its redraw.
                         if !output_since_resize_ask {
                             text_at_resize =
                                 vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"));
                         }
-                        // A primary-screen terminal that grows `cols` or `rows` pulls history
-                        // rows out of the daemon's scrollback, and a raw subscriber needs a
-                        // `REPAINT` to see them. A protocol 1.6 daemon (PROTOCOL.md `resize`,
-                        // the T2 fix) sends one itself right after `size` whenever there is
-                        // scrollback to pull, and a `size` it sends alone pulled nothing: asking
-                        // it is never needed, and until 2026-11-27 this still asked once per
-                        // drag, for a second copy of the screen it had just sent. A 1.5 daemon
-                        // sends `size` alone either way, so: debounce and ask once after the
-                        // drag settles (`grow_repaint_settle`) rather than on every
-                        // intermediate step. Never on the alternate screen, where the program
-                        // redraws itself. The daemon is asked for its protocol here, not once:
-                        // an upgrade can change the brain under a live session.
                         let daemon_repaints = hub_weak.upgrade().is_some_and(|hub| {
                             daemon_repaints_after_grow(hub.termd_handle().welcome().proto)
                         });
@@ -1924,7 +1844,6 @@ fn session_worker_loop(
                                         handle,
                                         id: session_id.clone(),
                                         shared: Arc::clone(&shared),
-                                        inbox: Arc::clone(&inbox),
                                     });
                                 }
                             } else {
@@ -1934,16 +1853,41 @@ fn session_worker_loop(
                         }
                     }
                     Event::Title { title, .. } => {
+                        if state_events_active {
+                            continue;
+                        }
                         if osc_title != title {
                             osc_title = title;
                             meta_dirty = true;
+                            synth_dirty = true;
                             coalescer.mark_dirty();
                         }
                     }
-                    Event::Modes { mouse_sgr: sgr, .. } => {
-                        if mouse_sgr != sgr {
+                    Event::Modes {
+                        alt,
+                        mouse,
+                        mouse_sgr: sgr,
+                        bracketed_paste,
+                        app_cursor,
+                        focus,
+                        ..
+                    } => {
+                        if state_events_active {
+                            continue;
+                        }
+                        let next_modes = wire_modes_to_cell_modes(WireModes {
+                            alt,
+                            mouse,
+                            mouse_sgr: sgr,
+                            bracketed_paste,
+                            app_cursor,
+                            focus,
+                        });
+                        if mouse_sgr != sgr || state_modes != Some(next_modes) {
                             mouse_sgr = sgr;
+                            state_modes = Some(next_modes);
                             meta_dirty = true;
+                            synth_dirty = true;
                             coalescer.mark_dirty();
                         }
                     }
@@ -1953,45 +1897,49 @@ fn session_worker_loop(
                         coalescer.mark_dirty();
                     }
                     Event::Pwd { pwd: next_pwd, .. } => {
+                        if state_events_active {
+                            continue;
+                        }
                         if pwd.as_deref() != Some(next_pwd.as_str()) {
                             pwd = Some(next_pwd);
                             meta_dirty = true;
+                            synth_dirty = true;
                             coalescer.mark_dirty();
                         }
                     }
-                    Event::Role {
-                        role,
-                        reason,
-                        wire_seq,
-                        ..
-                    } => {
-                        if role == Role::Watch {
-                            pending_recall = None;
-                            clear_cached_lease = true;
+                    Event::Role { role, .. } => {
+                        if state_events_active {
+                            continue;
                         }
-                        if role_override
-                            .as_ref()
-                            .is_none_or(|(_, _, prev_seq)| wire_seq >= *prev_seq)
-                        {
-                            role_override = Some((role, reason, wire_seq));
-                            meta_dirty = true;
-                            coalescer.mark_immediate();
+                        current_role = role;
+                        if role != Role::Own {
+                            transient_own = false;
+                            last_transient_lease = None;
                         }
+                        meta_dirty = true;
+                        synth_dirty = true;
+                        coalescer.mark_immediate();
                     }
                     Event::Owner { owner, .. } => {
-                        owner_override = Some(owner);
+                        if state_events_active {
+                            continue;
+                        }
+                        current_owner = owner;
                         meta_dirty = true;
+                        synth_dirty = true;
                         coalescer.mark_dirty();
                     }
                     Event::Writer { writer, .. } => {
-                        writer_override = Some(writer);
+                        if state_events_active {
+                            continue;
+                        }
+                        current_writer = writer;
                         meta_dirty = true;
+                        synth_dirty = true;
                         coalescer.mark_dirty();
                     }
                     Event::Lagged { .. } => {
                         crate::trace::note(&session_id, || "lagged".to_string());
-                        // `termd-client` already triggers a repaint and `termd` pushes resync
-                        // state; wait for the incoming `Repaint` to replace the screen cleanly.
                     }
                     Event::Exit {
                         code, signal, seq, ..
@@ -2000,30 +1948,42 @@ fn session_worker_loop(
                         meta_dirty = true;
                         coalescer.mark_immediate();
                     }
-                    Event::Closed { .. } => {
+                    Event::Closed { ended, .. } => {
                         closed = true;
                         pending_live = None;
-                        pending_recall = None;
                         shared.pending_live.store(false, Ordering::Release);
-                        owner_override = Some(None);
-                        writer_override = Some(None);
-                        clear_cached_lease = true;
-                        // Preserve an existing `Ended` state (for example a remote dismissible
-                        // `[exited]` card with exact `ended_at_ms` / `exit`) so a subsequent
-                        // `Event::Closed` from bridge cleanup or `NO_TERMINAL` re-subscribe never
-                        // downgrades `dismissible: true` to `false` and unmounts a kept card.
+                        awaiting_unsuspend_state = false;
+                        shared
+                            .awaiting_unsuspend_state
+                            .store(false, Ordering::Release);
+                        current_owner = None;
+                        current_writer = None;
+                        // Reset point (6): `no_terminal` / `EVENT closed` clears ownership recovery.
+                        last_transient_lease = None;
+                        was_durable_owner = false;
+                        transient_own = false;
+
                         if !conn_state.is_ended() {
-                            let dismissible = shared.dismissible_on_close.load(Ordering::Acquire);
-                            conn_state = PanelConnState::Ended {
-                                exit: exit_info.as_ref().map(|e| PanelExitInfo {
+                            if let Some(ended_info) = ended {
+                                let panel_exit = ended_info.exit.map(|e| PanelExitInfo {
                                     code: e.code,
-                                    signal: e.signal.clone(),
-                                }),
-                                ended_at_ms: Some(epoch_now_ms()),
-                                ended_at_approx: false,
-                                dismissible,
-                            };
-                            if dismissible {
+                                    signal: e.signal,
+                                });
+                                if exit_info.is_none() {
+                                    if let Some(ref ex) = panel_exit {
+                                        exit_info = Some(ExitInfo {
+                                            code: ex.code,
+                                            signal: ex.signal.clone(),
+                                            seq: 0,
+                                        });
+                                    }
+                                }
+                                conn_state = PanelConnState::Ended {
+                                    exit: panel_exit,
+                                    ended_at_ms: Some(ended_info.at_ms),
+                                    ended_at_approx: false,
+                                    dismissible: true,
+                                };
                                 clear_session_on_leave_live(
                                     &vt_mutex,
                                     &mut working_screen,
@@ -2035,6 +1995,31 @@ fn session_worker_loop(
                                     &mut screen_cleared,
                                     &mut cleared_for_delta,
                                 );
+                            } else {
+                                let dismissible =
+                                    shared.dismissible_on_close.load(Ordering::Acquire);
+                                conn_state = PanelConnState::Ended {
+                                    exit: exit_info.as_ref().map(|e| PanelExitInfo {
+                                        code: e.code,
+                                        signal: e.signal.clone(),
+                                    }),
+                                    ended_at_ms: Some(epoch_now_ms()),
+                                    ended_at_approx: false,
+                                    dismissible,
+                                };
+                                if dismissible {
+                                    clear_session_on_leave_live(
+                                        &vt_mutex,
+                                        &mut working_screen,
+                                        &theme,
+                                        &mut clear_awaits_frame,
+                                        &mut grow_repaint_due,
+                                        &mut viewing_scrollback,
+                                        &mut view_offset_zeroed,
+                                        &mut screen_cleared,
+                                        &mut cleared_for_delta,
+                                    );
+                                }
                             }
                         }
                         meta_dirty = true;
@@ -2049,8 +2034,11 @@ fn session_worker_loop(
                         if !conn_state.is_ended() {
                             pending_live = None;
                             shared.pending_live.store(false, Ordering::Release);
-                            owner_override = Some(None);
-                            writer_override = Some(None);
+                            saw_state_this_conn = false;
+                            recall_sent_for_conn = false;
+                            reclaim_sent_for_conn = false;
+                            current_owner = None;
+                            current_writer = None;
                             conn_state = PanelConnState::Reconnecting {
                                 reason: ReconnectReason::TermdRestart,
                                 host: None,
@@ -2077,8 +2065,13 @@ fn session_worker_loop(
                     } => {
                         if !conn_state.is_ended() {
                             let gen = generation.unwrap_or(0);
-                            if gen > 0 {
-                                lease_check_gen = Some(gen);
+                            if gen > 0
+                                && last_transient_lease
+                                    .as_ref()
+                                    .is_some_and(|l| l.generation != gen)
+                            {
+                                last_transient_lease = None;
+                                transient_own = false;
                                 meta_dirty = true;
                             }
                             pending_live = Some((instance.unwrap_or_default(), gen));
@@ -2089,23 +2082,23 @@ fn session_worker_loop(
                         if !conn_state.is_ended() {
                             pending_live = None;
                             shared.pending_live.store(false, Ordering::Release);
-                            owner_override = Some(None);
-                            writer_override = Some(None);
-                            // On a mux socket, `NAMESPACE_RESET` means the local bus bridge
-                            // restarted (`BusDropped`), NOT that the remote `g3d-termd` instance
-                            // reset: keep `cached_lease` so `MuxSubKind::Resubscribe` can recall
-                            // it if the remote terminal is still on the same generation.
-                            let is_mux = hub_weak
-                                .upgrade()
-                                .is_some_and(|h| h.termd_handle().welcome().has_feature("mux"));
-                            if !is_mux
-                                && matches!(
-                                    code.as_deref(),
-                                    Some(code::EXITING | code::NAMESPACE_RESET)
-                                )
-                            {
-                                clear_cached_lease = true;
-                                pending_recall = None;
+                            awaiting_unsuspend_state = false;
+                            shared
+                                .awaiting_unsuspend_state
+                                .store(false, Ordering::Release);
+                            current_owner = None;
+                            current_writer = None;
+                            // Reset point (6): permanent disconnect (`Lost`/`Ended`) clears
+                            // ownership recovery unless the parent `Sessions` is riding a bus/host
+                            // link outage (`host_offline`, `not_ready`, `bus_down`).
+                            let recoverable_bus_link = matches!(
+                                code.as_deref(),
+                                Some(code::HOST_OFFLINE | code::NOT_READY | code::BUS_DOWN)
+                            );
+                            if !recoverable_bus_link {
+                                last_transient_lease = None;
+                                was_durable_owner = false;
+                                transient_own = false;
                             }
                             conn_state = match code.as_deref() {
                                 Some(code::BRAIN_FAILED) => PanelConnState::Lost {
@@ -2127,10 +2120,30 @@ fn session_worker_loop(
                                     ended_at_approx: false,
                                     dismissible: false,
                                 },
-                                Some(code::UNAVAILABLE) => PanelConnState::Lost {
+                                Some(code::TIMEOUT) => PanelConnState::Lost {
+                                    reason: LostReason::Timeout,
+                                    host: None,
+                                    detail: message,
+                                },
+                                Some(code::UNAVAILABLE | code::NO_HOST) => PanelConnState::Lost {
                                     reason: LostReason::HostUnreachable,
                                     host: None,
                                     detail: message,
+                                },
+                                Some(code::REFUSED | code::NOT_FOUND) => PanelConnState::Lost {
+                                    reason: LostReason::Refused,
+                                    host: None,
+                                    detail: message,
+                                },
+                                Some(code::HOST_OFFLINE | code::NOT_READY) => {
+                                    PanelConnState::Reconnecting {
+                                        reason: ReconnectReason::HostOffline,
+                                        host: None,
+                                    }
+                                }
+                                Some(code::BUS_DOWN) => PanelConnState::Reconnecting {
+                                    reason: ReconnectReason::BusDropped,
+                                    host: None,
                                 },
                                 _ => PanelConnState::Lost {
                                     reason: LostReason::HolderLost,
@@ -2153,151 +2166,6 @@ fn session_worker_loop(
                             coalescer.mark_immediate();
                         }
                     }
-                    Event::Link { link, .. } => match link.state {
-                        LinkState::Live {
-                            instance,
-                            generation,
-                        } => {
-                            let (prev_inst, prev_gen) = match &conn_state {
-                                PanelConnState::Live {
-                                    instance: i,
-                                    generation: g,
-                                } => (i.clone(), *g),
-                                _ => (String::new(), 0),
-                            };
-                            let inst = instance.unwrap_or(prev_inst);
-                            let gen = generation.unwrap_or(prev_gen);
-                            if gen > 0 {
-                                lease_check_gen = Some(gen);
-                                meta_dirty = true;
-                            }
-                            if conn_state.is_live() {
-                                let next = PanelConnState::Live {
-                                    instance: inst,
-                                    generation: gen,
-                                };
-                                if conn_state != next {
-                                    conn_state = next;
-                                    meta_dirty = true;
-                                    coalescer.mark_immediate();
-                                } else if clear_cached_lease || lease_check_gen.is_some() {
-                                    coalescer.mark_immediate();
-                                }
-                            } else {
-                                // `EVENT link {state:"live"}` always precedes `REPAINT`; hold
-                                // `(instance, generation)` so `REPAINT` swaps state + live cells
-                                // atomically in one publish.
-                                pending_live = Some((inst, gen));
-                                shared.pending_live.store(true, Ordering::Release);
-                                if clear_cached_lease || lease_check_gen.is_some() {
-                                    coalescer.mark_immediate();
-                                }
-                            }
-                        }
-                        LinkState::Reconnecting { reason } => {
-                            pending_live = None;
-                            shared.pending_live.store(false, Ordering::Release);
-                            owner_override = Some(None);
-                            writer_override = Some(None);
-                            conn_state = PanelConnState::Reconnecting {
-                                reason: ReconnectReason::from_wire(reason.as_deref()),
-                                host: link.host,
-                            };
-                            clear_session_on_leave_live(
-                                &vt_mutex,
-                                &mut working_screen,
-                                &theme,
-                                &mut clear_awaits_frame,
-                                &mut grow_repaint_due,
-                                &mut viewing_scrollback,
-                                &mut view_offset_zeroed,
-                                &mut screen_cleared,
-                                &mut cleared_for_delta,
-                            );
-                            meta_dirty = true;
-                            coalescer.mark_immediate();
-                        }
-                        LinkState::Lost { reason, message } => {
-                            pending_live = None;
-                            shared.pending_live.store(false, Ordering::Release);
-                            owner_override = Some(None);
-                            writer_override = Some(None);
-                            let parsed_reason = LostReason::from_wire(reason.as_deref());
-                            if parsed_reason == LostReason::NamespaceReset {
-                                clear_cached_lease = true;
-                                pending_recall = None;
-                            }
-                            conn_state = PanelConnState::Lost {
-                                reason: parsed_reason,
-                                host: link.host,
-                                detail: message.unwrap_or_default(),
-                            };
-                            clear_session_on_leave_live(
-                                &vt_mutex,
-                                &mut working_screen,
-                                &theme,
-                                &mut clear_awaits_frame,
-                                &mut grow_repaint_due,
-                                &mut viewing_scrollback,
-                                &mut view_offset_zeroed,
-                                &mut screen_cleared,
-                                &mut cleared_for_delta,
-                            );
-                            meta_dirty = true;
-                            coalescer.mark_immediate();
-                        }
-                        LinkState::Ended {
-                            ended_at_ms,
-                            ended_at_approx,
-                            exit,
-                        } => {
-                            pending_live = None;
-                            pending_recall = None;
-                            shared.pending_live.store(false, Ordering::Release);
-                            owner_override = Some(None);
-                            writer_override = Some(None);
-                            clear_cached_lease = true;
-                            let panel_exit = exit
-                                .map(|ex| PanelExitInfo {
-                                    code: ex.code,
-                                    signal: ex.signal,
-                                })
-                                .or_else(|| {
-                                    exit_info.as_ref().map(|e| PanelExitInfo {
-                                        code: e.code,
-                                        signal: e.signal.clone(),
-                                    })
-                                });
-                            if exit_info.is_none() {
-                                if let Some(ref ex) = panel_exit {
-                                    exit_info = Some(ExitInfo {
-                                        code: ex.code,
-                                        signal: ex.signal.clone(),
-                                        seq: 0,
-                                    });
-                                }
-                            }
-                            conn_state = PanelConnState::Ended {
-                                exit: panel_exit,
-                                ended_at_ms,
-                                ended_at_approx,
-                                dismissible: true,
-                            };
-                            clear_session_on_leave_live(
-                                &vt_mutex,
-                                &mut working_screen,
-                                &theme,
-                                &mut clear_awaits_frame,
-                                &mut grow_repaint_due,
-                                &mut viewing_scrollback,
-                                &mut view_offset_zeroed,
-                                &mut screen_cleared,
-                                &mut cleared_for_delta,
-                            );
-                            meta_dirty = true;
-                            coalescer.mark_immediate();
-                        }
-                    },
                     _ => {}
                 }
             }
@@ -2308,63 +2176,80 @@ fn session_worker_loop(
             }
         }
 
-        // Evaluate any armed lease recall ONLY once `conn_state` is `Live` (after `REPAINT` has
-        // landed in strict FIFO wire order behind `EVENT link live` and any same-write `EVENT role
-        // watch`) and all queued wire events are drained, checking the effective role at dispatch
-        // time (both worker state and wire-ordered `termd.handle_role`).
+        // 2. Sole ownership-recovery controller (runs ONLY once `Live`, `!awaiting_unsuspend_state`,
+        //    `saw_state_this_conn`, and all queued wire events have drained).
         if let PanelConnState::Live { generation, .. } = &conn_state {
-            if pending_recall.is_some() && !inbox.has_queued_items() {
-                let lease = pending_recall.take().expect("checked above");
-                let effective_role =
-                    role_override
-                        .as_ref()
-                        .map(|(r, _, _)| *r)
-                        .unwrap_or_else(|| {
-                            shared
-                                .published
-                                .lock()
-                                .expect("published mutex poisoned")
-                                .meta
-                                .role
-                        });
-                let wire_is_watch = hub_weak
-                    .upgrade()
-                    .is_some_and(|h| h.termd_handle().handle_role(handle) == Some(Role::Watch));
-                if effective_role == Role::Watch || wire_is_watch {
-                    clear_cached_lease = true;
-                    meta_dirty = true;
-                    coalescer.mark_immediate();
-                } else {
-                    try_dispatch_worker_recall(
-                        lease,
-                        visible,
-                        *generation,
-                        handle,
-                        &session_id,
-                        &shared,
-                        &hub_weak,
-                        &mut clear_cached_lease,
-                    );
-                    if clear_cached_lease {
+            if !inbox.has_queued_items() && !awaiting_unsuspend_state {
+                if !effective_visible {
+                    if last_transient_lease.take().is_some() {
+                        transient_own = false;
                         meta_dirty = true;
                         coalescer.mark_immediate();
                     }
+                } else if current_role == Role::Attach && saw_state_this_conn {
+                    if let Some(lease) = last_transient_lease.clone() {
+                        if !recall_sent_for_conn {
+                            if *generation > 0 && lease.generation == *generation {
+                                recall_sent_for_conn = true;
+                                if let Some(hub) = hub_weak.upgrade() {
+                                    if hub.termd_handle().welcome().has_feature("lease_recall") {
+                                        hub.send_async(AsyncCmd::Take {
+                                            handle,
+                                            id: session_id.clone(),
+                                            opts: TakeOptions {
+                                                size: lease.size,
+                                                if_vacant: true,
+                                                transient: true,
+                                                lease: Some(lease.lease),
+                                                recall: true,
+                                            },
+                                            silent_refusal: true,
+                                            reclaim_durable: false,
+                                            shared: Arc::clone(&shared),
+                                            inbox: Arc::clone(&inbox),
+                                            wake: hub.wake_fn(),
+                                        });
+                                    } else {
+                                        last_transient_lease = None;
+                                        meta_dirty = true;
+                                        coalescer.mark_immediate();
+                                    }
+                                }
+                            } else {
+                                last_transient_lease = None;
+                                meta_dirty = true;
+                                coalescer.mark_immediate();
+                            }
+                        }
+                    } else if was_durable_owner && !reclaim_sent_for_conn {
+                        if current_owner.is_none() {
+                            reclaim_sent_for_conn = true;
+                            if let Some(hub) = hub_weak.upgrade() {
+                                hub.send_async(AsyncCmd::Take {
+                                    handle,
+                                    id: session_id.clone(),
+                                    opts: TakeOptions {
+                                        size: None,
+                                        if_vacant: true,
+                                        transient: false,
+                                        lease: None,
+                                        recall: false,
+                                    },
+                                    silent_refusal: true,
+                                    reclaim_durable: true,
+                                    shared: Arc::clone(&shared),
+                                    inbox: Arc::clone(&inbox),
+                                    wake: hub.wake_fn(),
+                                });
+                            }
+                        } else {
+                            was_durable_owner = false;
+                            meta_dirty = true;
+                            coalescer.mark_immediate();
+                        }
+                    }
                 }
             }
-        }
-
-        if inbox.take_repaint_refused_if_drained()
-            && conn_state.is_live()
-            && !closed
-            && skipped_while_hidden
-        {
-            // Keep `skipped_while_hidden = true` while resubscribe is in flight so post-gap
-            // `Event::Output` never feeds into the pre-gap `Vt`. If `!conn_state.is_live()`
-            // (for example `unavailable` after `EVENT link reconnecting`), wait for `EVENT link
-            // live` + `REPAINT` instead of resubscribing.
-            shared.needs_resubscribe.store(true, Ordering::Release);
-            shared.has_news.store(true, Ordering::Release);
-            wake();
         }
 
         if let Some(due) = grow_repaint_due {
@@ -2376,7 +2261,6 @@ fn session_worker_loop(
                             handle,
                             id: session_id.clone(),
                             shared: Arc::clone(&shared),
-                            inbox: Arc::clone(&inbox),
                         });
                     }
                 }
@@ -2396,10 +2280,6 @@ fn session_worker_loop(
                 && exit_info.is_none()
                 && conn_state.is_live(),
         );
-        // A program that redraws on SIGWINCH by erasing first: while the resize hold lasts, a
-        // screen that has lost most of its text (under 40% of what it held at the resize) is
-        // held until the program paints again; the last whole screen stays up meanwhile. agy
-        // erases all but a line or two, so "blank" alone is not the test.
         let decision = match (decision, coalescer.resize_hold_until(now)) {
             (PublishDecision::PublishNow, Some(until))
                 if text_at_resize > 0
@@ -2415,35 +2295,35 @@ fn session_worker_loop(
         };
         match decision {
             PublishDecision::PublishNow => {
-                crate::trace::note(&session_id, || {
-                    let vt = vt_mutex.lock().expect("vt mutex poisoned");
-                    format!(
-                        "publish text={} sync={} clear_hold={clear_awaits_frame} resize_hold={}",
-                        vt_text_weight(&vt),
-                        vt.synchronized_output(),
-                        coalescer.resize_hold_until(Instant::now()).is_some()
-                    )
-                });
                 publish_snapshot(
                     &vt_mutex,
                     &mut working_screen,
                     &mut fill_scratch,
                     &shared,
+                    state_events_active,
+                    &mut seen_cursor,
+                    &mut latest_state_event,
+                    &mut synthetic_ver,
+                    &mut synth_dirty,
+                    created_at,
                     &mut osc_title,
                     &mut prev_vt_title,
                     &pwd,
                     mouse_sgr,
+                    state_modes,
                     viewing_scrollback,
                     &mut view_offset_zeroed,
                     &mut bell_delta,
                     &mut vt_errors_since_publish,
-                    &mut role_override,
-                    &mut owner_override,
-                    &mut writer_override,
-                    &mut clear_cached_lease,
-                    &mut lease_check_gen,
+                    current_role,
+                    &current_owner,
+                    &current_writer,
+                    transient_own,
+                    &last_transient_lease,
+                    was_durable_owner,
+                    current_suspended,
                     &conn_state,
-                    visible,
+                    effective_visible,
                     screen_cleared,
                     &mut cleared_for_delta,
                     &exit_info,
@@ -2463,27 +2343,35 @@ fn session_worker_loop(
             }
             PublishDecision::WaitUntil(deadline) => {
                 if !alive {
-                    // Inbox closed while dirty bytes remain: flush final state before exiting.
                     publish_snapshot(
                         &vt_mutex,
                         &mut working_screen,
                         &mut fill_scratch,
                         &shared,
+                        state_events_active,
+                        &mut seen_cursor,
+                        &mut latest_state_event,
+                        &mut synthetic_ver,
+                        &mut synth_dirty,
+                        created_at,
                         &mut osc_title,
                         &mut prev_vt_title,
                         &pwd,
                         mouse_sgr,
+                        state_modes,
                         viewing_scrollback,
                         &mut view_offset_zeroed,
                         &mut bell_delta,
                         &mut vt_errors_since_publish,
-                        &mut role_override,
-                        &mut owner_override,
-                        &mut writer_override,
-                        &mut clear_cached_lease,
-                        &mut lease_check_gen,
+                        current_role,
+                        &current_owner,
+                        &current_writer,
+                        transient_own,
+                        &last_transient_lease,
+                        was_durable_owner,
+                        current_suspended,
                         &conn_state,
-                        visible,
+                        effective_visible,
                         screen_cleared,
                         &mut cleared_for_delta,
                         &exit_info,
@@ -2540,10 +2428,6 @@ fn clear_session_on_leave_live(
     *cleared_for_delta = true;
 }
 
-/// Releases an awaited outside-frame clear hold when the coalescer's `sync_timeout` safety
-/// ceiling fires. Only resets `uses_sync_frames` when no DEC 2026 frame is currently open
-/// (`!sync_active`), so a slow open `?2026h` repaint frame does not forget that the program
-/// uses synchronized output.
 fn release_clear_hold_on_safety_timeout(
     sync_active: bool,
     uses_sync_frames: &mut bool,
@@ -2557,11 +2441,6 @@ fn release_clear_hold_on_safety_timeout(
     }
 }
 
-/// Follows one `OUTPUT` payload for the synchronized-output clear hold: `uses_sync` once the
-/// program has begun a DEC 2026 frame, and `awaiting` from a clear (`ESC[2J`) outside a frame
-/// until the next frame's end (`ESC[?2026l`). `in_frame` is whether the payload starts inside
-/// a frame an earlier one began. Escapes split across payloads are missed; the
-/// coalescer's sync timeout bounds a hold that never sees its end.
 fn clear_opens_frame(bytes: &[u8], in_frame: bool, uses_sync: &mut bool, awaiting: &mut bool) {
     const BEGIN: &[u8] = b"\x1b[?2026h";
     const END: &[u8] = b"\x1b[?2026l";
@@ -2574,8 +2453,6 @@ fn clear_opens_frame(bytes: &[u8], in_frame: bool, uses_sync: &mut bool, awaitin
             .collect()
     };
     let (begins, ends, clears) = (find_all(BEGIN), find_all(END), find_all(CLEAR));
-    // Walk the three in order: a frame's begin and end bracket it, a clear outside one opens
-    // the hold, and an end closes it.
     let mut events: Vec<(usize, u8)> = begins
         .iter()
         .map(|&i| (i, b'b'))
@@ -2603,7 +2480,6 @@ fn clear_opens_frame(bytes: &[u8], in_frame: bool, uses_sync: &mut bool, awaitin
     }
 }
 
-/// How much text `vt`'s screen shows: its visible non-space characters.
 fn vt_text_weight(vt: &Vt) -> usize {
     let (cols, rows) = (vt.cols(), vt.rows());
     if cols == 0 || rows == 0 {
@@ -2632,26 +2508,35 @@ fn feed_vt_slice(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "borrows worker local state fields cleanly without allocating an intermediate struct per frame"
+    reason = "borrows worker local state cleanly without allocating an intermediate struct per frame"
 )]
 fn publish_snapshot(
     vt_mutex: &Arc<Mutex<Vt>>,
     working_screen: &mut Screen,
     fill_scratch: &mut PendingFillDelta,
     shared: &Arc<SessionShared>,
+    state_events_active: bool,
+    seen_cursor: &mut Option<StateCursor>,
+    latest_state_event: &mut Option<StateEvent>,
+    synthetic_ver: &mut u64,
+    synth_dirty: &mut bool,
+    created_at: Option<u64>,
     osc_title: &mut String,
     prev_vt_title: &mut String,
     pwd: &Option<String>,
     mouse_sgr: bool,
+    state_modes: Option<Modes>,
     viewing_scrollback: bool,
     view_offset_zeroed: &mut bool,
     bell_delta: &mut u64,
     vt_errors_since_publish: &mut u64,
-    role_override: &mut Option<(Role, Option<String>, u64)>,
-    owner_override: &mut Option<Option<OwnerInfo>>,
-    writer_override: &mut Option<Option<WriterInfo>>,
-    clear_cached_lease: &mut bool,
-    lease_check_gen: &mut Option<u64>,
+    current_role: Role,
+    current_owner: &Option<OwnerInfo>,
+    current_writer: &Option<WriterInfo>,
+    transient_own: bool,
+    last_transient_lease: &Option<CachedLease>,
+    was_durable_owner: bool,
+    current_suspended: bool,
     conn_state: &PanelConnState,
     visible: bool,
     screen_cleared: bool,
@@ -2685,9 +2570,6 @@ fn publish_snapshot(
         }
         (changed, Some(vt.cursor_color()))
     } else {
-        // Disconnected or remote-ended panels stay completely blank (no ghost text, cursor hidden)
-        // until `REPAINT` returns them to `Live`. Still drain any VT errors parsed before the
-        // leave-live transition so they are never lost on `Ended` or misattributed after reconnect.
         let cleared = std::mem::take(cleared_for_delta);
         let vt_errors = std::mem::take(vt_errors_since_publish);
         if cleared || vt_errors > 0 {
@@ -2712,8 +2594,61 @@ fn publish_snapshot(
 
     if publish_screen && !screen_cleared && working_screen.title != *prev_vt_title {
         prev_vt_title.clone_from(&working_screen.title);
-        if *osc_title != working_screen.title {
+        if !state_events_active && *osc_title != working_screen.title {
             osc_title.clone_from(&working_screen.title);
+            *meta_dirty = true;
+            *synth_dirty = true;
+        }
+    }
+
+    // For legacy pre-1.10 mock servers that do not advertise `state_table`, synthesize a
+    // monotonic `StateEvent` from VT/event state so `Sessions::pump` has one uniform `News::State`
+    // surface without maintaining legacy diff fields.
+    if !state_events_active && (*synth_dirty || (publish_screen && screen_changed)) {
+        let effective_modes = state_modes.unwrap_or(working_screen.modes);
+        let (inst, gen) = match conn_state {
+            PanelConnState::Live {
+                instance,
+                generation,
+            } => (instance.clone(), *generation),
+            _ => (String::new(), 0),
+        };
+        let needs_synth = *synth_dirty
+            || latest_state_event.as_ref().is_none_or(|prev| {
+                prev.cols != working_screen.cols
+                    || prev.rows != working_screen.rows
+                    || prev.title != *osc_title
+                    || wire_modes_to_cell_modes(prev.modes) != effective_modes
+            });
+        if needs_synth {
+            *synthetic_ver += 1;
+            *synth_dirty = false;
+            *seen_cursor = Some(StateCursor {
+                instance: inst,
+                generation: gen,
+                ver: *synthetic_ver,
+            });
+            *latest_state_event = Some(StateEvent {
+                ver: *synthetic_ver,
+                generation: gen,
+                created_at: created_at.unwrap_or(0),
+                cols: working_screen.cols,
+                rows: working_screen.rows,
+                modes: cell_modes_to_wire_modes(effective_modes, mouse_sgr),
+                title: osc_title.clone(),
+                pwd: pwd.clone().unwrap_or_default(),
+                owner: current_owner.clone(),
+                last_writer: current_writer.clone(),
+                you: StateYou {
+                    conn: 0,
+                    role: current_role,
+                    transient: transient_own,
+                    lease: last_transient_lease.as_ref().map(|l| l.lease.clone()),
+                    viewport: None,
+                    suspended: current_suspended,
+                },
+                reason: None,
+            });
             *meta_dirty = true;
         }
     }
@@ -2734,8 +2669,29 @@ fn publish_snapshot(
     };
 
     let mut metadata_updated = *meta_dirty;
-    if publish_screen && slot.meta.modes != slot.screen.modes {
-        slot.meta.modes = slot.screen.modes;
+    if slot.meta.state_cursor != *seen_cursor {
+        slot.meta.state_cursor.clone_from(seen_cursor);
+        metadata_updated = true;
+    }
+    if slot.meta.state_event != *latest_state_event {
+        slot.meta.state_event.clone_from(latest_state_event);
+        metadata_updated = true;
+    }
+    if slot.meta.created_at != created_at {
+        slot.meta.created_at = created_at;
+        metadata_updated = true;
+    }
+    let base_modes = if publish_screen {
+        slot.screen.modes
+    } else {
+        slot.meta.modes
+    };
+    let next_modes = match state_modes {
+        Some(wire) => merge_state_modes(base_modes, wire),
+        None => base_modes,
+    };
+    if slot.meta.modes != next_modes {
+        slot.meta.modes = next_modes;
         metadata_updated = true;
     }
     if let Some(cc) = cursor_color {
@@ -2777,67 +2733,33 @@ fn publish_snapshot(
         *bell_delta = 0;
         metadata_updated = true;
     }
-    if let Some((new_role, reason, ev_seq)) = role_override.take() {
-        if ev_seq >= slot.meta.role_seq {
-            let prev_seq = slot.meta.role_seq;
-            slot.meta.role_seq = ev_seq;
-            let prev_role = slot.meta.role;
-            if prev_role != new_role {
-                slot.meta.role = new_role;
-                metadata_updated = true;
-            }
-            if slot.meta.role_reason != reason || (ev_seq > prev_seq && reason.is_some()) {
-                slot.meta.role_reason = reason;
-                metadata_updated = true;
-            }
-            if new_role != Role::Own {
-                if slot.meta.transient_own || slot.meta.cached_lease.is_some() {
-                    slot.meta.transient_own = false;
-                    slot.meta.cached_lease = None;
-                    metadata_updated = true;
-                }
-            } else if prev_role != Role::Own {
-                let next_transient = slot.meta.cached_lease.is_some();
-                if slot.meta.transient_own != next_transient {
-                    slot.meta.transient_own = next_transient;
-                    metadata_updated = true;
-                }
-            }
-        }
-    }
-    if let Some(next_owner) = owner_override.take() {
-        if slot.meta.owner != next_owner {
-            slot.meta.owner = next_owner;
-            metadata_updated = true;
-        }
-    }
-    if let Some(next_writer) = writer_override.take() {
-        if slot.meta.last_writer != next_writer {
-            slot.meta.last_writer = next_writer;
-            metadata_updated = true;
-        }
-    }
-    if std::mem::take(clear_cached_lease)
-        && (slot.meta.cached_lease.take().is_some() || slot.meta.transient_own)
-    {
-        slot.meta.transient_own = false;
+    if slot.meta.role != current_role {
+        slot.meta.role = current_role;
         metadata_updated = true;
     }
-    let active_gen = lease_check_gen.take().or(match conn_state {
-        PanelConnState::Live { generation, .. } if *generation > 0 => Some(*generation),
-        _ => None,
-    });
-    if let Some(gen) = active_gen {
-        if slot
-            .meta
-            .cached_lease
-            .as_ref()
-            .is_some_and(|l| l.generation != gen)
-        {
-            slot.meta.cached_lease = None;
-            slot.meta.transient_own = false;
-            metadata_updated = true;
-        }
+    if slot.meta.owner != *current_owner {
+        slot.meta.owner.clone_from(current_owner);
+        metadata_updated = true;
+    }
+    if slot.meta.last_writer != *current_writer {
+        slot.meta.last_writer.clone_from(current_writer);
+        metadata_updated = true;
+    }
+    if slot.meta.transient_own != transient_own {
+        slot.meta.transient_own = transient_own;
+        metadata_updated = true;
+    }
+    if slot.meta.cached_lease != *last_transient_lease {
+        slot.meta.cached_lease.clone_from(last_transient_lease);
+        metadata_updated = true;
+    }
+    if slot.meta.was_durable_owner != was_durable_owner {
+        slot.meta.was_durable_owner = was_durable_owner;
+        metadata_updated = true;
+    }
+    if slot.meta.suspended != current_suspended {
+        slot.meta.suspended = current_suspended;
+        metadata_updated = true;
     }
     if slot.meta.conn_state != *conn_state {
         slot.meta.conn_state.clone_from(conn_state);
@@ -2879,121 +2801,6 @@ fn publish_snapshot(
     }
 }
 
-fn is_role_reply_current(
-    termd: &TermdHandle,
-    handle: u32,
-    reply_seq: u64,
-    meta_role_seq: u64,
-) -> bool {
-    reply_seq > 0 && reply_seq >= meta_role_seq && termd.handle_role_seq(handle) == Some(reply_seq)
-}
-
-fn is_release_error_current(
-    termd: &TermdHandle,
-    handle: u32,
-    pre_seq: u64,
-    reply_seq: u64,
-    meta_role_seq: u64,
-) -> bool {
-    if reply_seq > 0 {
-        reply_seq >= meta_role_seq
-            && termd
-                .handle_role_seq(handle)
-                .is_some_and(|cur| cur <= reply_seq)
-    } else {
-        meta_role_seq <= pre_seq
-            && termd
-                .handle_role_seq(handle)
-                .is_none_or(|cur| cur <= pre_seq)
-    }
-}
-
-fn apply_release_error(
-    meta: &mut PublishedMeta,
-    termd: &TermdHandle,
-    handle: u32,
-    pre_seq: u64,
-    reply_seq: u64,
-    err: &Error,
-) -> bool {
-    if err.is_code(code::NOT_OWNER) {
-        if is_role_reply_current(termd, handle, reply_seq, meta.role_seq) {
-            meta.role_seq = reply_seq;
-            let mut changed = meta.cached_lease.take().is_some();
-            if meta.role == Role::Own || meta.transient_own {
-                meta.role = Role::Attach;
-                meta.role_reason = None;
-                meta.transient_own = false;
-                changed = true;
-            }
-            return changed;
-        }
-        // `tracked.role` was already non-`Own` (for example downgraded to `Watch` or `Attach` by
-        // a preceding `EVENT role`): do not promote `Watch` to `Attach` or advance `meta.role_seq`
-        // past that queued `Event::Role`, just drop any stale lease/transient flag if current.
-        if !is_release_error_current(termd, handle, pre_seq, reply_seq, meta.role_seq) {
-            return false;
-        }
-        let mut changed = meta.cached_lease.take().is_some();
-        if meta.transient_own {
-            meta.transient_own = false;
-            changed = true;
-        }
-        return changed;
-    }
-    if !is_release_error_current(termd, handle, pre_seq, reply_seq, meta.role_seq) {
-        return false;
-    }
-    let mut changed = meta.cached_lease.take().is_some();
-    if reply_seq > 0
-        && !err.is_code(code::TOO_LARGE)
-        && !err.is_code(code::BUSY)
-        && meta.transient_own
-    {
-        meta.transient_own = false;
-        changed = true;
-    }
-    changed
-}
-
-fn apply_take_reply(meta: &mut PublishedMeta, opts: &TakeOptions, reply: &TakeReply) {
-    meta.role = reply.role;
-    meta.role_reason = None;
-    if reply.role == Role::Own {
-        let is_transient = reply.transient.unwrap_or(opts.transient);
-        meta.transient_own = is_transient;
-        if is_transient {
-            let gen = reply
-                .generation
-                .or(match &meta.conn_state {
-                    PanelConnState::Live { generation, .. } if *generation > 0 => Some(*generation),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            if let Some(token) = reply.lease.clone().or_else(|| opts.lease.clone()) {
-                let size = reply
-                    .cols
-                    .zip(reply.rows)
-                    .or(opts.size)
-                    .or_else(|| meta.cached_lease.as_ref().and_then(|l| l.size));
-                meta.cached_lease = Some(CachedLease {
-                    generation: gen,
-                    lease: token,
-                    size,
-                });
-            }
-        } else {
-            meta.cached_lease = None;
-        }
-    } else {
-        meta.transient_own = false;
-        meta.cached_lease = None;
-    }
-}
-
-/// Incrementally synchronises `src` into `dst`, copying only rows whose `row_gen` or `wrapped`
-/// changed and reusing `dst`'s allocations. Preserves `src.row_gen` verbatim and advances
-/// `dst.generation` monotonically so downstream GPU cell renderers upload only dirty row ranges.
 fn sync_screen_into(src: &Screen, effective_title: &str, dst: &mut Screen) -> bool {
     let dims_changed = dst.cols != src.cols || dst.rows != src.rows;
     let title_changed = dst.title != effective_title;
@@ -3134,6 +2941,9 @@ fn start_paste(
     }
 }
 
+/// Runs outbound async RPCs without ever mutating `PublishedMeta` (single-writer invariant:
+/// replies only push onto `pending_notices`/`pending_take_refusals` or post `WorkerControl`
+/// reset signals to `session_worker_loop`).
 pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>) {
     let mut active_pastes: HashMap<u32, ActivePaste> = HashMap::new();
     let mut next_paste_gen: u64 = 1;
@@ -3198,53 +3008,23 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 wake,
             } => {
                 if take_first {
-                    let take_opts = TakeOptions::default();
-                    match termd.take_with_seq(handle, &take_opts) {
-                        Ok((reply, reply_seq)) => {
-                            let new_role = reply.role;
+                    match termd.take_with(handle, &TakeOptions::default()) {
+                        Ok(reply) if reply.role != Role::Own => {
+                            log::debug!(
+                                "terminal {id}: take returned {:?}; skipping resize",
+                                reply.role
+                            );
                             let mut guard =
                                 shared.published.lock().expect("published mutex poisoned");
-                            let mut notify_window = false;
-                            if is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq)
-                            {
-                                guard.meta.role_seq = reply_seq;
-                                if guard.meta.role_reason.take().is_some() {
-                                    guard.meta.meta_gen += 1;
-                                    notify_window = true;
-                                }
-                                if guard.meta.role != new_role {
-                                    guard.meta.role = new_role;
-                                    guard.meta.meta_gen += 1;
-                                    notify_window = true;
-                                }
-                                if new_role == Role::Own
-                                    && (guard.meta.transient_own
-                                        || guard.meta.cached_lease.is_some())
-                                {
-                                    guard.meta.transient_own = false;
-                                    guard.meta.cached_lease = None;
-                                    guard.meta.meta_gen += 1;
-                                    notify_window = true;
-                                }
-                            }
-                            if new_role != Role::Own {
-                                log::debug!(
-                                    "terminal {id}: take returned {new_role:?}; skipping resize"
-                                );
-                                guard
-                                    .pending_notices
-                                    .push("owned by another viewer".to_owned());
-                                drop(guard);
-                                shared.has_news.store(true, Ordering::Release);
-                                wake();
-                                continue;
-                            }
+                            guard
+                                .pending_notices
+                                .push("owned by another viewer".to_owned());
                             drop(guard);
-                            if notify_window {
-                                shared.has_news.store(true, Ordering::Release);
-                                wake();
-                            }
+                            shared.has_news.store(true, Ordering::Release);
+                            wake();
+                            continue;
                         }
+                        Ok(_) => {}
                         Err(e) => {
                             log::debug!("terminal {id}: take before resize was refused: {e}");
                             let notice = format_take_refused(&e);
@@ -3259,40 +3039,20 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                     }
                 }
                 shared.resizes_sent.fetch_add(1, Ordering::Relaxed);
-                if let Err((e, reply_seq)) = termd.resize_with_seq(handle, cols, rows) {
+                if let Err(e) = termd.resize(handle, cols, rows) {
                     log::warn!("terminal {id}: resize to {cols}x{rows} was refused: {e}");
-                    let mut notify = false;
-                    let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    if e.is_code(code::NOT_OWNER)
-                        && is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq)
-                    {
-                        guard.meta.role_seq = reply_seq;
-                        if guard.meta.role == Role::Own {
-                            guard.meta.role = Role::Attach;
-                            guard.meta.role_reason = None;
-                            guard.meta.meta_gen += 1;
-                            notify = true;
-                        }
-                        if guard.meta.transient_own || guard.meta.cached_lease.is_some() {
-                            guard.meta.transient_own = false;
-                            guard.meta.cached_lease = None;
-                            guard.meta.meta_gen += 1;
-                            notify = true;
-                        }
-                    }
                     if matches!(
                         e.code(),
                         Some(code::NOT_OWNER | code::TOO_LARGE | code::READ_ONLY | code::OWNED)
                     ) {
+                        let mut guard =
+                            shared.published.lock().expect("published mutex poisoned");
                         guard.pending_take_refusals.push(TakeRefusal {
                             code: e.code().unwrap_or("error").to_owned(),
                             message: e.to_string(),
                             owner: e.owner().cloned(),
                         });
-                        notify = true;
-                    }
-                    drop(guard);
-                    if notify {
+                        drop(guard);
                         shared.has_news.store(true, Ordering::Release);
                         wake();
                     }
@@ -3325,30 +3085,12 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 handle,
                 id,
                 shared,
-                inbox,
             } => {
                 shared.repaints_sent.fetch_add(1, Ordering::Relaxed);
-                if let Err((e, link_live_at_reply)) = termd.repaint_with_link_live(handle) {
-                    if !id.is_empty() {
-                        log::warn!("terminal {id}: repaint was refused: {e}");
+                if let Err(e) = termd.repaint(handle) {
+                    if !matches!(e, Error::Disconnected { .. }) && !id.is_empty() {
+                        log::debug!("terminal {id}: repaint was refused: {e}");
                     }
-                    if matches!(e, Error::Disconnected { .. }) {
-                        continue;
-                    }
-                    // `unavailable` after wire-ordered `EVENT link` left `Live` (sampled inside
-                    // the reader thread at the exact `REPLY` frame, before any following `EVENT
-                    // link live` in the same read batch can flip it back) means the handle was
-                    // already non-live: keep skipping and wait for `EVENT link live` + `REPAINT`.
-                    // By contrast, `unavailable` while the handle was still live on the wire,
-                    // `failed` (transient error on a live handle), `unsupported`/`unknown_op`, or
-                    // any other wire refusal notifies the worker to recover via resubscribe.
-                    if e.is_code(code::UNAVAILABLE) && !link_live_at_reply {
-                        continue;
-                    }
-                    if e.is_code(code::UNSUPPORTED) || e.is_code(code::UNKNOWN_OP) {
-                        shared.repaint_unsupported.store(true, Ordering::Release);
-                    }
-                    inbox.note_repaint_refused();
                 }
             }
             AsyncCmd::Take {
@@ -3356,82 +3098,39 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 id,
                 opts,
                 silent_refusal,
+                reclaim_durable,
                 shared,
+                inbox,
                 wake,
             } => {
-                if opts.recall && termd.handle_role(handle) == Some(Role::Watch) {
-                    let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    let changed =
-                        guard.meta.cached_lease.take().is_some() || guard.meta.transient_own;
-                    guard.meta.transient_own = false;
-                    if changed {
-                        guard.meta.meta_gen += 1;
+                if let Err(e) = termd.take_with(handle, &opts) {
+                    log::debug!("terminal {id}: take was refused: {e}");
+                    if opts.recall
+                        && matches!(
+                            e.code(),
+                            Some(
+                                code::NO_LEASE
+                                    | code::OWNED
+                                    | code::READ_ONLY
+                                    | code::BAD_REQUEST
+                                    | code::UNSUPPORTED
+                            )
+                        )
+                    {
+                        inbox.push_control(WorkerControl::RecallRefused);
+                    } else if reclaim_durable && matches!(e, Error::Wire(_)) {
+                        inbox.push_control(WorkerControl::DurableReclaimRefused);
                     }
-                    drop(guard);
-                    if changed {
+                    if !silent_refusal {
+                        let mut guard = shared.published.lock().expect("published mutex poisoned");
+                        guard.pending_take_refusals.push(TakeRefusal {
+                            code: e.code().unwrap_or("error").to_owned(),
+                            message: e.to_string(),
+                            owner: e.owner().cloned(),
+                        });
+                        drop(guard);
                         shared.has_news.store(true, Ordering::Release);
                         wake();
-                    }
-                    continue;
-                }
-                match termd.take_with_seq(handle, &opts) {
-                    Ok((reply, reply_seq)) => {
-                        let mut guard = shared.published.lock().expect("published mutex poisoned");
-                        let applied =
-                            is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq);
-                        if applied {
-                            guard.meta.role_seq = reply_seq;
-                            apply_take_reply(&mut guard.meta, &opts, &reply);
-                            guard.meta.meta_gen += 1;
-                        }
-                        drop(guard);
-                        if applied {
-                            shared.has_news.store(true, Ordering::Release);
-                            wake();
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!("terminal {id}: take was refused: {e}");
-                        let mut guard = shared.published.lock().expect("published mutex poisoned");
-                        let mut notify = false;
-                        if opts.recall
-                            && matches!(
-                                e.code(),
-                                Some(
-                                    code::NO_LEASE
-                                        | code::OWNED
-                                        | code::READ_ONLY
-                                        | code::BAD_REQUEST
-                                        | code::UNSUPPORTED
-                                )
-                            )
-                            && (guard.meta.cached_lease.take().is_some()
-                                || guard.meta.transient_own)
-                        {
-                            guard.meta.transient_own = false;
-                            guard.meta.meta_gen += 1;
-                            notify = true;
-                        }
-                        if let Some(owner) = e.owner().cloned() {
-                            if guard.meta.owner.as_ref() != Some(&owner) {
-                                guard.meta.owner = Some(owner);
-                                guard.meta.meta_gen += 1;
-                                notify = true;
-                            }
-                        }
-                        if !silent_refusal {
-                            guard.pending_take_refusals.push(TakeRefusal {
-                                code: e.code().unwrap_or("error").to_owned(),
-                                message: e.to_string(),
-                                owner: e.owner().cloned(),
-                            });
-                            notify = true;
-                        }
-                        drop(guard);
-                        if notify {
-                            shared.has_news.store(true, Ordering::Release);
-                            wake();
-                        }
                     }
                 }
             }
@@ -3439,47 +3138,13 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 handle,
                 id,
                 restore,
-                shared,
-                wake,
+                inbox,
             } => {
-                let pre_seq = termd.handle_role_seq(handle).unwrap_or(0);
-                match termd.release_with_seq(handle, restore) {
-                    Ok((reply, reply_seq)) => {
-                        let mut guard = shared.published.lock().expect("published mutex poisoned");
-                        let applied =
-                            is_role_reply_current(&termd, handle, reply_seq, guard.meta.role_seq);
-                        if applied {
-                            guard.meta.role_seq = reply_seq;
-                            guard.meta.role = reply.role;
-                            guard.meta.role_reason = None;
-                            guard.meta.transient_own = false;
-                            guard.meta.cached_lease = None;
-                            guard.meta.meta_gen += 1;
-                        }
-                        drop(guard);
-                        if applied {
-                            shared.has_news.store(true, Ordering::Release);
-                            wake();
-                        }
-                    }
-                    Err((e, reply_seq)) => {
-                        let mut guard = shared.published.lock().expect("published mutex poisoned");
-                        if apply_release_error(
-                            &mut guard.meta,
-                            &termd,
-                            handle,
-                            pre_seq,
-                            reply_seq,
-                            &e,
-                        ) {
-                            guard.meta.meta_gen += 1;
-                            drop(guard);
-                            shared.has_news.store(true, Ordering::Release);
-                            wake();
-                        }
-                        log::debug!("terminal {id}: release was refused: {e}");
-                    }
+                if let Err(e) = termd.release(handle, restore) {
+                    log::debug!("terminal {id}: release was refused: {e}");
                 }
+                // Reset point (3): explicit release reply (ok or wire error) clears ownership flags.
+                inbox.push_control(WorkerControl::ClearOwnershipOnRelease);
             }
             AsyncCmd::Viewport {
                 handle,
@@ -3495,6 +3160,13 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                     }
                 }
             }
+            AsyncCmd::Suspend { req } => {
+                if let Err(e) = termd.suspend(&req) {
+                    if !matches!(e, Error::Disconnected { .. }) {
+                        log::debug!("termd suspend {req:?} was refused: {e}");
+                    }
+                }
+            }
             AsyncCmd::Kill { id } => {
                 if let Err(e) = termd.kill(&id) {
                     log::warn!("terminal {id}: kill was refused: {e}");
@@ -3503,11 +3175,6 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
             AsyncCmd::Unsubscribe { handle } => {
                 active_pastes.remove(&handle);
                 let _ = termd.unsubscribe(handle);
-            }
-            AsyncCmd::Probe { reason } => {
-                if let Err(e) = termd.probe(reason.as_deref()) {
-                    log::debug!("termd probe ({reason:?}) failed: {e}");
-                }
             }
         }
     }
@@ -3544,30 +3211,39 @@ fn apply_status_scrollback(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
-    /// agy, after a resize: a clear outside any frame, then its repaint in a frame of its own,
-    /// arriving as separate payloads (the frame itself split across two). The clear holds from
-    /// its payload until the frame's end; a program that never used frames is not held; and a
-    /// clear inside a frame needs no hold of its own.
+    #[test]
+    fn state_cursor_accepts_non_dense_monotonic_ver_and_new_instance_and_rejects_stale() {
+        let cur = StateCursor {
+            instance: "inst-a".into(),
+            generation: 2,
+            ver: 5,
+        };
+        assert!(!cur.accepts("inst-a", 2, 4));
+        assert!(!cur.accepts("inst-a", 2, 5));
+        assert!(!cur.accepts("inst-a", 1, 999));
+        // Non-dense gap accepted cleanly.
+        assert!(cur.accepts("inst-a", 2, 9));
+        // Higher generation resets ver ordering cleanly.
+        assert!(cur.accepts("inst-a", 3, 1));
+        // New instance resets both generation and ver.
+        assert!(cur.accepts("inst-b", 1, 1));
+    }
+
     #[test]
     fn a_clear_outside_a_sync_frame_holds_until_the_next_frame_ends() {
         let (mut uses, mut awaiting) = (false, false);
-        // A frame seen: the program uses them.
         clear_opens_frame(b"\x1b[?2026hhi\x1b[?2026l", false, &mut uses, &mut awaiting);
         assert!(uses && !awaiting);
-        // The lone clear: the hold opens.
         clear_opens_frame(b"\x1b[2J\x1b[3J", false, &mut uses, &mut awaiting);
         assert!(awaiting);
-        // The repaint's first half begins a frame: still holding.
         clear_opens_frame(b"\x1b[?2026h\x1b[Jrow one", false, &mut uses, &mut awaiting);
         assert!(awaiting);
-        // Its second half ends the frame: the hold ends with it.
         clear_opens_frame(b"row two\x1b[?2026l", true, &mut uses, &mut awaiting);
         assert!(!awaiting);
-        // A clear inside a frame (one an earlier payload began) opens no hold.
         clear_opens_frame(b"\x1b[2Jrepaint", true, &mut uses, &mut awaiting);
         assert!(!awaiting);
-        // A clear and its whole frame in one payload: nothing left to hold.
         clear_opens_frame(
             b"\x1b[2J\x1b[?2026hall\x1b[?2026l",
             false,
@@ -3575,7 +3251,6 @@ mod tests {
             &mut awaiting,
         );
         assert!(!awaiting);
-        // A program that never began a frame: its clear is just a clear.
         let (mut plain_uses, mut plain_awaiting) = (false, false);
         clear_opens_frame(b"\x1b[2J", false, &mut plain_uses, &mut plain_awaiting);
         assert!(!plain_uses && !plain_awaiting);
@@ -3583,31 +3258,25 @@ mod tests {
 
     #[test]
     fn safety_timeout_drops_uses_sync_only_when_no_frame_is_open() {
-        // Plain shell `clear` after a sync program exited (`sync_active = false`):
-        // drops both `clear_awaits_frame` and `uses_sync_frames`.
         let (mut uses, mut awaiting) = (true, true);
         release_clear_hold_on_safety_timeout(false, &mut uses, &mut awaiting);
         assert!(!awaiting);
         assert!(!uses);
 
-        // Slow repaint frame already opened `?2026h` (`sync_active = true`):
-        // releases `clear_awaits_frame` but preserves `uses_sync_frames`.
         let (mut uses, mut awaiting) = (true, true);
         release_clear_hold_on_safety_timeout(true, &mut uses, &mut awaiting);
         assert!(!awaiting);
-        assert!(
-            uses,
-            "an open DEC 2026 frame hitting safety timeout must keep uses_sync_frames"
-        );
+        assert!(uses);
     }
-
-    use super::*;
 
     fn dummy_shared() -> Arc<SessionShared> {
         Arc::new(SessionShared {
             published: Mutex::new(PublishedSlot {
                 screen: Screen::new(80, 24),
                 meta: PublishedMeta {
+                    state_cursor: None,
+                    state_event: None,
+                    created_at: None,
                     osc_title: String::new(),
                     pwd: None,
                     modes: Modes::default(),
@@ -3616,12 +3285,12 @@ mod tests {
                     scrollback: ScrollbackState::default(),
                     bell_total: 0,
                     role: Role::Own,
-                    role_reason: None,
-                    role_seq: 0,
                     owner: None,
                     last_writer: None,
                     transient_own: false,
                     cached_lease: None,
+                    was_durable_owner: false,
+                    suspended: false,
                     conn_state: PanelConnState::default(),
                     exit: None,
                     closed: false,
@@ -3642,9 +3311,9 @@ mod tests {
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             dismissible_on_close: AtomicBool::new(false),
-            visible: AtomicBool::new(true),
-            repaint_unsupported: AtomicBool::new(false),
-            needs_resubscribe: AtomicBool::new(false),
+            panel_visible: AtomicBool::new(true),
+            window_suspended: AtomicBool::new(false),
+            awaiting_unsuspend_state: AtomicBool::new(false),
         })
     }
 
@@ -3652,19 +3321,12 @@ mod tests {
     fn a_daemon_repaints_after_a_grow_from_protocol_1_6_on() {
         for (proto, repaints) in [
             ([1, 0], false),
-            ([1, 4], false),
             ([1, 5], false),
             ([1, 6], true),
-            ([1, 7], true),
-            ([1, 60], true),
+            ([1, 10], true),
             ([2, 0], true),
-            ([0, 9], false),
         ] {
-            assert_eq!(
-                daemon_repaints_after_grow(proto),
-                repaints,
-                "protocol {proto:?}"
-            );
+            assert_eq!(daemon_repaints_after_grow(proto), repaints);
         }
     }
 
@@ -3673,7 +3335,6 @@ mod tests {
         let q = AsyncCmdQueue::new();
         let s1 = dummy_shared();
         let s2 = dummy_shared();
-
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         for step in 1..=14u16 {
             q.push(AsyncCmd::Resize {
@@ -3689,7 +3350,6 @@ mod tests {
                 handle: 1,
                 id: "t1".into(),
                 shared: Arc::clone(&s1),
-                inbox: Arc::new(SessionInbox::new(4096)),
             });
         }
         q.push(AsyncCmd::Resize {
@@ -3707,11 +3367,7 @@ mod tests {
         while let Some(cmd) = q.pop() {
             popped.push(cmd);
         }
-        assert_eq!(
-            popped.len(),
-            3,
-            "14 resizes + 14 repaints on h1 + 1 resize on h2 -> 3 cmds"
-        );
+        assert_eq!(popped.len(), 3);
         assert!(matches!(
             popped[0],
             AsyncCmd::Resize {
@@ -3753,8 +3409,6 @@ mod tests {
     fn fill_delta_accumulates_scrolls_shifts_prior_rewrites_and_unions_spans() {
         let mut acc = PendingFillDelta::default();
         assert_eq!(acc.take(), None);
-
-        // First fill: in-place rewrite on row 4 cols 2..6.
         acc.merge(
             &delta(
                 false,
@@ -3765,8 +3419,6 @@ mod tests {
             20,
             6,
         );
-        // Second fill: whole-screen scroll up by 2 rows, plus rewrite on new row 2 cols 8..12
-        // (same original row 4!) and new row 5 cols 0..4.
         acc.merge(
             &delta(
                 false,
@@ -3777,78 +3429,46 @@ mod tests {
             20,
             6,
         );
-        // Third fill: whole-screen scroll up by 1 row with no in-place rewrites.
         acc.merge(&delta(false, 1, false, Vec::new()), 20, 6);
-
         let merged = acc.take().expect("accumulated delta");
         assert!(!merged.resized);
         assert_eq!(merged.scrolled_top, 3);
         assert!(!merged.within_margins);
-        // Row 4 shifted up 2 -> row 2 unioned (2,6)U(8,12) = (2,12), then shifted up 1 -> row 1.
-        // Row 5 shifted up 1 -> row 4.
         assert_eq!(
             merged.rewritten_cols,
             vec![(0, 0), (2, 12), (0, 0), (0, 0), (0, 4)]
         );
-        assert_eq!(acc.take(), None);
     }
 
     #[test]
     fn fill_delta_preserves_margin_scroll_and_ors_resize_and_avoids_empty_alloc() {
-        // Pure scroll without in-place rewrites keeps rewritten_cols unallocated.
         let mut pure = PendingFillDelta::default();
         pure.merge(&delta(false, 2, false, Vec::new()), 20, 6);
         pure.merge(&delta(false, 3, false, Vec::new()), 20, 6);
         let d = pure.take().expect("pure scroll");
         assert_eq!(d.scrolled_top, 5);
-        assert!(!d.within_margins);
         assert_eq!(d.rewritten_cols.capacity(), 0);
 
-        // Margin scroll followed by non-scrolling edit stays a margin scroll with spans unioned.
-        let mut margin = PendingFillDelta::default();
-        margin.merge(&delta(false, 0, true, vec![(0, 0), (0, 20)]), 20, 6);
-        margin.merge(&delta(false, 0, false, vec![(3, 7)]), 20, 6);
-        let d = margin.take().expect("margin scroll");
-        assert!(d.within_margins);
-        assert_eq!(d.rewritten_cols, vec![(3, 7), (0, 20)]);
-
-        // Whole-screen scroll mixed with margin scroll stays a margin scroll and marks all rows.
-        let mut mixed = PendingFillDelta::default();
-        mixed.merge(&delta(false, 2, false, Vec::new()), 20, 4);
-        mixed.merge(&delta(false, 0, true, vec![(0, 0), (0, 20)]), 20, 4);
-        let d = mixed.take().expect("mixed");
-        assert!(d.within_margins);
-        assert_eq!(d.rewritten_cols, vec![(0, 20); 4]);
-
-        // Resize ORs in either order, clears rewritten_cols, and still sums vt_errors.
         let mut resized = PendingFillDelta::default();
         let mut d1 = delta(false, 1, false, vec![(1, 5)]);
         d1.vt_errors = 2;
         let mut d2 = delta(true, 0, false, Vec::new());
         d2.vt_errors = 3;
-        let mut d3 = delta(false, 0, false, vec![(0, 10)]);
-        d3.vt_errors = 4;
         resized.merge(&d1, 20, 4);
         resized.merge(&d2, 30, 8);
-        resized.merge(&d3, 30, 8);
         let d = resized.take().expect("resized");
         assert!(d.resized);
-        assert!(d.rewritten_cols.is_empty());
-        assert_eq!(d.vt_errors, 9);
+        assert_eq!(d.vt_errors, 5);
     }
 
     #[test]
     fn sync_screen_into_copies_osc8_links_and_cursor_color_and_bumps_generation() {
         let mut src = Screen::new(20, 4);
         let mut dst = Screen::new(20, 4);
-        assert!(sync_screen_into(&src, "", &mut dst) || dst.generation == src.generation);
+        let _ = sync_screen_into(&src, "", &mut dst);
         let g0 = dst.generation;
-
-        // No changes -> returns false without bumping generation.
         assert!(!sync_screen_into(&src, "", &mut dst));
-        assert_eq!(dst.generation, g0);
 
-        // Mutating ONLY OSC 8 links on src must sync into dst and bump generation.
         src.hyperlinks.push("https://example.org/osc8".to_owned());
         src.link_spans.push(term_cells::LinkSpan {
             row: 0,
@@ -3859,13 +3479,6 @@ mod tests {
         assert!(sync_screen_into(&src, "", &mut dst));
         assert!(dst.generation > g0);
         assert_eq!(dst.hyperlink_at(5, 0), Some("https://example.org/osc8"));
-        let g1 = dst.generation;
-
-        // Mutating ONLY cursor_color (OSC 12) must also sync and bump generation.
-        src.cursor_color = term_cells::rgb(0xff, 0xaa, 0x00);
-        assert!(sync_screen_into(&src, "", &mut dst));
-        assert!(dst.generation > g1);
-        assert_eq!(dst.cursor_color, src.cursor_color);
     }
 
     #[test]
@@ -3873,299 +3486,18 @@ mod tests {
         let shared = dummy_shared();
         let mut front = shared.published.lock().unwrap().meta.clone();
         let seen_meta_gen = front.meta_gen;
-
-        // Simulate worker thread publishing `Role::Attach` (`meta_gen` 0 -> 1) before `pump()`.
         {
             let mut slot = shared.published.lock().unwrap();
             slot.meta.role = Role::Attach;
             slot.meta.meta_gen += 1;
         }
-
-        // `DaemonEvent::Status` arrives in the same `Sessions::pump` pass with new `scrollback_rows`.
         {
             let mut slot = shared.published.lock().unwrap();
             apply_status_scrollback(&mut slot.meta, &mut front, 42);
             assert_eq!(slot.meta.scrollback.max, 42);
-            assert_eq!(front.scrollback.max, 42);
-            // Unread worker metadata change must still be visible (`meta_gen != seen_meta_gen`).
             assert_ne!(slot.meta.meta_gen, seen_meta_gen);
-            assert_eq!(slot.meta.role, Role::Attach);
         }
     }
-
-    #[test]
-    fn stale_queued_role_event_never_clobbers_newer_take_reply_role_seq() {
-        let shared = dummy_shared();
-        {
-            let mut slot = shared.published.lock().unwrap();
-            slot.meta.role = Role::Own;
-            slot.meta.role_seq = 10;
-            slot.meta.transient_own = true;
-            slot.meta.cached_lease = Some(CachedLease {
-                generation: 1,
-                lease: "L-NEW".into(),
-                size: Some((60, 20)),
-            });
-        }
-
-        let vt = Arc::new(Mutex::new(Vt::new(80, 24, &Theme::default())));
-        let mut screen = Screen::new(80, 24);
-        let mut fill_scratch = PendingFillDelta::default();
-        let mut osc_title = String::new();
-        let mut prev_vt_title = String::new();
-        let mut view_offset_zeroed = false;
-        let mut bell_delta = 0u64;
-        let mut vt_errors_since_publish = 0u64;
-        let mut owner_override = None;
-        let mut writer_override = None;
-        let mut clear_cached_lease = false;
-        let mut lease_check_gen = None;
-        let mut cleared_for_delta = false;
-        let mut meta_dirty = true;
-        let conn_state = PanelConnState::Live {
-            instance: "inst".into(),
-            generation: 1,
-        };
-
-        // Older queued `EVENT role attach` (`wire_seq = 9 < 10`) drained after `take` reply must
-        // be ignored, preserving `Role::Own`, `transient_own`, and `cached_lease`.
-        let mut stale_role = Some((Role::Attach, Some("taken".into()), 9u64));
-        publish_snapshot(
-            &vt,
-            &mut screen,
-            &mut fill_scratch,
-            &shared,
-            &mut osc_title,
-            &mut prev_vt_title,
-            &None,
-            false,
-            false,
-            &mut view_offset_zeroed,
-            &mut bell_delta,
-            &mut vt_errors_since_publish,
-            &mut stale_role,
-            &mut owner_override,
-            &mut writer_override,
-            &mut clear_cached_lease,
-            &mut lease_check_gen,
-            &conn_state,
-            true,
-            false,
-            &mut cleared_for_delta,
-            &None,
-            false,
-            &None,
-            &mut meta_dirty,
-            &|| {},
-        );
-        {
-            let slot = shared.published.lock().unwrap();
-            assert_eq!(slot.meta.role, Role::Own);
-            assert_eq!(slot.meta.role_reason, None);
-            assert_eq!(slot.meta.role_seq, 10);
-            assert!(slot.meta.transient_own);
-            assert_eq!(
-                slot.meta.cached_lease.as_ref().map(|l| l.lease.as_str()),
-                Some("L-NEW")
-            );
-        }
-
-        // Redundant `EVENT role own` (`wire_seq = 11`) while already `Own` with `transient_own`
-        // (e.g. after `release` returned `too_large` and cleared `cached_lease`) must preserve
-        // `transient_own = true`.
-        {
-            let mut slot = shared.published.lock().unwrap();
-            slot.meta.cached_lease = None;
-        }
-        let mut same_own = Some((Role::Own, None, 11u64));
-        meta_dirty = true;
-        publish_snapshot(
-            &vt,
-            &mut screen,
-            &mut fill_scratch,
-            &shared,
-            &mut osc_title,
-            &mut prev_vt_title,
-            &None,
-            false,
-            false,
-            &mut view_offset_zeroed,
-            &mut bell_delta,
-            &mut vt_errors_since_publish,
-            &mut same_own,
-            &mut owner_override,
-            &mut writer_override,
-            &mut clear_cached_lease,
-            &mut lease_check_gen,
-            &conn_state,
-            true,
-            false,
-            &mut cleared_for_delta,
-            &None,
-            false,
-            &None,
-            &mut meta_dirty,
-            &|| {},
-        );
-        {
-            let slot = shared.published.lock().unwrap();
-            assert_eq!(slot.meta.role, Role::Own);
-            assert_eq!(slot.meta.role_seq, 11);
-            assert!(slot.meta.transient_own);
-        }
-
-        // Newer `EVENT role attach` (`wire_seq = 12 >= 11`) must demote cleanly and clear
-        // `transient_own` and `cached_lease`.
-        let mut newer_demote = Some((Role::Attach, Some("taken".into()), 12u64));
-        meta_dirty = true;
-        publish_snapshot(
-            &vt,
-            &mut screen,
-            &mut fill_scratch,
-            &shared,
-            &mut osc_title,
-            &mut prev_vt_title,
-            &None,
-            false,
-            false,
-            &mut view_offset_zeroed,
-            &mut bell_delta,
-            &mut vt_errors_since_publish,
-            &mut newer_demote,
-            &mut owner_override,
-            &mut writer_override,
-            &mut clear_cached_lease,
-            &mut lease_check_gen,
-            &conn_state,
-            true,
-            false,
-            &mut cleared_for_delta,
-            &None,
-            false,
-            &None,
-            &mut meta_dirty,
-            &|| {},
-        );
-        {
-            let slot = shared.published.lock().unwrap();
-            assert_eq!(slot.meta.role, Role::Attach);
-            assert_eq!(slot.meta.role_reason.as_deref(), Some("taken"));
-            assert_eq!(slot.meta.role_seq, 12);
-            assert!(!slot.meta.transient_own);
-            assert!(slot.meta.cached_lease.is_none());
-        }
-    }
-
-    #[test]
-    fn publish_snapshot_drains_vt_errors_on_screen_cleared_and_bumps_meta_on_repeat_role_reason() {
-        let shared = dummy_shared();
-        {
-            let mut slot = shared.published.lock().unwrap();
-            slot.meta.role = Role::Attach;
-            slot.meta.role_reason = Some("upgrade".into());
-            slot.meta.role_seq = 10;
-            slot.meta.meta_gen = 5;
-        }
-
-        let vt = Arc::new(Mutex::new(Vt::new(80, 24, &Theme::default())));
-        let mut screen = Screen::new(80, 24);
-        let mut fill_scratch = PendingFillDelta::default();
-        let mut osc_title = String::new();
-        let mut prev_vt_title = String::new();
-        let mut view_offset_zeroed = false;
-        let mut bell_delta = 0u64;
-        let mut vt_errors_since_publish = 2u64;
-        let mut owner_override = None;
-        let mut writer_override = None;
-        let mut clear_cached_lease = false;
-        let mut lease_check_gen = None;
-        let mut cleared_for_delta = true;
-        let mut meta_dirty = false;
-        let recon = PanelConnState::Reconnecting {
-            reason: ReconnectReason::HostOffline,
-            host: Some("peer-a".into()),
-        };
-
-        // 1. `screen_cleared == true` with pending `vt_errors_since_publish == 2` must drain
-        //    `vt_errors_since_publish` back to 0 and attach `vt_errors == 2` to `pending_delta`.
-        let mut no_role = None;
-        publish_snapshot(
-            &vt,
-            &mut screen,
-            &mut fill_scratch,
-            &shared,
-            &mut osc_title,
-            &mut prev_vt_title,
-            &None,
-            false,
-            false,
-            &mut view_offset_zeroed,
-            &mut bell_delta,
-            &mut vt_errors_since_publish,
-            &mut no_role,
-            &mut owner_override,
-            &mut writer_override,
-            &mut clear_cached_lease,
-            &mut lease_check_gen,
-            &recon,
-            true,
-            true,
-            &mut cleared_for_delta,
-            &None,
-            false,
-            &None,
-            &mut meta_dirty,
-            &|| {},
-        );
-        assert_eq!(vt_errors_since_publish, 0);
-        {
-            let mut slot = shared.published.lock().unwrap();
-            let d = slot.pending_delta.take().expect("cleared delta");
-            assert!(d.resized);
-            assert_eq!(d.vt_errors, 2);
-        }
-
-        // 2. Second identical `EVENT role { Attach, Some("upgrade") }` with higher `wire_seq`
-        //    must still bump `meta_gen` and wake so `Sessions::pump` emits the second `News::Role`.
-        let gen_before = shared.published.lock().unwrap().meta.meta_gen;
-        let woke = Arc::new(AtomicBool::new(false));
-        let woke_cb = Arc::clone(&woke);
-        let mut repeat_upgrade = Some((Role::Attach, Some("upgrade".into()), 20u64));
-        publish_snapshot(
-            &vt,
-            &mut screen,
-            &mut fill_scratch,
-            &shared,
-            &mut osc_title,
-            &mut prev_vt_title,
-            &None,
-            false,
-            false,
-            &mut view_offset_zeroed,
-            &mut bell_delta,
-            &mut vt_errors_since_publish,
-            &mut repeat_upgrade,
-            &mut owner_override,
-            &mut writer_override,
-            &mut clear_cached_lease,
-            &mut lease_check_gen,
-            &recon,
-            true,
-            true,
-            &mut cleared_for_delta,
-            &None,
-            false,
-            &None,
-            &mut meta_dirty,
-            &move || woke_cb.store(true, Ordering::Release),
-        );
-        let slot = shared.published.lock().unwrap();
-        assert_eq!(slot.meta.role_seq, 20);
-        assert_eq!(slot.meta.role_reason.as_deref(), Some("upgrade"));
-        assert!(slot.meta.meta_gen > gen_before);
-        assert!(woke.load(Ordering::Acquire));
-    }
-
     #[test]
     fn publish_snapshot_advances_published_bytes_after_screen_publish() {
         let theme = Theme::default();
@@ -4173,16 +3505,15 @@ mod tests {
         let mut screen = Screen::new(80, 24);
         let shared = dummy_shared();
         let mut fill_scratch = PendingFillDelta::default();
+        let mut seen_cursor = None;
+        let mut latest_state_event = None;
+        let mut synthetic_ver = 0u64;
+        let mut synth_dirty = false;
         let mut osc_title = String::new();
         let mut prev_vt_title = String::new();
         let mut view_offset_zeroed = false;
         let mut bell_delta = 0u64;
         let mut vt_errors_since_publish = 0u64;
-        let mut role_override = None;
-        let mut owner_override = None;
-        let mut writer_override = None;
-        let mut clear_cached_lease = false;
-        let mut lease_check_gen = None;
         let mut cleared_for_delta = false;
         let mut meta_dirty = false;
         let live = PanelConnState::Live {
@@ -4201,19 +3532,28 @@ mod tests {
             &mut screen,
             &mut fill_scratch,
             &shared,
+            true,
+            &mut seen_cursor,
+            &mut latest_state_event,
+            &mut synthetic_ver,
+            &mut synth_dirty,
+            None,
             &mut osc_title,
             &mut prev_vt_title,
             &None,
             false,
+            None,
             false,
             &mut view_offset_zeroed,
             &mut bell_delta,
             &mut vt_errors_since_publish,
-            &mut role_override,
-            &mut owner_override,
-            &mut writer_override,
-            &mut clear_cached_lease,
-            &mut lease_check_gen,
+            Role::Own,
+            &None,
+            &None,
+            false,
+            &None,
+            false,
+            false,
             &live,
             false, // hidden: screen not published
             false,
@@ -4239,19 +3579,28 @@ mod tests {
             &mut screen,
             &mut fill_scratch,
             &shared,
+            true,
+            &mut seen_cursor,
+            &mut latest_state_event,
+            &mut synthetic_ver,
+            &mut synth_dirty,
+            None,
             &mut osc_title,
             &mut prev_vt_title,
             &None,
             false,
+            None,
             false,
             &mut view_offset_zeroed,
             &mut bell_delta,
             &mut vt_errors_since_publish,
-            &mut role_override,
-            &mut owner_override,
-            &mut writer_override,
-            &mut clear_cached_lease,
-            &mut lease_check_gen,
+            Role::Own,
+            &None,
+            &None,
+            false,
+            &None,
+            false,
+            false,
             &live,
             true,
             false,

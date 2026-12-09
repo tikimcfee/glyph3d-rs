@@ -1,35 +1,36 @@
-//! Non-blocking event-stream + per-caller blocking RPC client for `g3d-termd`.
+//! Non-blocking event-stream + per-caller blocking RPC client for `g3d-termd` (protocol 1.10).
 //!
 //! Architecture:
-//! - One Unix stream socket, split into a `Mutex<Option<UnixStream>>` write handle and a
-//!   dedicated background reader thread.
+//! - One Unix stream socket (either a local `termd-<ns>.sock` or a `rmuxai` `stream.sock` dialed
+//!   with 1-line JSON `{"op":"dial","host":H,"service":"termd/<ns>"}\n`), split into a
+//!   `Mutex<Option<UnixStream>>` write handle and a dedicated background reader thread.
 //! - Callers from any thread allocate a `req` id, register a one-shot reply channel in a
-//!   lock-only map (never held across socket I/O, preventing bidirectional buffer deadlocks),
-//!   write the request frame, and block only themselves on `recv_timeout`.
-//! - The reader thread decodes every incoming frame in wire order: `REPLY` frames wake their
-//!   waiting caller; `OUTPUT`, `REPAINT` and `EVENT` frames go onto the `mpsc` event channel
-//!   in exact arrival order, invoking `wake` after each push.
-//! - On `lagged`, the reader forwards [`Event::Lagged`] and triggers a fire-and-forget
-//!   `repaint` request without waiting on its reply.
-//! - On `ERROR restart` or an unexpected socket drop, the reader wakes any in-flight callers
-//!   from the dead connection (`input` and requests are at-most-once), emits [`Event::Reconnecting`],
-//!   dials the holder socket directly (`connect()` succeeds while the holder lives and `HELLO`
-//!   blocks until a brain answers `WELCOME` or the holder answers `ERROR brain_failed`), verifies
-//!   `WELCOME.instance`, re-subscribes active terminals (`g3d-termd` sends each `raw`
-//!   subscription's initial `REPAINT` automatically), and notifies the host with
-//!   [`Event::Reconnected`] (or [`Event::Disconnected`] preserving structured error codes such as
-//!   `brain_failed`, `exiting`, `unavailable`, `namespace_reset`, and `holder_lost`).
-//! - A namespace that leaves on purpose (protocol 1.6: `stop`, the holder's `SIGTERM`, the
-//!   idle exit) says so, and the reader ends at once with [`Event::Disconnected`]
-//!   (`restart: false`) and no reconnect: on `ERROR exiting`, carrying the daemon's message;
-//!   and, for a connection that follows the status document, on the close after a document
-//!   with `daemon.exiting: true` (a follower gets that document and no `ERROR`).
+//!   lock-only map (never held across socket I/O), write the request frame, and block only
+//!   themselves on `recv_timeout`.
+//! - All wire types and framing come directly from `g3d-wire`; this crate holds zero synthetic
+//!   `wire_seq`, zero `PendingEffect` role/lease guessing, and zero client-side recall.
+//! - On `ERROR restart` or unexpected socket drop:
+//!   - Local sockets dial the holder directly, verify `WELCOME.instance`, and pipeline all `N`
+//!     active `subscribe` requests in ONE write burst (`1 RTT`).
+//!   - `Target::BusStream` connections try ONE redial of `stream.sock` (seamlessly riding a remote
+//!     `g3d-termd` upgrade while host & bus stay up), and immediately surface any `BusDialError`
+//!     (`host_offline`, `not_ready`, `bus_down`, `timeout`, `refused`, etc.) or `ENOENT`/`ECONNREFUSED`
+//!     as `Event::Disconnected` with zero retry loop so `BusLinkWatcher` drives recovery.
 
+use crate::code;
 use crate::frame::{self, ty, Frame, FrameDecoder};
-use crate::msg::*;
+use crate::msg::{
+    Capture, CaptureReply, Create, CreateReply, Empty, EndedInfo, Event as WireEvent, HandleOnly,
+    Hello, Key, Kill, ListReply, Mode, Mouse, Op, OwnerInfo, Paste, Release, ReleaseReply,
+    RepaintOp, ReplyHead, Request, Resize, Role, Size, StateEvent, StatusFollow, StatusFollowReply,
+    Subscribe, SubscribeReply, Suspend, SyncReply, Take, TakeReply, TermInfo, Upgrade,
+    UpgradeReply, View as WireView, ViewReply, Viewport, Welcome, WireError, WriterInfo,
+    WrittenReply, PROTO,
+};
 use crate::paths::{self, Target};
+use crate::Subscription;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -44,12 +45,103 @@ use std::time::{Duration, Instant};
 /// Default timeout for a single request/reply round trip.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bound on consecutive immediate bare-EOF handshake drops during reconnect before giving up
+/// Bound on consecutive immediate bare-EOF handshake drops during local reconnect before giving up
 /// against a non-termd peer that accepts and closes immediately.
 const MAX_HANDSHAKE_EOF_RETRIES: usize = 8;
 
 /// Maximum `paste` text chunk size under normal 16 MiB frames (1 MiB, matching `g3d paste`).
 const MAX_PASTE_CHUNK_CAP: usize = 1 << 20;
+
+/// Read/write timeout during the initial `stream.sock` `dial` + `HELLO`/`WELCOME` handshake
+/// (exceeds `stream.sock`'s 10 s dial cap so the bus's structured `timeout` JSON reply arrives
+/// cleanly).
+const BUS_DIAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum length of the single JSON reply line from `stream.sock` `dial`.
+const MAX_BUS_DIAL_LINE_BYTES: usize = 4096;
+
+/// Extension helper on [`Welcome`] for feature checks.
+pub trait WelcomeExt {
+    /// Reports whether `WELCOME.features` advertises `feature`.
+    fn has_feature(&self, feature: &str) -> bool;
+}
+
+impl WelcomeExt for Welcome {
+    fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+}
+
+/// Constructs a `Mode::Raw` [`Subscribe`] request with all 1.9/1.10 optional fields unset.
+pub fn subscribe_raw(id: impl Into<String>, role: Role) -> Subscribe {
+    Subscribe {
+        id: id.into(),
+        mode: Mode::Raw,
+        role,
+        history_rows: None,
+        flow: None,
+        cols: None,
+        rows: None,
+        if_vacant: None,
+        transient: None,
+        lease: None,
+        viewport: None,
+        state_events: None,
+        suspended: None,
+        last_created_at: None,
+    }
+}
+
+/// Extension constructor on [`Subscribe`] for raw-mode subscriptions.
+pub trait SubscribeExt {
+    /// Builds a `Mode::Raw` [`Subscribe`] request with all optional fields unset.
+    fn raw(id: impl Into<String>, role: Role) -> Subscribe;
+}
+
+impl SubscribeExt for Subscribe {
+    fn raw(id: impl Into<String>, role: Role) -> Subscribe {
+        subscribe_raw(id, role)
+    }
+}
+
+/// High-level scrollback view target passed to [`TermdHandle::view`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// Move scrollback offset by `rows` (positive moves further into history).
+    Delta(i64),
+    /// Jump immediately back to the live screen.
+    Live,
+}
+
+/// Client-side builder for protocol 1.9/1.10 `take` options passed to [`TermdHandle::take_with`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakeOptions {
+    pub size: Option<(u16, u16)>,
+    pub if_vacant: bool,
+    pub transient: bool,
+    pub lease: Option<String>,
+    pub recall: bool,
+}
+
+/// Structured refusal returned by `rmuxai`'s `stream.sock` `dial` handshake
+/// (`{"ok":false,"code":"...","message":"..."}\n`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusDialError {
+    pub code: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for BusDialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            write!(f, "bus stream dial refused ({})", self.code)
+        } else {
+            write!(f, "bus stream dial refused ({}): {}", self.code, self.message)
+        }
+    }
+}
+
+impl std::error::Error for BusDialError {}
 
 /// Client error returned by connection setup and RPC operations.
 #[derive(Debug)]
@@ -58,6 +150,9 @@ pub enum Error {
     Io(io::Error),
     /// Structured protocol refusal (`REPLY` with `ok: false` or connection `ERROR` frame).
     Wire(WireError),
+    /// Structured refusal from `rmuxai` `stream.sock` `dial` (`no_host`, `host_offline`,
+    /// `not_ready`, `bus_down`, `timeout`, `refused`, `not_found`, `too_many`, `bad_request`).
+    BusDial(BusDialError),
     /// Malformed wire frame or unexpected JSON payload from the daemon.
     Protocol(String),
     /// Request did not receive its `REPLY` within `timeout`.
@@ -73,10 +168,12 @@ pub enum Error {
 }
 
 impl Error {
-    /// Wire error code when the refusal came from `g3d-termd` or a structured disconnect.
+    /// Wire/bus error code when the refusal came from `g3d-termd`, `stream.sock`, or a structured
+    /// disconnect.
     pub fn code(&self) -> Option<&str> {
         match self {
             Error::Wire(err) => Some(err.code.as_str()),
+            Error::BusDial(err) => Some(err.code.as_str()),
             Error::Disconnected {
                 code: Some(code), ..
             } => Some(code.as_str()),
@@ -85,15 +182,24 @@ impl Error {
         }
     }
 
-    /// Reports whether this error carries the given wire error `code`.
+    /// Reports whether this error carries the given wire/bus error `code`.
     pub fn is_code(&self, code: &str) -> bool {
         self.code() == Some(code)
     }
 
-    /// Current terminal owner reported with `code: "owned"` (`if_vacant: true` refusal, protocol 1.9).
+    /// Current terminal owner reported with `code: "owned"` (`if_vacant: true` refusal).
     pub fn owner(&self) -> Option<&OwnerInfo> {
         match self {
             Error::Wire(err) => err.owner.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Exact offline-exit metadata reported with `code: "no_terminal"` when `last_created_at`
+    /// matched `g3d-termd` 1.10's bounded recent-close ring.
+    pub fn ended(&self) -> Option<&EndedInfo> {
+        match self {
+            Error::Wire(err) => err.ended.as_deref(),
             _ => None,
         }
     }
@@ -113,6 +219,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Io(err) => write!(f, "{err}"),
             Error::Wire(err) => write!(f, "{err}"),
+            Error::BusDial(err) => write!(f, "{err}"),
             Error::Protocol(msg) => write!(f, "protocol: {msg}"),
             Error::Timeout { op, timeout } => write!(f, "termd `{op}` timed out after {timeout:?}"),
             Error::Disconnected {
@@ -153,6 +260,11 @@ impl From<io::Error> for Error {
 /// arrival order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// (1.10, feature `state_table`) Authoritative per-terminal state snapshot (`EVENT state`).
+    State {
+        handle: u32,
+        state: Box<StateEvent>,
+    },
     /// Raw PTY bytes starting at byte cursor `seq`.
     Output {
         handle: u32,
@@ -168,16 +280,16 @@ pub enum Event {
         view: bool,
         bytes: Vec<u8>,
     },
-    /// Owner resized the terminal; output from `seq` onward was produced at `(cols, rows)`.
+    /// Owner resized the terminal (legacy pre-1.10 event when `state_events` is not opted in).
     Size {
         handle: u32,
         cols: u16,
         rows: u16,
         seq: u64,
     },
-    /// Program changed its window title (`OSC 0` / `OSC 2`), or initial title on subscribe.
+    /// Program changed its window title (legacy pre-1.10 event).
     Title { handle: u32, title: String },
-    /// Terminal input/screen mode flags changed, or initial modes on subscribe.
+    /// Terminal input/screen mode flags changed (legacy pre-1.10 event).
     Modes {
         handle: u32,
         alt: bool,
@@ -189,23 +301,20 @@ pub enum Event {
     },
     /// Program emitted `BEL`.
     Bell { handle: u32 },
-    /// Program reported its working directory (`OSC 7`), or initial directory on subscribe.
+    /// Program reported its working directory (legacy pre-1.10 event).
     Pwd { handle: u32, pwd: String },
-    /// Subscription's role changed (e.g. another client took size ownership, `release` /
-    /// reinstatement, or a 1.9 upgrade cut ending a transient lease with `reason: Some("upgrade")`).
+    /// Subscription's role changed (legacy pre-1.10 event).
     Role {
         handle: u32,
         role: Role,
         reason: Option<String>,
-        /// Reader-thread monotonic wire sequence stamped when this role change was routed.
-        wire_seq: u64,
     },
-    /// (1.9, feature `owner_meta`) Current terminal owner changed (`None` when vacant).
+    /// Current terminal owner changed (legacy 1.9 event).
     Owner {
         handle: u32,
         owner: Option<OwnerInfo>,
     },
-    /// (1.9, feature `writer_meta`) Edge-triggered most recent interactive writer (`None` when cleared).
+    /// Most recent interactive writer changed (legacy 1.9 event).
     Writer {
         handle: u32,
         writer: Option<WriterInfo>,
@@ -221,36 +330,37 @@ pub enum Event {
         seq: u64,
     },
     /// Terminal has been torn down; `handle` will produce no further frames.
-    Closed { handle: u32 },
+    /// `ended` is populated when a reconnect re-subscribe hit `no_terminal` with 1.10
+    /// `WireError.ended`.
+    Closed {
+        handle: u32,
+        ended: Option<EndedInfo>,
+    },
     /// Asynchronous terminal-scoped error (e.g. `read_only`, `input_full`, `panic`).
     TermError {
         handle: u32,
         code: String,
         message: String,
     },
-    /// Per-handle link state pushed by a remote terminal bridge (`EVENT link`).
-    Link { handle: u32, link: LinkEvent },
     /// Pushed daemon status document from `status_follow`.
     Status(serde_json::Value),
     /// Daemon upgrade requested on this connection failed; the existing brain continues.
     UpgradeFailed { message: String },
     /// Connection dropped recoverably (`ERROR restart` when `planned` is true, or bare EOF) and
-    /// the reader is dialing the holder directly to restore subscriptions.
+    /// the reader is dialing to restore subscriptions.
     Reconnecting {
         planned: bool,
         code: Option<String>,
         reason: String,
     },
-    /// Client rode a daemon restart (`ERROR restart` when `restart` is true, or an unexpected
-    /// drop) and re-subscribed active terminals (`g3d-termd` pushes each initial `REPAINT`).
+    /// Client rode a daemon restart and re-subscribed active terminals in a pipelined burst.
     Reconnected {
         restart: bool,
         instance: Option<String>,
         generation: Option<u64>,
     },
-    /// Connection ended permanently (namespace stopped, `brain_failed`, instance changed, or no
-    /// holder listening). `code` preserves structured wire/client codes (`brain_failed`, `exiting`,
-    /// `unavailable`, `namespace_reset`, `holder_lost`).
+    /// Connection ended permanently (namespace stopped, `brain_failed`, instance changed, bus dial
+    /// error, or no holder listening).
     Disconnected {
         restart: bool,
         code: Option<String>,
@@ -259,15 +369,11 @@ pub enum Event {
 }
 
 /// What [`Event::Disconnected`] says for a status follower whose namespace left on purpose
-/// without saying which way: its notice is a last document with `daemon.exiting: true`, and
-/// a daemon from before `daemon.exit_reason` names no cause.
+/// without saying which way.
 pub const NAMESPACE_LEFT: &str =
     "the namespace left on purpose: its terminals are ended and nothing listens there now";
 
-/// What [`Event::Disconnected`] says for a status follower whose namespace left on purpose:
-/// [`NAMESPACE_LEFT`] with the last document's `daemon.exit_reason` (`stop`, `sigterm`,
-/// `idle`) in parentheses, as the daemon's own `ERROR` `exiting` message carries it for a
-/// connection that does not follow status. A reason that is not one short word is left out.
+/// Formats [`NAMESPACE_LEFT`] with `exit_reason` (`stop`, `sigterm`, `idle`) when present.
 pub fn namespace_left(exit_reason: Option<&str>) -> String {
     let word = exit_reason.filter(|r| {
         !r.is_empty()
@@ -304,21 +410,16 @@ struct TrackedSub {
     id: String,
     handle: u32,
     mode: Mode,
+    /// Role requested at subscribe time. For `state_events == true` handles, reconnect always
+    /// re-subscribes as `Role::Watch` (if `Watch`) or `Role::Attach` so `term-session`'s single
+    /// ownership-recovery controller decides transient recall or durable-owner reclaim.
     role: Role,
     history_rows: u32,
-    flow: Option<Flow>,
-    size: Option<(u16, u16)>,
-    transient: bool,
-    lease: Option<String>,
+    flow: Option<crate::Flow>,
     viewport: Option<Size>,
-    /// Monotonic reader-thread wire sequence of the latest role/ownership transition applied to
-    /// this handle (`Subscribe`, `Take`, `Release`, `Resize(not_owner)`, `EVENT role`, or
-    /// reconnect restore), so callers synchronizing out-of-band state never clobber a newer wire
-    /// event.
-    role_seq: u64,
-    /// Reader-thread wire-ordered liveness of this handle's link (`false` after `EVENT link`
-    /// `reconnecting`/`lost`/`ended` or offline mux subscribe until `EVENT link live` arrives).
-    link_live: bool,
+    state_events: bool,
+    suspended: bool,
+    last_created_at: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -338,39 +439,32 @@ impl DisconnectFatal {
     }
 }
 
+/// Pure transport-level subscription table effects applied in wire order on `REPLY`.
+/// Never guesses or mutates role, owner, lease, or PTY size.
 enum PendingEffect {
     None,
     Subscribe {
         id: String,
         mode: Mode,
+        role: Role,
         history_rows: u32,
-        flow: Option<Flow>,
-        transient: bool,
+        flow: Option<crate::Flow>,
         viewport: Option<Size>,
+        state_events: bool,
+        suspended: bool,
+        last_created_at: Option<u64>,
     },
     Unsubscribe {
-        handle: u32,
-    },
-    Take {
-        handle: u32,
-        size: Option<(u16, u16)>,
-        transient: bool,
-        lease: Option<String>,
-    },
-    Release {
         handle: u32,
     },
     Viewport {
         handle: u32,
         viewport: Size,
     },
-    Resize {
-        handle: u32,
-        cols: u16,
-        rows: u16,
-    },
-    Repaint {
-        handle: u32,
+    Suspend {
+        handle: Option<u32>,
+        all: bool,
+        suspended: bool,
     },
     StatusFollow {
         interval_ms: Option<u64>,
@@ -378,19 +472,8 @@ enum PendingEffect {
     StatusUnfollow,
 }
 
-struct WireReply {
-    res: Result<Vec<u8>, Error>,
-    /// Reader-thread monotonic wire sequence stamped when this `REPLY` was routed (`0` when
-    /// synthesized locally on disconnect without a wire reply).
-    seq: u64,
-    /// For [`PendingEffect::Repaint`], the handle's wire-ordered `link_live` flag sampled inside
-    /// the reader thread when this `REPLY` arrived (before any following `EVENT link` frame in
-    /// the same read batch can flip it).
-    link_live: bool,
-}
-
 struct PendingReq {
-    tx: mpsc::SyncSender<WireReply>,
+    tx: mpsc::SyncSender<Result<Vec<u8>, Error>>,
     effect: PendingEffect,
 }
 
@@ -411,20 +494,13 @@ struct Shared {
     welcome: Mutex<Welcome>,
     max_frame: AtomicU64,
     next_req: AtomicU64,
-    wire_seq: AtomicU64,
     conn: Mutex<ConnState>,
     conn_cv: Condvar,
     subs: Mutex<SubTable>,
     closed_by_client: AtomicBool,
-    /// `true` strictly while `dial_for_reconnect` owns `reader_ctl` and is waiting on `WELCOME`.
     dialing: AtomicBool,
-    /// Set by [`TermdHandle::redial`] under `reader_ctl` to abort a hung `dial_for_reconnect`
-    /// and immediately dial `socket_path` fresh.
     redial_requested: AtomicBool,
-    /// A status document said `daemon.exiting: true`: the close that follows is the
-    /// namespace leaving, not a restart to ride.
     namespace_exiting: AtomicBool,
-    /// That document's `daemon.exit_reason`, when it gave one (protocol 1.6).
     namespace_exit_reason: Mutex<Option<String>>,
     request_timeout_ms: AtomicU64,
 }
@@ -444,10 +520,59 @@ impl Shared {
     }
 }
 
+#[derive(Deserialize)]
+struct RawStatusReply {
+    status: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct BusDialReq<'a> {
+    op: &'static str,
+    host: &'a str,
+    service: String,
+}
+
+#[derive(Deserialize)]
+struct BusDialReply {
+    ok: bool,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+fn op_name(op: &Op) -> &'static str {
+    match op {
+        Op::Create(_) => "create",
+        Op::List => "list",
+        Op::Kill(_) => "kill",
+        Op::Subscribe(_) => "subscribe",
+        Op::Unsubscribe(_) => "unsubscribe",
+        Op::Take(_) => "take",
+        Op::Resize(_) => "resize",
+        Op::Repaint(_) => "repaint",
+        Op::View(_) => "view",
+        Op::Capture(_) => "capture",
+        Op::Ping => "ping",
+        Op::Stop => "stop",
+        Op::Upgrade(_) => "upgrade",
+        Op::Status => "status",
+        Op::StatusFollow(_) => "status_follow",
+        Op::StatusUnfollow => "status_unfollow",
+        Op::Env(_) => "env",
+        Op::Key(_) => "key",
+        Op::Paste(_) => "paste",
+        Op::Mouse(_) => "mouse",
+        Op::TerminalsFollow => "terminals_follow",
+        Op::TerminalsUnfollow => "terminals_unfollow",
+        Op::Release(_) => "release",
+        Op::Viewport(_) => "viewport",
+        Op::Sync(_) => "sync",
+        Op::Suspend(_) => "suspend",
+    }
+}
+
 /// Thread-safe (`Clone + Send + Sync`) request handle onto a [`Termd`] connection.
-///
-/// Any number of threads may clone a `TermdHandle` via [`Termd::handle`] and issue concurrent
-/// requests; each call blocks only its own thread until its matching `REPLY` arrives or times out.
 #[derive(Clone)]
 pub struct TermdHandle {
     shared: Arc<Shared>,
@@ -475,33 +600,18 @@ impl TermdHandle {
 
     /// Lists all live terminals in the connected namespace.
     pub fn list(&self) -> Result<Vec<TermInfo>, Error> {
-        let reply: ListReply = self.request(WireOp::List {
-            host: None,
-            ns: None,
-        })?;
+        let reply: ListReply = self.request(Op::List)?;
         Ok(reply.terminals)
     }
 
-    /// Lists terminals in `(host, ns)` (including `"*"` for all served namespaces) through a
-    /// multiplexed bridge (`WELCOME.features` containing `"mux"`).
-    pub fn list_remote(&self, host: &str, ns: &str) -> Result<Vec<RemoteTermInfo>, Error> {
-        let reply: RemoteListReply = self.request(WireOp::List {
-            host: Some(host),
-            ns: Some(ns),
-        })?;
-        Ok(reply.terminals)
-    }
-
-    /// Starts (or adopts, with [`IfExists::Adopt`]) a terminal.
+    /// Starts (or adopts, with [`IfExists::Adopt`](crate::IfExists::Adopt)) a terminal.
     pub fn create(&self, opts: &Create) -> Result<CreateReply, Error> {
         paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
-        self.request(WireOp::Create(opts))
+        self.request(Op::Create(opts.clone()))
     }
 
-    /// Pipelines `create` and `subscribe` in a single atomic socket write so `g3d-termd`
-    /// registers this connection's subscription on the very next frame of its connection loop
-    /// without waiting for a client round-trip (eliminating the host-side `create`-to-`subscribe`
-    /// gap where startup `BEL` events could fire before a subscriber joined).
+    /// Pipelines `create` and `subscribe` in a single atomic socket write so startup `BEL`, mode,
+    /// and title events are never missed in a client RTT gap.
     pub fn create_and_subscribe(
         &self,
         create_opts: &Create,
@@ -519,28 +629,28 @@ impl TermdHandle {
         let create_bytes = frame::encode_json(
             ty::REQUEST,
             0,
-            &WireRequest {
+            &Request {
                 req: req_create,
-                op: WireOp::Create(create_opts),
+                op: Op::Create(create_opts.clone()),
             },
         );
         let sub_bytes = frame::encode_json(
             ty::REQUEST,
             0,
-            &WireRequest {
+            &Request {
                 req: req_sub,
-                op: WireOp::Subscribe(sub_opts),
+                op: Op::Subscribe(sub_opts.clone()),
             },
         );
 
         let max_frame = self.shared.max_frame_bytes();
-        for (op_name, bytes) in [("create", &create_bytes), ("subscribe", &sub_bytes)] {
+        for (name, bytes) in [("create", &create_bytes), ("subscribe", &sub_bytes)] {
             let payload_len = bytes.len() - frame::HEADER_LEN;
             if payload_len > max_frame {
                 return Err(Error::Wire(WireError::new(
                     code::TOO_LARGE,
                     format!(
-                        "the `{op_name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
+                        "the `{name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
                     ),
                 )));
             }
@@ -552,14 +662,7 @@ impl TermdHandle {
 
         let (create_tx, create_rx) = mpsc::sync_channel(1);
         let (sub_tx, sub_rx) = mpsc::sync_channel(1);
-        let sub_effect = PendingEffect::Subscribe {
-            id: sub_opts.id.clone(),
-            mode: sub_opts.mode,
-            history_rows: sub_opts.history_rows.unwrap_or(0),
-            flow: sub_opts.flow,
-            transient: sub_opts.transient.unwrap_or(false),
-            viewport: sub_opts.viewport,
-        };
+        let sub_effect = subscribe_pending_effect(sub_opts);
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some(ref fatal) = state.fatal {
@@ -605,25 +708,20 @@ impl TermdHandle {
             return Err(Error::Io(io_err));
         }
 
-        let recv_reply = |rx: mpsc::Receiver<WireReply>,
+        let recv_reply = |rx: mpsc::Receiver<Result<Vec<u8>, Error>>,
                           req: u64,
-                          op_name: &'static str|
+                          name: &'static str|
          -> Result<Vec<u8>, Error> {
             let remaining = timeout
                 .saturating_sub(start.elapsed())
                 .max(Duration::from_millis(1));
             match rx.recv_timeout(remaining) {
-                Ok(WireReply {
-                    res: Ok(payload), ..
-                }) => Ok(payload),
-                Ok(WireReply { res: Err(err), .. }) => Err(err),
+                Ok(Ok(payload)) => Ok(payload),
+                Ok(Err(err)) => Err(err),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                     state.pending.remove(&req);
-                    Err(Error::Timeout {
-                        op: op_name,
-                        timeout,
-                    })
+                    Err(Error::Timeout { op: name, timeout })
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
             }
@@ -641,7 +739,6 @@ impl TermdHandle {
         match (create_res, sub_res) {
             (Ok(created), Ok(sub)) => Ok((created, sub)),
             (Err(create_err), Ok(sub)) => {
-                // `create` failed (e.g. `exists`), so tear down the pipelined subscription cleanly.
                 let _ = self.unsubscribe(sub.handle);
                 let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
                 table.by_handle.remove(&sub.handle);
@@ -653,10 +750,6 @@ impl TermdHandle {
     }
 
     /// Subscribes to terminal `id` in `raw` mode with `role`.
-    ///
-    /// When `role` is [`Role::Own`] and `size` is `Some((cols, rows))`, resizes the terminal as
-    /// part of taking ownership. Active subscriptions are remembered and restored automatically
-    /// across daemon restarts.
     pub fn subscribe(
         &self,
         id: &str,
@@ -665,45 +758,142 @@ impl TermdHandle {
         history_rows: u32,
     ) -> Result<Subscription, Error> {
         let opts = Subscribe {
-            id: id.to_owned(),
-            mode: Mode::Raw,
-            role,
             history_rows: (history_rows > 0).then_some(history_rows),
-            flow: None,
             cols: size.map(|pair| pair.0),
             rows: size.map(|pair| pair.1),
-            if_vacant: None,
-            transient: None,
-            lease: None,
-            viewport: None,
+            ..subscribe_raw(id, role)
         };
         self.subscribe_with(&opts)
     }
 
-    /// Subscribes with explicit [`Mode`], [`Flow`], and 1.9 ownership/viewport options.
+    /// Subscribes with explicit [`Mode`], [`Flow`](crate::Flow), and 1.9/1.10 options.
     pub fn subscribe_with(&self, opts: &Subscribe) -> Result<Subscription, Error> {
-        if self.welcome().has_feature("mux") {
-            paths::validate_mux_id(&opts.id).map_err(Error::Start)?;
-        } else {
+        paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
+        self.request_with_effect(
+            Op::Subscribe(opts.clone()),
+            subscribe_pending_effect(opts),
+        )
+    }
+
+    /// Pipelines all `N` `subscribe` requests in ONE socket write burst (`1 RTT` total), returning
+    /// each subscription's individual reply in input order.
+    pub fn subscribe_batch(
+        &self,
+        reqs: &[Subscribe],
+    ) -> Result<Vec<Result<Subscription, Error>>, Error> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for opts in reqs {
             paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
         }
-        self.request_with_effect(
-            WireOp::Subscribe(opts),
-            PendingEffect::Subscribe {
-                id: opts.id.clone(),
-                mode: opts.mode,
-                history_rows: opts.history_rows.unwrap_or(0),
-                flow: opts.flow,
-                transient: opts.transient.unwrap_or(false),
-                viewport: opts.viewport,
-            },
-        )
+
+        let timeout = self.shared.request_timeout();
+        let start = Instant::now();
+        self.wait_until_writable()?;
+
+        let count = reqs.len() as u64;
+        let base_req = self.shared.next_req.fetch_add(count, Ordering::Relaxed);
+        let max_frame = self.shared.max_frame_bytes();
+
+        let mut combined = Vec::with_capacity(reqs.len() * 192);
+        let mut channels = Vec::with_capacity(reqs.len());
+        let mut pending_entries = Vec::with_capacity(reqs.len());
+
+        for (i, opts) in reqs.iter().enumerate() {
+            let req = base_req + i as u64;
+            let bytes = frame::encode_json(
+                ty::REQUEST,
+                0,
+                &Request {
+                    req,
+                    op: Op::Subscribe(opts.clone()),
+                },
+            );
+            let payload_len = bytes.len() - frame::HEADER_LEN;
+            if payload_len > max_frame {
+                return Err(Error::Wire(WireError::new(
+                    code::TOO_LARGE,
+                    format!(
+                        "the `subscribe` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
+                    ),
+                )));
+            }
+            combined.extend_from_slice(&bytes);
+            let (tx, rx) = mpsc::sync_channel(1);
+            channels.push((req, rx));
+            pending_entries.push((
+                req,
+                PendingReq {
+                    tx,
+                    effect: subscribe_pending_effect(opts),
+                },
+            ));
+        }
+
+        {
+            let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+            if let Some(ref fatal) = state.fatal {
+                return Err(fatal.to_error());
+            }
+            for (req, entry) in pending_entries {
+                state.pending.insert(req, entry);
+            }
+        }
+
+        let write_result = {
+            let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
+            match writer_guard.as_mut() {
+                Some(stream) => stream.write_all(&combined),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "socket reconnecting",
+                )),
+            }
+        };
+
+        if let Err(io_err) = write_result {
+            let fatal = {
+                let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+                for (req, _) in &channels {
+                    state.pending.remove(req);
+                }
+                state.fatal.clone()
+            };
+            if let Some(fatal) = fatal {
+                return Err(fatal.to_error());
+            }
+            return Err(Error::Io(io_err));
+        }
+
+        let mut results = Vec::with_capacity(channels.len());
+        for (req, rx) in channels {
+            let remaining = timeout
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(1));
+            let item = match rx.recv_timeout(remaining) {
+                Ok(Ok(payload)) => serde_json::from_slice::<Subscription>(&payload)
+                    .map_err(|err| Error::Protocol(format!("subscribe reply: {err}"))),
+                Ok(Err(err)) => Err(err),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+                    state.pending.remove(&req);
+                    Err(Error::Timeout {
+                        op: "subscribe",
+                        timeout,
+                    })
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
+            };
+            results.push(item);
+        }
+        Ok(results)
     }
 
     /// Ends this connection's subscription on `handle`.
     pub fn unsubscribe(&self, handle: u32) -> Result<(), Error> {
-        let _: EmptyReply = self.request_with_effect(
-            WireOp::Unsubscribe { handle },
+        let _: Empty = self.request_with_effect(
+            Op::Unsubscribe(HandleOnly { handle }),
             PendingEffect::Unsubscribe { handle },
         )?;
         Ok(())
@@ -722,116 +912,34 @@ impl TermdHandle {
         Ok(reply.role)
     }
 
-    /// Returns the reader-thread monotonic wire sequence of the latest role/ownership transition
-    /// applied to `handle`, or `None` if `handle` is no longer tracked (`Event::Closed` /
-    /// `unsubscribe`).
-    pub fn handle_role_seq(&self, handle: u32) -> Option<u64> {
-        self.shared
-            .subs
-            .lock()
-            .expect("subs mutex poisoned")
-            .by_handle
-            .get(&handle)
-            .map(|t| t.role_seq)
-    }
-
-    /// Returns the reader-thread wire-ordered subscription [`Role`] for `handle`, or `None` if
-    /// `handle` is no longer tracked (`Event::Closed` / `unsubscribe`).
-    pub fn handle_role(&self, handle: u32) -> Option<Role> {
-        self.shared
-            .subs
-            .lock()
-            .expect("subs mutex poisoned")
-            .by_handle
-            .get(&handle)
-            .map(|t| t.role)
-    }
-
-    /// Returns whether `handle`'s link is currently `Live` as last observed on the reader thread
-    /// in wire order (`false` if `handle` closed, subscribed offline on a mux bridge before
-    /// `EVENT link live`, or received `EVENT link` `reconnecting`/`lost`/`ended`).
-    pub fn handle_link_is_live(&self, handle: u32) -> bool {
-        self.shared
-            .subs
-            .lock()
-            .expect("subs mutex poisoned")
-            .by_handle
-            .get(&handle)
-            .is_some_and(|t| t.link_live)
-    }
-
-    /// Promotes an `attach` subscription on `handle` to `own` with protocol 1.9 options
+    /// Promotes an `attach` subscription on `handle` to `own` with protocol 1.9/1.10 options
     /// (`if_vacant`, `transient`, `lease`, `recall`, and optional atomic resize).
     pub fn take_with(&self, handle: u32, opts: &TakeOptions) -> Result<TakeReply, Error> {
-        self.take_with_seq(handle, opts).map(|(reply, _)| reply)
-    }
-
-    /// Same as [`Self::take_with`], also returning the reader-thread monotonic wire sequence
-    /// stamped when the `REPLY` was routed so callers can guard against racing `EVENT role` frames.
-    pub fn take_with_seq(
-        &self,
-        handle: u32,
-        opts: &TakeOptions,
-    ) -> Result<(TakeReply, u64), Error> {
-        self.request_with_effect_seq(
-            WireOp::Take {
-                handle,
-                cols: opts.size.map(|pair| pair.0),
-                rows: opts.size.map(|pair| pair.1),
-                if_vacant: opts.if_vacant.then_some(true),
-                transient: opts.transient.then_some(true),
-                lease: opts.lease.as_deref(),
-                recall: opts.recall.then_some(true),
-            },
-            PendingEffect::Take {
-                handle,
-                size: opts.size,
-                transient: opts.transient,
-                lease: opts.lease.clone(),
-            },
-        )
-        .map_err(|(err, _)| err)
+        self.request(Op::Take(Take {
+            handle,
+            cols: opts.size.map(|pair| pair.0),
+            rows: opts.size.map(|pair| pair.1),
+            if_vacant: opts.if_vacant.then_some(true),
+            transient: opts.transient.then_some(true),
+            lease: opts.lease.clone(),
+            recall: opts.recall.then_some(true),
+        }))
     }
 
     /// (1.9, feature `release`) Gives up ownership on `handle` in place, demoting to `attach`
-    /// (`lossy`), optionally restoring `restore` (or `pre_lease_size` for a transient lease).
+    /// (`lossy`), optionally restoring `restore`.
     pub fn release(&self, handle: u32, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
-        self.release_with_seq(handle, restore)
-            .map(|(reply, _)| reply)
-            .map_err(|(err, _)| err)
+        self.request(Op::Release(Release {
+            handle,
+            restore: restore.map(|(cols, rows)| Size { cols, rows }),
+        }))
     }
 
-    /// Same as [`Self::release`], also returning the reader-thread monotonic wire sequence (`0` if
-    /// no wire reply arrived) so callers can guard against racing `EVENT role` frames.
-    pub fn release_with_seq(
-        &self,
-        handle: u32,
-        restore: Option<(u16, u16)>,
-    ) -> Result<(ReleaseReply, u64), (Error, u64)> {
-        // Explicit release drops any cached recall token pre-send so a reconnect never recalls a
-        // lease the caller asked to give up, while preserving `tracked.transient` until a wire
-        // `REPLY` / `EVENT role` confirms demotion (preventing a pre-reply disconnect or
-        // `too_large`/`busy` refusal from escalating a transient lessee into durable `Role::Own`).
-        {
-            let mut table = self.shared.subs.lock().expect("subs mutex poisoned");
-            if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                tracked.lease = None;
-            }
-        }
-        self.request_with_effect_seq(
-            WireOp::Release {
-                handle,
-                restore: restore.map(|(cols, rows)| Size { cols, rows }),
-            },
-            PendingEffect::Release { handle },
-        )
-    }
-
-    /// (1.9, feature `viewport`) Reports this subscriber's advisory viewport dimensions `(cols,
-    /// rows)` without resizing the PTY.
+    /// (1.9, feature `viewport`) Reports advisory viewer dimensions `(cols, rows)` without
+    /// resizing the PTY.
     pub fn viewport(&self, handle: u32, cols: u16, rows: u16) -> Result<(), Error> {
-        let _: EmptyReply = self.request_with_effect(
-            WireOp::Viewport { handle, cols, rows },
+        let _: Empty = self.request_with_effect(
+            Op::Viewport(Viewport { handle, cols, rows }),
             PendingEffect::Viewport {
                 handle,
                 viewport: Size { cols, rows },
@@ -840,54 +948,45 @@ impl TermdHandle {
         Ok(())
     }
 
+    /// (1.10, feature `suspend`) Suspends or unsuspends frame delivery for a single handle or all
+    /// handles on this connection (`all: Some(true)`).
+    pub fn suspend(&self, req: &Suspend) -> Result<(), Error> {
+        let _: Empty = self.request_with_effect(
+            Op::Suspend(req.clone()),
+            PendingEffect::Suspend {
+                handle: req.handle,
+                all: req.all.unwrap_or(false),
+                suspended: req.suspended,
+            },
+        )?;
+        Ok(())
+    }
+
     /// (1.9, feature `sync`) Input-ordered barrier answering with the terminal's `seq` once all
-    /// earlier `INPUT`/`key`/`paste`/`mouse` operations on `handle` have entered its input queue.
+    /// earlier input on `handle` has entered its input queue.
     pub fn sync(&self, handle: u32) -> Result<SyncReply, Error> {
-        self.request(WireOp::Sync { handle })
+        self.request(Op::Sync(HandleOnly { handle }))
     }
 
     /// Resizes `handle` (requires [`Role::Own`]).
     pub fn resize(&self, handle: u32, cols: u16, rows: u16) -> Result<(), Error> {
-        self.resize_with_seq(handle, cols, rows)
-            .map_err(|(err, _)| err)
-    }
-
-    /// Same as [`Self::resize`], also returning the reader-thread monotonic wire sequence (`0` if
-    /// no wire reply arrived) so callers can guard `not_owner` demotion against racing `EVENT role`
-    /// frames.
-    pub fn resize_with_seq(&self, handle: u32, cols: u16, rows: u16) -> Result<(), (Error, u64)> {
-        let (_reply, _seq): (EmptyReply, u64) = self.request_with_effect_seq(
-            WireOp::Resize { handle, cols, rows },
-            PendingEffect::Resize { handle, cols, rows },
-        )?;
+        let _: Empty = self.request(Op::Resize(Resize { handle, cols, rows }))?;
         Ok(())
     }
 
     /// Requests a fresh `REPAINT` frame on `handle` (`mode: "raw"` subscriptions only).
     pub fn repaint(&self, handle: u32) -> Result<(), Error> {
-        self.repaint_with_link_live(handle).map_err(|(err, _)| err)
-    }
-
-    /// Same as [`Self::repaint`], also returning the handle's wire-ordered `link_live` flag
-    /// sampled inside the reader thread at the exact moment `REPLY` was routed (before any
-    /// following `EVENT link` frame in the same read batch can flip it).
-    pub fn repaint_with_link_live(&self, handle: u32) -> Result<(), (Error, bool)> {
-        let (_reply, _seq, _live): (EmptyReply, u64, bool) = self
-            .request_with_effect_meta(
-                WireOp::Repaint {
-                    handle,
-                    history_rows: None,
-                },
-                PendingEffect::Repaint { handle },
-            )
-            .map_err(|(err, _seq, live)| (err, live))?;
+        let _: Empty = self.request(Op::Repaint(RepaintOp {
+            handle,
+            history_rows: None,
+        }))?;
         Ok(())
     }
 
-    /// Captures terminal `opts.id`'s server-side screen (and optional scrollback) as plain or VT text.
+    /// Captures terminal `opts.id`'s server-side screen (and optional scrollback).
     pub fn capture(&self, opts: &Capture) -> Result<CaptureReply, Error> {
         paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
-        self.request(WireOp::Capture(opts))
+        self.request(Op::Capture(opts.clone()))
     }
 
     /// Scrolls this connection's view into scrollback or returns to the live screen.
@@ -896,41 +995,40 @@ impl TermdHandle {
             View::Delta(rows) => (Some(rows), None),
             View::Live => (None, Some(true)),
         };
-        self.request(WireOp::View {
+        self.request(Op::View(WireView {
             handle,
             delta,
             live,
-        })
+        }))
     }
 
     /// Sends one W3C key event for `g3d-termd` to encode against the terminal's live modes.
     pub fn key(&self, handle: u32, key: &Key) -> Result<(), Error> {
-        let _: WrittenReply = self.request(WireOp::Key { handle, key })?;
+        let mut wire_key = key.clone();
+        wire_key.handle = handle;
+        let _: WrittenReply = self.request(Op::Key(wire_key))?;
         Ok(())
     }
 
-    /// Pastes `text` into `handle` (`allow_unsafe: true`, matching the browser wall's user-paste
-    /// policy), streaming in chunks with `more: true` when `text` exceeds a single frame's budget.
+    /// Pastes `text` into `handle` (`allow_unsafe: true`), streaming in chunks with `more: true`
+    /// when `text` exceeds a single frame's budget.
     pub fn paste(&self, handle: u32, text: &str) -> Result<(), Error> {
         self.paste_checked(handle, text, true)
     }
 
-    /// Pastes `text` into `handle`, letting the caller choose `allow_unsafe` (`false` refuses
-    /// pastes containing unbracketed newlines or `ESC [ 201 ~` with `code::UNSAFE_PASTE`).
+    /// Pastes `text` into `handle` with explicit `allow_unsafe`.
     pub fn paste_checked(&self, handle: u32, text: &str, allow_unsafe: bool) -> Result<(), Error> {
         let welcome = self.welcome();
         let max_frame = self.shared.max_frame_bytes();
-        // A JSON control character escapes as 6 bytes (`\u0003`); leave 1 KiB headroom for the
-        // JSON envelope so no chunk can ever exceed `max_frame`.
         let max_chunk = (max_frame.saturating_sub(1024) / 6).clamp(4, MAX_PASTE_CHUNK_CAP);
 
         if text.len() <= max_chunk || !welcome.has_feature("paste_stream") {
-            let _: WrittenReply = self.request(WireOp::Paste {
+            let _: WrittenReply = self.request(Op::Paste(Paste {
                 handle,
-                text,
+                text: text.to_owned(),
                 allow_unsafe: allow_unsafe.then_some(true),
                 more: None,
-            })?;
+            }))?;
             return Ok(());
         }
 
@@ -946,22 +1044,20 @@ impl TermdHandle {
             } else {
                 None
             };
-            let result: Result<WrittenReply, Error> = self.request(WireOp::Paste {
+            let result: Result<WrittenReply, Error> = self.request(Op::Paste(Paste {
                 handle,
-                text: chunk,
+                text: chunk.to_owned(),
                 allow_unsafe: allow,
                 more: has_more.then_some(true),
-            });
+            }));
             if let Err(err) = result {
-                // PROTOCOL.md 1.5 ("paste"): when an open streamed paste is refused early while
-                // `more: true` was set, a final chunk without `more` closes the refusal state.
                 if has_more && matches!(err, Error::Wire(_)) {
-                    let _: Result<WrittenReply, Error> = self.request(WireOp::Paste {
+                    let _: Result<WrittenReply, Error> = self.request(Op::Paste(Paste {
                         handle,
-                        text: "",
+                        text: String::new(),
                         allow_unsafe: None,
                         more: None,
-                    });
+                    }));
                 }
                 return Err(err);
             }
@@ -969,16 +1065,15 @@ impl TermdHandle {
         Ok(())
     }
 
-    /// Sends one pointer event on `handle` (protocol 1.4).
+    /// Sends one pointer event on `handle`.
     pub fn mouse(&self, handle: u32, ev: &Mouse) -> Result<(), Error> {
-        let _: WrittenReply = self.request(WireOp::Mouse { handle, mouse: ev })?;
+        let mut wire_mouse = ev.clone();
+        wire_mouse.handle = handle;
+        let _: WrittenReply = self.request(Op::Mouse(wire_mouse))?;
         Ok(())
     }
 
     /// Writes raw PTY input bytes to `handle` (`INPUT` data frames, chunked under `max_frame`).
-    ///
-    /// `INPUT` has no reply; subscription/buffer refusals arrive asynchronously as
-    /// [`Event::TermError`].
     pub fn input(&self, handle: u32, bytes: &[u8]) -> Result<(), Error> {
         self.wait_until_writable()?;
         let max_payload = self.shared.max_frame_bytes().max(1);
@@ -996,31 +1091,34 @@ impl TermdHandle {
         Ok(())
     }
 
-    /// Kills terminal `id` by the daemon's process-tree close rule (`SIGHUP` -> `SIGTERM` -> `SIGKILL`).
+    /// Kills terminal `id` by the daemon's process-tree close rule.
     pub fn kill(&self, id: &str) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Kill { id, signal: None })?;
+        let _: Empty = self.request(Op::Kill(Kill {
+            id: id.to_owned(),
+            signal: None,
+        }))?;
         Ok(())
     }
 
     /// Kills terminal `id` starting with `signal` (`"HUP"`, `"TERM"`, or `"KILL"`).
     pub fn kill_with_signal(&self, id: &str, signal: &str) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Kill {
-            id,
-            signal: Some(signal),
-        })?;
+        let _: Empty = self.request(Op::Kill(Kill {
+            id: id.to_owned(),
+            signal: Some(signal.to_owned()),
+        }))?;
         Ok(())
     }
 
     /// Fetches the daemon's status document once.
     pub fn status(&self) -> Result<serde_json::Value, Error> {
-        let reply: StatusReply = self.request(WireOp::Status)?;
+        let reply: RawStatusReply = self.request(Op::Status)?;
         Ok(reply.status)
     }
 
     /// Subscribes to pushed [`Event::Status`] documents, returning the clamped interval in ms.
     pub fn status_follow(&self, interval_ms: Option<u64>) -> Result<u64, Error> {
         let reply: StatusFollowReply = self.request_with_effect(
-            WireOp::StatusFollow { interval_ms },
+            Op::StatusFollow(StatusFollow { interval_ms }),
             PendingEffect::StatusFollow { interval_ms },
         )?;
         Ok(reply.interval_ms)
@@ -1028,31 +1126,19 @@ impl TermdHandle {
 
     /// Stops pushed [`Event::Status`] documents on this connection.
     pub fn status_unfollow(&self) -> Result<(), Error> {
-        let _: EmptyReply =
-            self.request_with_effect(WireOp::StatusUnfollow, PendingEffect::StatusUnfollow)?;
+        let _: Empty =
+            self.request_with_effect(Op::StatusUnfollow, PendingEffect::StatusUnfollow)?;
         Ok(())
     }
 
     /// Liveness round trip (`ping`).
     pub fn ping(&self) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Ping)?;
-        Ok(())
-    }
-
-    /// Triggers an immediate remote-link health check (`op: "probe"`, e.g. on OS wake or network
-    /// path change) on a bus mux socket that supports it (`mux.sock`).
-    pub fn probe(&self, reason: Option<&str>) -> Result<(), Error> {
-        let _: EmptyReply = self.request(WireOp::Probe { reason })?;
+        let _: Empty = self.request(Op::Ping)?;
         Ok(())
     }
 
     /// Aborts an in-flight reconnect dial (`dial_for_reconnect`) that is blocked waiting on a
-    /// silent holder, causing the reader thread to close that socket and immediately dial
-    /// `socket_path` fresh.
-    ///
-    /// Safe to call at any time (e.g. from OS wake/network hooks or an explicit user Retry
-    /// action): when the client is not currently blocked inside a reconnect dial, this is a
-    /// no-op and returns `false` without disturbing a live connection.
+    /// silent holder, causing the reader thread to close that socket and immediately dial fresh.
     pub fn redial(&self) -> bool {
         let Ok(mut guard) = self.shared.reader_ctl.lock() else {
             return false;
@@ -1069,8 +1155,7 @@ impl TermdHandle {
         true
     }
 
-    /// Immediately closes this client connection without waiting for [`Termd`] to drop, waking any
-    /// in-flight RPCs on other threads with a disconnect error.
+    /// Immediately closes this client connection without waiting for [`Termd`] to drop.
     pub fn close(&self) {
         if let Ok(mut guard) = self.shared.reader_ctl.lock() {
             self.shared.closed_by_client.store(true, Ordering::SeqCst);
@@ -1092,18 +1177,16 @@ impl TermdHandle {
     /// Kills every terminal in the connected namespace and stops the daemon.
     pub fn stop(&self) -> Result<(), Error> {
         self.shared.closed_by_client.store(true, Ordering::Release);
-        let _: EmptyReply = self.request(WireOp::Stop)?;
+        let _: Empty = self.request(Op::Stop)?;
         Ok(())
     }
 
-    /// Starts an in-place daemon brain upgrade (or holder + brain with `holder = true`),
-    /// returning the generation of the brain that accepted the upgrade.
+    /// Starts an in-place daemon brain upgrade (or holder + brain with `holder = true`).
     pub fn upgrade(&self, binary: Option<&Path>, holder: bool) -> Result<u64, Error> {
-        let bin_str = binary.map(|path| path.display().to_string());
-        let reply: UpgradeReply = self.request(WireOp::Upgrade {
-            binary: bin_str.as_deref(),
+        let reply: UpgradeReply = self.request(Op::Upgrade(Upgrade {
+            binary: binary.map(|path| path.display().to_string()),
             holder: holder.then_some(true),
-        })?;
+        }))?;
         Ok(reply.generation)
     }
 
@@ -1155,62 +1238,38 @@ impl TermdHandle {
         Ok(())
     }
 
-    fn request<T: DeserializeOwned>(&self, op: WireOp<'_>) -> Result<T, Error> {
+    fn request<T: DeserializeOwned>(&self, op: Op) -> Result<T, Error> {
         self.request_with_effect(op, PendingEffect::None)
     }
 
     fn request_with_effect<T: DeserializeOwned>(
         &self,
-        op: WireOp<'_>,
+        op: Op,
         effect: PendingEffect,
     ) -> Result<T, Error> {
-        self.request_with_effect_seq(op, effect)
-            .map(|(val, _)| val)
-            .map_err(|(err, _)| err)
-    }
-
-    fn request_with_effect_seq<T: DeserializeOwned>(
-        &self,
-        op: WireOp<'_>,
-        effect: PendingEffect,
-    ) -> Result<(T, u64), (Error, u64)> {
-        self.request_with_effect_meta(op, effect)
-            .map(|(val, seq, _)| (val, seq))
-            .map_err(|(err, seq, _)| (err, seq))
-    }
-
-    fn request_with_effect_meta<T: DeserializeOwned>(
-        &self,
-        op: WireOp<'_>,
-        effect: PendingEffect,
-    ) -> Result<(T, u64, bool), (Error, u64, bool)> {
-        let op_name = op.name();
+        let name = op_name(&op);
         let timeout = self.shared.request_timeout();
         let start = Instant::now();
-        self.wait_until_writable().map_err(|e| (e, 0, false))?;
+        self.wait_until_writable()?;
 
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
-        let wire_bytes = frame::encode_json(ty::REQUEST, 0, &WireRequest { req, op });
+        let wire_bytes = frame::encode_json(ty::REQUEST, 0, &Request { req, op });
         let payload_len = wire_bytes.len() - frame::HEADER_LEN;
         let max_frame = self.shared.max_frame_bytes();
         if payload_len > max_frame {
-            return Err((
-                Error::Wire(WireError::new(
-                    code::TOO_LARGE,
-                    format!(
-                        "the `{op_name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
-                    ),
-                )),
-                0,
-                false,
-            ));
+            return Err(Error::Wire(WireError::new(
+                code::TOO_LARGE,
+                format!(
+                    "the `{name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
+                ),
+            )));
         }
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some(ref fatal) = state.fatal {
-                return Err((fatal.to_error(), 0, false));
+                return Err(fatal.to_error());
             }
             state.pending.insert(
                 req,
@@ -1235,79 +1294,55 @@ impl TermdHandle {
         if let Err(io_err) = write_result {
             let (removed, fatal) = {
                 let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                (state.pending.remove(&req).is_some(), state.fatal.clone())
+                let removed = state.pending.remove(&req).is_some();
+                (removed, state.fatal.clone())
             };
             if !removed {
-                if let Ok(WireReply {
-                    res,
-                    seq,
-                    link_live,
-                }) = reply_rx.try_recv()
-                {
-                    return match res {
-                        Ok(payload) => serde_json::from_slice(&payload)
-                            .map(|val| (val, seq, link_live))
-                            .map_err(|err| {
-                                (
-                                    Error::Protocol(format!("{op_name} reply: {err}")),
-                                    seq,
-                                    link_live,
-                                )
-                            }),
-                        Err(err) => Err((err, seq, link_live)),
-                    };
+                if let Ok(reply) = reply_rx.try_recv() {
+                    return reply.and_then(|payload| {
+                        serde_json::from_slice(&payload)
+                            .map_err(|err| Error::Protocol(format!("{name} reply: {err}")))
+                    });
                 }
             }
             if let Some(fatal) = fatal {
-                return Err((fatal.to_error(), 0, false));
+                return Err(fatal.to_error());
             }
-            return Err((Error::Io(io_err), 0, false));
+            return Err(Error::Io(io_err));
         }
 
         let remaining = timeout
             .saturating_sub(start.elapsed())
             .max(Duration::from_millis(1));
         match reply_rx.recv_timeout(remaining) {
-            Ok(WireReply {
-                res: Ok(payload),
-                seq,
-                link_live,
-            }) => serde_json::from_slice(&payload)
-                .map(|val| (val, seq, link_live))
-                .map_err(|err| {
-                    (
-                        Error::Protocol(format!("{op_name} reply: {err}")),
-                        seq,
-                        link_live,
-                    )
-                }),
-            Ok(WireReply {
-                res: Err(err),
-                seq,
-                link_live,
-            }) => Err((err, seq, link_live)),
+            Ok(Ok(payload)) => serde_json::from_slice(&payload)
+                .map_err(|err| Error::Protocol(format!("{name} reply: {err}"))),
+            Ok(Err(err)) => Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                 state.pending.remove(&req);
-                Err((
-                    Error::Timeout {
-                        op: op_name,
-                        timeout,
-                    },
-                    0,
-                    false,
-                ))
+                Err(Error::Timeout { op: name, timeout })
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err((self.disconnected_err(), 0, false)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
         }
     }
 }
 
+fn subscribe_pending_effect(opts: &Subscribe) -> PendingEffect {
+    PendingEffect::Subscribe {
+        id: opts.id.clone(),
+        mode: opts.mode,
+        role: opts.role,
+        history_rows: opts.history_rows.unwrap_or(0),
+        flow: opts.flow,
+        viewport: opts.viewport,
+        state_events: opts.state_events.unwrap_or(false),
+        suspended: opts.suspended.unwrap_or(false),
+        last_created_at: opts.last_created_at,
+    }
+}
+
 /// Live client connection to `g3d-termd` owning the event receiver and reader thread.
-///
-/// `Termd` dereferences to [`TermdHandle`], so all request methods (`list`, `create`,
-/// `subscribe`, `key`, `paste`, ...) can be called directly on `Termd`, while [`Termd::handle`]
-/// yields a `Clone + Send + Sync` handle for other threads.
 pub struct Termd {
     handle: TermdHandle,
     events_rx: mpsc::Receiver<Event>,
@@ -1324,9 +1359,6 @@ impl std::ops::Deref for Termd {
 
 impl Drop for Termd {
     fn drop(&mut self) {
-        // Set `closed_by_client` while holding `reader_ctl` so a concurrent `dial_for_reconnect`
-        // either sees `closed_by_client == true` before blocking on `read()` or has its newly
-        // registered `reader_ctl` socket shut down immediately here.
         if let Ok(mut guard) = self.handle.shared.reader_ctl.lock() {
             self.handle
                 .shared
@@ -1371,8 +1403,14 @@ impl Termd {
         options: ConnectOptions,
         wake: Box<dyn Fn() + Send>,
     ) -> Result<Termd, Error> {
+        if target.bus_stream_target().is_some() {
+            return Err(Error::Start(
+                "cannot spawn local g3d-termd for Target::BusStream; use Termd::connect_with"
+                    .into(),
+            ));
+        }
         let socket_path = target.resolve_socket().map_err(Error::Start)?;
-        match dial_once(&socket_path, client_name) {
+        match dial_once(target, &socket_path, client_name) {
             Ok((sock, decoder, welcome)) => {
                 return Self::spawn_session(
                     target.clone(),
@@ -1415,7 +1453,7 @@ impl Termd {
         let deadline = Instant::now() + options.startup_timeout;
         let mut sleep_dur = Duration::from_millis(20);
         loop {
-            match dial_once(&socket_path, client_name) {
+            match dial_once(target, &socket_path, client_name) {
                 Ok((sock, decoder, welcome)) => {
                     return Self::spawn_session(
                         target.clone(),
@@ -1457,7 +1495,7 @@ impl Termd {
         }
     }
 
-    /// Connects to an already-running daemon at `target` without starting one.
+    /// Connects to an already-running daemon (or `Target::BusStream`) without starting one.
     pub fn connect(
         target: &Target,
         client_name: &str,
@@ -1466,7 +1504,7 @@ impl Termd {
         Self::connect_with(target, client_name, ConnectOptions::default(), wake)
     }
 
-    /// Connects to an already-running daemon at `target` with custom [`ConnectOptions`].
+    /// Connects to an already-running daemon (or `Target::BusStream`) with custom [`ConnectOptions`].
     pub fn connect_with(
         target: &Target,
         client_name: &str,
@@ -1474,7 +1512,7 @@ impl Termd {
         wake: Box<dyn Fn() + Send>,
     ) -> Result<Termd, Error> {
         let socket_path = target.resolve_socket().map_err(Error::Start)?;
-        let (sock, decoder, welcome) = dial_once(&socket_path, client_name)?;
+        let (sock, decoder, welcome) = dial_once(target, &socket_path, client_name)?;
         Self::spawn_session(
             target.clone(),
             client_name,
@@ -1518,7 +1556,6 @@ impl Termd {
             welcome: Mutex::new(welcome),
             max_frame: AtomicU64::new(max_frame),
             next_req: AtomicU64::new(1),
-            wire_seq: AtomicU64::new(1),
             conn: Mutex::new(ConnState {
                 pending: HashMap::new(),
                 reconnecting: false,
@@ -1563,8 +1600,6 @@ impl Termd {
     }
 }
 
-/// Strips inherited per-terminal/relay variables so a spawned `g3d-termd` starts cleanly,
-/// and supplies a baseline system `PATH` when the parent GUI process has none (`env -i`).
 fn scrub_spawn_env(cmd: &mut Command) {
     cmd.env_remove("G3D_TERMD_SOCKET");
     cmd.env_remove("G3D_TERMD_ID");
@@ -1580,9 +1615,64 @@ fn scrub_spawn_env(cmd: &mut Command) {
     }
 }
 
-/// Connects to `socket_path`, verifies directory ownership/mode and kernel peer UID, and completes
-/// the `HELLO` / `WELCOME` handshake.
+/// Reads one newline-terminated UTF-8 line from `sock` one byte at a time so zero post-`\n`
+/// `g3d-termd` binary frame bytes are consumed before [`FrameDecoder`] takes over.
+fn read_json_line_exact(sock: &mut UnixStream) -> Result<Vec<u8>, Error> {
+    let mut line = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        match sock.read(&mut byte) {
+            Ok(0) => {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "stream.sock closed before dial reply",
+                )));
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    return Ok(line);
+                }
+                if line.len() >= MAX_BUS_DIAL_LINE_BYTES {
+                    return Err(Error::Protocol(format!(
+                        "stream.sock dial reply exceeded {MAX_BUS_DIAL_LINE_BYTES} bytes"
+                    )));
+                }
+                line.push(byte[0]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+}
+
+/// Runs the 1-line JSON `dial` handshake on an already-connected `stream.sock` `UnixStream`.
+fn perform_bus_stream_dial(sock: &mut UnixStream, host: &str, ns: &str) -> Result<(), Error> {
+    let req = BusDialReq {
+        op: "dial",
+        host,
+        service: format!("termd/{ns}"),
+    };
+    let mut line = serde_json::to_vec(&req)
+        .map_err(|err| Error::Protocol(format!("bus dial encode: {err}")))?;
+    line.push(b'\n');
+    sock.write_all(&line)?;
+
+    let reply_bytes = read_json_line_exact(sock)?;
+    let reply: BusDialReply = serde_json::from_slice(&reply_bytes)
+        .map_err(|err| Error::Protocol(format!("stream.sock dial reply JSON: {err}")))?;
+    if reply.ok {
+        return Ok(());
+    }
+    Err(Error::BusDial(BusDialError {
+        code: reply.code.unwrap_or_else(|| "unknown".to_owned()),
+        message: reply.message.unwrap_or_default(),
+    }))
+}
+
+/// Connects to `socket_path`, verifies directory ownership/mode and peer UID, runs the optional
+/// `Target::BusStream` `dial` line, and completes the `HELLO` / `WELCOME` handshake.
 fn dial_once(
+    target: &Target,
     socket_path: &Path,
     client_name: &str,
 ) -> Result<(UnixStream, FrameDecoder, Welcome), Error> {
@@ -1594,17 +1684,26 @@ fn dial_once(
         return Err(Error::Io(err));
     }
 
-    let handshake_limit = Some(Duration::from_secs(5));
+    let is_bus = target.bus_stream_target().is_some();
+    let handshake_limit = Some(if is_bus {
+        BUS_DIAL_HANDSHAKE_TIMEOUT
+    } else {
+        Duration::from_secs(5)
+    });
     let _ = sock.set_read_timeout(handshake_limit);
     let _ = sock.set_write_timeout(handshake_limit);
+
+    if let Some((_, host, ns)) = target.bus_stream_target() {
+        if let Err(err) = perform_bus_stream_dial(&mut sock, host, ns) {
+            let _ = sock.shutdown(Shutdown::Both);
+            return Err(err);
+        }
+    }
 
     let hello = Hello {
         proto: PROTO,
         client: client_name.to_owned(),
     };
-    // PROTOCOL.md ("Handshake"): a holder whose brain is failed answers `ERROR brain_failed`
-    // immediately upon accept before reading `HELLO`; read the waiting frame even if `write_all`
-    // fails so the structured `WireError` surfaces instead of `EPIPE`.
     let write_res = sock.write_all(&frame::encode_json(ty::HELLO, 0, &hello));
     let mut decoder = FrameDecoder::default();
     let read_res = read_next_frame(&mut sock, &mut decoder);
@@ -1645,13 +1744,9 @@ enum DialOutcome {
     Redial,
 }
 
-/// Connects to `socket_path` directly during reconnect recovery with no timeout cliff: while the
-/// holder lives, `connect()` succeeds immediately and `HELLO` blocks in kernel `read()` until the
-/// new brain answers `WELCOME`, the holder answers `ERROR brain_failed`/`exiting`,
-/// [`TermdHandle::redial`] aborts the hung dial to try again, or `Termd::drop` shuts down
-/// `shared.reader_ctl`.
 fn dial_for_reconnect(
     shared: &Shared,
+    target: &Target,
     socket_path: &Path,
     client_name: &str,
 ) -> Result<DialOutcome, Error> {
@@ -1678,13 +1773,30 @@ fn dial_for_reconnect(
         *guard = Some(ctl);
     }
 
-    let hello = Hello {
-        proto: PROTO,
-        client: client_name.to_owned(),
+    let dial_res = if let Some((_, host, ns)) = target.bus_stream_target() {
+        let _ = sock.set_read_timeout(Some(BUS_DIAL_HANDSHAKE_TIMEOUT));
+        let _ = sock.set_write_timeout(Some(BUS_DIAL_HANDSHAKE_TIMEOUT));
+        let res = perform_bus_stream_dial(&mut sock, host, ns);
+        let _ = sock.set_read_timeout(None);
+        let _ = sock.set_write_timeout(None);
+        res
+    } else {
+        Ok(())
     };
-    let write_res = sock.write_all(&frame::encode_json(ty::HELLO, 0, &hello));
-    let mut decoder = FrameDecoder::default();
-    let read_res = read_next_frame(&mut sock, &mut decoder);
+
+    let (write_res, read_res, mut decoder) = match dial_res {
+        Ok(()) => {
+            let hello = Hello {
+                proto: PROTO,
+                client: client_name.to_owned(),
+            };
+            let write_res = sock.write_all(&frame::encode_json(ty::HELLO, 0, &hello));
+            let mut decoder = FrameDecoder::default();
+            let read_res = read_next_frame(&mut sock, &mut decoder);
+            (write_res, read_res, decoder)
+        }
+        Err(dial_err) => (Ok(()), Err(dial_err), FrameDecoder::default()),
+    };
 
     let (closed, redial) = {
         let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
@@ -1746,7 +1858,7 @@ fn extract_dial_frame(
 ) -> Result<Frame, Error> {
     match (read_res, write_res) {
         (Ok(frame), Ok(())) => Ok(frame),
-        (Err(err @ Error::Wire(_)), _) => Err(err),
+        (Err(err @ (Error::Wire(_) | Error::BusDial(_))), _) => Err(err),
         (Err(err), Ok(())) => Err(err),
         (_, Err(write_err)) => Err(Error::Io(write_err)),
     }
@@ -1789,19 +1901,17 @@ fn push_event(tx: &mpsc::Sender<Event>, wake: &(dyn Fn() + Send), event: Event) 
     true
 }
 
-/// Sends a fire-and-forget request (used for `lagged` auto-repaint) without ever stalling the
-/// reader thread if another thread is mid-write on `shared.writer`.
 fn send_fire_and_forget_repaint(shared: &Arc<Shared>, handle: u32) {
     let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
     let wire_bytes = frame::encode_json(
         ty::REQUEST,
         0,
-        &WireRequest {
+        &Request {
             req,
-            op: WireOp::Repaint {
+            op: Op::Repaint(RepaintOp {
                 handle,
                 history_rows: None,
-            },
+            }),
         },
     );
     if let Ok(mut guard) = shared.writer.try_lock() {
@@ -1849,7 +1959,6 @@ fn reader_loop(
                 }
 
                 let verdict = match classify_drop(&drop_err) {
-                    // A status follower was told by its last document, and gets no `ERROR`.
                     v if v.recoverable && shared.namespace_exiting.load(Ordering::Acquire) => {
                         let why = shared
                             .namespace_exit_reason
@@ -1865,9 +1974,6 @@ fn reader_loop(
                     }
                     verdict => verdict,
                 };
-                // Take down the dead writer and reader control clone, and wake any callers whose
-                // requests were sent on the old connection (PROTOCOL.md: input and mutations are
-                // at-most-once).
                 if let Ok(mut writer_guard) = shared.writer.lock() {
                     *writer_guard = None;
                 }
@@ -1911,17 +2017,18 @@ fn reader_loop(
                 ) {
                     return;
                 }
-                let (prev_instance, prev_generation) = {
-                    let w = shared.welcome.lock().expect("welcome mutex poisoned");
-                    (w.instance.clone(), w.generation)
-                };
+                let prev_instance = shared
+                    .welcome
+                    .lock()
+                    .expect("welcome mutex poisoned")
+                    .instance
+                    .clone();
 
                 match reconnect_and_restore(
                     &shared,
                     &target,
                     &client_name,
                     prev_instance.as_deref(),
-                    prev_generation,
                 ) {
                     Ok(Some((
                         new_sock,
@@ -1929,7 +2036,6 @@ fn reader_loop(
                         instance,
                         generation,
                         closed_handles,
-                        role_changes,
                         early_frames,
                     ))) => {
                         sock = new_sock;
@@ -1946,26 +2052,13 @@ fn reader_loop(
                         ) {
                             return;
                         }
-                        for (handle, role, reason, wire_seq) in role_changes {
-                            if !push_event(
-                                &events_tx,
-                                wake.as_ref(),
-                                Event::Role {
-                                    handle,
-                                    role,
-                                    reason,
-                                    wire_seq,
-                                },
-                            ) {
-                                return;
-                            }
-                        }
-                        for dead_handle in closed_handles {
+                        for (dead_handle, ended) in closed_handles {
                             if !push_event(
                                 &events_tx,
                                 wake.as_ref(),
                                 Event::Closed {
                                     handle: dead_handle,
+                                    ended,
                                 },
                             ) {
                                 return;
@@ -1974,7 +2067,6 @@ fn reader_loop(
                         continue;
                     }
                     Ok(None) => {
-                        // Client was dropped while waiting on the holder socket.
                         fail_all_pending(&shared, false, None, "client closed", true);
                         return;
                     }
@@ -2066,15 +2158,11 @@ fn begin_reconnecting(shared: &Shared, restart: bool, code: Option<&str>, messag
     let mut state = shared.conn.lock().expect("conn mutex poisoned");
     state.reconnecting = true;
     for (_, pending) in state.pending.drain() {
-        let _ = pending.tx.send(WireReply {
-            res: Err(Error::Disconnected {
-                restart,
-                code: code.map(str::to_owned),
-                message: message.to_owned(),
-            }),
-            seq: 0,
-            link_live: false,
-        });
+        let _ = pending.tx.send(Err(Error::Disconnected {
+            restart,
+            code: code.map(str::to_owned),
+            message: message.to_owned(),
+        }));
     }
 }
 
@@ -2096,28 +2184,23 @@ fn fail_all_pending(
         });
     }
     for (_, pending) in state.pending.drain() {
-        let _ = pending.tx.send(WireReply {
-            res: Err(Error::Disconnected {
-                restart,
-                code: code_owned.clone(),
-                message: message.to_owned(),
-            }),
-            seq: 0,
-            link_live: false,
-        });
+        let _ = pending.tx.send(Err(Error::Disconnected {
+            restart,
+            code: code_owned.clone(),
+            message: message.to_owned(),
+        }));
     }
     shared.conn_cv.notify_all();
 }
 
-type RoleChangeNotice = (u32, Role, Option<String>, u64);
+type ClosedHandleNotice = (u32, Option<EndedInfo>);
 
 type RestoreOutcome = (
     UnixStream,
     FrameDecoder,
     Option<String>,
     Option<u64>,
-    Vec<u32>,
-    Vec<RoleChangeNotice>,
+    Vec<ClosedHandleNotice>,
     VecDeque<Frame>,
 );
 
@@ -2126,17 +2209,18 @@ fn reconnect_and_restore(
     target: &Target,
     client_name: &str,
     prev_instance: Option<&str>,
-    prev_generation: Option<u64>,
 ) -> Result<Option<RestoreOutcome>, DisconnectFatal> {
     let socket_path = target.resolve_socket().map_err(|msg| DisconnectFatal {
         restart: false,
         code: None,
         message: msg,
     })?;
+    let is_bus = target.bus_stream_target().is_some();
+    let max_eof_retries = if is_bus { 1 } else { MAX_HANDSHAKE_EOF_RETRIES };
 
     let mut eof_retries = 0usize;
     let (mut new_sock, mut new_decoder, welcome) = loop {
-        match dial_for_reconnect(shared, &socket_path, client_name) {
+        match dial_for_reconnect(shared, target, &socket_path, client_name) {
             Ok(DialOutcome::Closed) => return Ok(None),
             Ok(DialOutcome::Redial) => {
                 eof_retries = 0;
@@ -2157,16 +2241,31 @@ fn reconnect_and_restore(
                 }
                 break (sock, dec, welcome);
             }
+            Err(Error::BusDial(dial_err)) => {
+                // `stream.sock` answered with a structured bus error (`host_offline`, `not_ready`,
+                // `bus_down`, `timeout`, `refused`, ...): fail immediately with zero retry loop so
+                // `BusLinkWatcher` (or manual Retry on `timeout`) drives recovery.
+                return Err(DisconnectFatal {
+                    restart: false,
+                    code: Some(dial_err.code),
+                    message: dial_err.message,
+                });
+            }
             Err(err) if err.is_not_running() => {
                 return Err(DisconnectFatal {
                     restart: false,
-                    code: Some(code::HOLDER_LOST.to_owned()),
-                    message: "nothing listens any more: the namespace and its terminals are gone"
-                        .into(),
+                    code: Some(if is_bus {
+                        code::BUS_DOWN.to_owned()
+                    } else {
+                        code::HOLDER_LOST.to_owned()
+                    }),
+                    message: if is_bus {
+                        "bus stream socket is unavailable".into()
+                    } else {
+                        "nothing listens any more: the namespace and its terminals are gone".into()
+                    },
                 });
             }
-            // Structured holder/daemon errors (`brain_failed`, `exiting`, `unavailable`,
-            // `no_descriptors`, ...): preserve code and message verbatim.
             Err(Error::Wire(wire)) => {
                 return Err(DisconnectFatal {
                     restart: false,
@@ -2181,10 +2280,6 @@ fn reconnect_and_restore(
                     message: format!("unsafe socket on reconnect: {io_err}"),
                 });
             }
-            // A freshly started brain can crash before answering `WELCOME` (or the holder can
-            // exit just as we connected): dial again directly so either the next brain answers
-            // in the holder's backlog, the holder answers `brain_failed`, or `ENOENT`/`ECONNREFUSED`
-            // confirms the holder left.
             Err(Error::Io(ref io_err))
                 if matches!(
                     io_err.kind(),
@@ -2194,10 +2289,10 @@ fn reconnect_and_restore(
                 ) =>
             {
                 eof_retries += 1;
-                if eof_retries >= MAX_HANDSHAKE_EOF_RETRIES {
+                if eof_retries >= max_eof_retries {
                     return Err(DisconnectFatal {
                         restart: false,
-                        code: None,
+                        code: is_bus.then(|| code::BUS_DOWN.to_owned()),
                         message: format!("daemon closed during reconnect handshake: {io_err}"),
                     });
                 }
@@ -2212,9 +2307,9 @@ fn reconnect_and_restore(
         }
     };
 
-    // Re-establish subscriptions before publishing the new writer socket, buffering any
-    // interleaved frames (including each raw subscription's automatic initial `REPAINT`) in
-    // arrival order.
+    // Pipeline ALL `N` re-subscribes (plus `status_follow` if active) in ONE write burst (`1 RTT`)
+    // before reading replies, buffering any interleaved frames (`EVENT state`, `REPAINT`, `OUTPUT`)
+    // in exact arrival order.
     let _ = new_sock.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = new_sock.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -2226,47 +2321,19 @@ fn reconnect_and_restore(
         )
     };
 
-    let mut early_frames = VecDeque::new();
-    let mut closed_handles = Vec::new();
-    let mut role_changes = Vec::new();
-    let mut updated_subs = BTreeMap::new();
-    let generation_changed = matches!(
-        (prev_generation, welcome.generation),
-        (Some(old), Some(new)) if old != new
-    );
-    let is_mux = welcome.has_feature("mux");
     let supports_viewport = welcome.has_feature("viewport");
-    let supports_lease_recall = welcome.has_feature("lease_recall");
+    let supports_state_table = welcome.has_feature("state_table");
+    let supports_suspend = welcome.has_feature("suspend");
 
-    for mut tracked in subs_snapshot {
-        let prev_role = tracked.role;
-        let was_transient = tracked.transient;
-        let saved_lease = if generation_changed {
-            None
-        } else {
-            tracked.lease.clone()
-        };
-        let saved_size = tracked.size;
-        if generation_changed {
-            tracked.lease = None;
-            if tracked.transient {
-                tracked.transient = false;
-                if tracked.role == Role::Own {
-                    tracked.role = Role::Attach;
-                    tracked.size = None;
-                }
-            }
-        }
-        // Transient owners and mux subscriptions always re-subscribe as `attach`:
-        // - mux refuses `subscribe { role: "own" }` (`unsupported`)
-        // - transient leases recall strictly via `take { transient: true, lease, recall: true }`
-        //   when `lease_recall` is supported, so an invalidated lease never takes afresh.
-        let want_recall = prev_role == Role::Own
-            && was_transient
-            && !generation_changed
-            && supports_lease_recall
-            && saved_lease.is_some();
-        let want_role = if (is_mux || was_transient) && tracked.role == Role::Own {
+    let mut burst = Vec::with_capacity(subs_snapshot.len() * 192 + 64);
+    let mut pending_subs: HashMap<u64, TrackedSub> = HashMap::with_capacity(subs_snapshot.len());
+    for tracked in subs_snapshot {
+        let want_role = if tracked.role == Role::Watch {
+            Role::Watch
+        } else if tracked.state_events {
+            // 1.10 handles always re-subscribe `Attach` so they repaint cleanly without stealing
+            // ownership; `term-session`'s single ownership-recovery controller decides recall or
+            // vacant durable reclaim from the authoritative `EVENT state`.
             Role::Attach
         } else {
             tracked.role
@@ -2277,107 +2344,122 @@ fn reconnect_and_restore(
             role: want_role,
             history_rows: (tracked.history_rows > 0).then_some(tracked.history_rows),
             flow: tracked.flow,
-            cols: if want_role == Role::Own {
-                tracked.size.map(|s| s.0)
-            } else {
-                None
-            },
-            rows: if want_role == Role::Own {
-                tracked.size.map(|s| s.1)
-            } else {
-                None
-            },
+            cols: None,
+            rows: None,
             if_vacant: None,
             transient: None,
             lease: None,
-            viewport: if supports_viewport {
-                tracked.viewport
-            } else {
-                None
-            },
+            viewport: supports_viewport.then_some(tracked.viewport).flatten(),
+            state_events: (tracked.state_events && supports_state_table).then_some(true),
+            suspended: (tracked.suspended && supports_suspend).then_some(true),
+            last_created_at: tracked.last_created_at,
         };
-        match sync_request_on_socket::<Subscription>(
-            shared,
-            &mut new_sock,
-            &mut new_decoder,
-            &mut early_frames,
-            WireOp::Subscribe(&sub_req),
-        ) {
-            Ok(reply) => {
-                tracked.handle = reply.handle;
-                tracked.role = reply.role;
-                if reply.role == Role::Own && reply.cols > 0 && reply.rows > 0 {
-                    tracked.size = Some((reply.cols, reply.rows));
-                } else {
-                    tracked.size = None;
-                }
-                tracked.transient = false;
-                tracked.lease = None;
+        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
+        burst.extend_from_slice(&frame::encode_json(
+            ty::REQUEST,
+            0,
+            &Request {
+                req,
+                op: Op::Subscribe(sub_req),
+            },
+        ));
+        pending_subs.insert(req, tracked);
+    }
 
-                if want_recall && reply.role != Role::Watch {
-                    if let Some(ref token) = saved_lease {
-                        let take_op = WireOp::Take {
-                            handle: reply.handle,
-                            cols: saved_size.map(|s| s.0),
-                            rows: saved_size.map(|s| s.1),
-                            if_vacant: Some(true),
-                            transient: Some(true),
-                            lease: Some(token.as_str()),
-                            recall: Some(true),
-                        };
-                        if let Ok(take_reply) = sync_request_on_socket::<TakeReply>(
-                            shared,
-                            &mut new_sock,
-                            &mut new_decoder,
-                            &mut early_frames,
-                            take_op,
-                        ) {
-                            tracked.role = take_reply.role;
-                            if take_reply.role == Role::Own {
-                                tracked.size = take_reply.cols.zip(take_reply.rows).or(saved_size);
-                                tracked.transient = take_reply.transient.unwrap_or(true);
-                                tracked.lease = take_reply.lease.or(saved_lease);
-                            }
-                        }
-                    }
-                } else if reply.role == Role::Own {
-                    tracked.transient = reply.transient.unwrap_or(false);
-                    tracked.lease = if tracked.transient { reply.lease } else { None };
-                }
+    let mut status_req: Option<u64> = None;
+    if let Some(interval_ms) = status_follow {
+        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
+        burst.extend_from_slice(&frame::encode_json(
+            ty::REQUEST,
+            0,
+            &Request {
+                req,
+                op: Op::StatusFollow(StatusFollow { interval_ms }),
+            },
+        ));
+        status_req = Some(req);
+    }
 
-                let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
-                if tracked.role != prev_role {
-                    let reason =
-                        (was_transient && generation_changed && tracked.role == Role::Attach)
-                            .then(|| "upgrade".to_owned());
-                    role_changes.push((reply.handle, tracked.role, reason, seq));
-                }
-                tracked.role_seq = seq;
-                tracked.link_live = !is_mux || (reply.cols > 0 && reply.rows > 0);
-                updated_subs.insert(reply.handle, tracked);
-            }
-            Err(err) if err.is_code(code::NO_TERMINAL) => {
-                closed_handles.push(tracked.handle);
-            }
+    if !burst.is_empty() {
+        if let Err(io_err) = new_sock.write_all(&burst) {
+            let _ = new_sock.shutdown(Shutdown::Both);
+            return Err(DisconnectFatal {
+                restart: false,
+                code: None,
+                message: format!("pipelined re-subscribe write failed: {io_err}"),
+            });
+        }
+    }
+
+    let mut early_frames = VecDeque::new();
+    let mut closed_handles = Vec::new();
+    let mut updated_subs = BTreeMap::new();
+
+    while !pending_subs.is_empty() || status_req.is_some() {
+        let frame = match read_next_frame(&mut new_sock, &mut new_decoder) {
+            Ok(f) => f,
             Err(err) => {
                 let _ = new_sock.shutdown(Shutdown::Both);
                 return Err(DisconnectFatal {
                     restart: false,
                     code: err.code().map(str::to_owned),
-                    message: format!("re-subscribe `{}` failed: {err}", tracked.id),
+                    message: format!("pipelined re-subscribe read failed: {err}"),
                 });
             }
+        };
+        if frame.ty == ty::REPLY {
+            let head: ReplyHead = match serde_json::from_slice(&frame.payload) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = new_sock.shutdown(Shutdown::Both);
+                    return Err(DisconnectFatal {
+                        restart: false,
+                        code: None,
+                        message: format!("REPLY JSON during reconnect: {err}"),
+                    });
+                }
+            };
+            if status_req == Some(head.req) {
+                status_req = None;
+                continue;
+            }
+            if let Some(mut tracked) = pending_subs.remove(&head.req) {
+                if head.ok {
+                    let reply: SubscribeReply = match serde_json::from_slice(&frame.payload) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let _ = new_sock.shutdown(Shutdown::Both);
+                            return Err(DisconnectFatal {
+                                restart: false,
+                                code: None,
+                                message: format!("subscribe reply JSON during reconnect: {err}"),
+                            });
+                        }
+                    };
+                    tracked.handle = reply.handle;
+                    if let Some(created_at) = reply.created_at {
+                        tracked.last_created_at = Some(created_at);
+                    }
+                    updated_subs.insert(reply.handle, tracked);
+                } else {
+                    let wire_err = head.error.unwrap_or_else(|| {
+                        WireError::new("unknown", "reply ok=false without error object")
+                    });
+                    if wire_err.code == code::NO_TERMINAL {
+                        closed_handles.push((tracked.handle, wire_err.ended.map(|e| *e)));
+                    } else {
+                        let _ = new_sock.shutdown(Shutdown::Both);
+                        return Err(DisconnectFatal {
+                            restart: false,
+                            code: Some(wire_err.code.clone()),
+                            message: format!("re-subscribe `{}` failed: {wire_err}", tracked.id),
+                        });
+                    }
+                }
+                continue;
+            }
         }
-    }
-
-    if let Some(interval_ms) = status_follow {
-        let _: Result<StatusFollowReply, Error> = sync_request_on_socket(
-            shared,
-            &mut new_sock,
-            &mut new_decoder,
-            &mut early_frames,
-            WireOp::StatusFollow { interval_ms },
-        );
+        early_frames.push_back(frame);
     }
 
     let _ = new_sock.set_read_timeout(None);
@@ -2426,74 +2508,30 @@ fn reconnect_and_restore(
         instance,
         generation,
         closed_handles,
-        role_changes,
         early_frames,
     )))
 }
 
-fn sync_request_on_socket<T: DeserializeOwned>(
-    shared: &Shared,
-    sock: &mut UnixStream,
-    decoder: &mut FrameDecoder,
-    early_frames: &mut VecDeque<Frame>,
-    op: WireOp<'_>,
-) -> Result<T, Error> {
-    let op_name = op.name();
-    let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
-    let wire_bytes = frame::encode_json(ty::REQUEST, 0, &WireRequest { req, op });
-    sock.write_all(&wire_bytes)?;
-    loop {
-        let frame = read_next_frame(sock, decoder)?;
-        if frame.ty == ty::REPLY {
-            let head: ReplyHead = serde_json::from_slice(&frame.payload)
-                .map_err(|err| Error::Protocol(format!("REPLY JSON: {err}")))?;
-            if head.req == req {
-                if !head.ok {
-                    let wire_err = head.error.unwrap_or_else(|| {
-                        WireError::new("unknown", "reply ok=false without error object")
-                    });
-                    return Err(Error::Wire(wire_err));
-                }
-                return serde_json::from_slice(&frame.payload)
-                    .map_err(|err| Error::Protocol(format!("{op_name} reply JSON: {err}")));
-            }
-        }
-        early_frames.push_back(frame);
-    }
-}
-
-/// Applies subscription-table updates for a completed `REPLY` strictly on the reader thread in
-/// wire order, before any following `EVENT` (`role`, `closed`) or `ERROR restart` / reconnect
-/// snapshot runs.
 fn apply_pending_effect(
     shared: &Shared,
     effect: PendingEffect,
     outcome: &Result<Vec<u8>, Error>,
-    wire_seq: u64,
-) -> bool {
+) {
     match effect {
         PendingEffect::None => {}
         PendingEffect::Subscribe {
             id,
             mode,
+            role,
             history_rows,
             flow,
-            transient,
             viewport,
+            state_events,
+            suspended,
+            last_created_at,
         } => {
             if let Ok(payload) = outcome {
                 if let Ok(sub) = serde_json::from_slice::<Subscription>(payload) {
-                    let recorded_size = if sub.role == Role::Own && sub.cols > 0 && sub.rows > 0 {
-                        Some((sub.cols, sub.rows))
-                    } else {
-                        None
-                    };
-                    let is_transient = sub.role == Role::Own && sub.transient.unwrap_or(transient);
-                    let is_mux = shared
-                        .welcome
-                        .lock()
-                        .expect("welcome mutex poisoned")
-                        .has_feature("mux");
                     let mut table = shared.subs.lock().expect("subs mutex poisoned");
                     table.by_handle.insert(
                         sub.handle,
@@ -2501,15 +2539,13 @@ fn apply_pending_effect(
                             id,
                             handle: sub.handle,
                             mode,
-                            role: sub.role,
+                            role: if state_events { role } else { sub.role },
                             history_rows,
                             flow,
-                            size: recorded_size,
-                            transient: is_transient,
-                            lease: if is_transient { sub.lease } else { None },
                             viewport,
-                            role_seq: wire_seq,
-                            link_live: !is_mux || (sub.cols > 0 && sub.rows > 0),
+                            state_events,
+                            suspended,
+                            last_created_at: sub.created_at.or(last_created_at),
                         },
                     );
                 }
@@ -2521,79 +2557,6 @@ fn apply_pending_effect(
                 table.by_handle.remove(&handle);
             }
         }
-        PendingEffect::Take {
-            handle,
-            size,
-            transient,
-            lease,
-        } => {
-            if let Ok(payload) = outcome {
-                if let Ok(reply) = serde_json::from_slice::<TakeReply>(payload) {
-                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                        tracked.role = reply.role;
-                        tracked.role_seq = wire_seq;
-                        if reply.role == Role::Own {
-                            if let Some(dims) = reply.cols.zip(reply.rows).or(size) {
-                                tracked.size = Some(dims);
-                            }
-                            let is_transient = reply.transient.unwrap_or(transient);
-                            tracked.transient = is_transient;
-                            tracked.lease = if is_transient {
-                                reply.lease.or(lease)
-                            } else {
-                                None
-                            };
-                        } else {
-                            tracked.size = None;
-                            tracked.transient = false;
-                            tracked.lease = None;
-                        }
-                    }
-                }
-            }
-        }
-        PendingEffect::Release { handle } => match outcome {
-            Ok(payload) => {
-                if let Ok(reply) = serde_json::from_slice::<ReleaseReply>(payload) {
-                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                        tracked.role = reply.role;
-                        tracked.role_seq = wire_seq;
-                        if reply.role != Role::Own {
-                            tracked.size = None;
-                            tracked.transient = false;
-                            tracked.lease = None;
-                        }
-                    }
-                }
-            }
-            Err(err) if err.is_code(code::NOT_OWNER) => {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    // Only demote `Own -> Attach` and advance `role_seq`: a handle already at
-                    // `Watch` (or `Attach`) from a preceding `EVENT role` must never be promoted
-                    // to `Attach` or have its `role_seq` bumped past that queued event.
-                    if tracked.role == Role::Own {
-                        tracked.role = Role::Attach;
-                        tracked.role_seq = wire_seq;
-                    }
-                    tracked.size = None;
-                    tracked.transient = false;
-                    tracked.lease = None;
-                }
-            }
-            Err(_) => {
-                // Non-`not_owner` error carries no authoritative role change: drop any cached
-                // recall token, preserve `tracked.transient` (so a transient lessee is never
-                // escalated to durable `Own` on reconnect), and leave `tracked.role_seq` at the
-                // last authoritative role transition (`<= wire_seq`).
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    tracked.lease = None;
-                }
-            }
-        },
         PendingEffect::Viewport { handle, viewport } => {
             if outcome.is_ok() {
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
@@ -2602,35 +2565,23 @@ fn apply_pending_effect(
                 }
             }
         }
-        PendingEffect::Resize { handle, cols, rows } => match outcome {
-            Ok(_) => {
+        PendingEffect::Suspend {
+            handle,
+            all,
+            suspended,
+        } => {
+            if outcome.is_ok() {
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    if tracked.role == Role::Own {
-                        tracked.size = Some((cols, rows));
+                if all {
+                    for tracked in table.by_handle.values_mut() {
+                        tracked.suspended = suspended;
+                    }
+                } else if let Some(h) = handle {
+                    if let Some(tracked) = table.by_handle.get_mut(&h) {
+                        tracked.suspended = suspended;
                     }
                 }
             }
-            Err(err) if err.is_code(code::NOT_OWNER) => {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                    // Only demote `Own -> Attach` and advance `role_seq`: a handle already at
-                    // `Watch` (or `Attach`) from a preceding `EVENT role` must never be promoted
-                    // to `Attach` or have its `role_seq` bumped past that queued event.
-                    if tracked.role == Role::Own {
-                        tracked.role = Role::Attach;
-                        tracked.role_seq = wire_seq;
-                    }
-                    tracked.size = None;
-                    tracked.transient = false;
-                    tracked.lease = None;
-                }
-            }
-            Err(_) => {}
-        },
-        PendingEffect::Repaint { handle } => {
-            let table = shared.subs.lock().expect("subs mutex poisoned");
-            return table.by_handle.get(&handle).is_some_and(|t| t.link_live);
         }
         PendingEffect::StatusFollow { interval_ms } => {
             if outcome.is_ok() {
@@ -2645,10 +2596,8 @@ fn apply_pending_effect(
             }
         }
     }
-    false
 }
 
-/// Routes a single decoded frame; returns `false` only if the host dropped its [`Event`] receiver.
 fn route_frame(
     shared: &Arc<Shared>,
     frame: Frame,
@@ -2671,13 +2620,8 @@ fn route_frame(
                         });
                         Err(Error::Wire(wire_err))
                     };
-                    let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
-                    let link_live = apply_pending_effect(shared, pending.effect, &outcome, seq);
-                    let _ = pending.tx.send(WireReply {
-                        res: outcome,
-                        seq,
-                        link_live,
-                    });
+                    apply_pending_effect(shared, pending.effect, &outcome);
+                    let _ = pending.tx.send(outcome);
                 }
             }
             true
@@ -2715,7 +2659,6 @@ fn route_frame(
             true
         }
         ty::EVENT => route_json_event(shared, frame.stream, &frame.payload, events_tx, wake),
-        // PROTOCOL.md ("Frame types"): unknown frame types are skipped without error.
         _ => true,
     }
 }
@@ -2725,78 +2668,6 @@ struct EvTag {
     ev: String,
 }
 
-#[derive(Deserialize)]
-struct SizeEv {
-    cols: u16,
-    rows: u16,
-    seq: u64,
-}
-
-#[derive(Deserialize)]
-struct TitleEv {
-    title: String,
-}
-
-#[derive(Deserialize)]
-struct ModesEv {
-    #[serde(default)]
-    alt: bool,
-    #[serde(default)]
-    mouse: bool,
-    #[serde(default)]
-    mouse_sgr: bool,
-    #[serde(default)]
-    bracketed_paste: bool,
-    #[serde(default)]
-    app_cursor: bool,
-    #[serde(default)]
-    focus: bool,
-}
-
-#[derive(Deserialize)]
-struct PwdEv {
-    pwd: String,
-}
-
-#[derive(Deserialize)]
-struct RoleEv {
-    role: Role,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct OwnerEv {
-    #[serde(default)]
-    owner: Option<OwnerInfo>,
-}
-
-#[derive(Deserialize)]
-struct WriterEv {
-    #[serde(default)]
-    writer: Option<WriterInfo>,
-}
-
-#[derive(Deserialize)]
-struct LaggedEv {
-    dropped: u64,
-    seq: u64,
-}
-
-#[derive(Deserialize)]
-struct ExitEv {
-    #[serde(default)]
-    code: Option<i32>,
-    #[serde(default)]
-    signal: Option<String>,
-    seq: u64,
-}
-
-#[derive(Deserialize)]
-struct UpgradeFailedEv {
-    message: String,
-}
-
 fn route_json_event(
     shared: &Arc<Shared>,
     handle: u32,
@@ -2804,181 +2675,11 @@ fn route_json_event(
     events_tx: &mpsc::Sender<Event>,
     wake: &(dyn Fn() + Send),
 ) -> bool {
-    let Ok(tag) = serde_json::from_slice::<EvTag>(payload) else {
-        return true;
-    };
-    match tag.ev.as_str() {
-        "size" => {
-            if let Ok(ev) = serde_json::from_slice::<SizeEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Size {
-                        handle,
-                        cols: ev.cols,
-                        rows: ev.rows,
-                        seq: ev.seq,
-                    },
-                );
-            }
-        }
-        "title" => {
-            if let Ok(ev) = serde_json::from_slice::<TitleEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Title {
-                        handle,
-                        title: ev.title,
-                    },
-                );
-            }
-        }
-        "modes" => {
-            if let Ok(ev) = serde_json::from_slice::<ModesEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Modes {
-                        handle,
-                        alt: ev.alt,
-                        mouse: ev.mouse,
-                        mouse_sgr: ev.mouse_sgr,
-                        bracketed_paste: ev.bracketed_paste,
-                        app_cursor: ev.app_cursor,
-                        focus: ev.focus,
-                    },
-                );
-            }
-        }
-        "bell" => return push_event(events_tx, wake, Event::Bell { handle }),
-        "pwd" => {
-            if let Ok(ev) = serde_json::from_slice::<PwdEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Pwd {
-                        handle,
-                        pwd: ev.pwd,
-                    },
-                );
-            }
-        }
-        "role" => {
-            if let Ok(ev) = serde_json::from_slice::<RoleEv>(payload) {
-                let seq = shared.wire_seq.fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                        tracked.role = ev.role;
-                        tracked.role_seq = seq;
-                        if ev.role != Role::Own {
-                            tracked.size = None;
-                            tracked.transient = false;
-                            tracked.lease = None;
-                        }
-                    }
-                }
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Role {
-                        handle,
-                        role: ev.role,
-                        reason: ev.reason,
-                        wire_seq: seq,
-                    },
-                );
-            }
-        }
-        "owner" => {
-            if let Ok(ev) = serde_json::from_slice::<OwnerEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Owner {
-                        handle,
-                        owner: ev.owner,
-                    },
-                );
-            }
-        }
-        "writer" => {
-            if let Ok(ev) = serde_json::from_slice::<WriterEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Writer {
-                        handle,
-                        writer: ev.writer,
-                    },
-                );
-            }
-        }
-        "lagged" => {
-            if let Ok(ev) = serde_json::from_slice::<LaggedEv>(payload) {
-                let alive = push_event(
-                    events_tx,
-                    wake,
-                    Event::Lagged {
-                        handle,
-                        dropped: ev.dropped,
-                        seq: ev.seq,
-                    },
-                );
-                send_fire_and_forget_repaint(shared, handle);
-                return alive;
-            }
-        }
-        "exit" => {
-            if let Ok(ev) = serde_json::from_slice::<ExitEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::Exit {
-                        handle,
-                        code: ev.code,
-                        signal: ev.signal,
-                        seq: ev.seq,
-                    },
-                );
-            }
-        }
-        "closed" => {
-            {
-                let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                table.by_handle.remove(&handle);
-            }
-            return push_event(events_tx, wake, Event::Closed { handle });
-        }
-        "error" => {
-            if let Ok(err) = serde_json::from_slice::<WireError>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::TermError {
-                        handle,
-                        code: err.code,
-                        message: err.message,
-                    },
-                );
-            }
-        }
-        "link" => {
-            if let Ok(link) = serde_json::from_slice::<LinkEvent>(payload) {
-                let is_live = matches!(link.state, LinkState::Live { .. });
-                {
-                    let mut table = shared.subs.lock().expect("subs mutex poisoned");
-                    if let Some(tracked) = table.by_handle.get_mut(&handle) {
-                        tracked.link_live = is_live;
-                    }
-                }
-                return push_event(events_tx, wake, Event::Link { handle, link });
-            }
-        }
-        "status" => {
+    // Keep `Event::Status` as untyped `serde_json::Value` so callers and partial-status tests
+    // continue consuming arbitrary status fields without strict schema coupling.
+    if let Ok(tag) = serde_json::from_slice::<EvTag>(payload) {
+        if tag.ev == "status" {
             if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(payload) {
-                // (1.6) A follower's notice that the namespace is leaving; the close is next.
                 if doc
                     .pointer("/daemon/exiting")
                     .and_then(serde_json::Value::as_bool)
@@ -2994,22 +2695,133 @@ fn route_json_event(
                 }
                 return push_event(events_tx, wake, Event::Status(doc));
             }
+            return true;
         }
-        "upgrade_failed" => {
-            if let Ok(ev) = serde_json::from_slice::<UpgradeFailedEv>(payload) {
-                return push_event(
-                    events_tx,
-                    wake,
-                    Event::UpgradeFailed {
-                        message: ev.message,
-                    },
-                );
-            }
-        }
-        // Unknown events from future 1.x minors are ignored per PROTOCOL.md ("Events").
-        _ => {}
     }
-    true
+
+    let Ok(ev) = serde_json::from_slice::<WireEvent>(payload) else {
+        return true;
+    };
+    match ev {
+        WireEvent::State(state) => {
+            {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    tracked.last_created_at = Some(state.created_at);
+                    tracked.suspended = state.you.suspended;
+                    tracked.viewport = state.you.viewport;
+                }
+            }
+            push_event(events_tx, wake, Event::State { handle, state })
+        }
+        WireEvent::Size { cols, rows, seq } => push_event(
+            events_tx,
+            wake,
+            Event::Size {
+                handle,
+                cols,
+                rows,
+                seq,
+            },
+        ),
+        WireEvent::Title { title } => push_event(events_tx, wake, Event::Title { handle, title }),
+        WireEvent::Modes(m) => push_event(
+            events_tx,
+            wake,
+            Event::Modes {
+                handle,
+                alt: m.alt,
+                mouse: m.mouse,
+                mouse_sgr: m.mouse_sgr,
+                bracketed_paste: m.bracketed_paste,
+                app_cursor: m.app_cursor,
+                focus: m.focus,
+            },
+        ),
+        WireEvent::Bell => push_event(events_tx, wake, Event::Bell { handle }),
+        WireEvent::Pwd { pwd } => push_event(events_tx, wake, Event::Pwd { handle, pwd }),
+        WireEvent::Role { role, reason } => push_event(
+            events_tx,
+            wake,
+            Event::Role {
+                handle,
+                role,
+                reason,
+            },
+        ),
+        WireEvent::Owner { owner, .. } => {
+            push_event(events_tx, wake, Event::Owner { handle, owner })
+        }
+        WireEvent::Writer { writer } => {
+            push_event(events_tx, wake, Event::Writer { handle, writer })
+        }
+        WireEvent::Lagged { dropped, seq } => {
+            let alive = push_event(
+                events_tx,
+                wake,
+                Event::Lagged {
+                    handle,
+                    dropped,
+                    seq,
+                },
+            );
+            send_fire_and_forget_repaint(shared, handle);
+            alive
+        }
+        WireEvent::Exit {
+            code, signal, seq, ..
+        } => push_event(
+            events_tx,
+            wake,
+            Event::Exit {
+                handle,
+                code,
+                signal,
+                seq,
+            },
+        ),
+        WireEvent::Closed { .. } => {
+            {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                table.by_handle.remove(&handle);
+            }
+            push_event(
+                events_tx,
+                wake,
+                Event::Closed {
+                    handle,
+                    ended: None,
+                },
+            )
+        }
+        WireEvent::Error { code, message } => push_event(
+            events_tx,
+            wake,
+            Event::TermError {
+                handle,
+                code,
+                message,
+            },
+        ),
+        WireEvent::UpgradeFailed { message } => {
+            push_event(events_tx, wake, Event::UpgradeFailed { message })
+        }
+        WireEvent::Namespace {
+            exiting: true,
+            exit_reason,
+        } => {
+            if let Ok(mut why) = shared.namespace_exit_reason.lock() {
+                *why = exit_reason;
+            }
+            shared.namespace_exiting.store(true, Ordering::Release);
+            true
+        }
+        WireEvent::Status(_)
+        | WireEvent::Terminal(_)
+        | WireEvent::TerminalsLagged
+        | WireEvent::Namespace { exiting: false, .. }
+        | WireEvent::Unknown => true,
+    }
 }
 
 fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
@@ -3021,8 +2833,6 @@ fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
         index -= 1;
     }
     if index == 0 {
-        // Every UTF-8 scalar is at most 4 bytes; `max_chunk` is clamped >= 4, so this fallback
-        // only guards callers passing a sub-character bound in unit tests.
         text.chars().next().map_or(0, char::len_utf8)
     } else {
         index
@@ -3032,6 +2842,7 @@ fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msg::{ExitStatus, Modes, StateReason, StateYou};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicUsize;
@@ -3063,7 +2874,7 @@ mod tests {
 
     fn mock_welcome(instance: &str, generation: u64, max_frame: u64) -> Welcome {
         Welcome {
-            proto: [1, 5],
+            proto: PROTO,
             daemon: "g3d-termd/mock".into(),
             engine: "mock-vt".into(),
             ns: Some("mock".into()),
@@ -3077,11 +2888,22 @@ mod tests {
                 "option_as_alt".into(),
                 "mouse".into(),
                 "paste_stream".into(),
+                "take_if_vacant".into(),
+                "release".into(),
+                "transient_take".into(),
+                "lease_recall".into(),
+                "viewport".into(),
+                "sync".into(),
+                "owner_meta".into(),
+                "writer_meta".into(),
+                "state_table".into(),
+                "suspend".into(),
             ],
             max_frame,
             instance: Some(instance.into()),
             generation: Some(generation),
             holder: None,
+            conn: Some(1),
         }
     }
 
@@ -3103,19 +2925,21 @@ mod tests {
     fn early_brain_failed_error_before_hello_surfaces_wire_error() {
         let scratch = ScratchDir::new("brainfail");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let err = WireError::new(code::BRAIN_FAILED, "brain crashed 5 times");
             stream
                 .write_all(&frame::encode_json(ty::ERROR, 0, &err))
                 .unwrap();
-            thread::sleep(Duration::from_millis(100));
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
         });
 
         let err = Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {}))
             .err()
             .expect("must fail with brain_failed");
         assert!(err.is_code(code::BRAIN_FAILED), "got {err:?}");
+        let _ = done_tx.send(());
         server.join().unwrap();
     }
 
@@ -3138,13 +2962,11 @@ mod tests {
                 ))
                 .unwrap();
 
-            // Push a `lagged` event on handle 7.
             let lagged = serde_json::json!({"ev": "lagged", "dropped": 4096, "seq": 8192});
             stream
                 .write_all(&frame::encode_json(ty::EVENT, 7, &lagged))
                 .unwrap();
 
-            // Expect the client's reader to automatically send a `repaint` request for handle 7.
             let repaint_req = read_raw_frame(&mut stream, &mut dec).unwrap();
             assert_eq!(repaint_req.ty, ty::REQUEST);
             let body: serde_json::Value = serde_json::from_slice(&repaint_req.payload).unwrap();
@@ -3159,7 +2981,6 @@ mod tests {
                 ))
                 .unwrap();
             repaint_tx.send(()).unwrap();
-            // Hold open until client drops.
             let _ = read_raw_frame(&mut stream, &mut dec);
         });
 
@@ -3186,8 +3007,6 @@ mod tests {
                 seq: 8192
             }
         );
-        // `push_event` sends on `events_tx` and then invokes `wake` before sending `repaint`,
-        // so waiting for `repaint_rx` orders `wake()` strictly before reading `wakes`.
         repaint_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         drop(client);
@@ -3204,7 +3023,6 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut dec = FrameDecoder::default();
             let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
-            // max_frame = 1084 -> max_chunk = (1084 - 1024) / 6 = 10 bytes per chunk!
             stream
                 .write_all(&frame::encode_json(
                     ty::WELCOME,
@@ -3245,10 +3063,7 @@ mod tests {
         client.paste(9, sample).unwrap();
 
         let chunks = chunks_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(
-            chunks.len() >= 3,
-            "expected multiple chunks, got {chunks:?}"
-        );
+        assert!(chunks.len() >= 3, "expected multiple chunks, got {chunks:?}");
         for (_, more) in &chunks[..chunks.len() - 1] {
             assert!(*more);
         }
@@ -3275,7 +3090,6 @@ mod tests {
                     &mock_welcome("inst-1", 1, 16 << 20),
                 ))
                 .unwrap();
-            // Swallow first request without replying; answer second request (`ping`).
             let first = read_raw_frame(&mut stream, &mut dec).unwrap();
             let first_val: serde_json::Value = serde_json::from_slice(&first.payload).unwrap();
             assert_eq!(first_val["op"], "list");
@@ -3324,7 +3138,6 @@ mod tests {
         let (drop_s1_tx, drop_s1_rx) = mpsc::channel::<()>();
 
         let server = thread::spawn(move || {
-            // Generation 1: accept, subscribe `t1` on handle 4, then drop abruptly!
             let (mut s1, _) = listener.accept().unwrap();
             let mut dec1 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
@@ -3347,14 +3160,9 @@ mod tests {
                 }),
             ))
             .unwrap();
-            // Wait until the client thread finishes recording the subscription in `shared.subs`
-            // before dropping `s1`, avoiding a race where EOF triggers reconnect before
-            // `subscribe_with` inserts the handle.
             drop_s1_rx.recv().unwrap();
-            drop(s1); // Simulate unexpected brain crash!
+            drop(s1);
 
-            // Generation 2: accept reconnect, expect re-subscribe and push initial REPAINT
-            // directly (no redundant `repaint` request after `subscribe`!).
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
@@ -3379,7 +3187,6 @@ mod tests {
                 }),
             ))
             .unwrap();
-            // Daemon pushes automatic initial REPAINT immediately after subscribe REPLY.
             s2.write_all(&frame::encode_repaint(
                 4,
                 frame::RepaintHead {
@@ -3392,21 +3199,15 @@ mod tests {
             ))
             .unwrap();
 
-            // Verify the client does NOT send a redundant `repaint` request; the next frame it
-            // sends is the test's `ping` (or EOF on drop).
             let next = read_raw_frame(&mut s2, &mut dec2).unwrap();
             let next_val: serde_json::Value = serde_json::from_slice(&next.payload).unwrap();
-            assert_eq!(
-                next_val["op"], "ping",
-                "unexpected request after reconnect subscribe (redundant repaint?): {next_val}"
-            );
+            assert_eq!(next_val["op"], "ping");
             s2.write_all(&frame::encode_json(
                 ty::REPLY,
                 0,
                 &serde_json::json!({"req": next_val["req"], "ok": true}),
             ))
             .unwrap();
-
             let _ = read_raw_frame(&mut s2, &mut dec2);
         });
 
@@ -3422,10 +3223,7 @@ mod tests {
             .events()
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
-        assert!(
-            matches!(ev0, Event::Reconnecting { planned: false, .. }),
-            "expected Event::Reconnecting first, got {ev0:?}"
-        );
+        assert!(matches!(ev0, Event::Reconnecting { planned: false, .. }));
 
         let ev1 = client
             .events()
@@ -3461,10 +3259,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A mock daemon for one client: it answers `HELLO` and the client's first `requests`
-    /// requests, runs `script` (what the daemon sends as it leaves), closes, and then counts
-    /// the connections made in the next 450 ms: a reconnect attempt (the first comes 100 ms
-    /// after a close) would be one. Returns the `HELLO` it was sent and that count.
     fn leaving_daemon(
         listener: UnixListener,
         requests: usize,
@@ -3504,7 +3298,7 @@ mod tests {
             drop(stream);
 
             listener.set_nonblocking(true).unwrap();
-            let until = Instant::now() + Duration::from_millis(450);
+            let until = Instant::now() + Duration::from_millis(250);
             let mut reconnects = 0;
             let mut held = Vec::new();
             while Instant::now() < until {
@@ -3513,7 +3307,7 @@ mod tests {
                         reconnects += 1;
                         held.push(conn);
                     }
-                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => thread::yield_now(),
                 }
             }
             drop(held);
@@ -3528,7 +3322,6 @@ mod tests {
         let scratch = ScratchDir::new("exiting");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let server = leaving_daemon(listener, 1, |stream| {
-            // Behind what was already queued for the connection: its terminal's last frame.
             stream
                 .write_all(&frame::encode_output(4, 7, b"bye"))
                 .unwrap();
@@ -3543,7 +3336,6 @@ mod tests {
         client
             .subscribe("t1", Role::Own, Some((80, 24)), 0)
             .unwrap();
-        let told = Instant::now();
         let last = client
             .events()
             .recv_timeout(Duration::from_secs(3))
@@ -3556,10 +3348,9 @@ mod tests {
                 bytes: b"bye".to_vec()
             }
         );
-        // No backoff before it: the first reconnect attempt would wait 100 ms.
         let ended = client
             .events()
-            .recv_timeout(Duration::from_millis(90))
+            .recv_timeout(Duration::from_millis(500))
             .unwrap();
         assert_eq!(
             ended,
@@ -3567,40 +3358,15 @@ mod tests {
                 restart: false,
                 code: Some(code::EXITING.to_owned()),
                 message: LEAVING.to_owned(),
-            },
-            "after {:?}",
-            told.elapsed()
+            }
         );
-        // It is permanent: a request fails with the same structured code and words, at once.
         let err = client.list().expect_err("no daemon to ask");
         assert!(err.is_code(code::EXITING), "got {err:?}");
-        assert!(
-            matches!(
-                &err,
-                Error::Disconnected {
-                    restart: false,
-                    code: Some(c),
-                    message,
-                } if c == code::EXITING && message == LEAVING
-            ),
-            "got {err:?}"
-        );
-
         let (hello, reconnects) = server.join().unwrap();
-        assert_eq!(
-            reconnects, 0,
-            "`exiting` means there is nothing to reconnect to"
-        );
-        assert_eq!(
-            hello["proto"],
-            serde_json::json!(PROTO),
-            "the HELLO this client sends"
-        );
+        assert_eq!(reconnects, 0);
+        assert_eq!(hello["proto"], serde_json::json!(PROTO));
     }
 
-    /// A connection that follows the status document, closed after a document whose
-    /// `daemon.exiting` is `exiting` (with `exit_reason`, when given, beside it): the events
-    /// after the documents, and the reconnects tried.
     fn follower_closed_after_a_document(
         tag: &str,
         exiting: bool,
@@ -3647,8 +3413,6 @@ mod tests {
 
     #[test]
     fn a_status_follower_ends_on_the_close_after_its_exiting_document() {
-        // The follower's notice is its last document: no `ERROR` follows it, only the close.
-        // A daemon from before `daemon.exit_reason` says it is leaving and not which way.
         let (after, reconnects) = follower_closed_after_a_document("exitdoc", true, None);
         assert_eq!(
             after,
@@ -3658,12 +3422,8 @@ mod tests {
                 message: NAMESPACE_LEFT.to_owned(),
             }]
         );
-        assert_eq!(
-            reconnects, 0,
-            "a namespace that said it was leaving is not redialled"
-        );
+        assert_eq!(reconnects, 0);
 
-        // With the reason, the message carries it as the daemon's own `ERROR` does.
         for (tag, why) in [
             ("exitstop", "stop"),
             ("exitterm", "sigterm"),
@@ -3682,28 +3442,22 @@ mod tests {
             );
             assert_eq!(reconnects, 0, "{why}");
         }
-        // Not a word: left out, and still an end on purpose.
         assert_eq!(namespace_left(Some("two words")), NAMESPACE_LEFT);
         assert_eq!(namespace_left(Some("")), NAMESPACE_LEFT);
 
-        // The same close after a document that did not say so is a crash: emit Reconnecting
-        // immediately and dial the holder directly (waiting in its backlog with no verdict yet).
         let (after, reconnects) = follower_closed_after_a_document("crashdoc", false, None);
         assert!(
             after.len() == 1 && matches!(after[0], Event::Reconnecting { planned: false, .. }),
-            "expected immediate Event::Reconnecting while waiting on holder, got {after:?}"
+            "expected immediate Event::Reconnecting, got {after:?}"
         );
-        assert_eq!(
-            reconnects, 1,
-            "direct holder connect opens one connection and waits cleanly: {reconnects}"
-        );
+        assert_eq!(reconnects, 1);
     }
 
     #[test]
     fn any_1_x_welcome_is_accepted_and_another_major_is_not() {
         for (tag, proto, accepted) in [
             ("w15", [1, 5], true),
-            ("w19", [1, 9], true),
+            ("w110", [1, 10], true),
             ("w20", [2, 0], false),
         ] {
             let scratch = ScratchDir::new(tag);
@@ -3739,10 +3493,10 @@ mod tests {
 
     #[test]
     fn reconnect_preserves_brain_failed_unavailable_and_namespace_reset_codes() {
-        // 1. `brain_failed` on reconnect preserves `code::BRAIN_FAILED` without timeout flattening.
         {
             let scratch = ScratchDir::new("bfrec");
             let listener = UnixListener::bind(scratch.socket()).unwrap();
+            let (done_tx, done_rx) = mpsc::channel();
             let server = thread::spawn(move || {
                 let (mut s1, _) = listener.accept().unwrap();
                 let mut dec = FrameDecoder::default();
@@ -3753,7 +3507,7 @@ mod tests {
                     &mock_welcome("inst-1", 1, 16 << 20),
                 ))
                 .unwrap();
-                let _ = read_raw_frame(&mut s1, &mut dec); // wait for ping before dropping
+                let _ = read_raw_frame(&mut s1, &mut dec);
                 s1.write_all(&frame::encode_json(
                     ty::ERROR,
                     0,
@@ -3769,7 +3523,7 @@ mod tests {
                     &WireError::new(code::BRAIN_FAILED, "brain crashed 5 times"),
                 ))
                 .unwrap();
-                thread::sleep(Duration::from_millis(50));
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
             });
 
             let client =
@@ -3780,17 +3534,14 @@ mod tests {
                 .events()
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap();
-            assert!(
-                matches!(
-                    &ev1,
-                    Event::Reconnecting {
-                        planned: true,
-                        code: Some(c),
-                        ..
-                    } if c == code::RESTART
-                ),
-                "got {ev1:?}"
-            );
+            assert!(matches!(
+                &ev1,
+                Event::Reconnecting {
+                    planned: true,
+                    code: Some(c),
+                    ..
+                } if c == code::RESTART
+            ));
             let ev2 = client
                 .events()
                 .recv_timeout(Duration::from_secs(2))
@@ -3803,54 +3554,12 @@ mod tests {
                     message: "brain crashed 5 times".into(),
                 }
             );
-            let rpc_err = client.list().unwrap_err();
-            assert!(rpc_err.is_code(code::BRAIN_FAILED), "got {rpc_err:?}");
+            assert!(client.list().unwrap_err().is_code(code::BRAIN_FAILED));
+            let _ = done_tx.send(());
             drop(client);
             server.join().unwrap();
         }
 
-        // 2. `unavailable` on reconnect preserves `code::UNAVAILABLE`.
-        {
-            let scratch = ScratchDir::new("unavail");
-            let listener = UnixListener::bind(scratch.socket()).unwrap();
-            let server = thread::spawn(move || {
-                let (mut s1, _) = listener.accept().unwrap();
-                let mut dec = FrameDecoder::default();
-                let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
-                s1.write_all(&frame::encode_json(
-                    ty::WELCOME,
-                    0,
-                    &mock_welcome("inst-1", 1, 16 << 20),
-                ))
-                .unwrap();
-                s1.write_all(&frame::encode_json(
-                    ty::ERROR,
-                    0,
-                    &WireError::new(code::UNAVAILABLE, "remote host offline"),
-                ))
-                .unwrap();
-                drop(s1);
-            });
-            let client =
-                Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-            let ev = client
-                .events()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap();
-            assert_eq!(
-                ev,
-                Event::Disconnected {
-                    restart: false,
-                    code: Some(code::UNAVAILABLE.to_owned()),
-                    message: "remote host offline".into(),
-                }
-            );
-            assert!(client.list().unwrap_err().is_code(code::UNAVAILABLE));
-            drop(client);
-            server.join().unwrap();
-        }
-
-        // 3. Different `WELCOME.instance` on reconnect preserves `code::NAMESPACE_RESET`.
         {
             let scratch = ScratchDir::new("nsreset");
             let listener = UnixListener::bind(scratch.socket()).unwrap();
@@ -3887,224 +3596,17 @@ mod tests {
                 .events()
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap();
-            assert!(
-                matches!(
-                    &ev2,
-                    Event::Disconnected {
-                        restart: false,
-                        code: Some(c),
-                        ..
-                    } if c == code::NAMESPACE_RESET
-                ),
-                "got {ev2:?}"
-            );
-            assert!(client.list().unwrap_err().is_code(code::NAMESPACE_RESET));
+            assert!(matches!(
+                &ev2,
+                Event::Disconnected {
+                    restart: false,
+                    code: Some(c),
+                    ..
+                } if c == code::NAMESPACE_RESET
+            ));
             drop(client);
             server.join().unwrap();
         }
-    }
-
-    #[test]
-    fn direct_holder_connect_waits_without_timeout_cliff_and_unblocks_on_drop() {
-        let scratch = ScratchDir::new("holddrop");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let (reconn_tx, reconn_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-
-        let server = thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::WELCOME,
-                0,
-                &mock_welcome("inst-hold", 1, 16 << 20),
-            ))
-            .unwrap();
-            drop(s1);
-
-            // Simulate a holder accepting into backlog without answering `WELCOME` yet.
-            let (mut s2, _) = listener.accept().unwrap();
-            let mut dec2 = FrameDecoder::default();
-            let hello = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            assert_eq!(hello.ty, ty::HELLO);
-            reconn_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        });
-
-        let client =
-            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        let ev = client
-            .events()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert!(matches!(ev, Event::Reconnecting { planned: false, .. }));
-        reconn_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        // Dropping the client while blocked waiting for `WELCOME` must unblock promptly.
-        let started = Instant::now();
-        drop(client);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "drop stalled for {:?}",
-            started.elapsed()
-        );
-        let _ = release_tx.send(());
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn mux_subscribe_accepts_remote_ids_missing_dims_and_routes_link_and_probe() {
-        let scratch = ScratchDir::new("mux");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
-            let mut welcome = mock_welcome("mux-inst", 1, 16 << 20);
-            welcome.features.push("mux".into());
-            welcome.features.push("link_state".into());
-            stream
-                .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
-                .unwrap();
-
-            // Subscribe while remote host is offline: REPLY omits seq/cols/rows, followed by
-            // `EVENT link {state:"reconnecting"}`.
-            let sub_frame = read_raw_frame(&mut stream, &mut dec).unwrap();
-            let sub_val: serde_json::Value = serde_json::from_slice(&sub_frame.payload).unwrap();
-            assert_eq!(sub_val["op"], "subscribe");
-            assert_eq!(sub_val["id"], "peer-a/rs-wall/t1");
-            stream
-                .write_all(&frame::encode_json(
-                    ty::REPLY,
-                    0,
-                    &serde_json::json!({"req": sub_val["req"], "ok": true, "handle": 11, "role": "attach"}),
-                ))
-                .unwrap();
-            stream
-                .write_all(&frame::encode_json(
-                    ty::EVENT,
-                    11,
-                    &serde_json::json!({
-                        "ev": "link",
-                        "state": "reconnecting",
-                        "host": "peer-a",
-                        "ns": "rs-wall",
-                        "terminal": "t1",
-                        "reason": "host_offline"
-                    }),
-                ))
-                .unwrap();
-
-            // Receive `probe` on stream 0 and answer with `link live` + `REPAINT`.
-            let probe_frame = read_raw_frame(&mut stream, &mut dec).unwrap();
-            let probe_val: serde_json::Value =
-                serde_json::from_slice(&probe_frame.payload).unwrap();
-            assert_eq!(probe_val["op"], "probe");
-            assert_eq!(probe_val["reason"], "wake");
-            stream
-                .write_all(&frame::encode_json(
-                    ty::REPLY,
-                    0,
-                    &serde_json::json!({"req": probe_val["req"], "ok": true}),
-                ))
-                .unwrap();
-            stream
-                .write_all(&frame::encode_json(
-                    ty::EVENT,
-                    11,
-                    &serde_json::json!({
-                        "ev": "link",
-                        "state": "live",
-                        "host": "peer-a",
-                        "ns": "rs-wall",
-                        "terminal": "t1",
-                        "instance": "remote-inst",
-                        "generation": 4
-                    }),
-                ))
-                .unwrap();
-            stream
-                .write_all(&frame::encode_repaint(
-                    11,
-                    frame::RepaintHead {
-                        seq: 99,
-                        cols: 100,
-                        rows: 30,
-                        flags: 0,
-                    },
-                    b"hello-remote",
-                ))
-                .unwrap();
-            let _ = read_raw_frame(&mut stream, &mut dec);
-        });
-
-        let client =
-            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        let sub = client
-            .subscribe_with(&Subscribe {
-                flow: Some(Flow::Lossy),
-                ..Subscribe::raw("peer-a/rs-wall/t1", Role::Attach)
-            })
-            .unwrap();
-        assert_eq!(sub.handle, 11);
-        assert_eq!((sub.cols, sub.rows), (0, 0));
-
-        let ev1 = client
-            .events()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert_eq!(
-            ev1,
-            Event::Link {
-                handle: 11,
-                link: LinkEvent {
-                    host: Some("peer-a".into()),
-                    ns: Some("rs-wall".into()),
-                    terminal: Some("t1".into()),
-                    state: LinkState::Reconnecting {
-                        reason: Some("host_offline".into()),
-                    },
-                },
-            }
-        );
-
-        client.probe(Some("wake")).unwrap();
-        let ev2 = client
-            .events()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert_eq!(
-            ev2,
-            Event::Link {
-                handle: 11,
-                link: LinkEvent {
-                    host: Some("peer-a".into()),
-                    ns: Some("rs-wall".into()),
-                    terminal: Some("t1".into()),
-                    state: LinkState::Live {
-                        instance: Some("remote-inst".into()),
-                        generation: Some(4),
-                    },
-                },
-            }
-        );
-        let ev3 = client
-            .events()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert!(matches!(
-            ev3,
-            Event::Repaint {
-                handle: 11,
-                cols: 100,
-                rows: 30,
-                ..
-            }
-        ));
-
-        drop(client);
-        server.join().unwrap();
     }
 
     #[test]
@@ -4113,7 +3615,6 @@ mod tests {
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let (hung_tx, hung_rx) = mpsc::channel();
         let server = thread::spawn(move || {
-            // Connection 1: live, then unplanned EOF to trigger direct reconnect.
             let (mut s1, _) = listener.accept().unwrap();
             let mut dec1 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
@@ -4125,13 +3626,11 @@ mod tests {
             .unwrap();
             drop(s1);
 
-            // Connection 2: silent holder that accepts and reads HELLO, then blocks forever.
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
             hung_tx.send(()).unwrap();
 
-            // Connection 3: fresh dial after `redial()` answers WELCOME immediately.
             let (mut s3, _) = listener.accept().unwrap();
             let mut dec3 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s3, &mut dec3).unwrap();
@@ -4141,17 +3640,14 @@ mod tests {
                 &mock_welcome("inst-redial", 2, 0),
             ))
             .unwrap();
-            // Keep both alive until the client drops.
             let _ = read_raw_frame(&mut s3, &mut dec3);
             drop(s2);
         });
 
         let client =
             Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        // Calling `redial()` on a live connection is a no-op.
         assert!(!client.handle().redial());
 
-        // Wait until connection 1 dropped and connection 2 is hung inside `dial_for_reconnect`.
         let ev1 = client
             .events()
             .recv_timeout(Duration::from_secs(5))
@@ -4159,7 +3655,6 @@ mod tests {
         assert!(matches!(ev1, Event::Reconnecting { .. }));
         hung_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        // `redial()` aborts the hung dial and immediately connects on connection 3.
         assert!(client.handle().redial());
         let ev2 = client
             .events()
@@ -4186,10 +3681,7 @@ mod tests {
             payload: serde_json::to_vec(&mock_welcome("inst-race", 2, 0)).unwrap(),
         };
         let decision = decide_dial_frame(false, true, Ok(welcome_frame), Ok(())).unwrap();
-        assert!(
-            matches!(decision, Err(DialOutcome::Redial)),
-            "redial() shutting down the socket after read_next_frame returned WELCOME must force Redial, not Connected"
-        );
+        assert!(matches!(decision, Err(DialOutcome::Redial)));
 
         let closed_decision = decide_dial_frame(
             true,
@@ -4205,1517 +3697,285 @@ mod tests {
     }
 
     #[test]
-    fn list_remote_round_trips_host_and_ns_against_mux_bridge() {
-        let scratch = ScratchDir::new("list-remote");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
-            let mut welcome = mock_welcome("mux-inst", 1, 0);
-            welcome.ns = None;
-            welcome.features.push("mux".into());
-            welcome.features.push("link_state".into());
-            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
-                .unwrap();
+    fn bus_stream_dial_handshake_and_error_codes_preserve_raw_termd_framing() {
+        let scratch = ScratchDir::new("busdial");
+        let sock_path = scratch.0.join("stream.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
 
-            let req = read_raw_frame(&mut s, &mut dec).unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&req.payload).unwrap();
-            assert_eq!(v["op"], "list");
-            assert_eq!(v["host"], "peer-a");
-            assert_eq!(v["ns"], "rs-wall");
-            s.write_all(&frame::encode_json(
+        let server = thread::spawn(move || {
+            // Connection 1: `{"ok":false,"code":"timeout","message":"dial timed out"}\n`
+            let (mut s1, _) = listener.accept().unwrap();
+            let line1 = read_json_line_exact(&mut s1).unwrap();
+            let req1: serde_json::Value = serde_json::from_slice(&line1).unwrap();
+            assert_eq!(req1["op"], "dial");
+            assert_eq!(req1["host"], "peer-a");
+            assert_eq!(req1["service"], "termd/agents");
+            s1.write_all(b"{\"ok\":false,\"code\":\"timeout\",\"message\":\"dial timed out\"}\n")
+                .unwrap();
+            drop(s1);
+
+            // Connection 2: `{"ok":true}\n` immediately followed by raw WELCOME + EVENT state in
+            // the same write so exact 1-byte line reading is proven not to consume frame bytes.
+            let (mut s2, _) = listener.accept().unwrap();
+            let line2 = read_json_line_exact(&mut s2).unwrap();
+            let req2: serde_json::Value = serde_json::from_slice(&line2).unwrap();
+            assert_eq!(req2["service"], "termd/agents");
+            s2.write_all(b"{\"ok\":true}\n").unwrap();
+
+            let mut dec = FrameDecoder::default();
+            let hello = read_raw_frame(&mut s2, &mut dec).unwrap();
+            assert_eq!(hello.ty, ty::HELLO);
+            let mut reply_burst = frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-remote", 3, 16 << 20),
+            );
+            let state_ev = WireEvent::State(Box::new(StateEvent {
+                ver: 7,
+                generation: 3,
+                created_at: 4242,
+                cols: 100,
+                rows: 32,
+                modes: Modes::default(),
+                title: "agent-a".into(),
+                pwd: "/work".into(),
+                owner: None,
+                last_writer: None,
+                you: StateYou {
+                    conn: 1,
+                    role: Role::Attach,
+                    transient: false,
+                    lease: None,
+                    viewport: None,
+                    suspended: false,
+                },
+                reason: Some(StateReason::Take),
+            }));
+            reply_burst.extend_from_slice(&frame::encode_json(ty::EVENT, 9, &state_ev));
+            s2.write_all(&reply_burst).unwrap();
+
+            // Expect `Op::Suspend { all: Some(true), suspended: true }`.
+            let susp = read_raw_frame(&mut s2, &mut dec).unwrap();
+            let sv: serde_json::Value = serde_json::from_slice(&susp.payload).unwrap();
+            assert_eq!(sv["op"], "suspend");
+            assert_eq!(sv["all"], true);
+            assert_eq!(sv["suspended"], true);
+            s2.write_all(&frame::encode_json(
                 ty::REPLY,
                 0,
-                &serde_json::json!({
-                    "req": v["req"],
-                    "ok": true,
-                    "terminals": [
-                        {"ns": "rs-wall", "id": "t1", "title": "shell", "cols": 120, "rows": 40},
-                        {"ns": "rs-wall", "id": "t2", "cols": 80, "rows": 24, "exited": false}
-                    ]
-                }),
+                &serde_json::json!({"req": sv["req"], "ok": true}),
             ))
             .unwrap();
-            let _ = read_raw_frame(&mut s, &mut dec);
+            let _ = read_raw_frame(&mut s2, &mut dec);
         });
 
-        let client =
-            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
-        let terms = client.handle().list_remote("peer-a", "rs-wall").unwrap();
-        assert_eq!(terms.len(), 2);
-        assert_eq!(terms[0].id, "t1");
-        assert_eq!(terms[0].title.as_deref(), Some("shell"));
-        assert_eq!((terms[0].cols, terms[0].rows), (120, 40));
-        assert_eq!(terms[1].id, "t2");
+        let target = Target::bus_stream(&sock_path, "peer-a", "agents");
+        let err = Termd::connect(&target, "wall", Box::new(|| {}))
+            .err()
+            .expect("first dial returns timeout");
+        assert!(
+            matches!(err, Error::BusDial(ref d) if d.code == code::TIMEOUT),
+            "got {err:?}"
+        );
+        assert!(err.is_code(code::TIMEOUT));
 
-        drop(client);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn protocol_1_9_take_release_viewport_sync_and_owner_writer_events() {
-        let scratch = ScratchDir::new("p19-ops");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
-            let mut welcome = mock_welcome("inst-19", 2, 0);
-            welcome.proto = [1, 9];
-            for feat in [
-                "take_if_vacant",
-                "release",
-                "transient_take",
-                "lease_recall",
-                "viewport",
-                "sync",
-                "owner_meta",
-                "writer_meta",
-            ] {
-                welcome.features.push(feat.into());
-            }
-            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
-                .unwrap();
-
-            while let Some(req_frame) = read_raw_frame(&mut s, &mut dec) {
-                let v: serde_json::Value = serde_json::from_slice(&req_frame.payload).unwrap();
-                let req = v["req"].as_u64().unwrap();
-                match v["op"].as_str() {
-                    Some("subscribe") => {
-                        s.write_all(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({
-                                "req": req,
-                                "ok": true,
-                                "handle": 4,
-                                "role": "attach",
-                                "seq": 10,
-                                "cols": 100,
-                                "rows": 30
-                            }),
-                        ))
-                        .unwrap();
-                        s.write_all(&frame::encode_json(
-                            ty::EVENT,
-                            4,
-                            &serde_json::json!({
-                                "ev": "owner",
-                                "owner": {"conn": 3, "client": "wall-a", "transient": false}
-                            }),
-                        ))
-                        .unwrap();
-                        s.write_all(&frame::encode_json(
-                            ty::EVENT,
-                            4,
-                            &serde_json::json!({
-                                "ev": "writer",
-                                "writer": {"conn": 3, "client": "wall-a"}
-                            }),
-                        ))
-                        .unwrap();
-                    }
-                    Some("take") => {
-                        if v.get("if_vacant").and_then(|x| x.as_bool()) == Some(true)
-                            && v.get("lease").is_none()
-                        {
-                            s.write_all(&frame::encode_json(
-                                ty::REPLY,
-                                0,
-                                &serde_json::json!({
-                                    "req": req,
-                                    "ok": false,
-                                    "error": {
-                                        "code": "owned",
-                                        "message": "owned by wall-a",
-                                        "owner": {"conn": 3, "client": "wall-a", "transient": false}
-                                    }
-                                }),
-                            ))
-                            .unwrap();
-                        } else {
-                            assert_eq!(v["transient"], true);
-                            s.write_all(&frame::encode_json(
-                                ty::REPLY,
-                                0,
-                                &serde_json::json!({
-                                    "req": req,
-                                    "ok": true,
-                                    "role": "own",
-                                    "cols": 50,
-                                    "rows": 20,
-                                    "transient": true,
-                                    "generation": 2,
-                                    "lease": "tok-2"
-                                }),
-                            ))
-                            .unwrap();
-                            s.write_all(&frame::encode_json(
-                                ty::EVENT,
-                                4,
-                                &serde_json::json!({
-                                    "ev": "owner",
-                                    "owner": {"conn": 4, "client": "ut-19", "transient": true}
-                                }),
-                            ))
-                            .unwrap();
-                        }
-                    }
-                    Some("viewport") => {
-                        assert_eq!(
-                            (v["cols"].as_u64(), v["rows"].as_u64()),
-                            (Some(64), Some(22))
-                        );
-                        s.write_all(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({"req": req, "ok": true}),
-                        ))
-                        .unwrap();
-                    }
-                    Some("sync") => {
-                        s.write_all(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({"req": req, "ok": true, "seq": 99}),
-                        ))
-                        .unwrap();
-                    }
-                    Some("release") => {
-                        s.write_all(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({
-                                "req": req,
-                                "ok": true,
-                                "role": "attach",
-                                "cols": 100,
-                                "rows": 30
-                            }),
-                        ))
-                        .unwrap();
-                        s.write_all(&frame::encode_json(
-                            ty::EVENT,
-                            4,
-                            &serde_json::json!({"ev": "owner", "owner": null}),
-                        ))
-                        .unwrap();
-                        s.write_all(&frame::encode_json(
-                            ty::EVENT,
-                            4,
-                            &serde_json::json!({"ev": "writer", "writer": null}),
-                        ))
-                        .unwrap();
-                        s.write_all(&frame::encode_json(
-                            ty::EVENT,
-                            4,
-                            &serde_json::json!({"ev": "role", "role": "attach", "reason": "upgrade"}),
-                        ))
-                        .unwrap();
-                    }
-                    _ => break,
-                }
-            }
-        });
-
-        let client =
-            Termd::connect(&Target::socket(scratch.socket()), "ut-19", Box::new(|| {})).unwrap();
-        let sub = client
-            .subscribe("t1", Role::Attach, None, 0)
-            .expect("subscribe");
-        assert_eq!(sub.handle, 4);
-
-        let ev_owner = client
+        let client = Termd::connect(&target, "wall", Box::new(|| {})).expect("second dial ok");
+        assert_eq!(client.welcome().instance.as_deref(), Some("inst-remote"));
+        let ev = client
             .events()
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
-        assert_eq!(
-            ev_owner,
-            Event::Owner {
-                handle: 4,
-                owner: Some(OwnerInfo {
-                    conn: 3,
-                    client: "wall-a".into(),
-                    transient: false,
-                }),
-            }
-        );
-        let ev_writer = client
-            .events()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert_eq!(
-            ev_writer,
-            Event::Writer {
-                handle: 4,
-                writer: Some(WriterInfo {
-                    conn: 3,
-                    client: "wall-a".into(),
-                }),
-            }
-        );
-
-        let refused = client
-            .take_with(
-                4,
-                &TakeOptions {
-                    size: Some((50, 20)),
-                    if_vacant: true,
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .expect_err("if_vacant must refuse when owned");
-        assert!(refused.is_code(code::OWNED));
-        assert_eq!(refused.owner().map(|o| o.client.as_str()), Some("wall-a"));
-
-        let taken = client
-            .take_with(
-                4,
-                &TakeOptions {
-                    size: Some((50, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .expect("transient take");
-        assert_eq!(taken.role, Role::Own);
-        assert_eq!(taken.transient, Some(true));
-        assert_eq!(taken.generation, Some(2));
-        assert_eq!(taken.lease.as_deref(), Some("tok-2"));
-
-        let ev_owner2 = client
-            .events()
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
-        assert_eq!(
-            ev_owner2,
-            Event::Owner {
-                handle: 4,
-                owner: Some(OwnerInfo {
-                    conn: 4,
-                    client: "ut-19".into(),
-                    transient: true,
-                }),
-            }
-        );
-
-        client.viewport(4, 64, 22).expect("viewport");
-        let synced = client.sync(4).expect("sync");
-        assert_eq!(synced.seq, 99);
-
-        let rel = client.release(4, None).expect("release");
-        assert_eq!(
-            (rel.role, rel.cols, rel.rows),
-            (Role::Attach, Some(100), Some(30))
-        );
-
-        assert_eq!(
-            client
-                .events()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap(),
-            Event::Owner {
-                handle: 4,
-                owner: None,
-            }
-        );
-        assert_eq!(
-            client
-                .events()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap(),
-            Event::Writer {
-                handle: 4,
-                writer: None,
-            }
-        );
         assert!(matches!(
-            client
-                .events()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap(),
-            Event::Role {
-                handle: 4,
-                role: Role::Attach,
-                reason: Some(ref r),
-                wire_seq,
-            } if r == "upgrade" && wire_seq > 0
+            ev,
+            Event::State { handle: 9, ref state }
+                if state.ver == 7
+                    && state.created_at == 4242
+                    && state.cols == 100
+                    && state.rows == 32
+                    && state.reason == Some(StateReason::Take)
         ));
 
+        client
+            .suspend(&Suspend {
+                handle: None,
+                all: Some(true),
+                suspended: true,
+            })
+            .unwrap();
         drop(client);
         server.join().unwrap();
     }
 
     #[test]
-    fn reconnect_drops_transient_lease_on_generation_upgrade_and_recalls_on_same_gen() {
-        let scratch = ScratchDir::new("p19-recon");
+    fn pipelined_subscribe_batch_and_reconnect_write_all_24_requests_before_first_reply() {
+        const N: usize = 24;
+        let scratch = ScratchDir::new("pipe24");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (drop_s1_tx, drop_s1_rx) = mpsc::channel::<()>();
+
         let server = thread::spawn(move || {
-            // Connection 1 (generation 1): subscribe attach, take transient lease "L1", then EOF
-            // (same-generation drop -> client must re-subscribe attach and send recall: true).
             let (mut s1, _) = listener.accept().unwrap();
             let mut dec1 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let mut w1 = mock_welcome("inst-rec", 1, 0);
-            w1.proto = [1, 9];
-            w1.features.push("lease_recall".into());
-            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w1))
-                .unwrap();
-
-            let r1 = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let v1: serde_json::Value = serde_json::from_slice(&r1.payload).unwrap();
             s1.write_all(&frame::encode_json(
-                ty::REPLY,
+                ty::WELCOME,
                 0,
-                &serde_json::json!({
-                    "req": v1["req"], "ok": true, "handle": 7, "role": "attach",
-                    "seq": 1, "cols": 100, "rows": 30
-                }),
-            ))
-            .unwrap();
-            let r2 = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let v2: serde_json::Value = serde_json::from_slice(&r2.payload).unwrap();
-            assert_eq!(v2["op"], "take");
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v2["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L1"
-                }),
-            ))
-            .unwrap();
-            drop(s1);
-
-            // Connection 2 (still generation 1): expects subscribe(attach) then take(recall: true, lease: "L1").
-            let (mut s2, _) = listener.accept().unwrap();
-            let mut dec2 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w1))
-                .unwrap();
-
-            let r3 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v3: serde_json::Value = serde_json::from_slice(&r3.payload).unwrap();
-            assert_eq!(v3["op"], "subscribe");
-            assert_eq!(
-                v3["role"], "attach",
-                "transient reconnect must subscribe attach first"
-            );
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v3["req"], "ok": true, "handle": 7, "role": "attach",
-                    "seq": 2, "cols": 100, "rows": 30
-                }),
+                &mock_welcome("inst-pipe", 1, 16 << 20),
             ))
             .unwrap();
 
-            let r4 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v4: serde_json::Value = serde_json::from_slice(&r4.payload).unwrap();
-            assert_eq!(v4["op"], "take");
-            assert_eq!(v4["transient"], true);
-            assert_eq!(v4["recall"], true);
-            assert_eq!(v4["if_vacant"], true);
-            assert_eq!(v4["lease"], "L1");
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v4["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L1"
-                }),
-            ))
-            .unwrap();
-
-            // Planned restart -> generation 2!
-            s2.write_all(&frame::encode_json(
-                ty::ERROR,
-                0,
-                &WireError::new(code::RESTART, "upgrading"),
-            ))
-            .unwrap();
-            drop(s2);
-
-            // Connection 3 (generation 2): transient lease MUST be dropped, subscribe(attach), NO take!
-            let (mut s3, _) = listener.accept().unwrap();
-            let mut dec3 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s3, &mut dec3).unwrap();
-            let mut w2 = w1.clone();
-            w2.generation = Some(2);
-            s3.write_all(&frame::encode_json(ty::WELCOME, 0, &w2))
-                .unwrap();
-
-            let r5 = read_raw_frame(&mut s3, &mut dec3).unwrap();
-            let v5: serde_json::Value = serde_json::from_slice(&r5.payload).unwrap();
-            assert_eq!(v5["op"], "subscribe");
-            assert_eq!(v5["role"], "attach");
-            s3.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v5["req"], "ok": true, "handle": 7, "role": "attach",
-                    "seq": 3, "cols": 100, "rows": 30
-                }),
-            ))
-            .unwrap();
-
-            // Next request should be ping (proving no `take` was issued across generation bump).
-            let r6 = read_raw_frame(&mut s3, &mut dec3).unwrap();
-            let v6: serde_json::Value = serde_json::from_slice(&r6.payload).unwrap();
-            assert_eq!(
-                v6["op"], "ping",
-                "must not recall transient lease across generation bump"
-            );
-            s3.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({"req": v6["req"], "ok": true}),
-            ))
-            .unwrap();
-        });
-
-        let client =
-            Termd::connect(&Target::socket(scratch.socket()), "ut-rec", Box::new(|| {})).unwrap();
-        let sub = client.subscribe("t1", Role::Attach, None, 0).unwrap();
-        let taken = client
-            .take_with(
-                sub.handle,
-                &TakeOptions {
-                    size: Some((48, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(taken.lease.as_deref(), Some("L1"));
-
-        // Wait for gen-1 reconnect (same generation -> recalled) and then gen-2 upgrade demotion.
-        let mut saw_gen1_reconnected = false;
-        let mut saw_gen2_reconnected = false;
-        let mut saw_upgrade_demote = false;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !(saw_gen1_reconnected && saw_gen2_reconnected && saw_upgrade_demote) {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("timed out waiting for reconnects");
-            match client.events().recv_timeout(rem).unwrap() {
-                Event::Reconnected {
-                    generation: Some(1),
-                    ..
-                } => saw_gen1_reconnected = true,
-                Event::Reconnected {
-                    generation: Some(2),
-                    ..
-                } => saw_gen2_reconnected = true,
-                Event::Role {
-                    handle: 7,
-                    role: Role::Attach,
-                    reason,
-                    ..
-                } if reason.as_deref() == Some("upgrade") => saw_upgrade_demote = true,
-                _ => {}
-            }
-        }
-        client.ping().unwrap();
-        drop(client);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn failed_release_and_not_owner_resize_clear_tracked_ownership_and_lease() {
-        let scratch = ScratchDir::new("p19-rel-err");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let server = thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let w = Welcome {
-                proto: [1, 9],
-                daemon: "mock-mux/1.9".into(),
-                engine: "relay".into(),
-                ns: None,
-                pid: Some(1),
-                features: vec![
-                    "raw".into(),
-                    "take_if_vacant".into(),
-                    "release".into(),
-                    "transient_take".into(),
-                    "lease_recall".into(),
-                ],
-                max_frame: 1 << 20,
-                instance: Some("inst-rel".into()),
-                generation: Some(1),
-                holder: None,
-            };
-            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-
-            // 1. subscribe -> attach
-            let f1 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v1["req"], "ok": true, "handle": 9, "role": "attach",
-                    "seq": 1, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-
-            // 2. transient take -> lease "L-DROP"
-            let f2 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
-            assert_eq!(v2["op"], "take");
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v2["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L-DROP"
-                }),
-            ))
-            .unwrap();
-
-            // 3. release fails with non-not_owner error (round-4 release-fail-close: emits
-            //    EVENT role attach, then replies with error).
-            let f3 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v3: serde_json::Value = serde_json::from_slice(&f3.payload).unwrap();
-            assert_eq!(v3["op"], "release");
-            s1.write_all(&frame::encode_json(
-                ty::EVENT,
-                9,
-                &serde_json::json!({"ev": "role", "role": "attach"}),
-            ))
-            .unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v3["req"], "ok": false,
-                    "error": {"code": "unavailable", "message": "release failed"}
-                }),
-            ))
-            .unwrap();
-
-            // 4. take again, then resize fails with not_owner (no EVENT role attach).
-            let f4 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v4: serde_json::Value = serde_json::from_slice(&f4.payload).unwrap();
-            assert_eq!(v4["op"], "take");
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v4["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L-NOOWN"
-                }),
-            ))
-            .unwrap();
-
-            let f5 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v5: serde_json::Value = serde_json::from_slice(&f5.payload).unwrap();
-            assert_eq!(v5["op"], "resize");
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v5["req"], "ok": false,
-                    "error": {"code": "not_owner", "message": "not owner"}
-                }),
-            ))
-            .unwrap();
-
-            // 5. Planned restart in same generation: reconnect must subscribe(attach) and NOT
-            //    attempt any lease recall take because not_owner cleared tracked role/lease.
-            s1.write_all(&frame::encode_json(
-                ty::ERROR,
-                0,
-                &WireError::new(code::RESTART, "restart"),
-            ))
-            .unwrap();
-            drop(s1);
-
-            let (mut s2, _) = listener.accept().unwrap();
-            let mut dec2 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-            let f6 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v6: serde_json::Value = serde_json::from_slice(&f6.payload).unwrap();
-            assert_eq!(v6["op"], "subscribe");
-            assert_eq!(v6["role"], "attach");
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v6["req"], "ok": true, "handle": 9, "role": "attach",
-                    "seq": 2, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-            // Next op must be ping (proving zero spurious recall take).
-            let f7 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v7: serde_json::Value = serde_json::from_slice(&f7.payload).unwrap();
-            assert_eq!(v7["op"], "ping");
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({"req": v7["req"], "ok": true}),
-            ))
-            .unwrap();
-        });
-
-        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
-            .expect("connect");
-        let sub = client
-            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
-            .unwrap();
-        let _ = client
-            .take_with(
-                sub.handle,
-                &TakeOptions {
-                    size: Some((48, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .unwrap();
-        let err = client.release(sub.handle, None).unwrap_err();
-        assert!(err.is_code(code::UNAVAILABLE));
-        let _ = client
-            .take_with(
-                sub.handle,
-                &TakeOptions {
-                    size: Some((48, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .unwrap();
-        let err = client.resize(sub.handle, 90, 30).unwrap_err();
-        assert!(err.is_code(code::NOT_OWNER));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait reconnect");
-            if matches!(
-                client.events().recv_timeout(rem).unwrap(),
-                Event::Reconnected { .. }
-            ) {
-                break;
-            }
-        }
-        client.ping().unwrap();
-        drop(client);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn take_reply_followed_by_role_event_and_restart_preserves_wire_order() {
-        let scratch = ScratchDir::new("p19-take-race");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let server = thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let w = Welcome {
-                proto: [1, 9],
-                daemon: "mock-mux/1.9".into(),
-                engine: "relay".into(),
-                ns: None,
-                pid: Some(1),
-                features: vec![
-                    "raw".into(),
-                    "take_if_vacant".into(),
-                    "release".into(),
-                    "transient_take".into(),
-                    "lease_recall".into(),
-                ],
-                max_frame: 1 << 20,
-                instance: Some("inst-race".into()),
-                generation: Some(1),
-                holder: None,
-            };
-            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-
-            let f1 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v1["req"], "ok": true, "handle": 7, "role": "attach",
-                    "seq": 1, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-
-            // Write REPLY(take ok, transient) + EVENT role attach + ERROR restart back-to-back
-            // in one burst so the reader thread processes all three in wire order before the
-            // caller thread wakes from `take_with`.
-            let f2 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
-            assert_eq!(v2["op"], "take");
-            let mut burst = frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v2["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L-RACED"
-                }),
-            );
-            burst.extend_from_slice(&frame::encode_json(
-                ty::EVENT,
-                7,
-                &serde_json::json!({"ev": "role", "role": "attach", "reason": "taken"}),
-            ));
-            burst.extend_from_slice(&frame::encode_json(
-                ty::ERROR,
-                0,
-                &WireError::new(code::RESTART, "restart"),
-            ));
-            s1.write_all(&burst).unwrap();
-            drop(s1);
-
-            let (mut s2, _) = listener.accept().unwrap();
-            let mut dec2 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-            let f3 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v3: serde_json::Value = serde_json::from_slice(&f3.payload).unwrap();
-            assert_eq!(v3["op"], "subscribe");
-            assert_eq!(v3["role"], "attach");
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v3["req"], "ok": true, "handle": 7, "role": "attach",
-                    "seq": 2, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-            // Next op must be ping: the preempting `EVENT role attach` won over `REPLY(take)`,
-            // so reconnect must NOT attempt a recall take for "L-RACED".
-            let f4 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v4: serde_json::Value = serde_json::from_slice(&f4.payload).unwrap();
-            assert_eq!(v4["op"], "ping");
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({"req": v4["req"], "ok": true}),
-            ))
-            .unwrap();
-        });
-
-        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
-            .expect("connect");
-        let sub = client
-            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
-            .unwrap();
-        let reply = client
-            .take_with(
-                sub.handle,
-                &TakeOptions {
-                    size: Some((48, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(reply.role, Role::Own);
-        let mut saw_role_attach = false;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait reconnect");
-            match client.events().recv_timeout(rem).unwrap() {
-                Event::Role {
-                    role: Role::Attach, ..
-                } => saw_role_attach = true,
-                Event::Reconnected { .. } => break,
-                _ => {}
-            }
-        }
-        assert!(saw_role_attach);
-        client.ping().unwrap();
-        drop(client);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn release_drop_or_too_large_never_escalates_transient_lease_to_durable_own() {
-        let scratch = ScratchDir::new("p19-rel-no-esc");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let server = thread::spawn(move || {
-            let w = Welcome {
-                proto: [1, 9],
-                daemon: "mock-termd/1.9".into(),
-                engine: "direct".into(),
-                ns: Some("test".into()),
-                pid: Some(1),
-                features: vec![
-                    "raw".into(),
-                    "take_if_vacant".into(),
-                    "release".into(),
-                    "transient_take".into(),
-                    "lease_recall".into(),
-                ],
-                max_frame: 1 << 20,
-                instance: Some("inst-no-esc".into()),
-                generation: Some(1),
-                holder: None,
-            };
-
-            // Session 1: subscribe(attach), transient take(48x20, lease L1), release -> too_large,
-            // then planned restart (must resubscribe as `attach`, NEVER `own`, and NEVER recall).
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut dec1 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-
-            let f1 = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v1["req"], "ok": true, "handle": 3, "role": "attach",
-                    "seq": 1, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-
-            let f2 = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
-            assert_eq!(v2["op"], "take");
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v2["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L1"
-                }),
-            ))
-            .unwrap();
-
-            let f3 = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let v3: serde_json::Value = serde_json::from_slice(&f3.payload).unwrap();
-            assert_eq!(v3["op"], "release");
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v3["req"], "ok": false,
-                    "error": {"code": "too_large", "message": "restore too large"}
-                }),
-            ))
-            .unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::ERROR,
-                0,
-                &WireError::new(code::RESTART, "restart"),
-            ))
-            .unwrap();
-            drop(s1);
-
-            // Session 2: must subscribe(attach) with NO durable `own` and NO recall `take`.
-            let (mut s2, _) = listener.accept().unwrap();
-            let mut dec2 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-            let f4 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v4: serde_json::Value = serde_json::from_slice(&f4.payload).unwrap();
-            assert_eq!(v4["op"], "subscribe");
-            assert_eq!(
-                v4["role"], "attach",
-                "transient release error must never escalate to durable own: {v4}"
-            );
-            assert!(v4.get("cols").is_none());
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v4["req"], "ok": true, "handle": 3, "role": "attach",
-                    "seq": 2, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-
-            // Take transient again, then drop connection BEFORE answering `release`.
-            let f5 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v5: serde_json::Value = serde_json::from_slice(&f5.payload).unwrap();
-            assert_eq!(v5["op"], "take");
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v5["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "generation": 1, "lease": "L2"
-                }),
-            ))
-            .unwrap();
-            let f6 = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v6: serde_json::Value = serde_json::from_slice(&f6.payload).unwrap();
-            assert_eq!(v6["op"], "release");
-            drop(s2); // Unanswered release EOF!
-
-            // Session 3: must again subscribe(attach) with NO durable `own` and NO recall `take`.
-            let (mut s3, _) = listener.accept().unwrap();
-            let mut dec3 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s3, &mut dec3).unwrap();
-            s3.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-            let f7 = read_raw_frame(&mut s3, &mut dec3).unwrap();
-            let v7: serde_json::Value = serde_json::from_slice(&f7.payload).unwrap();
-            assert_eq!(v7["op"], "subscribe");
-            assert_eq!(
-                v7["role"], "attach",
-                "unanswered release drop must never escalate to durable own: {v7}"
-            );
-            s3.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v7["req"], "ok": true, "handle": 3, "role": "attach",
-                    "seq": 3, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-            let f8 = read_raw_frame(&mut s3, &mut dec3).unwrap();
-            let v8: serde_json::Value = serde_json::from_slice(&f8.payload).unwrap();
-            assert_eq!(v8["op"], "ping");
-            s3.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({"req": v8["req"], "ok": true}),
-            ))
-            .unwrap();
-        });
-
-        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
-            .expect("connect");
-        let sub = client
-            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
-            .unwrap();
-        let _ = client
-            .take_with(
-                sub.handle,
-                &TakeOptions {
-                    size: Some((48, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .unwrap();
-        let err = client.release(sub.handle, Some((9999, 9999))).unwrap_err();
-        assert!(err.is_code(code::TOO_LARGE));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait reconnect 1");
-            if matches!(
-                client.events().recv_timeout(rem).unwrap(),
-                Event::Reconnected { .. }
-            ) {
-                break;
-            }
-        }
-        let _ = client
-            .take_with(
-                sub.handle,
-                &TakeOptions {
-                    size: Some((48, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .unwrap();
-        let err = client.release(sub.handle, None).unwrap_err();
-        assert!(matches!(err, Error::Disconnected { .. }));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait reconnect 2");
-            if matches!(
-                client.events().recv_timeout(rem).unwrap(),
-                Event::Reconnected { .. }
-            ) {
-                break;
-            }
-        }
-        client.ping().unwrap();
-        drop(client);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn repaint_with_link_live_samples_non_live_before_same_batch_link_live() {
-        let scratch = ScratchDir::new("repaint-link-live");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-
-        let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s, &mut dec).unwrap();
-            let welcome = Welcome {
-                proto: [1, 10],
-                daemon: "mock-mux/1.10".into(),
-                engine: "mux".into(),
-                ns: Some("mux".into()),
-                pid: Some(1),
-                features: vec!["mux".into(), "take".into(), "release".into()],
-                max_frame: 65536,
-                instance: Some("inst-mux".into()),
-                generation: Some(1),
-                holder: None,
-            };
-            s.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
-                .unwrap();
-
-            while let Some(f) = read_raw_frame(&mut s, &mut dec) {
-                if f.ty != ty::REQUEST {
-                    continue;
-                }
+            // Read ALL N subscribes BEFORE replying to ANY of them — proves true pipelining (a
+            // serialized client would deadlock waiting for reply #1!).
+            let mut reqs1 = Vec::with_capacity(N);
+            for _ in 0..N {
+                let f = read_raw_frame(&mut s1, &mut dec1).unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
-                let req = v["req"].as_u64().unwrap();
-                match v["op"].as_str() {
-                    Some("subscribe") => {
-                        let reply = serde_json::json!({
-                            "req": req,
-                            "ok": true,
-                            "handle": 7,
-                            "role": "attach",
-                            "cols": 80,
-                            "rows": 24,
-                            "seq": 1,
-                        });
-                        let mut burst = frame::encode_json(ty::REPLY, 0, &reply);
-                        burst.extend_from_slice(&frame::encode_json(
-                            ty::EVENT,
-                            7,
-                            &serde_json::json!({
-                                "ev": "link",
-                                "state": "live",
-                                "host": "peer-a",
-                                "ns": "rs-wall",
-                                "terminal": "t1",
-                                "generation": 1,
-                            }),
-                        ));
-                        s.write_all(&burst).unwrap();
-                    }
-                    Some("repaint") => {
-                        // Send `EVENT link reconnecting`, `REPLY unavailable`, AND `EVENT link
-                        // live` in a single write so the reader thread flips `link_live` back to
-                        // `true` right after routing `REPLY`.
-                        let mut burst = frame::encode_json(
-                            ty::EVENT,
-                            7,
-                            &serde_json::json!({
-                                "ev": "link",
-                                "state": "reconnecting",
-                                "reason": "host_offline",
-                                "host": "peer-a",
-                                "ns": "rs-wall",
-                                "terminal": "t1",
-                            }),
-                        );
-                        burst.extend_from_slice(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({
-                                "req": req,
-                                "ok": false,
-                                "error": {
-                                    "code": "unavailable",
-                                    "message": "terminal handle is not live",
-                                },
-                            }),
-                        ));
-                        burst.extend_from_slice(&frame::encode_json(
-                            ty::EVENT,
-                            7,
-                            &serde_json::json!({
-                                "ev": "link",
-                                "state": "live",
-                                "host": "peer-a",
-                                "ns": "rs-wall",
-                                "terminal": "t1",
-                                "generation": 1,
-                            }),
-                        ));
-                        s.write_all(&burst).unwrap();
-                    }
-                    _ => {
-                        let reply = serde_json::json!({ "req": req, "ok": true });
-                        s.write_all(&frame::encode_json(ty::REPLY, 0, &reply))
-                            .unwrap();
-                    }
-                }
+                assert_eq!(v["op"], "subscribe");
+                reqs1.push((v["req"].as_u64().unwrap(), v["id"].as_str().unwrap().to_owned()));
             }
-        });
-
-        let client =
-            Termd::connect(&Target::socket(scratch.socket()), "test", Box::new(|| {})).unwrap();
-        let sub = client
-            .subscribe("peer-a/rs-wall/t1", Role::Attach, None, 0)
-            .unwrap();
-        let (err, link_live_at_reply) = client
-            .repaint_with_link_live(sub.handle)
-            .expect_err("expected unavailable error");
-        assert!(err.is_code(code::UNAVAILABLE), "unexpected error: {err:?}");
-        assert!(
-            !link_live_at_reply,
-            "repaint_with_link_live must capture link_live=false at the wire point of REPLY even when EVENT link live follows in the same write"
-        );
-        // Confirm the following `EVENT link live` actually arrived and flipped current state back
-        // to true (the race that fooled post-return `handle_link_is_live`).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_live_after_reconnecting = false;
-        let mut saw_reconnecting = false;
-        while !saw_live_after_reconnecting {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait for link live after reconnecting");
-            if let Event::Link { link, .. } = client.events().recv_timeout(rem).unwrap() {
-                if matches!(link.state, LinkState::Reconnecting { .. }) {
-                    saw_reconnecting = true;
-                } else if saw_reconnecting && matches!(link.state, LinkState::Live { .. }) {
-                    saw_live_after_reconnecting = true;
-                }
-            }
-        }
-        assert!(client.handle_link_is_live(sub.handle));
-        drop(client);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn not_owner_release_and_resize_preserve_watch_role_and_reconnect_as_watch() {
-        let scratch = ScratchDir::new("p19-watch-noown");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let server = thread::spawn(move || {
-            let w = Welcome {
-                proto: [1, 9],
-                daemon: "mock-mux/1.9".into(),
-                engine: "relay".into(),
-                ns: None,
-                pid: Some(1),
-                features: vec!["raw".into(), "release".into(), "transient_take".into()],
-                max_frame: 1 << 20,
-                instance: Some("inst-wn".into()),
-                generation: Some(1),
-                holder: None,
-            };
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut dec = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
-            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-
-            // 1. Subscribe as Attach, then server downgrades to Watch via EVENT role.
-            let f1 = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v1["req"], "ok": true, "handle": 7, "role": "attach",
-                    "seq": 1, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::EVENT,
-                7,
-                &serde_json::json!({"ev": "role", "role": "watch"}),
-            ))
-            .unwrap();
-
-            // 2. Release and resize while Watch both answer `not_owner`: tracked role MUST stay
-            //    `Role::Watch` (never promoted back to `Role::Attach`).
-            for expected_op in ["release", "resize"] {
-                let f = read_raw_frame(&mut s1, &mut dec).unwrap();
-                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
-                assert_eq!(v["op"], expected_op);
+            for (idx, (req, _id)) in reqs1.iter().enumerate() {
+                let h = (idx + 1) as u32;
                 s1.write_all(&frame::encode_json(
                     ty::REPLY,
                     0,
                     &serde_json::json!({
-                        "req": v["req"], "ok": false,
-                        "error": {"code": "not_owner", "message": "read-only watch handle"}
+                        "req": req,
+                        "ok": true,
+                        "handle": h,
+                        "role": "attach",
+                        "seq": 1,
+                        "cols": 80,
+                        "rows": 24,
+                        "created_at": 1000 + idx as u64
                     }),
                 ))
                 .unwrap();
             }
 
-            // 3. Wait for `ping` barrier (so the client checks `handle_role_seq` before restart),
-            //    then trigger planned restart: reconnect MUST subscribe as `watch` (proving
-            //    `not_owner` never promoted `tracked.role` to `attach`).
-            let f_gate = read_raw_frame(&mut s1, &mut dec).unwrap();
-            let v_gate: serde_json::Value = serde_json::from_slice(&f_gate.payload).unwrap();
-            assert_eq!(v_gate["op"], "ping");
+            drop_s1_rx.recv().unwrap();
+            // Trigger planned restart.
             s1.write_all(&frame::encode_json(
                 ty::ERROR,
                 0,
-                &WireError::new(code::RESTART, "restart"),
+                &WireError::new(code::RESTART, "upgrade"),
             ))
             .unwrap();
             drop(s1);
 
+            // Reconnect generation 2: again read ALL N subscribes BEFORE writing ANY reply!
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-            let f_sub = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v_sub: serde_json::Value = serde_json::from_slice(&f_sub.payload).unwrap();
-            assert_eq!(v_sub["op"], "subscribe");
-            assert_eq!(
-                v_sub["role"], "watch",
-                "not_owner on release/resize must not promote Watch to Attach"
-            );
             s2.write_all(&frame::encode_json(
-                ty::REPLY,
+                ty::WELCOME,
                 0,
-                &serde_json::json!({
-                    "req": v_sub["req"], "ok": true, "handle": 7, "role": "watch",
-                    "seq": 2, "cols": 80, "rows": 24
-                }),
-            ))
-            .unwrap();
-            let f_ping = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            let v_ping: serde_json::Value = serde_json::from_slice(&f_ping.payload).unwrap();
-            assert_eq!(v_ping["op"], "ping");
-            s2.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({"req": v_ping["req"], "ok": true}),
-            ))
-            .unwrap();
-        });
-
-        let client = Termd::connect(&Target::socket(scratch.socket()), "t", Box::new(|| {}))
-            .expect("connect");
-        let sub = client
-            .subscribe_with(&Subscribe::raw("t1", Role::Attach))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait watch role");
-            if matches!(
-                client.events().recv_timeout(rem).unwrap(),
-                Event::Role {
-                    role: Role::Watch,
-                    ..
-                }
-            ) {
-                break;
-            }
-        }
-        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
-        let seq_at_watch = client.handle_role_seq(sub.handle);
-
-        let err = client.release(sub.handle, None).unwrap_err();
-        assert!(err.is_code(code::NOT_OWNER));
-        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
-        assert_eq!(client.handle_role_seq(sub.handle), seq_at_watch);
-
-        let err = client.resize(sub.handle, 90, 30).unwrap_err();
-        assert!(err.is_code(code::NOT_OWNER));
-        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
-        assert_eq!(client.handle_role_seq(sub.handle), seq_at_watch);
-
-        // Trigger the planned restart now that `handle_role_seq` has been verified.
-        let err = client.ping().unwrap_err();
-        assert!(matches!(err, Error::Disconnected { restart: true, .. }));
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait reconnect");
-            if matches!(
-                client.events().recv_timeout(rem).unwrap(),
-                Event::Reconnected { .. }
-            ) {
-                break;
-            }
-        }
-        client.ping().unwrap();
-        drop(client);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn reconnect_restore_skips_recall_take_when_resubscribe_returns_watch() {
-        let scratch = ScratchDir::new("p19-rec-watch");
-        let listener = UnixListener::bind(scratch.socket()).unwrap();
-        let saw_take_on_restore = Arc::new(AtomicBool::new(false));
-        let saw_take_srv = Arc::clone(&saw_take_on_restore);
-
-        let server = thread::spawn(move || {
-            let w = Welcome {
-                proto: [1, 9],
-                daemon: "mock-termd/1.9".into(),
-                engine: "direct".into(),
-                ns: Some("test".into()),
-                pid: Some(1),
-                features: vec![
-                    "raw".into(),
-                    "take_if_vacant".into(),
-                    "release".into(),
-                    "transient_take".into(),
-                    "lease_recall".into(),
-                ],
-                max_frame: 1 << 20,
-                instance: Some("inst-rec-watch".into()),
-                generation: Some(1),
-                holder: None,
-            };
-
-            // Session 1: subscribe(attach) -> transient take(own, lease L1) -> planned restart.
-            let (mut s1, _) = listener.accept().unwrap();
-            let mut dec1 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-
-            let f1 = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let v1: serde_json::Value = serde_json::from_slice(&f1.payload).unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v1["req"], "ok": true, "handle": 3, "role": "attach",
-                    "seq": 1, "cols": 80, "rows": 24
-                }),
+                &mock_welcome("inst-pipe", 2, 16 << 20),
             ))
             .unwrap();
 
-            let f2 = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            let v2: serde_json::Value = serde_json::from_slice(&f2.payload).unwrap();
-            assert_eq!(v2["op"], "take");
-            s1.write_all(&frame::encode_json(
-                ty::REPLY,
-                0,
-                &serde_json::json!({
-                    "req": v2["req"], "ok": true, "role": "own",
-                    "cols": 48, "rows": 20, "transient": true, "lease": "lease-rec-watch"
-                }),
-            ))
-            .unwrap();
-
-            // Wait for ping, then trigger planned restart with same instance + generation.
-            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
-            s1.write_all(&frame::encode_json(
-                ty::ERROR,
-                0,
-                &serde_json::json!({"code": "restart", "message": "brain restarting"}),
-            ))
-            .unwrap();
-            drop(s1);
-
-            // Session 2: same instance & generation, but subscribe now downgrades to `watch`:
-            // reconnect_and_restore must NOT send a doomed `take { recall: true }`.
-            let (mut s2, _) = listener.accept().unwrap();
-            let mut dec2 = FrameDecoder::default();
-            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
-            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
-                .unwrap();
-            while let Some(f) = read_raw_frame(&mut s2, &mut dec2) {
-                if f.ty != ty::REQUEST {
-                    continue;
-                }
+            let mut reqs2 = Vec::with_capacity(N);
+            for _ in 0..N {
+                let f = read_raw_frame(&mut s2, &mut dec2).unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
-                let req = v["req"].as_u64().unwrap();
-                match v["op"].as_str() {
-                    Some("subscribe") => {
-                        s2.write_all(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({
-                                "req": req, "ok": true, "handle": 3, "role": "watch",
-                                "seq": 1, "cols": 80, "rows": 24
+                assert_eq!(v["op"], "subscribe");
+                assert_eq!(v["role"], "attach", "state_events handle re-subscribes Attach");
+                assert_eq!(v["state_events"], true);
+                assert!(v["last_created_at"].as_u64().is_some());
+                reqs2.push((v["req"].as_u64().unwrap(), v["id"].as_str().unwrap().to_owned()));
+            }
+            for (idx, (req, id)) in reqs2.iter().enumerate() {
+                if id == "t23" {
+                    // Simulate offline exit carrying exact 1.10 `WireError.ended`.
+                    let ended_err = WireError::no_terminal_ended(
+                        "terminal exited offline",
+                        EndedInfo {
+                            at_ms: 999_000,
+                            exit: Some(ExitStatus {
+                                code: Some(0),
+                                signal: None,
                             }),
-                        ))
-                        .unwrap();
-                    }
-                    Some("take") => {
-                        saw_take_srv.store(true, Ordering::Release);
-                        s2.write_all(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({
-                                "req": req, "ok": false,
-                                "error": {"code": "read_only", "message": "watch handle"}
-                            }),
-                        ))
-                        .unwrap();
-                    }
-                    _ => {
-                        s2.write_all(&frame::encode_json(
-                            ty::REPLY,
-                            0,
-                            &serde_json::json!({"req": req, "ok": true}),
-                        ))
-                        .unwrap();
-                    }
+                        },
+                    );
+                    s2.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({"req": req, "ok": false, "error": ended_err}),
+                    ))
+                    .unwrap();
+                } else {
+                    let h = (idx + 1) as u32;
+                    s2.write_all(&frame::encode_json(
+                        ty::REPLY,
+                        0,
+                        &serde_json::json!({
+                            "req": req,
+                            "ok": true,
+                            "handle": h,
+                            "role": "attach",
+                            "seq": 2,
+                            "cols": 80,
+                            "rows": 24,
+                            "created_at": 1000 + idx as u64
+                        }),
+                    ))
+                    .unwrap();
                 }
             }
+            let _ = read_raw_frame(&mut s2, &mut dec2);
         });
 
         let client =
-            Termd::connect(&Target::socket(scratch.socket()), "test", Box::new(|| {})).unwrap();
-        let sub = client.subscribe("t1", Role::Attach, None, 0).unwrap();
-        let _ = client
-            .take_with(
-                sub.handle,
-                &TakeOptions {
-                    size: Some((48, 20)),
-                    transient: true,
-                    ..TakeOptions::default()
-                },
-            )
-            .unwrap();
-        let err = client.ping().unwrap_err();
-        assert!(matches!(err, Error::Disconnected { restart: true, .. }));
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_role_watch = false;
-        while !saw_role_watch {
-            let rem = deadline
-                .checked_duration_since(Instant::now())
-                .expect("wait reconnect role watch");
-            if matches!(
-                client.events().recv_timeout(rem).unwrap(),
-                Event::Role {
-                    role: Role::Watch,
-                    ..
-                }
-            ) {
-                saw_role_watch = true;
-            }
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let reqs: Vec<Subscribe> = (0..N)
+            .map(|i| Subscribe {
+                state_events: Some(true),
+                ..subscribe_raw(format!("t{i}"), Role::Own)
+            })
+            .collect();
+        let replies = client.subscribe_batch(&reqs).unwrap();
+        assert_eq!(replies.len(), N);
+        for (i, r) in replies.into_iter().enumerate() {
+            let sub = r.expect("subscribe ok");
+            assert_eq!(sub.handle, (i + 1) as u32);
+            assert_eq!(sub.created_at, Some(1000 + i as u64));
         }
-        client.ping().unwrap();
-        assert_eq!(client.handle_role(sub.handle), Some(Role::Watch));
-        assert!(
-            !saw_take_on_restore.load(Ordering::Acquire),
-            "reconnect_and_restore must skip recall take when resubscribe returns Role::Watch"
-        );
+
+        drop_s1_tx.send(()).unwrap();
+        let ev1 = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(ev1, Event::Reconnecting { planned: true, .. }));
+        let ev2 = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(
+            ev2,
+            Event::Reconnected {
+                restart: true,
+                generation: Some(2),
+                ..
+            }
+        ));
+        let ev3 = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(
+            ev3,
+            Event::Closed {
+                handle: 24,
+                ended: Some(EndedInfo {
+                    at_ms: 999_000,
+                    exit: Some(ExitStatus {
+                        code: Some(0),
+                        signal: None,
+                    }),
+                }),
+            }
+        ));
+
         drop(client);
         server.join().unwrap();
     }

@@ -142,7 +142,7 @@ fn main() {
             } if handle == sub.handle => {
                 eprintln!("\n[termd_tail] `{term_id}` exited (code={code:?}, signal={signal:?})");
             }
-            Event::Closed { handle } if handle == sub.handle => {
+            Event::Closed { handle, .. } if handle == sub.handle => {
                 break;
             }
             Event::Disconnected { message, .. } => {

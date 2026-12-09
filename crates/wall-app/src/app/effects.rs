@@ -6,7 +6,7 @@ use wall_core::model::WallEffect;
 use wall_core::wall::TerminalAppeared;
 
 use super::{
-    lifecycle::revive_gone_termd, map_panel_owner, map_panel_role, map_panel_writer, App,
+    lifecycle::revive_gone_termd, App,
     PendingRemoteFallback, Terminals,
 };
 
@@ -154,13 +154,11 @@ impl App {
                                     appeared = appeared.with_conn_state(state.clone());
                                 }
                                 if let Some(role) = sessions.role(&id) {
-                                    appeared = appeared.with_role(map_panel_role(role));
+                                    appeared = appeared.with_role(role);
                                 }
                                 appeared = appeared
-                                    .with_owner(sessions.owner(&id).map(map_panel_owner))
-                                    .with_last_writer(
-                                        sessions.last_writer(&id).map(map_panel_writer),
-                                    );
+                                    .with_owner(sessions.owner(&id).cloned())
+                                    .with_last_writer(sessions.last_writer(&id).cloned());
                                 wall.terminal_appeared(appeared);
                             }
                             Err(e) => {
@@ -188,13 +186,11 @@ impl App {
                                     appeared = appeared.with_conn_state(state.clone());
                                 }
                                 if let Some(role) = sessions.role(&id) {
-                                    appeared = appeared.with_role(map_panel_role(role));
+                                    appeared = appeared.with_role(role);
                                 }
                                 appeared = appeared
-                                    .with_owner(sessions.owner(&id).map(map_panel_owner))
-                                    .with_last_writer(
-                                        sessions.last_writer(&id).map(map_panel_writer),
-                                    );
+                                    .with_owner(sessions.owner(&id).cloned())
+                                    .with_last_writer(sessions.last_writer(&id).cloned());
                                 wall.terminal_appeared(appeared);
                             }
                             Err(e) => {
@@ -222,7 +218,7 @@ impl App {
                                             appeared = appeared.with_conn_state(state.clone());
                                         }
                                         if let Some(role) = sessions.role(&spawn_id) {
-                                            appeared = appeared.with_role(map_panel_role(role));
+                                            appeared = appeared.with_role(role);
                                         }
                                         wall.terminal_appeared(appeared);
                                     }
@@ -242,7 +238,7 @@ impl App {
                         cols,
                         rows,
                     } => {
-                        let need_discover = !self.mux_discovery_started;
+                        let need_discover = !self.stream_discovery_started;
                         match sessions.attach_remote(&id) {
                             Ok(term_session::RemoteAttachOutcome::Attached {
                                 cols: c,
@@ -254,15 +250,13 @@ impl App {
                                 let mut appeared =
                                     TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r))
                                         .with_conn_state(conn_state)
-                                        .with_role(map_panel_role(role));
+                                        .with_role(role);
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
                                 }
                                 appeared = appeared
-                                    .with_owner(sessions.owner(&id).map(map_panel_owner))
-                                    .with_last_writer(
-                                        sessions.last_writer(&id).map(map_panel_writer),
-                                    );
+                                    .with_owner(sessions.owner(&id).cloned())
+                                    .with_last_writer(sessions.last_writer(&id).cloned());
                                 wall.terminal_appeared(appeared);
                             }
                             Ok(term_session::RemoteAttachOutcome::Pending) => {
@@ -279,7 +273,7 @@ impl App {
                                 self.pending_remote_attaches.remove(&id);
                                 if let Some(fallback_argv) = unlinked_fallback_argv {
                                     log::info!(
-                                        "remote mux attach of {id} unavailable ({err}); falling back to unlinked attach shell"
+                                        "remote stream attach of {id} unavailable ({err}); falling back to unlinked attach shell"
                                     );
                                     revive_gone_termd(
                                         wall,
@@ -303,7 +297,7 @@ impl App {
                                                 appeared = appeared.with_conn_state(state.clone());
                                             }
                                             if let Some(role) = sessions.role(&spawn_id) {
-                                                appeared = appeared.with_role(map_panel_role(role));
+                                                appeared = appeared.with_role(role);
                                             }
                                             wall.terminal_appeared(appeared);
                                         }
@@ -332,7 +326,7 @@ impl App {
                         }
                         self.refresh_termd_status();
                         if need_discover {
-                            self.ensure_mux_discovered();
+                            self.ensure_stream_discovered();
                         }
                     }
                     WallEffect::KillTerminal { id } => {

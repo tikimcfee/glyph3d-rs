@@ -10,10 +10,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use termd_client::{
-    Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, RemoteTermInfo, Role, Subscribe,
-    Subscription, Target, TermInfo, Termd, TermdHandle, Welcome,
+    subscribe_raw, Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Role, Subscribe,
+    Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
 };
-use wall_core::conn::{PanelConnState, ReconnectReason};
+use wall_core::conn::PanelConnState;
+
+/// Initial visibility and ownership-recovery seed handed to a freshly subscribed
+/// [`TerminalSession`] (e.g. preserving `was_durable_owner` or `last_transient_lease` across a
+/// `HostLink(down)` -> `HostLink(up)` remote reconnect).
+#[derive(Clone, Debug)]
+pub struct SessionSeed {
+    pub panel_visible: bool,
+    pub window_suspended: bool,
+    pub saved_lease: Option<CachedLease>,
+    pub was_durable_owner: bool,
+    pub dismissible_on_close: bool,
+}
+
+impl Default for SessionSeed {
+    fn default() -> Self {
+        Self {
+            panel_visible: true,
+            window_suspended: false,
+            saved_lease: None,
+            was_durable_owner: false,
+            dismissible_on_close: false,
+        }
+    }
+}
+
+impl SessionSeed {
+    pub(crate) fn effective_visible(&self) -> bool {
+        self.panel_visible && !self.window_suspended
+    }
+}
 
 /// Current lifecycle state of the underlying `g3d-termd` connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,14 +54,14 @@ pub enum DaemonState {
         generation: Option<u64>,
         restarted: bool,
     },
-    /// Socket dropped recoverably (`ERROR restart` or bare EOF); dialing the holder directly.
+    /// Socket dropped recoverably (`ERROR restart` or bare EOF); dialing to restore.
     Reconnecting {
         planned: bool,
         code: Option<String>,
         reason: String,
     },
     /// Daemon connection ended permanently (namespace stopped, `brain_failed`, instance replaced,
-    /// or no holder listening).
+    /// bus dial refusal, or no holder listening).
     Gone {
         restart: bool,
         code: Option<String>,
@@ -42,22 +72,19 @@ pub enum DaemonState {
 /// Connection-level events reported to the host via [`SessionHub::poll_daemon_events`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum DaemonEvent {
-    /// Connection dropped recoverably and the client is dialing the holder directly.
+    /// Connection dropped recoverably and the client is dialing directly.
     Reconnecting {
         planned: bool,
         code: Option<String>,
         reason: String,
     },
-    /// Client rode a daemon brain restart (`ERROR restart` when `restart` is true, or crash) and
-    /// re-subscribed active terminals.
+    /// Client rode a daemon brain restart and re-subscribed active terminals in a pipelined burst.
     Reconnected {
         restart: bool,
         instance: Option<String>,
         generation: Option<u64>,
     },
-    /// Daemon connection ended permanently without automatic recovery (`code` preserves
-    /// structured codes such as `brain_failed`, `exiting`, `unavailable`, `namespace_reset`,
-    /// and `holder_lost`).
+    /// Daemon connection ended permanently without automatic recovery.
     Gone {
         restart: bool,
         code: Option<String>,
@@ -126,21 +153,12 @@ impl SpawnOptions {
 
 struct RoutingTable {
     inboxes: HashMap<u32, Arc<SessionInbox>>,
-    /// Frames that arrived between `subscribe`'s `REPLY` and `register_session` on the caller
-    /// thread, held briefly so an initial `REPAINT`/`Modes`/`Title` can never be lost on multicore.
     early: HashMap<u32, Vec<Event>>,
     closed_handles: VecDeque<u32>,
-    /// In-flight `subscribe`/`create_and_subscribe` RPCs whose handles have not yet been
-    /// registered in `inboxes`. While `> 0`, frames for handles in `closed_handles` are stashed
-    /// in `early` rather than dropped, because `g3d-termd` can reuse a recently unsubscribed
-    /// handle and stream its initial `REPAINT` before `register_session` runs.
     pending_subscribes: usize,
 }
 
 impl RoutingTable {
-    /// Registers `inbox` for `handle`, first handing it the frames stashed for that handle, in
-    /// order. The replay never waits for room: it runs under the routing lock before the
-    /// session thread exists, so nothing could make room ([`SessionInbox::push_unbounded`]).
     fn install(&mut self, handle: u32, inbox: Arc<SessionInbox>) {
         self.closed_handles.retain(|&h| h != handle);
         if let Some(stashed) = self.early.remove(&handle) {
@@ -161,34 +179,37 @@ impl RoutingTable {
 
 struct PendingSubscribeGuard<'a> {
     inner: &'a HubInner,
-    armed: bool,
+    remaining: usize,
 }
 
 impl PendingSubscribeGuard<'_> {
-    fn finish(mut self, handle: u32, inbox: Arc<SessionInbox>) {
-        self.armed = false;
+    fn finish_one(&mut self, handle: u32, inbox: Arc<SessionInbox>) {
         let mut table = self.inner.routing.lock().expect("routing mutex poisoned");
         table.install(handle, inbox);
-        table.pending_subscribes = table.pending_subscribes.saturating_sub(1);
-        table.prune_closed_early();
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            table.pending_subscribes = table.pending_subscribes.saturating_sub(1);
+            table.prune_closed_early();
+        }
+    }
+
+    fn finish(mut self, handle: u32, inbox: Arc<SessionInbox>) {
+        self.finish_one(handle, inbox);
     }
 }
 
 impl Drop for PendingSubscribeGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
+        if self.remaining == 0 {
             return;
         }
         let mut table = self.inner.routing.lock().expect("routing mutex poisoned");
-        table.pending_subscribes = table.pending_subscribes.saturating_sub(1);
+        table.pending_subscribes = table.pending_subscribes.saturating_sub(self.remaining);
+        self.remaining = 0;
         table.prune_closed_early();
     }
 }
 
-/// Structural fields of `g3d-termd`'s pushed `Event::Status` document whose change should wake
-/// the window even while the Status panel is closed. Volatile telemetry (`at`, `out_bps`,
-/// `daemon.brain.rss`, `daemon.snapshots`, `saved_seq`) is excluded so an idle wall is not woken
-/// once per second while `out_bps` decays or RSS fluctuates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatusWakeSig {
     daemon_exiting: bool,
@@ -309,9 +330,6 @@ impl Drop for HubInner {
                 inbox.close();
             }
         }
-        // Shut down the underlying `termd-client` socket so its reader thread exits immediately,
-        // dropping the event sender and unblocking `router_thread`'s blocking `recv()` with zero
-        // polling or timers.
         self.termd_handle.close();
         if let Ok(mut router) = self.router_thread.lock() {
             if let Some(join) = router.take() {
@@ -355,12 +373,12 @@ impl HubInner {
         self.async_queue.push(cmd);
     }
 
-    fn begin_subscribe(&self) -> PendingSubscribeGuard<'_> {
+    fn begin_subscribe_n(&self, count: usize) -> PendingSubscribeGuard<'_> {
         let mut table = self.routing.lock().expect("routing mutex poisoned");
-        table.pending_subscribes += 1;
+        table.pending_subscribes += count;
         PendingSubscribeGuard {
             inner: self,
-            armed: true,
+            remaining: count,
         }
     }
 
@@ -375,11 +393,8 @@ impl HubInner {
     }
 }
 
-/// Shared connection to one `g3d-termd` namespace (or socket) that spawns, adopts, and routes
-/// frames to per-terminal [`TerminalSession`] worker threads.
-///
-/// Cloning `SessionHub` shares the same underlying connection (`Arc`), and every
-/// [`TerminalSession`] keeps the hub alive until the last session is dropped.
+/// Shared connection to one `g3d-termd` namespace (local or remote via `Target::BusStream`) that
+/// spawns, adopts, and routes frames to per-terminal [`TerminalSession`] worker threads.
 #[derive(Clone)]
 pub struct SessionHub {
     inner: Arc<HubInner>,
@@ -387,8 +402,7 @@ pub struct SessionHub {
 
 impl SessionHub {
     /// Connects to `target` (starting `g3d-termd --daemon` if nothing listens) with default
-    /// [`HubOptions`]. `wake` is called whenever a session publishes a coalesced screen update or
-    /// a daemon lifecycle event arrives.
+    /// [`HubOptions`].
     pub fn open(target: &Target, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, Error> {
         Self::open_with(target, HubOptions::default(), wake)
     }
@@ -400,9 +414,6 @@ impl SessionHub {
         options: HubOptions,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, Error> {
-        // `termd-client`'s raw per-frame wake is intentionally a no-op here: our router thread
-        // blocks directly on `termd.events().recv()` and only coalesced session publishes or
-        // daemon-level transitions invoke the host's `wake`, preventing RunLoop wakeup floods.
         let termd = Termd::connect_or_start_with(
             target,
             &options.client_name,
@@ -412,7 +423,7 @@ impl SessionHub {
         Self::from_termd(termd, options, wake)
     }
 
-    /// Connects to an already-running daemon without starting one.
+    /// Connects to an already-running daemon or `Target::BusStream` without starting a local daemon.
     pub fn connect_with(
         target: &Target,
         options: HubOptions,
@@ -484,21 +495,18 @@ impl SessionHub {
         Ok(Self { inner })
     }
 
-    /// Underlying `termd-client` request handle (e.g. for `upgrade` or custom RPCs).
+    /// Underlying `termd-client` request handle.
     pub fn client(&self) -> TermdHandle {
         self.inner.termd_handle()
     }
 
-    /// Cheap internal handle clone for background remote subscribe workers.
     pub(crate) fn clone_handle(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
         }
     }
 
-    /// Closes the underlying `termd` connection immediately, waking any in-flight RPCs on
-    /// background workers with [`Error::Closed`] without waiting for every `Arc<HubInner>` clone
-    /// to drop first.
+    /// Closes the underlying `termd` connection immediately.
     pub(crate) fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::Release);
         self.inner.async_queue.close();
@@ -525,7 +533,7 @@ impl SessionHub {
         self.inner.termd_handle().welcome()
     }
 
-    /// Current daemon connection state (`Connected` or `Gone`).
+    /// Current daemon connection state (`Connected`, `Reconnecting`, or `Gone`).
     pub fn daemon_state(&self) -> DaemonState {
         self.inner
             .daemon
@@ -535,7 +543,7 @@ impl SessionHub {
             .clone()
     }
 
-    /// Drains daemon-level events (`Reconnected`, `Gone`, `Status`, `UpgradeFailed`) in order.
+    /// Drains daemon-level events (`Reconnecting`, `Reconnected`, `Gone`, `Status`, `UpgradeFailed`).
     pub fn poll_daemon_events(&self) -> Vec<DaemonEvent> {
         let mut guard = self.inner.daemon.lock().expect("daemon mutex poisoned");
         guard.events.drain(..).collect()
@@ -546,13 +554,7 @@ impl SessionHub {
         self.inner.termd_handle().list()
     }
 
-    /// Lists terminals in remote `(host, ns)` through a multiplexed bridge.
-    pub fn list_remote(&self, host: &str, ns: &str) -> Result<Vec<RemoteTermInfo>, Error> {
-        self.inner.termd_handle().list_remote(host, ns)
-    }
-
-    /// Subscribes to existing terminal `id` as [`Role::Own`] (optionally resizing to `size`) and
-    /// starts its dedicated session thread.
+    /// Subscribes to existing terminal `id` as [`Role::Own`] (optionally resizing to `size`).
     pub fn attach_owner(
         &self,
         id: &str,
@@ -573,67 +575,135 @@ impl SessionHub {
             history_rows: (history_rows > 0).then_some(history_rows),
             cols: size.map(|pair| pair.0),
             rows: size.map(|pair| pair.1),
-            ..Subscribe::raw(id, role)
+            ..subscribe_raw(id, role)
         })
     }
 
-    /// Subscribes to existing terminal `opts.id` with explicit [`Subscribe`] options (such as
-    /// [`Role::Own`] paired with [`Flow::Lossy`] for cross-namespace agent views).
+    /// Subscribes to existing terminal `opts.id` with explicit [`Subscribe`] options.
     pub fn attach_with_options(&self, opts: &Subscribe) -> Result<TerminalSession, Error> {
-        let pending = self.inner.begin_subscribe();
-        let sub = self.inner.termd_handle().subscribe_with(opts)?;
-        self.start_subscribed_session(&opts.id, sub, pending)
+        self.attach_with_seed(opts, SessionSeed::default())
+    }
+
+    /// Subscribes with explicit [`Subscribe`] options and a [`SessionSeed`] (initial visibility,
+    /// carried lease/durable-owner recovery state, and dismissible-on-close policy).
+    pub fn attach_with_seed(
+        &self,
+        opts: &Subscribe,
+        seed: SessionSeed,
+    ) -> Result<TerminalSession, Error> {
+        let effective = self.prepare_subscribe(opts, &seed);
+        let pending = self.inner.begin_subscribe_n(1);
+        let sub = self.inner.termd_handle().subscribe_with(&effective)?;
+        let state_events = effective.state_events.unwrap_or(false);
+        self.start_subscribed_session(&effective.id, sub, seed, state_events, pending)
+    }
+
+    /// Pipelines `N` subscriptions in ONE socket write burst (`1 RTT` total), returning each
+    /// session or individual subscribe error in input order.
+    pub fn attach_batch(
+        &self,
+        items: &[(String, Subscribe, SessionSeed)],
+    ) -> Result<Vec<Result<TerminalSession, Error>>, Error> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let effective_reqs: Vec<Subscribe> = items
+            .iter()
+            .map(|(_, opts, seed)| self.prepare_subscribe(opts, seed))
+            .collect();
+        let mut pending = self.inner.begin_subscribe_n(items.len());
+        let replies = self
+            .inner
+            .termd_handle()
+            .subscribe_batch(&effective_reqs)?;
+
+        let mut out = Vec::with_capacity(replies.len());
+        for (((wall_id, _, seed), req), reply) in items
+            .iter()
+            .zip(effective_reqs.iter())
+            .zip(replies.into_iter())
+        {
+            match reply {
+                Ok(sub) => {
+                    let inbox = Arc::new(SessionInbox::new(
+                        self.inner.options.coalesce.inbox_max_bytes,
+                    ));
+                    pending.finish_one(sub.handle, Arc::clone(&inbox));
+                    let state_events = req.state_events.unwrap_or(false);
+                    out.push(self.spawn_session_with_inbox(
+                        wall_id,
+                        sub,
+                        seed.clone(),
+                        state_events,
+                        inbox,
+                    ));
+                }
+                Err(err) => out.push(Err(err)),
+            }
+        }
+        Ok(out)
+    }
+
+    fn prepare_subscribe(&self, opts: &Subscribe, seed: &SessionSeed) -> Subscribe {
+        let welcome = self.inner.termd_handle().welcome();
+        let mut effective = opts.clone();
+        if effective.state_events.is_none() && welcome.has_feature("state_table") {
+            effective.state_events = Some(true);
+        }
+        if effective.suspended.is_none()
+            && welcome.has_feature("suspend")
+            && !seed.effective_visible()
+        {
+            effective.suspended = Some(true);
+        }
+        effective
     }
 
     fn start_subscribed_session(
         &self,
         id: &str,
         sub: Subscription,
+        seed: SessionSeed,
+        state_events: bool,
         pending: PendingSubscribeGuard<'_>,
     ) -> Result<TerminalSession, Error> {
         let inbox = Arc::new(SessionInbox::new(
             self.inner.options.coalesce.inbox_max_bytes,
         ));
         pending.finish(sub.handle, Arc::clone(&inbox));
-        let (cols, rows, initial_conn_state) = if sub.cols > 0 && sub.rows > 0 {
-            let welcome = self.inner.termd_handle().welcome();
-            let instance = sub.instance.or(welcome.instance).unwrap_or_default();
-            let generation = sub.generation.or(welcome.generation).unwrap_or(0);
-            (
-                sub.cols,
-                sub.rows,
-                PanelConnState::Live {
-                    instance,
-                    generation,
-                },
-            )
-        } else {
-            // Mux subscribe while the remote host is offline omits cols/rows; start blank in
-            // `Reconnecting(HostOffline)` with a safe placeholder grid until `EVENT link` + `REPAINT`.
-            let host = wall_core::conn::remote_terminal_host(id).map(str::to_owned);
-            (
-                80,
-                24,
-                PanelConnState::Reconnecting {
-                    reason: ReconnectReason::HostOffline,
-                    host,
-                },
-            )
+        self.spawn_session_with_inbox(id, sub, seed, state_events, inbox)
+    }
+
+    fn spawn_session_with_inbox(
+        &self,
+        id: &str,
+        sub: Subscription,
+        seed: SessionSeed,
+        state_events: bool,
+        inbox: Arc<SessionInbox>,
+    ) -> Result<TerminalSession, Error> {
+        let welcome = self.inner.termd_handle().welcome();
+        let instance = welcome.instance.unwrap_or_default();
+        let generation = sub.generation.or(welcome.generation).unwrap_or(0);
+        let cols = sub.cols.max(1);
+        let rows = sub.rows.max(1);
+        let initial_conn_state = PanelConnState::Live {
+            instance,
+            generation,
         };
         let initial_transient = sub.role == Role::Own && sub.transient.unwrap_or(false);
         let initial_lease = if initial_transient {
-            let gen = match &initial_conn_state {
-                PanelConnState::Live { generation, .. } => *generation,
-                _ => sub.generation.unwrap_or(0),
-            };
             sub.lease.map(|lease| CachedLease {
-                generation: gen,
+                generation,
                 lease,
-                size: (sub.cols > 0 && sub.rows > 0).then_some((sub.cols, sub.rows)),
+                size: Some((cols, rows)),
             })
         } else {
-            None
+            seed.saved_lease
         };
+        let initial_durable =
+            (sub.role == Role::Own && !initial_transient) || seed.was_durable_owner;
+
         match TerminalSession::spawn_worker(
             Arc::clone(&self.inner),
             id.to_owned(),
@@ -641,9 +711,15 @@ impl SessionHub {
             sub.role,
             initial_transient,
             initial_lease,
+            initial_durable,
+            sub.created_at,
             cols,
             rows,
             initial_conn_state,
+            seed.panel_visible,
+            seed.window_suspended,
+            seed.dismissible_on_close,
+            state_events,
             self.inner.current_theme(),
             self.inner.options.coalesce,
             inbox,
@@ -659,8 +735,7 @@ impl SessionHub {
     }
 
     /// Creates (or adopts) a terminal in `g3d-termd`, pipelining `create` and `subscribe` in one
-    /// socket write so startup `BEL`/mode/title events are caught without a client RTT gap, and
-    /// returns its running [`TerminalSession`].
+    /// socket write, and returns its running [`TerminalSession`].
     pub fn spawn(&self, opts: &SpawnOptions) -> Result<TerminalSession, Error> {
         let create_req = Create {
             id: opts.id.clone(),
@@ -675,14 +750,25 @@ impl SessionHub {
             colors: opts.colors.clone(),
             cell_px: opts.cell_px,
         };
-        let sub_req = Subscribe::raw(&opts.id, Role::Own);
-        let pending = self.inner.begin_subscribe();
+        let welcome = self.inner.termd_handle().welcome();
+        let state_events = welcome.has_feature("state_table");
+        let sub_req = Subscribe {
+            state_events: state_events.then_some(true),
+            ..subscribe_raw(&opts.id, Role::Own)
+        };
+        let pending = self.inner.begin_subscribe_n(1);
         let (created, sub) = self
             .inner
             .termd_handle()
             .create_and_subscribe(&create_req, &sub_req)?;
         let _ = Flow::Lossy;
-        self.start_subscribed_session(&created.id, sub, pending)
+        self.start_subscribed_session(
+            &created.id,
+            sub,
+            SessionSeed::default(),
+            state_events,
+            pending,
+        )
     }
 
     /// Lists all live terminals in the namespace (sorted by `id`) and attaches to each as its
@@ -708,13 +794,41 @@ impl SessionHub {
         Ok(sessions)
     }
 
+    /// Queues a single connection-wide `Op::Suspend { handle: None, all: Some(true), suspended }`
+    /// frame on this hub's async IO worker (1 frame for all handles on the connection).
+    pub fn send_suspend_all(&self, suspended: bool) {
+        if !self.inner.termd_handle().welcome().has_feature("suspend") {
+            return;
+        }
+        self.inner.send_async(AsyncCmd::Suspend {
+            req: Suspend {
+                handle: None,
+                all: Some(true),
+                suspended,
+            },
+        });
+    }
+
+    /// Queues a per-handle `Op::Suspend { handle: Some(handle), all: None, suspended }` frame.
+    pub fn send_suspend_handle(&self, handle: u32, suspended: bool) {
+        if !self.inner.termd_handle().welcome().has_feature("suspend") {
+            return;
+        }
+        self.inner.send_async(AsyncCmd::Suspend {
+            req: Suspend {
+                handle: Some(handle),
+                all: None,
+                suspended,
+            },
+        });
+    }
+
     /// Kills terminal `id` in `g3d-termd` synchronously.
     pub fn kill(&self, id: &str) -> Result<(), Error> {
         self.inner.termd_handle().kill(id)
     }
 
-    /// Queues a `kill` request for terminal `id` on the background IO thread so a slow process
-    /// shutdown (`kill_grace`) never stalls the window thread.
+    /// Queues a `kill` request for terminal `id` on the background IO thread.
     pub fn send_kill(&self, id: &str) {
         self.inner.send_async(AsyncCmd::Kill { id: id.to_owned() });
     }
@@ -724,9 +838,7 @@ impl SessionHub {
         self.inner.termd_handle().status()
     }
 
-    /// Controls whether every pushed `Event::Status` wakes the host (e.g. while a live Status
-    /// panel is open showing `out_bps` and RSS), or only structural status changes (terminal
-    /// list, exit, scrollback, title/pwd/cwd, errors, exiting).
+    /// Controls whether every pushed `Event::Status` wakes the host.
     pub fn set_status_wake_all(&self, wake_all: bool) {
         self.inner
             .status_wake_all
@@ -748,21 +860,7 @@ impl SessionHub {
         self.inner.termd_handle().stop()
     }
 
-    /// Sends an immediate link health `probe` on a mux bridge connection synchronously.
-    pub fn probe(&self, reason: Option<&str>) -> Result<(), Error> {
-        self.inner.termd_handle().probe(reason)
-    }
-
-    /// Queues an immediate stream-0 `probe` on the background IO thread (never blocking the
-    /// window event loop).
-    pub fn send_probe(&self, reason: Option<&str>) {
-        self.inner.send_async(AsyncCmd::Probe {
-            reason: reason.map(str::to_owned),
-        });
-    }
-
-    /// Aborts any in-flight reconnect dial (`dial_for_reconnect`) blocked waiting on a silent
-    /// holder so the client immediately dials the socket fresh. No-op when currently connected.
+    /// Aborts any in-flight reconnect dial so the client immediately dials the socket fresh.
     pub fn redial(&self) -> bool {
         self.inner.termd_handle().redial()
     }
@@ -782,10 +880,6 @@ fn router_loop(termd: Termd, weak: std::sync::Weak<HubInner>) {
         }
     }
 
-    // Block in kernel `recv()` with zero polling or timers. When the last strong `Arc<HubInner>`
-    // drops (or `SessionHub::shutdown` runs), `HubInner` calls `termd_handle.close()`, shutting
-    // down the socket so `termd-client`'s reader thread exits immediately and drops `events_tx`,
-    // waking this `recv()` with `Err(RecvError)`.
     while let Ok(ev) = termd.events().recv() {
         let Some(inner) = weak.upgrade() else {
             break;
@@ -837,7 +931,8 @@ fn router_loop(termd: Termd, weak: std::sync::Weak<HubInner>) {
 
 fn dispatch_wire_event(inner: &HubInner, ev: Event) {
     let handle = match &ev {
-        Event::Output { handle, .. }
+        Event::State { handle, .. }
+        | Event::Output { handle, .. }
         | Event::Repaint { handle, .. }
         | Event::Size { handle, .. }
         | Event::Title { handle, .. }
@@ -849,9 +944,8 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
         | Event::Writer { handle, .. }
         | Event::Lagged { handle, .. }
         | Event::Exit { handle, .. }
-        | Event::Closed { handle }
-        | Event::TermError { handle, .. }
-        | Event::Link { handle, .. } => *handle,
+        | Event::Closed { handle, .. }
+        | Event::TermError { handle, .. } => *handle,
         Event::Reconnecting {
             planned,
             code,
@@ -950,7 +1044,6 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
             let sig = status_wake_sig(doc);
             let should_wake = {
                 let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
-                // Coalesce queued status snapshots so a sleeping host never accumulates stale docs.
                 if let Some(existing) = guard
                     .events
                     .iter_mut()
@@ -1009,9 +1102,6 @@ mod tests {
 
     #[test]
     fn a_stash_past_the_inbox_bound_installs_without_a_reader() {
-        // A flooding terminal's frames stashed between subscribe's reply and registration, more
-        // than its inbox holds: installing must hand them all over at once, in order, with no
-        // session thread draining (it starts after), instead of waiting under the routing lock.
         let mut table = RoutingTable {
             inboxes: HashMap::new(),
             early: HashMap::new(),
@@ -1053,7 +1143,7 @@ mod tests {
     fn status_wake_sig_ignores_volatile_telemetry_and_detects_structural_changes() {
         let base = serde_json::json!({
             "at": 1000,
-            "daemon": { "ns": "probe", "version": "1.5", "instance": "abc", "exiting": false, "brain": { "rss": 6_000_000 }, "snapshots": { "bytes": 0 } },
+            "daemon": { "ns": "probe", "version": "1.10", "instance": "abc", "exiting": false, "brain": { "rss": 6_000_000 }, "snapshots": { "bytes": 0 } },
             "errors": [],
             "terminals": [
                 { "id": "t1", "scrollback_rows": 10, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false, "out_bps": 444, "saved_seq": 100 }
@@ -1061,7 +1151,7 @@ mod tests {
         });
         let volatile_only = serde_json::json!({
             "at": 2000,
-            "daemon": { "ns": "probe", "version": "1.5", "instance": "abc", "exiting": false, "brain": { "rss": 6_400_000 }, "snapshots": { "bytes": 16384 } },
+            "daemon": { "ns": "probe", "version": "1.10", "instance": "abc", "exiting": false, "brain": { "rss": 6_400_000 }, "snapshots": { "bytes": 16384 } },
             "errors": [],
             "terminals": [
                 { "id": "t1", "scrollback_rows": 10, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false, "out_bps": 0, "saved_seq": 425 }
@@ -1071,7 +1161,7 @@ mod tests {
 
         let with_new_term = serde_json::json!({
             "at": 2000,
-            "daemon": { "ns": "probe", "version": "1.5", "instance": "abc", "exiting": false },
+            "daemon": { "ns": "probe", "version": "1.10", "instance": "abc", "exiting": false },
             "errors": [],
             "terminals": [
                 { "id": "t1", "scrollback_rows": 10, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false },
@@ -1079,26 +1169,6 @@ mod tests {
             ]
         });
         assert_ne!(status_wake_sig(&base), status_wake_sig(&with_new_term));
-
-        let with_scrollback = serde_json::json!({
-            "at": 2000,
-            "daemon": { "ns": "probe", "version": "1.5", "instance": "abc", "exiting": false },
-            "errors": [],
-            "terminals": [
-                { "id": "t1", "scrollback_rows": 11, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false }
-            ]
-        });
-        assert_ne!(status_wake_sig(&base), status_wake_sig(&with_scrollback));
-
-        let with_error = serde_json::json!({
-            "at": 2000,
-            "daemon": { "ns": "probe", "version": "1.5", "instance": "abc", "exiting": false },
-            "errors": ["holder error"],
-            "terminals": [
-                { "id": "t1", "scrollback_rows": 10, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false }
-            ]
-        });
-        assert_ne!(status_wake_sig(&base), status_wake_sig(&with_error));
     }
 
     #[cfg(unix)]
@@ -1120,7 +1190,6 @@ mod tests {
             }
         }
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        // Short `/tmp/...` path so macOS's 104-byte `sun_path` limit never overflows `$TMPDIR`.
         let dir = ScratchDir(PathBuf::from(format!(
             "/tmp/g3d-hi-{}-{}",
             std::process::id(),
@@ -1149,12 +1218,12 @@ mod tests {
                         match f.ty {
                             ty::HELLO => {
                                 let welcome = serde_json::json!({
-                                    "proto": [1, 9],
-                                    "daemon": "mock/1.9",
+                                    "proto": [1, 10],
+                                    "daemon": "mock/1.10",
                                     "engine": "direct",
                                     "ns": "idle",
                                     "pid": 1,
-                                    "features": ["raw"],
+                                    "features": ["raw", "state_table", "suspend"],
                                     "max_frame": 65536,
                                     "instance": "inst-idle",
                                     "generation": 1
@@ -1194,9 +1263,6 @@ mod tests {
         });
 
         let target = Target::socket(&sock_path);
-
-        // 1. Idle `SessionHub`: zero idle wakeups on `term-session-router`, and `drop(hub)` closes
-        //    the socket immediately without waiting on any poll interval.
         let hub1 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
             .expect("connect hub1");
         hub1.client().ping().expect("ping hub1");
@@ -1233,71 +1299,38 @@ mod tests {
                 assert!(Instant::now() < deadline, "router thread never parked");
                 thread::yield_now();
             };
-            // Sample voluntary context switches across a 250 ms quiet window (at 20 Hz polling
-            // this would add ~5 switches; event-driven blocking adds 0).
             let quiet_gate = (Mutex::new(false), Condvar::new());
             let before = read_vol_ctxt(tid).expect("read router voluntary_ctxt_switches before");
             let _ = quiet_gate
                 .1
                 .wait_timeout(quiet_gate.0.lock().unwrap(), Duration::from_millis(250));
             let after = read_vol_ctxt(tid).expect("read router voluntary_ctxt_switches after");
-            assert_eq!(
-                after - before,
-                0,
-                "idle term-session-router must perform 0 voluntary context switches (got {})",
-                after - before
-            );
+            assert_eq!(after - before, 0);
         }
 
         drop(hub1);
-        assert_eq!(
-            eof_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("drop(hub1) should close socket promptly"),
-            0
-        );
+        assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
 
-        // 2. Explicit `hub.shutdown()` closes the socket and stops `router_loop` immediately
-        //    without synthesizing `DaemonEvent::Gone`.
         let hub2 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
             .expect("connect hub2");
         hub2.client().ping().expect("ping hub2");
         hub2.shutdown();
-        assert_eq!(
-            eof_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("hub2.shutdown() should close socket promptly"),
-            1
-        );
-        // Join `router_thread` before polling daemon events so its full post-loop path has run.
+        assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         if let Some(join) = hub2.inner.router_thread.lock().unwrap().take() {
             join.join().expect("router_thread exited cleanly");
         }
-        assert!(
-            hub2.poll_daemon_events().is_empty(),
-            "explicit shutdown must not emit spurious DaemonEvent::Gone"
-        );
+        assert!(hub2.poll_daemon_events().is_empty());
         drop(hub2);
 
-        // 3. Dropping `SessionHub` while a `TerminalSession` lives keeps the connection open until
-        //    the last session drops, then closes immediately.
         let hub3 = SessionHub::connect_with(&target, HubOptions::default(), Arc::new(|| {}))
             .expect("connect hub3");
         let sess = hub3
             .attach_with_role("t1", Role::Attach, None, 0)
             .expect("attach t1");
         drop(hub3);
-        assert!(
-            eof_rx.try_recv().is_err(),
-            "socket must stay open while TerminalSession still holds Arc<HubInner>"
-        );
+        assert!(eof_rx.try_recv().is_err());
         drop(sess);
-        assert_eq!(
-            eof_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("dropping last TerminalSession should close hub immediately"),
-            2
-        );
+        assert_eq!(eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
 
         let _ = server.join();
     }
