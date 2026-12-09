@@ -35,7 +35,7 @@
 use std::ops::{BitOr, BitOrAssign};
 
 use crate::geom::{Point, Rect};
-use crate::input::{Button, KeyEvent, Mods, Platform};
+use crate::input::{Button, KeyEvent, Mods};
 use crate::layout::{
     edge_cursor, lasso_touches, resize_from_drag, union_rect, Edges, GridSize, Hit, HitPart,
     MinGridSize, ResizeCursor,
@@ -358,8 +358,6 @@ pub const fn program_gets(
 /// Configuration knobs read by [`WallPointer`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointerConfig {
-    /// Platform conventions (`Platform::Mac` vs `Platform::Other`).
-    pub platform: Platform,
     /// Whether moves, resizes, and group drags snap to the grid by default (`Ctrl` inverts).
     pub snap: bool,
     /// Drafting-grid spacing and visibility floor.
@@ -379,7 +377,6 @@ pub struct PointerConfig {
 impl Default for PointerConfig {
     fn default() -> Self {
         Self {
-            platform: Platform::host(),
             snap: true,
             grid: GridSpec::new(4.0, 5, 6.0),
             group_pad: 3.0,

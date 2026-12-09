@@ -10079,8 +10079,7 @@ fn scaled_non_owner_panel_inverse_hit_testing_selection_links_and_mouse() {
 
     // 2. OSC 8 link hover hits at scaled coordinates and returns None in letterbox margin.
     let link_mods = Mods {
-        meta: h.wall.platform() == wall_core::input::Platform::Mac,
-        ctrl: h.wall.platform() != wall_core::input::Platform::Mac,
+        meta: true,
         ..MODS_NONE
     };
     let s_link = h.screen_pt(cell_center_world(12, 5));

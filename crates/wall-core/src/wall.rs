@@ -2083,7 +2083,6 @@ impl WallCore {
     fn pointer_config(&self) -> PointerConfig {
         let cfg = self.model.config();
         PointerConfig {
-            platform: self.platform,
             snap: cfg.snap,
             grid: self.grid_spec(),
             group_pad: cfg.group_pad,

@@ -917,8 +917,10 @@ impl WallUi {
     /// **Call 1 of 3:** feed a winit [`WindowEvent`] to egui first.
     ///
     /// When no panel was open on the last frame (`!self.is_active()`), this
-    /// short-circuits without pushing pointer/key events or requesting repaints
-    /// (forwarding only `ScaleFactorChanged` so DPI changes are never lost).
+    /// short-circuits without pushing pointer/key events or requesting repaints,
+    /// forwarding only `ScaleFactorChanged` (so DPI changes are never lost) and
+    /// modifier and focus changes (so a panel that opens with a key already held,
+    /// or let go meanwhile, sees the keys as they are: `keep_latest_state_events`).
     pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> UiEventOutcome {
         // Never feed `RedrawRequested` into `egui_winit`: `egui_winit` always replies
         // `repaint: true` for it, which would re-arm `window.request_redraw()` on every
@@ -926,35 +928,52 @@ impl WallUi {
         if matches!(event, WindowEvent::RedrawRequested) {
             return UiEventOutcome::default();
         }
-        if let WindowEvent::ModifiersChanged(m) = event {
-            self.mods = m.state();
+        match event {
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // A window that loses focus may never hear its keys go up (winit and
+            // egui_winit forget them too).
+            WindowEvent::Focused(false) => self.mods = ModifiersState::empty(),
+            _ => {}
         }
         if !self.active {
-            if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
-                let _ = self.state.on_window_event(window, event);
+            match event {
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    let _ = self.state.on_window_event(window, event);
+                }
+                WindowEvent::ModifiersChanged(_) | WindowEvent::Focused(_) => {
+                    let _ = self.forward(window, event);
+                    keep_latest_state_events(&mut self.state.egui_input_mut().events);
+                }
+                _ => {}
             }
             return UiEventOutcome::default();
         }
-        let resp = if cfg!(target_os = "macos") {
-            self.state.on_window_event(window, event)
-        } else {
-            let from = self.state.egui_input_mut().events.len();
-            let resp = match event {
-                WindowEvent::ModifiersChanged(m) => {
-                    let shown = WindowEvent::ModifiersChanged(for_egui_winit(m.state()).into());
-                    self.state.on_window_event(window, &shown)
-                }
-                _ => self.state.on_window_event(window, event),
-            };
-            restore_command_mods(&mut self.state.egui_input_mut().events, from, self.mods);
-            resp
-        };
+        let resp = self.forward(window, event);
         UiEventOutcome {
             consumed: resp.consumed,
             wants_keyboard: self.ctx.egui_wants_keyboard_input(),
             wants_pointer: self.ctx.egui_wants_pointer_input(),
             repaint: resp.repaint,
         }
+    }
+
+    /// Hand `event` to `egui_winit`. Off macOS it is shown Super in Ctrl's place
+    /// ([`for_egui_winit`]) and the events it pushes get the real modifiers back
+    /// ([`restore_command_mods`]).
+    fn forward(&mut self, window: &Window, event: &WindowEvent) -> egui_winit::EventResponse {
+        if cfg!(target_os = "macos") {
+            return self.state.on_window_event(window, event);
+        }
+        let from = self.state.egui_input_mut().events.len();
+        let resp = match event {
+            WindowEvent::ModifiersChanged(m) => {
+                let shown = WindowEvent::ModifiersChanged(for_egui_winit(m.state()).into());
+                self.state.on_window_event(window, &shown)
+            }
+            _ => self.state.on_window_event(window, event),
+        };
+        restore_command_mods(&mut self.state.egui_input_mut().events, from, self.mods);
+        resp
     }
 
     /// **Call 2 of 3:** run one frame of UI given a closure over `&egui::Context`.
@@ -1202,10 +1221,31 @@ fn for_egui_winit(mods: ModifiersState) -> ModifiersState {
     m
 }
 
+/// While no panel draws, [`WallUi::on_window_event`] still hands `egui_winit`
+/// every modifier and focus change (so neither it nor egui is left holding a
+/// key let go meanwhile), and nothing else: keep only the newest
+/// `ModifiersChanged` and `WindowFocused` waiting for the next run, so the
+/// queue stays bounded however long the panels stay closed.
+fn keep_latest_state_events(events: &mut Vec<egui::Event>) {
+    let (mut seen_mods, mut seen_focus) = (false, false);
+    let mut kept: Vec<egui::Event> = events
+        .drain(..)
+        .rev()
+        .filter(|ev| match ev {
+            egui::Event::ModifiersChanged(_) => !std::mem::replace(&mut seen_mods, true),
+            egui::Event::WindowFocused(_) => !std::mem::replace(&mut seen_focus, true),
+            _ => true,
+        })
+        .collect();
+    kept.reverse();
+    *events = kept;
+}
+
 /// Rewrite the events `egui_winit` pushed from `events[from..]` with the Mac's
 /// modifiers for `real` ([`winit_mods_to_egui`]), and drop the text a key typed
-/// while Ctrl was held, which `egui_winit` (shown Super in Ctrl's place by
-/// [`for_egui_winit`]) could not tell was a command.
+/// while Ctrl or Super was held: `egui_winit` (shown Super in Ctrl's place by
+/// [`for_egui_winit`]) cannot tell real Ctrl was a command, and a command key
+/// never types.
 fn restore_command_mods(events: &mut Vec<egui::Event>, from: usize, real: ModifiersState) {
     let mods = winit_mods_to_egui(real);
     let pushed = events.split_off(from.min(events.len()));
@@ -1215,7 +1255,7 @@ fn restore_command_mods(events: &mut Vec<egui::Event>, from: usize, real: Modifi
             | egui::Event::PointerButton { modifiers, .. }
             | egui::Event::MouseWheel { modifiers, .. }
             | egui::Event::ModifiersChanged(modifiers) => *modifiers = mods,
-            egui::Event::Text(_) if real.control_key() => return None,
+            egui::Event::Text(_) if real.control_key() || real.super_key() => return None,
             _ => {}
         }
         Some(ev)
@@ -1707,6 +1747,50 @@ mod tests {
                 egui::Event::Text("a".into())
             ]
         );
+
+        // Super: egui_winit was shown Ctrl; every event gets ⌘ back, and a key typed
+        // with Super held types nothing, whatever egui_winit thought was held.
+        let shown = winit_mods_to_egui(for_egui_winit(M::SUPER));
+        assert!(shown.ctrl && !shown.mac_cmd);
+        let wheel = |modifiers| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        };
+        let mut events = vec![
+            egui::Event::ModifiersChanged(shown),
+            key(shown),
+            wheel(shown),
+            egui::Event::Text("v".into()),
+        ];
+        restore_command_mods(&mut events, 0, M::SUPER);
+        assert_eq!(
+            events,
+            vec![egui::Event::ModifiersChanged(sup), key(sup), wheel(sup)]
+        );
+    }
+
+    /// While no panel draws, only modifier and focus changes reach egui_winit, so the
+    /// queue holds those alone until the next run: the newest of each kind is kept.
+    #[test]
+    fn idle_state_events_keep_only_the_newest_of_each_kind() {
+        use super::keep_latest_state_events;
+        let m = |shift| {
+            egui::Event::ModifiersChanged(egui::Modifiers {
+                shift,
+                ..egui::Modifiers::NONE
+            })
+        };
+        let mut events = vec![
+            m(true),
+            egui::Event::WindowFocused(false),
+            m(false),
+            egui::Event::WindowFocused(true),
+            m(true),
+        ];
+        keep_latest_state_events(&mut events);
+        assert_eq!(events, vec![egui::Event::WindowFocused(true), m(true)]);
     }
 
     use super::*;

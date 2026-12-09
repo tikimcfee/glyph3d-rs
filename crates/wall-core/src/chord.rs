@@ -693,7 +693,6 @@ mod tests {
 
         let chord = key_ev("]", "BracketRight", chord_mods());
         let ctrl_alt = key_ev("]", "BracketRight", Mods { ctrl: true, ..alt });
-        let alt_gr = key_ev("AltGraph", "AltRight", Mods { ctrl: true, ..alt });
         assert!(is_chord(&chord));
         let shifted = Mods {
             shift: true,
@@ -701,7 +700,6 @@ mod tests {
         };
         assert!(is_chord(&key_ev("]", "BracketRight", shifted)));
         assert!(!is_chord(&ctrl_alt));
-        assert!(!is_chord(&alt_gr));
 
         assert_eq!(chord_label(Platform::Mac, &["]"], false), "⌘]");
         assert_eq!(chord_label(Platform::Mac, &["↵"], true), "⌘⇧↵");

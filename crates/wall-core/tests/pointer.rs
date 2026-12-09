@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use term_cells::Screen;
 use wall_core::geom::{Point, Rect};
-use wall_core::input::{Button, KeyEvent, Mods, Platform};
+use wall_core::input::{Button, KeyEvent, Mods};
 use wall_core::layout::{
     edges_at, hit_test, resize_from_drag, Edges, GridSize, HitPart, HitTarget, MinGridSize,
 };
@@ -1365,46 +1365,45 @@ fn reporting_program_gets_plain_drag_while_shift_drag_selects_anyway() {
 
 #[test]
 fn block_modifiers_select_rectangular_block_and_alt_drag_still_moves_terminal() {
-    for (platform, block_mods) in [
-        (
-            Platform::Mac,
-            Mods {
-                meta: true,
-                alt: true,
-                ..Mods::default()
-            },
-        ),
-        (
-            Platform::Other,
-            Mods {
-                meta: true,
-                alt: true,
-                ..Mods::default()
-            },
-        ),
-    ] {
-        let (mut wall, mut pointer) = select_stand_in(None);
-        wall.config.platform = platform;
-        let mut clock = SelectClock::new();
+    // `⌘⌥`/`Super+Alt` on every platform (`wall_core::chord::block_selects`).
+    let block_mods = Mods {
+        meta: true,
+        alt: true,
+        ..Mods::default()
+    };
+    let (mut wall, mut pointer) = select_stand_in(None);
+    let mut clock = SelectClock::new();
 
-        let from = wall.screen_at_cell("t", 1, 0, 0.1, 0.5);
-        let to = wall.screen_at_cell("t", 5, 1, 0.1, 0.5);
-        clock.drag(&mut wall, &mut pointer, from, to, block_mods);
-        let sel = &wall.terminals["t"].selection;
-        assert!(sel.block);
-        assert_eq!((sel.c0, sel.r0), (1, 0));
-        assert_eq!((sel.c1, sel.r1), (5, 1));
-        assert_eq!(wall.selection_text("t"), "ello\necon");
+    let from = wall.screen_at_cell("t", 1, 0, 0.1, 0.5);
+    let to = wall.screen_at_cell("t", 5, 1, 0.1, 0.5);
+    clock.drag(&mut wall, &mut pointer, from, to, block_mods);
+    let sel = &wall.terminals["t"].selection;
+    assert!(sel.block);
+    assert_eq!((sel.c0, sel.r0), (1, 0));
+    assert_eq!((sel.c1, sel.r1), (5, 1));
+    assert_eq!(wall.selection_text("t"), "ello\necon");
 
-        let c10 = wall.screen_at_cell("t", 1, 0, 0.5, 0.5);
-        let alt_only = Mods {
-            alt: true,
-            ..Mods::default()
-        };
-        clock.press(&mut wall, &mut pointer, c10, alt_only, Button::Left, 2000.0);
-        assert_eq!(pointer.active_gesture(), Some(GestureKind::Press));
-        clock.up(&mut wall, &mut pointer, c10, alt_only, Button::Left);
-    }
+    let c10 = wall.screen_at_cell("t", 1, 0, 0.5, 0.5);
+    let alt_only = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    clock.press(&mut wall, &mut pointer, c10, alt_only, Button::Left, 2000.0);
+    assert_eq!(pointer.active_gesture(), Some(GestureKind::Press));
+    clock.up(&mut wall, &mut pointer, c10, alt_only, Button::Left);
+
+    // Ctrl+Alt is a secondary click on every platform: the pointer leaves it to
+    // the context menu and selects nothing.
+    let (mut wall, mut pointer) = select_stand_in(None);
+    let mut clock = SelectClock::new();
+    let ctrl_alt = Mods {
+        ctrl: true,
+        alt: true,
+        ..Mods::default()
+    };
+    clock.drag(&mut wall, &mut pointer, from, to, ctrl_alt);
+    assert!(!wall.terminals["t"].selection.block);
+    assert_eq!(wall.selection_text("t"), "");
 }
 
 #[test]
