@@ -546,6 +546,7 @@ impl WorkerState {
         let cli = self.manager_cli.clone();
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
+        let view_fresh_gen = self.view_fresh_gen;
         let work_want_gen = self.work_want_gen;
         let timeout = self.view_read_timeout();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -583,6 +584,7 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
                     read_id,
                     session_gen,
+                    view_fresh_gen,
                     work_want_gen,
                     slices,
                     result,
@@ -609,6 +611,7 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::LocalProbeDone {
                     read_id,
                     session_gen,
+                    view_fresh_gen,
                     work_want_gen,
                     slices: slices_err,
                     result: Err(format!("could not spawn local probe thread: {err}")),
@@ -625,6 +628,7 @@ impl WorkerState {
         let local_only = self.local_only_view;
         let control = Arc::clone(&self.control);
         let session_gen = self.session_gen;
+        let view_fresh_gen = self.view_fresh_gen;
         let work_want_gen = self.work_want_gen;
         let timeout = self.view_read_timeout();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -649,6 +653,7 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
                     read_id,
                     session_gen,
+                    view_fresh_gen,
                     work_want_gen,
                     read: read_for_thread,
                     result,
@@ -679,6 +684,7 @@ impl WorkerState {
                 ctrl.internal.push_back(WorkerMsg::FullReadDone {
                     read_id,
                     session_gen,
+                    view_fresh_gen,
                     work_want_gen,
                     read,
                     result: Err(format!("could not spawn view read thread: {err}")),

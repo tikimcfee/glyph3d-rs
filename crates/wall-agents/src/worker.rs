@@ -151,6 +151,7 @@ pub(super) enum WorkerMsg {
     LocalProbeDone {
         read_id: u64,
         session_gen: u64,
+        view_fresh_gen: u64,
         work_want_gen: u64,
         slices: Vec<Slice>,
         result: Result<View, String>,
@@ -158,6 +159,7 @@ pub(super) enum WorkerMsg {
     FullReadDone {
         read_id: u64,
         session_gen: u64,
+        view_fresh_gen: u64,
         work_want_gen: u64,
         read: ViewRead,
         result: Result<View, String>,
@@ -301,6 +303,13 @@ pub(super) struct WorkerState {
     pub(super) active_visible_gen: u64,
     pub(super) pending_visible_fresh: bool,
     pub(super) loaded_slices: HashSet<Slice>,
+    /// Monotonic generation bumped on demand start, bus drops, and reconnects so a late
+    /// pre-outage or mid-outage `manage view` read cannot clear `down_since` / mark
+    /// `view_healthy = true` ahead of the post-reconnect refresh.
+    pub(super) view_fresh_gen: u64,
+    /// `true` only after a full `manage view` read issued at the current `view_fresh_gen` has
+    /// succeeded without error.
+    pub(super) view_fresh: bool,
     pub(super) work_known: bool,
     /// Monotonic generation bumped whenever work demand resets/re-wants or the bus drops,
     /// so a late pre-unwant read or partial refresh can never clear `work.stale` prematurely.
@@ -372,6 +381,8 @@ impl WorkerState {
             active_visible_gen: 0,
             pending_visible_fresh: false,
             loaded_slices: HashSet::new(),
+            view_fresh_gen: 0,
+            view_fresh: false,
             work_known: false,
             work_want_gen: 0,
             work_fresh: false,
@@ -820,6 +831,8 @@ impl WorkerState {
                         self.reconnect_at = None;
                         self.reconnect_delay = self.initial_backoff();
                         self.awaiting_bus_connected = false;
+                        self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+                        self.view_fresh = false;
                         let _ = self.model.set_hosts(cli_hosts);
                         let eff = self.model.start_follow();
                         if let Err(why) = self.start_bus_stream() {
@@ -849,6 +862,8 @@ impl WorkerState {
                         .expect("feed state mutex poisoned")
                         .follower_pid = None;
                     self.local_only_view = matches!(self.opts.host_filter, HostFilter::LocalOnly);
+                    self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+                    self.view_fresh = false;
                     if !self.probing_local_host {
                         self.probing_local_host = true;
                         self.spawn_local_probe();

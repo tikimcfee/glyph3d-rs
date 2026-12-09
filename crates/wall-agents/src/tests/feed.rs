@@ -2572,6 +2572,160 @@ fn set_host_filter_dispatches_refresh_before_waking_with_pruned_snapshot() {
     worker.stop_all_feeds(false, true);
 }
 
+/// Deterministic regression test: after a bus outage (`BusEnded` -> reconnect or `Waiting` ->
+/// `Connected`), neither a post-connect bus line nor a late pre-outage `FullReadDone` (still
+/// carrying pre-outage `"processing"` state) may clear `down_since` / mark `view_healthy = true`
+/// before a post-reconnect full `manage view` refresh succeeds.
+#[test]
+fn pre_outage_read_and_bus_line_after_reconnect_cannot_clear_stale_before_fresh_refresh() {
+    use crate::worker::{FeedState, WorkerControl, WorkerInbox, WorkerMsg, WorkerState};
+    use agent_feed::{BusLine, Ended};
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex};
+
+    let scratch = Scratch::new("outage-fresh-gen");
+    let stub = scratch.0.join("agent");
+    let view_agents = scratch.0.join("view-agents.json");
+    let events = scratch.0.join("events.jsonl");
+    fs::write(&view_agents, fleet_view_json("helper", "processing")).unwrap();
+    fs::write(&events, "").unwrap();
+    write_stub(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+             case \"${{1:-}}\" in\n\
+               manage) cat '{}' ;;\n\
+               events) exec tail -n +1 -f '{}' ;;\n\
+             esac\n",
+            view_agents.display(),
+            events.display(),
+        ),
+    );
+
+    let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
+    let inbox = Arc::new(Mutex::new(WorkerInbox::default()));
+    let feed_state = Arc::new(Mutex::new(FeedState::default()));
+    let followers = Arc::new(Mutex::new(HashMap::new()));
+    let shutdown_cancel = Arc::new(AtomicBool::new(false));
+    let mut worker = WorkerState::new(
+        fast_fleet_options(&stub),
+        Arc::clone(&control),
+        inbox,
+        Arc::clone(&feed_state),
+        followers,
+        shutdown_cancel,
+        Arc::new(|| {}),
+    );
+
+    let wait_full_read_done = |control: &Arc<(Mutex<WorkerControl>, Condvar)>| -> WorkerMsg {
+        let (lock, cvar) = &**control;
+        let mut ctrl = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pos) = ctrl
+                .internal
+                .iter()
+                .position(|m| matches!(m, WorkerMsg::FullReadDone { .. }))
+            {
+                return ctrl.internal.remove(pos).unwrap();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for FullReadDone");
+            let (next, _) = cvar.wait_timeout(ctrl, remaining).unwrap();
+            ctrl = next;
+        }
+    };
+
+    // 1. Initial boot: Full Read #1 loads `"processing"` cleanly.
+    worker.handle_demand(true, false, false, None, 1);
+    let gen_1 = worker.follower.generation();
+    let full_done_1 = wait_full_read_done(&control);
+    worker.handle_internal(full_done_1);
+    {
+        let st = feed_state.lock().unwrap();
+        assert!(st.view_healthy);
+        assert!(st.down_since.is_none());
+        assert_eq!(
+            st.snapshot.as_ref().unwrap().agents[0].status.as_deref(),
+            Some("processing")
+        );
+    }
+
+    // 2. Initial `Connected` spawns Full Read #2 (which reads `"processing"` BEFORE the outage).
+    //    Hold `full_done_2` unprocessed to simulate it finishing after reconnect.
+    worker.handle_internal(WorkerMsg::BusLine(gen_1, BusLine::Connected));
+    let full_done_2 = wait_full_read_done(&control);
+
+    // 3. Outage (`BusEnded`): marks fleet stale (`down_since.is_some()`, `!view_healthy`).
+    worker.handle_internal(WorkerMsg::BusEnded(
+        gen_1,
+        Ended {
+            why: "the bus is down".to_string(),
+            connected: false,
+        },
+    ));
+    {
+        let st = feed_state.lock().unwrap();
+        assert!(st.down_since.is_some());
+        assert!(!st.view_healthy);
+    }
+
+    // 4. Bus returns with updated `"idle"` view: reconnect and receive `Connected`.
+    fs::write(&view_agents, fleet_view_json("helper", "idle")).unwrap();
+    worker.handle_reconnect();
+    let gen_2 = worker.follower.generation();
+    worker.handle_internal(WorkerMsg::BusLine(gen_2, BusLine::Connected));
+
+    // A bus line arriving after `Connected` before the post-reconnect refresh finishes must NOT
+    // clear `down_since`.
+    worker.handle_internal(WorkerMsg::BusLine(
+        gen_2,
+        BusLine::Alive {
+            host: "laptop-2".to_string(),
+            up: true,
+        },
+    ));
+    {
+        let st = feed_state.lock().unwrap();
+        assert!(
+            st.down_since.is_some() && !st.view_healthy,
+            "bus line after reconnect must not clear outage before post-reconnect refresh lands"
+        );
+    }
+
+    // 5. Now the stale pre-outage Full Read #2 (`"processing"`) lands: it must dispatch
+    //    `full_again` (Full Read #3) while KEEPING `down_since.is_some()` and `!view_healthy`!
+    worker.handle_internal(full_done_2);
+    {
+        let st = feed_state.lock().unwrap();
+        assert_eq!(
+            st.snapshot.as_ref().unwrap().agents[0].status.as_deref(),
+            Some("processing")
+        );
+        assert!(
+            st.down_since.is_some() && !st.view_healthy,
+            "late pre-outage FullReadDone ('processing') must NOT clear down_since before post-reconnect refresh lands"
+        );
+    }
+
+    // 6. Now the post-reconnect Full Read #3 (`"idle"`) lands: clears `down_since` and publishes
+    //    `"idle"` atomically.
+    let full_done_3 = wait_full_read_done(&control);
+    worker.handle_internal(full_done_3);
+    {
+        let st = feed_state.lock().unwrap();
+        assert!(st.down_since.is_none());
+        assert!(st.view_healthy);
+        assert_eq!(
+            st.snapshot.as_ref().unwrap().agents[0].status.as_deref(),
+            Some("idle")
+        );
+    }
+
+    worker.stop_all_feeds(false, true);
+}
+
 /// Under `HostFilter::LocalOnly` / `HostFilter::Only`, events that arrive before `local_host` is
 /// populated in `model.view` must be buffered (never dropped) and flushed once the view read
 /// supplies `local_host`, while projecting real departed `ended_at` timestamps onto `AgentRecord`.

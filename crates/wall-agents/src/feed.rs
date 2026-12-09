@@ -221,6 +221,7 @@ impl WorkerState {
         }
         let healthy = matches!(self.model.following, Follow::On)
             && !self.awaiting_bus_connected
+            && self.view_fresh
             && self.model.load_error.is_none();
         let work_err =
             !self.model.view.tasks_error.is_empty() || !self.model.view.decisions_error.is_empty();
@@ -330,6 +331,8 @@ impl WorkerState {
         self.pending_visible_fresh = false;
         self.loaded_slices.clear();
         self.pending_detail_item = None;
+        self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+        self.view_fresh = false;
         self.work_known = false;
         self.work_want_gen = self.work_want_gen.wrapping_add(1);
         self.work_fresh = false;
@@ -429,6 +432,8 @@ impl WorkerState {
             self.active_want_work = want_work;
             self.active_tab_slice = wanted_tab_slice;
             self.loaded_slices.clear();
+            self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+            self.view_fresh = false;
             self.work_want_gen = self.work_want_gen.wrapping_add(1);
             self.work_fresh = false;
             self.session_gen = self.session_gen.wrapping_add(1);
@@ -631,16 +636,26 @@ impl WorkerState {
                 match &line {
                     BusLine::Waiting => {
                         self.awaiting_bus_connected = true;
+                        self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+                        self.view_fresh = false;
                         self.work_want_gen = self.work_want_gen.wrapping_add(1);
                         self.work_fresh = false;
                         self.retry_read_at = None;
                     }
                     BusLine::Connected => {
+                        let recovering = self.awaiting_bus_connected || !self.view_fresh;
                         self.awaiting_bus_connected = false;
                         self.reconnect_at = None;
                         self.reconnect_delay = self.initial_backoff();
                         self.retry_read_at = None;
                         self.retry_read_delay = self.initial_backoff();
+                        if recovering && self.model.has_view {
+                            // Bump `view_fresh_gen` before dispatching the post-reconnect refresh
+                            // so no pre-outage or mid-outage read can clear `down_since` ahead of
+                            // the fresh view.
+                            self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+                            self.view_fresh = false;
+                        }
                     }
                     _ => {}
                 }
@@ -736,6 +751,8 @@ impl WorkerState {
                     return;
                 }
                 self.retry_read_at = None;
+                self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+                self.view_fresh = false;
                 self.work_want_gen = self.work_want_gen.wrapping_add(1);
                 self.work_fresh = false;
                 self.feed_state
@@ -758,6 +775,7 @@ impl WorkerState {
             WorkerMsg::LocalProbeDone {
                 read_id,
                 session_gen,
+                view_fresh_gen,
                 work_want_gen,
                 slices: probe_slices,
                 result,
@@ -809,6 +827,9 @@ impl WorkerState {
                             {
                                 let next = self.model.full_read_done(&read, Ok(view), Utc::now());
                                 self.record_loaded_slices(&probe_slices);
+                                if view_fresh_gen == self.view_fresh_gen {
+                                    self.view_fresh = true;
+                                }
                                 if had_work
                                     && (self.model.view.tasks_error.is_empty()
                                         || self.model.view.decisions_error.is_empty())
@@ -886,6 +907,7 @@ impl WorkerState {
                         }
                     }
                     Err(err) => {
+                        self.view_fresh = false;
                         if self.active_want_sessions && !self.ever_delivered_sessions {
                             self.inbox
                                 .lock()
@@ -901,6 +923,7 @@ impl WorkerState {
             WorkerMsg::FullReadDone {
                 read_id,
                 session_gen,
+                view_fresh_gen,
                 work_want_gen,
                 read,
                 result,
@@ -932,6 +955,9 @@ impl WorkerState {
                 let eff = self.model.full_read_done(&read, result, Utc::now());
                 if ok {
                     self.record_loaded_slices(&read.slices);
+                    if view_fresh_gen == self.view_fresh_gen {
+                        self.view_fresh = true;
+                    }
                     if had_work
                         && (self.model.view.tasks_error.is_empty()
                             || self.model.view.decisions_error.is_empty())
@@ -981,6 +1007,7 @@ impl WorkerState {
                         (self.wake)();
                     }
                 } else {
+                    self.view_fresh = false;
                     if had_work {
                         self.work_fresh = false;
                     }
@@ -1105,6 +1132,8 @@ impl WorkerState {
         }
         self.model.bus_started();
         self.awaiting_bus_connected = true;
+        self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+        self.view_fresh = false;
         if let Err(why) = self.start_bus_stream() {
             self.model.following = Follow::Ended(why.clone());
             self.record_bus_outage(why);
