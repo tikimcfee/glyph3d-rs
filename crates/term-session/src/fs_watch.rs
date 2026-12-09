@@ -1695,34 +1695,109 @@ mod tests {
         let cfg = sub.join("config.toml");
         fs::create_dir(&sub).unwrap();
         fs::write(&cfg, b"v1").unwrap();
+        let old_sub_id = dir_dev_ino(&sub).unwrap();
+
+        // 1. Drive `Backend` directly (zero thread scheduling race between `remove_file` and
+        //    `remove_dir`): hold an open directory fd on `sub` so Linux emits no
+        //    `IN_DELETE_SELF`/`IN_IGNORED` on `rmdir`, then delete + recreate `sub` before `arm()`.
+        let (stop_rd, _stop_wr) = make_nonblocking_pipe().unwrap();
+        let mut backend = path_watch::Backend::new(vec![cfg.clone()], stop_rd).unwrap();
+        backend.arm();
+
+        let _held_dir = fs::File::open(&sub).unwrap();
+        fs::remove_file(&cfg).unwrap();
+        fs::remove_dir(&sub).unwrap();
+        fs::create_dir(&sub).unwrap();
+        let new_sub_id = dir_dev_ino(&sub).unwrap();
+        assert_ne!(new_sub_id, old_sub_id, "recreated dir must get a new inode");
+
+        #[cfg(target_os = "linux")]
+        {
+            // Drain the file-deletion event first: `old_sub_id` is still in `dir_watches` because
+            // `_held_dir` suppressed `IN_DELETE_SELF`/`IN_IGNORED` on the unlinked directory.
+            assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+            assert!(backend.drain_inotify());
+            assert!(
+                backend.dir_watches.iter().any(|d| d.dev_ino == old_sub_id),
+                "unlinked dir with held fd should still be tracked until arm() checks (dev, ino)"
+            );
+        }
+
+        // `arm()` must detect the `(dev, ino)` change, drop the stale unlinked dir watch, and
+        // attach a fresh watch onto `new_sub_id`.
+        backend.arm();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                !backend.dir_watches.iter().any(|d| d.dev_ino == old_sub_id),
+                "stale watch on unlinked dir inode must be removed"
+            );
+            assert!(
+                backend.dir_watches.iter().any(|d| d.dev_ino == new_sub_id),
+                "fresh watch on recreated dir inode must be armed"
+            );
+            // Drain any `IN_IGNORED` echo from removing the stale watch, then verify writing a
+            // new file in the recreated dir wakes the fresh kernel watch while `_held_dir` is open.
+            let _ = backend.drain_inotify();
+            fs::write(&cfg, b"v2").unwrap();
+            assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+            assert!(
+                backend.drain_inotify(),
+                "fresh watch on recreated dir must detect new file while old dir fd is held"
+            );
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            assert!(
+                !backend.watches.iter().any(|w| w.dev_ino == old_sub_id),
+                "stale kqueue vnode watch on unlinked dir inode must be removed"
+            );
+            assert!(
+                backend.watches.iter().any(|w| w.dev_ino == new_sub_id),
+                "fresh kqueue vnode watch on recreated dir inode must be armed"
+            );
+        }
+        drop(_held_dir);
+        drop(backend);
+
+        // 2. End-to-end race-free `PathWatcher` test using atomic `rename` + `create_dir`
+        //    (no separate `remove_file` window before the directory swap).
+        let sub2 = dir.0.join("sub2");
+        let moved_sub2 = dir.0.join("sub2.old");
+        let cfg2 = sub2.join("config.toml");
+        fs::create_dir(&sub2).unwrap();
+        fs::write(&cfg2, b"v1").unwrap();
 
         let (tx, rx) = mpsc::channel::<()>();
         let watcher = PathWatcher::start(
             "test-dir-recreate",
-            vec![cfg.clone()],
+            vec![cfg2.clone()],
             Arc::new(move || {
                 let _ = tx.send(());
             }),
         )
         .expect("path watcher should start");
 
-        // Hold an open directory fd on `sub` so Linux emits no IN_DELETE_SELF/IN_IGNORED on rmdir.
-        let _held_dir = fs::File::open(&sub).unwrap();
-
-        // Delete file + rmdir + immediately recreate `sub` before watcher runs `arm()`.
-        fs::remove_file(&cfg).unwrap();
-        fs::remove_dir(&sub).unwrap();
-        fs::create_dir(&sub).unwrap();
+        let _held_dir2 = fs::File::open(&sub2).unwrap();
+        fs::rename(&sub2, &moved_sub2).unwrap();
+        fs::create_dir(&sub2).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
-            .expect("deleting file inside replaced dir must wake watcher");
+            .expect("renaming watched dir aside must wake watcher");
         while rx.try_recv().is_ok() {}
 
-        // Creating the file inside the newly recreated `sub` (new inode) must wake watcher.
-        fs::write(&cfg, b"v2").unwrap();
-        rx.recv_timeout(Duration::from_secs(2))
+        fs::write(&cfg2, b"v2").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
             .expect("writing file in recreated dir while old dir fd is held must wake watcher");
 
-        drop(_held_dir);
+        drop(_held_dir2);
         drop(watcher);
     }
 
