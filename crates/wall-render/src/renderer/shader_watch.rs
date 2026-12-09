@@ -385,10 +385,13 @@ mod tests {
             .expect("shader watcher should start on unix");
         assert!(!watcher.dirty.load(Ordering::Acquire));
 
-        // Sibling churn + identical-content rewrite + >2x old 150ms interval must produce zero wakeups.
+        // Sibling churn + identical-content atomic replace + >2x old 150ms interval must produce zero wakeups.
+        // Atomic rename avoids a transient 0-byte `O_TRUNC` window on macOS `kqueue`.
         fs::write(&sibling, b"// unrelated shader\n").unwrap();
         fs::remove_file(&sibling).unwrap();
-        fs::write(&cells, b"// cells v1\n").unwrap();
+        let identical = dir.0.join(".wall_cells.wgsl.same");
+        fs::write(&identical, b"// cells v1\n").unwrap();
+        fs::rename(&identical, &cells).unwrap();
         assert!(
             matches!(
                 rx.recv_timeout(Duration::from_millis(350)),
@@ -399,11 +402,13 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         assert!(!watcher.dirty.load(Ordering::Acquire));
 
-        // 1. In-place edit wakes immediately and sets dirty.
+        // 1. In-place edit wakes immediately and sets dirty (`>= 1`: macOS kqueue can fire on both O_TRUNC and write).
         fs::write(&cells, b"// cells v2\n").unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("in-place shader edit must wake event loop");
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        while rx.try_recv().is_ok() {}
+        let wakes_after_edit = wakes.load(Ordering::SeqCst);
+        assert!(wakes_after_edit >= 1);
         assert!(watcher.dirty.swap(false, Ordering::AcqRel));
 
         // 2. Late atomic-rename creation of another watched shader wakes immediately.
@@ -412,17 +417,19 @@ mod tests {
         fs::rename(&staged, &shapes).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("atomic-rename shader save must wake event loop");
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert!(wakes.load(Ordering::SeqCst) > wakes_after_edit);
         assert!(watcher.dirty.swap(false, Ordering::AcqRel));
 
         // 3. Dropping the watcher joins cleanly, drops the wake callback, and stops all wakes.
         drop(watcher);
-        fs::write(&cells, b"// cells v3\n").unwrap();
+        while rx.try_recv().is_ok() {}
         assert_eq!(
             rx.try_recv(),
             Err(mpsc::TryRecvError::Disconnected),
-            "dropped watcher must join and drop its wake sender with zero queued wakes"
+            "dropped watcher must join and drop its wake sender"
         );
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        let wakes_after_drop = wakes.load(Ordering::SeqCst);
+        fs::write(&cells, b"// cells v3\n").unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_after_drop);
     }
 }

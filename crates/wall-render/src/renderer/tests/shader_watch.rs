@@ -47,11 +47,14 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
     });
     renderer.set_shader_watch_dir(Some(tmp.clone()), Some(wake));
 
-    // Zero idle wakeups: sibling churn + identical rewrite + >2x the old 150 ms timer must not wake.
+    // Zero idle wakeups: sibling churn + identical atomic replace + >2x the old 150 ms timer must not wake.
+    // Atomic rename avoids a transient 0-byte `O_TRUNC` window on macOS `kqueue`.
     let sibling = tmp.join(".wall_cells.wgsl.swp");
     std::fs::write(&sibling, b"swap noise").unwrap();
     std::fs::remove_file(&sibling).unwrap();
-    std::fs::write(tmp.join("wall_cells.wgsl"), cells_src).unwrap();
+    let identical = tmp.join(".wall_cells.wgsl.same");
+    std::fs::write(&identical, cells_src).unwrap();
+    std::fs::rename(&identical, tmp.join("wall_cells.wgsl")).unwrap();
     assert!(
         matches!(
             rx.recv_timeout(Duration::from_millis(350)),
@@ -118,7 +121,8 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
     std::fs::write(tmp.join("wall_cells.wgsl"), &green_src).unwrap();
     rx.recv_timeout(Duration::from_secs(5))
         .expect("valid shader edit must fire wake callback");
-    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    while rx.try_recv().is_ok() {}
+    assert!(wakes.load(Ordering::SeqCst) >= 1);
     assert!(
         renderer.poll_shaders(&ctx.device),
         "valid edit must trigger reload"
@@ -147,9 +151,12 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
     );
 
     // 2. Broken WGSL: keep green pipeline intact, expose error notice, and do not re-dirty when idle.
-    std::fs::write(tmp.join("wall_cells.wgsl"), "fn broken( { !!!").unwrap();
+    let broken_staged = tmp.join(".wall_cells.wgsl.broken");
+    std::fs::write(&broken_staged, "fn broken( { !!!").unwrap();
+    std::fs::rename(&broken_staged, tmp.join("wall_cells.wgsl")).unwrap();
     rx.recv_timeout(Duration::from_secs(5))
         .expect("broken shader edit must fire wake callback");
+    while rx.try_recv().is_ok() {}
     assert!(
         renderer.poll_shaders(&ctx.device),
         "new shader error should dirty notice"
@@ -223,13 +230,14 @@ fn gpu_shader_hot_reload_validates_swaps_and_keeps_old_on_error() {
 
     // 4. Disabling watcher joins background thread and releases its wake callback cleanly.
     renderer.set_shader_watch_dir(None, None);
-    let wakes_before_cleanup = wakes.load(Ordering::SeqCst);
-    std::fs::write(tmp.join("wall_cells.wgsl"), &green_src).unwrap();
+    while rx.try_recv().is_ok() {}
     assert_eq!(
         rx.try_recv(),
         Err(mpsc::TryRecvError::Disconnected),
-        "disabled watcher must join and drop its wake sender with zero queued wakes"
+        "disabled watcher must join and drop its wake sender"
     );
+    let wakes_before_cleanup = wakes.load(Ordering::SeqCst);
+    std::fs::write(tmp.join("wall_cells.wgsl"), &green_src).unwrap();
     assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_cleanup);
 
     let _ = std::fs::remove_dir_all(&tmp);

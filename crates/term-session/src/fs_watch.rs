@@ -175,7 +175,8 @@ fn drain_wake_pipe(fd: RawFd) -> bool {
     }
 }
 
-/// Walks up from `target_dir` until an existing directory is found (falling back to `/`).
+/// Walks up from `target_dir` until an existing directory is found (falling back to `.` for
+/// relative paths and `/` for absolute paths).
 #[cfg(unix)]
 fn nearest_existing_dir(target_dir: &Path) -> PathBuf {
     let mut cur = target_dir;
@@ -185,7 +186,13 @@ fn nearest_existing_dir(target_dir: &Path) -> PathBuf {
         }
         match cur.parent() {
             Some(parent) if !parent.as_os_str().is_empty() && parent != cur => cur = parent,
-            _ => return PathBuf::from("/"),
+            _ => {
+                return if target_dir.is_relative() {
+                    PathBuf::from(".")
+                } else {
+                    PathBuf::from("/")
+                };
+            }
         }
     }
 }
@@ -210,6 +217,35 @@ fn file_dev_ino(path: &Path) -> Option<(u64, u64)> {
         .ok()
         .filter(|m| m.is_file())
         .map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(unix)]
+fn dir_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_dir())
+        .map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+fn fd_dev_ino(fd: RawFd) -> Option<(u64, u64)> {
+    // SAFETY: `libc::stat` is a plain C struct; zero-initialization and `fstat` on a valid fd are safe.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) == 0 {
+            Some((st.st_dev as u64, st.st_ino as u64))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -853,52 +889,223 @@ mod path_watch {
             .collect()
     }
 
+    type DevIno = (u64, u64);
+
+    /// Deduplicated directory watch plan keyed by `(dev, ino)` so relative paths and symlinked
+    /// directories share a single OS watch descriptor / vnode fd.
+    struct WantedDir {
+        dev_ino: DevIno,
+        path: PathBuf,
+        #[cfg(target_os = "linux")]
+        exact_names: Vec<Vec<u8>>,
+        #[cfg(target_os = "linux")]
+        watch_ancestor_create: bool,
+    }
+
+    struct WatchPlan {
+        dirs: Vec<WantedDir>,
+        files: Vec<(PathBuf, DevIno)>,
+    }
+
+    fn register_dir_interest(
+        wanted_dirs: &mut Vec<WantedDir>,
+        target_dir: &Path,
+        entry_name: Option<&[u8]>,
+    ) {
+        if let Some(id) = dir_dev_ino(target_dir) {
+            if let Some(existing) = wanted_dirs.iter_mut().find(|d| d.dev_ino == id) {
+                #[cfg(target_os = "linux")]
+                match entry_name {
+                    Some(name) if !name.is_empty() => {
+                        if !existing.exact_names.iter().any(|n| n.as_slice() == name) {
+                            existing.exact_names.push(name.to_vec());
+                        }
+                    }
+                    _ => existing.watch_ancestor_create = true,
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (existing, entry_name);
+            } else {
+                #[cfg(target_os = "linux")]
+                let (exact_names, watch_ancestor_create) = match entry_name {
+                    Some(name) if !name.is_empty() => (vec![name.to_vec()], false),
+                    _ => (Vec::new(), true),
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = entry_name;
+                wanted_dirs.push(WantedDir {
+                    dev_ino: id,
+                    path: target_dir.to_path_buf(),
+                    #[cfg(target_os = "linux")]
+                    exact_names,
+                    #[cfg(target_os = "linux")]
+                    watch_ancestor_create,
+                });
+            }
+        } else {
+            let anc = nearest_existing_dir(target_dir);
+            if let Some(id) = dir_dev_ino(&anc) {
+                if let Some(existing) = wanted_dirs.iter_mut().find(|d| d.dev_ino == id) {
+                    #[cfg(target_os = "linux")]
+                    {
+                        existing.watch_ancestor_create = true;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = existing;
+                } else {
+                    wanted_dirs.push(WantedDir {
+                        dev_ino: id,
+                        path: anc,
+                        #[cfg(target_os = "linux")]
+                        exact_names: Vec::new(),
+                        #[cfg(target_os = "linux")]
+                        watch_ancestor_create: true,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Walks all ancestor components of `dir` without following symlinks so any symlinked
+    /// directory component (including nested or dangling dir symlinks) registers a watch on its
+    /// parent directory filtered by the symlink's name.
+    fn collect_symlink_dir_components(dir: &Path, wanted_dirs: &mut Vec<WantedDir>) {
+        let mut cur = dir;
+        loop {
+            if let Some(name) = cur.file_name() {
+                if let Ok(meta) = std::fs::symlink_metadata(cur) {
+                    if meta.file_type().is_symlink() {
+                        let parent = target_dir_of(cur);
+                        register_dir_interest(wanted_dirs, &parent, Some(name.as_bytes()));
+                        // If the symlinked directory is currently dangling, also watch the nearest
+                        // existing ancestor of its target chain so creating the target wakes us.
+                        if dir_dev_ino(cur).is_none() {
+                            let mut target_cur = cur.to_path_buf();
+                            for _ in 0..16 {
+                                let Ok(link) = std::fs::read_link(&target_cur) else {
+                                    break;
+                                };
+                                let base_dir = target_dir_of(&target_cur);
+                                let base = std::fs::canonicalize(&base_dir).unwrap_or(base_dir);
+                                let next = if link.is_absolute() {
+                                    link
+                                } else {
+                                    base.join(link)
+                                };
+                                register_dir_interest(wanted_dirs, &next, None);
+                                if std::fs::symlink_metadata(&next)
+                                    .is_ok_and(|m| m.file_type().is_symlink())
+                                {
+                                    target_cur = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match cur.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() && parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+    }
+
+    fn collect_watch_plan(targets: &[PathBuf]) -> WatchPlan {
+        let mut wanted_dirs: Vec<WantedDir> = Vec::new();
+        let mut wanted_files: Vec<(PathBuf, DevIno)> = Vec::new();
+
+        for file_path in targets {
+            let mut cur = file_path.clone();
+            for _ in 0..16 {
+                let cur_dir = target_dir_of(&cur);
+                collect_symlink_dir_components(&cur_dir, &mut wanted_dirs);
+                register_dir_interest(
+                    &mut wanted_dirs,
+                    &cur_dir,
+                    cur.file_name().map(|n| n.as_bytes()),
+                );
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(link) = std::fs::read_link(&cur) {
+                            let base = std::fs::canonicalize(&cur_dir).unwrap_or(cur_dir);
+                            cur = if link.is_absolute() {
+                                link
+                            } else {
+                                base.join(link)
+                            };
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    let canon_dir = target_dir_of(&canon);
+                    register_dir_interest(
+                        &mut wanted_dirs,
+                        &canon_dir,
+                        canon.file_name().map(|n| n.as_bytes()),
+                    );
+                }
+                break;
+            }
+            if let Some(id) = file_dev_ino(file_path) {
+                if !wanted_files.iter().any(|(_, existing)| *existing == id) {
+                    wanted_files.push((file_path.clone(), id));
+                }
+            }
+        }
+
+        WatchPlan {
+            dirs: wanted_dirs,
+            files: wanted_files,
+        }
+    }
+
     // ── Linux (`inotify` + `poll`) ───────────────────────────────────────────
 
     #[cfg(target_os = "linux")]
-    struct FileWatch {
-        path: PathBuf,
-        wd: libc::c_int,
-        dev_ino: Option<(u64, u64)>,
+    pub(super) struct DirWatch {
+        pub(super) dev_ino: (u64, u64),
+        pub(super) wd: libc::c_int,
+        pub(super) exact_names: Vec<Vec<u8>>,
+        pub(super) watch_ancestor_create: bool,
     }
 
     #[cfg(target_os = "linux")]
-    struct Backend {
-        inotify_fd: OwnedFd,
+    pub(super) struct FileWatch {
+        pub(super) dev_ino: (u64, u64),
+        pub(super) wd: libc::c_int,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) struct Backend {
+        pub(super) inotify_fd: OwnedFd,
         stop_rd: OwnedFd,
-        targets: Vec<(PathBuf, PathBuf, Option<Vec<u8>>)>, // (file_path, target_dir, file_name)
-        /// Canonical symlink-target parents `(canon_dir, canon_name)` when a watched path is a
-        /// symlink pointing outside its own parent directory.
-        canon_targets: Vec<(PathBuf, Option<Vec<u8>>)>,
-        dir_watches: Vec<(PathBuf, libc::c_int)>,
-        /// Tracked with `(dev, ino)` so an atomic replace of a symlinked target while another
-        /// process holds the old inode open is detected and re-armed onto the new inode.
-        file_watches: Vec<FileWatch>,
+        targets: Vec<PathBuf>,
+        /// Deduplicated by `(dev, ino)` so relative paths and symlinked directories never share
+        /// duplicate `wd` entries and replaced directories (even while an old fd is held open)
+        /// are detected and re-armed onto the new inode.
+        pub(super) dir_watches: Vec<DirWatch>,
+        /// Deduplicated by `(dev, ino)` so atomic replaces (including symlink targets while an
+        /// old inode is held open) are detected and re-armed onto the new inode.
+        pub(super) file_watches: Vec<FileWatch>,
     }
 
     #[cfg(target_os = "linux")]
     impl Backend {
-        fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
+        pub(super) fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
             let inotify_fd = create_inotify()?;
-            let targets = paths
-                .into_iter()
-                .map(|p| {
-                    let dir = target_dir_of(&p);
-                    let name = p.file_name().map(|n| n.as_bytes().to_vec());
-                    (p, dir, name)
-                })
-                .collect();
             Ok(Self {
                 inotify_fd,
                 stop_rd,
-                targets,
-                canon_targets: Vec::new(),
+                targets: paths,
                 dir_watches: Vec::new(),
                 file_watches: Vec::new(),
             })
         }
 
-        fn arm(&mut self) {
+        pub(super) fn arm(&mut self) {
             const DIR_MASK: u32 = libc::IN_CLOSE_WRITE
                 | libc::IN_MOVED_TO
                 | libc::IN_MOVED_FROM
@@ -909,67 +1116,65 @@ mod path_watch {
             const FILE_MASK: u32 =
                 libc::IN_CLOSE_WRITE | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
-            let mut want_dirs: Vec<PathBuf> = Vec::new();
-            let mut want_files: Vec<PathBuf> = Vec::new();
-            self.canon_targets.clear();
-            for (file_path, target_dir, _) in &self.targets {
-                let dir = nearest_existing_dir(target_dir);
-                if !want_dirs.contains(&dir) {
-                    want_dirs.push(dir);
-                }
-                if let Ok(canon) = std::fs::canonicalize(file_path) {
-                    if canon != *file_path {
-                        let canon_dir = target_dir_of(&canon);
-                        let canon_name = canon.file_name().map(|n| n.as_bytes().to_vec());
-                        let watch_dir = nearest_existing_dir(&canon_dir);
-                        if !want_dirs.contains(&watch_dir) {
-                            want_dirs.push(watch_dir);
-                        }
-                        self.canon_targets.push((canon_dir, canon_name));
-                    }
-                }
-                if file_path.is_file() && !want_files.contains(file_path) {
-                    want_files.push(file_path.clone());
-                }
-            }
+            let WatchPlan {
+                dirs: wanted_dirs,
+                files: wanted_files,
+            } = collect_watch_plan(&self.targets);
 
             let old_dirs = std::mem::take(&mut self.dir_watches);
-            for (path, wd) in old_dirs {
-                if want_dirs.contains(&path) && path.is_dir() {
-                    self.dir_watches.push((path, wd));
+            for mut dw in old_dirs {
+                if let Some(wanted) = wanted_dirs.iter().find(|w| w.dev_ino == dw.dev_ino) {
+                    dw.exact_names = wanted.exact_names.clone();
+                    dw.watch_ancestor_create = wanted.watch_ancestor_create;
+                    self.dir_watches.push(dw);
                 } else {
-                    inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
+                    inotify_rm_watch(self.inotify_fd.as_raw_fd(), dw.wd);
                 }
             }
-            for dir in want_dirs {
-                if !self.dir_watches.iter().any(|(p, _)| p == &dir) {
-                    if let Some(wd) = inotify_add_watch(self.inotify_fd.as_raw_fd(), &dir, DIR_MASK)
+            for wanted in wanted_dirs {
+                if !self
+                    .dir_watches
+                    .iter()
+                    .any(|dw| dw.dev_ino == wanted.dev_ino)
+                {
+                    if let Some(wd) =
+                        inotify_add_watch(self.inotify_fd.as_raw_fd(), &wanted.path, DIR_MASK)
                     {
-                        self.dir_watches.push((dir, wd));
+                        if let Some(existing) = self.dir_watches.iter_mut().find(|d| d.wd == wd) {
+                            for name in wanted.exact_names {
+                                if !existing.exact_names.contains(&name) {
+                                    existing.exact_names.push(name);
+                                }
+                            }
+                            existing.watch_ancestor_create |= wanted.watch_ancestor_create;
+                        } else {
+                            self.dir_watches.push(DirWatch {
+                                dev_ino: wanted.dev_ino,
+                                wd,
+                                exact_names: wanted.exact_names,
+                                watch_ancestor_create: wanted.watch_ancestor_create,
+                            });
+                        }
                     }
                 }
             }
 
             let old_files = std::mem::take(&mut self.file_watches);
             for fw in old_files {
-                let cur_id = file_dev_ino(&fw.path);
-                if want_files.contains(&fw.path) && cur_id.is_some() && cur_id == fw.dev_ino {
+                if wanted_files.iter().any(|(_, id)| *id == fw.dev_ino) {
                     self.file_watches.push(fw);
                 } else {
                     inotify_rm_watch(self.inotify_fd.as_raw_fd(), fw.wd);
                 }
             }
-            for file in want_files {
-                if !self.file_watches.iter().any(|fw| fw.path == file) {
-                    let dev_ino = file_dev_ino(&file);
+            for (file, dev_ino) in wanted_files {
+                if !self.file_watches.iter().any(|fw| fw.dev_ino == dev_ino) {
                     if let Some(wd) =
                         inotify_add_watch(self.inotify_fd.as_raw_fd(), &file, FILE_MASK)
                     {
-                        self.file_watches.push(FileWatch {
-                            path: file,
-                            wd,
-                            dev_ino,
-                        });
+                        if !self.file_watches.iter().any(|fw| fw.wd == wd) {
+                            self.file_watches.push(FileWatch { dev_ino, wd });
+                        }
                     }
                 }
             }
@@ -1011,11 +1216,12 @@ mod path_watch {
             }
         }
 
-        fn drain_inotify(&mut self) -> bool {
+        pub(super) fn drain_inotify(&mut self) -> bool {
             let mut buf = [0u8; 4096];
-            let hdr_size = std::mem::size_of::<libc::inotify_event>();
             let mut relevant = false;
-            let mut invalidated_wds: Vec<libc::c_int> = Vec::new();
+            let mut overflow = false;
+            let mut ignored_wds: Vec<libc::c_int> = Vec::new();
+            let mut rm_wds: Vec<libc::c_int> = Vec::new();
 
             loop {
                 // SAFETY: `inotify_fd` is non-blocking and `buf` is writable.
@@ -1032,80 +1238,139 @@ mod path_watch {
                     }
                     break;
                 }
-                let len = n as usize;
-                let mut offset = 0usize;
-                while offset + hdr_size <= len {
-                    // SAFETY: `offset + hdr_size <= len` and `read_unaligned` needs no alignment.
-                    let ev: libc::inotify_event = unsafe {
-                        std::ptr::read_unaligned(
-                            buf.as_ptr().add(offset).cast::<libc::inotify_event>(),
-                        )
-                    };
-                    let name_len = ev.len as usize;
-                    let next_offset = offset.saturating_add(hdr_size).saturating_add(name_len);
-                    if next_offset > len {
-                        relevant = true;
-                        break;
-                    }
-                    let name = if name_len > 0 {
-                        let raw = &buf[offset + hdr_size..next_offset];
-                        raw.split(|&b| b == 0).next().unwrap_or(&[])
-                    } else {
-                        &[]
-                    };
+                self.parse_inotify_bytes(
+                    &buf[..n as usize],
+                    &mut relevant,
+                    &mut overflow,
+                    &mut ignored_wds,
+                    &mut rm_wds,
+                );
+            }
 
-                    if (ev.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF))
-                        != 0
-                    {
-                        invalidated_wds.push(ev.wd);
-                        relevant = true;
-                    } else if (ev.mask & libc::IN_Q_OVERFLOW) != 0
-                        || self.file_watches.iter().any(|fw| fw.wd == ev.wd)
-                    {
-                        relevant = true;
-                    } else if let Some((dir_path, _)) =
-                        self.dir_watches.iter().find(|(_, wd)| *wd == ev.wd)
-                    {
-                        let mut matched_exact_parent = false;
-                        for (_, target_dir, target_name) in &self.targets {
-                            if target_dir == dir_path {
-                                matched_exact_parent = true;
-                                if !name.is_empty() && target_name.as_deref() == Some(name) {
-                                    relevant = true;
-                                }
-                            } else if target_dir.starts_with(dir_path)
-                                && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
-                            {
-                                relevant = true;
-                            }
+            self.finalize_inotify_batch(overflow, &ignored_wds, &mut rm_wds);
+            relevant
+        }
+
+        #[cfg(test)]
+        pub(super) fn process_raw_events(&mut self, data: &[u8]) -> bool {
+            let mut relevant = false;
+            let mut overflow = false;
+            let mut ignored_wds: Vec<libc::c_int> = Vec::new();
+            let mut rm_wds: Vec<libc::c_int> = Vec::new();
+            self.parse_inotify_bytes(
+                data,
+                &mut relevant,
+                &mut overflow,
+                &mut ignored_wds,
+                &mut rm_wds,
+            );
+            self.finalize_inotify_batch(overflow, &ignored_wds, &mut rm_wds);
+            relevant
+        }
+
+        fn parse_inotify_bytes(
+            &self,
+            data: &[u8],
+            relevant: &mut bool,
+            overflow: &mut bool,
+            ignored_wds: &mut Vec<libc::c_int>,
+            rm_wds: &mut Vec<libc::c_int>,
+        ) {
+            let hdr_size = std::mem::size_of::<libc::inotify_event>();
+            let len = data.len();
+            let mut offset = 0usize;
+            while offset + hdr_size <= len {
+                // SAFETY: `offset + hdr_size <= len` and `read_unaligned` needs no alignment.
+                let ev: libc::inotify_event = unsafe {
+                    std::ptr::read_unaligned(
+                        data.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                    )
+                };
+                let name_len = ev.len as usize;
+                let next_offset = offset.saturating_add(hdr_size).saturating_add(name_len);
+                if next_offset > len {
+                    *relevant = true;
+                    break;
+                }
+                let name = if name_len > 0 {
+                    let raw = &data[offset + hdr_size..next_offset];
+                    raw.split(|&b| b == 0).next().unwrap_or(&[])
+                } else {
+                    &[]
+                };
+
+                if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                    *overflow = true;
+                    *relevant = true;
+                } else if (ev.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF))
+                    != 0
+                {
+                    let is_known = self.dir_watches.iter().any(|d| d.wd == ev.wd)
+                        || self.file_watches.iter().any(|f| f.wd == ev.wd);
+                    if (ev.mask & libc::IN_IGNORED) != 0 {
+                        ignored_wds.push(ev.wd);
+                        if is_known {
+                            *relevant = true;
                         }
-                        for (canon_dir, canon_name) in &self.canon_targets {
-                            if canon_dir == dir_path {
-                                matched_exact_parent = true;
-                                if !name.is_empty() && canon_name.as_deref() == Some(name) {
-                                    relevant = true;
-                                }
-                            } else if canon_dir.starts_with(dir_path)
-                                && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
-                            {
-                                relevant = true;
-                            }
-                        }
-                        if !matched_exact_parent {
-                            relevant = true;
-                        }
+                    } else {
+                        // Unlike `IN_IGNORED`, `IN_MOVE_SELF` (and `IN_DELETE_SELF` while another
+                        // fd is open) does NOT remove the kernel watch; explicitly `rm_watch` it.
+                        rm_wds.push(ev.wd);
+                        *relevant = true;
                     }
-                    offset = next_offset;
+                } else if self.file_watches.iter().any(|fw| fw.wd == ev.wd) {
+                    *relevant = true;
+                } else if let Some(dw) = self.dir_watches.iter().find(|dw| dw.wd == ev.wd) {
+                    let matched_exact =
+                        !name.is_empty() && dw.exact_names.iter().any(|n| n.as_slice() == name);
+                    let matched_ancestor = dw.watch_ancestor_create
+                        && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0;
+                    if matched_exact || matched_ancestor {
+                        *relevant = true;
+                    }
+                }
+                offset = next_offset;
+            }
+        }
+
+        fn finalize_inotify_batch(
+            &mut self,
+            overflow: bool,
+            ignored_wds: &[libc::c_int],
+            rm_wds: &mut Vec<libc::c_int>,
+        ) {
+            if overflow {
+                // `IN_Q_OVERFLOW` may have dropped `IN_DELETE_SELF`/`IN_MOVE_SELF`/`IN_IGNORED`;
+                // tear down every watch so the following `arm()` rebuilds from scratch.
+                let mut wds: Vec<libc::c_int> = self
+                    .dir_watches
+                    .drain(..)
+                    .map(|d| d.wd)
+                    .chain(self.file_watches.drain(..).map(|f| f.wd))
+                    .collect();
+                wds.sort_unstable();
+                wds.dedup();
+                for wd in wds {
+                    if !ignored_wds.contains(&wd) {
+                        inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
+                    }
+                }
+                return;
+            }
+
+            rm_wds.sort_unstable();
+            rm_wds.dedup();
+            for &wd in rm_wds.iter() {
+                if !ignored_wds.contains(&wd) {
+                    inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
                 }
             }
-
-            if !invalidated_wds.is_empty() {
+            if !ignored_wds.is_empty() || !rm_wds.is_empty() {
                 self.dir_watches
-                    .retain(|(_, wd)| !invalidated_wds.contains(wd));
+                    .retain(|d| !ignored_wds.contains(&d.wd) && !rm_wds.contains(&d.wd));
                 self.file_watches
-                    .retain(|fw| !invalidated_wds.contains(&fw.wd));
+                    .retain(|f| !ignored_wds.contains(&f.wd) && !rm_wds.contains(&f.wd));
             }
-            relevant
         }
     }
 
@@ -1119,10 +1384,9 @@ mod path_watch {
         target_os = "netbsd",
         target_os = "dragonfly",
     ))]
-    struct VnodeWatch {
-        path: PathBuf,
+    pub(super) struct VnodeWatch {
+        pub(super) dev_ino: (u64, u64),
         fd: OwnedFd,
-        dev_ino: Option<(u64, u64)>,
     }
 
     #[cfg(any(
@@ -1133,11 +1397,11 @@ mod path_watch {
         target_os = "netbsd",
         target_os = "dragonfly",
     ))]
-    struct Backend {
+    pub(super) struct Backend {
         kq_fd: OwnedFd,
         stop_rd: OwnedFd,
-        targets: Vec<(PathBuf, PathBuf)>, // (file_path, target_dir)
-        watches: Vec<VnodeWatch>,
+        targets: Vec<PathBuf>,
+        pub(super) watches: Vec<VnodeWatch>,
     }
 
     #[cfg(any(
@@ -1149,60 +1413,47 @@ mod path_watch {
         target_os = "dragonfly",
     ))]
     impl Backend {
-        fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
+        pub(super) fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
             let kq_fd = create_kqueue()?;
             kqueue_register_read(kq_fd.as_raw_fd(), stop_rd.as_raw_fd())?;
-            let targets = paths
-                .into_iter()
-                .map(|p| {
-                    let dir = target_dir_of(&p);
-                    (p, dir)
-                })
-                .collect();
             Ok(Self {
                 kq_fd,
                 stop_rd,
-                targets,
+                targets: paths,
                 watches: Vec::new(),
             })
         }
 
-        fn arm(&mut self) {
-            let mut want: Vec<(PathBuf, bool)> = Vec::new(); // (path, is_file)
-            for (file_path, target_dir) in &self.targets {
-                let dir = nearest_existing_dir(target_dir);
-                if !want.iter().any(|(p, _)| p == &dir) {
-                    want.push((dir, false));
-                }
-                if let Ok(canon) = std::fs::canonicalize(file_path) {
-                    if canon != *file_path {
-                        let canon_dir = nearest_existing_dir(&target_dir_of(&canon));
-                        if !want.iter().any(|(p, _)| p == &canon_dir) {
-                            want.push((canon_dir, false));
-                        }
-                    }
-                }
-                if file_path.is_file() && !want.iter().any(|(p, _)| p == file_path) {
-                    want.push((file_path.clone(), true));
+        pub(super) fn arm(&mut self) {
+            let WatchPlan {
+                dirs: wanted_dirs,
+                files: wanted_files,
+            } = collect_watch_plan(&self.targets);
+            let mut want: Vec<(PathBuf, (u64, u64))> =
+                Vec::with_capacity(wanted_dirs.len() + wanted_files.len());
+            for d in wanted_dirs {
+                if !want.iter().any(|(_, id)| *id == d.dev_ino) {
+                    want.push((d.path, d.dev_ino));
                 }
             }
-            self.watches.retain(|w| {
-                let Some((_, is_file)) = want.iter().find(|(p, _)| p == &w.path) else {
-                    return false;
-                };
-                if *is_file {
-                    let cur = file_dev_ino(&w.path);
-                    cur.is_some() && cur == w.dev_ino
-                } else {
-                    w.path.is_dir()
+            for (path, dev_ino) in wanted_files {
+                if !want.iter().any(|(_, id)| *id == dev_ino) {
+                    want.push((path, dev_ino));
                 }
-            });
-            for (path, is_file) in want {
-                if !self.watches.iter().any(|w| w.path == path) {
-                    let dev_ino = is_file.then(|| file_dev_ino(&path)).flatten();
+            }
+            self.watches
+                .retain(|w| want.iter().any(|(_, id)| *id == w.dev_ino));
+            for (path, want_id) in want {
+                if !self.watches.iter().any(|w| w.dev_ino == want_id) {
                     if let Some(fd) = open_vnode(&path) {
-                        if kqueue_register_vnode(self.kq_fd.as_raw_fd(), fd.as_raw_fd()) {
-                            self.watches.push(VnodeWatch { path, fd, dev_ino });
+                        let actual_id = fd_dev_ino(fd.as_raw_fd()).unwrap_or(want_id);
+                        if !self.watches.iter().any(|w| w.dev_ino == actual_id)
+                            && kqueue_register_vnode(self.kq_fd.as_raw_fd(), fd.as_raw_fd())
+                        {
+                            self.watches.push(VnodeWatch {
+                                dev_ino: actual_id,
+                                fd,
+                            });
                         }
                     }
                 }
@@ -1405,10 +1656,13 @@ mod tests {
         .expect("path watcher should start");
         assert_eq!(snap, vec![Some(b"v1".to_vec())]);
 
-        // Unrelated sibling churn + identical rewrite of target must produce zero wakeups.
+        // Unrelated sibling churn + identical atomic replace of target must produce zero wakeups.
+        // Atomic rename avoids a transient 0-byte `O_TRUNC` window on macOS `kqueue`.
         fs::write(&sibling, b"noise").unwrap();
         fs::remove_file(&sibling).unwrap();
-        fs::write(&target, b"v1").unwrap();
+        let identical = dir.0.join(".wall_cells.wgsl.same");
+        fs::write(&identical, b"v1").unwrap();
+        fs::rename(&identical, &target).unwrap();
         assert!(
             matches!(
                 rx.recv_timeout(Duration::from_millis(250)),
@@ -1418,14 +1672,400 @@ mod tests {
         );
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
-        // Real edit wakes immediately with exactly one callback.
+        // Real edit wakes immediately (`>= 1`: macOS kqueue can fire on both O_TRUNC and write).
         fs::write(&target, b"v2").unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("real content change must wake watcher");
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        while rx.try_recv().is_ok() {}
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
 
-        // Dropping joins cleanly without extra wakes.
+        // Dropping joins cleanly, drops the wake sender, and stops further wakes.
         drop(watcher);
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let wakes_after_drop = wakes.load(Ordering::SeqCst);
+        fs::write(&target, b"v3").unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_after_drop);
+    }
+
+    #[test]
+    fn path_watcher_recovers_after_watched_dir_delete_and_recreate_while_fd_held() {
+        let dir = TmpDir::new("dir-recreate-held-fd");
+        let sub = dir.0.join("sub");
+        let cfg = sub.join("config.toml");
+        fs::create_dir(&sub).unwrap();
+        fs::write(&cfg, b"v1").unwrap();
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-dir-recreate",
+            vec![cfg.clone()],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start");
+
+        // Hold an open directory fd on `sub` so Linux emits no IN_DELETE_SELF/IN_IGNORED on rmdir.
+        let _held_dir = fs::File::open(&sub).unwrap();
+
+        // Delete file + rmdir + immediately recreate `sub` before watcher runs `arm()`.
+        fs::remove_file(&cfg).unwrap();
+        fs::remove_dir(&sub).unwrap();
+        fs::create_dir(&sub).unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("deleting file inside replaced dir must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        // Creating the file inside the newly recreated `sub` (new inode) must wake watcher.
+        fs::write(&cfg, b"v2").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("writing file in recreated dir while old dir fd is held must wake watcher");
+
+        drop(_held_dir);
+        drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_detects_dangling_symlink_creation_and_transient_target_unlink() {
+        let dir = TmpDir::new("dangling-symlink");
+        let dotfiles = dir.0.join("dotfiles");
+        let cfg_dir = dir.0.join("cfg");
+        fs::create_dir(&dotfiles).unwrap();
+        fs::create_dir(&cfg_dir).unwrap();
+
+        let real_cfg = dotfiles.join("real.toml");
+        let link_cfg = cfg_dir.join("config.toml");
+        // Symlink starts dangling (`real.toml` does not exist yet).
+        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-dangling-link",
+            vec![link_cfg.clone()],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start on dangling symlink");
+
+        // 1. Creating the target file behind the dangling symlink must wake watcher.
+        fs::write(&real_cfg, b"v1").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("creating target of dangling symlink must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        // 2. Unlinking the target (making symlink dangling again) and recreating it must both wake.
+        fs::remove_file(&real_cfg).unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("unlinking symlink target must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        fs::write(&real_cfg, b"v2").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("recreating transiently unlinked symlink target must wake watcher");
+
+        drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_detects_symlinked_parent_dir_retarget() {
+        let dir = TmpDir::new("symlink-dir-retarget");
+        let v1 = dir.0.join("v1");
+        let v2 = dir.0.join("v2");
+        fs::create_dir(&v1).unwrap();
+        fs::create_dir(&v2).unwrap();
+        fs::write(v1.join("config.toml"), b"from-v1").unwrap();
+        fs::write(v2.join("config.toml"), b"from-v2").unwrap();
+
+        let link_dir = dir.0.join("cfg");
+        std::os::unix::fs::symlink(&v1, &link_dir).unwrap();
+        let watched = link_dir.join("config.toml");
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-dir-retarget",
+            vec![watched],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start through symlinked parent dir");
+
+        // Atomically retarget `cfg` from `v1` to `v2`.
+        let staged = dir.0.join("cfg.new");
+        std::os::unix::fs::symlink(&v2, &staged).unwrap();
+        fs::rename(&staged, &link_dir).unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("retargeting symlinked parent dir must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        // Subsequent edits inside the new target dir `v2` must also wake watcher.
+        fs::write(v2.join("config.toml"), b"from-v2-edit").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("edit inside retargeted parent dir must wake watcher");
+
+        drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_deduplicates_relative_and_symlinked_dirs_and_watches_canon_target() {
+        let dir = TmpDir::new("dedup-rel-symlink");
+        let real_dir = dir.0.join("real");
+        let link_dir = dir.0.join("link");
+        fs::create_dir(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let real_b = real_dir.join("b.toml");
+        let link_a = real_dir.join("a.toml");
+        fs::write(&real_b, b"v1").unwrap();
+        std::os::unix::fs::symlink("b.toml", &link_a).unwrap();
+
+        // Build a relative path to `real_dir/b.toml` without mutating process-wide cwd.
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel_b = PathBuf::new();
+        for _ in 0..cwd.components().count() {
+            rel_b.push("..");
+        }
+        rel_b.push(real_b.strip_prefix("/").unwrap());
+        assert!(rel_b.is_relative());
+        assert!(rel_b.is_file());
+
+        // 1. White-box Backend check: relative path + symlinked dir produce ZERO duplicate
+        //    kernel watches (`wd` on Linux, `O_EVTONLY` fd on macOS/BSD).
+        let (stop_rd, _stop_wr) = make_nonblocking_pipe().unwrap();
+        let mut backend =
+            path_watch::Backend::new(vec![rel_b, link_dir.join("a.toml")], stop_rd).unwrap();
+        backend.arm();
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut wds: Vec<libc::c_int> = backend.dir_watches.iter().map(|d| d.wd).collect();
+            wds.sort_unstable();
+            let before = wds.len();
+            wds.dedup();
+            assert_eq!(
+                wds.len(),
+                before,
+                "dir_watches must never hold duplicate wds"
+            );
+
+            let real_id = dir_dev_ino(&real_dir).unwrap();
+            let matching: Vec<_> = backend
+                .dir_watches
+                .iter()
+                .filter(|d| d.dev_ino == real_id)
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "real_dir and link_dir must share one DirWatch"
+            );
+            assert!(matching[0].exact_names.iter().any(|n| n == b"a.toml"));
+            assert!(matching[0].exact_names.iter().any(|n| n == b"b.toml"));
+            assert_eq!(
+                backend.file_watches.len(),
+                1,
+                "same target file via relative and symlink paths must share one FileWatch"
+            );
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            let mut ids: Vec<(u64, u64)> = backend.watches.iter().map(|w| w.dev_ino).collect();
+            ids.sort_unstable();
+            let before = ids.len();
+            ids.dedup();
+            assert_eq!(
+                ids.len(),
+                before,
+                "kqueue watches must never open duplicate vnode fds for the same inode"
+            );
+        }
+
+        // 2. Black-box check: watching `link_dir/a.toml` (where `link_dir -> real_dir` and
+        //    `a.toml -> b.toml`) must wake when `real_dir/b.toml` is atomically replaced while the
+        //    old inode is held open (so only the directory watch delivers `IN_MOVED_TO` for `b.toml`).
+        let _held_b = fs::File::open(&real_b).unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-symlink-dir-canon-name",
+            vec![link_dir.join("a.toml")],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start");
+
+        let staged = real_dir.join(".b.toml.tmp");
+        fs::write(&staged, b"v2").unwrap();
+        fs::rename(&staged, &real_b).unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("atomic replace of b.toml behind link_dir/a.toml must wake watcher");
+
+        drop(_held_b);
+        drop(watcher);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_readable(fd: RawFd, timeout_ms: libc::c_int) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to 1 valid `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_watcher_in_move_self_removes_kernel_watch_without_leaking_wd() {
+        let dir = TmpDir::new("move-self-wd");
+        let watched_dir = dir.0.join("watched");
+        let outside_dir = dir.0.join("outside");
+        fs::create_dir(&watched_dir).unwrap();
+        fs::create_dir(&outside_dir).unwrap();
+        let target = watched_dir.join("config.toml");
+        fs::write(&target, b"v1").unwrap();
+
+        let (stop_rd, _stop_wr) = make_nonblocking_pipe().unwrap();
+        let mut backend = path_watch::Backend::new(vec![target.clone()], stop_rd).unwrap();
+        backend.arm();
+        assert_eq!(backend.file_watches.len(), 1);
+        assert_eq!(backend.dir_watches.len(), 1);
+
+        // 1. Move watched file outside watched_dir -> kernel emits IN_MOVE_SELF without IN_IGNORED.
+        let moved_file = outside_dir.join("config.toml.bak");
+        fs::rename(&target, &moved_file).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(backend.drain_inotify());
+        assert!(
+            backend.file_watches.is_empty(),
+            "moved file watch must be removed"
+        );
+        // Drain any synchronous IN_IGNORED echo produced by our `inotify_rm_watch`.
+        let _ = backend.drain_inotify();
+
+        // Writing to the moved backup outside watched_dir must deliver ZERO kernel inotify events.
+        fs::write(&moved_file, b"backup-edit").unwrap();
+        assert!(
+            !poll_readable(backend.inotify_fd.as_raw_fd(), 80),
+            "moved file wd leaked in kernel: edit to backup woke inotify_fd"
+        );
+
+        // 2. Move watched_dir itself outside -> kernel emits IN_MOVE_SELF on dir wd without IN_IGNORED.
+        let moved_dir = outside_dir.join("watched.old");
+        fs::rename(&watched_dir, &moved_dir).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(backend.drain_inotify());
+        assert!(
+            backend.dir_watches.is_empty(),
+            "moved dir watch must be removed"
+        );
+        let _ = backend.drain_inotify();
+
+        // Creating/writing a file inside the moved directory must deliver ZERO kernel events.
+        fs::write(moved_dir.join("noise.txt"), b"x").unwrap();
+        assert!(
+            !poll_readable(backend.inotify_fd.as_raw_fd(), 80),
+            "moved dir wd leaked in kernel: activity in moved dir woke inotify_fd"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_watcher_in_q_overflow_resets_all_watches_and_rearms() {
+        let dir = TmpDir::new("q-overflow");
+        let target = dir.0.join("config.toml");
+        fs::write(&target, b"v1").unwrap();
+
+        let (stop_rd, _stop_wr) = make_nonblocking_pipe().unwrap();
+        let mut backend = path_watch::Backend::new(vec![target.clone()], stop_rd).unwrap();
+        backend.arm();
+        assert_eq!(backend.dir_watches.len(), 1);
+        assert_eq!(backend.file_watches.len(), 1);
+
+        // Feed a synthetic `IN_Q_OVERFLOW` event (`wd = -1`, `mask = IN_Q_OVERFLOW`).
+        let ev = libc::inotify_event {
+            wd: -1,
+            mask: libc::IN_Q_OVERFLOW,
+            cookie: 0,
+            len: 0,
+        };
+        // SAFETY: `inotify_event` is a plain C struct with no padding invariants for byte reading.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&ev as *const libc::inotify_event).cast::<u8>(),
+                std::mem::size_of::<libc::inotify_event>(),
+            )
+        };
+        assert!(backend.process_raw_events(bytes));
+        assert!(
+            backend.dir_watches.is_empty(),
+            "IN_Q_OVERFLOW must clear all dir_watches"
+        );
+        assert!(
+            backend.file_watches.is_empty(),
+            "IN_Q_OVERFLOW must clear all file_watches"
+        );
+        // Drain `IN_IGNORED` echoes from teardown, then confirm no orphaned kernel watches remain.
+        let _ = backend.drain_inotify();
+        fs::write(&target, b"during-reset").unwrap();
+        assert!(
+            !poll_readable(backend.inotify_fd.as_raw_fd(), 60),
+            "IN_Q_OVERFLOW must remove existing kernel wds before re-arming"
+        );
+
+        // Re-arming rebuilds fresh watches and catches subsequent edits immediately.
+        backend.arm();
+        assert_eq!(backend.dir_watches.len(), 1);
+        assert_eq!(backend.file_watches.len(), 1);
+        fs::write(&target, b"after-rearm").unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(backend.drain_inotify());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_watcher_ancestor_dir_ignores_unrelated_close_and_delete() {
+        let dir = TmpDir::new("ancestor-filter");
+        let missing_sub = dir.0.join("missing_sub");
+        let target = missing_sub.join("config.toml");
+        let unrelated = dir.0.join("unrelated.txt");
+        // Create `unrelated.txt` before arming so only close-write and delete happen after arm.
+        fs::write(&unrelated, b"init").unwrap();
+
+        let (stop_rd, _stop_wr) = make_nonblocking_pipe().unwrap();
+        let mut backend = path_watch::Backend::new(vec![target], stop_rd).unwrap();
+        backend.arm();
+        assert_eq!(backend.dir_watches.len(), 1);
+        assert!(backend.dir_watches[0].watch_ancestor_create);
+        assert!(backend.dir_watches[0].exact_names.is_empty());
+
+        // Modifying (IN_CLOSE_WRITE) and deleting (IN_DELETE) an unrelated sibling in the ancestor
+        // directory must NOT mark the batch relevant.
+        fs::write(&unrelated, b"edited").unwrap();
+        fs::remove_file(&unrelated).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(
+            !backend.drain_inotify(),
+            "ancestor dir watch must ignore unrelated IN_CLOSE_WRITE and IN_DELETE"
+        );
+
+        // Creating a subdirectory (IN_CREATE) in the ancestor directory MUST mark relevant.
+        fs::create_dir(&missing_sub).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(
+            backend.drain_inotify(),
+            "ancestor dir watch must wake on IN_CREATE"
+        );
     }
 }

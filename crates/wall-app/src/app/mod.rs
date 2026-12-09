@@ -914,13 +914,6 @@ impl ApplicationHandler<Wake> for App {
             event_loop.exit();
             return;
         }
-        if self
-            .gfx
-            .as_mut()
-            .is_some_and(|g| g.renderer.poll_shaders(&self.ctx.device))
-        {
-            self.redraw();
-        }
         // Something is still moving (an eased camera, a glide), a counted run
         // is advancing, or an offscreen shot is pending: ask for a redraw, and
         // when covered tick at a low rate (~31 Hz) instead of spinning.

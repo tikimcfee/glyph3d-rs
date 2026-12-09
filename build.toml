@@ -121,9 +121,12 @@
 # 1748 -> 1749 (2026-12-08): boot-restore row-1 prune tile-width preservation test.
 # 1749 -> 1751 (2026-12-08): boot fullscreen preservation (`wall-app` boot-fit guard
 # + `wall-core` adopt-before-relayout test).
-# 1751 -> 1753 (2026-12-08): event-driven `PathWatcher` in `term-session::fs_watch`
+# 1751 -> 1760 (2026-12-08): event-driven `PathWatcher` in `term-session::fs_watch`
+# (8 PathWatcher unit/regression tests covering idle/sibling filtering, held-fd dir
+# recreate, dangling symlinks, symlinked dir retarget, relative/symlink dedup,
+# IN_MOVE_SELF wd cleanup, IN_Q_OVERFLOW reset, and ancestor filtering)
 # + zero-idle-wakeup `ShaderWatcher` test in `wall-render`.
-test_floor = 1753
+test_floor = 1760
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
