@@ -51,7 +51,7 @@ const MAX_LINE: u64 = 16 * 1024 * 1024 + 1;
 
 /// Ceiling on one blocking request write. Requests are small and the bus always reads them; this
 /// only bounds a write into a wedged bus. It is a syscall bound, never a wake-up.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `hello` capability of a bus that can end a subscription without ending the connection.
 const CAP_EVENTS_UNSUBSCRIBE: &str = "events_unsubscribe";
@@ -141,15 +141,33 @@ struct Conn {
     focus_in_flight: bool,
     /// Send the wanted focus even if it equals `focus_sent` (a retry the wall asked for).
     focus_force: bool,
+    /// What the window thread reads without locking `Conn` (which a blocking write holds).
+    board: Arc<Board>,
+}
+
+/// State the window thread reads: kept off the `Conn` mutex, which is held across blocking
+/// socket writes (up to [`WRITE_TIMEOUT`] against a wedged bus).
+#[derive(Default)]
+struct Board {
+    /// Connected and `hello` answered.
+    up: AtomicBool,
     /// The last focus answer, and a counter bumped on each.
-    focus_outcome: Option<FocusOutcome>,
-    focus_gen: u64,
+    focus: Mutex<(u64, Option<FocusOutcome>)>,
+}
+
+impl Conn {
+    fn set_writer(&mut self, writer: Option<UnixStream>) {
+        self.board.up.store(writer.is_some(), Ordering::SeqCst);
+        self.writer = writer;
+    }
 }
 
 struct Shared {
     socket_path: PathBuf,
     sink: ControlSink,
     conn: Mutex<Conn>,
+    /// The same board `Conn` writes: read without `conn`.
+    board: Arc<Board>,
     /// Full-duplex handle used only to shut the socket down from [`Drop`].
     shutdown: Mutex<Option<UnixStream>>,
     wake: Mutex<Option<WatchWake>>,
@@ -178,13 +196,16 @@ impl ControlClient {
     /// Starts the reader thread for `socket_path`, reporting through `sink`.
     pub fn start(socket_path: PathBuf, sink: ControlSink) -> io::Result<Self> {
         let (watcher, wake) = SocketWatcher::new(socket_path.clone(), None)?;
+        let board = Arc::new(Board::default());
         let shared = Arc::new(Shared {
             socket_path,
             sink,
             conn: Mutex::new(Conn {
                 next_id: 1,
+                board: Arc::clone(&board),
                 ..Conn::default()
             }),
+            board,
             shutdown: Mutex::new(None),
             wake: Mutex::new(Some(wake)),
             stopped: AtomicBool::new(false),
@@ -212,6 +233,9 @@ impl ControlClient {
     /// its own `unsubscribe`), the request waits for the new connection and is answered with an
     /// error if that dial fails. Fails at once while the bus is down.
     pub fn request(&self, op: ControlOp) -> Result<u64, String> {
+        if self.shared.stopped.load(Ordering::SeqCst) {
+            return Err("the control.sock client is closed".to_string());
+        }
         let mut conn = self.shared.conn();
         let id = conn.next_id;
         if let Some(w) = conn.writer.as_mut() {
@@ -298,8 +322,19 @@ impl ControlClient {
 
     /// The last focus answer and its counter (`0` before any).
     pub fn focus_outcome(&self) -> (u64, Option<FocusOutcome>) {
-        let conn = self.shared.conn();
-        (conn.focus_gen, conn.focus_outcome.clone())
+        self.shared
+            .board
+            .focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Runs `f` while holding the connection lock, as a blocked write does.
+    #[cfg(test)]
+    pub(crate) fn with_conn_held<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _held = self.shared.conn();
+        f()
     }
 
     /// The reader thread's kernel tid (`0` until it has started).
@@ -319,7 +354,14 @@ impl ControlClient {
 
     /// Whether the client is connected and `hello` was answered.
     pub fn is_up(&self) -> bool {
-        self.shared.conn().writer.is_some()
+        self.shared.board.up.load(Ordering::SeqCst)
+    }
+
+    /// Ends the connection for good, at once: a write blocked on a wedged bus fails now, and
+    /// every later call is a no-op or an error. [`Drop`] then only joins the reader thread.
+    pub fn close(&self) {
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        self.reconnect();
     }
 
     /// Drops the current connection (if any) and dials again.
@@ -392,8 +434,9 @@ fn pump_focus(conn: &mut Conn) {
 }
 
 fn record_focus(conn: &mut Conn, sent: Option<FocusRecord>, result: Result<(), String>) {
-    conn.focus_outcome = Some(FocusOutcome { sent, result });
-    conn.focus_gen += 1;
+    let mut focus = conn.board.focus.lock().unwrap_or_else(|e| e.into_inner());
+    focus.0 += 1;
+    focus.1 = Some(FocusOutcome { sent, result });
 }
 
 const INTERNAL_FOCUS: &str = "focus";
@@ -422,7 +465,7 @@ fn send_locked(conn: &mut Conn, op: ControlOp) -> Result<u64, String> {
 /// Ends the current connection after a failed write (a dead or wedged bus): the reader then
 /// fails what was in flight and redials; new requests wait for the redial.
 fn drop_connection(conn: &mut Conn) {
-    conn.writer = None;
+    conn.set_writer(None);
     conn.redialing = true;
     if let Some(k) = conn.kill.take() {
         let _ = k.shutdown(Shutdown::Both);
@@ -536,9 +579,17 @@ fn dial(path: &Path) -> Result<UnixStream, String> {
 
 /// Runs one connection: `hello`, replay, then read until EOF. Returns why it ended.
 fn serve(shared: &Shared, sock: UnixStream) -> Ended {
-    let fail = |reason: String| Ended {
-        reason,
-        was_up: false,
+    // A dial that fails before `hello` closes its socket now, not when the next dial replaces it.
+    let fail = |reason: String| {
+        shared
+            .shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        Ended {
+            reason,
+            was_up: false,
+        }
     };
     let (mut writer, reader) = match (sock.try_clone(), sock.try_clone()) {
         (Ok(w), Ok(r)) => (w, r),
@@ -592,7 +643,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     // `subscribe`/`set_focus` either lands before (and is replayed) or after (and is sent).
     {
         let mut conn = shared.conn();
-        conn.writer = Some(writer);
+        conn.set_writer(Some(writer));
         conn.redialing = false;
         conn.subscribed = None;
         conn.kill = shared
@@ -606,13 +657,13 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
         conn.pending
             .retain(|id| queued.iter().any(|(q, _)| q == id));
         conn.internal.clear();
+        // A failed write ends the connection (its reader sees EOF and fails everything still
+        // pending, these included) rather than writing on after a partial line.
         for (id, op) in queued {
-            let sent = match conn.writer.as_mut() {
-                Some(w) => write_line(w, &ControlRequest { id, op }),
-                None => Err("control.sock closed".to_string()),
-            };
-            if let Err(e) = sent {
+            let Some(w) = conn.writer.as_mut() else { break };
+            if let Err(e) = write_line(w, &ControlRequest { id, op }) {
                 log::warn!("control.sock: a held request: {e}");
+                drop_connection(&mut conn);
             }
         }
         // A new connection holds no focus for this client (the bus cleared it on the old one's
@@ -627,7 +678,9 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
                 },
                 "events_subscribe",
             );
-            conn.subscribed = Some(hosts);
+            if conn.writer.is_some() {
+                conn.subscribed = Some(hosts);
+            }
         }
         pump_focus(&mut conn);
     }
@@ -674,7 +727,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     // held for the immediate redial.
     let pending = {
         let mut conn = shared.conn();
-        conn.writer = None;
+        conn.set_writer(None);
         conn.kill = None;
         conn.subscribed = None;
         conn.redialing = !shared.stopped.load(Ordering::SeqCst);

@@ -2,8 +2,8 @@
 """tools/fake-bus.py — stdlib-only fake rmuxai control.sock + stream.sock for wall smokes.
 
 Speaks rmuxai's agent-wire NDJSON protocol over Unix domain sockets in `<bus_dir>`:
-  - `<bus_dir>/control.sock`: `hello`, `events_subscribe`, `focus_set`, `focus_clear`,
-    and `rpc` (`view`, `transcript`, plus any other op).
+  - `<bus_dir>/control.sock`: `hello`, `events_subscribe`, `events_unsubscribe`, `focus_set`,
+    `focus_clear`, and `rpc` (`view`, `transcript`, plus any other op).
   - `<bus_dir>/stream.sock`: `{"op":"dial","host":H,"service":"transcript-session/<id>"}`
     (or `transcript/<agent>`) +
     start cursor line, streaming frames from `--transcript-follow`.
@@ -25,7 +25,7 @@ import threading
 import time
 
 HOST_SLICES = ("agents", "sessions", "friction", "history", "data", "usage")
-CAPABILITIES = ["rpc", "events", "focus", "transcript"]
+CAPABILITIES = ["rpc", "events", "focus", "transcript", "events_unsubscribe"]
 
 
 def read_json_file(path):
@@ -178,16 +178,33 @@ def parse_transcript_fixture(path, fallback_session_path, view_doc, agent):
     if agent and not session.get("agent_name"):
         session["agent_name"] = agent
 
-    return {
+    # Cursors as the bus serves them: the earliest line the page covers, and the last
+    # non-provisional event a follow resumes after.
+    ats = [e.get("at") for e in events if isinstance(e.get("at"), int)]
+    first_at = min(ats) if ats else -1
+    committed = [
+        e
+        for e in events
+        if isinstance(e.get("at"), int)
+        and not ((e.get("say") or {}).get("provisional") is True)
+    ]
+    last = max(committed, key=lambda e: (e["at"], e.get("seq", -1)), default=None)
+    page = {
         "agent": agent,
         "session": session,
         "events": events,
         "from": -1,
-        "next_from": -1,
+        "first_at": first_at,
+        "has_earlier": first_at > 0,
+        "next_from": last["at"] if last else -1,
         "size": size,
         "eof": True,
         "scrubbed": True,
+        "session_token": "fake-token",
     }
+    if last and isinstance(last.get("seq"), int):
+        page["next_seq"] = last["seq"]
+    return page
 
 
 def encode_line(obj):
@@ -473,6 +490,15 @@ class FakeBusServer:
                 "reason": "start",
             }
             send_all(conn, write_lock, encode_line(connected))
+            return
+
+        if op == "events_unsubscribe":
+            with self.lock:
+                self.subscribers.pop(cid, None)
+                bi = self.bus_instance
+                hv = self.host_ver
+                self.log_jsonl(self.requests_log, {"op": "events_unsubscribe"})
+            send_all(conn, write_lock, self.ok_reply(req_id, bi, hv))
             return
 
         if op in ("focus_set", "focus_clear"):

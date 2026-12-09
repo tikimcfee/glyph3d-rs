@@ -32,8 +32,21 @@ fn coder_view(with_sessions: bool) -> View {
     view_of("mac-dev", vec![hv])
 }
 
+/// A page as the bus serves it: its cursors follow from its events (the earliest line it covers,
+/// and the last non-provisional event a follow resumes after).
 fn page(events: Vec<serde_json::Value>, size: i64) -> TranscriptResponse {
+    let at = |e: &serde_json::Value| e["at"].as_i64().unwrap_or(-1);
+    let first_at = events.iter().map(at).min().unwrap_or(-1);
+    let last = events
+        .iter()
+        .filter(|e| e["say"]["provisional"] != true)
+        .max_by_key(|e| (at(e), e["seq"].as_i64().unwrap_or(-1)));
     TranscriptResponse {
+        first_at,
+        has_earlier: first_at > 0,
+        next_from: last.map_or(-1, at),
+        next_seq: last.and_then(|e| e["seq"].as_i64()).unwrap_or(-1),
+        session_token: "tok-1".into(),
         agent: "coder".into(),
         session: TranscriptSession {
             session_id: "sess-coder-1".into(),
@@ -170,7 +183,8 @@ fn an_agent_view_reads_follows_pages_back_and_jumps_over_the_bus() {
         })
     });
 
-    // Earlier: the page before byte 700 (`ev-1`'s `at`) adopts `ev-0`'s orphan `ok` update.
+    // Earlier: the page before byte 500 (the tail page's `first_at`: its first line is `ev-0`'s
+    // orphan update, not an add) adopts that `ok` update onto `ev-0`'s add.
     let earlier = rig
         .agents
         .run_verb(&mut rig.wall, "wall.agent.earlier gx-coder");
@@ -185,7 +199,11 @@ fn an_agent_view_reads_follows_pages_back_and_jumps_over_the_bus() {
     });
     let reads = rig.bus.requests_of("transcript");
     assert_eq!(reads.len(), 2);
-    assert_eq!(reads[1].payload["until"], 700);
+    assert_eq!(
+        reads[1].payload["until"], 500,
+        "the bus's first_at, not the first add"
+    );
+    assert_eq!(reads[1].payload["session_token"], "tok-1");
     assert_eq!(
         reads[1].payload["tail"], true,
         "earlier pages scan back from `until`"
@@ -448,6 +466,31 @@ fn a_dropped_stream_resumes_at_the_last_event_once_per_progress() {
             .describe(&r.wall, "gx-coder")
             .is_some_and(|d| d.rows.iter().any(|row| row.summary.id == "ev-a"))
     });
+    // Neither a provisional reply (sent again after a resume) nor an update carrying an earlier
+    // line's position moves the resume cursor.
+    rig.bus.stream_send(
+        "sess-coder-1",
+        &TranscriptStreamFrame::Event(event_map(serde_json::json!({"op":"add","id":"ev-prov",
+            "seq":0,"at":990,"line":13,"ts":"2026-11-26T18:00:06Z","turn":{"id":"t1","index":1},
+            "kind":"say","say":{"text":"done (provisional)","final":true,"provisional":true}}))),
+    );
+    rig.bus.stream_send(
+        "sess-coder-1",
+        &TranscriptStreamFrame::Event(event_map(serde_json::json!({"op":"update","id":"ev-a",
+            "seq":1,"at":900,"line":11,"ts":"2026-11-26T18:00:04Z","turn":{"id":"t1","index":1},
+            "kind":"say","say":{"text":"before the drop, edited","final":true}}))),
+    );
+    rig.pump_until("the provisional reply", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| d.rows.iter().any(|row| row.summary.id == "ev-prov"))
+    });
+    let first = rig.bus.dials()[0].start.clone();
+    assert_eq!(
+        first["session_token"].as_str(),
+        Some("tok-1"),
+        "the follow carries the page's token: {first}"
+    );
 
     // Bare EOF: one resume at (950, 5) with the token.
     rig.bus.stream_close("sess-coder-1");
@@ -501,4 +544,61 @@ fn closing_a_view_during_a_hung_dial_does_not_stall_the_worker() {
         st.handled_commands > handled
     });
     assert!(rig.agents.followers.lock().unwrap().is_empty());
+}
+
+/// The bus replacing the transcript under a live follow (`session_changed`): the view drops the
+/// old one and reads the new one's tail, then follows that.
+#[test]
+fn a_session_changed_stream_reads_the_new_transcript_from_its_tail() {
+    let mut rig = Rig::new("mac-dev", coder_view(true), HostFilter::All);
+    rig.wall
+        .terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("claude"));
+    let _ = rig.wall.drain_effects();
+    let say = |id: &str, at: i64, text: &str| {
+        serde_json::json!({"op":"add","id":id,"seq":0,"at":at,"line":1,
+            "ts":"2026-11-26T18:00:00Z","turn":{"id":"t1","index":1},
+            "kind":"say","say":{"text":text,"final":true}})
+    };
+    rig.bus.set_transcript(
+        "sess-coder-1",
+        Ok(page(vec![say("ev-old", 100, "old file")], 200)),
+    );
+    rig.bus.set_transcript(
+        "sess-coder-1",
+        Ok(page(vec![say("ev-new", 40, "new file")], 80)),
+    );
+    assert!(!rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent gx-coder open")
+        .is_err());
+    rig.pump_until("the old transcript", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| d.following && d.rows.iter().any(|row| row.summary.id == "ev-old"))
+    });
+    rig.bus.wait_stream("sess-coder-1");
+    rig.bus.stream_send(
+        "sess-coder-1",
+        &TranscriptStreamFrame::SessionChanged(agent_wire::TranscriptStreamSessionChanged {
+            session_token: "tok-2".into(),
+            ..agent_wire::TranscriptStreamSessionChanged::default()
+        }),
+    );
+    rig.pump_until("the new transcript", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| d.rows.len() == 1 && d.rows[0].summary.id == "ev-new" && d.following)
+    });
+    let reads = rig.bus.requests_of("transcript");
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1].payload["tail"], true);
+    assert!(
+        reads[1]
+            .payload
+            .get("session_token")
+            .is_none_or(|t| t == ""),
+        "a fresh tail read: {}",
+        reads[1].payload
+    );
+    rig.bus.wait_dials(2);
 }

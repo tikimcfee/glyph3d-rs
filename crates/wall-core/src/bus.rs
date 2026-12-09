@@ -117,7 +117,7 @@ fn is_true(v: &bool) -> bool {
     *v
 }
 
-/// Unreachable host record projected from `agent-feed`'s `HostView { reachable: false, error }`.
+/// Unreachable host record projected from the bus's `HostView { reachable: false, error }`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostUnreachable {
@@ -126,7 +126,7 @@ pub struct HostUnreachable {
     pub error: Option<String>,
 }
 
-/// Per-host status projected from `agent-feed`'s `HostView` (present even for hosts with zero
+/// Per-host status projected from the bus's `HostView` (present even for hosts with zero
 /// agents, carrying reachability and any host-level read error).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

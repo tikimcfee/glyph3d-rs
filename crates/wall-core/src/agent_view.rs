@@ -1704,7 +1704,7 @@ pub struct ParentSessionMeta {
     pub tool_id: Option<String>,
 }
 
-/// Agent session descriptor from `agent sessions --json` (`AgentSessionProvider.AgentSession`).
+/// Agent session descriptor, as the bus lists sessions (`AgentSessionProvider.AgentSession`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSession {
     pub session_id: String,

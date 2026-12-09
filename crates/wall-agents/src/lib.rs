@@ -63,7 +63,7 @@ pub use options::{
 };
 
 /// Explicit agent lifecycle event plumbed directly from `rmuxai`'s `BusEvent::Agent`
-/// (`agent events --all-hosts --json --all-kinds`), driving panel auto-open (`spawned`) and
+/// (the bus's `control.sock` events), driving panel auto-open (`spawned`) and
 /// release (`removed` + `cleanup` / `failed_spawn`) with zero snapshot-absence heuristics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusAgentChange {
@@ -73,7 +73,7 @@ pub struct BusAgentChange {
     pub reason: String,
 }
 
-/// Explicit peer host liveness transition plumbed from `rmuxai`'s `BusEvent::Alive` (`agent events`).
+/// Explicit peer host liveness transition plumbed from the bus's `alive` events.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BusHostAlive {
     pub host: String,
@@ -176,7 +176,7 @@ pub struct WallAgents {
     /// `wall.agent.earlier`, or a queued `WorkerEvent::Sessions` drained on the hiding pump).
     /// Deferred instead of dropped so `AgentViews` streams never stick in `loading` /
     /// `loading_earlier`, and flushed once visible again for sessions still bound to open views.
-    deferred_session_reads: Vec<(String, Option<i64>, u64)>,
+    deferred_session_reads: Vec<(String, Option<i64>, u64, Option<String>)>,
     last_notice: Option<String>,
     /// The persistent client for the local bus's `control.sock` (`None` without one).
     bus: Option<Arc<control::ControlClient>>,
@@ -188,8 +188,8 @@ pub struct WallAgents {
 impl WallAgents {
     /// Start [`WallAgents`] with default CLI discovery (`PATH`, then `~/.local/bin/agent`).
     ///
-    /// Spawns zero `agent` child processes until [`Self::pump`] observes an open Agent View, an
-    /// agent terminal, or an open Sidebar/Palette.
+    /// Asks the bus nothing (and holds no subscription) until [`Self::pump`] observes an open
+    /// Agent View, an agent terminal, or an open Sidebar/Palette.
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self::with_options(WallAgentsOptions::default(), wake)
     }
@@ -216,7 +216,7 @@ impl WallAgents {
                 {
                     let (lock, cvar) = &*notes;
                     let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
-                    ctrl.notes.push_back(note);
+                    worker::queue_note(&mut ctrl, note);
                     cvar.notify_one();
                 }
                 if wake_window {
@@ -348,7 +348,7 @@ impl WallAgents {
         self.last_notice.take()
     }
 
-    /// Drains explicit `BusEvent::Agent` lifecycle events received from `agent events` since the
+    /// Drains explicit `BusEvent::Agent` lifecycle events received from the bus since the
     /// last call (zero snapshot-absence heuristics).
     pub fn drain_agent_changes(&mut self) -> Vec<BusAgentChange> {
         let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
@@ -359,7 +359,7 @@ impl WallAgents {
         }
     }
 
-    /// Drains explicit `BusEvent::Alive` host transitions received from `agent events` since the
+    /// Drains explicit `BusEvent::Alive` host transitions received from the bus since the
     /// last call.
     pub fn drain_host_alive(&mut self) -> Vec<BusHostAlive> {
         let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
@@ -370,7 +370,7 @@ impl WallAgents {
         }
     }
 
-    /// Returns `true` if `BusLine::Connected` arrived from `agent events` since the last call
+    /// Returns `true` if `BusLine::Connected` arrived from the bus since the last call
     /// (signaling initial bus connect or reconnect after a bus outage).
     pub fn take_bus_connected(&mut self) -> bool {
         let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
@@ -401,11 +401,11 @@ impl WallAgents {
     /// Record whether the host window is currently visible on screen (not occluded and not
     /// minimised or zero-sized; independent of key-window focus).
     ///
-    /// While hidden, pixel-only fleet demand drops so the existing stop path tears down idle
-    /// subprocesses; only pending non-visual demand (a hidden `wall.bus`/`wall.attach` awaiting
+    /// While hidden, pixel-only fleet demand drops so the feed unsubscribes and asks nothing;
+    /// only pending non-visual demand (a hidden `wall.bus`/`wall.attach` awaiting
     /// its first snapshot/error, and on-demand/running actions) stays active. Any prior
     /// `bus_requested` flag from while visible is cleared on hide so attaching an agent never
-    /// pins `agent events` alive forever while hidden. Transitions from hidden to visible arm
+    /// keeps the subscription alive forever while hidden. Transitions from hidden to visible arm
     /// one `fresh: true` read for the wanted slices.
     pub fn set_visible(&mut self, visible: bool) {
         if self.visible == visible {
@@ -425,7 +425,7 @@ impl WallAgents {
     }
 
     /// Trigger one coalesced fresh read of active fleet slices after an OS wake or network change
-    /// (zero subprocesses started when idle or hidden).
+    /// (nothing is asked of the bus when idle or hidden).
     pub fn probe_refresh(&mut self) {
         if self.visible {
             self.visible_gen = self.visible_gen.wrapping_add(1);
@@ -648,8 +648,8 @@ impl WallAgents {
             let reason = error.unwrap_or_default();
             if !self.visible && self.bus_requested && (has_fresh_snapshot || has_error) {
                 // One-shot `wall.bus` / `wall.attach` invoked while hidden got its answer
-                // (snapshot or error): let the keep-alive lapse so the feed returns to zero
-                // processes instead of keeping `agent events` running while hidden.
+                // (snapshot or error): let the keep-alive lapse so the feed goes idle instead of
+                // staying subscribed while hidden.
                 self.bus_requested = false;
             }
             if has_fresh_snapshot {
@@ -825,6 +825,7 @@ impl WallAgents {
                                 frames: win.frames,
                                 transcript_size: win.size,
                                 until,
+                                cursors: win.cursors,
                             },
                         );
                     }
@@ -866,6 +867,8 @@ impl WallAgents {
             if batch.ended {
                 if let Some(err) = batch.error {
                     self.views.apply_follow_error(&session_id, err);
+                } else if batch.session_changed {
+                    self.views.apply_session_changed(&session_id);
                 } else {
                     self.views.apply_stream_ended(&session_id);
                 }
@@ -916,36 +919,46 @@ impl WallAgents {
                     session_id,
                     until,
                     tail_bytes,
+                    session_token,
                 } => {
                     if self.visible {
                         outbound_cmds.push(WorkerCmd::ReadSession {
                             session_id,
                             until,
                             tail_bytes,
+                            session_token,
                         });
                     } else if !self
                         .deferred_session_reads
                         .iter()
-                        .any(|(sid, u, _)| sid == &session_id && *u == until)
+                        .any(|(sid, u, _, _)| sid == &session_id && *u == until)
                     {
-                        self.deferred_session_reads
-                            .push((session_id, until, tail_bytes));
+                        self.deferred_session_reads.push((
+                            session_id,
+                            until,
+                            tail_bytes,
+                            session_token,
+                        ));
                     }
                 }
                 AgentViewsEffect::FollowSession {
                     session_id,
                     from_byte,
+                    from_seq,
+                    session_token,
                 } => {
                     if self.visible {
                         outbound_cmds.push(WorkerCmd::FollowSession {
                             session_id,
                             from_byte,
+                            from_seq,
+                            session_token,
                         });
                     }
                 }
                 AgentViewsEffect::UnfollowSession { session_id } => {
                     self.deferred_session_reads
-                        .retain(|(sid, _, _)| sid != &session_id);
+                        .retain(|(sid, _, _, _)| sid != &session_id);
                     outbound_cmds.push(WorkerCmd::UnfollowSession { session_id });
                 }
                 AgentViewsEffect::ScrollTerminal { id, target } => match target {
@@ -1006,7 +1019,7 @@ impl WallAgents {
                 .filter_map(|id| self.views.resolved_session_of(id).map(str::to_owned))
                 .collect();
             self.deferred_session_reads
-                .retain(|(sid, _, _)| open_marked_sids.contains(sid));
+                .retain(|(sid, _, _, _)| open_marked_sids.contains(sid));
             if self.visible && any_open_view {
                 let host = WallHostAdapter {
                     wall,
@@ -1026,6 +1039,7 @@ impl WallAgents {
                             session_id: entry.0,
                             until: entry.1,
                             tail_bytes: entry.2,
+                            session_token: entry.3,
                         });
                     } else {
                         keep.push(entry);
@@ -1143,10 +1157,13 @@ impl WallAgents {
         self.any_mounted_open_view(wall)
     }
 
-    /// Stop the background worker and every transcript follower. The worker never blocks (its
-    /// only waits are on its condvar), so joining it is immediate. The bus connection closes when
-    /// the last handle drops, which clears this wall's focus on the bus.
+    /// Stop the background worker and every transcript follower. The bus connection is closed
+    /// first (which clears this wall's focus on the bus), so a write the worker has blocked on a
+    /// wedged bus fails at once and joining the worker is immediate.
     pub fn shutdown(&mut self) {
+        if let Some(bus) = &self.bus {
+            bus.close();
+        }
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");

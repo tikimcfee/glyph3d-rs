@@ -3104,7 +3104,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.fleet.backup",
         "",
-        "Back up this host's agent store (`agent manage backup`; wallctl waits for the action with no client timeout; closing the wall leaves a running action to finish and wallctl sees the connection close)",
+        "Back up this host's agent store (the bus's local `manage_backup`; wallctl waits for the action with no client timeout; closing the wall leaves a running action to finish and wallctl sees the connection close)",
         |args, _wall| {
             if !args.is_empty() {
                 return Err("wall.fleet.backup takes no arguments".into());

@@ -451,3 +451,32 @@ fn on_a_bus_without_unsubscribe_an_idle_wall_keeps_the_subscription_and_ignores_
     );
     assert_eq!(rig.bus.hellos(), 1, "the connection was kept");
 }
+
+/// Bus events past `MAX_QUEUED_EVENTS` that the worker hasn't handled are dropped for a fresh
+/// read (`events_dropped`); replies and up/down are never dropped.
+#[test]
+fn a_backlog_of_bus_events_is_dropped_for_a_fresh_read() {
+    use crate::control::ControlNote;
+    use crate::worker::{queue_note, WorkerControl, MAX_QUEUED_EVENTS};
+    let event = || {
+        ControlNote::Event(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "ev": "bus", "bus_instance": "i1", "host_ver": 1,
+                "kind": "status", "host": "h1", "agent": "a", "status": "idle"
+            }))
+            .expect("a bus event"),
+        ))
+    };
+    let mut ctrl = WorkerControl::default();
+    queue_note(&mut ctrl, ControlNote::Down("held".into()));
+    for _ in 0..MAX_QUEUED_EVENTS {
+        queue_note(&mut ctrl, event());
+    }
+    assert_eq!(ctrl.notes.len(), MAX_QUEUED_EVENTS + 1);
+    assert!(!ctrl.events_dropped);
+    queue_note(&mut ctrl, event());
+    assert!(ctrl.events_dropped);
+    assert_eq!(ctrl.queued_events, 0);
+    assert_eq!(ctrl.notes.len(), 1, "only the non-event note is kept");
+    assert!(matches!(ctrl.notes[0], ControlNote::Down(_)));
+}

@@ -40,6 +40,28 @@ const RPC_TRANSCRIPT: &str = "transcript";
 /// `busy` (its per-connection cap is 16), so the rest wait here, in order.
 const MAX_RPC_IN_FLIGHT: usize = 12;
 
+/// Bus events the worker may have queued before it is too far behind to catch up one by one:
+/// past this they are dropped and it reads every wanted slice afresh (as on a new subscription).
+pub(crate) const MAX_QUEUED_EVENTS: usize = 2048;
+
+/// Queues a bus note for the worker. Events beyond [`MAX_QUEUED_EVENTS`] mean the worker is too
+/// far behind to catch up one by one: they are all dropped and it reads afresh instead
+/// (`events_dropped`), rather than holding an unbounded backlog. Replies and up/down are kept.
+pub(crate) fn queue_note(ctrl: &mut WorkerControl, note: ControlNote) {
+    if !matches!(note, ControlNote::Event(_)) {
+        ctrl.notes.push_back(note);
+        return;
+    }
+    if ctrl.queued_events >= MAX_QUEUED_EVENTS {
+        ctrl.notes.retain(|n| !matches!(n, ControlNote::Event(_)));
+        ctrl.queued_events = 0;
+        ctrl.events_dropped = true;
+        return;
+    }
+    ctrl.queued_events += 1;
+    ctrl.notes.push_back(note);
+}
+
 /// One-shot reply callback for deferred control-socket (`wallctl`) fleet verbs (`A2`).
 ///
 /// Guarantees a waiting `wallctl` client receives a real `CommandReply` (never hangs or gets an
@@ -89,10 +111,13 @@ pub(crate) enum WorkerCmd {
         session_id: String,
         until: Option<i64>,
         tail_bytes: u64,
+        session_token: Option<String>,
     },
     FollowSession {
         session_id: String,
         from_byte: Option<i64>,
+        from_seq: Option<i64>,
+        session_token: Option<String>,
     },
     UnfollowSession {
         session_id: String,
@@ -124,6 +149,7 @@ pub(crate) enum WorkerCmd {
 pub(crate) struct TranscriptPage {
     pub(crate) frames: Vec<wall_core::agent_views::AgentStreamFrame>,
     pub(crate) size: u64,
+    pub(crate) cursors: wall_core::agent_views::PageCursors,
 }
 
 #[derive(Debug)]
@@ -169,6 +195,10 @@ pub(crate) struct WorkerControl {
     pub(crate) commands: VecDeque<WorkerCmd>,
     /// What the bus's control client said, in order.
     pub(crate) notes: VecDeque<ControlNote>,
+    /// `ControlNote::Event`s in `notes` (bounded by [`MAX_QUEUED_EVENTS`]).
+    pub(crate) queued_events: usize,
+    /// Events were dropped from `notes` for being too many: the worker reads afresh.
+    pub(crate) events_dropped: bool,
 }
 
 #[derive(Default)]
@@ -491,6 +521,16 @@ impl WorkerState {
                     TranscriptPage {
                         size: u64::try_from(r.size).unwrap_or(0),
                         frames,
+                        // `-1` is the wire's "none": the view then derives the position from
+                        // the events (also what a bus that predates these cursors gets).
+                        cursors: wall_core::agent_views::PageCursors {
+                            first_at: (r.first_at >= 0).then_some(r.first_at),
+                            has_earlier: (r.first_at >= 0).then_some(r.has_earlier),
+                            next_from: (r.next_from >= 0).then_some(r.next_from),
+                            next_seq: (r.next_from >= 0).then_some(r.next_seq),
+                            session_token: Some(r.session_token),
+                            session_changed: r.session_changed,
+                        },
                     }
                 });
                 self.push_event(WorkerEvent::ReadResult {
@@ -641,6 +681,7 @@ impl WorkerState {
                 session_id,
                 until,
                 tail_bytes,
+                session_token,
             } => match self.qualified_session(&session_id) {
                 Ok(qualified) => {
                     // The last whole events before `until` (or the end): the bus scans back from
@@ -649,6 +690,7 @@ impl WorkerState {
                         session_id: qualified,
                         tail: true,
                         until: until.unwrap_or(agent_wire::TRANSCRIPT_OFFSET_NONE),
+                        session_token: session_token.unwrap_or_default(),
                         max_bytes: usize::try_from(tail_bytes).unwrap_or(usize::MAX),
                         ..TranscriptRequest::default()
                     };
@@ -670,6 +712,8 @@ impl WorkerState {
             WorkerCmd::FollowSession {
                 session_id,
                 from_byte,
+                from_seq,
+                session_token,
             } => {
                 let prev = self
                     .followers
@@ -698,6 +742,8 @@ impl WorkerState {
                             agent_wire::TRANSCRIPT_SESSION_SERVICE_PREFIX
                         ),
                         from: from_byte.unwrap_or(agent_wire::TRANSCRIPT_OFFSET_NONE),
+                        from_seq: from_seq.unwrap_or(agent_wire::TRANSCRIPT_OFFSET_NONE),
+                        session_token: session_token.unwrap_or_default(),
                     })
                 });
                 match target {
@@ -877,7 +923,13 @@ impl WorkerState {
                     visible_gen: ctrl.visible_gen,
                 });
             }
+            if std::mem::take(&mut ctrl.events_dropped) {
+                return WorkItem::EventsDropped;
+            }
             if let Some(note) = ctrl.notes.pop_front() {
+                if matches!(note, ControlNote::Event(_)) {
+                    ctrl.queued_events = ctrl.queued_events.saturating_sub(1);
+                }
                 return WorkItem::Note(Box::new(note));
             }
             if let Some(cmd) = ctrl.commands.pop_front() {
@@ -904,6 +956,7 @@ pub(crate) struct Demand {
 enum WorkItem {
     Stop,
     Demand(Demand),
+    EventsDropped,
     Note(Box<ControlNote>),
     Command(WorkerCmd),
 }
@@ -955,6 +1008,7 @@ pub(crate) fn run_agents_worker(mut state: WorkerState) {
                     st.handled_demand_seq = d.seq;
                 }
             }
+            WorkItem::EventsDropped => state.resync_after_dropped_events(),
             WorkItem::Note(note) => {
                 state.handle_note(*note);
                 #[cfg(test)]

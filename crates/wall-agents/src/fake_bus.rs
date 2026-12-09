@@ -41,7 +41,7 @@ pub struct Recorded {
     pub payload: serde_json::Value,
 }
 
-/// What a stream subscriber to `transcript/<agent>` asked.
+/// What a transcript stream subscriber asked.
 #[derive(Clone, Debug)]
 pub struct StreamDial {
     pub host: String,
@@ -341,7 +341,7 @@ impl FakeBus {
         self.inner.lock().dials.clone()
     }
 
-    /// Sends `frame` on every open `transcript/<agent>` stream.
+    /// Sends `frame` on every open transcript stream for `agent` (a session id, or an agent).
     pub fn stream_send(&self, agent: &str, frame: &TranscriptStreamFrame) {
         let mut line = serde_json::to_vec(frame).expect("frame json");
         line.push(b'\n');
@@ -351,7 +351,7 @@ impl FakeBus {
         }
     }
 
-    /// Closes every open `transcript/<agent>` stream (a bare EOF).
+    /// Closes every open transcript stream for `agent` (a bare EOF).
     pub fn stream_close(&self, agent: &str) {
         let streams = self.inner.lock().streams.remove(agent).unwrap_or_default();
         for s in streams {
@@ -378,7 +378,7 @@ impl FakeBus {
         });
     }
 
-    /// Waits until `transcript/<agent>` has an open stream; panics after [`CEILING`].
+    /// Waits until a transcript stream for `agent` is open; panics after [`CEILING`].
     pub fn wait_stream(&self, agent: &str) {
         self.wait(&format!("a transcript/{agent} stream"), |st| {
             st.streams

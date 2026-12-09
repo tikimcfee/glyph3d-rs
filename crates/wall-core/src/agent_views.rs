@@ -40,7 +40,7 @@
 //!   `EVENTS.md` JSONL lines).
 //! - Read-only wall queries enter through [`AgentViewsHost`] (and
 //!   [`FootprintCanvas`] when mutating canvas positions/groups on footprint changes).
-//! - Outbound requests to `crates/agent-feed`, `termd`, and the wall chrome leave
+//! - Outbound requests to `wall-agents` (the bus), `termd`, and the wall chrome leave
 //!   through an internal outbox of [`AgentViewsEffect`] values drained via
 //!   [`AgentViews::drain_effects`].
 
@@ -134,8 +134,7 @@ pub struct EventPosition {
     pub seq: Option<u64>,
 }
 
-/// One validated `{"type":"event", ...}` frame from `agent transcript <session>` /
-/// `crates/agent-feed`.
+/// One validated transcript event (EVENTS.md), from a bus transcript page or stream.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentEventFrame {
     pub id: String,
@@ -149,9 +148,31 @@ pub struct AgentEventFrame {
     pub protocol_terminal_line: Option<u64>,
     /// Whether this event is a `tool` call whose raw `tool.action` is `"noise"`.
     pub is_noise_tool: bool,
+    /// An `update` that carries no `<kind>` payload (EVENTS.md: a slim abandon-only update, or
+    /// an `"omitted": true` marker): it changes `abandoned` and nothing else.
+    #[serde(default)]
+    pub slim: bool,
 }
 
 impl AgentEventFrame {
+    /// Folds `update`, a newer state of this held event, into it (EVENTS.md reader merge rule):
+    /// a slim update marks it abandoned and keeps its payload; a whole update replaces it.
+    pub fn merge_update(&mut self, update: AgentEventFrame) {
+        if update.slim {
+            self.record.abandoned |= update.record.abandoned;
+        } else {
+            *self = update;
+        }
+    }
+
+    /// This event's resume position, `(at, seq)` with `seq` `-1` when absent.
+    fn cursor(&self) -> (i64, i64) {
+        (
+            self.at,
+            self.seq.and_then(|s| i64::try_from(s).ok()).unwrap_or(-1),
+        )
+    }
+
     /// Whether this frame is an uncommitted provisional Stop-hook reply
     /// (`kind == "say"` and `say.provisional == true`).
     pub fn is_provisional(&self) -> bool {
@@ -174,7 +195,7 @@ impl AgentEventFrame {
 
 /// One plain-data frame from an agent session's event stream (`EVENTS.md`).
 ///
-/// `crates/agent-feed` may construct [`AgentStreamFrame`] values directly or pass
+/// `wall-agents` may construct [`AgentStreamFrame`] values directly or pass
 /// raw JSONL lines through [`AgentStreamFrame::from_json_line`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AgentStreamFrame {
@@ -209,7 +230,7 @@ impl AgentStreamFrame {
     }
 
     /// Parse one transcript event object as the bus serves it (`rpc transcript` pages and
-    /// `stream.sock` `transcript/<agent>` event frames): an EVENTS.md event with no `type` key.
+    /// `stream.sock` `transcript-session/<harness:id>` event frames): an EVENTS.md event with no `type` key.
     pub fn from_event_value(value: &serde_json::Value, where_ctx: &str) -> Result<Self, String> {
         let obj = value
             .as_object()
@@ -238,6 +259,12 @@ impl AgentStreamFrame {
             }
         };
         let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let omitted = obj.get("omitted").and_then(serde_json::Value::as_bool) == Some(true);
+        if op == AgentEventOp::Update
+            && (omitted || obj.get(kind).and_then(|v| v.as_object()).is_none())
+        {
+            return Self::slim_update(obj, id, kind, where_ctx);
+        }
         if !matches!(
             kind,
             "prompt" | "think" | "say" | "tool" | "system" | "request"
@@ -277,6 +304,42 @@ impl AgentStreamFrame {
             record,
             protocol_terminal_line,
             is_noise_tool,
+            slim: false,
+        }))
+    }
+
+    /// A payload-free update (EVENTS.md: slim abandon-only updates, omitted markers): only its
+    /// identity, position and `abandoned` flag, merged onto the held event by
+    /// [`AgentEventFrame::merge_update`].
+    fn slim_update(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        id: String,
+        kind: &str,
+        where_ctx: &str,
+    ) -> Result<Self, String> {
+        let at = obj
+            .get("at")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| {
+                format!("[agentEvents] {where_ctx}: event {id} has no byte offset (at)")
+            })?;
+        let abandoned = obj.get("abandoned").and_then(serde_json::Value::as_bool) == Some(true);
+        Ok(AgentStreamFrame::Event(AgentEventFrame {
+            record: EventRecord {
+                id: id.clone(),
+                event_kind: kind.to_string(),
+                at,
+                abandoned,
+                ..EventRecord::default()
+            },
+            id,
+            op: AgentEventOp::Update,
+            at,
+            line: obj.get("line").and_then(serde_json::Value::as_u64),
+            seq: obj.get("seq").and_then(serde_json::Value::as_u64),
+            protocol_terminal_line: None,
+            is_noise_tool: false,
+            slim: true,
         }))
     }
 
@@ -320,6 +383,9 @@ pub struct AgentEventReader {
     pub retain: bool,
     /// Byte offset `at` of the newest non-provisional event read (`agentEvents/follow { from }`).
     pub last_at: Option<i64>,
+    /// That event's `seq` within its source line (`-1` when it had none): with `last_at`, the
+    /// highest `(at, seq)` of non-provisional events, which a resume starts strictly after.
+    pub last_seq: Option<i64>,
     /// Latest `{"type":"session", ...}` metadata seen on this stream.
     pub session: Option<AgentSession>,
     pub by_id: HashMap<String, (AgentEventFrame, EventPosition)>,
@@ -333,6 +399,7 @@ impl AgentEventReader {
         AgentEventReader {
             retain,
             last_at: None,
+            last_seq: None,
             session: None,
             by_id: HashMap::new(),
             order: Vec::new(),
@@ -385,8 +452,14 @@ impl AgentEventReader {
                 EventChange::Session(session)
             }
             AgentStreamFrame::Event(ev) => {
-                if !ev.is_provisional() && self.last_at.is_none_or(|prev| ev.at > prev) {
-                    self.last_at = Some(ev.at);
+                let pos = ev.cursor();
+                if !ev.is_provisional()
+                    && self
+                        .last_at
+                        .is_none_or(|at| pos > (at, self.last_seq.unwrap_or(-1)))
+                {
+                    self.last_at = Some(pos.0);
+                    self.last_seq = Some(pos.1);
                 }
                 if !self.retain {
                     return match ev.op {
@@ -406,7 +479,7 @@ impl AgentEventReader {
                 }
                 if let Some(existing) = self.by_id.get_mut(&ev.id) {
                     let pos = existing.1;
-                    existing.0 = ev.clone();
+                    existing.0.merge_update(ev.clone());
                     return EventChange::Update {
                         frame: ev,
                         pos: Some(pos),
@@ -441,10 +514,29 @@ pub struct SessionReadPage {
     pub frames: Vec<AgentStreamFrame>,
     pub transcript_size: u64,
     pub until: Option<i64>,
+    /// The bus's cursors for this page (`None` each where the source gave none, e.g. a local
+    /// JSONL fixture: the view then derives them from the events).
+    pub cursors: PageCursors,
+}
+
+/// A transcript page's cursors as the bus serves them (`agent_wire::TranscriptResponse`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageCursors {
+    /// Byte offset of the earliest source line the page covers (`-1`: none).
+    pub first_at: Option<i64>,
+    /// Earlier source lines exist strictly before `first_at`.
+    pub has_earlier: Option<bool>,
+    /// Resume a follow strictly after this line (`from`) and event (`from_seq`).
+    pub next_from: Option<i64>,
+    pub next_seq: Option<i64>,
+    /// Identifies the transcript file; sent back on later pages to detect a switch.
+    pub session_token: Option<String>,
+    /// The token sent no longer matches: the transcript was replaced (`events` is empty).
+    pub session_changed: bool,
 }
 
 impl SessionReadPage {
-    /// Parse a slice of JSONL lines (`agent transcript <session>`) into a [`SessionReadPage`].
+    /// Parse a slice of JSONL lines (a local JSONL transcript, as tests use) into a [`SessionReadPage`].
     pub fn from_jsonl_lines<S: AsRef<str>>(
         lines: &[S],
         transcript_size: u64,
@@ -461,6 +553,7 @@ impl SessionReadPage {
             frames,
             transcript_size,
             until,
+            cursors: PageCursors::default(),
         })
     }
 }
@@ -669,10 +762,10 @@ pub enum ScrollTarget {
     Offset(u64),
 }
 
-/// Outbound side effect requested of `crates/agent-feed`, `termd`, or the wall.
+/// Outbound side effect requested of `wall-agents` (the bus), `termd`, or the wall.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentViewsEffect {
-    /// Request the current `agent sessions --json` list (`agentSessions/list`).
+    /// Request the bus's current session list (its `sessions` slice).
     ListSessions,
     /// Request a transcript byte window (`agentEvents/read`).
     ReadSession {
@@ -681,11 +774,17 @@ pub enum AgentViewsEffect {
         /// `tail_bytes` strictly before byte `offset` (`load_earlier`).
         until: Option<i64>,
         tail_bytes: u64,
+        /// The transcript's token from earlier pages (`load_earlier`), so the bus reports a
+        /// replaced transcript (`session_changed`) instead of paging a different file.
+        session_token: Option<String>,
     },
-    /// Start following live transcript frames from `from_byte` (`agentEvents/follow`).
+    /// Start following live transcript frames strictly after `(from_byte, from_seq)`
+    /// (`agentEvents/follow`), on the transcript `session_token` names.
     FollowSession {
         session_id: String,
         from_byte: Option<i64>,
+        from_seq: Option<i64>,
+        session_token: Option<String>,
     },
     /// Stop following live transcript frames for `session_id` (`agentEvents/unfollow`).
     UnfollowSession { session_id: String },
@@ -944,6 +1043,27 @@ struct StreamEntry {
     pos: Option<EventPosition>,
 }
 
+/// Holds `newer`, an update for an event this stream hasn't seen the add of, folded onto any
+/// older update already held for it.
+fn fold_newer_orphan(orphans: &mut HashMap<String, AgentEventFrame>, newer: AgentEventFrame) {
+    match orphans.get_mut(&newer.id) {
+        Some(held) => held.merge_update(newer),
+        None => {
+            orphans.insert(newer.id.clone(), newer);
+        }
+    }
+}
+
+/// Holds `older`, an update from an earlier page, under any newer update already held: the
+/// newer state wins, and a slim newer update still marks the older one.
+fn fold_older_orphan(orphans: &mut HashMap<String, AgentEventFrame>, older: AgentEventFrame) {
+    let mut base = older;
+    if let Some(newer) = orphans.remove(&base.id) {
+        base.merge_update(newer);
+    }
+    orphans.insert(base.id.clone(), base);
+}
+
 #[derive(Clone, Debug)]
 struct SessionStream {
     entries: HashMap<String, StreamEntry>,
@@ -951,7 +1071,11 @@ struct SessionStream {
     orphans: HashMap<String, AgentEventFrame>,
     session_line: Option<AgentSession>,
     oldest_at: Option<i64>,
+    /// Resume cursor: the highest `(at, seq)` of non-provisional events held.
     last_at: Option<i64>,
+    last_seq: Option<i64>,
+    /// The transcript file's token, from the bus's pages.
+    session_token: Option<String>,
     transcript_size: Option<u64>,
     loading: bool,
     loading_earlier: bool,
@@ -971,6 +1095,8 @@ impl SessionStream {
             session_line: None,
             oldest_at: None,
             last_at: None,
+            last_seq: None,
+            session_token: None,
             transcript_size: None,
             loading: false,
             loading_earlier: false,
@@ -1098,7 +1224,7 @@ impl AgentViews {
         self.unavailable_reason.as_deref()
     }
 
-    /// Currently cached `agent sessions --json` list.
+    /// The session list last read from the bus.
     pub fn sessions(&self) -> &[AgentSession] {
         &self.sessions
     }
@@ -1864,10 +1990,12 @@ impl AgentViews {
             });
         }
         stream.loading_earlier = true;
+        let session_token = stream.session_token.clone();
         self.emit_effect(AgentViewsEffect::ReadSession {
             session_id: sid.clone(),
             until: Some(oldest),
             tail_bytes: STREAM_WINDOW_BYTES,
+            session_token,
         });
         self.bump_and_redraw();
         Ok(LoadEarlierTicket {
@@ -1912,7 +2040,7 @@ impl AgentViews {
         }
     }
 
-    /// Apply a fresh `agent sessions --json` list from `crates/agent-feed`, pairing
+    /// Apply a fresh session list from the bus, pairing
     /// open views and starting/restarting streams as needed (`onSessions` / `onRelayUp`).
     pub fn apply_session_list(
         &mut self,
@@ -1942,6 +2070,7 @@ impl AgentViews {
         let Some(stream) = self.streams.get_mut(session_id) else {
             return 0;
         };
+        let cursors = page.cursors;
         stream.transcript_size = Some(page.transcript_size);
         let mut reader = AgentEventReader::new(true);
         let mut changes = Vec::with_capacity(page.frames.len());
@@ -1951,7 +2080,19 @@ impl AgentViews {
         if let Some(session) = reader.session {
             stream.session_line = Some(session);
         }
-        stream.last_at = reader.last_at;
+        // The bus's cursor is exact (it knows lines that held no event); the events' own is
+        // the fallback for a source that gives none.
+        match cursors.next_from.filter(|at| *at >= 0) {
+            Some(at) => {
+                stream.last_at = Some(at);
+                stream.last_seq = cursors.next_seq;
+            }
+            None => {
+                stream.last_at = reader.last_at;
+                stream.last_seq = reader.last_seq;
+            }
+        }
+        stream.session_token = cursors.session_token.filter(|t| !t.is_empty());
         stream.entries.clear();
         stream.order.clear();
         stream.orphans.clear();
@@ -1974,13 +2115,18 @@ impl AgentViews {
         for change in changes {
             if let EventChange::Update { frame, pos: None } = change {
                 if !stream.entries.contains_key(&frame.id) {
-                    stream.orphans.insert(frame.id.clone(), frame);
+                    fold_newer_orphan(&mut stream.orphans, frame);
                 }
             }
         }
-        let oldest = min_at.unwrap_or(0);
+        // `first_at` from the bus: an update-only page, or header lines before the first
+        // event, would otherwise misplace the page's start.
+        let oldest = cursors
+            .first_at
+            .filter(|at| *at >= 0)
+            .unwrap_or_else(|| min_at.unwrap_or(0));
         stream.oldest_at = Some(oldest);
-        stream.has_earlier = oldest > 0;
+        stream.has_earlier = cursors.has_earlier.unwrap_or(oldest > 0);
         stream.loading = false;
         stream.error = None;
         let loaded = stream.order.len();
@@ -2008,6 +2154,16 @@ impl AgentViews {
         let Some(stream) = self.streams.get_mut(session_id) else {
             return 0;
         };
+        let cursors = page.cursors;
+        if cursors.session_changed {
+            // The transcript was replaced while paging back: start over from its tail (unless
+            // a restart is already reading it).
+            if stream.loading {
+                return 0;
+            }
+            self.apply_session_changed(session_id);
+            return 0;
+        }
         let mut reader = AgentEventReader::new(true);
         let mut changes = Vec::with_capacity(page.frames.len());
         for frame in page.frames {
@@ -2026,9 +2182,12 @@ impl AgentViews {
             if stream.entries.contains_key(eid) {
                 continue;
             }
-            // Adopt any orphan update that landed inside the newer window while keeping
-            // the position (`pos`) of this introducing `add`.
-            let adopted = stream.orphans.remove(eid).unwrap_or_else(|| frame.clone());
+            // Fold any newer update held as an orphan onto this introducing `add`, keeping the
+            // add's position: an older page's add never overwrites a newer result.
+            let mut adopted = frame.clone();
+            if let Some(newer) = stream.orphans.remove(eid) {
+                adopted.merge_update(newer);
+            }
             stream.entries.insert(
                 eid.clone(),
                 StreamEntry {
@@ -2041,7 +2200,7 @@ impl AgentViews {
         for change in changes {
             if let EventChange::Update { frame, pos: None } = change {
                 if !stream.entries.contains_key(&frame.id) {
-                    stream.orphans.insert(frame.id.clone(), frame);
+                    fold_older_orphan(&mut stream.orphans, frame);
                 }
             }
         }
@@ -2050,13 +2209,25 @@ impl AgentViews {
         if loaded > 0 {
             older_ids.extend(std::mem::take(&mut stream.order));
             stream.order = older_ids;
-            stream.oldest_at = Some(min_at);
-            stream.has_earlier = min_at > 0;
-            stream.loading_earlier = false;
+        }
+        stream.loading_earlier = false;
+        match cursors.first_at {
+            // The bus says where this page starts and whether more lies before it, whatever
+            // the page held (an update-only page still moves the start back).
+            Some(first) => {
+                if first >= 0 {
+                    stream.oldest_at = Some(first);
+                }
+                stream.has_earlier = cursors.has_earlier.unwrap_or(first > 0);
+            }
+            None if loaded > 0 => {
+                stream.oldest_at = Some(min_at);
+                stream.has_earlier = min_at > 0;
+            }
+            None => stream.has_earlier = false,
+        }
+        if loaded > 0 {
             self.seed_hydrated_anchors(host, session_id);
-        } else {
-            stream.has_earlier = false;
-            stream.loading_earlier = false;
         }
         self.bump_and_redraw();
         loaded
@@ -2109,9 +2280,14 @@ impl AgentViews {
             let change = {
                 let stream = self.streams.get_mut(session_id).expect("checked above");
                 let c = stream.live_reader.accept_frame(frame.clone());
-                if let Some(r_last) = stream.live_reader.last_at {
-                    if stream.last_at.is_none_or(|prev| r_last > prev) {
-                        stream.last_at = Some(r_last);
+                if let Some(r_at) = stream.live_reader.last_at {
+                    let r = (r_at, stream.live_reader.last_seq.unwrap_or(-1));
+                    if stream
+                        .last_at
+                        .is_none_or(|at| r > (at, stream.last_seq.unwrap_or(-1)))
+                    {
+                        stream.last_at = Some(r.0);
+                        stream.last_seq = Some(r.1);
                     }
                 }
                 c
@@ -2164,10 +2340,10 @@ impl AgentViews {
                     let updated_existing = {
                         let stream = self.streams.get_mut(session_id).expect("checked above");
                         if let Some(existing) = stream.entries.get_mut(&eid) {
-                            existing.frame = ev;
+                            existing.frame.merge_update(ev);
                             true
                         } else {
-                            stream.orphans.insert(eid.clone(), ev);
+                            fold_newer_orphan(&mut stream.orphans, ev);
                             false
                         }
                     };
@@ -2212,6 +2388,26 @@ impl AgentViews {
                 self.bump_and_redraw();
             }
         }
+    }
+
+    /// `session_id`'s transcript was replaced (`session_changed` from a page or the live
+    /// stream): drop what it held, cursors included, and read the new transcript's tail, which
+    /// starts a new follow.
+    pub fn apply_session_changed(&mut self, session_id: &str) {
+        let Some(stream) = self.streams.get_mut(session_id) else {
+            return;
+        };
+        let generation = stream.generation + 1;
+        *stream = SessionStream::new();
+        stream.generation = generation;
+        stream.loading = true;
+        self.emit_effect(AgentViewsEffect::ReadSession {
+            session_id: session_id.to_string(),
+            until: None,
+            tail_bytes: STREAM_WINDOW_BYTES,
+            session_token: None,
+        });
+        self.bump_and_redraw();
     }
 
     /// Record a live follow failure (`_startFollow` catch branch).
@@ -2859,6 +3055,7 @@ impl AgentViews {
                 session_id: session_id.to_string(),
                 until: None,
                 tail_bytes: STREAM_WINDOW_BYTES,
+                session_token: None,
             });
             return;
         }
@@ -2900,11 +3097,18 @@ impl AgentViews {
             });
             stream.live_reader = AgentEventReader::new(false);
             stream.following = true;
-            stream.last_at
+            (
+                stream.last_at,
+                stream.last_seq,
+                stream.session_token.clone(),
+            )
         };
+        let (from_byte, from_seq, session_token) = from_byte;
         self.emit_effect(AgentViewsEffect::FollowSession {
             session_id: session_id.to_string(),
             from_byte,
+            from_seq,
+            session_token,
         });
     }
 
@@ -4107,6 +4311,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             until: None,
             tail_bytes: STREAM_WINDOW_BYTES,
+            session_token: None,
         }));
 
         // Deliver initial tail read; uncommitted provisional reply `prov-1` is dropped
@@ -4115,10 +4320,20 @@ mod tests {
             .apply_read_jsonl(&canvas, "sess-1", &initial_lines, 200, None)
             .unwrap();
         let effects = views.drain_effects();
-        assert!(effects.contains(&AgentViewsEffect::FollowSession {
-            session_id: "sess-1".to_string(),
-            from_byte: Some(50),
-        }));
+        let follow = effects
+            .iter()
+            .find_map(|e| match e {
+                AgentViewsEffect::FollowSession {
+                    from_byte,
+                    from_seq,
+                    session_token,
+                    ..
+                } => Some((*from_byte, *from_seq, session_token.clone())),
+                _ => None,
+            })
+            .expect("a follow starts");
+        assert_eq!(follow.0, Some(50));
+        assert_eq!(follow.2, None, "a local fixture has no session token");
 
         let desc = views.describe(&canvas, "t1").unwrap();
         assert_eq!(desc.session_id.as_deref(), Some("sess-1"));
@@ -4712,5 +4927,249 @@ mod tests {
             dial_from_edge_drag(AgentSide::Right, 60.0, (500.0, 0.0), 0.0).value,
             60.0
         );
+    }
+
+    /// A canvas with `t1` in `/srv/wall`, its Agent View open on `sess-1` and the open's effects
+    /// drained (the tail read is the caller's to answer).
+    fn opened_view() -> (HeadlessCanvas, AgentViews) {
+        let mut canvas = HeadlessCanvas::new_fixed(&[("t1", 80.0, 40.0, 0.0, 0.0)]);
+        canvas.focused_id = Some("t1".to_string());
+        let store = WallStore::with_storage(Box::new(MemoryStorage::new()), "port-8198");
+        let mut views = AgentViews::from_store(&store, canvas.av_config.default_side);
+        views.sync_termd_status(
+            &canvas,
+            &[TermdTerminalStatus {
+                id: "t1".to_string(),
+                cwd: "/srv".to_string(),
+                pwd: "/srv/wall".to_string(),
+                scrollback_rows: 100,
+                view: 0,
+                alt: false,
+                title: String::new(),
+            }],
+        );
+        views.on_feed_up();
+        views.apply_session_list(
+            &canvas,
+            vec![AgentSession {
+                session_id: "sess-1".to_string(),
+                harness: "claude".to_string(),
+                cwd: Some("/srv/wall".to_string()),
+                status: "processing".to_string(),
+                mtime: "2026-11-14T22:30:00Z".to_string(),
+                ..AgentSession::default()
+            }],
+            true,
+        );
+        views
+            .set_open_on_canvas(&mut canvas, None, "t1", "open", None)
+            .unwrap();
+        let _ = views.drain_effects();
+        (canvas, views)
+    }
+
+    /// A `say` event as the bus serves it (no `type`).
+    fn say(op: &str, id: &str, at: i64, seq: i64, text: &str) -> AgentStreamFrame {
+        AgentStreamFrame::from_event_value(
+            &serde_json::json!({"op": op, "id": id, "seq": seq, "at": at, "line": 1,
+                "ts": "2026-11-14T22:00:00Z", "kind": "say", "say": {"text": text}}),
+            "test",
+        )
+        .unwrap()
+    }
+
+    fn rows(views: &AgentViews, canvas: &HeadlessCanvas) -> Vec<(String, String, bool)> {
+        views
+            .describe(canvas, "t1")
+            .expect("open view")
+            .rows
+            .into_iter()
+            .map(|r| (r.summary.id, r.summary.summary, r.summary.abandoned))
+            .collect()
+    }
+
+    fn page(
+        frames: Vec<AgentStreamFrame>,
+        until: Option<i64>,
+        cursors: PageCursors,
+    ) -> SessionReadPage {
+        SessionReadPage {
+            frames,
+            transcript_size: 2000,
+            until,
+            cursors,
+        }
+    }
+
+    /// The bus's cursors, not the events, say where a page starts, whether history lies before
+    /// it and where a follow resumes; paging back over update-only pages keeps going, and the
+    /// newest state of an event wins over every older page's.
+    #[test]
+    fn wire_cursors_page_back_through_update_only_pages_and_carry_into_the_follow() {
+        let (canvas, mut views) = opened_view();
+        // The tail: ev-0's newest state (its add lies further back), then ev-1.
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![
+                    say("update", "ev-0", 500, 0, "final"),
+                    say("add", "ev-1", 700, 2, "next"),
+                ],
+                None,
+                PageCursors {
+                    first_at: Some(400),
+                    has_earlier: Some(true),
+                    next_from: Some(720),
+                    next_seq: Some(3),
+                    session_token: Some("tok".to_string()),
+                    session_changed: false,
+                },
+            ),
+        );
+        let follow = views.drain_effects().into_iter().find_map(|e| match e {
+            AgentViewsEffect::FollowSession {
+                from_byte,
+                from_seq,
+                session_token,
+                ..
+            } => Some((from_byte, from_seq, session_token)),
+            _ => None,
+        });
+        assert_eq!(follow, Some((Some(720), Some(3), Some("tok".to_string()))));
+
+        let earlier = |views: &mut AgentViews| {
+            views.request_load_earlier(&canvas, "t1").unwrap();
+            views.drain_effects().into_iter().find_map(|e| match e {
+                AgentViewsEffect::ReadSession {
+                    until,
+                    session_token,
+                    ..
+                } => Some((until, session_token)),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            earlier(&mut views),
+            Some((Some(400), Some("tok".to_string())))
+        );
+        // An older page holding only an older update of ev-0: history continues before it.
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![say("update", "ev-0", 450, 0, "draft")],
+                Some(400),
+                PageCursors {
+                    first_at: Some(300),
+                    has_earlier: Some(true),
+                    ..PageCursors::default()
+                },
+            ),
+        );
+        assert_eq!(
+            earlier(&mut views),
+            Some((Some(300), Some("tok".to_string())))
+        );
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![say("add", "ev-0", 100, 0, "start")],
+                Some(300),
+                PageCursors {
+                    first_at: Some(0),
+                    has_earlier: Some(false),
+                    ..PageCursors::default()
+                },
+            ),
+        );
+        let got = rows(&views, &canvas);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].0, "ev-0");
+        assert!(got[0].1.contains("final"), "the newest state wins: {got:?}");
+        assert!(!views.describe(&canvas, "t1").unwrap().has_earlier);
+    }
+
+    /// EVENTS.md merge rule: an update without its payload (a slim abandon-only update, an
+    /// omitted marker) marks the held event and keeps what it says.
+    #[test]
+    fn slim_and_omitted_updates_keep_the_held_payload() {
+        let (canvas, mut views) = opened_view();
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![say("add", "ev-1", 700, 0, "hello there")],
+                None,
+                PageCursors::default(),
+            ),
+        );
+        let slim = |v: serde_json::Value| AgentStreamFrame::from_event_value(&v, "test").unwrap();
+        views.apply_live_frames(
+            &canvas,
+            "sess-1",
+            &[
+                slim(
+                    serde_json::json!({"op": "update", "id": "ev-1", "seq": 0, "at": 800,
+                    "kind": "say", "omitted": true, "omitted_bytes": 99}),
+                ),
+                slim(
+                    serde_json::json!({"op": "update", "id": "ev-1", "seq": 1, "at": 800,
+                    "kind": "say", "abandoned": true}),
+                ),
+            ],
+        );
+        let got = rows(&views, &canvas);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].1.contains("hello there"), "payload kept: {got:?}");
+        assert!(got[0].2, "abandoned applied: {got:?}");
+    }
+
+    /// A transcript replaced while paging back (`session_changed`) is read again from its tail,
+    /// with nothing of the old one kept.
+    #[test]
+    fn session_changed_while_paging_back_reads_the_new_tail() {
+        let (canvas, mut views) = opened_view();
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![say("add", "ev-1", 700, 0, "old file")],
+                None,
+                PageCursors {
+                    first_at: Some(600),
+                    has_earlier: Some(true),
+                    session_token: Some("tok-old".to_string()),
+                    ..PageCursors::default()
+                },
+            ),
+        );
+        views.request_load_earlier(&canvas, "t1").unwrap();
+        let _ = views.drain_effects();
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                Vec::new(),
+                Some(600),
+                PageCursors {
+                    session_token: Some("tok-new".to_string()),
+                    session_changed: true,
+                    ..PageCursors::default()
+                },
+            ),
+        );
+        let effects = views.drain_effects();
+        assert!(
+            effects.contains(&AgentViewsEffect::ReadSession {
+                session_id: "sess-1".to_string(),
+                until: None,
+                tail_bytes: STREAM_WINDOW_BYTES,
+                session_token: None,
+            }),
+            "{effects:?}"
+        );
+        assert!(rows(&views, &canvas).is_empty());
     }
 }

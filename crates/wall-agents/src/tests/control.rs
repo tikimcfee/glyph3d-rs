@@ -745,3 +745,102 @@ fn control_unsubscribe_ends_the_subscription_on_the_same_connection() {
     assert!(matches!(p.read_req().op, ControlOp::EventsSubscribe { .. }));
     drop(c);
 }
+
+/// The window thread's reads (`is_up`, `focus_outcome`) never take the connection lock, which a
+/// write blocked on a wedged bus holds for up to [`crate::control::WRITE_TIMEOUT`].
+#[test]
+fn control_window_reads_never_wait_on_the_connection_lock() {
+    let dir = TmpDir::new("nolock");
+    let path = dir.0.join("control.sock");
+    let l = bind(&path);
+    let (c, rx) = client(&path);
+    let mut p = Peer::accept(&l);
+    p.hello("i1");
+    expect_up(&rx);
+    // A detached reader, so a regression fails at the ceiling rather than deadlocking.
+    let c = std::sync::Arc::new(c);
+    let (tx, done) = mpsc::channel();
+    let got = c.with_conn_held(|| {
+        let reader = std::sync::Arc::clone(&c);
+        std::thread::spawn(move || {
+            let _ = tx.send((reader.is_up(), reader.focus_outcome().0));
+        });
+        done.recv_timeout(CEILING)
+            .expect("is_up and focus_outcome return while the connection is held")
+    });
+    assert_eq!(got, (true, 0));
+    drop(c);
+}
+
+/// A `closing` after `hello` (`slow_subscriber`) ends that connection, and the client dials
+/// again at once: the bus is there.
+#[test]
+fn control_closing_after_hello_redials_at_once() {
+    let dir = TmpDir::new("slow");
+    let path = dir.0.join("control.sock");
+    let l = bind(&path);
+    let (c, rx) = client(&path);
+    let mut p = Peer::accept(&l);
+    p.hello("i1");
+    expect_up(&rx);
+    p.send(serde_json::json!({"ev":"closing","reason":"slow_subscriber","message":"behind"}));
+    drop(p);
+    match next(&rx) {
+        ControlNote::Closing(c) => assert_eq!(c.reason, "slow_subscriber"),
+        other => panic!("expected Closing, got {other:?}"),
+    }
+    expect_down(&rx);
+    let mut p = Peer::accept(&l);
+    p.hello("i1");
+    expect_up(&rx);
+    drop(c);
+}
+
+/// `close` ends the connection at once: a write blocked on a bus that stopped reading fails now
+/// (not after the write timeout), and later requests fail.
+#[test]
+fn control_close_fails_a_blocked_write_at_once() {
+    let dir = TmpDir::new("close");
+    let path = dir.0.join("control.sock");
+    let l = bind(&path);
+    let (c, rx) = client(&path);
+    let mut p = Peer::accept(&l);
+    p.hello("i1");
+    expect_up(&rx);
+    std::thread::scope(|s| {
+        let (tx, done) = mpsc::channel();
+        let c = &c;
+        s.spawn(move || {
+            // Far more than a socket buffer, to a peer that reads one byte: the write blocks.
+            let big = serde_json::Value::String("x".repeat(8 << 20));
+            let r = c.request(ControlOp::Rpc {
+                target: String::new(),
+                rpc: "view".into(),
+                payload: Some(big),
+            });
+            let _ = tx.send(r);
+        });
+        let mut one = [0u8; 1];
+        std::io::Read::read_exact(&mut p.r, &mut one).unwrap();
+        let start = std::time::Instant::now();
+        c.close();
+        // Its outcome (an error, or held for a redial that won't come) doesn't matter here:
+        // only that it returned.
+        let _ = done
+            .recv_timeout(CEILING)
+            .expect("the blocked write returns");
+        assert!(
+            start.elapsed() < crate::control::WRITE_TIMEOUT,
+            "close unblocked the write ({:?})",
+            start.elapsed()
+        );
+    });
+    assert!(c
+        .request(ControlOp::Rpc {
+            target: String::new(),
+            rpc: "view".into(),
+            payload: None,
+        })
+        .is_err());
+    drop(c);
+}

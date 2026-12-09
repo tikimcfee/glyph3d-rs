@@ -438,15 +438,8 @@ pub fn diff_live_config(
     if prev.agent_binary != next.agent_binary {
         delta.restart_required.push("agent_binary");
     }
-    if prev.claude_projects_dir != next.claude_projects_dir {
-        delta.restart_required.push("claude_projects_dir");
-    }
-    if prev.agy_brain_dir != next.agy_brain_dir {
-        delta.restart_required.push("agy_brain_dir");
-    }
-    if prev.kimi_sessions_dir != next.kimi_sessions_dir {
-        delta.restart_required.push("kimi_sessions_dir");
-    }
+    // `claude_projects_dir`, `agy_brain_dir` and `kimi_sessions_dir` need no restart: the
+    // wall reads sessions from the bus, not those directories.
     if prev.present_mode != next.present_mode {
         delta.restart_required.push("present_mode");
     }

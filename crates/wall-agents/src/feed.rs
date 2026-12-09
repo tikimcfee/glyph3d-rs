@@ -187,8 +187,12 @@ impl WorkerState {
         self.model.stop_follow();
         self.model.load_error = None;
         // Events stop (or, on a bus without `events_unsubscribe`, are ignored while inactive).
-        if let Some(bus) = &self.bus {
-            bus.unsubscribe();
+        // Not when stopping: the connection is closing anyway, and a wedged bus would hold the
+        // write.
+        if wake_ui {
+            if let Some(bus) = &self.bus {
+                bus.unsubscribe();
+            }
         }
         self.stop_followers();
         {
@@ -343,6 +347,19 @@ impl WorkerState {
 
     // ── Events ───────────────────────────────────────────────────────────────
 
+    /// Bus events were dropped for coming faster than the worker handled them: read every
+    /// wanted slice afresh, as a new subscription does.
+    pub(crate) fn resync_after_dropped_events(&mut self) {
+        log::warn!("agents feed: too many bus events queued; dropped them and reading afresh");
+        if !self.active_want_fleet {
+            return;
+        }
+        self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+        self.view_fresh = false;
+        let eff = self.model.on_bus(&BusLine::Connected);
+        self.dispatch_effect(eff);
+    }
+
     pub(crate) fn on_event(&mut self, ev: &ControlEvent) {
         let Some(line) = BusLine::from_kinded(&ev.event) else {
             return;
@@ -376,16 +393,19 @@ impl WorkerState {
                 change,
                 reason,
             } if self.opts.host_filter.includes(host, &local_host) => {
-                self.feed_state
-                    .lock()
-                    .expect("feed state mutex poisoned")
-                    .pending_agent_changes
-                    .push(BusAgentChange {
+                push_bounded(
+                    &mut self
+                        .feed_state
+                        .lock()
+                        .expect("feed state mutex poisoned")
+                        .pending_agent_changes,
+                    [BusAgentChange {
                         host: host.clone(),
                         agent: agent.clone(),
                         change: change.clone(),
                         reason: reason.clone(),
-                    });
+                    }],
+                );
                 should_wake = true;
             }
             BusLine::Alive { host, up } if self.opts.host_filter.includes(host, &local_host) => {
@@ -393,14 +413,17 @@ impl WorkerState {
                     // A host coming back: its sessions are worth re-following.
                     self.pending_restart_follows |= self.active_want_sessions;
                 }
-                self.feed_state
-                    .lock()
-                    .expect("feed state mutex poisoned")
-                    .pending_host_alive
-                    .push(BusHostAlive {
+                push_bounded(
+                    &mut self
+                        .feed_state
+                        .lock()
+                        .expect("feed state mutex poisoned")
+                        .pending_host_alive,
+                    [BusHostAlive {
                         host: host.clone(),
                         up: *up,
-                    });
+                    }],
+                );
                 should_wake = true;
             }
             _ => {}
@@ -602,11 +625,14 @@ impl WorkerState {
         if drained.is_empty() {
             return false;
         }
-        self.feed_state
-            .lock()
-            .expect("feed state mutex poisoned")
-            .pending_messages
-            .extend(drained);
+        push_bounded(
+            &mut self
+                .feed_state
+                .lock()
+                .expect("feed state mutex poisoned")
+                .pending_messages,
+            drained,
+        );
         true
     }
 
@@ -702,5 +728,18 @@ fn effect_refreshes_both_work(effect: &ModelEffect) -> bool {
         }
         ModelEffect::Batch(items) => items.iter().any(effect_refreshes_both_work),
         _ => false,
+    }
+}
+
+/// Notices held for the window beyond which the oldest are dropped: they only grow while the
+/// window is shown but not pumping, and the snapshot (not these) holds the facts.
+pub(crate) const MAX_PENDING_NOTICES: usize = 1024;
+
+/// Appends `items` to `list`, keeping at most [`MAX_PENDING_NOTICES`] (the newest).
+fn push_bounded<T>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>) {
+    list.extend(items);
+    if list.len() > MAX_PENDING_NOTICES {
+        let excess = list.len() - MAX_PENDING_NOTICES;
+        list.drain(..excess);
     }
 }
