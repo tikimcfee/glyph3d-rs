@@ -670,10 +670,7 @@ impl SessionHub {
         // Per-handle suspend ONLY (`!seed.panel_visible`): window-wide suspension is orthogonal
         // and carried by `conn_suspended` (`Op::Suspend { all: true }`), never baked into the
         // per-handle flag (which `all: false` cannot clear).
-        if effective.suspended.is_none()
-            && welcome.has_feature("suspend")
-            && !seed.panel_visible
-        {
+        if effective.suspended.is_none() && welcome.has_feature("suspend") && !seed.panel_visible {
             effective.suspended = Some(true);
         }
         effective

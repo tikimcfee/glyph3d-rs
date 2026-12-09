@@ -813,8 +813,9 @@ impl TermdHandle {
         let mut next_req = self.shared.next_req.fetch_add(count, Ordering::Relaxed);
         let max_frame = self.shared.max_frame_bytes();
 
+        type ReplyWaiter = (u64, mpsc::Receiver<Result<Vec<u8>, Error>>);
         let mut combined = Vec::with_capacity(reqs.len() * 192 + 96);
-        let mut suspend_chan: Option<(u64, mpsc::Receiver<Result<Vec<u8>, Error>>)> = None;
+        let mut suspend_chan: Option<ReplyWaiter> = None;
         let mut channels = Vec::with_capacity(reqs.len());
         let mut pending_entries =
             Vec::with_capacity(reqs.len() + usize::from(prepend_conn_suspend));
@@ -1180,12 +1181,7 @@ impl TermdHandle {
             };
             !state.reconnecting && state.fatal.is_none()
         };
-        conn_ok
-            && self
-                .shared
-                .writer
-                .lock()
-                .is_ok_and(|guard| guard.is_some())
+        conn_ok && self.shared.writer.lock().is_ok_and(|guard| guard.is_some())
     }
 
     /// Kills terminal `id` by the daemon's process-tree close rule.
@@ -4147,8 +4143,8 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_while_conn_suspended_pipelines_suspend_all_before_subscribes_and_preserves_handle_flags()
-    {
+    fn reconnect_while_conn_suspended_pipelines_suspend_all_before_subscribes_and_preserves_handle_flags(
+    ) {
         let scratch = ScratchDir::new("susp-ortho");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
         let (restart1_tx, restart1_rx) = mpsc::channel::<()>();
@@ -4382,12 +4378,15 @@ mod tests {
 
         restart1_tx.send(()).unwrap();
         loop {
-            match client.events().recv_timeout(Duration::from_secs(3)).unwrap() {
-                Event::Reconnected {
-                    generation: Some(2),
-                    ..
-                } => break,
-                _ => {}
+            if let Event::Reconnected {
+                generation: Some(2),
+                ..
+            } = client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+            {
+                break;
             }
         }
 
@@ -4400,12 +4399,15 @@ mod tests {
             .unwrap();
         restart2_tx.send(()).unwrap();
         loop {
-            match client.events().recv_timeout(Duration::from_secs(3)).unwrap() {
-                Event::Reconnected {
-                    generation: Some(3),
-                    ..
-                } => break,
-                _ => {}
+            if let Event::Reconnected {
+                generation: Some(3),
+                ..
+            } = client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+            {
+                break;
             }
         }
 

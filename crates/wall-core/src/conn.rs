@@ -927,8 +927,14 @@ mod tests {
             canonicalize_legacy_remote_shorthand_id("coder@peer-a").as_deref(),
             Some("peer-a/agents/agent-coder")
         );
-        assert_eq!(parse_legacy_remote_shorthand_id("peer-a/agents/agent-c"), None);
-        assert_eq!(parse_legacy_remote_shorthand_id(&format!("{}@peer-a", "a".repeat(59))), None);
+        assert_eq!(
+            parse_legacy_remote_shorthand_id("peer-a/agents/agent-c"),
+            None
+        );
+        assert_eq!(
+            parse_legacy_remote_shorthand_id(&format!("{}@peer-a", "a".repeat(59))),
+            None
+        );
         assert_eq!(parse_legacy_remote_shorthand_id("coder@"), None);
         assert_eq!(remote_agent_terminal_id("peer-a", ""), None);
     }

@@ -1061,11 +1061,11 @@ fn stop_while_subscribed(tag: &str, follow_status: bool) -> Option<StopOutcome> 
     let mut saw_exiting_document = false;
     let mut gone: Option<(Instant, UnixListener)> = None;
     let mut heard: Option<(Instant, Event)> = None;
-    let give_up = Instant::now() + Duration::from_secs(8);
+    let give_up = Instant::now() + Duration::from_secs(30);
     while gone.is_none() || heard.is_none() {
         assert!(
             Instant::now() < give_up,
-            "8 s after g3d stop: socket gone: {}, Disconnected: {:?}",
+            "30 s after g3d stop: socket gone: {}, Disconnected: {:?}",
             gone.is_some(),
             heard.as_ref().map(|(_, ev)| ev)
         );

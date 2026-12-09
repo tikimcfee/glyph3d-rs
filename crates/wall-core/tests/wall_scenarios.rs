@@ -9937,7 +9937,9 @@ fn adjacent_drag_unrelated_state_too_large_and_attach_preview_stay_aligned() {
     let _ = h.wall.run("terminal.resize t1 500 200");
     let _ = h.wall.run("terminal.resize t1 100 30");
     h.wall.drain_effects();
-    assert!(h.wall.terminal_resize_rejected(tid, ResizeRejectReason::TooLarge));
+    assert!(h
+        .wall
+        .terminal_resize_rejected(tid, ResizeRejectReason::TooLarge));
     // Newer 100x30 preview & pending ask must remain intact (no premature snap back to 84x24).
     assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (100, 30));
     h.wall.terminal_resized(tid, 100, 30);

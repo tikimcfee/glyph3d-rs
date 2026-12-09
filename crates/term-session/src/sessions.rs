@@ -1318,7 +1318,7 @@ impl Sessions {
     }
 
     fn enqueue_non_live_remote_panels_for_host(&mut self, host: &str) {
-        let to_rearm: Vec<(String, String, String, String, Role, Option<u64>, SessionSeed)> = self
+        let to_rearm: Vec<PendingRemoteSub> = self
             .live
             .iter()
             .filter_map(|(wid, t)| match &t.origin {
@@ -1331,47 +1331,36 @@ impl Sessions {
                     && !t.session.conn_state().is_live()
                     && !t.session.conn_state().is_ended() =>
                 {
-                    Some((
-                        wid.clone(),
-                        h.clone(),
-                        ns.clone(),
-                        terminal.clone(),
-                        *requested_role,
-                        t.session.created_at(),
-                        SessionSeed {
+                    Some(PendingRemoteSub {
+                        wall_id: wid.clone(),
+                        host: h.clone(),
+                        ns: ns.clone(),
+                        terminal: terminal.clone(),
+                        role: *requested_role,
+                        restored: true,
+                        resubscribe: true,
+                        last_created_at: t.session.created_at(),
+                        seed: SessionSeed {
                             panel_visible: t.session.is_panel_visible(),
                             window_suspended: self.window_suspended,
                             saved_lease: t.session.cached_lease().cloned(),
                             was_durable_owner: t.session.was_durable_owner(),
                             dismissible_on_close: true,
                         },
-                    ))
+                        notified_unavailable: false,
+                    })
                 }
                 _ => None,
             })
             .collect();
 
-        for (wid, orig_host, ns, terminal, role, last_created_at, seed) in to_rearm {
+        for sub in to_rearm {
             let ns_hub = self
                 .remote
                 .hubs
-                .entry((orig_host.clone(), ns.clone()))
+                .entry((sub.host.clone(), sub.ns.clone()))
                 .or_default();
-            ns_hub
-                .pending
-                .entry(wid.clone())
-                .or_insert(PendingRemoteSub {
-                    wall_id: wid,
-                    host: orig_host,
-                    ns,
-                    terminal,
-                    role,
-                    restored: true,
-                    resubscribe: true,
-                    last_created_at,
-                    seed,
-                    notified_unavailable: false,
-                });
+            ns_hub.pending.entry(sub.wall_id.clone()).or_insert(sub);
         }
     }
 
@@ -3227,8 +3216,7 @@ impl Sessions {
                         }
                     }
                     if self.window_suspended != batch_conn_suspended {
-                        if let Some(ref rhub) =
-                            self.remote.hubs.get(&key).and_then(|h| h.hub.as_ref())
+                        if let Some(rhub) = self.remote.hubs.get(&key).and_then(|h| h.hub.as_ref())
                         {
                             rhub.send_suspend_all(self.window_suspended);
                         }

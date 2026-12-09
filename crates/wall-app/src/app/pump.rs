@@ -244,15 +244,12 @@ fn run_legacy_ssh_conversions(
             role,
         }) = attached_outcome
         {
-            let mut appeared = TerminalAppeared::adopted(
-                canonical_id.clone(),
-                u32::from(cols),
-                u32::from(rows),
-            )
-            .with_conn_state(conn_state)
-            .with_role(role)
-            .with_owner(sessions.owner(&canonical_id).cloned())
-            .with_last_writer(sessions.last_writer(&canonical_id).cloned());
+            let mut appeared =
+                TerminalAppeared::adopted(canonical_id.clone(), u32::from(cols), u32::from(rows))
+                    .with_conn_state(conn_state)
+                    .with_role(role)
+                    .with_owner(sessions.owner(&canonical_id).cloned())
+                    .with_last_writer(sessions.last_writer(&canonical_id).cloned());
             if let Some(title) = sessions.default_title_for(&canonical_id) {
                 appeared = appeared.with_title(title);
             }
@@ -601,17 +598,9 @@ fn apply_remote_attached_item(
         wall.terminal_resized(&item.id, u32::from(item.cols), u32::from(item.rows));
     } else {
         let mut appeared = if item.restored {
-            TerminalAppeared::adopted(
-                item.id.clone(),
-                u32::from(item.cols),
-                u32::from(item.rows),
-            )
+            TerminalAppeared::adopted(item.id.clone(), u32::from(item.cols), u32::from(item.rows))
         } else {
-            TerminalAppeared::new(
-                item.id.clone(),
-                u32::from(item.cols),
-                u32::from(item.rows),
-            )
+            TerminalAppeared::new(item.id.clone(), u32::from(item.cols), u32::from(item.rows))
         }
         .with_conn_state(item.conn_state)
         .with_role(item.role)
@@ -866,7 +855,7 @@ fn apply_fleet_lifecycle_pump(
     // remote stream panels — strictly gated on a live `Sessions` handle (`None` during
     // `Terminals::Connecting` never mutates the store) with `stream.sock` serving and the target
     // host's bus stream link confirmed up (B6, R2, R3, R4).
-    if let Some(sessions) = sessions.as_deref_mut() {
+    if let Some(sessions) = sessions {
         if run_legacy_ssh_conversions(wall, sessions, local_host, input.snap, on_unmounted) {
             out.mutated = true;
         }
@@ -1600,10 +1589,7 @@ impl App {
                 });
                 if has_legacy_attached {
                     let snap = wall.bus_snapshot().cloned();
-                    let local_host = snap
-                        .as_ref()
-                        .and_then(|s| s.host.as_deref())
-                        .unwrap_or("");
+                    let local_host = snap.as_ref().and_then(|s| s.host.as_deref()).unwrap_or("");
                     if run_legacy_ssh_conversions(wall, sessions, local_host, snap.as_ref(), |id| {
                         self.render_ids
                             .remove_from(id, self.gfx.as_mut().map(|g| &mut g.renderer));
@@ -4299,7 +4285,8 @@ mod tests {
         assert!(
             wake.wait_until(Duration::from_secs(5), || {
                 let _ = sessions.pump();
-                sessions.is_bus_stream_serving() && sessions.bus_host_link_up("peer-b") == Some(true)
+                sessions.is_bus_stream_serving()
+                    && sessions.bus_host_link_up("peer-b") == Some(true)
             }),
             "watch_links must report stream serving and peer-b up"
         );
@@ -4329,7 +4316,16 @@ mod tests {
         // - `t8`: attached to `bot@peer-down` (listed in snap.hosts, link DOWN -> must NOT convert, R2)
         // - `t9`: attached to `bad@peer-b` (invalid session `"bad/sess"` -> must NOT convert, R3)
         // - `t4`: plain local shell (no `attached` -> must NOT convert)
-        for tid in ["t3", "t4", "t5", "t6", "t7", "t8", "t9", "peer-b/agents/agent-dup"] {
+        for tid in [
+            "t3",
+            "t4",
+            "t5",
+            "t6",
+            "t7",
+            "t8",
+            "t9",
+            "peer-b/agents/agent-dup",
+        ] {
             wall.terminal_appeared(TerminalAppeared::adopted(tid, 80, 24));
         }
         wall.run("wall.group t3 t4");
@@ -4704,7 +4700,10 @@ mod tests {
         assert_eq!((mounted.cols, mounted.rows), (110, 34));
         assert_eq!(mounted.shell_title, "reconnected-own");
 
-        let fresh = wall.model().terminal(id_fresh).expect("fresh panel mounted");
+        let fresh = wall
+            .model()
+            .terminal(id_fresh)
+            .expect("fresh panel mounted");
         assert_eq!(
             fresh.role,
             Role::Own,
