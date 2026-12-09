@@ -2157,6 +2157,7 @@ fn two_flag_suspend_mixed_visibility_background_subscribe_and_reconnect() {
     let prim_listener = UnixListener::bind(&prim_sock).unwrap();
     let (restart_tx, restart_rx) = mpsc::channel::<()>();
     let (gen2_ready_tx, gen2_ready_rx) = mpsc::channel::<()>();
+    let (release_gen2_unsuspend_tx, release_gen2_unsuspend_rx) = mpsc::channel::<()>();
     let (resize_seen_tx, resize_seen_rx) = mpsc::channel::<(u16, u16)>();
     let (t1_hide_while_min_tx, t1_hide_while_min_rx) = mpsc::channel::<()>();
     let (t2_show_while_min_tx, t2_show_while_min_rx) = mpsc::channel::<()>();
@@ -2279,6 +2280,14 @@ fn two_flag_suspend_mixed_visibility_background_subscribe_and_reconnect() {
                             let prev_conn = conn_suspended;
                             conn_suspended = suspended;
                             if prev_conn && !conn_suspended {
+                                if conn_idx == 1 {
+                                    // Deterministic barrier so the test observes
+                                    // `is_awaiting_unsuspend_state() == true` and queues R6's
+                                    // deferred resize BEFORE the server delivers post-unsuspend
+                                    // `EVENT state` + `REPAINT`.
+                                    let _ = release_gen2_unsuspend_rx
+                                        .recv_timeout(Duration::from_secs(15));
+                                }
                                 phase_tag += 1;
                                 // Deliver post-unsuspend EVENT state + REPAINT BEFORE `ok` ONLY
                                 // for handles whose `handle_suspended == false`!
@@ -2648,13 +2657,15 @@ fn two_flag_suspend_mixed_visibility_background_subscribe_and_reconnect() {
     }));
 
     // Now restore the window! Also test R6: queue a resize on Own `t2` during
-    // `awaiting_unsuspend_state` and assert it IS dispatched once post-unsuspend state lands!
+    // `awaiting_unsuspend_state` (deterministically held by `release_gen2_unsuspend_tx`) and
+    // assert it IS dispatched once post-unsuspend state lands!
     sessions.set_window_suspended(false);
     assert!(sessions
         .session("t2")
         .unwrap()
         .is_awaiting_unsuspend_state());
     sessions.resize("t2", 104, 32);
+    release_gen2_unsuspend_tx.send(()).unwrap();
 
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sessions.pump();
@@ -3092,6 +3103,7 @@ fn b4_r1_r9_link_up_racing_in_flight_dial_bus_restart_and_case_folded_hosts() {
         let listener2 = UnixListener::bind(&stream_sock_bg).unwrap();
         listener2.set_nonblocking(true).unwrap();
         let kill_rx = Arc::new(Mutex::new(kill_with_too_many_rx));
+        let return_too_many = Arc::new(AtomicBool::new(false));
         let mut workers2 = Vec::new();
         while !stop_stream_bg.load(Ordering::Acquire) {
             match listener2.accept() {
@@ -3113,11 +3125,12 @@ fn b4_r1_r9_link_up_racing_in_flight_dial_bus_restart_and_case_folded_hosts() {
                             }));
                         }
                         "dial" => {
-                            let n = dial_count_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = dial_count_bg.fetch_add(1, Ordering::SeqCst);
                             let kill_rx = Arc::clone(&kill_rx);
+                            let return_too_many = Arc::clone(&return_too_many);
                             let stop_bg = Arc::clone(&stop_stream_bg);
                             workers2.push(thread::spawn(move || {
-                                if n >= 4 {
+                                if return_too_many.load(Ordering::Acquire) {
                                     // Redial during R1 test returns `too_many`!
                                     let _ = s.write_all(
                                         b"{\"ok\":false,\"code\":\"too_many\",\"message\":\"stream cap reached\"}\n",
@@ -3133,8 +3146,9 @@ fn b4_r1_r9_link_up_racing_in_flight_dial_bus_restart_and_case_folded_hosts() {
                                 let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
                                 while !stop_bg.load(Ordering::Acquire) {
                                     if kill_rx.lock().unwrap().try_recv().is_ok() {
-                                        // Force a drop -> termd-client's 1 redial hits `n >= 4`
-                                        // (`code: "too_many"`), testing R1!
+                                        // Force a drop -> termd-client's 1 redial hits
+                                        // `return_too_many` (`code: "too_many"`), testing R1!
+                                        return_too_many.store(true, Ordering::Release);
                                         break;
                                     }
                                     if let Some(f) = read_frame(&mut s, &mut dec) {

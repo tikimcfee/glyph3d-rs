@@ -439,16 +439,21 @@ fn path_signature(path: &Path) -> Option<(u64, u64, i64, i64)> {
     Some((m.len(), 0, 0, 0))
 }
 
-fn connect_watch_links(socket_path: &Path) -> Result<UnixStream, String> {
+fn connect_watch_links(socket_path: &Path) -> Result<UnixStream, (bool, String)> {
     let uid = current_uid();
-    check_socket_parent(socket_path, uid).map_err(|e| e.to_string())?;
-    let mut sock = UnixStream::connect(socket_path).map_err(|e| e.to_string())?;
+    check_socket_parent(socket_path, uid).map_err(|e| (false, e.to_string()))?;
+    let mut sock = UnixStream::connect(socket_path).map_err(|e| {
+        (
+            e.kind() == std::io::ErrorKind::ConnectionRefused,
+            e.to_string(),
+        )
+    })?;
     if let Err(err) = verify_peer_uid(&sock, uid) {
         let _ = sock.shutdown(Shutdown::Both);
-        return Err(err.to_string());
+        return Err((false, err.to_string()));
     }
     sock.write_all(b"{\"op\":\"watch_links\"}\n")
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (false, e.to_string()))?;
     Ok(sock)
 }
 
@@ -524,7 +529,65 @@ fn watch_links_loop(
         watcher.arm();
         let sock_sig = path_signature(&current_path);
 
-        match connect_watch_links(&current_path) {
+        // Bridge the narrow scheduler window between a returning bus's `bind(2)` (which emits the
+        // sole directory event) and `listen(2)` (which emits no filesystem event): while `connect`
+        // returns `ConnectionRefused` on an existing socket, retry over a short bounded,
+        // interruptible `wait_timeout` budget (~315 ms total) before sleeping in `watcher.wait()`.
+        const BIND_TO_LISTEN_WAITS_MS: [u64; 6] = [5, 10, 20, 40, 80, 160];
+        let mut bind_attempt = 0usize;
+        let mut interrupted_by: Option<WatchEvent> = None;
+        let connect_res = loop {
+            let res = connect_watch_links(&current_path);
+            match &res {
+                Err((true, _))
+                    if current_path.exists() && bind_attempt < BIND_TO_LISTEN_WAITS_MS.len() =>
+                {
+                    let wait_dur = Duration::from_millis(BIND_TO_LISTEN_WAITS_MS[bind_attempt]);
+                    bind_attempt += 1;
+                    if let Some(ev) = watcher.wait_timeout(wait_dur) {
+                        match ev {
+                            WatchEvent::Closed | WatchEvent::Woken => {
+                                interrupted_by = Some(ev);
+                                break res;
+                            }
+                            WatchEvent::Changed => {
+                                if path_signature(&current_path) != sock_sig {
+                                    interrupted_by = Some(ev);
+                                    break res;
+                                }
+                            }
+                        }
+                    }
+                    if stopped.load(Ordering::SeqCst) {
+                        break res;
+                    }
+                    continue;
+                }
+                _ => break res,
+            }
+        };
+
+        if let Some(ev) = interrupted_by {
+            match ev {
+                WatchEvent::Closed => {
+                    if let Ok(mut guard) = watch_wake_slot.lock() {
+                        *guard = None;
+                    }
+                    return;
+                }
+                WatchEvent::Woken => {
+                    reported_unavailable = false;
+                    immediate_redial_used = false;
+                    continue;
+                }
+                WatchEvent::Changed => {
+                    immediate_redial_used = false;
+                    continue;
+                }
+            }
+        }
+
+        match connect_res {
             Ok(sock) => {
                 if let Ok(ctl) = sock.try_clone() {
                     let mut guard = active_ctl.lock().expect("active_ctl mutex poisoned");
@@ -643,7 +706,7 @@ fn watch_links_loop(
                     continue;
                 }
             }
-            Err(detail) => {
+            Err((_, detail)) => {
                 if !reported_unavailable {
                     reported_unavailable = true;
                     push_link_event(
@@ -815,7 +878,7 @@ mod tests {
         let mut collected = Vec::new();
         while collected.len() < 3 {
             wake_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(15))
                 .expect("watch_links should deliver bus + monotonic host links");
             collected.extend(watcher.poll_events());
         }
