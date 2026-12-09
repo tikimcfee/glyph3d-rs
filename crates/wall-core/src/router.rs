@@ -423,7 +423,11 @@ pub fn redact_relay_secrets(text: &str) -> String {
     redact_bearer(&s)
 }
 
-pub(crate) fn tokenize_whitespace_line(line: &str) -> Result<Vec<String>, String> {
+/// Tokenize a command line on any Unicode whitespace (`char::is_whitespace`), supporting `"..."`
+/// quoting, empty quoted tokens (`""`), and `\\`, `\"`, `\n`, `\t` escapes.
+///
+/// Fails with `Err("unclosed quote")` if a `"` is left open at end of input.
+pub fn tokenize_whitespace_line(line: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quote = false;
@@ -964,9 +968,8 @@ impl<C> CommandRouter<C> {
     }
 }
 
-/// Quote a single verb token so [`CommandRouter::parse_line`] (and
-/// `tokenize_whitespace_line` / `wall-agents::verbs::split_verb_words`) reads
-/// it back as one argument.
+/// Quote a single verb token so [`CommandRouter::parse_line`] and
+/// [`tokenize_whitespace_line`] read it back as one argument.
 ///
 /// Plain tokens pass through bare. Empty strings and tokens containing any
 /// whitespace (`char::is_whitespace`, including CR and Unicode whitespace),
@@ -1001,6 +1004,320 @@ pub fn format_verb_line<S: AsRef<str>>(argv: &[S]) -> String {
         .map(|part| quote_verb_token(part.as_ref()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Parse a single token from `input` using `tokenize_whitespace_line` quoting/escaping rules,
+/// returning `(word, untouched_remainder)` starting at the separating whitespace (or end of
+/// `input`), `Ok(None)` if `input` is all whitespace, or `Err("unclosed quote")` if that token
+/// has an unclosed `"`.
+pub fn split_first_verb_word(input: &str) -> Result<Option<(String, &str)>, String> {
+    let mut i = 0usize;
+    while i < input.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    if i >= input.len() {
+        return Ok(None);
+    }
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut saw_quote = false;
+    let mut escaped = false;
+    while i < input.len() {
+        let c = input[i..].chars().next().unwrap();
+        if escaped {
+            match c {
+                'n' => cur.push('\n'),
+                't' => cur.push('\t'),
+                other => cur.push(other),
+            }
+            escaped = false;
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '"' {
+            in_quote = !in_quote;
+            saw_quote = true;
+            i += c.len_utf8();
+            continue;
+        }
+        if c.is_whitespace() && !in_quote {
+            break;
+        }
+        cur.push(c);
+        i += c.len_utf8();
+    }
+    if in_quote {
+        return Err("unclosed quote".to_string());
+    }
+    if !cur.is_empty() || saw_quote {
+        Ok(Some((cur, &input[i..])))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Error returned by [`split_before_double_dash`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SplitDoubleDashError {
+    MissingDelimiter,
+    UnclosedQuote,
+}
+
+/// Split `after_verb` into `(prefix_words_before_dd, verbatim_tail_after_dd)` at the first
+/// unquoted `--` token. Everything after `--` (minus the single separating whitespace character)
+/// is returned untouched without quote stripping, backslash unescaping, or whitespace collapsing.
+pub fn split_before_double_dash(
+    after_verb: &str,
+) -> Result<(Vec<String>, &str), SplitDoubleDashError> {
+    let mut words = Vec::new();
+    let bytes = after_verb.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = after_verb[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        if after_verb[i..].starts_with("--") {
+            let after_dd = i + 2;
+            if after_dd == after_verb.len() {
+                return Ok((words, ""));
+            }
+            if let Some(next_ch) = after_verb[after_dd..].chars().next() {
+                if next_ch.is_whitespace() {
+                    return Ok((words, &after_verb[after_dd + next_ch.len_utf8()..]));
+                }
+            }
+        }
+        let mut cur = String::new();
+        let mut in_quote = false;
+        let mut saw_quote = false;
+        let mut escaped = false;
+        while i < after_verb.len() {
+            let c = after_verb[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            if escaped {
+                match c {
+                    'n' => cur.push('\n'),
+                    't' => cur.push('\t'),
+                    other => cur.push(other),
+                }
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == '"' {
+                in_quote = !in_quote;
+                saw_quote = true;
+                continue;
+            }
+            if c.is_whitespace() && !in_quote {
+                break;
+            }
+            cur.push(c);
+        }
+        if in_quote {
+            return Err(SplitDoubleDashError::UnclosedQuote);
+        }
+        if !cur.is_empty() || saw_quote {
+            words.push(cur);
+        }
+    }
+    Err(SplitDoubleDashError::MissingDelimiter)
+}
+
+/// Parse `<id> [--] <raw tail>` from the raw slice after `wall.friction.resolve`.
+///
+/// Only `<id>` (and an optional `--` delimiter token immediately after it) is parsed with quote
+/// rules; everything after `<id>` (or after `--`) is returned untouched so literal quotes,
+/// backslashes, and spacing in the note survive verbatim.
+pub fn split_friction_resolve_raw(
+    after_verb: &str,
+) -> Result<Option<(String, bool, &str)>, String> {
+    let Some((id, after_id)) = split_first_verb_word(after_verb)? else {
+        return Ok(None);
+    };
+    let trimmed_rest = after_id.trim_start();
+    if let Some(after_dd) = trimmed_rest.strip_prefix("--") {
+        if after_dd.is_empty() {
+            return Ok(Some((id, true, "")));
+        }
+        if let Some(next_ch) = after_dd.chars().next() {
+            if next_ch.is_whitespace() {
+                return Ok(Some((id, true, &after_dd[next_ch.len_utf8()..])));
+            }
+        }
+    }
+    let rest_after_sep = after_id
+        .chars()
+        .next()
+        .filter(|c| c.is_whitespace())
+        .map_or(after_id, |c| &after_id[c.len_utf8()..]);
+    Ok(Some((id, false, rest_after_sep)))
+}
+
+fn match_verbatim_note_head<S: AsRef<str>>(words: &[S]) -> Option<(&'static str, usize)> {
+    match words.first()?.as_ref() {
+        "wall.decision.answer" => Some(("wall.decision.answer", 1)),
+        "wall.friction.resolve" => Some(("wall.friction.resolve", 1)),
+        "wall" => match (
+            words.get(1).map(AsRef::as_ref),
+            words.get(2).map(AsRef::as_ref),
+        ) {
+            (Some("decision"), Some("answer")) => Some(("wall.decision.answer", 3)),
+            (Some("friction"), Some("resolve")) => Some(("wall.friction.resolve", 3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Tokenize a typed palette `wall.*` / `wall ...` command line, allowing literal lone quotes
+/// inside the verbatim tail of `wall.decision.answer <id> [--option <key>] -- <text...>` and
+/// `wall.friction.resolve <id> [--] <note...>` when the verb head and `<id>` (and prefix tokens
+/// before `--`) are well formed.
+pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String> {
+    let mut head_words = Vec::with_capacity(3);
+    let mut rest = line;
+    let mut after_head = [""; 3];
+    for slot in &mut after_head {
+        match split_first_verb_word(rest) {
+            Ok(Some((w, next_rest))) => {
+                head_words.push(w);
+                *slot = next_rest;
+                rest = next_rest;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    if let Some((canonical, head_len)) = match_verbatim_note_head(&head_words) {
+        let after_verb = after_head[head_len - 1];
+        if canonical == "wall.decision.answer" {
+            match split_before_double_dash(after_verb) {
+                Ok((pre, tail))
+                    if pre
+                        .first()
+                        .is_some_and(|id| !id.is_empty() && !id.starts_with('-')) =>
+                {
+                    let mut words = head_words[..head_len].to_vec();
+                    words.extend(pre);
+                    words.push("--".to_string());
+                    words.push(tail.to_string());
+                    return Ok(words);
+                }
+                Err(SplitDoubleDashError::UnclosedQuote) => {
+                    return Err("unclosed quote".to_string());
+                }
+                Ok(_) | Err(SplitDoubleDashError::MissingDelimiter) => {}
+            }
+        } else if canonical == "wall.friction.resolve" {
+            match split_friction_resolve_raw(after_verb) {
+                Ok(Some((id, had_dd, tail))) if !id.is_empty() && !id.starts_with('-') => {
+                    let mut words = head_words[..head_len].to_vec();
+                    words.push(id);
+                    if had_dd {
+                        words.push("--".to_string());
+                    }
+                    if !tail.is_empty() {
+                        words.push(tail.to_string());
+                    }
+                    return Ok(words);
+                }
+                Err(err) => return Err(err),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    tokenize_whitespace_line(line)
+}
+
+/// Format a palette `PaletteEffect::Run` argv into a command line while keeping the verbatim prose
+/// tail of `wall.decision.answer` (after `--`) and `wall.friction.resolve` (after `<id>` or
+/// `<id> --`) raw instead of wrapping/escaping it with [`quote_verb_token`].
+///
+/// Prefix tokens equal to `"--"` before the `wall.decision.answer` delimiter are quoted as `"--"`
+/// so downstream [`split_before_double_dash`] does not split early. Multi-line verbatim tails
+/// (`\n` or `\r`) are encoded via [`encode_call_invocation`] so downstream decoders receive the
+/// exact multi-line argument verbatim.
+pub fn format_palette_verb_line<S: AsRef<str>>(argv: &[S]) -> String {
+    let encode_owned = |argv: &[S]| {
+        let owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_string()).collect();
+        encode_call_invocation(&owned)
+    };
+    if let Some((canonical, head_len)) = match_verbatim_note_head(argv) {
+        if canonical == "wall.decision.answer"
+            && argv.len() >= head_len + 3
+            && argv[argv.len() - 2].as_ref() == "--"
+        {
+            let tail = argv[argv.len() - 1].as_ref();
+            if tail.contains(['\n', '\r']) {
+                return encode_owned(argv);
+            }
+            let mut prefix_tokens = Vec::with_capacity(argv.len() - 1);
+            for part in &argv[..head_len] {
+                prefix_tokens.push(quote_verb_token(part.as_ref()));
+            }
+            for part in &argv[head_len..argv.len() - 2] {
+                let s = part.as_ref();
+                if s == "--" {
+                    prefix_tokens.push("\"--\"".to_string());
+                } else {
+                    prefix_tokens.push(quote_verb_token(s));
+                }
+            }
+            prefix_tokens.push("--".to_string());
+            let prefix = prefix_tokens.join(" ");
+            return if tail.is_empty() {
+                prefix
+            } else {
+                format!("{prefix} {tail}")
+            };
+        } else if canonical == "wall.friction.resolve"
+            && argv
+                .get(head_len)
+                .is_some_and(|id| !id.as_ref().is_empty() && !id.as_ref().starts_with('-'))
+        {
+            if argv.len() == head_len + 3 && argv[head_len + 1].as_ref() == "--" {
+                let tail = argv[head_len + 2].as_ref();
+                if tail.contains(['\n', '\r']) {
+                    return encode_owned(argv);
+                }
+                let prefix = format_verb_line(&argv[..=head_len + 1]);
+                return if tail.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} {tail}")
+                };
+            } else if argv.len() == head_len + 2 && argv[head_len + 1].as_ref() != "--" {
+                let tail = argv[head_len + 1].as_ref();
+                if tail.contains(['\n', '\r']) {
+                    return encode_owned(argv);
+                }
+                let prefix = format_verb_line(&argv[..=head_len]);
+                return if tail.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} {tail}")
+                };
+            }
+        }
+    }
+    format_verb_line(argv)
 }
 
 impl<C> CommandRouter<C> {
@@ -2037,5 +2354,95 @@ mod tests {
         let empty_argv = router.execute([""]);
         assert_eq!(empty_argv.text, "ERR: empty command");
         assert_eq!(router.context, 0);
+    }
+
+    #[test]
+    fn palette_verbatim_verbs_handle_first_word_quote_double_dash_prefix_and_multiline() {
+        // Bug #1: dotted `wall.friction.resolve <id> <note>` whose FIRST note word contains a
+        // lone quote must not fail during 3-word head peeling.
+        for (line, expected) in [
+            (
+                "wall.friction.resolve 14 5\" pipe",
+                &["wall.friction.resolve", "14", "5\" pipe"][..],
+            ),
+            (
+                "wall.friction.resolve 14 \"pipe",
+                &["wall.friction.resolve", "14", "\"pipe"][..],
+            ),
+            (
+                "wall.friction.resolve 14 foo\"",
+                &["wall.friction.resolve", "14", "foo\""][..],
+            ),
+            (
+                "\"wall.friction.resolve\" 14 5\" pipe",
+                &["wall.friction.resolve", "14", "5\" pipe"][..],
+            ),
+        ] {
+            let parsed = parse_palette_verb_line(line)
+                .unwrap_or_else(|e| panic!("expected Ok for `{line}`, got Err({e})"));
+            let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(parsed, exp, "parse_palette_verb_line({line:?})");
+            assert_eq!(
+                format_palette_verb_line(&parsed),
+                format!("{} {} {}", expected[0], expected[1], expected[2])
+            );
+        }
+
+        // Bug #2: a literal `"--"` token before the `wall.decision.answer` `--` delimiter must be
+        // re-quoted as `"--"` so downstream `split_before_double_dash` does not split early.
+        let line = "wall.decision.answer d1 --option \"--\" -- use 5\" pipe";
+        let parsed = parse_palette_verb_line(line).expect("quoted `--` option value must parse");
+        assert_eq!(
+            parsed,
+            vec![
+                "wall.decision.answer",
+                "d1",
+                "--option",
+                "--",
+                "--",
+                "use 5\" pipe",
+            ]
+        );
+        let formatted = format_palette_verb_line(&parsed);
+        assert_eq!(formatted, line);
+        let after_verb = formatted
+            .strip_prefix("wall.decision.answer")
+            .expect("verb prefix");
+        assert_eq!(
+            split_before_double_dash(after_verb).unwrap(),
+            (
+                vec!["d1".to_string(), "--option".to_string(), "--".to_string()],
+                "use 5\" pipe"
+            )
+        );
+
+        // Empty tail after `--` with a literal `"--"` prefix token must not masquerade as tail `"--"`.
+        let empty_tail_line = "wall.decision.answer d1 \"--\" --";
+        let empty_parsed = parse_palette_verb_line(empty_tail_line).expect("empty tail parses");
+        assert_eq!(format_palette_verb_line(&empty_parsed), empty_tail_line);
+
+        // Risk #3: multi-line verbatim tails encode via `call <base64>` instead of `format_verb_line`
+        // escaping (`"line1\\nline2"`), so downstream `DecodedVerb::Argv` preserves exact newlines.
+        for argv in [
+            vec!["wall.decision.answer", "d1", "--", "line1\nline2"],
+            vec![
+                "wall.decision.answer",
+                "d1",
+                "--option",
+                "--",
+                "--",
+                "line1\r\nline2",
+            ],
+            vec!["wall.friction.resolve", "14", "--", "line1\nline2"],
+            vec!["wall.friction.resolve", "14", "line1\nline2"],
+        ] {
+            let encoded = format_palette_verb_line(&argv);
+            let b64 = encoded
+                .strip_prefix("call ")
+                .unwrap_or_else(|| panic!("expected `call <b64>` for {argv:?}, got `{encoded}`"));
+            let decoded = decode_call_invocation(b64).expect("valid call payload");
+            let exp: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(decoded, exp);
+        }
     }
 }

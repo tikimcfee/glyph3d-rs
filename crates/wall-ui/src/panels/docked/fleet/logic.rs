@@ -122,7 +122,7 @@ pub(super) fn folds_of<'a>(
         .collect()
 }
 
-/// Quote a single argument for fleet verb lines (`wall_agents::verbs::split_verb_words`) and
+/// Quote a single argument for fleet verb lines (`wall_core::router::tokenize_whitespace_line`) and
 /// human-readable CLI previews (`decisions.rs`); keeps its own contract (distinct from
 /// `wall_core::router::quote_verb_token`) because it lossily flattens `\n`/`\r` to spaces and
 /// quotes single quotes for single-line preview display.

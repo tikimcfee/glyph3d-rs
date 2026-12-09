@@ -128,7 +128,11 @@
 # + zero-idle-wakeup `ShaderWatcher` test in `wall-render`.
 # 1761 -> 1762 (2026-12-08): `SessionStats::published_bytes` publish-ordering test in
 # `term-session::session` (friction #123).
-test_floor = 1762
+# 1761 -> 1768 (2026-12-08): palette verbatim lone-quote verbs (including first-word quotes,
+# literal `--` prefix re-quoting, and multi-line `call` fallback), `wall ` default runnable
+# match, arrow-key error clearing, and untrimmed `decode_verb_line` raw line (+7 tests).
+# 1768 -> 1769 (2026-12-08): merge of both: t100's +7 on top of f123's 1762.
+test_floor = 1769
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"

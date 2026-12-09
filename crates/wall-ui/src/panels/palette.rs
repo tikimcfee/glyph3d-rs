@@ -23,6 +23,7 @@ use wall_core::dock::{DockSide, PanelSize, PALETTE_LIMITS};
 use super::resize::{self, ResizeSpec, ResizeState};
 use super::text::elide_galley;
 use super::{format_verb_line, keycaps_for_fonts, parse_hex_color, safe_viewport_rect};
+use wall_core::router::format_palette_verb_line;
 
 const INPUT_ID_SALT: &str = "wall_palette_query_input";
 const SCRIM_ID_SALT: &str = "wall_palette_scrim";
@@ -196,7 +197,7 @@ fn classify_person_destructive(cmd: &[String]) -> Option<DestructiveRoute> {
             title: "Resolve friction item?".to_string(),
             body: format!(
                 "Runs `{}` (also resolves any linked cross-host friction entries).",
-                format_verb_line(cmd)
+                format_palette_verb_line(cmd)
             ),
         }),
         "wall.agent.cleanup" => Some(DestructiveRoute::Confirm {
@@ -230,12 +231,12 @@ fn dispatch_effect(state: &mut PaletteState, effect: PaletteEffect, out: &mut Ve
                     state.pending_confirm = Some(PaletteConfirm {
                         title,
                         body,
-                        cmd_line: format_verb_line(&cmd),
+                        cmd_line: format_palette_verb_line(&cmd),
                         close,
                     });
                 }
                 None => {
-                    out.push(format_verb_line(&cmd));
+                    out.push(format_palette_verb_line(&cmd));
                     if close {
                         state.close();
                     }
@@ -482,6 +483,9 @@ pub fn show(
                     state.pending_confirm = None;
                     state.error = None;
                     state.palette.set_query(query_buf);
+                }
+                if state.palette.mode == PaletteMode::Find && (down_steps > 0 || up_steps > 0) {
+                    state.error = None;
                 }
 
                 // Bottom border under input (`1px solid #2a303c`).
@@ -1214,6 +1218,155 @@ mod tests {
         assert!(state.open);
         assert!(state.palette.query.is_empty());
         assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn palette_ui_arrow_navigation_clears_inline_error_banner() {
+        let ctx = egui::Context::default();
+        let mut snap = sample_snapshot();
+        snap.terminals[0].preview = "wall.config focusForBot \"bot\"".to_string();
+        let input = PaletteInput::from(snap);
+        let vp = egui::vec2(1000.0, 700.0);
+
+        let mut state = PaletteState::default();
+        state.open_find();
+        state.palette.set_query("wall.config focusForBot \"");
+        let mut out = Vec::new();
+
+        let err_text_count = |full: &egui::FullOutput| {
+            crate::test_support::collect_shape_texts(&full.shapes)
+                .iter()
+                .filter(|t| t.as_str() == "unclosed quote")
+                .count()
+        };
+
+        // Enter on row 0 (dim error row) sets the inline error banner.
+        let _ = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert_eq!(state.error.as_deref(), Some("unclosed quote"));
+        assert_eq!(state.palette.selected, 0);
+
+        // Next paint while the error is active paints both the dimmed row detail and the banner.
+        let banner_frame = crate::ui::headless_pass(&ctx, raw_with_events(vp, vec![]), |ui| {
+            show(ui.ctx(), &mut state, &input, &mut out)
+        });
+        assert_eq!(
+            err_text_count(&banner_frame),
+            2,
+            "error banner should paint alongside the dimmed error row before navigation"
+        );
+
+        // ArrowDown navigates to row 1 and clears the inline error banner BEFORE paint on the
+        // same frame (only the dimmed row detail remains painted, not the banner).
+        let down_frame = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::ArrowDown)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert_eq!(state.error, None);
+        assert_eq!(state.palette.selected, 1);
+        assert_eq!(
+            err_text_count(&down_frame),
+            1,
+            "ArrowDown must clear the inline error banner before painting that frame"
+        );
+
+        // Navigate back to row 0, trigger the error again, and confirm ArrowUp also clears it
+        // before paint on the same frame.
+        let _ = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::ArrowUp)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert_eq!(state.palette.selected, 0);
+        let _ = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert_eq!(state.error.as_deref(), Some("unclosed quote"));
+        let banner_again = crate::ui::headless_pass(&ctx, raw_with_events(vp, vec![]), |ui| {
+            show(ui.ctx(), &mut state, &input, &mut out)
+        });
+        assert_eq!(err_text_count(&banner_again), 2);
+        let up_frame = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::ArrowUp)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert_eq!(state.error, None);
+        assert_eq!(
+            err_text_count(&up_frame),
+            1,
+            "ArrowUp must clear the inline error banner before painting that frame"
+        );
+    }
+
+    #[test]
+    fn palette_ui_runs_verbatim_note_verbs_with_lone_quotes_verbatim() {
+        let ctx = egui::Context::default();
+        let input = sample_input();
+        let vp = egui::vec2(1000.0, 700.0);
+
+        // 1. `wall.decision.answer` with a lone quote emits verbatim (no extra quoting/escaping).
+        let mut state = PaletteState::default();
+        state.open_find();
+        state
+            .palette
+            .set_query("wall.decision.answer d1 -- use 5\" pipe");
+        let mut out = Vec::new();
+        let _ = crate::ui::headless_pass(
+            &ctx,
+            raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+            |ui| show(ui.ctx(), &mut state, &input, &mut out),
+        );
+        assert_eq!(state.error, None);
+        assert!(!state.open);
+        assert_eq!(out, vec!["wall.decision.answer d1 -- use 5\" pipe"]);
+
+        // 2. `wall.friction.resolve` (both bare and `--` forms) with a lone quote confirms and
+        //    emits the exact verbatim line without corrupting the lone quote.
+        let enter_release = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for line in [
+            "wall.friction.resolve 14 fixed the 5\" pipe",
+            "wall.friction.resolve 14 5\" pipe",
+            "wall.friction.resolve 14 \"pipe",
+            "wall.friction.resolve 14 -- fixed the 5\" pipe",
+        ] {
+            let mut state = PaletteState::default();
+            state.open_find();
+            state.palette.set_query(line);
+            let mut out = Vec::new();
+            let _ = crate::ui::headless_pass(
+                &ctx,
+                raw_with_events(vp, vec![key_press(egui::Key::Enter)]),
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            assert_eq!(state.error, None);
+            assert!(out.is_empty());
+            let confirm = state
+                .pending_confirm
+                .as_ref()
+                .expect("wall.friction.resolve should arm confirm banner");
+            assert_eq!(confirm.cmd_line, line);
+
+            let _ = crate::ui::headless_pass(
+                &ctx,
+                raw_with_events(vp, vec![enter_release.clone(), key_press(egui::Key::Enter)]),
+                |ui| show(ui.ctx(), &mut state, &input, &mut out),
+            );
+            assert_eq!(out, vec![line]);
+            assert!(!state.open);
+        }
     }
 
     /// t96 cut 2 review: a palette row cut to its line shows its label whole on hover; a row
