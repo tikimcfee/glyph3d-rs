@@ -1314,9 +1314,14 @@ impl WallAgents {
             .any(|id| self.views.is_open(&host, id))
     }
 
+    /// Whether the wall shows a terminal the fleet feed speaks for (its title bar carries the
+    /// agent's status): an agent's terminal by id (one rule, `names::agent_of_terminal_id`,
+    /// local or another host's), one attached to an agent, or a local `agent` process. Without
+    /// one, and with no fleet view open, the feed idles: on a busy hub, staying subscribed costs
+    /// the wall about 6 wake-ups a second for data nothing shows (measured 2026-12-09).
     fn any_agent_terminal(&self, wall: &Wall) -> bool {
         for id in wall.model().order() {
-            if id.starts_with("gx-") || id.starts_with("agent-") {
+            if wall_core::names::agent_of_terminal_id(id).is_some() {
                 return true;
             }
             if wall.store().attached(id).is_some() {

@@ -83,6 +83,32 @@ fn a_bus_that_goes_down_marks_the_list_stale_until_it_is_back() {
     assert!(!rig.wall.run("wall.bus").text.contains("last seen"));
 }
 
+/// A wall whose only agent terminals are another host's (`HOST/agents/agent-NAME`) follows the
+/// fleet with nothing open, as one with a local agent terminal does: their title bars show the
+/// agents' status. A plain terminal alone leaves the feed idle.
+#[test]
+fn agent_terminals_of_any_host_keep_the_feed_on() {
+    for id in ["peer-b/agents/agent-x", "agents/agent-y", "gx-z"] {
+        let view = view_of(
+            "laptop-2",
+            vec![host_view("laptop-2", vec![agent_row("helper", "idle")])],
+        );
+        let mut rig = Rig::new("laptop-2", view, HostFilter::All);
+        rig.wait_up();
+        rig.wall
+            .terminal_appeared(TerminalAppeared::new("t9", 80, 24).with_title("zsh"));
+        let _ = rig.wall.drain_effects();
+        rig.wait_idle();
+        assert_eq!(rig.bus.subscriber_count(), 0, "a plain terminal: idle");
+        rig.wall
+            .terminal_appeared(TerminalAppeared::new(id, 80, 24).with_title("claude"));
+        let _ = rig.wall.drain_effects();
+        rig.pump();
+        rig.bus.wait_subscribers(1);
+        rig.pump_until(&format!("the fleet for {id}"), |r| !r.agents.is_idle());
+    }
+}
+
 /// Nothing showing the fleet: no request, no subscription. Something showing it: one
 /// subscription and a read. Closing it again: unsubscribed (`events_unsubscribe`, the
 /// connection kept) and idle; opening it again subscribes and reads again.
