@@ -1,15 +1,22 @@
-//! Projecting `agent-manager-core`'s model and views onto the wall: the bus snapshot,
-//! agent offers, the Fleet panel's data, tasks, decisions and work.
+//! Projecting the bus's canonical fleet view (`agent_wire::ManageView`, held by
+//! `agent-manager-core`'s model) straight onto the wall: the bus snapshot, Agent View sessions,
+//! agent offers, the Fleet panel's data, tasks, decisions and work. Every fact is the bus's;
+//! this only reshapes it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use agent_feed::{
-    human_age, human_bytes, human_tokens, local_host_of, manager_agent_offers,
-    manager_cleanup_confirm, manager_data, manager_history, manager_task_offers, manager_usage,
-    task_cancel_confirm, DecisionDetail, DecisionRow, FleetAgent, FleetSnapshot, Local,
-    ManagerOffer, SessionInfo, Slice, TaskDetail, TaskRow, Utc, View,
+use agent_manager_core::commands::{
+    agent_offers as manager_agent_offers, cleanup_confirm as manager_cleanup_confirm,
+    task_cancel_confirm, task_offers as manager_task_offers, Offer as ManagerOffer,
 };
-use wall_core::agent_view::AgentSession;
+use agent_manager_core::{
+    data as manager_data, history as manager_history, human_age, human_bytes, human_tokens,
+    usage as manager_usage, AgentRow, DecisionDetail, DecisionRow, SessionRow, Slice, TaskDetail,
+    TaskRow, View,
+};
+use chrono::{DateTime, Local, Utc};
+use wall_core::agent_view::{AgentSession, ParentSessionMeta, WorkgroupMeta};
+use wall_core::agent_views::AgentStreamFrame;
 use wall_core::bus::{AgentRecord, AgentsSnapshot, BusHostStatus, HostUnreachable};
 use wall_core::config::AgentSide;
 use wall_core::fleet::{
@@ -20,6 +27,8 @@ use wall_core::fleet::{
 };
 use wall_core::sidebar::BusStale;
 
+use crate::hosts::HostFilter;
+
 pub(super) fn agent_side_str(side: AgentSide) -> &'static str {
     match side {
         AgentSide::Right => "right",
@@ -29,43 +38,224 @@ pub(super) fn agent_side_str(side: AgentSide) -> &'static str {
     }
 }
 
-fn fleet_agent_to_bus(
-    a: &FleetAgent,
-    offers_map: &HashMap<(String, String), AgentOffers>,
+fn opt(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn rfc3339_ms(s: &str) -> Option<u64> {
+    let t = DateTime::parse_from_rfc3339(s).ok()?;
+    u64::try_from(t.timestamp_millis()).ok()
+}
+
+/// The bus's name for this machine in `view` (`View::host`, else its local host row).
+pub(crate) fn local_host_of(view: &View) -> &str {
+    if !view.host.is_empty() {
+        return view.host.as_str();
+    }
+    view.hosts
+        .get(agent_manager_core::local_index(view))
+        .map_or("", |h| h.host.as_str())
+}
+
+fn agent_record(
+    a: &AgentRow,
+    host: &str,
+    data_dir: &str,
+    reachable: bool,
+    host_error: &str,
+    offers: Option<AgentOffers>,
 ) -> AgentRecord {
-    let offers = offers_map
-        .get(&(a.host.clone().unwrap_or_default(), a.name.clone()))
-        .cloned();
     AgentRecord {
         name: a.name.clone(),
-        host: a.host.clone(),
+        host: opt(host),
         parent: a.parent.clone(),
         backend: a.backend.clone(),
-        model: a.model.clone(),
+        model: opt(&a.model),
         session: a.session.clone(),
-        namespace: a.namespace.clone(),
-        data_dir: a.data_dir.clone(),
-        cwd: a.cwd.clone(),
+        namespace: opt(&a.namespace),
+        data_dir: data_dir.to_string(),
+        cwd: opt(&a.cwd),
         created_at: a.created_at.clone(),
         ended_at: a.ended_at.clone(),
         live: a.live,
         attached: a.attached,
-        status: a.status.clone(),
-        end_reason: a.end_reason.clone(),
-        event: a.event.clone(),
-        detail: a.detail.clone(),
-        tool: a.tool.clone(),
-        tool_input: a.tool_input.clone(),
-        status_at: a.status_at.clone(),
-        session_id: a.session_id.clone(),
-        transcript: a.transcript.clone(),
-        harness: a.harness.clone(),
-        transcript_size: a.transcript_size,
-        transcript_mtime: a.transcript_mtime,
-        host_reachable: a.host_reachable,
-        host_error: a.host_error.clone(),
+        status: opt(&a.status),
+        end_reason: opt(&a.end_reason),
+        event: opt(&a.event),
+        detail: opt(&a.detail),
+        tool: opt(&a.tool),
+        tool_input: opt(&a.tool_input),
+        // When the status was reported, else since when the agent has been in it.
+        status_at: opt(&a.status_at).or_else(|| opt(&a.since)),
+        session_id: opt(&a.session_id),
+        transcript: opt(&a.transcript),
+        harness: opt(&a.harness),
+        transcript_size: u64::try_from(a.transcript_size).ok().filter(|&n| n > 0),
+        transcript_mtime: rfc3339_ms(&a.transcript_mtime),
+        host_reachable: reachable,
+        host_error: (!reachable).then(|| opt(host_error)).flatten(),
         offers,
     }
+}
+
+/// Project the bus's view onto the wall's [`AgentsSnapshot`] for the hosts `filter` keeps:
+/// agents oldest first (then by name and host), with their offers. `gen` and `work` are the
+/// caller's.
+pub(crate) fn view_to_bus_snapshot(
+    view: &View,
+    filter: &HostFilter,
+    offers: &HashMap<(String, String), AgentOffers>,
+) -> AgentsSnapshot {
+    let local_host = local_host_of(view);
+    let mut agents = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut hosts = Vec::new();
+    let mut unreachable_hosts = Vec::new();
+    for hv in &view.hosts {
+        if !filter.includes(&hv.host, local_host) {
+            continue;
+        }
+        if !hv.host.is_empty() {
+            hosts.push(BusHostStatus {
+                host: hv.host.clone(),
+                reachable: hv.reachable,
+                error: opt(&hv.error),
+            });
+        }
+        if !hv.reachable {
+            unreachable_hosts.push(HostUnreachable {
+                host: hv.host.clone(),
+                error: opt(&hv.error),
+            });
+        }
+        if !hv.data.dir.is_empty() && !dirs.contains(&hv.data.dir) {
+            dirs.push(hv.data.dir.clone());
+        }
+        for a in hv.agents.iter().filter(|a| !a.name.is_empty()) {
+            let key = (hv.host.clone(), a.name.clone());
+            agents.push(agent_record(
+                a,
+                &hv.host,
+                &hv.data.dir,
+                hv.reachable,
+                &hv.error,
+                offers.get(&key).cloned(),
+            ));
+        }
+    }
+    let created = |a: &AgentRecord| {
+        DateTime::parse_from_rfc3339(&a.created_at)
+            .map(|t| t.timestamp_nanos_opt().unwrap_or(i64::MAX))
+            .unwrap_or(i64::MIN)
+    };
+    agents.sort_by(|x, y| {
+        created(x)
+            .cmp(&created(y))
+            .then_with(|| x.name.cmp(&y.name))
+            .then_with(|| x.host.cmp(&y.host))
+    });
+    dirs.sort();
+    hosts.sort_by(|a, b| a.host.cmp(&b.host));
+    unreachable_hosts.sort_by(|a, b| a.host.cmp(&b.host));
+    AgentsSnapshot {
+        gen: 0,
+        host: opt(local_host),
+        dirs,
+        agents,
+        hosts,
+        unreachable_hosts,
+        work: FleetWork::default(),
+    }
+}
+
+fn session_row_to_agent_session(row: &SessionRow, host: &str) -> AgentSession {
+    AgentSession {
+        session_id: row.session_id.clone(),
+        harness: row.harness.clone(),
+        path: row.path.clone(),
+        size: u64::try_from(row.size).unwrap_or(0),
+        mtime: row.mtime.clone(),
+        cwd: opt(&row.cwd),
+        project: opt(&row.project),
+        title: opt(&row.title),
+        agent_name: None,
+        model: opt(&row.model),
+        workgroup: (!row.agent.is_empty()).then(|| WorkgroupMeta {
+            name: row.agent.clone(),
+            parent: None,
+            store: None,
+            host: opt(host),
+        }),
+        status: row.status.clone(),
+        end_reason: opt(&row.end_reason),
+        status_at: None,
+        parent_session: (!row.parent_session.is_empty()).then(|| ParentSessionMeta {
+            session_id: row.parent_session.clone(),
+            tool_id: None,
+        }),
+        continued_in: None,
+    }
+}
+
+fn opt_time(t: &agent_wire::Time) -> Option<String> {
+    opt(&t.format_or_empty())
+}
+
+/// A transcript's session metadata as the bus serves it (path-free, scrubbed) as an Agent
+/// View session.
+pub(crate) fn transcript_session(s: &agent_wire::TranscriptSession) -> AgentSession {
+    AgentSession {
+        session_id: s.session_id.clone(),
+        harness: s.harness.clone(),
+        path: String::new(),
+        size: u64::try_from(s.size).unwrap_or(0),
+        mtime: s.mtime.format_or_empty(),
+        cwd: None,
+        project: opt(&s.project),
+        title: opt(&s.title),
+        agent_name: opt(&s.agent_name),
+        model: opt(&s.model),
+        workgroup: None,
+        status: s.status.clone(),
+        end_reason: opt(&s.end_reason),
+        status_at: opt_time(&s.status_at),
+        parent_session: s.parent_session.as_ref().map(|p| ParentSessionMeta {
+            session_id: p.session_id.clone(),
+            tool_id: opt(&p.tool_id),
+        }),
+        continued_in: opt(&s.continued_in),
+    }
+}
+
+/// The bus's transcript events as Agent View frames; an event the view can't read is logged and
+/// skipped (one bad event must not blank a page).
+pub(crate) fn event_frames<'a>(
+    events: impl IntoIterator<Item = &'a serde_json::Value>,
+    ctx: &str,
+) -> Vec<AgentStreamFrame> {
+    events
+        .into_iter()
+        .filter_map(|e| match AgentStreamFrame::from_event_value(e, ctx) {
+            Ok(f) => Some(f),
+            Err(err) => {
+                log::warn!("{err}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// This host's tracked sessions in `view` as Agent View sessions, in the bus's order.
+pub(crate) fn local_sessions(view: &View) -> Vec<AgentSession> {
+    let Some(local) = view.hosts.get(agent_manager_core::local_index(view)) else {
+        return Vec::new();
+    };
+    local
+        .sessions
+        .iter()
+        .filter(|s| !s.untracked)
+        .map(|s| session_row_to_agent_session(s, &local.host))
+        .collect()
 }
 
 fn offer_to_state(offer: &ManagerOffer) -> OfferState {
@@ -528,41 +718,6 @@ pub(crate) fn view_to_fleet_work(view: &View, known: bool, stale: bool) -> Fleet
     }
 }
 
-pub(super) fn fleet_snapshot_to_bus(
-    snap: &FleetSnapshot,
-    offers: &HashMap<(String, String), AgentOffers>,
-    work: FleetWork,
-) -> AgentsSnapshot {
-    AgentsSnapshot {
-        gen: snap.gen,
-        host: snap.host.clone(),
-        dirs: snap.dirs.clone(),
-        agents: snap
-            .agents
-            .iter()
-            .map(|a| fleet_agent_to_bus(a, offers))
-            .collect(),
-        hosts: snap
-            .hosts
-            .iter()
-            .map(|h| BusHostStatus {
-                host: h.host.clone(),
-                reachable: h.reachable,
-                error: h.error.clone(),
-            })
-            .collect(),
-        unreachable_hosts: snap
-            .unreachable_hosts
-            .iter()
-            .map(|u| HostUnreachable {
-                host: u.host.clone(),
-                error: u.error.clone(),
-            })
-            .collect(),
-        work,
-    }
-}
-
 /// The outage mark for a fleet last known current at `at`.
 pub(super) fn bus_stale_at(at: std::time::SystemTime) -> BusStale {
     let since_ms = at
@@ -633,10 +788,4 @@ pub(crate) fn local_clock_hhmm(unix_secs: u64) -> String {
     {
         utc()
     }
-}
-
-pub(super) fn session_info_to_agent_session(info: &SessionInfo) -> Option<AgentSession> {
-    serde_json::to_value(info)
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
 }

@@ -1,21 +1,16 @@
 //! [`WallAgentsOptions`] from the launch config (`launch_config.toml`'s agent settings), kept
 //! in the wall's host because `crates/wall-agents` does not know the launch config.
 
-use agent_feed::{AgentCli, AgentCliConfig, HostFilter};
-use wall_agents::WallAgentsOptions;
+use wall_agents::{agent_binary, control_socket_for, HostFilter, WallAgentsOptions};
 
-/// Build [`WallAgentsOptions`] from [`crate::launch_config::LaunchConfig`], passing
-/// `agent_binary`, `claude_projects_dir`, `agy_brain_dir`, and `kimi_sessions_dir` to
-/// [`AgentCli::from_config`], and `agent_hosts` to [`HostFilter::parse`].
+/// Build [`WallAgentsOptions`] from [`crate::launch_config::LaunchConfig`]: `agent_binary` (or
+/// the one found on `PATH`) locates the bus's `control.sock`, and `agent_hosts` goes to
+/// [`HostFilter::parse`]. The session-directory settings are the standalone viewer's: the wall
+/// reads sessions from the bus, which discovers them itself.
 pub fn options_from_launch_config(
     cfg: &crate::launch_config::LaunchConfig,
 ) -> Result<WallAgentsOptions, String> {
-    let cli = AgentCli::from_config(&AgentCliConfig {
-        agent_binary: cfg.agent_binary.clone(),
-        claude_projects_dir: cfg.claude_projects_dir.clone(),
-        agy_brain_dir: cfg.agy_brain_dir.clone(),
-        kimi_sessions_dir: cfg.kimi_sessions_dir.clone(),
-    })?;
+    let agent_program = agent_binary(cfg.agent_binary.as_deref());
     let wall_hosts = cfg
         .settings
         .get("wall")
@@ -24,9 +19,9 @@ pub fn options_from_launch_config(
         .and_then(|v| v.as_str());
     let effective_hosts = cfg.agent_hosts.as_deref().or(wall_hosts);
     Ok(WallAgentsOptions {
-        cli,
+        control_socket: control_socket_for(&agent_program),
+        agent_program,
         host_filter: HostFilter::parse(effective_hosts),
-        ..WallAgentsOptions::default()
     })
 }
 

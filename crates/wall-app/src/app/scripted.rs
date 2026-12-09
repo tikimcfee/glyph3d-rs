@@ -430,9 +430,9 @@ impl App {
                             "\ninset world={:.4}",
                             panel_pad(wall.config().terminal_inset)
                         ));
-                        if let Some(fp) = &self.focus_publisher {
+                        if let (Some(agents), Some(_)) = (&self.agents, &self.focus_ns) {
                             out.push('\n');
-                            out.push_str(&fp.where_line(wall));
+                            out.push_str(&agents.focus_where_line(wall));
                         }
                         out.push('\n');
                         out.push_str(&window_line);

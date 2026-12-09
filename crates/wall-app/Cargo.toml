@@ -19,7 +19,6 @@ wall-history = { path = "../wall-history" }
 wall-ui = { path = "../wall-ui", optional = true }
 term-session = { path = "../term-session" }
 term-cells = { path = "../term-cells" }
-agent-feed = { path = "../agent-feed" }
 glyph-config = { path = "../glyph-config" }
 glyph-gpu = { path = "../glyph-gpu" }
 glyph-text = { path = "../glyph-text" }
@@ -51,7 +50,10 @@ libc = "0.2"
 block2 = "0.6"
 
 [dev-dependencies]
+agent-manager-core = { workspace = true }
+agent-wire = { workspace = true }
 termd-client = { path = "../termd-client" }
+wall-agents = { path = "../wall-agents", features = ["test-support"] }
 
 [lints]
 workspace = true

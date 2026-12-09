@@ -1,34 +1,50 @@
-//! The `wall-agents-worker` thread: the commands and events between it and
-//! [`WallAgents`], its shared control and feed state, [`WorkerState`] and its loop.
+//! The `wall-agents-worker` thread: the commands and events between it and [`WallAgents`],
+//! its shared control and feed state, [`WorkerState`] and its loop.
+//!
+//! The worker is the single writer of the wall's fleet state. Its only I/O is requests on the
+//! bus's `control.sock` ([`ControlClient`]) and the transcript followers it starts. It sleeps on
+//! one condvar with no timeout, woken by the window (demand, commands) or by the control client
+//! (replies, events, up/down): zero timers, zero polling, zero subprocesses.
+//!
+//! [`WallAgents`]: crate::WallAgents
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
-use agent_feed::{
-    read_transcript_window, BusFollower, BusLine, Ended, FleetAgent, FleetHostError,
-    FleetHostStatus, FleetMessage, FleetModel, FleetSnapshot, Follow, HostFilter, HostRead,
-    ItemAnswer, ItemKind, ItemRead, LineFollower, ManagerAgentCli, SessionInfo, Slice,
-    TranscriptWindow, View, ViewRead, WindowParams,
+use agent_manager_core::follow::{HostRead, ItemAnswer, ItemKind, ItemRead, ViewRead};
+use agent_manager_core::{Model as FleetModel, Slice, View};
+use agent_wire::{
+    ControlHelloData, ControlOp, ControlResponse, TranscriptRequest, TranscriptResponse,
 };
-use wall_core::fleet::{AgentOffers, FleetPanelData, FleetWork};
+use chrono::Utc;
+use wall_core::agent_view::AgentSession;
+use wall_core::bus::AgentsSnapshot;
+use wall_core::fleet::{FleetPanelData, FleetWork};
 use wall_core::router::CommandReply;
 
-use super::exec::{format_action_control_reply, run_action_process, ActionExecMode};
-use super::options::WallAgentsOptions;
-use super::reads::{run_view_bounded, InFlightRead, ViewReadSpec};
-use super::verbs::{validate_parsed_fleet_action, ActionValidationContext, ParsedFleetAction};
-use super::{BusAgentChange, BusHostAlive};
-#[cfg(not(test))]
-use super::{MUTATION_ACTION_TIMEOUT, MUTATION_TERM_GRACE};
+use crate::control::{ControlClient, ControlNote};
+use crate::hosts::HostFilter;
+use crate::options::WallAgentsOptions;
+use crate::transcripts::{FollowTarget, TranscriptFollower};
+use crate::verbs::{
+    validate_parsed_fleet_action, ActionValidationContext, BuiltFleetAction, ParsedFleetAction,
+};
+use crate::{BusAgentChange, BusHostAlive, DepartedReads};
+use agent_wire::{ManageRequest, ManageViewRequest, OP_VIEW};
+
+/// The bus RPC op for transcript pages.
+const RPC_TRANSCRIPT: &str = "transcript";
+
+/// Most `rpc`s in flight on the connection at once: the bus answers the 17th concurrent one with
+/// `busy` (its per-connection cap is 16), so the rest wait here, in order.
+const MAX_RPC_IN_FLIGHT: usize = 12;
 
 /// One-shot reply callback for deferred control-socket (`wallctl`) fleet verbs (`A2`).
 ///
 /// Guarantees a waiting `wallctl` client receives a real `CommandReply` (never hangs or gets an
-/// empty EOF), even if the command is dropped during wall shutdown before its thread runs.
-pub(super) struct ControlReplyGuard {
+/// empty EOF), even if the command is dropped during wall shutdown before it ran.
+pub(crate) struct ControlReplyGuard {
     tx: Option<Box<dyn FnOnce(CommandReply) + Send>>,
 }
 
@@ -41,13 +57,13 @@ impl std::fmt::Debug for ControlReplyGuard {
 }
 
 impl ControlReplyGuard {
-    pub(super) fn new(f: impl FnOnce(CommandReply) + Send + 'static) -> Self {
+    pub(crate) fn new(f: impl FnOnce(CommandReply) + Send + 'static) -> Self {
         Self {
             tx: Some(Box::new(f)),
         }
     }
 
-    pub(super) fn send(mut self, reply: CommandReply) {
+    pub(crate) fn send(mut self, reply: CommandReply) {
         if let Some(f) = self.tx.take() {
             f(reply);
         }
@@ -57,18 +73,15 @@ impl ControlReplyGuard {
 impl Drop for ControlReplyGuard {
     fn drop(&mut self) {
         if let Some(f) = self.tx.take() {
-            let msg = if std::thread::panicking() {
-                "action thread panicked before replying"
-            } else {
-                "wall shutting down before action finished"
-            };
-            f(CommandReply::err(msg));
+            f(CommandReply::err(
+                "wall shutting down before the action finished",
+            ));
         }
     }
 }
 
 #[derive(Debug)]
-pub(super) enum WorkerCmd {
+pub(crate) enum WorkerCmd {
     ListSessions {
         restart_follows: bool,
     },
@@ -84,23 +97,11 @@ pub(super) enum WorkerCmd {
     UnfollowSession {
         session_id: String,
     },
-    /// Run an already-validated `agent` action command (`wall.agent.*`, `wall.task.*`,
-    /// `wall.decision.*`, `wall.friction.*`, `wall.fleet.*`) on a thread of its own, then
-    /// refresh `refresh_slices` when active.
+    /// Run a fleet action: `built` when the window validated it against a current view, else
+    /// read the slices it needs first, validate, then run it.
     RunAction {
-        label: String,
-        args: Vec<String>,
-        refresh_slices: Vec<Slice>,
-        prune_preview_days: Option<u32>,
-        is_mutation: bool,
-        reply: Option<ControlReplyGuard>,
-    },
-    /// When panels are closed (idle) or the verb's required slices are unloaded/stale, perform one
-    /// bounded `manage view` read of just those slices (no bus follower), validate through
-    /// `agent-manager-core::commands::*`, run the validated `agent` CLI command, and return to
-    /// idle (zero background processes).
-    RunActionOnDemand {
         parsed: Box<ParsedFleetAction>,
+        built: Option<Box<BuiltFleetAction>>,
         reply: Option<ControlReplyGuard>,
     },
     /// Fetch full detail (`task show` / `decide show`) for an item selected in the Fleet panel.
@@ -108,34 +109,46 @@ pub(super) enum WorkerCmd {
         kind: ItemKind,
         id: String,
     },
-    /// Update the active host filter (`agent_hosts` change), calling `Model::set_hosts`,
-    /// pruning removed hosts immediately, and restarting `events` / refreshing `manage view`.
+    /// Update the active host filter (`agent_hosts` change).
     SetHostFilter(HostFilter),
+    /// The window's focus to publish (`None` clears), and whether to send it even if unchanged
+    /// (a retry). Sent from here so a wedged bus never blocks the window thread.
+    Focus {
+        want: Option<wall_core::focus_publish::FocusRecord>,
+        resend: bool,
+    },
+}
+
+/// One page of a transcript: its session and events, as Agent View frames.
+#[derive(Debug)]
+pub(crate) struct TranscriptPage {
+    pub(crate) frames: Vec<wall_core::agent_views::AgentStreamFrame>,
+    pub(crate) size: u64,
 }
 
 #[derive(Debug)]
-pub(super) enum WorkerEvent {
+pub(crate) enum WorkerEvent {
     Sessions {
-        sessions: Vec<SessionInfo>,
+        sessions: Vec<AgentSession>,
         restart_follows: bool,
     },
     SessionsError(String),
     ReadResult {
         session_id: String,
         until: Option<i64>,
-        result: Result<TranscriptWindow, String>,
+        result: Result<TranscriptPage, String>,
     },
     FollowError {
         session_id: String,
         error: String,
     },
-    /// A `WorkerCmd::RunAction` finished: `agent`'s own words, or its error.
+    /// A fleet action finished: the bus's words, or its error.
     ActionFinished {
         label: String,
         result: Result<String, String>,
     },
-    /// A UI-initiated `wall.fleet.prune <days> --dry-run --preview` finished: its bounded,
-    /// capped stdout is quoted in the Fleet panel's confirmation dialog before real deletion.
+    /// A UI-initiated `wall.fleet.prune <days> --dry-run --preview` finished: its output is quoted
+    /// in the Fleet panel's confirmation dialog before real deletion.
     PruneDryRunFinished {
         days: u32,
         view: Option<Box<View>>,
@@ -143,243 +156,188 @@ pub(super) enum WorkerEvent {
     },
 }
 
-pub(super) enum WorkerMsg {
-    BusLine(u64, BusLine),
-    BusEnded(u64, Ended),
-    /// Initial `manage view --local` probe used only when a non-`All` [`HostFilter`] needs to
-    /// learn this machine's local host name before contacting remote peers.
-    LocalProbeDone {
-        read_id: u64,
-        session_gen: u64,
-        view_fresh_gen: u64,
-        work_want_gen: u64,
-        slices: Vec<Slice>,
-        result: Result<View, String>,
-    },
-    FullReadDone {
-        read_id: u64,
-        session_gen: u64,
-        view_fresh_gen: u64,
-        work_want_gen: u64,
+#[derive(Default)]
+pub(crate) struct WorkerControl {
+    pub(crate) stopped: bool,
+    pub(crate) want_fleet: bool,
+    pub(crate) want_sessions: bool,
+    pub(crate) want_work: bool,
+    pub(crate) wanted_tab_slice: Option<Slice>,
+    pub(crate) visible_gen: u64,
+    /// Bumped by the window on every demand change, so a test can tell the worker has seen it.
+    pub(crate) demand_seq: u64,
+    pub(crate) commands: VecDeque<WorkerCmd>,
+    /// What the bus's control client said, in order.
+    pub(crate) notes: VecDeque<ControlNote>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerInbox {
+    pub(crate) events: VecDeque<WorkerEvent>,
+}
+
+/// What the worker publishes to the window.
+#[derive(Default)]
+pub(crate) struct FeedState {
+    pub(crate) active: bool,
+    pub(crate) change_seq: u64,
+    pub(crate) session_gen: u64,
+    pub(crate) has_fresh_snapshot: bool,
+    /// The fleet as the wall shows it (offers included; `work` is the window's to set).
+    pub(crate) snapshot: Option<AgentsSnapshot>,
+    pub(crate) work: FleetWork,
+    pub(crate) panel_data: FleetPanelData,
+    /// The model's view and health, for validating fleet verbs on the window thread.
+    pub(crate) view: Option<View>,
+    pub(crate) view_healthy: bool,
+    pub(crate) work_stale: bool,
+    pub(crate) loaded_slices: HashSet<Slice>,
+    pub(crate) error: Option<String>,
+    pub(crate) down_since: Option<SystemTime>,
+    pub(crate) pending_messages: Vec<(agent_manager_core::MessageLine, bool)>,
+    pub(crate) pending_agent_changes: Vec<BusAgentChange>,
+    pub(crate) pending_host_alive: Vec<BusHostAlive>,
+    pub(crate) pending_bus_connected: bool,
+    pub(crate) pending_departed_reads: DepartedReads,
+    /// Fleet reads awaiting the bus's answer.
+    pub(crate) in_flight_reads: usize,
+    #[cfg(test)]
+    pub(crate) model_reads_busy: bool,
+    #[cfg(test)]
+    pub(crate) observed_visible_gen: u64,
+    #[cfg(test)]
+    pub(crate) handled_commands: u64,
+    /// Bus notes (events, replies, up/down) the worker has finished handling.
+    #[cfg(test)]
+    pub(crate) handled_notes: u64,
+    /// The last `WorkerControl::demand_seq` the worker handled.
+    #[cfg(test)]
+    pub(crate) handled_demand_seq: u64,
+}
+
+/// A request awaiting the bus's answer, by what to do with it.
+pub(crate) enum Pending {
+    Full {
         read: ViewRead,
-        result: Result<View, String>,
+        view_fresh_gen: u64,
+        work_want_gen: u64,
     },
-    HostReadDone {
-        read_id: u64,
-        session_gen: u64,
+    Host {
         read: HostRead,
-        result: Result<View, String>,
     },
-    ItemReadDone {
-        read_id: u64,
-        session_gen: u64,
+    Item {
         read: ItemRead,
-        result: Result<ItemAnswer, String>,
     },
-    ActionDone {
+    Transcript {
+        session_id: String,
+        until: Option<i64>,
+    },
+    /// An on-demand read of the slices an action needs, to validate it against.
+    ActionView {
+        parsed: Box<ParsedFleetAction>,
+        slices: Vec<Slice>,
+        reply: Option<ControlReplyGuard>,
+    },
+    Action {
+        label: String,
         refresh_slices: Vec<Slice>,
+        prune_preview_days: Option<u32>,
+        view: Option<Box<View>>,
+        reply: Option<ControlReplyGuard>,
     },
 }
 
-#[derive(Default)]
-pub(super) struct WorkerControl {
-    pub(super) stopped: bool,
-    pub(super) want_fleet: bool,
-    pub(super) want_sessions: bool,
-    pub(super) want_work: bool,
-    pub(super) wanted_tab_slice: Option<Slice>,
-    pub(super) visible_gen: u64,
-    pub(super) commands: VecDeque<WorkerCmd>,
-    pub(super) internal: VecDeque<WorkerMsg>,
-}
-
-#[derive(Default)]
-pub(super) struct WorkerInbox {
-    pub(super) events: VecDeque<WorkerEvent>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PublishedSnapBody {
-    pub(super) host: Option<String>,
-    pub(super) dirs: Vec<String>,
-    pub(super) agents: Vec<FleetAgent>,
-    pub(super) hosts: Vec<FleetHostStatus>,
-    pub(super) unreachable_hosts: Vec<FleetHostError>,
-}
-
-#[derive(Default)]
-pub(super) struct FeedState {
-    pub(super) active: bool,
-    pub(super) change_seq: u64,
-    pub(super) session_gen: u64,
-    pub(super) has_fresh_snapshot: bool,
-    pub(super) snapshot: Option<FleetSnapshot>,
-    pub(super) agent_offers: HashMap<(String, String), AgentOffers>,
-    pub(super) work: FleetWork,
-    pub(super) panel_data: FleetPanelData,
-    /// Latest `agent-manager-core` [`View`] snapshot and health/slice flags, used to validate
-    /// fleet action verbs through `agent-manager-core::commands::*` without blocking the worker.
-    pub(super) view: Option<View>,
-    pub(super) view_healthy: bool,
-    pub(super) work_stale: bool,
-    pub(super) loaded_slices: HashSet<Slice>,
-    pub(super) error: Option<String>,
-    pub(super) down_since: Option<SystemTime>,
-    pub(super) pending_messages: Vec<(FleetMessage, bool)>,
-    pub(super) pending_agent_changes: Vec<BusAgentChange>,
-    pub(super) pending_host_alive: Vec<BusHostAlive>,
-    pub(super) pending_bus_connected: bool,
-    pub(super) pending_departed_reads: crate::DepartedReads,
-    pub(super) in_flight_reads: usize,
-    pub(super) follower_pid: Option<u32>,
-    #[cfg(test)]
-    pub(super) model_reads_busy: bool,
-    #[cfg(test)]
-    pub(super) observed_visible_gen: u64,
-    #[cfg(test)]
-    pub(super) handled_commands: u64,
-}
-
-enum WorkItem {
-    Stop,
-    Demand {
-        want_fleet: bool,
-        want_sessions: bool,
-        want_work: bool,
-        wanted_tab_slice: Option<Slice>,
-        visible_gen: u64,
-    },
-    Internal(Box<WorkerMsg>),
-    Command(WorkerCmd),
-    Reconnect,
-    RetryRead,
-}
-
-struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for WorkerDoneGuard {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.0;
-        let mut done = lock.lock().expect("worker done mutex poisoned");
-        *done = true;
-        cvar.notify_all();
+impl Pending {
+    fn is_fleet_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Full { .. } | Self::Host { .. } | Self::Item { .. } | Self::ActionView { .. }
+        )
     }
 }
 
-pub(super) struct WorkerState {
-    pub(super) opts: WallAgentsOptions,
-    pub(super) manager_cli: ManagerAgentCli,
-    pub(super) control: Arc<(Mutex<WorkerControl>, Condvar)>,
-    pub(super) inbox: Arc<Mutex<WorkerInbox>>,
-    pub(super) feed_state: Arc<Mutex<FeedState>>,
-    pub(super) followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
-    pub(super) shutdown_cancel: Arc<AtomicBool>,
-    pub(super) wake: Arc<dyn Fn() + Send + Sync>,
-    pub(super) model: FleetModel,
-    pub(super) follower: BusFollower,
-    pub(super) next_read_id: u64,
-    pub(super) in_flight_reads: Vec<InFlightRead>,
-    pub(super) pending_detail_item: Option<(ItemKind, String)>,
-    /// Sequence numbers of detached in-flight reads whose markers were already cleared in
-    /// `model` during `stop_all_feeds`, so their late completion messages are ignored without
-    /// clobbering a later session's `load_error`.
-    pub(super) detached_read_seqs: HashSet<u64>,
-    /// Cached `(host, name, created_at) -> model` for live agents so unloading `Slice::Sessions`
-    /// when an Agent View closes never flips a live agent's model back to `None` or leaks a
-    /// departed agent's model onto a new agent reusing the same name.
-    pub(super) last_known_model: HashMap<(String, String, String), String>,
-    /// Learned local host name (from `View::host` / `HostView::local`), used to build explicit
-    /// `--hosts` lists that preserve `agent_hosts` semantics (this host + named peers).
-    pub(super) local_host: Option<String>,
-    /// True while a one-shot `manage view --local` probe is running to discover `local_host`
-    /// before contacting remote peers under a non-`All` [`HostFilter`].
-    pub(super) probing_local_host: bool,
-    /// Fallback `--local` mode if a `LocalOnly` probe succeeded without reporting a host name.
-    pub(super) local_only_view: bool,
-    pub(super) active_want_fleet: bool,
-    pub(super) active_want_sessions: bool,
-    pub(super) active_want_work: bool,
-    pub(super) active_tab_slice: Option<Slice>,
-    pub(super) active_visible_gen: u64,
-    pub(super) pending_visible_fresh: bool,
-    pub(super) loaded_slices: HashSet<Slice>,
-    /// Monotonic generation bumped on demand start, bus drops, and reconnects so a late
-    /// pre-outage or mid-outage `manage view` read cannot clear `down_since` / mark
-    /// `view_healthy = true` ahead of the post-reconnect refresh.
-    pub(super) view_fresh_gen: u64,
-    /// `true` only after a full `manage view` read issued at the current `view_fresh_gen` has
-    /// succeeded without error.
-    pub(super) view_fresh: bool,
-    pub(super) work_known: bool,
-    /// Monotonic generation bumped whenever work demand resets/re-wants or the bus drops,
-    /// so a late pre-unwant read or partial refresh can never clear `work.stale` prematurely.
-    pub(super) work_want_gen: u64,
-    /// `true` only after a full `tasks+decisions` read issued at the current `work_want_gen`
-    /// has succeeded without error.
-    pub(super) work_fresh: bool,
-    pub(super) session_gen: u64,
-    pub(super) snap_gen: u64,
-    pub(super) last_published_body: Option<PublishedSnapBody>,
-    pub(super) last_published_offers: Option<HashMap<(String, String), AgentOffers>>,
-    pub(super) last_published_work: Option<FleetWork>,
-    pub(super) last_published_panel_data: Option<FleetPanelData>,
-    pub(super) pending_unfiltered_changes: Vec<BusAgentChange>,
-    pub(super) pending_unfiltered_alive: Vec<BusHostAlive>,
-    pub(super) awaiting_bus_connected: bool,
-    pub(super) reconnect_at: Option<Instant>,
-    pub(super) reconnect_delay: Duration,
-    pub(super) retry_read_at: Option<Instant>,
-    pub(super) retry_read_delay: Duration,
-    pub(super) cached_sessions: Vec<SessionInfo>,
-    pub(super) last_sessions_shape: Option<String>,
-    pub(super) ever_delivered_sessions: bool,
-    pub(super) sessions_loaded: bool,
-    pub(super) pending_restart_follows: bool,
+pub(crate) type Followers = Arc<Mutex<HashMap<String, Arc<TranscriptFollower>>>>;
+
+pub(crate) struct WorkerState {
+    pub(crate) opts: WallAgentsOptions,
+    pub(crate) bus: Option<Arc<ControlClient>>,
+    pub(crate) control: Arc<(Mutex<WorkerControl>, Condvar)>,
+    pub(crate) inbox: Arc<Mutex<WorkerInbox>>,
+    pub(crate) feed_state: Arc<Mutex<FeedState>>,
+    pub(crate) followers: Followers,
+    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) model: FleetModel,
+    /// The bus's `hello` while connected.
+    pub(crate) hello: Option<ControlHelloData>,
+    /// The bus's local host name, kept across outages.
+    pub(crate) local_host: String,
+    pub(crate) pending: HashMap<u64, Pending>,
+    /// Requests over [`MAX_RPC_IN_FLIGHT`], sent as answers free room.
+    pub(crate) deferred: VecDeque<(String, String, serde_json::Value, Pending)>,
+    pub(crate) pending_detail_item: Option<(ItemKind, String)>,
+    pub(crate) active_want_fleet: bool,
+    pub(crate) active_want_sessions: bool,
+    pub(crate) active_want_work: bool,
+    pub(crate) active_tab_slice: Option<Slice>,
+    pub(crate) active_visible_gen: u64,
+    /// The last `WorkerControl::demand_seq` handled.
+    pub(crate) active_demand_seq: u64,
+    pub(crate) loaded_slices: HashSet<Slice>,
+    /// Bumped on activation and on every outage, so a read issued before either can't mark the
+    /// view fresh.
+    pub(crate) view_fresh_gen: u64,
+    /// A whole-view read issued at the current `view_fresh_gen` succeeded.
+    pub(crate) view_fresh: bool,
+    pub(crate) work_known: bool,
+    /// Bumped whenever work demand resets or the bus drops, so a late read can't clear
+    /// `work.stale` early.
+    pub(crate) work_want_gen: u64,
+    pub(crate) work_fresh: bool,
+    pub(crate) session_gen: u64,
+    pub(crate) snap_gen: u64,
+    pub(crate) last_published_snapshot: Option<AgentsSnapshot>,
+    pub(crate) last_published_work: Option<FleetWork>,
+    pub(crate) last_published_panel_data: Option<FleetPanelData>,
+    pub(crate) last_sessions: Option<Vec<AgentSession>>,
+    pub(crate) sessions_loaded: bool,
+    pub(crate) pending_restart_follows: bool,
 }
 
 impl WorkerState {
-    pub(super) fn new(
+    pub(crate) fn new(
         opts: WallAgentsOptions,
+        bus: Option<Arc<ControlClient>>,
         control: Arc<(Mutex<WorkerControl>, Condvar)>,
         inbox: Arc<Mutex<WorkerInbox>>,
         feed_state: Arc<Mutex<FeedState>>,
-        followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
-        shutdown_cancel: Arc<AtomicBool>,
+        followers: Followers,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let manager_cli = opts.cli.to_manager_cli().with_departed(true);
-        let initial_backoff = opts.initial_backoff.max(Duration::from_millis(10));
         let mut model = FleetModel::new();
-        // Keep closed tasks and answered decisions in `model.task_lines`/`decision_lines` so
-        // `select_task_line`/`select_decision_line` can fetch full item details for any item id
-        // regardless of the Fleet panel's local show-closed/show-answered UI toggles.
+        // Keep closed tasks and answered decisions in the model's lines so any item's detail can
+        // be fetched whatever the Fleet panel's show-closed/show-answered toggles say.
         model.set_task_show_closed(true);
         model.set_decisions_show_answered(true);
         Self {
             opts,
-            manager_cli,
+            bus,
             control,
             inbox,
             feed_state,
             followers,
-            shutdown_cancel,
             wake,
             model,
-            follower: BusFollower::new(),
-            next_read_id: 0,
-            in_flight_reads: Vec::new(),
+            hello: None,
+            local_host: String::new(),
+            pending: HashMap::new(),
+            deferred: VecDeque::new(),
             pending_detail_item: None,
-            detached_read_seqs: HashSet::new(),
-            last_known_model: HashMap::new(),
-            local_host: None,
-            probing_local_host: false,
-            local_only_view: false,
             active_want_fleet: false,
             active_want_sessions: false,
             active_want_work: false,
             active_tab_slice: None,
             active_visible_gen: 0,
-            pending_visible_fresh: false,
+            active_demand_seq: 0,
             loaded_slices: HashSet::new(),
             view_fresh_gen: 0,
             view_fresh: false,
@@ -388,101 +346,327 @@ impl WorkerState {
             work_fresh: false,
             session_gen: 0,
             snap_gen: 0,
-            last_published_body: None,
-            last_published_offers: None,
+            last_published_snapshot: None,
             last_published_work: None,
             last_published_panel_data: None,
-            pending_unfiltered_changes: Vec::new(),
-            pending_unfiltered_alive: Vec::new(),
-            awaiting_bus_connected: false,
-            reconnect_at: None,
-            reconnect_delay: initial_backoff,
-            retry_read_at: None,
-            retry_read_delay: initial_backoff,
-            cached_sessions: Vec::new(),
-            last_sessions_shape: None,
-            ever_delivered_sessions: false,
+            last_sessions: None,
             sessions_loaded: false,
             pending_restart_follows: false,
         }
     }
 
-    pub(super) fn initial_backoff(&self) -> Duration {
-        self.opts.initial_backoff.max(Duration::from_millis(10))
+    pub(crate) fn push_event(&self, ev: WorkerEvent) {
+        self.inbox
+            .lock()
+            .expect("agents inbox mutex poisoned")
+            .events
+            .push_back(ev);
+        (self.wake)();
     }
 
-    pub(super) fn max_backoff(&self) -> Duration {
-        self.opts.max_backoff.max(self.initial_backoff())
+    // ── Requests ─────────────────────────────────────────────────────────────
+
+    /// Sends one `rpc` to the bus (or queues it while [`MAX_RPC_IN_FLIGHT`] are out); an
+    /// immediate failure (bus down) completes `pending` with it.
+    pub(crate) fn request(
+        &mut self,
+        target: &str,
+        rpc: &str,
+        payload: serde_json::Value,
+        pending: Pending,
+    ) {
+        if self.pending.len() >= MAX_RPC_IN_FLIGHT {
+            self.deferred
+                .push_back((target.to_string(), rpc.to_string(), payload, pending));
+            self.sync_reads_state();
+            return;
+        }
+        let sent = match self.bus.as_ref() {
+            Some(bus) => bus.request(ControlOp::Rpc {
+                target: target.to_string(),
+                rpc: rpc.to_string(),
+                payload: Some(payload),
+            }),
+            None => Err("this wall has no bus connection (no control.sock)".to_string()),
+        };
+        match sent {
+            Ok(id) => {
+                self.pending.insert(id, pending);
+                self.sync_reads_state();
+            }
+            Err(e) => self.complete(pending, Err(e)),
+        }
     }
 
-    pub(super) fn view_read_timeout(&self) -> Duration {
-        self.opts.view_read_timeout.max(Duration::from_millis(50))
+    /// The `view` payload for `slices` of `hosts` (empty: what the host filter follows).
+    pub(crate) fn view_payload(
+        &self,
+        slices: &[Slice],
+        fresh: bool,
+        departed: bool,
+        hosts: Option<Vec<String>>,
+    ) -> serde_json::Value {
+        let hosts = hosts.unwrap_or_else(|| self.opts.host_filter.hosts(&self.local_host));
+        let req = ManageViewRequest {
+            manage: ManageRequest {
+                only: slices.to_vec(),
+                fresh,
+                departed,
+                departed_limit: if departed {
+                    agent_wire::DEPARTED_LIMIT as i64
+                } else {
+                    0
+                },
+                ..ManageRequest::default()
+            },
+            hosts,
+            local: false,
+        };
+        serde_json::to_value(req).unwrap_or(serde_json::Value::Null)
     }
 
-    fn mutation_timeout(&self) -> Duration {
+    pub(crate) fn fleet_reads_in_flight(&self) -> usize {
+        self.pending.values().filter(|p| p.is_fleet_read()).count()
+            + self.deferred.iter().filter(|d| d.3.is_fleet_read()).count()
+    }
+
+    /// Sends queued requests while there is room.
+    fn send_deferred(&mut self) {
+        while self.pending.len() < MAX_RPC_IN_FLIGHT {
+            let Some((target, rpc, payload, pending)) = self.deferred.pop_front() else {
+                break;
+            };
+            self.request(&target, &rpc, payload, pending);
+        }
+    }
+
+    pub(crate) fn sync_reads_state(&self) {
+        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+        state.in_flight_reads = self.fleet_reads_in_flight();
         #[cfg(test)]
         {
-            self.opts.mutation_timeout.max(Duration::from_millis(50))
-        }
-        #[cfg(not(test))]
-        {
-            MUTATION_ACTION_TIMEOUT
+            state.model_reads_busy = self.model.reads.busy();
         }
     }
 
-    fn mutation_term_grace(&self) -> Duration {
-        #[cfg(test)]
-        {
-            self.opts.mutation_term_grace
+    fn handle_reply(&mut self, resp: ControlResponse) {
+        let Some(pending) = self.pending.remove(&resp.id) else {
+            return;
+        };
+        let result = if resp.ok {
+            Ok(resp.data.map(|d| d.get().to_string()).unwrap_or_default())
+        } else {
+            Err(resp.error)
+        };
+        self.complete(pending, result);
+        self.send_deferred();
+    }
+
+    /// Applies one answer (`Ok` raw JSON data, or the error).
+    fn complete(&mut self, pending: Pending, result: Result<String, String>) {
+        fn parse<T: serde::de::DeserializeOwned>(r: Result<String, String>) -> Result<T, String> {
+            let raw = r?;
+            serde_json::from_str(&raw).map_err(|e| format!("the bus's answer didn't parse: {e}"))
         }
-        #[cfg(not(test))]
-        {
-            MUTATION_TERM_GRACE
+        match pending {
+            Pending::Full {
+                read,
+                view_fresh_gen,
+                work_want_gen,
+            } => self.full_read_done(read, parse(result), view_fresh_gen, work_want_gen),
+            Pending::Host { read } => self.host_read_done(read, parse(result)),
+            Pending::Item { read } => {
+                let answer = parse::<agent_wire::TaskReply>(result).and_then(|r| read.answer(r));
+                self.item_read_done(read, answer);
+            }
+            Pending::Transcript { session_id, until } => {
+                let page = parse::<TranscriptResponse>(result).map(|r| {
+                    let mut frames = vec![wall_core::agent_views::AgentStreamFrame::Session(
+                        crate::projection::transcript_session(&r.session),
+                    )];
+                    frames.extend(crate::projection::event_frames(
+                        &r.events,
+                        &format!("transcript {session_id}"),
+                    ));
+                    TranscriptPage {
+                        size: u64::try_from(r.size).unwrap_or(0),
+                        frames,
+                    }
+                });
+                self.push_event(WorkerEvent::ReadResult {
+                    session_id,
+                    until,
+                    result: page,
+                });
+            }
+            Pending::ActionView {
+                parsed,
+                slices,
+                reply,
+            } => {
+                self.sync_reads_state();
+                match parse::<View>(result) {
+                    Ok(view) => self.run_validated_on(view, &slices, parsed, reply),
+                    Err(err) => self.action_failed(&parsed, None, err, reply),
+                }
+            }
+            Pending::Action {
+                label,
+                refresh_slices,
+                prune_preview_days,
+                view,
+                reply,
+            } => {
+                let words = result.map(|raw| action_words(&raw));
+                if let Some(guard) = reply {
+                    guard.send(action_reply(&label, &words));
+                }
+                let ok = words.is_ok();
+                self.push_event(match prune_preview_days {
+                    Some(days) => WorkerEvent::PruneDryRunFinished {
+                        days,
+                        view,
+                        result: words,
+                    },
+                    None => WorkerEvent::ActionFinished {
+                        label,
+                        result: words,
+                    },
+                });
+                if ok {
+                    self.refresh_after_action(refresh_slices);
+                }
+            }
         }
     }
 
-    pub(super) fn handle_cmd(&mut self, cmd: WorkerCmd) {
+    // ── Actions ──────────────────────────────────────────────────────────────
+
+    fn run_action(
+        &mut self,
+        built: BuiltFleetAction,
+        view: Option<Box<View>>,
+        reply: Option<ControlReplyGuard>,
+    ) {
+        match built.action.to_rpc() {
+            Ok(rpc) => self.request(
+                rpc.target.as_str(),
+                rpc.op,
+                rpc.payload,
+                Pending::Action {
+                    label: built.label,
+                    refresh_slices: built.refresh_slices,
+                    prune_preview_days: built.prune_preview_days,
+                    view,
+                    reply,
+                },
+            ),
+            Err(err) => {
+                let err = err.to_string();
+                if let Some(guard) = reply {
+                    guard.send(CommandReply::err(format!("{}: {err}", built.label)));
+                }
+                self.push_event(match built.prune_preview_days {
+                    Some(days) => WorkerEvent::PruneDryRunFinished {
+                        days,
+                        view,
+                        result: Err(err),
+                    },
+                    None => WorkerEvent::ActionFinished {
+                        label: built.label,
+                        result: Err(err),
+                    },
+                });
+            }
+        }
+    }
+
+    fn run_validated_on(
+        &mut self,
+        view: View,
+        slices: &[Slice],
+        parsed: Box<ParsedFleetAction>,
+        reply: Option<ControlReplyGuard>,
+    ) {
+        let loaded: HashSet<Slice> = slices.iter().copied().collect();
+        let ctx = ActionValidationContext {
+            view: Some(&view),
+            view_healthy: true,
+            work_stale: false,
+            loaded_slices: &loaded,
+        };
+        match validate_parsed_fleet_action(&parsed, &ctx) {
+            Ok(built) => self.run_action(built, Some(Box::new(view)), reply),
+            Err(err) => self.action_failed(&parsed, Some(Box::new(view)), err, reply),
+        }
+    }
+
+    fn action_failed(
+        &mut self,
+        parsed: &ParsedFleetAction,
+        view: Option<Box<View>>,
+        err: String,
+        reply: Option<ControlReplyGuard>,
+    ) {
+        if let Some(guard) = reply {
+            guard.send(CommandReply::err(err.clone()));
+        }
+        self.push_event(match parsed.prune_preview_days() {
+            Some(days) => WorkerEvent::PruneDryRunFinished {
+                days,
+                view,
+                result: Err(err),
+            },
+            None => WorkerEvent::ActionFinished {
+                label: parsed.human_label(),
+                result: Err(err),
+            },
+        });
+    }
+
+    // ── Commands ─────────────────────────────────────────────────────────────
+
+    pub(crate) fn handle_cmd(&mut self, cmd: WorkerCmd) {
         match cmd {
             WorkerCmd::ListSessions { restart_follows } => {
                 self.pending_restart_follows |= restart_follows;
                 if self.sessions_loaded {
-                    if self.maybe_emit_sessions(true) {
-                        (self.wake)();
-                    }
+                    self.emit_sessions(true);
                 } else if self.active_want_fleet {
                     let eff = self.model.want_slice(Slice::Sessions);
                     self.dispatch_effect(eff);
-                    self.sync_reads_state();
                 }
             }
             WorkerCmd::ReadSession {
                 session_id,
                 until,
                 tail_bytes,
-            } => {
-                let result = match self.resolve_session(&session_id) {
-                    Ok(session) => read_transcript_window(
-                        &self.opts.cli,
-                        &session,
-                        &WindowParams {
-                            from: None,
-                            until: until.and_then(|u| u64::try_from(u).ok()),
-                            tail: Some(tail_bytes),
-                        },
-                    ),
-                    Err(e) => Err(e),
-                };
-                self.inbox
-                    .lock()
-                    .expect("agents inbox mutex poisoned")
-                    .events
-                    .push_back(WorkerEvent::ReadResult {
-                        session_id,
-                        until,
-                        result,
-                    });
-                (self.wake)();
-            }
+            } => match self.qualified_session(&session_id) {
+                Ok(qualified) => {
+                    // The last whole events before `until` (or the end): the bus scans back from
+                    // there, never from byte 0.
+                    let req = TranscriptRequest {
+                        session_id: qualified,
+                        tail: true,
+                        until: until.unwrap_or(agent_wire::TRANSCRIPT_OFFSET_NONE),
+                        max_bytes: usize::try_from(tail_bytes).unwrap_or(usize::MAX),
+                        ..TranscriptRequest::default()
+                    };
+                    let payload = serde_json::to_value(req).unwrap_or(serde_json::Value::Null);
+                    let target = self.local_host.clone();
+                    self.request(
+                        &target,
+                        RPC_TRANSCRIPT,
+                        payload,
+                        Pending::Transcript { session_id, until },
+                    );
+                }
+                Err(e) => self.push_event(WorkerEvent::ReadResult {
+                    session_id,
+                    until,
+                    result: Err(e),
+                }),
+            },
             WorkerCmd::FollowSession {
                 session_id,
                 from_byte,
@@ -492,40 +676,40 @@ impl WorkerState {
                     .lock()
                     .expect("agents followers mutex poisoned")
                     .remove(&session_id);
-                if let Some(old) = prev {
-                    old.stop();
-                }
-                // Drop queued follows once sessions are no longer wanted (e.g. a `FollowSession`
-                // enqueued right before hiding); restore's `restart_follows` re-arms live follows.
+                drop(prev);
+                // A follow queued right before hiding is dropped; restore's `restart_follows`
+                // re-arms it.
                 if !self.active_want_sessions {
                     return;
                 }
-                match self.resolve_session(&session_id) {
-                    Ok(session) => {
-                        let wake_lines = Arc::clone(&self.wake);
-                        let from_u64 = from_byte.and_then(|b| u64::try_from(b).ok());
-                        let follower = Arc::new(LineFollower::start(
-                            self.opts.cli.clone(),
-                            session.path,
-                            from_u64,
-                            move || wake_lines(),
-                        ));
+                let target = self.qualified_session(&session_id).and_then(|qualified| {
+                    let hello = self
+                        .hello
+                        .as_ref()
+                        .ok_or_else(|| "the local bus is not connected".to_string())?;
+                    if hello.stream_socket.is_empty() {
+                        return Err("the local bus serves no stream.sock".to_string());
+                    }
+                    Ok(FollowTarget {
+                        stream_socket: hello.stream_socket.clone().into(),
+                        host: hello.local_host.clone(),
+                        service: format!(
+                            "{}{qualified}",
+                            agent_wire::TRANSCRIPT_SESSION_SERVICE_PREFIX
+                        ),
+                        from: from_byte.unwrap_or(agent_wire::TRANSCRIPT_OFFSET_NONE),
+                    })
+                });
+                match target {
+                    Ok(target) => {
+                        let follower =
+                            Arc::new(TranscriptFollower::start(target, Arc::clone(&self.wake)));
                         self.followers
                             .lock()
                             .expect("agents followers mutex poisoned")
                             .insert(session_id, follower);
                     }
-                    Err(e) => {
-                        self.inbox
-                            .lock()
-                            .expect("agents inbox mutex poisoned")
-                            .events
-                            .push_back(WorkerEvent::FollowError {
-                                session_id,
-                                error: e,
-                            });
-                        (self.wake)();
-                    }
+                    Err(error) => self.push_event(WorkerEvent::FollowError { session_id, error }),
                 }
             }
             WorkerCmd::UnfollowSession { session_id } => {
@@ -534,345 +718,141 @@ impl WorkerState {
                     .lock()
                     .expect("agents followers mutex poisoned")
                     .remove(&session_id);
-                if let Some(old) = prev {
-                    old.stop();
-                }
+                drop(prev);
             }
             WorkerCmd::RunAction {
-                label,
-                args,
-                refresh_slices,
-                prune_preview_days,
-                is_mutation,
+                parsed,
+                built: Some(built),
                 reply,
             } => {
-                let cli = self.manager_cli.clone();
-                let exec_mode = if is_mutation {
-                    ActionExecMode::Mutation {
-                        timeout: self.mutation_timeout(),
-                        term_grace: self.mutation_term_grace(),
-                    }
-                } else {
-                    ActionExecMode::BoundedRead {
-                        timeout: self.view_read_timeout(),
-                    }
-                };
-                let shutdown_cancel = Arc::clone(&self.shutdown_cancel);
-                let inbox = Arc::clone(&self.inbox);
-                let control = Arc::clone(&self.control);
-                let wake = Arc::clone(&self.wake);
-                let label_on_err = label.clone();
-                let reply_slot = Arc::new(Mutex::new(reply));
-                let reply_for_thread = Arc::clone(&reply_slot);
-                let spawned = thread::Builder::new()
-                    .name("wall-fleet-action".to_string())
-                    .spawn(move || {
-                        let result =
-                            run_action_process(&cli, &args, &label, exec_mode, &shutdown_cancel);
-                        if let Some(guard) = reply_for_thread.lock().unwrap().take() {
-                            guard.send(format_action_control_reply(&label, &result));
-                        }
-                        let ok = result.is_ok();
-                        let event = if let Some(days) = prune_preview_days {
-                            WorkerEvent::PruneDryRunFinished {
-                                days,
-                                view: None,
-                                result,
-                            }
-                        } else {
-                            WorkerEvent::ActionFinished { label, result }
-                        };
-                        inbox
-                            .lock()
-                            .expect("agents inbox mutex poisoned")
-                            .events
-                            .push_back(event);
-                        if ok && !refresh_slices.is_empty() {
-                            let (lock, cvar) = &*control;
-                            let mut ctrl =
-                                lock.lock().expect("agents worker control mutex poisoned");
-                            ctrl.internal
-                                .push_back(WorkerMsg::ActionDone { refresh_slices });
-                            cvar.notify_one();
-                        }
-                        wake();
-                    });
-                if let Err(err) = spawned {
-                    let msg = format!("could not spawn action thread: {err}");
-                    log::warn!("fleet action '{label_on_err}': {msg}");
-                    if let Some(guard) = reply_slot.lock().unwrap().take() {
-                        guard.send(CommandReply::err(format!("{label_on_err}: {msg}")));
-                    }
-                    let event = if let Some(days) = prune_preview_days {
-                        WorkerEvent::PruneDryRunFinished {
-                            days,
-                            view: None,
-                            result: Err(msg),
-                        }
-                    } else {
-                        WorkerEvent::ActionFinished {
-                            label: label_on_err,
-                            result: Err(msg),
-                        }
-                    };
-                    self.inbox
-                        .lock()
-                        .expect("agents inbox mutex poisoned")
-                        .events
-                        .push_back(event);
-                    (self.wake)();
-                }
+                let _ = parsed;
+                self.run_action(*built, None, reply);
             }
-            WorkerCmd::RunActionOnDemand { parsed, reply } => {
-                let cli = self.manager_cli.clone();
-                let local_only = matches!(self.opts.host_filter, HostFilter::LocalOnly);
-                let read_timeout = self.view_read_timeout();
-                let mutation_timeout = self.mutation_timeout();
-                let mutation_term_grace = self.mutation_term_grace();
-                let shutdown_cancel = Arc::clone(&self.shutdown_cancel);
-                let inbox = Arc::clone(&self.inbox);
-                let control = Arc::clone(&self.control);
-                let wake = Arc::clone(&self.wake);
-                let fallback_label = parsed.human_label();
-                let preview_days_on_err = parsed.prune_preview_days();
-                let reply_slot = Arc::new(Mutex::new(reply));
-                let reply_for_thread = Arc::clone(&reply_slot);
-                let spawned = thread::Builder::new()
-                    .name("wall-fleet-action".to_string())
-                    .spawn(move || {
-                        let no_cancel = AtomicBool::new(false);
-                        let needed = parsed.needed_slices();
-                        let spec = ViewReadSpec {
-                            slices: &needed,
-                            host: None,
-                            fresh: true,
-                            departed: cli.departed,
-                            local_only,
-                        };
-                        let view = match run_view_bounded(
-                            &cli,
-                            &spec,
-                            read_timeout,
-                            &no_cancel,
-                            &shutdown_cancel,
-                        ) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                if let Some(guard) = reply_for_thread.lock().unwrap().take() {
-                                    guard.send(CommandReply::err(err.clone()));
-                                }
-                                let event = if let Some(days) = parsed.prune_preview_days() {
-                                    WorkerEvent::PruneDryRunFinished {
-                                        days,
-                                        view: None,
-                                        result: Err(err),
-                                    }
-                                } else {
-                                    WorkerEvent::ActionFinished {
-                                        label: parsed.human_label(),
-                                        result: Err(err),
-                                    }
-                                };
-                                inbox
-                                    .lock()
-                                    .expect("agents inbox mutex poisoned")
-                                    .events
-                                    .push_back(event);
-                                wake();
-                                return;
-                            }
-                        };
-                        let loaded_set: HashSet<Slice> = needed.iter().copied().collect();
-                        let validation = ActionValidationContext {
-                            view: Some(&view),
-                            view_healthy: true,
-                            work_stale: false,
-                            loaded_slices: &loaded_set,
-                        };
-                        let built = match validate_parsed_fleet_action(&parsed, &validation) {
-                            Ok(b) => b,
-                            Err(err) => {
-                                if let Some(guard) = reply_for_thread.lock().unwrap().take() {
-                                    guard.send(CommandReply::err(err.clone()));
-                                }
-                                let event = if let Some(days) = parsed.prune_preview_days() {
-                                    WorkerEvent::PruneDryRunFinished {
-                                        days,
-                                        view: Some(Box::new(view)),
-                                        result: Err(err),
-                                    }
-                                } else {
-                                    WorkerEvent::ActionFinished {
-                                        label: parsed.human_label(),
-                                        result: Err(err),
-                                    }
-                                };
-                                inbox
-                                    .lock()
-                                    .expect("agents inbox mutex poisoned")
-                                    .events
-                                    .push_back(event);
-                                wake();
-                                return;
-                            }
-                        };
-                        let exec_mode = if built.is_mutation {
-                            ActionExecMode::Mutation {
-                                timeout: mutation_timeout,
-                                term_grace: mutation_term_grace,
-                            }
-                        } else {
-                            ActionExecMode::BoundedRead {
-                                timeout: read_timeout,
-                            }
-                        };
-                        let result = run_action_process(
-                            &cli,
-                            &built.cli_args,
-                            &built.label,
-                            exec_mode,
-                            &shutdown_cancel,
-                        );
-                        if let Some(guard) = reply_for_thread.lock().unwrap().take() {
-                            guard.send(format_action_control_reply(&built.label, &result));
-                        }
-                        let ok = result.is_ok();
-                        let event = if let Some(days) = built.prune_preview_days {
-                            WorkerEvent::PruneDryRunFinished {
-                                days,
-                                view: Some(Box::new(view)),
-                                result,
-                            }
-                        } else {
-                            WorkerEvent::ActionFinished {
-                                label: built.label,
-                                result,
-                            }
-                        };
-                        inbox
-                            .lock()
-                            .expect("agents inbox mutex poisoned")
-                            .events
-                            .push_back(event);
-                        if ok && !built.refresh_slices.is_empty() {
-                            let (lock, cvar) = &*control;
-                            let mut ctrl =
-                                lock.lock().expect("agents worker control mutex poisoned");
-                            ctrl.internal.push_back(WorkerMsg::ActionDone {
-                                refresh_slices: built.refresh_slices,
-                            });
-                            cvar.notify_one();
-                        }
-                        wake();
-                    });
-                if let Err(err) = spawned {
-                    let msg = format!("could not spawn action thread: {err}");
-                    log::warn!("fleet action '{fallback_label}': {msg}");
-                    if let Some(guard) = reply_slot.lock().unwrap().take() {
-                        guard.send(CommandReply::err(format!("{fallback_label}: {msg}")));
-                    }
-                    let event = if let Some(days) = preview_days_on_err {
-                        WorkerEvent::PruneDryRunFinished {
-                            days,
-                            view: None,
-                            result: Err(msg),
-                        }
-                    } else {
-                        WorkerEvent::ActionFinished {
-                            label: fallback_label,
-                            result: Err(msg),
-                        }
-                    };
-                    self.inbox
-                        .lock()
-                        .expect("agents inbox mutex poisoned")
-                        .events
-                        .push_back(event);
-                    (self.wake)();
-                }
+            WorkerCmd::RunAction {
+                parsed,
+                built: None,
+                reply,
+            } => {
+                // Validate against a fresh read of just what the action needs.
+                let slices = parsed.needed_slices();
+                let payload = self.view_payload(&slices, true, true, None);
+                self.request(
+                    "",
+                    OP_VIEW,
+                    payload,
+                    Pending::ActionView {
+                        parsed,
+                        slices,
+                        reply,
+                    },
+                );
             }
             WorkerCmd::ReadItemDetail { kind, id } => {
-                self.request_item_detail(kind, &id);
+                self.pending_detail_item = Some((kind, id));
+                self.flush_pending_detail_item();
+                self.sync_reads_state();
+            }
+            WorkerCmd::Focus { want, resend } => {
+                if let Some(bus) = &self.bus {
+                    if resend {
+                        bus.resend_focus();
+                    }
+                    bus.set_focus(want);
+                }
             }
             WorkerCmd::SetHostFilter(filter) => {
                 if self.opts.host_filter == filter {
                     return;
                 }
                 self.opts.host_filter = filter;
-                if !self.active_want_fleet {
-                    if let Some(cli_hosts) = self
-                        .opts
-                        .host_filter
-                        .resolve_cli_hosts(self.local_host.as_deref())
-                    {
-                        self.local_only_view = false;
-                        self.manager_cli.hosts.clone_from(&cli_hosts);
-                        let _ = self.model.set_hosts(cli_hosts);
+                if self.active_want_fleet && !self.local_host.is_empty() {
+                    let hosts = self.opts.host_filter.hosts(&self.local_host);
+                    let eff = self.model.set_hosts(hosts);
+                    self.dispatch_effect(eff);
+                    if self.model.has_view && self.publish_snapshot(false) {
+                        (self.wake)();
                     }
-                    return;
-                }
-                if let Some(cli_hosts) = self
-                    .opts
-                    .host_filter
-                    .resolve_cli_hosts(self.local_host.as_deref())
-                {
-                    let was_not_following = self.probing_local_host
-                        || !self.model.follow
-                        || !self.follower.is_running();
-                    self.probing_local_host = false;
-                    self.local_only_view = false;
-                    self.retry_read_at = None;
-                    self.retry_read_delay = self.initial_backoff();
-                    self.manager_cli.hosts.clone_from(&cli_hosts);
-                    if was_not_following {
-                        // Leaving a local-host probe (or failed probe) for a resolved filter (e.g.
-                        // `HostFilter::All`): start following cleanly instead of stalling with
-                        // `model.follow == false`.
-                        self.reconnect_at = None;
-                        self.reconnect_delay = self.initial_backoff();
-                        self.awaiting_bus_connected = false;
-                        self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
-                        self.view_fresh = false;
-                        let _ = self.model.set_hosts(cli_hosts);
-                        let eff = self.model.start_follow();
-                        if let Err(why) = self.start_bus_stream() {
-                            self.model.following = Follow::Ended(why.clone());
-                            self.awaiting_bus_connected = true;
-                            self.record_bus_outage(why);
-                            self.schedule_reconnect();
-                        }
-                        self.dispatch_effect(eff);
-                        self.sync_reads_state();
-                    } else {
-                        let eff = self.model.set_hosts(cli_hosts);
-                        self.dispatch_effect(eff);
-                        self.sync_reads_state();
-                        if self.model.has_view && self.publish_snapshot(false) {
-                            (self.wake)();
-                        }
-                    }
-                } else {
-                    self.follower.stop_follow();
-                    self.model.stop_follow();
-                    self.reconnect_at = None;
-                    self.retry_read_at = None;
-                    self.awaiting_bus_connected = false;
-                    self.feed_state
-                        .lock()
-                        .expect("feed state mutex poisoned")
-                        .follower_pid = None;
-                    self.local_only_view = matches!(self.opts.host_filter, HostFilter::LocalOnly);
-                    self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
-                    self.view_fresh = false;
-                    if !self.probing_local_host {
-                        self.probing_local_host = true;
-                        self.spawn_local_probe();
-                    }
-                    self.sync_reads_state();
                 }
             }
         }
     }
+
+    /// `session_id` as the bus addresses it: qualified by its harness (`claude:<id>`) when this
+    /// host's session list knows it, so an id two harnesses share stays unambiguous; checked
+    /// against the wire's rules before it leaves.
+    fn qualified_session(&self, session_id: &str) -> Result<String, String> {
+        let harness = crate::projection::local_sessions(&self.model.view)
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.harness)
+            .filter(|h| !h.is_empty());
+        let qualified = match harness {
+            Some(h) => format!("{h}:{session_id}"),
+            None => session_id.to_string(),
+        };
+        agent_wire::validate_transcript_session_id(&qualified)
+            .map_err(|e| format!("session {session_id}: {e}"))?;
+        Ok(qualified)
+    }
+
+    // ── Bus ──────────────────────────────────────────────────────────────────
+
+    fn handle_note(&mut self, note: ControlNote) {
+        match note {
+            ControlNote::Up(hello) => self.bus_up(hello),
+            ControlNote::Down(reason) => self.bus_down(reason),
+            ControlNote::Reply(resp) => self.handle_reply(resp),
+            ControlNote::Event(ev) => {
+                if self.active_want_fleet {
+                    self.on_event(&ev);
+                }
+            }
+            ControlNote::Closing(c) => {
+                log::warn!(
+                    "control.sock is closing this connection: {} {}",
+                    c.reason,
+                    c.message
+                );
+            }
+            ControlNote::FocusAnswered => {}
+        }
+    }
+
+    fn bus_up(&mut self, hello: ControlHelloData) {
+        self.local_host.clone_from(&hello.local_host);
+        self.hello = Some(hello);
+        if !self.active_want_fleet {
+            return;
+        }
+        self.model.bus_started();
+        // Follows re-arm on the fresh session list the reconnect's reads deliver.
+        self.pending_restart_follows |= self.active_want_sessions;
+        let hosts = self.opts.host_filter.hosts(&self.local_host);
+        let eff = self.model.set_hosts(hosts);
+        self.dispatch_effect(eff);
+        // The client replays the subscription; its `connected` event reads every wanted slice.
+        if let Some(bus) = &self.bus {
+            bus.subscribe(self.model.follow_hosts());
+        }
+    }
+
+    fn bus_down(&mut self, reason: String) {
+        let was_up = self.hello.take().is_some();
+        if !self.active_want_fleet {
+            return;
+        }
+        let _ = self.model.bus_ended(&agent_manager_core::follow::Ended {
+            why: reason.clone(),
+            connected: was_up,
+        });
+        self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
+        self.view_fresh = false;
+        self.work_want_gen = self.work_want_gen.wrapping_add(1);
+        self.work_fresh = false;
+        self.record_bus_outage(reason);
+    }
+
+    // ── Loop ─────────────────────────────────────────────────────────────────
 
     fn next_work(&mut self) -> WorkItem {
         let (lock, cvar) = &*self.control;
@@ -886,47 +866,22 @@ impl WorkerState {
                 || ctrl.want_work != self.active_want_work
                 || ctrl.wanted_tab_slice != self.active_tab_slice
                 || ctrl.visible_gen != self.active_visible_gen
+                || ctrl.demand_seq != self.active_demand_seq
             {
-                return WorkItem::Demand {
+                return WorkItem::Demand(Demand {
+                    seq: ctrl.demand_seq,
                     want_fleet: ctrl.want_fleet,
                     want_sessions: ctrl.want_sessions,
                     want_work: ctrl.want_work,
                     wanted_tab_slice: ctrl.wanted_tab_slice,
                     visible_gen: ctrl.visible_gen,
-                };
+                });
             }
-            if let Some(msg) = ctrl.internal.pop_front() {
-                return WorkItem::Internal(Box::new(msg));
+            if let Some(note) = ctrl.notes.pop_front() {
+                return WorkItem::Note(Box::new(note));
             }
             if let Some(cmd) = ctrl.commands.pop_front() {
                 return WorkItem::Command(cmd);
-            }
-            if !self.active_want_fleet {
-                self.reconnect_at = None;
-                self.retry_read_at = None;
-            }
-            let next_timer = match (self.reconnect_at, self.retry_read_at) {
-                (Some(a), Some(b)) => Some(if a <= b { (a, true) } else { (b, false) }),
-                (Some(a), None) => Some((a, true)),
-                (None, Some(b)) => Some((b, false)),
-                (None, None) => None,
-            };
-            if let Some((due, is_reconnect)) = next_timer {
-                let now = Instant::now();
-                if now >= due {
-                    if is_reconnect {
-                        self.reconnect_at = None;
-                        return WorkItem::Reconnect;
-                    }
-                    self.retry_read_at = None;
-                    return WorkItem::RetryRead;
-                }
-                let wait_for = due.saturating_duration_since(now);
-                let (next_ctrl, _) = cvar
-                    .wait_timeout(ctrl, wait_for)
-                    .expect("agents worker control condvar poisoned");
-                ctrl = next_ctrl;
-                continue;
             }
             ctrl = cvar
                 .wait(ctrl)
@@ -935,60 +890,79 @@ impl WorkerState {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "worker entrypoint receives the shared coordination handles created by WallAgents::with_options"
-)]
-pub(super) fn run_agents_worker(
-    opts: WallAgentsOptions,
-    control: Arc<(Mutex<WorkerControl>, Condvar)>,
-    inbox: Arc<Mutex<WorkerInbox>>,
-    feed_state: Arc<Mutex<FeedState>>,
-    followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
-    shutdown_cancel: Arc<AtomicBool>,
-    worker_done: Arc<(Mutex<bool>, Condvar)>,
-    wake: Arc<dyn Fn() + Send + Sync>,
-) {
-    let _done_guard = WorkerDoneGuard(worker_done);
-    let mut state = WorkerState::new(
-        opts,
-        control,
-        inbox,
-        feed_state,
-        followers,
-        shutdown_cancel,
-        wake,
-    );
+/// What the window wants of the feed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Demand {
+    pub(crate) seq: u64,
+    pub(crate) want_fleet: bool,
+    pub(crate) want_sessions: bool,
+    pub(crate) want_work: bool,
+    pub(crate) wanted_tab_slice: Option<Slice>,
+    pub(crate) visible_gen: u64,
+}
+
+enum WorkItem {
+    Stop,
+    Demand(Demand),
+    Note(Box<ControlNote>),
+    Command(WorkerCmd),
+}
+
+/// The first non-empty line of what an action's reply says (its `output` when it has one).
+fn action_words(raw: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    let text = match &v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(o) => o
+            .get("output")
+            .or_else(|| o.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| raw.to_string(), str::to_string),
+        serde_json::Value::Null => String::new(),
+        _ => raw.to_string(),
+    };
+    if text.trim().is_empty() {
+        "done".to_string()
+    } else {
+        text
+    }
+}
+
+fn action_reply(label: &str, result: &Result<String, String>) -> CommandReply {
+    match result {
+        Ok(out) => {
+            let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
+            CommandReply::ok(format!("{label}: {}", first.trim()), None)
+        }
+        Err(err) => CommandReply::err(format!("{label} failed: {}", err.trim())),
+    }
+}
+
+/// The worker thread: runs until [`WorkerControl::stopped`].
+pub(crate) fn run_agents_worker(mut state: WorkerState) {
     loop {
         match state.next_work() {
             WorkItem::Stop => {
-                state.stop_all_feeds(false, true);
+                state.deactivate(false);
                 break;
             }
-            WorkItem::Demand {
-                want_fleet,
-                want_sessions,
-                want_work,
-                wanted_tab_slice,
-                visible_gen,
-            } => {
-                state.handle_demand(
-                    want_fleet,
-                    want_sessions,
-                    want_work,
-                    wanted_tab_slice,
-                    visible_gen,
-                );
+            WorkItem::Demand(d) => {
+                state.handle_demand(d);
                 #[cfg(test)]
                 {
-                    state
-                        .feed_state
-                        .lock()
-                        .expect("feed state mutex poisoned")
-                        .observed_visible_gen = visible_gen;
+                    let mut st = state.feed_state.lock().expect("feed state mutex poisoned");
+                    st.observed_visible_gen = d.visible_gen;
+                    st.handled_demand_seq = d.seq;
                 }
             }
-            WorkItem::Internal(msg) => state.handle_internal(*msg),
+            WorkItem::Note(note) => {
+                state.handle_note(*note);
+                #[cfg(test)]
+                {
+                    let mut st = state.feed_state.lock().expect("feed state mutex poisoned");
+                    st.handled_notes = st.handled_notes.wrapping_add(1);
+                }
+            }
             WorkItem::Command(cmd) => {
                 state.handle_cmd(cmd);
                 #[cfg(test)]
@@ -997,8 +971,55 @@ pub(super) fn run_agents_worker(
                     st.handled_commands = st.handled_commands.wrapping_add(1);
                 }
             }
-            WorkItem::Reconnect => state.handle_reconnect(),
-            WorkItem::RetryRead => state.handle_retry_read(),
+        }
+    }
+}
+
+impl WorkerState {
+    fn full_read_done(
+        &mut self,
+        read: ViewRead,
+        result: Result<View, String>,
+        view_fresh_gen: u64,
+        work_want_gen: u64,
+    ) {
+        if let Ok(view) = &result {
+            let lh = crate::projection::local_host_of(view);
+            if !lh.is_empty() {
+                self.local_host = lh.to_string();
+            }
+        }
+        let ok = result.is_ok();
+        let eff = self.model.full_read_done(&read, result, Utc::now());
+        if !self.active_want_fleet {
+            self.sync_reads_state();
+            return;
+        }
+        self.after_full_read(&read, ok, eff, view_fresh_gen, work_want_gen);
+    }
+
+    fn host_read_done(&mut self, read: HostRead, result: Result<View, String>) {
+        let ok = result.is_ok();
+        let eff = self.model.host_read_done(&read, result, Utc::now());
+        if !self.active_want_fleet {
+            self.sync_reads_state();
+            return;
+        }
+        self.after_host_read(&read, ok, eff);
+    }
+
+    fn item_read_done(&mut self, read: ItemRead, result: Result<ItemAnswer, String>) {
+        let ok = result.is_ok();
+        let eff = self.model.item_read_done(&read, result, Utc::now());
+        if !self.active_want_fleet {
+            self.sync_reads_state();
+            return;
+        }
+        self.dispatch_effect(eff);
+        let changed = ok && self.model.has_view && self.publish_snapshot(false);
+        self.sync_reads_state();
+        if changed {
+            (self.wake)();
         }
     }
 }

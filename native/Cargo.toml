@@ -54,8 +54,6 @@ glyph-vt = { path = "../crates/glyph-vt" }
 # The door a command line reaches the running wall by: `wallctl <verb ...>`.
 wall-control = { path = "../crates/wall-control" }
 term-session = { path = "../crates/term-session" }
-# The wall's live rmuxai fleet, session list, and transcript streams (`agent` CLI).
-agent-feed = { path = "../crates/agent-feed" }
 # The wall's rmuxai integration (WallAgents, its feed worker, fleet verbs); egui bridge stays here.
 wall-agents = { path = "../crates/wall-agents" }
 # The wall's runtime Slug font encoder, sprites, clusters, and growable atlas.

@@ -1,72 +1,66 @@
-//! Window-owned live `rmuxai` integration for the native terminal wall (`crates/agent-feed` +
-//! `agent-manager-core` + `wall_core::agent_views::AgentViews`).
+//! Window-owned live `rmuxai` integration for the native terminal wall, as a plain client of the
+//! local bus's `<bus_dir>/control.sock` (`agent-wire` envelopes) and `stream.sock`, viewed
+//! through `agent-manager-core`'s model and `wall_core::agent_views::AgentViews`.
 //!
-//! Drives rmuxai's `agent` CLI directly via `crates/agent-feed` and `agent_manager_core`'s shared
-//! [`FleetModel`](agent_feed::FleetModel) + [`BusFollower`](agent_feed::BusFollower) without blocking the window thread, without starting
-//! `agent-manager-core`'s own runner thread, and without ever reading a harness transcript directly
-//! (`agent` is the sole reader):
+//! The bus owns every fact (status, departed agents, sessions, redaction, focus); the wall only
+//! views it and asks for actions. It runs no `agent` process and reads no transcript file.
 //!
-//! 1. **Off-thread worker (`wall-agents-worker`)**: owns [`FleetModel`](agent_feed::FleetModel), [`BusFollower`](agent_feed::BusFollower) (`agent
-//!    -q events --all-hosts --json --all-kinds`), tracked in-flight `agent manage view` read
-//!    threads, and per-session [`LineFollower`]s (`agent transcript <path> --follow [--from <byte>]
-//!    -q`), waking the window through the shared `Arc<dyn Fn() + Send + Sync>` callback.
-//! 2. **Zero idle cost & slice-driven updates**:
-//!    - When no Agent View is open, no mounted terminal is an agent (`gx-*`, `agent-*`, `attached`
-//!      in `WallStore`, or `agent`/`wall-attach` in `termd` argv), and neither the Sidebar nor the
-//!      Palette is open, **zero** subprocesses run (`start_follow`/`stop_follow` kills and reaps
-//!      `agent events`, stops every transcript follower, and joins every in-flight `manage view`
-//!      read) and the worker blocks indefinitely on its [`Condvar`] (`0` timers, `0` polls, `0`
-//!      CPU).
-//!    - `Slice::Agents` is followed by default while active (including the per-host message
-//!      backlog merged with live `message` events); `Slice::Sessions` is requested **only** while
-//!      at least one Agent View is open (no periodic `agent sessions` poll timer).
-//!    - Routine bus outages keep `agent events` alive (`BusLine::Waiting` -> `BusLine::Connected`);
-//!      if the child itself exits unexpectedly after `Model::bus_ended` declines an immediate
-//!      restart, a fallback reconnect backs off from [`FLEET_INITIAL_BACKOFF`] (`5s`) up to
-//!      [`FLEET_MAX_BACKOFF`] (`30s`) while active.
-//! 3. **Window-thread [`WallAgents::pump`]**: non-blockingly syncs `WallStore`'s Agent View flags
+//! 1. **[`control`]**: one persistent connection for reads (`rpc`), events (`events_subscribe`)
+//!    and focus (`focus_set`/`focus_clear`, cleared by the bus on EOF). Reconnects on kernel
+//!    events on the bus directory: zero timers, zero polling.
+//! 2. **Off-thread worker (`wall-agents-worker`)**: the single writer of the fleet state. It
+//!    holds `agent-manager-core`'s [`Model`](agent_manager_core::Model) and answers its effects
+//!    with bus requests; it sleeps on one condvar with no timeout, woken by the window or the
+//!    control client.
+//!    - Events are subscribed only while something shows the fleet (an Agent View, an agent
+//!      terminal, the Sidebar, the Palette or the Fleet panel); otherwise the worker is idle.
+//!    - `Slice::Agents` is wanted whenever following; `Slice::Sessions` only while an Agent View
+//!      is open; work slices only while something shows work.
+//! 3. **Transcripts**: windows over `rpc transcript`, live follow over `stream.sock`
+//!    `transcript-session/<harness:id>` (`transcripts`), both scrubbed by the serving host.
+//! 4. **Window-thread [`WallAgents::pump`]**: non-blockingly syncs `WallStore`'s Agent View flags
 //!    and `termd` terminal metadata into [`AgentViews`], feeds the latest fleet snapshot and
-//!    deduplicated message edges to [`Wall::set_bus_snapshot`] / [`Wall::note_message`], folds
-//!    queued session lists and transcript pages/lines into [`AgentViews`], dispatches outbound
-//!    effects to the worker or `Wall`, and returns `true` iff any bus or Agent View state changed.
-//! 4. **The egui frame bridge lives in the wall's host** (`crates/wall-app/src/agents_panel.rs`, under
-//!    its `egui-ui` feature): it builds the Agent View panel's input from
-//!    [`WallAgents::views_host`] and [`WallAgents::views`] in egui logical points, and applies
-//!    the panel's side outputs (`take_clicked_focus_id` -> `terminal.focus`,
-//!    `take_stick_bottom_changes` -> [`WallAgents::apply_stick_bottom_changes`]) plus emitted
-//!    `wall.*` verbs. This crate depends on no window, GPU or egui.
+//!    message edges to [`Wall::set_bus_snapshot`] / [`Wall::note_message`], folds session lists
+//!    and transcript pages/lines into [`AgentViews`], dispatches outbound effects to the worker
+//!    or `Wall`, and returns `true` iff any bus or Agent View state changed.
+//! 5. **The egui frame bridge lives in the wall's host** (`crates/wall-app/src/agents_panel.rs`,
+//!    under its `egui-ui` feature). This crate depends on no window, GPU or egui.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
-use agent_feed::{
-    manager_prune_confirm, FleetMessage, FleetSnapshot, HostFilter, ItemKind, LineFollower, View,
-};
-use wall_core::agent_view::AgentSession;
+use agent_manager_core::commands::prune_confirm as manager_prune_confirm;
+use agent_manager_core::follow::ItemKind;
+use agent_manager_core::{MessageLine as FleetMessage, View};
 use wall_core::agent_views::{AgentViews, AgentViewsEffect, ScrollTarget, TermdTerminalStatus};
 use wall_core::config::AgentSide;
-use wall_core::fleet::{AgentOffers, FleetPanelData, FleetPrunePreview, FleetTab, FleetWork};
+use wall_core::fleet::{FleetPanelData, FleetPrunePreview, FleetTab, FleetWork};
 use wall_core::store::AgentViewState;
 use wall_core::wall::Wall;
 
-mod exec;
+pub mod control;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_bus;
 mod feed;
+mod focus;
 mod host;
+mod hosts;
 mod options;
 mod projection;
-mod reads;
 mod slices;
 #[cfg(test)]
 mod tests;
+mod transcripts;
 mod verbs;
 mod worker;
 
-use exec::cap_prune_preview_output;
 use host::WallHostAdapter;
-pub use options::{LiveTerminalMeta, WallAgentsOptions};
+pub use hosts::HostFilter;
+pub use options::{
+    agent_binary, control_socket_for, find_agent_binary, LiveTerminalMeta, WallAgentsOptions,
+};
 
 /// Explicit agent lifecycle event plumbed directly from `rmuxai`'s `BusEvent::Agent`
 /// (`agent events --all-hosts --json --all-kinds`), driving panel auto-open (`spawned`) and
@@ -116,40 +110,29 @@ impl DepartedReads {
         self.hosts.extend(other.hosts);
     }
 }
-use projection::{
-    agent_side_str, bus_stale_at, fleet_snapshot_to_bus, session_info_to_agent_session,
-};
+use projection::{agent_side_str, bus_stale_at};
 use slices::fleet_tab_slice;
-use worker::{run_agents_worker, FeedState, WorkerCmd, WorkerControl, WorkerEvent, WorkerInbox};
+use worker::{
+    run_agents_worker, FeedState, Followers, WorkerCmd, WorkerControl, WorkerEvent, WorkerInbox,
+    WorkerState,
+};
 
-/// Initial fallback reconnect / failed-read retry delay (`5s`).
-pub const FLEET_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
+/// Maximum bytes kept from a prune dry-run's output, so a huge preview can't bloat `Wall` or the
+/// egui confirmation layout (`V3`).
+const MAX_PRUNE_PREVIEW_BYTES: usize = 8 * 1024;
 
-/// Upper cap on exponential fallback reconnect / failed-read retry backoff (`30s`).
-pub const FLEET_MAX_BACKOFF: Duration = Duration::from_secs(30);
+fn cap_prune_preview_output(raw: &str) -> String {
+    if raw.len() <= MAX_PRUNE_PREVIEW_BYTES {
+        return raw.to_string();
+    }
+    let mut end = MAX_PRUNE_PREVIEW_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… (dry-run output truncated)", &raw[..end])
+}
 
-/// Upper bound on a single `agent manage view` subprocess before it is killed and retried (`15s`).
-pub const VIEW_READ_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Safety ceiling on a mutating `agent` action subprocess (prune, backup, remote SSH stop/revive,
-/// etc.): never SIGKILLed at the 15 s view-read timeout; on ceiling sends `SIGTERM` with a grace
-/// period before escalating to `SIGKILL`. Closing the wall leaves a running mutation in its own
-/// process group to finish cleanly (`A1`).
-pub const MUTATION_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-/// Grace period between `SIGTERM` and `SIGKILL` when interrupting an in-flight mutating action
-/// on the 10-minute safety ceiling (`A1`).
-const MUTATION_TERM_GRACE: Duration = Duration::from_secs(5);
-
-/// Grace period for a healthy in-flight `agent manage view` read to finish cleanly on
-/// `stop_follow` before the worker cancels and kills it (`500ms`).
-const STOP_READ_JOIN_GRACE: Duration = Duration::from_millis(500);
-
-/// Upper bound on [`WallAgents::shutdown`] waiting for the worker thread on the window thread
-/// (`1s`) before detaching, so `Drop` never hangs the window.
-const SHUTDOWN_JOIN_BOUND: Duration = Duration::from_secs(1);
-
-/// Window-owned coordinator bridging `crates/agent-feed`, `agent-manager-core`,
+/// Window-owned coordinator bridging the bus's `control.sock`, `agent-manager-core`,
 /// `wall_core::wall::Wall`, `wall_core::agent_views::AgentViews`, and the egui Agent View
 /// companion cards.
 pub struct WallAgents {
@@ -157,23 +140,21 @@ pub struct WallAgents {
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     inbox: Arc<Mutex<WorkerInbox>>,
     feed_state: Arc<Mutex<FeedState>>,
-    followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>>,
-    shutdown_cancel: Arc<AtomicBool>,
-    worker_done: Arc<(Mutex<bool>, Condvar)>,
+    followers: Followers,
     worker: Option<JoinHandle<()>>,
     synced_store_views: BTreeMap<String, AgentViewState>,
     synced_termd_rows: Vec<TermdTerminalStatus>,
     synced_stick_bottom: HashMap<String, bool>,
     scrolled_rows: HashMap<String, u64>,
     live_meta: HashMap<String, LiveTerminalMeta>,
-    last_fleet: Option<FleetSnapshot>,
-    last_agent_offers: HashMap<(String, String), AgentOffers>,
+    /// The fleet last handed to the wall, as the worker published it (its `work` the window's).
+    last_fleet: Option<wall_core::bus::AgentsSnapshot>,
     /// Last projected fleet work (`tasks` / `decisions`), preserved across idle/outage transitions
     /// (with `stale = true`) so the topbar badge keeps the last known count per hub-d17 A.
     last_work: FleetWork,
     last_selected_item: Option<(ItemKind, String)>,
     /// `(session_gen, change_seq)` of the last snapshot/error pulled from `feed_state`,
-    /// avoiding per-frame full `FleetSnapshot` clones while unchanged.
+    /// avoiding per-frame snapshot clones while unchanged.
     last_feed_key: Option<(u64, u64)>,
     /// The last pump at which a running feed had confirmed a snapshot and was up: when the
     /// fleet in `last_fleet` was last known to be current.
@@ -197,6 +178,9 @@ pub struct WallAgents {
     /// `loading_earlier`, and flushed once visible again for sessions still bound to open views.
     deferred_session_reads: Vec<(String, Option<i64>, u64)>,
     last_notice: Option<String>,
+    /// The persistent client for the local bus's `control.sock` (`None` without one).
+    bus: Option<Arc<control::ControlClient>>,
+    focus: focus::FocusPublish,
     #[cfg(test)]
     delivered_messages: Vec<(FleetMessage, bool)>,
 }
@@ -215,32 +199,51 @@ impl WallAgents {
         let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
         let inbox = Arc::new(Mutex::new(WorkerInbox::default()));
         let feed_state = Arc::new(Mutex::new(FeedState::default()));
-        let followers: Arc<Mutex<HashMap<String, Arc<LineFollower>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let shutdown_cancel = Arc::new(AtomicBool::new(false));
-        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let followers: Followers = Arc::new(Mutex::new(HashMap::new()));
 
-        let control_bg = Arc::clone(&control);
-        let inbox_bg = Arc::clone(&inbox);
-        let feed_bg = Arc::clone(&feed_state);
-        let followers_bg = Arc::clone(&followers);
-        let shutdown_bg = Arc::clone(&shutdown_cancel);
-        let done_bg = Arc::clone(&worker_done);
+        // The control client's notes go to the worker, in order; focus answers and up/down also
+        // wake the window (it reports focus and bus state).
+        let bus = opts.control_socket.clone().and_then(|path| {
+            let notes = Arc::clone(&control);
+            let wake_bus = Arc::clone(&wake);
+            let sink: control::ControlSink = Arc::new(move |note| {
+                let wake_window = matches!(
+                    note,
+                    control::ControlNote::FocusAnswered
+                        | control::ControlNote::Up(_)
+                        | control::ControlNote::Down(_)
+                );
+                {
+                    let (lock, cvar) = &*notes;
+                    let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                    ctrl.notes.push_back(note);
+                    cvar.notify_one();
+                }
+                if wake_window {
+                    wake_bus();
+                }
+            });
+            match control::ControlClient::start(path.clone(), sink) {
+                Ok(c) => Some(Arc::new(c)),
+                Err(e) => {
+                    log::warn!("control.sock client for {}: {e}", path.display());
+                    None
+                }
+            }
+        });
 
+        let state = WorkerState::new(
+            opts,
+            bus.clone(),
+            Arc::clone(&control),
+            Arc::clone(&inbox),
+            Arc::clone(&feed_state),
+            Arc::clone(&followers),
+            wake,
+        );
         let worker = thread::Builder::new()
             .name("wall-agents-worker".to_string())
-            .spawn(move || {
-                run_agents_worker(
-                    opts,
-                    control_bg,
-                    inbox_bg,
-                    feed_bg,
-                    followers_bg,
-                    shutdown_bg,
-                    done_bg,
-                    wake,
-                )
-            })
+            .spawn(move || run_agents_worker(state))
             .expect("spawning wall-agents-worker thread must succeed");
 
         Self {
@@ -249,8 +252,6 @@ impl WallAgents {
             inbox,
             feed_state,
             followers,
-            shutdown_cancel,
-            worker_done,
             worker: Some(worker),
             synced_store_views: BTreeMap::new(),
             synced_termd_rows: Vec::new(),
@@ -258,7 +259,6 @@ impl WallAgents {
             scrolled_rows: HashMap::new(),
             live_meta: HashMap::new(),
             last_fleet: None,
-            last_agent_offers: HashMap::new(),
             last_work: FleetWork::default(),
             last_selected_item: None,
             last_feed_key: None,
@@ -271,6 +271,8 @@ impl WallAgents {
             visible_gen: 0,
             deferred_session_reads: Vec::new(),
             last_notice: None,
+            bus,
+            focus: focus::FocusPublish::default(),
             #[cfg(test)]
             delivered_messages: Vec::new(),
         }
@@ -281,12 +283,12 @@ impl WallAgents {
         &self.delivered_messages
     }
 
-    /// Whether the background worker is completely idle: not following the bus, zero in-flight
-    /// `agent manage view` reads, no live `agent events` child, and no transcript followers.
+    /// Whether the background worker is completely idle: not following the bus, no fleet read
+    /// awaiting an answer, and no transcript followers.
     pub fn is_idle(&self) -> bool {
         let feed_idle = {
             let state = self.feed_state.lock().expect("feed state mutex poisoned");
-            !state.active && state.in_flight_reads == 0 && state.follower_pid.is_none()
+            !state.active && state.in_flight_reads == 0
         };
         let followers_empty = self
             .followers
@@ -294,6 +296,13 @@ impl WallAgents {
             .expect("agents followers mutex poisoned")
             .is_empty();
         feed_idle && followers_empty
+    }
+
+    /// The local bus's `stream.sock`, as its `control.sock` `hello` reports it (`None` before the
+    /// bus first answered).
+    pub fn stream_socket(&self) -> Option<std::path::PathBuf> {
+        let hello = self.bus.as_ref()?.hello()?;
+        (!hello.stream_socket.is_empty()).then(|| hello.stream_socket.into())
     }
 
     /// Underlying [`AgentViews`] state machine.
@@ -314,7 +323,6 @@ impl WallAgents {
     ) -> Option<wall_core::agent_views::AgentViewDescriptor> {
         let host = WallHostAdapter {
             wall,
-            fleet: self.last_fleet.as_ref(),
             live_meta: &self.live_meta,
         };
         self.views.describe(&host, id)
@@ -329,7 +337,6 @@ impl WallAgents {
     ) -> Result<(), String> {
         let host = WallHostAdapter {
             wall,
-            fleet: self.last_fleet.as_ref(),
             live_meta: &self.live_meta,
         };
         self.views.set_stick_bottom(&host, id, at_bottom)
@@ -426,12 +433,17 @@ impl WallAgents {
     }
 
     /// Update the wall's `agent_hosts` filter at runtime (forwarding to `Model::set_hosts`,
-    /// pruning removed hosts immediately, and restarting `events` / refreshing `manage view` when
-    /// active; zero subprocesses are started while idle).
+    /// pruning removed hosts immediately, and re-subscribing and reading what it now covers
+    /// while active; nothing is asked of the bus while idle).
     pub fn set_host_filter(&mut self, filter: HostFilter) {
+        self.send_worker(WorkerCmd::SetHostFilter(filter));
+    }
+
+    /// Hands `cmd` to the worker.
+    fn send_worker(&self, cmd: WorkerCmd) {
         let (lock, cvar) = &*self.control;
         let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
-        ctrl.commands.push_back(WorkerCmd::SetHostFilter(filter));
+        ctrl.commands.push_back(cmd);
         cvar.notify_one();
     }
 
@@ -529,7 +541,6 @@ impl WallAgents {
         {
             let host = WallHostAdapter {
                 wall,
-                fleet: self.last_fleet.as_ref(),
                 live_meta: &self.live_meta,
             };
             self.views.prune(&host, |id| wall.terminal(id).is_some());
@@ -547,7 +558,6 @@ impl WallAgents {
         if next_termd_rows != self.synced_termd_rows {
             let host = WallHostAdapter {
                 wall,
-                fleet: self.last_fleet.as_ref(),
                 live_meta: &self.live_meta,
             };
             self.views.sync_termd_status(&host, &next_termd_rows);
@@ -557,12 +567,11 @@ impl WallAgents {
         // 3. Reconcile WallStore's durable AgentViewState (`open`, `side`, `session`, `filters`).
         self.sync_store_into_views(wall);
 
-        // 4. Pull the latest fleet snapshot / error from `FeedState` (driven by
-        //    `agent_manager_core::Model` + `Follower` on `wall-agents-worker`).
+        // 4. Pull the latest fleet snapshot / error from `FeedState` (published by
+        //    `wall-agents-worker` from the bus's view).
         struct FeedUpdate {
             has_fresh_snapshot: bool,
-            snapshot: Option<FleetSnapshot>,
-            agent_offers: HashMap<(String, String), AgentOffers>,
+            snapshot: Option<wall_core::bus::AgentsSnapshot>,
             work: FleetWork,
             panel_data: FleetPanelData,
             error: Option<String>,
@@ -589,7 +598,6 @@ impl WallAgents {
                     FeedPoll::Updated(Box::new(FeedUpdate {
                         has_fresh_snapshot: state.has_fresh_snapshot,
                         snapshot: state.snapshot.clone(),
-                        agent_offers: state.agent_offers.clone(),
                         work: state.work.clone(),
                         panel_data: state.panel_data.clone(),
                         error: state.error.clone(),
@@ -631,7 +639,6 @@ impl WallAgents {
             let FeedUpdate {
                 has_fresh_snapshot,
                 snapshot,
-                agent_offers,
                 work,
                 panel_data,
                 error,
@@ -665,15 +672,13 @@ impl WallAgents {
                     // anew (the sidebar closed and opened again) counts from 1 again, so
                     // until 2026-11-27 its first snapshot could carry the generation the
                     // last follower ended on and be taken for the fleet already shown.
-                    let fleet_changed = self.last_fleet.as_ref() != Some(&snap)
-                        || self.last_agent_offers != agent_offers;
+                    let fleet_changed = self.last_fleet.as_ref() != Some(&snap);
                     let work_changed = self.last_work != effective_work;
                     if fleet_changed || reason != self.last_bus_reason {
-                        let bus_snap =
-                            fleet_snapshot_to_bus(&snap, &agent_offers, effective_work.clone());
+                        let mut bus_snap = snap.clone();
+                        bus_snap.work = effective_work.clone();
                         wall.set_bus_snapshot(Some(bus_snap), reason.clone());
                         self.last_fleet = Some(snap);
-                        self.last_agent_offers = agent_offers;
                         self.last_work = effective_work;
                         self.last_bus_reason = reason;
                         bus_changed = true;
@@ -703,14 +708,9 @@ impl WallAgents {
                         stale_work.stale = true;
                     }
                     self.last_work = stale_work.clone();
-                    wall.set_bus_snapshot(
-                        Some(fleet_snapshot_to_bus(
-                            prev,
-                            &self.last_agent_offers,
-                            stale_work,
-                        )),
-                        reason.clone(),
-                    );
+                    let mut bus_snap = prev.clone();
+                    bus_snap.work = stale_work;
+                    wall.set_bus_snapshot(Some(bus_snap), reason.clone());
                 } else {
                     wall.set_bus_snapshot(None, reason.clone());
                     wall.set_bus_stale(None);
@@ -743,17 +743,12 @@ impl WallAgents {
                     sessions,
                     restart_follows,
                 } => {
-                    let mapped: Vec<AgentSession> = sessions
-                        .iter()
-                        .filter_map(session_info_to_agent_session)
-                        .collect();
                     let host = WallHostAdapter {
                         wall,
-                        fleet: self.last_fleet.as_ref(),
                         live_meta: &self.live_meta,
                     };
                     self.views
-                        .apply_session_list(&host, mapped, restart_follows);
+                        .apply_session_list(&host, sessions, restart_follows);
                 }
                 WorkerEvent::SessionsError(err) => {
                     self.views.set_unavailable(Some(err));
@@ -821,18 +816,17 @@ impl WallAgents {
                     Ok(win) => {
                         let host = WallHostAdapter {
                             wall,
-                            fleet: self.last_fleet.as_ref(),
                             live_meta: &self.live_meta,
                         };
-                        if let Err(e) = self.views.apply_read_jsonl(
+                        self.views.apply_read_page(
                             &host,
                             &session_id,
-                            &win.lines,
-                            win.size,
-                            until,
-                        ) {
-                            self.views.apply_read_error(&session_id, until, e);
-                        }
+                            wall_core::agent_views::SessionReadPage {
+                                frames: win.frames,
+                                transcript_size: win.size,
+                                until,
+                            },
+                        );
                     }
                     Err(err) => {
                         self.views.apply_read_error(&session_id, until, err);
@@ -844,14 +838,14 @@ impl WallAgents {
             }
         }
 
-        // 6. Drain live `agent transcript --follow` line batches without holding the map mutex
-        //    across folding or follower cleanup.
-        let active_followers: Vec<(String, Arc<LineFollower>)> = {
+        // 6. Drain live `transcript-session/<harness:id>` event batches without holding the map mutex across
+        //    folding or follower cleanup.
+        let active_followers: Vec<(String, Arc<transcripts::TranscriptFollower>)> = {
             let guard = self
                 .followers
                 .lock()
                 .expect("agents followers mutex poisoned");
-            let mut list: Vec<(String, Arc<LineFollower>)> = guard
+            let mut list: Vec<(String, Arc<transcripts::TranscriptFollower>)> = guard
                 .iter()
                 .map(|(sid, f)| (sid.clone(), Arc::clone(f)))
                 .collect();
@@ -861,14 +855,13 @@ impl WallAgents {
         let mut finished_sessions = Vec::new();
         for (session_id, follower) in active_followers {
             let batch = follower.take_batch();
-            if !batch.lines.is_empty() {
+            if !batch.frames.is_empty() {
                 let host = WallHostAdapter {
                     wall,
-                    fleet: self.last_fleet.as_ref(),
                     live_meta: &self.live_meta,
                 };
                 self.views
-                    .apply_live_jsonl(&host, &session_id, &batch.lines);
+                    .apply_live_frames(&host, &session_id, &batch.frames);
             }
             if batch.ended {
                 if let Some(err) = batch.error {
@@ -1017,7 +1010,6 @@ impl WallAgents {
             if self.visible && any_open_view {
                 let host = WallHostAdapter {
                     wall,
-                    fleet: self.last_fleet.as_ref(),
                     live_meta: &self.live_meta,
                 };
                 let open_mounted_sids: HashSet<String> = wall
@@ -1108,7 +1100,8 @@ impl WallAgents {
         };
         for (m, live) in pending_messages {
             let arrived = live.then_some(now_ms);
-            if wall.note_message(&m.from, &m.to, &m.preview, Some(&m.at), arrived) > 0 {
+            let at = m.at.format_or_empty();
+            if wall.note_message(&m.from, &m.to, &m.preview, Some(&at), arrived) > 0 {
                 wall_mutated = true;
             }
             #[cfg(test)]
@@ -1128,6 +1121,9 @@ impl WallAgents {
             ctrl.want_work = want_work;
             ctrl.wanted_tab_slice = wanted_tab_slice;
             ctrl.visible_gen = self.visible_gen;
+            if demand_changed {
+                ctrl.demand_seq = ctrl.demand_seq.wrapping_add(1);
+            }
             let has_cmds = !outbound_cmds.is_empty();
             ctrl.commands.extend(outbound_cmds);
             if demand_changed || has_cmds {
@@ -1147,50 +1143,34 @@ impl WallAgents {
         self.any_mounted_open_view(wall)
     }
 
-    /// Stop the background worker, bus follower, in-flight view reads, and all active transcript
-    /// followers cleanly, bounding the wait so `Drop` never blocks the window thread indefinitely.
+    /// Stop the background worker and every transcript follower. The worker never blocks (its
+    /// only waits are on its condvar), so joining it is immediate. The bus connection closes when
+    /// the last handle drops, which clears this wall's focus on the bus.
     pub fn shutdown(&mut self) {
-        self.shutdown_cancel.store(true, Ordering::Relaxed);
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
             ctrl.stopped = true;
             ctrl.want_fleet = false;
             ctrl.want_sessions = false;
+            // Dropping queued commands answers any waiting `wallctl` ("shutting down").
             ctrl.commands.clear();
             cvar.notify_all();
         }
-        let followers: Vec<Arc<LineFollower>> = self
+        let followers: Vec<_> = self
             .followers
             .lock()
             .expect("agents followers mutex poisoned")
             .drain()
             .map(|(_, f)| f)
             .collect();
-        for f in followers {
+        for f in &followers {
             f.stop();
         }
         if let Some(handle) = self.worker.take() {
-            let deadline = Instant::now() + SHUTDOWN_JOIN_BOUND;
-            let (lock, cvar) = &*self.worker_done;
-            let mut done = lock.lock().expect("worker done mutex poisoned");
-            while !*done {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next, _) = cvar
-                    .wait_timeout(done, remaining)
-                    .expect("worker done condvar poisoned");
-                done = next;
-            }
-            if *done {
-                drop(done);
-                let _ = handle.join();
-            } else {
-                log::warn!("wall-agents-worker did not stop within {SHUTDOWN_JOIN_BOUND:?}; detaching on shutdown");
-            }
+            let _ = handle.join();
         }
+        self.bus = None;
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────────
@@ -1249,7 +1229,6 @@ impl WallAgents {
 
         let host = WallHostAdapter {
             wall,
-            fleet: self.last_fleet.as_ref(),
             live_meta: &self.live_meta,
         };
 
@@ -1291,7 +1270,6 @@ impl WallAgents {
     fn rebind_open_views(&mut self, wall: &Wall) {
         let host = WallHostAdapter {
             wall,
-            fleet: self.last_fleet.as_ref(),
             live_meta: &self.live_meta,
         };
         let open_ids: Vec<(String, AgentSide)> = wall
@@ -1311,7 +1289,6 @@ impl WallAgents {
     fn any_mounted_open_view(&self, wall: &Wall) -> bool {
         let host = WallHostAdapter {
             wall,
-            fleet: self.last_fleet.as_ref(),
             live_meta: &self.live_meta,
         };
         wall.model()

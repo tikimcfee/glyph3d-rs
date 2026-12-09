@@ -2,19 +2,22 @@
 name = "wall-agents"
 version = "0.1.0"
 edition = "2021"
-description = "The terminal wall's rmuxai integration: WallAgents, its feed worker, fleet projections and verbs, with no window, GPU or egui."
+description = "The terminal wall's rmuxai integration over the bus's control.sock: WallAgents, its feed worker, fleet projections and verbs, with no window, GPU or egui."
+
+[features]
+# `fake_bus`: an in-process control.sock/stream.sock for the wall's host's tests.
+test-support = []
 
 [dependencies]
-agent-feed = { path = "../agent-feed" }
+agent-manager-core = { workspace = true }
+agent-wire = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+serde = { version = "1", features = ["derive"] }
+termd-client = { path = "../termd-client" }
 term-session = { path = "../term-session" }
 wall-core = { path = "../wall-core" }
 log = "0.4"
 serde_json = "1"
-
-# Non-reaping `waitid(..., WEXITED | WNOHANG | WNOWAIT)` and process-group `kill(-pgid, SIGKILL)`
-# for bounded `agent manage view` reads and fleet actions.
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

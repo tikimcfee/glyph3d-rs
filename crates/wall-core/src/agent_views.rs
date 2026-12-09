@@ -205,6 +205,23 @@ impl AgentStreamFrame {
                 obj.get("type")
             ));
         }
+        Self::event_from_object(value, obj, where_ctx)
+    }
+
+    /// Parse one transcript event object as the bus serves it (`rpc transcript` pages and
+    /// `stream.sock` `transcript/<agent>` event frames): an EVENTS.md event with no `type` key.
+    pub fn from_event_value(value: &serde_json::Value, where_ctx: &str) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| format!("[agentEvents] {where_ctx}: not a JSON object"))?;
+        Self::event_from_object(value, obj, where_ctx)
+    }
+
+    fn event_from_object(
+        value: &serde_json::Value,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        where_ctx: &str,
+    ) -> Result<Self, String> {
         let id = obj
             .get("id")
             .and_then(|v| v.as_str())

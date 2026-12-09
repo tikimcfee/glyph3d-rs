@@ -82,13 +82,13 @@ and dispatches winit's events to the files beside it, one job each: `pointer`,
   `News` (`Filled`, `Resized`, `Title`, `Modes`, `Ended`, `Disconnected`),
   waking the event loop through `EventLoopProxy<Wake>`. `WallAgents`
   (`crates/wall-agents`; its worker
-  thread in `worker.rs`, `reads.rs`, `feed.rs` and `slices.rs`) drives `agent-manager-core`'s `Model` + `Follower` (through
-  `agent-feed`'s `AgentCli` and projections, plus `LineFollower` for open
-  transcripts) into `wall_core::bus` and `wall_core::agent_views::AgentViews`
-  on a `Condvar`-parked worker thread (zero subprocesses when no agent
+  thread in `worker.rs`, `feed.rs` and `slices.rs`) drives `agent-manager-core`'s `Model`
+  over the bus's `control.sock` (and `stream.sock` for open transcripts) into
+  `wall_core::bus` and `wall_core::agent_views::AgentViews` on a `Condvar`-parked
+  worker thread (no subscription, no request and no wake-up when no agent
   terminal, Agent View, sidebar, or palette is active; `Slice::Sessions`
-  requested only while an Agent View is open) using the same coalesced `Wake`
-  gate.
+  requested only while an Agent View is open; no `agent` subprocess ever)
+  using the same coalesced `Wake` gate.
 - **`wall_core::wall::WallFrame` → `describe.rs` → `chrome.rs` → `WallRenderer`
   + `WallUi` / `mount`**: `Wall::frame()` produces a device-free description;
   `describe::describe_frame_chrome_with_scrollback` delegates every canvas

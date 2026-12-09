@@ -1,121 +1,234 @@
-//! Shared test helpers: scratch dirs, stub `agent` scripts, waits and test views.
+//! Shared test helpers: a fake bus with a `WallAgents` and a `Wall` on it, event-driven waits
+//! (on the wall's own wake callback, never a sleep), and test views.
+
+use std::sync::Condvar;
+use std::time::Instant;
+
+use agent_manager_core::{AgentRow, HostView, Slice};
 
 use super::*;
-use agent_feed::AgentCli;
-use agent_feed::Slice;
+use crate::fake_bus::{FakeBus, CEILING};
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Counts the wall's wake-ups and lets a test wait for the next one.
+#[derive(Default)]
+pub(super) struct Wakes {
+    /// The wall's wake-ups.
+    count: Mutex<u64>,
+    /// The wall's wake-ups plus the fake bus's changes: what `pump_until` waits on.
+    any: Mutex<u64>,
+    cvar: Condvar,
+}
 
-pub(super) struct Scratch(pub(super) PathBuf);
-
-impl Scratch {
-    pub(super) fn new(label: &str) -> Self {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "wall-agents-test-{label}-{}-{n}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+impl Wakes {
+    pub(super) fn callback(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let me = Arc::clone(self);
+        Arc::new(move || {
+            *me.count.lock().unwrap() += 1;
+            *me.any.lock().unwrap() += 1;
+            me.cvar.notify_all();
+        })
     }
-}
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    /// Counts a fake bus change (not a wall wake-up).
+    pub(super) fn bus_callback(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let me = Arc::clone(self);
+        Arc::new(move || {
+            *me.any.lock().unwrap() += 1;
+            me.cvar.notify_all();
+        })
     }
-}
 
-pub(super) fn write_stub(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-}
+    fn any(&self) -> u64 {
+        *self.any.lock().unwrap()
+    }
 
-/// How long a test waits for the stub `agent` CLI to be run and read. It returns as soon
-/// as the answer is there, so the room costs nothing on a quiet machine. At three seconds
-/// (until 2026-11-27) one of these failed under a load average of 8 to 11, with nothing
-/// wrong but the wait: a subprocess start can take that long beside other builds. (The
-/// same class agent-feed's own tests gave a minute for.)
-pub(super) const STUB_WAIT: Duration = Duration::from_secs(60);
+    pub(super) fn count(&self) -> u64 {
+        *self.count.lock().unwrap()
+    }
 
-/// The calls a stub logged, one per line, whole lines only: a last line the stub is still
-/// writing (no newline yet) is left out. A wait that counted it read `task\tupdate` for a
-/// call whose line went on to its arguments (2026-12-05, under load).
-pub(super) fn logged_calls(path: &Path) -> Vec<String> {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
-    whole.lines().map(str::to_string).collect()
-}
-
-pub(super) fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return true;
+    /// Waits for a wall wake or bus change after `seen` (an `any` count), or until `deadline`.
+    fn wait_past(&self, seen: u64, deadline: Instant) -> u64 {
+        let mut c = self.any.lock().unwrap();
+        while *c <= seen {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            c = self.cvar.wait_timeout(c, left).unwrap().0;
         }
-        thread::sleep(Duration::from_millis(10));
+        *c
     }
-    pred()
 }
 
-/// A stub `agent` serving `manage view --json` from `view` and `events --all-hosts --json
-/// --all-kinds` (printing `connected`, writing its pid to `pid`, then sleeping); while `down`
-/// exists both die at once with `the bus is down` on stderr.
-pub(super) fn write_fleet_stub(stub: &Path, view: &Path, pid: &Path, down: &Path) {
-    write_stub(
-        stub,
-        &format!(
-            "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
-             case \"${{1:-}}\" in\n\
-             manage)\n\
-               if [ -f '{down}' ]; then echo 'the bus is down' >&2; exit 1; fi\n\
-               cat '{view}'\n\
-               ;;\n\
-             events)\n\
-               if [ -f '{down}' ]; then echo 'the bus is down' >&2; exit 1; fi\n\
-               echo $$ > '{pid}'\n\
-               printf '{{\"kind\":\"connected\"}}\\n'\n\
-               exec sleep 600 ;;\n\
-             esac\n",
-            down = down.display(),
-            pid = pid.display(),
-            view = view.display(),
-        ),
-    );
+/// A fake bus, the wall's agent feed on it, and a wall to pump into.
+pub(super) struct Rig {
+    pub(super) bus: FakeBus,
+    pub(super) agents: WallAgents,
+    pub(super) wall: Wall,
+    pub(super) wakes: Arc<Wakes>,
 }
 
-/// One local agent, `name`, with `status`, as an `agent manage view --json` payload.
-pub(super) fn fleet_view_json(name: &str, status: &str) -> String {
-    serde_json::json!({
-        "at": "2026-11-27T10:00:00Z",
-        "host": "laptop-2",
-        "hosts": [{
-            "host": "laptop-2",
-            "reachable": true,
-            "slices": ["agents"],
-            "data": { "dir": "/s/main" },
-            "agents": [{
-                "name": name,
-                "backend": "claude",
-                "session": name,
-                "namespace": "agents",
-                "created_at": "2026-11-27T10:00:00Z",
-                "live": true,
-                "attached": true,
-                "status": status
-            }]
-        }]
-    })
-    .to_string()
+impl Rig {
+    /// A rig whose bus is host `local` serving `view`, with `filter`.
+    pub(super) fn new(local: &str, view: View, filter: HostFilter) -> Self {
+        let bus = FakeBus::start(local);
+        bus.set_view(view);
+        let wakes = Arc::new(Wakes::default());
+        bus.observe(wakes.bus_callback());
+        let agents = WallAgents::with_options(
+            WallAgentsOptions {
+                control_socket: Some(bus.control_path()),
+                host_filter: filter,
+                ..WallAgentsOptions::default()
+            },
+            wakes.callback(),
+        );
+        Self {
+            bus,
+            agents,
+            wall: Wall::in_memory(RulesOptions::default()),
+            wakes,
+        }
+    }
+
+    pub(super) fn pump(&mut self) -> bool {
+        let now = self.wall.now_ms();
+        self.agents.pump(&mut self.wall, now)
+    }
+
+    /// Pumps, then waits for wake-ups and pumps again, until `pred` holds; panics after the
+    /// ceiling with `what`.
+    pub(super) fn pump_until(&mut self, what: &str, mut pred: impl FnMut(&mut Self) -> bool) {
+        let deadline = Instant::now() + CEILING;
+        loop {
+            let seen = self.wakes.any();
+            self.pump();
+            if pred(self) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.wakes.wait_past(seen, deadline);
+        }
+    }
+
+    /// Bus notes the worker has handled so far.
+    pub(super) fn handled_notes(&self) -> u64 {
+        self.agents.feed_state.lock().unwrap().handled_notes
+    }
+
+    /// Spins (yielding, never sleeping) until the worker has handled `n` notes: the way to see
+    /// that events which wake nobody were consumed.
+    pub(super) fn wait_notes(&self, n: u64) {
+        let deadline = Instant::now() + CEILING;
+        while self.handled_notes() < n {
+            assert!(
+                Instant::now() < deadline,
+                "worker handled {} notes, never {n}",
+                self.handled_notes()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Spins (yielding, never sleeping) until `pred` holds for the published feed state: for
+    /// worker states that wake nobody (reads settling).
+    pub(super) fn wait_feed(&self, what: &str, pred: impl Fn(&FeedState) -> bool) {
+        let deadline = Instant::now() + CEILING;
+        while !pred(&self.agents.feed_state.lock().unwrap()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Waits (spinning) until the wall's control client has its `hello` answer: before that,
+    /// requests fail as "not connected".
+    pub(super) fn wait_up(&self) {
+        let deadline = Instant::now() + CEILING;
+        while !self.agents.bus.as_ref().is_some_and(|b| b.is_up()) {
+            assert!(
+                Instant::now() < deadline,
+                "the control client never came up"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Opens the Sidebar, so the wall wants the fleet.
+    pub(super) fn open_sidebar(&mut self) {
+        let reply = self.wall.run("wall.sidebar open");
+        assert!(!reply.is_err(), "{}", reply.text);
+    }
+
+    /// Closes the Sidebar.
+    pub(super) fn close_sidebar(&mut self) {
+        let reply = self.wall.run("wall.sidebar close");
+        assert!(!reply.is_err(), "{}", reply.text);
+    }
+
+    /// Waits until the wall shows a confirmed fleet.
+    pub(super) fn wait_fleet(&mut self) {
+        self.pump_until("a confirmed fleet", |r| {
+            r.wall.bus_snapshot().is_some()
+                && r.agents.feed_state.lock().unwrap().has_fresh_snapshot
+        });
+    }
+
+    /// Waits until the feed is idle (not following, no reads, no followers). Its connection
+    /// stays subscribed, its events ignored, until rmuxai's `events_unsubscribe`.
+    pub(super) fn wait_idle(&mut self) {
+        // Going idle wakes nobody once the window's demand is delivered, so spin on it, after
+        // the worker has seen the latest demand (before that it may still look idle).
+        self.pump();
+        let seq = self.agents.control.0.lock().unwrap().demand_seq;
+        let deadline = Instant::now() + CEILING;
+        while self.agents.feed_state.lock().unwrap().handled_demand_seq != seq
+            || !self.agents.is_idle()
+        {
+            assert!(Instant::now() < deadline, "the feed never went idle");
+            std::thread::yield_now();
+        }
+    }
 }
 
-pub(super) fn fast_fleet_options(stub: &Path) -> WallAgentsOptions {
-    WallAgentsOptions {
-        cli: AgentCli::shell_script(stub),
-        host_filter: HostFilter::All,
-        initial_backoff: Duration::from_millis(40),
-        max_backoff: Duration::from_millis(80),
-        view_read_timeout: VIEW_READ_TIMEOUT,
-        ..WallAgentsOptions::default()
+/// One host's view with `agents`.
+pub(super) fn host_view(host: &str, agents: Vec<AgentRow>) -> HostView {
+    HostView {
+        host: host.to_string(),
+        reachable: true,
+        agents,
+        ..HostView::default()
+    }
+}
+
+/// When test rows' statuses were reported.
+pub(super) const STATUS_AT: &str = "2026-12-04T10:00:00Z";
+
+/// A live agent row.
+pub(super) fn agent_row(name: &str, status: &str) -> AgentRow {
+    AgentRow {
+        name: name.to_string(),
+        backend: "claude".to_string(),
+        status: status.to_string(),
+        live: true,
+        attached: Some(true),
+        namespace: "agents".to_string(),
+        session: format!("agent-{name}"),
+        session_id: format!("sess-{name}"),
+        harness: "claude".to_string(),
+        created_at: "2026-12-04T10:00:00Z".to_string(),
+        since: STATUS_AT.to_string(),
+        status_at: STATUS_AT.to_string(),
+        ..AgentRow::default()
+    }
+}
+
+/// A view of `hosts`, this host first.
+pub(super) fn view_of(local: &str, hosts: Vec<HostView>) -> View {
+    View {
+        at: "2026-12-04T12:00:00Z".to_string(),
+        host: local.to_string(),
+        hosts,
+        ..View::default()
     }
 }
 
@@ -126,15 +239,6 @@ pub(super) fn bus_rows(wall: &Wall) -> Vec<(String, String)> {
         .flat_map(|h| h.agents)
         .map(|a| (a.target.clone(), a.agent.status.clone().unwrap_or_default()))
         .collect()
-}
-
-pub(super) fn pid_is_alive(pid: &str) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", pid])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 pub(super) fn seed_test_view(

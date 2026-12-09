@@ -15,7 +15,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -163,37 +162,6 @@ impl fmt::Display for RemoteAttachError {
 
 impl std::error::Error for RemoteAttachError {}
 
-/// Parses `<bus_dir>/stream.sock` from `agent bus status --json` output.
-///
-/// Prefers the explicit `"stream_socket"` field (Stage 1 `rmuxai`), falling back to a sibling
-/// `stream.sock` beside `"client_url"` (`unixsock-stream/<path/to/bus.sock>`).
-pub fn parse_stream_socket_from_bus_status(json: &str) -> Option<PathBuf> {
-    let val: serde_json::Value = serde_json::from_str(json).ok()?;
-    if let Some(s) = val
-        .get("stream_socket")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(PathBuf::from(s));
-    }
-    let client_url = val
-        .get("client_url")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())?;
-    let bus_sock = client_url.strip_prefix("unixsock-stream/")?;
-    let parent = Path::new(bus_sock).parent()?;
-    Some(parent.join("stream.sock"))
-}
-
-/// Returns `Some(true)` if `agent bus status --json` reports `"stream": "serving"`, `Some(false)`
-/// if `"stream"` is present with another state, or `None` if absent/unparseable.
-pub fn bus_status_stream_serving(json: &str) -> Option<bool> {
-    let val: serde_json::Value = serde_json::from_str(json).ok()?;
-    val.get("stream")
-        .and_then(serde_json::Value::as_str)
-        .map(|s| s == "serving")
-}
-
 /// Conventional `<rmuxai data dir>/bus/stream.sock` path without spawning any subprocess.
 pub fn default_stream_socket_path(agent_program: Option<&Path>) -> Option<PathBuf> {
     if let Some(prog) = agent_program {
@@ -203,27 +171,6 @@ pub fn default_stream_socket_path(agent_program: Option<&Path>) -> Option<PathBu
     }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".local/bin/.rmuxai/bus/stream.sock"))
-}
-
-/// Discovers `<rmuxai data dir>/bus/stream.sock` by querying `<agent> bus status --json`, falling
-/// back to [`default_stream_socket_path`].
-pub fn discover_stream_socket(agent_program: Option<&Path>) -> Option<PathBuf> {
-    let prog = agent_program.unwrap_or_else(|| Path::new("agent"));
-    if let Ok(out) = Command::new(prog)
-        .args(["bus", "status", "--json"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(text) = std::str::from_utf8(&out.stdout) {
-                if let Some(path) = parse_stream_socket_from_bus_status(text) {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    default_stream_socket_path(agent_program)
 }
 
 /// Sends one short-lived `{"op":"probe","reason":reason}\n` command to `stream.sock`.
@@ -758,23 +705,6 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
-
-    #[test]
-    fn parse_stream_socket_prefers_explicit_field_and_falls_back_to_client_url() {
-        let full = r#"{"stream_socket":"/tmp/b/stream.sock","stream":"serving","client_url":"unixsock-stream//tmp/other/bus.sock"}"#;
-        assert_eq!(
-            parse_stream_socket_from_bus_status(full),
-            Some(PathBuf::from("/tmp/b/stream.sock"))
-        );
-        assert_eq!(bus_status_stream_serving(full), Some(true));
-
-        let fallback = r#"{"client_url":"unixsock-stream//tmp/b2/bus.sock","stream":"stopped"}"#;
-        assert_eq!(
-            parse_stream_socket_from_bus_status(fallback),
-            Some(PathBuf::from("/tmp/b2/stream.sock"))
-        );
-        assert_eq!(bus_status_stream_serving(fallback), Some(false));
-    }
 
     #[test]
     fn watch_links_enforces_monotonic_link_ver_and_recovers_after_socket_appears() {

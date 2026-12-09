@@ -167,9 +167,6 @@ The full map, with each crate's history and contracts, is
     or `termd-client`.
   - `wall-history`: the wall's in-memory layout history (undo, redo). Depends
     on `wall-core` alone.
-  - `agent-feed`: rmuxai integration (the `agent` CLI, the fleet model's
-    projections, transcript and line followers). No window, GPU or async
-    runtime.
   - `term-session`: per-terminal `Vt` worker threads and the coalescer. No
     winit, no wgpu.
   - `wall-render`: the wall's render set (`camera`, `cell`, `chrome`,
@@ -177,17 +174,20 @@ The full map, with each crate's history and contracts, is
     `metrics`, `paper`, `replay`, `shapes`, `startup`, `style`,
     `test_pattern`, `renderer/`) and `wall_{cells,paper,shapes}.wgsl`. No winit, egui, engine,
     agents or panels; wgpu only behind its `wgpu` feature.
-  - `wall-agents`: the wall's rmuxai integration (`WallAgents`, its feed
-    worker, fleet projections, verbs and actions). `agent-feed`, `wall-core`,
-    `term-session`: no window, GPU, egui or engine. Its egui panel bridge is
-    `wall-app`'s; the launch-config options stay in `native/src/wall/agents/`.
+  - `wall-agents`: the wall's rmuxai integration, a plain client of the bus's
+    `control.sock` and `stream.sock` (`WallAgents`, its feed worker, fleet
+    projections, verbs, focus and transcript follow; `fake_bus` for tests).
+    rmuxai's `agent-wire` and `agent-manager-core`, `wall-core`,
+    `term-session`, `termd-client`: no window, GPU, egui, engine, async runtime
+    or `agent` subprocess. Its egui panel bridge is `wall-app`'s; the
+    launch-config options stay in `native/src/wall/agents/`.
   - `wall-ui`: the wall's egui layer (`ui`: `WallUi`, the `F1` HUD and the
     composite pass with `wall_ui_composite.wgsl`; `panels/`; `mount`). Built
     only under native's `egui-ui`. No shell (`app`, `window`, `script`, keys,
     sessions), no engine, no `wall-agents`.
   - `wall-app`: the wall's shell (`app/`: `App` and the winit event loop;
     `window/`, `script/`, `keys`, `session`, `perf`, `latency`, `run_mode`,
-    `focus_publish`, `wake`; `agents_panel` under its `egui-ui` feature).
+    `wake`; `agents_panel` under its `egui-ui` feature).
     Built under native's `windowed`, with `wall-ui` and egui only under
     `egui-ui`. No engine and no launch config: `main.rs` hands it the agent
     options' builder (`WallOptions::agent_options`).

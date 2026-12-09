@@ -424,28 +424,26 @@ impl App {
         }
         let agent_opts = (opts.agent_options)().unwrap_or_else(|e| {
             log::warn!("{e}");
-            wall_agents::WallAgentsOptions::default()
+            let mut fallback = wall_agents::WallAgentsOptions::default();
+            fallback.control_socket = wall_agents::control_socket_for(&fallback.agent_program);
+            fallback
         });
-        self.agent_program = Some(agent_opts.cli.program.clone());
+        self.agent_program = Some(agent_opts.agent_program.clone());
         // An attach terminal runs the `agent` this wall's own feed runs, when that is a
         // binary the wall found: one CLI and one store for what is listed and what is
         // attached (a configured `agent_binary` included), and a test's stub CLI the only
         // one its terminals can reach. A bare name (nothing found) is left to the terminal.
         if let Some(wall) = &mut self.wall {
-            let program = &agent_opts.cli.program;
+            let program = &agent_opts.agent_program;
             wall.set_agent_program(
                 program
                     .is_absolute()
                     .then(|| program.to_string_lossy().into_owned()),
             );
         }
-        // The focus goes out through the same `agent` (`wall.focus.publish`; off by default).
+        // The focus goes out over the bus's control.sock (`wall.focus.publish`; off by default).
         if let (Some(ns), None) = (&opts.namespace, opts.exit_after) {
-            self.focus_publisher = Some(crate::focus_publish::FocusPublisher::start(
-                agent_opts.cli.program.clone(),
-                ns.clone(),
-                Arc::clone(&session_wake),
-            ));
+            self.focus_ns = Some(ns.clone());
             let os_queue = Arc::clone(&self.os_event_queue);
             let proxy_os = self.proxy.clone();
             let gate_os = Arc::clone(&self.wakes);
@@ -496,35 +494,6 @@ impl App {
         self.sync_macos_option_as_alt();
         self.perf.mark_opened(&self.proxy);
         self.redraw();
-    }
-
-    /// Lazily runs `agent bus status --json` once on a background thread when the wall first needs
-    /// a remote terminal (boot restore or `AttachTerminal`), keeping idle walls at zero `agent`
-    /// invocations while still discovering custom `<rmuxai data dir>/bus/stream.sock` paths.
-    pub(super) fn ensure_stream_discovered(&mut self) {
-        if self.stream_discovery_started || self.exit_after.is_some() {
-            return;
-        }
-        self.stream_discovery_started = true;
-        let Some(prog) = self.agent_program.clone() else {
-            return;
-        };
-        if term_session::default_stream_socket_path(Some(&prog)).is_some_and(|p| p.exists()) {
-            return;
-        }
-        let proxy = self.proxy.clone();
-        let gate = self.wakes.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("wall-stream-discover".into())
-            .spawn(move || {
-                let path = term_session::discover_stream_socket(Some(&prog));
-                let _ = tx.send(path);
-                if !gate.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    let _ = proxy.send_event(crate::wake::Wake);
-                }
-            });
-        self.stream_socket_rx = Some(rx);
     }
 
     /// Attach `g3d-termd` sessions once the background connect/spawn/list/adopt thread completes.
@@ -633,18 +602,6 @@ impl App {
                             .collect()
                     })
                     .unwrap_or_default();
-                let has_legacy_remote_attached = self.wall.as_ref().is_some_and(|w| {
-                    w.store().attached_entries().iter().any(|(id, target)| {
-                        !wall_core::conn::is_remote_terminal_id(id)
-                            && !super::is_local_agent_panel_id(id)
-                            && target
-                                .split_once('@')
-                                .is_some_and(|(a, h)| !a.trim().is_empty() && !h.trim().is_empty())
-                    })
-                });
-                if !saved_remote_ids.is_empty() || has_legacy_remote_attached {
-                    self.ensure_stream_discovered();
-                }
                 for remote_id in &saved_remote_ids {
                     live_ids.push(remote_id.clone());
                     match ready.sessions.attach_remote_restored(remote_id) {

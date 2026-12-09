@@ -346,13 +346,11 @@ struct App {
     proxy: EventLoopProxy<Wake>,
     wall: Option<Wall>,
     terms: Option<Terminals>,
-    /// Resolved `agent` CLI program from `WallAgentsOptions`, used to discover `agent bus run`'s
-    /// stream socket path (`<rmuxai data dir>/bus/stream.sock`).
+    /// Resolved `agent` program from `WallAgentsOptions`: attach terminals run it, and its data
+    /// directory gives the default `<rmuxai data dir>/bus/stream.sock` until the bus says.
     agent_program: Option<PathBuf>,
-    /// One-shot background `agent bus status --json` discovery result for the stream socket path
-    /// (started lazily on first remote attach/restore so an idle wall spawns zero `agent` commands).
-    stream_socket_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
-    stream_discovery_started: bool,
+    /// The `stream.sock` last handed to the terminal sessions (from the bus's `hello`).
+    applied_stream_socket: Option<PathBuf>,
     /// Deduplicates A2 `BusStreamUnavailable` user notices across batches until the bus stream
     /// recovers or the user explicitly retries a panel.
     bus_stream_unavailable_notified: bool,
@@ -370,8 +368,9 @@ struct App {
     /// through [`crate::agents_panel::WallAgentsPanel`].
     #[cfg(feature = "egui-ui")]
     agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState,
-    /// Publishes the focused terminal to the agent bus (`wall.focus.publish`).
-    focus_publisher: Option<crate::focus_publish::FocusPublisher>,
+    /// The termd namespace `wall.focus.publish` names for local terminals: `Some` for a
+    /// namespace-backed, non-scripted wall (the only kind that publishes focus).
+    focus_ns: Option<String>,
     /// OS wake (`PrepareForSleep` / IOKit) and network-change (`AF_NETLINK` / `NWPathMonitor`)
     /// listeners that nudge immediate link and fleet probes (zero timers).
     os_events: Option<crate::os_events::OsEventListeners>,
@@ -879,16 +878,9 @@ impl ApplicationHandler<Wake> for App {
                 log::warn!("wall exit: {what} took {:.1} s", took.as_secs_f64());
             }
         }
-        // The published focus is cleared while this wall still holds the
-        // namespace (capped at 1 s): a successor shares it, and a clear after
-        // the handover would erase the successor's focus.
-        timed("clearing the published focus", || {
-            if let Some(fp) = &mut self.focus_publisher {
-                fp.shutdown();
-            }
-            self.focus_publisher = None;
-        });
-        // Then the control socket, before anything else: a wall taking the
+        // The published focus needs no clear: the bus clears it when this wall's
+        // control.sock connection closes, and never over a successor's newer focus.
+        // The control socket goes first: a wall taking the
         // namespace over waits for it, and gave up once (2026-12-03, 30 s)
         // while the steps below were still running. Each later step that is
         // slow says so.
@@ -1079,8 +1071,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         wall: None,
         terms: None,
         agent_program: None,
-        stream_socket_rx: None,
-        stream_discovery_started: false,
+        applied_stream_socket: None,
         bus_stream_unavailable_notified: false,
         skipped_legacy_ssh_targets: BTreeMap::new(),
         pending_remote_attaches: HashMap::new(),
@@ -1088,7 +1079,7 @@ pub fn run(ctx: GpuContext, opts: WallOptions) {
         agents: None,
         #[cfg(feature = "egui-ui")]
         agent_panel_state: wall_ui::panels::agent_view::AgentViewPanelState::new(),
-        focus_publisher: None,
+        focus_ns: None,
         os_events: None,
         os_event_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         runtime_config: wall_core::live_config::WallRuntimeConfig::default(),

@@ -1,7 +1,7 @@
 //! The terminal wall's shell, lifted out of `native/src/wall/`: [`app`] (the winit event loop
 //! joining `Wall`, the terminals, the renderer and the control socket; [`app::run`] opens the
 //! wall), [`window`] (the window's lifecycle and placement), [`script`] (the `app.*` synthetic
-//! input verbs), [`keys`], [`perf`], [`latency`], [`run_mode`], [`focus_publish`],
+//! input verbs), [`keys`], [`perf`], [`latency`], [`run_mode`],
 //! [`wake`], and, under `egui-ui`, [`agents_panel`] (the Agent View panel bridge for
 //! `WallAgents`). Depends on no engine.
 
@@ -9,7 +9,6 @@
 pub mod agents_panel;
 pub mod app;
 pub mod config_watch;
-pub mod focus_publish;
 pub mod keys;
 pub mod latency;
 pub mod os_events;

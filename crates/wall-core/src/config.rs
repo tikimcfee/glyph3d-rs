@@ -382,10 +382,10 @@ pub struct WallConfig {
     pub agent_view_height: f64,
     /// World gap between a terminal and its attached Agent View.
     pub agent_view_gap: f64,
-    /// Publish the focused terminal to the agent bus (`agent focus --client wall`),
+    /// Publish the focused terminal to the agent bus (`focus_set` for client `wall` on `control.sock`),
     /// for a voice bot to send to (`wall.focus.publish`). Off until turned on.
     pub focus_publish: bool,
-    /// The bot the focus is published for (`--for-bot`); empty: any bot.
+    /// The bot the focus is published for (`for_bot`); empty: any bot.
     pub focus_for_bot: String,
     /// Gather each agent and the agents it spawned into a group, nested for
     /// sub-teams (`wall.agents.teams`, 2026-12-04). Off until turned on.

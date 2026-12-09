@@ -1,285 +1,142 @@
-//! Agent Views: open views, transcript follow, terminal titles and the sessions slice.
+//! Agent Views over the bus: open views, transcript pages (`rpc transcript`), live follow
+//! (`stream.sock` `transcript/<agent>`), terminal titles and the sessions slice.
+
+use agent_manager_core::SessionRow;
+use agent_wire::{
+    KindedEvent, SessionEvent, StatusEvent, TranscriptResponse, TranscriptSession,
+    TranscriptStreamFrame,
+};
+use wall_core::model::WallEffect;
 
 use super::*;
-use agent_feed::AgentCli;
 
-#[test]
-fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() {
-    let scratch = Scratch::new("full");
-    let stub = scratch.0.join("agent");
-    let calls_file = scratch.0.join("calls.log");
-    let transcript_file = scratch.0.join("coder-session.jsonl");
-    let follow_extra = scratch.0.join("follow-extra.jsonl");
-    let view_agents_only = scratch.0.join("view-agents.json");
-    let view_with_sessions = scratch.0.join("view-all.json");
-    let initial_page = scratch.0.join("page-tail.jsonl");
-    let earlier_page = scratch.0.join("page-earlier.jsonl");
+fn coder_view(with_sessions: bool) -> View {
+    let mut coder = agent_row("coder", "processing");
+    coder.session_id = "sess-coder-1".into();
+    coder.cwd = "/home/user/work".into();
+    let mut hv = host_view("mac-dev", vec![coder]);
+    if with_sessions {
+        hv.sessions = vec![SessionRow {
+            session_id: "sess-coder-1".into(),
+            harness: "claude".into(),
+            size: 1200,
+            mtime: "2026-11-26T18:00:00Z".into(),
+            cwd: "/home/user/work".into(),
+            project: "glyph3d-rs".into(),
+            title: "Build native WallAgents".into(),
+            status: "processing".into(),
+            agent: "coder".into(),
+            ..SessionRow::default()
+        }];
+    }
+    view_of("mac-dev", vec![hv])
+}
 
-    // Ensure `transcript_file` has >= 1024 bytes on disk so `until = 700` in `load_earlier`
-    // stays below `stat_size` without clamping.
-    fs::write(&transcript_file, "\n".repeat(1200)).unwrap();
-    fs::write(&follow_extra, "").unwrap();
-    fs::write(&calls_file, "").unwrap();
-
-    let agent_row = serde_json::json!({
-        "name": "coder",
-        "backend": "claude",
-        "model": "claude-opus-4-6",
-        "session": "coder",
-        "namespace": "agents",
-        "cwd": "/home/user/work",
-        "created_at": "2026-11-26T17:55:00Z",
-        "live": true,
-        "attached": true,
-        "status": "processing",
-        "session_id": "sess-coder-1",
-        "transcript": transcript_file,
-        "harness": "claude"
-    });
-    let session_row = serde_json::json!({
-        "session_id": "sess-coder-1",
-        "harness": "claude",
-        "path": transcript_file,
-        "size": 1200,
-        "mtime": "2026-11-26T18:00:00Z",
-        "cwd": "/home/user/work",
-        "project": "glyph3d-rs",
-        "title": "Build native WallAgents",
-        "status": "processing",
-        "agent": "coder"
-    });
-    fs::write(
-        &view_agents_only,
-        serde_json::json!({
-            "at": "2026-11-26T18:00:00Z",
-            "host": "mac-dev",
-            "hosts": [{
-                "host": "mac-dev",
-                "reachable": true,
-                "slices": ["agents"],
-                "data": { "dir": "/tmp/fake-store" },
-                "agents": [agent_row]
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        &view_with_sessions,
-        serde_json::json!({
-            "at": "2026-11-26T18:00:00Z",
-            "host": "mac-dev",
-            "hosts": [{
-                "host": "mac-dev",
-                "reachable": true,
-                "slices": ["agents", "sessions"],
-                "data": { "dir": "/tmp/fake-store" },
-                "agents": [agent_row],
-                "sessions": [session_row]
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    // Initial tail window starts at `at: 500` (so `oldest_at = 500`, `has_earlier = true`),
-    // includes an orphan `update` for `ev-0` (which preceded `at: 500`), and includes a
-    // provisional Stop-hook `say` that must be pruned before `--follow` starts!
-    let tail_lines = [
-        serde_json::json!({
-            "type": "session",
-            "session_id": "sess-coder-1",
-            "harness": "claude",
-            "cwd": "/home/user/work",
-            "title": "Build native WallAgents",
-            "status": "processing"
-        })
-        .to_string(),
-        serde_json::json!({
-            "type": "event",
-            "op": "update",
-            "id": "ev-0",
-            "seq": 2,
-            "at": 500,
-            "line": 5,
-            "ts": "2026-11-26T18:00:01Z",
-            "turn": { "id": "t1", "index": 1 },
-            "kind": "tool",
-            "tool": {
-                "id": "c0",
-                "name": "Bash",
-                "action": "bash",
-                "detail": "cargo test",
-                "result": { "status": "ok", "output": "test result: ok. 17 passed" }
-            }
-        })
-        .to_string(),
-        serde_json::json!({
-            "type": "event",
-            "op": "add",
-            "id": "ev-1",
-            "seq": 3,
-            "at": 700,
-            "line": 8,
-            "ts": "2026-11-26T18:00:02Z",
-            "turn": { "id": "t1", "index": 1 },
-            "kind": "prompt",
-            "prompt": { "origin": "human", "text": "Wire WallAgents off the window thread" }
-        })
-        .to_string(),
-        serde_json::json!({
-            "type": "event",
-            "op": "add",
-            "id": "ev-prov",
-            "seq": 4,
-            "at": 900,
-            "line": 10,
-            "ts": "2026-11-26T18:00:03Z",
-            "turn": { "id": "t1", "index": 1 },
-            "kind": "say",
-            "say": { "text": "provisional stop hook", "final": true, "provisional": true }
-        })
-        .to_string(),
-    ];
-    fs::write(&initial_page, format!("{}\n", tail_lines.join("\n"))).unwrap();
-
-    let older_lines = [serde_json::json!({
-        "type": "event",
-        "op": "add",
-        "id": "ev-0",
-        "seq": 1,
-        "at": 0,
-        "line": 1,
-        "ts": "2026-11-26T18:00:00Z",
-        "turn": { "id": "t1", "index": 1 },
-        "kind": "tool",
-        "tool": {
-            "call_id": "c0",
-            "name": "Bash",
-            "action": "bash",
-            "status": "pending",
-            "input": "cargo test",
-            "summary": "$ cargo test"
-        }
-    })
-    .to_string()];
-    fs::write(&earlier_page, format!("{}\n", older_lines.join("\n"))).unwrap();
-
-    // Stub `agent` shell script serving `manage view`, `events`, and `transcript`.
-    write_stub(
-        &stub,
-        &format!(
-            "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> '{calls}'\n\
-             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
-             sub=\"${{1:-}}\"\n\
-             [ $# -gt 0 ] && shift\n\
-             case \"$sub\" in\n\
-               manage)\n\
-                 case \" $* \" in\n\
-                   *\"sessions\"*) cat '{view_all}' ;;\n\
-                   *) cat '{view_agents}' ;;\n\
-                 esac\n\
-                 ;;\n\
-               events)\n\
-                 printf '{{\"kind\":\"connected\"}}\\n'\n\
-                 exec sleep 600\n\
-                 ;;\n\
-               transcript)\n\
-                 mode=\"window\"\n\
-                 until_val=\"\"\n\
-                 while [ $# -gt 0 ]; do\n\
-                   case \"$1\" in\n\
-                     --follow) mode=\"follow\" ;;\n\
-                     --until) shift; until_val=\"$1\" ;;\n\
-                   esac\n\
-                   shift\n\
-                 done\n\
-                 if [ \"$mode\" = \"follow\" ]; then\n\
-                   exec tail -n +1 -f '{follow_extra}'\n\
-                 elif [ \"$until_val\" = \"700\" ]; then\n\
-                   cat '{earlier}'\n\
-                 else\n\
-                   cat '{initial}'\n\
-                 fi\n\
-                 ;;\n\
-               *)\n\
-                 exit 1\n\
-                 ;;\n\
-             esac\n",
-            calls = calls_file.display(),
-            view_all = view_with_sessions.display(),
-            view_agents = view_agents_only.display(),
-            earlier = earlier_page.display(),
-            initial = initial_page.display(),
-            follow_extra = follow_extra.display(),
-        ),
-    );
-
-    let mut wall = Wall::in_memory(RulesOptions::default());
-    wall.terminal_appeared(TerminalAppeared::new("gx-coder", 100, 30).with_title("claude"));
-    wall.terminal_appeared(TerminalAppeared::new("t2", 80, 24).with_title("zsh"));
-    let _ = wall.drain_effects();
-
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&wakes);
-    let mut agents = WallAgents::with_options(
-        WallAgentsOptions {
-            cli: AgentCli::shell_script(&stub),
-            initial_backoff: Duration::from_millis(50),
-            max_backoff: Duration::from_millis(200),
-            ..WallAgentsOptions::default()
+fn page(events: Vec<serde_json::Value>, size: i64) -> TranscriptResponse {
+    TranscriptResponse {
+        agent: "coder".into(),
+        session: TranscriptSession {
+            session_id: "sess-coder-1".into(),
+            harness: "claude".into(),
+            title: "Build native WallAgents".into(),
+            status: "processing".into(),
+            ..TranscriptSession::default()
         },
-        Arc::new(move || {
-            wakes_cb.fetch_add(1, Ordering::SeqCst);
-        }),
+        events,
+        size,
+        scrubbed: true,
+        ..TranscriptResponse::default()
+    }
+}
+
+fn event_map(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    v.as_object().cloned().unwrap()
+}
+
+/// The whole Agent View path against the bus: the fleet without sessions until a view opens;
+/// opening it pairs the agent's session, reads the tail page (pruning a provisional reply) and
+/// follows `transcript/coder`; live events fold in place; `earlier` pages back before the
+/// oldest event and adopts an orphan update; show, collapse and jump work on what was read.
+#[test]
+fn an_agent_view_reads_follows_pages_back_and_jumps_over_the_bus() {
+    let mut rig = Rig::new("mac-dev", coder_view(true), HostFilter::All);
+    rig.wall
+        .terminal_appeared(TerminalAppeared::new("gx-coder", 100, 30).with_title("claude"));
+    rig.wall
+        .terminal_appeared(TerminalAppeared::new("t2", 80, 24).with_title("zsh"));
+    let _ = rig.wall.drain_effects();
+
+    // The tail page starts at `at: 500` (so there is earlier), carries an orphan `update` for
+    // `ev-0` (whose `add` came before 500), and a provisional reply that must be pruned.
+    rig.bus.set_transcript(
+        "sess-coder-1",
+        Ok(page(
+            vec![
+                serde_json::json!({"op":"update","id":"ev-0","seq":2,"at":500,"line":5,
+                    "ts":"2026-11-26T18:00:01Z","turn":{"id":"t1","index":1},"kind":"tool",
+                    "tool":{"id":"c0","name":"Bash","action":"bash","detail":"cargo test",
+                        "result":{"status":"ok","output":"test result: ok. 17 passed"}}}),
+                serde_json::json!({"op":"add","id":"ev-1","seq":3,"at":700,"line":8,
+                    "ts":"2026-11-26T18:00:02Z","turn":{"id":"t1","index":1},"kind":"prompt",
+                    "prompt":{"origin":"human","text":"Wire WallAgents off the window thread"}}),
+                serde_json::json!({"op":"add","id":"ev-prov","seq":4,"at":900,"line":10,
+                    "ts":"2026-11-26T18:00:03Z","turn":{"id":"t1","index":1},"kind":"say",
+                    "say":{"text":"provisional stop hook","final":true,"provisional":true}}),
+            ],
+            1200,
+        )),
+    );
+    rig.bus.set_transcript(
+        "sess-coder-1",
+        Ok(page(
+            vec![
+                serde_json::json!({"op":"add","id":"ev-0","seq":1,"at":0,"line":1,
+                "ts":"2026-11-26T18:00:00Z","turn":{"id":"t1","index":1},"kind":"tool",
+                "tool":{"call_id":"c0","name":"Bash","action":"bash","status":"pending",
+                    "input":"cargo test","summary":"$ cargo test"}}),
+            ],
+            1200,
+        )),
     );
 
-    // `gx-coder` is an agent terminal, so `pump` starts following `Slice::Agents` ONLY (not
-    // `Slice::Sessions`) and delivers `Wall::set_bus_snapshot`.
-    let _ = agents.pump(&mut wall, 0.0);
+    // An agent terminal wants the fleet, but not sessions.
+    rig.pump_until("the fleet", |r| {
+        r.wall.run("wall.bus").text.contains("coder")
+    });
     assert!(
-        wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall, 0.0);
-            wall.run("wall.bus").text.contains("coder")
-        }),
-        "bus snapshot should populate wall.bus, got: {}",
-        wall.run("wall.bus").text
-    );
-    let calls_before_view = fs::read_to_string(&calls_file).unwrap_or_default();
-    assert!(
-        !calls_before_view.contains("sessions"),
-        "sessions slice must not be requested while no Agent View is open; calls:\n{calls_before_view}"
+        rig.bus
+            .requests_of("view")
+            .iter()
+            .all(|r| !r.payload["only"].to_string().contains("sessions")),
+        "no sessions slice while no Agent View is open: {:?}",
+        rig.bus.requests_of("view")
     );
 
-    // Open Agent View on `gx-coder`: `pump` enables `Slice::Sessions`, pairs `sess-coder-1`,
-    // reads the tail window, prunes the provisional reply, and starts `--follow`!
-    let open_reply = agents.run_verb(&mut wall, "wall.agent gx-coder open");
-    assert!(
-        open_reply.text.contains("open"),
-        "reply: {}",
-        open_reply.text
+    let open = rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent gx-coder open");
+    assert!(open.text.contains("open"), "{}", open.text);
+    rig.pump_until("the hydrated, following view", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| d.following && d.rows.len() == 1)
+    });
+    let read = rig.bus.requests_of("transcript").remove(0);
+    assert_eq!(read.payload["session_id"], "claude:sess-coder-1");
+    assert_eq!(
+        read.payload["tail"], true,
+        "the first page is the transcript's tail"
+    );
+    assert_eq!(read.target, "mac-dev");
+    rig.bus.wait_stream("sess-coder-1");
+    let dial = rig.bus.dials().remove(0);
+    assert_eq!(
+        (dial.host.as_str(), dial.service.as_str()),
+        ("mac-dev", "transcript-session/claude:sess-coder-1")
     );
 
-    assert!(
-        wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall, 0.0);
-            let host = WallHostAdapter {
-                wall: &wall,
-                fleet: agents.last_fleet.as_ref(),
-                live_meta: &agents.live_meta,
-            };
-            agents
-                .views()
-                .describe(&host, "gx-coder")
-                .is_some_and(|d| d.following && d.rows.len() == 1)
-        }),
-        "Agent View should hydrate `ev-1`, prune `ev-prov`, hold `ev-0` in orphans, and enter following"
-    );
-
-    // Unpin `stick_bottom`, stamp live terminal scrollback metadata, and append a live `add` +
-    // `update` to `follow_extra`.
-    agents.set_live_terminal_meta(
+    // Live events: an add, then its in-place update.
+    rig.agents.set_live_terminal_meta(
         "gx-coder",
         LiveTerminalMeta {
             scrollback_rows: 120,
@@ -290,98 +147,66 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
             title: "claude".to_string(),
         },
     );
-    agents.set_stick_bottom(&wall, "gx-coder", false).unwrap();
-
-    let live_events = format!(
-        "{}\n{}\n",
-        serde_json::json!({
-            "type": "event",
-            "op": "add",
-            "id": "ev-live",
-            "seq": 5,
-            "at": 950,
-            "line": 12,
-            "ts": "2026-11-26T18:00:05Z",
-            "turn": { "id": "t1", "index": 1 },
-            "kind": "say",
-            "say": { "text": "WallAgents is live!", "final": true }
-        }),
-        serde_json::json!({
-            "type": "event",
-            "op": "update",
-            "id": "ev-live",
-            "seq": 6,
-            "at": 990,
-            "line": 13,
-            "ts": "2026-11-26T18:00:06Z",
-            "turn": { "id": "t1", "index": 1 },
-            "kind": "say",
-            "say": { "text": "WallAgents is live and updated!", "final": true }
-        }),
+    rig.agents
+        .set_stick_bottom(&rig.wall, "gx-coder", false)
+        .unwrap();
+    rig.bus.stream_send(
+        "sess-coder-1",
+        &TranscriptStreamFrame::Event(event_map(serde_json::json!({"op":"add","id":"ev-live",
+            "seq":5,"at":950,"line":12,"ts":"2026-11-26T18:00:05Z","turn":{"id":"t1","index":1},
+            "kind":"say","say":{"text":"WallAgents is live!","final":true}}))),
     );
-    fs::write(&follow_extra, live_events).unwrap();
+    rig.bus.stream_send(
+        "sess-coder-1",
+        &TranscriptStreamFrame::Event(event_map(serde_json::json!({"op":"update","id":"ev-live",
+            "seq":6,"at":990,"line":13,"ts":"2026-11-26T18:00:06Z","turn":{"id":"t1","index":1},
+            "kind":"say","say":{"text":"WallAgents is live and updated!","final":true}}))),
+    );
+    rig.pump_until("the live rows", |r| {
+        r.agents.describe(&r.wall, "gx-coder").is_some_and(|d| {
+            d.rows.len() == 2
+                && d.unread_count == 1
+                && d.rows[1].summary.summary.contains("live and updated")
+        })
+    });
 
-    assert!(
-        wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall, 0.0);
-            let host = WallHostAdapter {
-                wall: &wall,
-                fleet: agents.last_fleet.as_ref(),
-                live_meta: &agents.live_meta,
-            };
-            agents.views().describe(&host, "gx-coder").is_some_and(|d| {
-                d.rows.len() == 2
-                    && d.unread_count == 1
-                    && d.rows[1].summary.summary.contains("live and updated")
-            })
-        }),
-        "live add + in-place update should fold into rows and increment unread_count"
+    // Earlier: the page before byte 700 (`ev-1`'s `at`) adopts `ev-0`'s orphan `ok` update.
+    let earlier = rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent.earlier gx-coder");
+    assert!(!earlier.is_err(), "{}", earlier.text);
+    rig.pump_until("the earlier page", |r| {
+        r.agents.describe(&r.wall, "gx-coder").is_some_and(|d| {
+            d.rows.len() == 3
+                && !d.has_earlier
+                && d.rows[0].summary.id == "ev-0"
+                && d.rows[0].summary.status == "ok"
+        })
+    });
+    let reads = rig.bus.requests_of("transcript");
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1].payload["until"], 700);
+    assert_eq!(
+        reads[1].payload["tail"], true,
+        "earlier pages scan back from `until`"
     );
 
-    // `wall.agent.earlier` loads `ev-0` before byte 700 (`ev-1`'s `at`) and adopts the orphan
-    // `ok` update (clearing `"pending"`'s `"…"` status badge and attaching `"17 passed"`).
-    let earlier_reply = agents.run_verb(&mut wall, "wall.agent.earlier gx-coder");
-    assert!(
-        !earlier_reply.text.starts_with("ERR:"),
-        "earlier failed: {}",
-        earlier_reply.text
-    );
-
-    assert!(
-        wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall, 0.0);
-            agents.describe(&wall, "gx-coder").is_some_and(|d| {
-                d.rows.len() == 3
-                    && !d.has_earlier
-                    && d.rows[0].summary.id == "ev-0"
-                    && d.rows[0].summary.status == "ok"
-                    && d.rows[0].summary.stat.is_empty()
-            })
-        }),
-        "load_earlier should prepend `ev-0` and adopt its `status: ok` orphan update"
-    );
-
-    // `wall.agent.show` + `wall.agent.expand` + `wall.agent.collapse` work end-to-end.
-    let show_reply = agents.run_verb(&mut wall, "wall.agent.show gx-coder ev-0 full");
-    assert!(
-        !show_reply.text.starts_with("ERR:"),
-        "show failed: {}",
-        show_reply.text
-    );
-    let shown_detail = agents
-        .describe(&wall, "gx-coder")
+    let show = rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent.show gx-coder ev-0 full");
+    assert!(!show.is_err(), "{}", show.text);
+    let detail = rig
+        .agents
+        .describe(&rig.wall, "gx-coder")
         .and_then(|d| d.rows.into_iter().next()?.detail)
-        .expect("ev-0 expanded detail");
-    assert!(
-        shown_detail.body.contains("17 passed"),
-        "adopted orphan update should carry tool result: {shown_detail:?}"
-    );
-    let collapse_reply = agents.run_verb(&mut wall, "wall.agent.collapse gx-coder all");
-    assert!(!collapse_reply.text.starts_with("ERR:"));
+        .expect("ev-0 detail");
+    assert!(detail.body.contains("17 passed"), "{detail:?}");
+    assert!(!rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent.collapse gx-coder all")
+        .is_err());
 
-    // Advance scrollback so jumping to `ev-live` (stamped at scrollback 120, cursor_row 14)
-    // scrolls up into primary history via `WallEffect::ScrollTerminal`!
-    agents.set_live_terminal_meta(
+    rig.agents.set_live_terminal_meta(
         "gx-coder",
         LiveTerminalMeta {
             scrollback_rows: 200,
@@ -392,35 +217,42 @@ fn stub_agent_drives_bus_snapshot_open_view_live_follow_load_earlier_and_jump() 
             title: "claude".to_string(),
         },
     );
-    let _ = agents.pump(&mut wall, 0.0);
-    let _ = wall.drain_effects();
-
-    let jump_reply = agents.run_verb(&mut wall, "wall.agent.jump gx-coder ev-live");
-    assert!(
-        jump_reply.text.contains("jumped to ev-live"),
-        "jump reply: {}",
-        jump_reply.text
-    );
-    let effects = wall.drain_effects();
+    rig.pump();
+    let _ = rig.wall.drain_effects();
+    let jump = rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent.jump gx-coder ev-live");
+    assert!(jump.text.contains("jumped to ev-live"), "{}", jump.text);
+    let effects = rig.wall.drain_effects();
     assert!(
         effects.iter().any(|e| matches!(
             e,
             WallEffect::ScrollTerminal { id, lines, .. } if id == "gx-coder" && *lines > 0
         )),
-        "jumping to an older write-time anchor must emit a positive (+up into history) ScrollTerminal effect, got: {effects:?}"
+        "{effects:?}"
     );
+    let live = rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent.jump gx-coder live");
+    assert!(live.text.contains("scrolled to live"));
+    assert!(rig
+        .wall
+        .drain_effects()
+        .iter()
+        .any(|e| matches!(e, WallEffect::ScrollTerminalLive { id } if id == "gx-coder")));
 
-    let live_jump = agents.run_verb(&mut wall, "wall.agent.jump gx-coder live");
-    assert!(live_jump.text.contains("scrolled to live"));
-    let live_effects = wall.drain_effects();
-    assert!(
-        live_effects
-            .iter()
-            .any(|e| matches!(e, WallEffect::ScrollTerminalLive { id } if id == "gx-coder")),
-        "jumping to live must emit ScrollTerminalLive, got: {live_effects:?}"
+    // The stream ends when the agent does: the view says so.
+    rig.bus.stream_send(
+        "sess-coder-1",
+        &TranscriptStreamFrame::End(agent_wire::TranscriptStreamEnd {
+            reason: "ended".into(),
+        }),
     );
-
-    agents.shutdown();
+    rig.pump_until("the follow to end", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| !d.following)
+    });
 }
 
 #[test]
@@ -428,14 +260,7 @@ fn note_terminal_scrolled_accumulates_primary_rows_only() {
     let mut wall = Wall::in_memory(RulesOptions::default());
     wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
     let _ = wall.drain_effects();
-
-    let mut agents = WallAgents::with_options(
-        WallAgentsOptions {
-            cli: AgentCli::new(PathBuf::from("/nonexistent/agent")),
-            ..WallAgentsOptions::default()
-        },
-        Arc::new(|| {}),
-    );
+    let mut agents = WallAgents::with_options(WallAgentsOptions::default(), Arc::new(|| {}));
 
     agents.note_terminal_scrolled("t1", 18, false, false, false);
     agents.note_terminal_scrolled("t1", 5, true, false, false); // resize: ignored
@@ -447,106 +272,54 @@ fn note_terminal_scrolled_accumulates_primary_rows_only() {
         agents.live_meta.get("t1").map(|m| m.scrollback_rows),
         Some(30)
     );
-    agents.shutdown();
 }
 
 #[test]
 fn live_osc_title_overrides_stale_termd_status_title_and_rebinds_open_view() {
-    let scratch = Scratch::new("osc-title-rebind");
-    let stub = scratch.0.join("agent");
-    let view_json = serde_json::json!({
-        "at": "2026-11-26T18:30:00Z",
-        "host": "laptop-2",
-        "hosts": [{
-            "host": "laptop-2",
-            "reachable": true,
-            "slices": ["agents", "sessions"],
-            "agents": [],
-            "sessions": [{
-                "session_id": "sess-coder-1",
-                "harness": "claude",
-                "path": scratch.0.join("coder.jsonl"),
-                "size": 128,
-                "mtime": "2026-11-26T18:30:00Z",
-                "cwd": scratch.0,
-                "title": "Coder session",
-                "status": "processing",
-                "agent": "coder"
-            }]
-        }]
-    });
-    let view_file = scratch.0.join("view.json");
-    fs::write(&view_file, view_json.to_string()).unwrap();
-    write_stub(
-        &stub,
-        &format!(
-            "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\ncase \"${{1:-}}\" in\n  manage) cat '{}' ;;\n  events) printf '{{\"kind\":\"connected\"}}\\n'; exec sleep 30 ;;\n  transcript) printf '' ;;\nesac\n",
-            view_file.display()
-        ),
-    );
-
-    let mut wall = Wall::in_memory(RulesOptions::default());
-    wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24).with_title("user@laptop-2:~"));
-    let _ = wall.drain_effects();
-    // Simulate a live News::Status push populating wall.termd() with zsh's initial shell title.
-    let _ = wall.on_termd_status(
+    let mut hv = host_view("laptop-2", Vec::new());
+    hv.sessions = vec![SessionRow {
+        session_id: "sess-coder-1".into(),
+        harness: "claude".into(),
+        size: 128,
+        mtime: "2026-11-26T18:30:00Z".into(),
+        cwd: "/work/coder".into(),
+        title: "Coder session".into(),
+        status: "processing".into(),
+        agent: "coder".into(),
+        ..SessionRow::default()
+    }];
+    let mut rig = Rig::new("laptop-2", view_of("laptop-2", vec![hv]), HostFilter::All);
+    rig.wall
+        .terminal_appeared(TerminalAppeared::new("t1", 80, 24).with_title("user@laptop-2:~"));
+    let _ = rig.wall.drain_effects();
+    let status = |rows: u64| {
         serde_json::json!({
             "daemon": { "ns": "probe", "pid": 1 },
             "terminals": [{
-                "id": "t1",
-                "cols": 80,
-                "rows": 24,
-                "title": "user@laptop-2:~",
-                "cwd": "/home/user",
-                "pwd": "/home/user",
-                "scrollback_rows": 0
+                "id": "t1", "cols": 80, "rows": 24, "title": "user@laptop-2:~",
+                "cwd": "/home/user", "pwd": "/home/user", "scrollback_rows": rows
             }]
-        }),
-        1_000,
-    );
-
-    let mut agents = WallAgents::with_options(
-        WallAgentsOptions {
-            cli: AgentCli::shell_script(&stub),
-            ..WallAgentsOptions::default()
-        },
-        Arc::new(|| {}),
-    );
-
-    // With zero Agent Views open, termd status sync must NOT trigger a redraw.
-    assert!(!agents.pump(&mut wall, 0.0));
-    let _ = wall.on_termd_status(
-        serde_json::json!({
-            "daemon": { "ns": "probe", "pid": 1 },
-            "terminals": [{
-                "id": "t1",
-                "cols": 80,
-                "rows": 24,
-                "title": "user@laptop-2:~",
-                "cwd": "/home/user",
-                "pwd": "/home/user",
-                "scrollback_rows": 5
-            }]
-        }),
-        2_000,
-    );
+        })
+    };
+    let _ = rig.wall.on_termd_status(status(0), 1_000);
+    // With zero Agent Views open, termd status sync must not trigger a redraw.
+    assert!(!rig.pump());
+    let _ = rig.wall.on_termd_status(status(5), 2_000);
     assert!(
-        !agents.pump(&mut wall, 0.0),
-        "background termd status updates with zero open Agent Views must not trigger redraws"
+        !rig.pump(),
+        "background termd status updates with zero open Agent Views must not redraw"
     );
 
-    // Open Agent View on t1 while title is still shell default -> falls through to `/home/user`.
-    let _ = agents.run_verb(&mut wall, "wall.agent t1 open");
-    assert!(wait_until(STUB_WAIT, || {
-        let _ = agents.pump(&mut wall, 0.0);
-        !agents.views().sessions().is_empty()
-    }));
-    assert_eq!(agents.views().resolved_session_of("t1"), None);
+    // Open the view while the title is the shell's: no session pairs.
+    let _ = rig.agents.run_verb(&mut rig.wall, "wall.agent t1 open");
+    rig.pump_until("the session list", |r| {
+        !r.agents.views().sessions().is_empty()
+    });
+    assert_eq!(rig.agents.views().resolved_session_of("t1"), None);
 
-    // Now live glyph-vt OSC 0 title updates to `gx-coder` while wall.termd() STILL holds the
-    // stale shell title `user@laptop-2:~`: live.title must override and rebind immediately!
-    wall.terminal_title("t1", "gx-coder");
-    agents.set_live_terminal_meta(
+    // A live OSC title `gx-coder` overrides termd's stale title and rebinds at once.
+    rig.wall.terminal_title("t1", "gx-coder");
+    rig.agents.set_live_terminal_meta(
         "t1",
         LiveTerminalMeta {
             title: "gx-coder".to_string(),
@@ -554,192 +327,178 @@ fn live_osc_title_overrides_stale_termd_status_title_and_rebinds_open_view() {
             ..LiveTerminalMeta::default()
         },
     );
-    assert!(
-        agents.pump(&mut wall, 0.0),
-        "live OSC title change to gx-coder must rebind and request one redraw"
-    );
+    assert!(rig.pump(), "the rebind asks for one redraw");
     assert_eq!(
-        agents.views().resolved_session_of("t1"),
-        Some("sess-coder-1"),
-        "live OSC title gx-coder must override stale termd status title and pair sess-coder-1"
+        rig.agents.views().resolved_session_of("t1"),
+        Some("sess-coder-1")
     );
-
-    agents.shutdown();
 }
 
-/// Closing the last Agent View drops `Slice::Sessions` while keeping `Slice::Agents` alive:
-/// subsequent session-only bus events must not trigger `manage view --only ...sessions...`.
+/// Closing the last Agent View drops `Slice::Sessions` while keeping `Slice::Agents`: later
+/// session-only events and status events read `agents` only.
 #[test]
 fn sessions_slice_drops_when_agent_view_closes() {
-    let scratch = Scratch::new("sessions-drop");
-    let stub = scratch.0.join("agent");
-    let calls_file = scratch.0.join("calls.log");
-    let events_file = scratch.0.join("events.jsonl");
-    let transcript_file = scratch.0.join("coder.jsonl");
-    let view_agents = scratch.0.join("view-agents.json");
-    let view_all = scratch.0.join("view-all.json");
+    let mut rig = Rig::new("mac-dev", coder_view(true), HostFilter::All);
+    rig.wall
+        .terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("claude"));
+    let _ = rig.wall.drain_effects();
+    rig.bus
+        .set_transcript("sess-coder-1", Ok(page(Vec::new(), 0)));
+    rig.open_sidebar();
+    rig.wait_fleet();
 
-    fs::write(&transcript_file, "").unwrap();
-    fs::write(&calls_file, "").unwrap();
-    fs::write(&events_file, "{\"kind\":\"connected\"}\n").unwrap();
-    let agent_row = serde_json::json!({
-        "name": "coder",
-        "backend": "claude",
-        "session": "coder",
-        "namespace": "agents",
-        "cwd": "/work",
-        "created_at": "2026-12-04T09:00:00Z",
-        "live": true,
-        "attached": true,
-        "status": "idle",
-        "session_id": "sess-1",
-        "transcript": transcript_file,
-        "harness": "claude"
+    assert!(!rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent gx-coder open")
+        .is_err());
+    rig.pump_until("the session list", |r| {
+        !r.agents.views().sessions().is_empty()
     });
-    fs::write(
-        &view_agents,
-        serde_json::json!({
-            "at": "2026-12-04T10:00:00Z",
-            "host": "laptop-2",
-            "hosts": [{
-                "host": "laptop-2",
-                "reachable": true,
-                "slices": ["agents"],
-                "agents": [agent_row]
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        &view_all,
-        serde_json::json!({
-            "at": "2026-12-04T10:00:00Z",
-            "host": "laptop-2",
-            "hosts": [{
-                "host": "laptop-2",
-                "reachable": true,
-                "slices": ["agents", "sessions"],
-                "agents": [agent_row],
-                "sessions": [{
-                    "session_id": "sess-1",
-                    "harness": "claude",
-                    "path": transcript_file,
-                    "size": 0,
-                    "mtime": "2026-12-04T10:00:00Z",
-                    "cwd": "/work",
-                    "status": "idle",
-                    "agent": "coder"
-                }]
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
+    assert!(rig
+        .bus
+        .requests_of("view")
+        .iter()
+        .any(|r| r.payload["only"].to_string().contains("sessions")));
 
-    write_stub(
-        &stub,
-        &format!(
-            "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> '{calls}'\n\
-             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
-             case \"${{1:-}}\" in\n\
-               manage)\n\
-                 case \" $* \" in\n\
-                   *\"sessions\"*) cat '{view_all}' ;;\n\
-                   *) cat '{view_agents}' ;;\n\
-                 esac\n\
-                 ;;\n\
-               events) exec tail -n +1 -f '{events}' ;;\n\
-               transcript) exit 0 ;;\n\
-             esac\n",
-            calls = calls_file.display(),
-            view_all = view_all.display(),
-            view_agents = view_agents.display(),
-            events = events_file.display(),
-        ),
-    );
-
-    let mut wall = Wall::in_memory(RulesOptions::default());
-    wall.terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("claude"));
-    let _ = wall.drain_effects();
-    let mut agents = WallAgents::with_options(fast_fleet_options(&stub), Arc::new(|| {}));
-    assert!(wall.run("wall.sidebar open").text.starts_with("OK"));
-    assert!(wait_until(STUB_WAIT, || {
-        let _ = agents.pump(&mut wall, 0.0);
-        !bus_rows(&wall).is_empty()
-    }));
-
-    // Open Agent View -> `sessions` slice is requested and delivered.
-    assert!(!agents
-        .run_verb(&mut wall, "wall.agent gx-coder open")
+    assert!(!rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent gx-coder close")
         .is_err());
-    assert!(wait_until(STUB_WAIT, || {
-        let _ = agents.pump(&mut wall, 0.0);
-        !agents.views().sessions().is_empty()
+    // One pump hands the worker the new demand; it handles demand before any bus note, so the
+    // events below meet a model that no longer wants sessions.
+    rig.pump();
+    rig.wait_feed("reads settled", |st| st.in_flight_reads == 0);
+    let before = rig.bus.requests_of("view").len();
+
+    rig.bus.push_event(KindedEvent::Session(SessionEvent {
+        host: "mac-dev".into(),
+        harness: "claude".into(),
+        session_id: "sess-untracked-9".into(),
+        event: "SessionStart".into(),
+        status: "processing".into(),
+        ..SessionEvent::default()
     }));
-    assert!(
-        fs::read_to_string(&calls_file)
-            .unwrap()
-            .contains("sessions"),
-        "opening Agent View must request Slice::Sessions"
-    );
-
-    // Close Agent View while sidebar remains open -> `Slice::Sessions` is dropped.
-    assert!(!agents
-        .run_verb(&mut wall, "wall.agent gx-coder close")
-        .is_err());
-    let _ = agents.pump(&mut wall, 0.0);
-    thread::sleep(Duration::from_millis(60));
-    let calls_after_close = fs::read_to_string(&calls_file).unwrap();
-
-    // Emit a standalone session event AND an agent status Stop event (which refreshes wanted
-    // slices): the resulting host refresh must ask ONLY for `agents`, never `sessions`!
-    {
-        use std::io::Write as _;
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .open(&events_file)
-            .unwrap();
-        writeln!(
-            f,
-            "{}",
-            serde_json::json!({
-                "kind": "session",
-                "host": "laptop-2",
-                "harness": "claude",
-                "session_id": "sess-untracked-9",
-                "event": "SessionStart",
-                "status": "processing",
-                "at": "2026-12-04T10:01:00Z"
-            })
-        )
-        .unwrap();
-        writeln!(
-            f,
-            "{}",
-            serde_json::json!({
-                "kind": "status",
-                "host": "laptop-2",
-                "agent": "coder",
-                "status": "idle",
-                "event": "Stop",
-                "at": "2026-12-04T10:01:05Z"
-            })
-        )
-        .unwrap();
+    rig.bus.push_event(KindedEvent::Status(StatusEvent {
+        host: "mac-dev".into(),
+        agent: "coder".into(),
+        status: "idle".into(),
+        event: "Stop".into(),
+        session_id: "sess-coder-1".into(),
+        ..StatusEvent::default()
+    }));
+    let after = rig.bus.wait_requests("a read after the events", |reqs| {
+        reqs.iter().filter(|r| r.rpc == "view").count() > before
+    });
+    for r in after.iter().filter(|r| r.rpc == "view").skip(before) {
+        let only = r.payload["only"].to_string();
+        assert!(
+            only.contains("agents") && !only.contains("sessions"),
+            "after the view closed, events read `agents` only: {only}"
+        );
     }
-    assert!(wait_until(STUB_WAIT, || {
-        let _ = agents.pump(&mut wall, 0.0);
-        let now = fs::read_to_string(&calls_file).unwrap();
-        now.len() > calls_after_close.len()
-    }));
-    thread::sleep(Duration::from_millis(60));
-    let final_calls = fs::read_to_string(&calls_file).unwrap();
-    let added = &final_calls[calls_after_close.len()..];
-    assert!(
-        added.contains("--only agents") && !added.contains("sessions"),
-        "after Agent View closes, bus events must refresh only `agents`, never `sessions`; added calls:\n{added}"
+}
+
+fn open_following(rig: &mut Rig) {
+    rig.wall
+        .terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("claude"));
+    let _ = rig.wall.drain_effects();
+    rig.bus
+        .set_transcript("sess-coder-1", Ok(page(Vec::new(), 0)));
+    assert!(!rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent gx-coder open")
+        .is_err());
+    rig.pump_until("following", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| d.following)
+    });
+}
+
+fn session_frame(token: &str) -> TranscriptStreamFrame {
+    TranscriptStreamFrame::Session(agent_wire::TranscriptStreamSession {
+        session: TranscriptSession {
+            session_id: "sess-coder-1".into(),
+            harness: "claude".into(),
+            ..TranscriptSession::default()
+        },
+        session_token: token.into(),
+        scrubbed: true,
+        ..agent_wire::TranscriptStreamSession::default()
+    })
+}
+
+/// A bare EOF resumes exactly after the last event seen, with the session's token; a resumed
+/// stream that drops again having delivered no event (only its session frame) ends the follow
+/// instead of redialing forever.
+#[test]
+fn a_dropped_stream_resumes_at_the_last_event_once_per_progress() {
+    let mut rig = Rig::new("mac-dev", coder_view(true), HostFilter::All);
+    open_following(&mut rig);
+    rig.bus.wait_stream("sess-coder-1");
+    rig.bus.stream_send("sess-coder-1", &session_frame("tok-1"));
+    rig.bus.stream_send(
+        "sess-coder-1",
+        &TranscriptStreamFrame::Event(event_map(serde_json::json!({"op":"add","id":"ev-a",
+            "seq":5,"at":950,"line":12,"ts":"2026-11-26T18:00:05Z","turn":{"id":"t1","index":1},
+            "kind":"say","say":{"text":"before the drop","final":true}}))),
     );
-    agents.shutdown();
+    rig.pump_until("the event", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| d.rows.iter().any(|row| row.summary.id == "ev-a"))
+    });
+
+    // Bare EOF: one resume at (950, 5) with the token.
+    rig.bus.stream_close("sess-coder-1");
+    rig.bus.wait_dials(2);
+    let resume = rig.bus.dials()[1].start.clone();
+    assert_eq!(
+        (
+            resume["from"].as_i64(),
+            resume["from_seq"].as_i64(),
+            resume["session_token"].as_str()
+        ),
+        (Some(950), Some(5), Some("tok-1")),
+        "{resume}"
+    );
+
+    // The resumed stream says only who it is, then drops: no third dial; the follow ends.
+    rig.bus.wait_stream("sess-coder-1");
+    rig.bus.stream_send("sess-coder-1", &session_frame("tok-1"));
+    rig.bus.stream_close("sess-coder-1");
+    rig.pump_until("the follow to end", |r| {
+        r.agents
+            .describe(&r.wall, "gx-coder")
+            .is_some_and(|d| !d.following)
+    });
+    assert_eq!(
+        rig.bus.dials().len(),
+        2,
+        "no redial after a drop with no events"
+    );
+}
+
+/// Closing an Agent View while its stream's dial hangs (the bus never answers) stops the
+/// follower at once: the worker, which drops it, keeps working.
+#[test]
+fn closing_a_view_during_a_hung_dial_does_not_stall_the_worker() {
+    let mut rig = Rig::new("mac-dev", coder_view(true), HostFilter::All);
+    rig.bus.mute_dials(true);
+    open_following(&mut rig);
+    rig.bus.wait_dials(1);
+    let handled = rig.agents.feed_state.lock().unwrap().handled_commands;
+    assert!(!rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent gx-coder close")
+        .is_err());
+    rig.pump();
+    rig.wait_feed("the unfollow handled", |st| st.handled_commands > handled);
+    // And the worker still answers: a later command goes through.
+    let handled = rig.agents.feed_state.lock().unwrap().handled_commands;
+    rig.agents.set_host_filter(HostFilter::LocalOnly);
+    rig.wait_feed("the next command handled", |st| {
+        st.handled_commands > handled
+    });
+    assert!(rig.agents.followers.lock().unwrap().is_empty());
 }

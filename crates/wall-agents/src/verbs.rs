@@ -4,12 +4,17 @@
 
 use std::collections::HashSet;
 
-use agent_feed::{
-    local_host_of, manager_address, manager_agent_offers, manager_backup, manager_decide_answer,
-    manager_friction_resolve, manager_prune, manager_prune_dry_run, manager_task_block,
-    manager_task_claim, manager_task_release, manager_task_update_state, manager_track,
-    manager_untrack_confirm, ManagerOffer, SessionLine, SessionState, Slice, View,
+use agent_manager_core::commands::{
+    agent_offers as manager_agent_offers, backup as manager_backup,
+    decide_answer as manager_decide_answer, friction_resolve as manager_friction_resolve,
+    prune as manager_prune, prune_dry_run as manager_prune_dry_run,
+    task_block as manager_task_block, task_claim as manager_task_claim,
+    task_release as manager_task_release, task_update_state as manager_task_update_state,
+    track as manager_track, untrack_confirm as manager_untrack_confirm, Action, Command,
+    Offer as ManagerOffer,
 };
+use agent_manager_core::sessions::SessionLine;
+use agent_manager_core::{SessionState, Slice, View};
 use serde_json::json;
 use wall_core::bus::is_bus_target;
 use wall_core::commands::{
@@ -22,6 +27,7 @@ use wall_core::router::{
 use wall_core::wall::{ScreenLookup, Wall};
 
 use super::host::WallHostAdapter;
+use super::projection::local_host_of;
 use super::worker::{ControlReplyGuard, WorkerCmd};
 use super::WallAgents;
 
@@ -219,15 +225,13 @@ impl WallAgents {
             }
             let deferred = control_reply.take();
             let is_deferred = deferred.is_some();
+            let label = built.label.clone();
             {
                 let (lock, cvar) = &*self.control;
                 let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
                 ctrl.commands.push_back(WorkerCmd::RunAction {
-                    label: built.label.clone(),
-                    args: built.cli_args,
-                    refresh_slices: built.refresh_slices,
-                    prune_preview_days: built.prune_preview_days,
-                    is_mutation: built.is_mutation,
+                    parsed: Box::new(parsed),
+                    built: Some(Box::new(built)),
                     reply: deferred,
                 });
                 cvar.notify_one();
@@ -235,16 +239,12 @@ impl WallAgents {
             return if is_deferred {
                 FleetVerbDispatch::Deferred
             } else {
-                FleetVerbDispatch::Immediate(CommandReply::ok(
-                    format!("{}: asked", built.label),
-                    None,
-                ))
+                FleetVerbDispatch::Immediate(CommandReply::ok(format!("{label}: asked"), None))
             };
         }
 
-        // V1 + A4: When panels are closed (idle) or the verb's slices are unloaded/stale, perform
-        // one bounded on-demand `manage view` read of just those slices (no bus follower),
-        // validate, execute if allowed, and return to idle (zero background processes). Only clear
+        // V1 + A4: When panels are closed (idle) or the verb's slices are unloaded/stale, read just
+        // those slices from the bus once, validate, and run it if allowed. Only clear
         // an existing UI prune preview when `clears_prune_preview()` is true (not for plain
         // `wallctl wall.fleet.prune <days> --dry-run`).
         if parsed.clears_prune_preview() {
@@ -256,8 +256,9 @@ impl WallAgents {
         {
             let (lock, cvar) = &*self.control;
             let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
-            ctrl.commands.push_back(WorkerCmd::RunActionOnDemand {
+            ctrl.commands.push_back(WorkerCmd::RunAction {
                 parsed: Box::new(parsed),
+                built: None,
                 reply: deferred,
             });
             cvar.notify_one();
@@ -303,7 +304,6 @@ impl WallAgents {
             }
             let host = WallHostAdapter {
                 wall,
-                fleet: self.last_fleet.as_ref(),
                 live_meta: &self.live_meta,
             };
             match canonical {
@@ -592,7 +592,7 @@ enum FleetVerbDispatch {
 /// Syntactically parsed first-class fleet/agent/task/decision/friction action, independent of
 /// whether validation runs against an already-loaded live [`View`] or an on-demand bounded read.
 #[derive(Clone, Debug)]
-pub(super) enum ParsedFleetAction {
+pub(crate) enum ParsedFleetAction {
     AgentApproveDeny {
         verb: &'static str,
         sub: &'static str,
@@ -645,7 +645,7 @@ pub(super) enum ParsedFleetAction {
 }
 
 impl ParsedFleetAction {
-    pub(super) fn needed_slices(&self) -> Vec<Slice> {
+    pub(crate) fn needed_slices(&self) -> Vec<Slice> {
         match self {
             Self::AgentApproveDeny { .. }
             | Self::AgentLifecycle { .. }
@@ -670,7 +670,7 @@ impl ParsedFleetAction {
         )
     }
 
-    pub(super) fn human_label(&self) -> String {
+    pub(crate) fn human_label(&self) -> String {
         match self {
             Self::AgentApproveDeny { sub, target, .. }
             | Self::AgentLifecycle { sub, target, .. } => format!("agent {sub} {target}"),
@@ -700,7 +700,7 @@ impl ParsedFleetAction {
         }
     }
 
-    pub(super) fn prune_preview_days(&self) -> Option<u32> {
+    pub(crate) fn prune_preview_days(&self) -> Option<u32> {
         match self {
             Self::FleetPrune {
                 days,
@@ -724,33 +724,48 @@ impl ParsedFleetAction {
     }
 }
 
-pub(super) struct ActionValidationContext<'a> {
-    pub(super) view: Option<&'a View>,
-    pub(super) view_healthy: bool,
-    pub(super) work_stale: bool,
-    pub(super) loaded_slices: &'a HashSet<Slice>,
+pub(crate) struct ActionValidationContext<'a> {
+    pub(crate) view: Option<&'a View>,
+    pub(crate) view_healthy: bool,
+    pub(crate) work_stale: bool,
+    pub(crate) loaded_slices: &'a HashSet<Slice>,
 }
 
-pub(super) struct BuiltFleetAction {
-    pub(super) label: String,
-    pub(super) cli_args: Vec<String>,
-    pub(super) refresh_slices: Vec<Slice>,
+/// A validated fleet action: what to ask the bus, and what to refresh after.
+#[derive(Debug)]
+pub(crate) struct BuiltFleetAction {
+    pub(crate) label: String,
+    pub(crate) action: Action,
+    pub(crate) refresh_slices: Vec<Slice>,
     /// Set ONLY for UI-initiated `--dry-run --preview` (never for plain CLI `--dry-run`).
-    pub(super) prune_preview_days: Option<u32>,
+    pub(crate) prune_preview_days: Option<u32>,
     clears_prune_preview: bool,
-    pub(super) is_mutation: bool,
 }
 
 impl BuiltFleetAction {
-    fn mutation(label: String, cli_args: Vec<String>, refresh_slices: Vec<Slice>) -> Self {
+    fn new(label: String, action: Action, refresh_slices: Vec<Slice>) -> Self {
         Self {
             label,
-            cli_args,
+            action,
             refresh_slices,
             prune_preview_days: None,
             clears_prune_preview: false,
-            is_mutation: true,
         }
+    }
+
+    /// From a ready offer's command, by the typed action the model built it from.
+    fn from_command(
+        label: String,
+        cmd: &Command,
+        refresh_slices: Vec<Slice>,
+    ) -> Result<Self, String> {
+        let action = cmd.action().cloned().ok_or_else(|| {
+            format!(
+                "{label}: the model offered `{}` without a typed action",
+                cmd.line()
+            )
+        })?;
+        Ok(Self::new(label, action, refresh_slices))
     }
 }
 
@@ -1282,7 +1297,7 @@ fn parse_fleet_action(
 
 /// Validate a parsed fleet action against a live or on-demand `agent-manager-core` [`View`] via
 /// `agent_manager_core::commands::*`, returning the exact CLI argv or a loud error if disallowed.
-pub(super) fn validate_parsed_fleet_action(
+pub(crate) fn validate_parsed_fleet_action(
     parsed: &ParsedFleetAction,
     ctx: &ActionValidationContext<'_>,
 ) -> Result<BuiltFleetAction, String> {
@@ -1324,18 +1339,20 @@ pub(super) fn validate_parsed_fleet_action(
                     ));
                 }
             }
-            let addr = manager_address(view, hi, a);
-            let mut cli_args = vec![(*sub).to_string(), addr];
-            if let Some(guard_tool) = expect
+            let expect_tool = expect
                 .as_deref()
                 .or_else(|| (!a.tool.is_empty()).then_some(a.tool.as_str()))
-            {
-                cli_args.push("--expect".to_string());
-                cli_args.push(guard_tool.to_string());
-            }
-            Ok(BuiltFleetAction::mutation(
+                .unwrap_or_default()
+                .to_string();
+            let is_local = hv.host == local_host_of(view);
+            Ok(BuiltFleetAction::new(
                 parsed.human_label(),
-                cli_args,
+                Action::Respond {
+                    host: (!is_local).then(|| hv.host.clone()),
+                    agent: a.name.clone(),
+                    response: (*sub).to_string(),
+                    expect_tool: (!expect_tool.is_empty()).then_some(expect_tool),
+                },
                 vec![Slice::Agents],
             ))
         }
@@ -1350,11 +1367,9 @@ pub(super) fn validate_parsed_fleet_action(
                 _ => unreachable!(),
             };
             match offer {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
-                    parsed.human_label(),
-                    cmd.args,
-                    vec![Slice::Agents],
-                )),
+                ManagerOffer::Ready(cmd) => {
+                    BuiltFleetAction::from_command(parsed.human_label(), &cmd, vec![Slice::Agents])
+                }
                 ManagerOffer::Off(why) => Err(format!("{verb} {target}: {why}")),
             }
         }
@@ -1364,11 +1379,11 @@ pub(super) fn validate_parsed_fleet_action(
                 return Err(format!("wall.task.claim: unknown task '{id}'"));
             };
             match manager_task_claim(view, idx, as_owner.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                     parsed.human_label(),
-                    cmd.args,
+                    &cmd,
                     vec![Slice::Tasks, Slice::Decisions],
-                )),
+                ),
                 ManagerOffer::Off(why) => Err(format!("wall.task.claim {id}: {why}")),
             }
         }
@@ -1387,11 +1402,11 @@ pub(super) fn validate_parsed_fleet_action(
             let note_str = note.as_deref().unwrap_or("");
             if let Some(reason) = block_reason {
                 return match manager_task_block(view, idx, reason) {
-                    ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                    ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                         parsed.human_label(),
-                        cmd.args,
+                        &cmd,
                         vec![Slice::Tasks, Slice::Decisions],
-                    )),
+                    ),
                     ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
                 };
             }
@@ -1420,26 +1435,23 @@ pub(super) fn validate_parsed_fleet_action(
                     if trimmed.is_empty() {
                         ManagerOffer::Off("wall.task.update: --note requires text".to_string())
                     } else {
-                        return Ok(BuiltFleetAction::mutation(
+                        return Ok(BuiltFleetAction::new(
                             parsed.human_label(),
-                            vec![
-                                "task".to_string(),
-                                "update".to_string(),
-                                format!("--note={trimmed}"),
-                                "--".to_string(),
-                                id.clone(),
-                            ],
+                            Action::TaskNote {
+                                id: id.clone(),
+                                note: trimmed.to_string(),
+                            },
                             vec![Slice::Tasks, Slice::Decisions],
                         ));
                     }
                 }
             };
             match offer {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                     parsed.human_label(),
-                    cmd.args,
+                    &cmd,
                     vec![Slice::Tasks, Slice::Decisions],
-                )),
+                ),
                 ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
             }
         }
@@ -1449,11 +1461,11 @@ pub(super) fn validate_parsed_fleet_action(
                 return Err(format!("wall.task.done: unknown task '{id}'"));
             };
             match manager_task_update_state(view, idx, "done", note.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                     parsed.human_label(),
-                    cmd.args,
+                    &cmd,
                     vec![Slice::Tasks, Slice::Decisions],
-                )),
+                ),
                 ManagerOffer::Off(why) => Err(format!("wall.task.done {id}: {why}")),
             }
         }
@@ -1467,11 +1479,11 @@ pub(super) fn validate_parsed_fleet_action(
                 return Err(format!("wall.decision.answer: unknown decision '{id}'"));
             };
             match manager_decide_answer(view, idx, option, verbatim_text) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                     parsed.human_label(),
-                    cmd.args,
+                    &cmd,
                     vec![Slice::Decisions, Slice::Tasks],
-                )),
+                ),
                 ManagerOffer::Off(why) => Err(format!("wall.decision.answer {id}: {why}")),
             }
         }
@@ -1505,14 +1517,12 @@ pub(super) fn validate_parsed_fleet_action(
                 ));
             };
             match manager_friction_resolve(view, hi, fi, note) {
-                ManagerOffer::Ready(_) => Ok(BuiltFleetAction::mutation(
+                ManagerOffer::Ready(_) => Ok(BuiltFleetAction::new(
                     parsed.human_label(),
-                    vec![
-                        "friction".to_string(),
-                        "resolve".to_string(),
-                        id.to_string(),
-                        format!("--note={}", note.trim()),
-                    ],
+                    Action::FrictionResolve {
+                        id: id_i64,
+                        note: note.trim().to_string(),
+                    },
                     vec![Slice::Friction],
                 )),
                 ManagerOffer::Off(why) => Err(format!("wall.friction.resolve #{id}: {why}")),
@@ -1521,11 +1531,9 @@ pub(super) fn validate_parsed_fleet_action(
         ParsedFleetAction::FleetBackup => {
             let view = require_healthy_view(ctx)?;
             match manager_backup(view) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
-                    parsed.human_label(),
-                    cmd.args,
-                    vec![Slice::Data],
-                )),
+                ManagerOffer::Ready(cmd) => {
+                    BuiltFleetAction::from_command(parsed.human_label(), &cmd, vec![Slice::Data])
+                }
                 ManagerOffer::Off(why) => Err(format!("wall.fleet.backup: {why}")),
             }
         }
@@ -1539,28 +1547,25 @@ pub(super) fn validate_parsed_fleet_action(
                 return Err(format!("wall.fleet.prune: {why}"));
             }
             if *dry_run {
-                let cmd = manager_prune_dry_run(*days);
-                Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: Vec::new(),
-                    // Only UI-initiated `--dry-run --preview` opens a confirmation dialog in the
-                    // Fleet panel; plain `wallctl wall.fleet.prune <days> --dry-run` stays silent
-                    // in the UI and only reports via ActionFinished / control reply.
-                    prune_preview_days: ui_preview.then_some(*days),
-                    clears_prune_preview: *ui_preview,
-                    is_mutation: false,
-                })
+                let mut built = BuiltFleetAction::from_command(
+                    parsed.human_label(),
+                    &manager_prune_dry_run(*days),
+                    Vec::new(),
+                )?;
+                // Only UI-initiated `--dry-run --preview` opens a confirmation dialog in the
+                // Fleet panel; plain `wallctl wall.fleet.prune <days> --dry-run` stays silent
+                // in the UI and only reports via ActionFinished / control reply.
+                built.prune_preview_days = ui_preview.then_some(*days);
+                built.clears_prune_preview = *ui_preview;
+                Ok(built)
             } else {
-                let cmd = manager_prune(*days);
-                Ok(BuiltFleetAction {
-                    label: parsed.human_label(),
-                    cli_args: cmd.args,
-                    refresh_slices: vec![Slice::Data],
-                    prune_preview_days: None,
-                    clears_prune_preview: true,
-                    is_mutation: true,
-                })
+                let mut built = BuiltFleetAction::from_command(
+                    parsed.human_label(),
+                    &manager_prune(*days),
+                    vec![Slice::Data],
+                )?;
+                built.clears_prune_preview = true;
+                Ok(built)
             }
         }
         ParsedFleetAction::FleetUntrack { force, keys } => {
@@ -1574,25 +1579,25 @@ pub(super) fn validate_parsed_fleet_action(
             if any_running && !*force {
                 return Err("wall.fleet.untrack: running session requires --force".to_string());
             }
-            let mut cli_args = confirm.command.args;
-            if *force && !cli_args.iter().any(|a| a == "--force") {
-                cli_args.insert(2, "--force".to_string());
-            }
-            Ok(BuiltFleetAction::mutation(
+            let mut built = BuiltFleetAction::from_command(
                 parsed.human_label(),
-                cli_args,
+                &confirm.command,
                 vec![Slice::Sessions],
-            ))
+            )?;
+            if let Action::Untrack { force: f, .. } = &mut built.action {
+                *f |= *force;
+            }
+            Ok(built)
         }
         ParsedFleetAction::FleetTrack { keys } => {
             let view = require_slice(ctx, Slice::Sessions, "sessions")?;
             let lines = resolve_session_lines(view, keys)?;
             match manager_track(view, &lines) {
-                ManagerOffer::Ready(cmd) => Ok(BuiltFleetAction::mutation(
+                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                     parsed.human_label(),
-                    cmd.args,
+                    &cmd,
                     vec![Slice::Sessions],
-                )),
+                ),
                 ManagerOffer::Off(why) => Err(format!("wall.fleet.track: {why}")),
             }
         }

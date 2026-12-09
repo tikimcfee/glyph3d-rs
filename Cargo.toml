@@ -12,7 +12,7 @@
 # dir, the check scripts, and the docs.
 [workspace]
 resolver = "2"
-members = ["native", "glyph", "crates/glyph-text", "crates/glyph-config", "crates/glyph-gpu", "crates/glyph-scene-data", "crates/glyph-library", "crates/glyph-engine", "crates/agent-scene", "crates/wall-render", "crates/wall-agents", "crates/wall-ui", "crates/wall-app", "crates/glyph-field", "crates/glyph-field-derived", "crates/glyph-scene-graph", "crates/definition-engine", "crates/term-cells", "crates/termd-client", "crates/glyph-vt", "crates/term-session", "crates/glyph-font", "crates/wall-core", "crates/agent-feed", "crates/wall-control", "crates/wall-history", "crates/glyph-layout"]
+members = ["native", "glyph", "crates/glyph-text", "crates/glyph-config", "crates/glyph-gpu", "crates/glyph-scene-data", "crates/glyph-library", "crates/glyph-engine", "crates/agent-scene", "crates/wall-render", "crates/wall-agents", "crates/wall-ui", "crates/wall-app", "crates/glyph-field", "crates/glyph-field-derived", "crates/glyph-scene-graph", "crates/definition-engine", "crates/term-cells", "crates/termd-client", "crates/glyph-vt", "crates/term-session", "crates/glyph-font", "crates/wall-core", "crates/wall-control", "crates/wall-history", "crates/glyph-layout"]
 # The Zed-integration experiments are their OWN workspace
 # (experiments/Cargo.toml) where native's deps and Zed's graph unify in one
 # lock seeded from Zed's. `exclude` keeps directory-walking from claiming
@@ -21,15 +21,17 @@ members = ["native", "glyph", "crates/glyph-text", "crates/glyph-config", "crate
 exclude = ["experiments"]
 
 [workspace.dependencies]
-# Shared rmuxai fleet model (Phase 4a, t7), pinned by git rev on rmuxai main (e658908:
-# Stage 1 stream.sock, AgentInfo.{namespace,session}, and g3d-wire 1.10 @ e09c492).
+# rmuxai, pinned by git rev: agent-wire (the zero-I/O fleet wire contract, serde + chrono
+# only: control.sock envelopes, fleet views, events, transcript pages) and
+# agent-manager-core (the fleet manager's pure model: no I/O, no subprocess).
+# The wall reaches the bus only through `<bus_dir>/control.sock` and `stream.sock`.
 # Note: the first `relax` run after a pin bump compiles git dependencies from source.
 # For local co-development against a sibling rmuxai checkout, add to untracked `.cargo/host.toml`:
 #   [patch."https://github.com/tikimcfee/rmuxai"]
 #   agent-manager-core = { path = "../rmuxai/crates/agent-manager-core" }
-#   agent-manage = { path = "../rmuxai/crates/agent-manage" }
-agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "e6589089ed8f2584dad19ca5de370d090b0e9e5a", default-features = false }
-agent-manage = { git = "https://github.com/tikimcfee/rmuxai", rev = "e6589089ed8f2584dad19ca5de370d090b0e9e5a" }
+#   agent-wire = { path = "../rmuxai/crates/agent-wire" }
+agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "ae57b92f84910b2c435165434c8903a7617a4139" }
+agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "ae57b92f84910b2c435165434c8903a7617a4139" }
 # Canonical g3d-termd wire protocol 1.10 crate (zero I/O, serde-only; g3d-termd main e09c492).
 g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "e09c492fae82c517974ac4b19c28e8ac31234ccd" }
 

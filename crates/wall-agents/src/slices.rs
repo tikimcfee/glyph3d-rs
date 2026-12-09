@@ -1,7 +1,8 @@
-//! Which `agent manage view` slices the feed wants (`desired_slices`), what each Fleet
-//! tab needs (`fleet_tab_slice`), and the bookkeeping of what has loaded.
+//! Which fleet view slices the feed wants (`desired_slices`), what each Fleet tab needs
+//! (`fleet_tab_slice`), and the bookkeeping of what has loaded.
 
-use agent_feed::{is_all_slices, ModelEffect, Slice};
+use agent_manager_core::Slice;
+use agent_wire::is_all_slices;
 use wall_core::fleet::FleetTab;
 
 use super::worker::WorkerState;
@@ -44,58 +45,6 @@ impl WorkerState {
             for &s in slices {
                 self.loaded_slices.insert(s);
             }
-        }
-    }
-
-    pub(super) fn merge_missing_refresh(effect: ModelEffect, missing: Vec<Slice>) -> ModelEffect {
-        if missing.is_empty() {
-            return effect;
-        }
-        match effect {
-            ModelEffect::None => ModelEffect::Refresh {
-                slices: missing,
-                fresh: false,
-            },
-            ModelEffect::Refresh { mut slices, fresh } => {
-                if !is_all_slices(&slices) {
-                    for s in missing {
-                        if !slices.contains(&s) {
-                            slices.push(s);
-                        }
-                    }
-                }
-                ModelEffect::Refresh { slices, fresh }
-            }
-            ModelEffect::Batch(mut items) => {
-                let mut merged = false;
-                for item in &mut items {
-                    if let ModelEffect::Refresh { slices, .. } = item {
-                        if !is_all_slices(slices) {
-                            for &s in &missing {
-                                if !slices.contains(&s) {
-                                    slices.push(s);
-                                }
-                            }
-                        }
-                        merged = true;
-                        break;
-                    }
-                }
-                if !merged {
-                    items.push(ModelEffect::Refresh {
-                        slices: missing,
-                        fresh: false,
-                    });
-                }
-                ModelEffect::Batch(items)
-            }
-            other => ModelEffect::combine(
-                other,
-                ModelEffect::Refresh {
-                    slices: missing,
-                    fresh: false,
-                },
-            ),
         }
     }
 }

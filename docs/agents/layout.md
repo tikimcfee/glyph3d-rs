@@ -32,8 +32,9 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `startup`, `style`, `test_pattern`, `renderer/` and
   `wall_{cells,paper,shapes}.wgsl`) lives in `crates/wall-render` (2026-12-05; CPU
   modules compile under `--no-default-features` and `wgpu` adds `renderer/`,
-  `GlyphSource` and offscreen goldens). `WallAgents`, the background
-  `agent-feed` coordinator, lives in `crates/wall-agents` (2026-12-05);
+  `GlyphSource` and offscreen goldens). `WallAgents`, the wall's client of
+  the rmuxai bus's `control.sock`, lives in `crates/wall-agents` (2026-12-05;
+  on `control.sock` since Stage 5c, 2026-12-09);
   `options_from_launch_config` stays in `native/src/wall/agents/`, and the egui
   Agent View panel bridge (`WallAgentsPanel`) is `wall-app`'s. The shell lives
   in `crates/wall-app` (2026-12-05), turned on by native's `windowed`, so
@@ -49,7 +50,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   2026-11-28), `script/` (`app.*` synthetic input/clipboard/screenshot/state
   verbs: `mod.rs` parses them, `chords` key chords and typed text;
   `app.where`'s report is `wall_render::locate::format_where`),
-  `run_mode`, `focus_publish`, and, under `egui-ui`,
+  `run_mode`, and, under `egui-ui`,
   `agents_panel`. The egui layer lives in `crates/wall-ui` (2026-12-05), turned
   on by `egui-ui`: `ui`
   (on-demand egui host + `F1` debug HUD), `mount`, and `panels/` (`topbar`,
@@ -109,7 +110,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   Nothing in this tree parses a harness's transcript or scans its directories;
   where rmuxai looks is the launch config's `claude_projects_dir`,
   `agy_brain_dir` and `kimi_sessions_dir`, passed to it as its app config
-  (`launch_config.example.toml`).
+  (`launch_config.example.toml`). The terminal wall runs no `agent` process:
+  it reads sessions and transcripts from the local bus's `control.sock` and
+  `stream.sock` (`crates/wall-agents`), which discover and scrub them, so
+  those three settings reach only the standalone viewer.
 - **The foundation crates** (2026-12-05): what the engine and the wall both
   read, lifted out of `native/` so neither builds the other's code to get it.
   The temporary move re-exports are gone; every crate and `native` imports
@@ -245,14 +249,25 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     import `wall_agents` directly):
     `WallAgents` (`lib.rs`: state, `pump`, `set_visible`, the store and termd
     sync; `views_host` and `apply_stick_bottom_changes` for a UI host's
-    panel), its `wall-agents-worker` thread (`worker`, `reads`, `feed`,
-    `slices`), `projection` onto the bus and Fleet panel types, `verbs`
-    (decode, parse and validate fleet actions), `exec` (action processes,
-    bounded capture, process groups), `options` and `host`
-    (`WallHostAdapter`). Tests by area in `src/tests/`, most against a stub
-    `agent` CLI. Depends on `agent-feed`, `wall-core`, `term-session`, `log`,
-    `serde_json` and (unix) `libc`: must not depend on a window, GPU, egui,
-    the engine or native's launch config. The egui bridge (`WallAgentsPanel`,
+    panel). Since Stage 5c (2026-12-09) it is a plain client of the local
+    bus: `control` (the persistent `<bus_dir>/control.sock` client: `hello`,
+    `rpc`, `events_subscribe`, `focus_set`/`focus_clear`; reconnects on
+    `inotify`/`kqueue` events on the bus directory, zero timers), its
+    `wall-agents-worker` thread (`worker`, `feed`, `slices`: answers
+    `agent-manager-core`'s `Model` effects with bus `view`/`rpc` requests,
+    condvar-parked with no timeout), `transcripts` (live follow over
+    `stream.sock` `transcript/<agent>`), `focus` (`wall.focus.publish`, one
+    request in flight, cleared by the bus on EOF), `projection` (the bus's
+    view straight onto the bus snapshot, Agent View sessions and Fleet panel
+    types), `verbs` (decode, parse and validate fleet actions into typed
+    `Action`s that `Action::to_rpc` sends), `hosts` (`HostFilter`),
+    `options` and `host` (`WallHostAdapter`). It runs no `agent` subprocess. Tests by
+    area in `src/tests/` against `fake_bus` (an in-process `control.sock` +
+    `stream.sock`, also exported under the `test-support` feature), with zero
+    sleeps. Depends on rmuxai's `agent-wire` and `agent-manager-core` (by git
+    rev, without `cli-runner`), `wall-core`, `term-session`, `termd-client`,
+    `chrono`, `log` and `serde`/`serde_json`: must not depend on a window,
+    GPU, egui, the engine, an async runtime or native's launch config. The egui bridge (`WallAgentsPanel`,
     whose panel state `App` owns) is `crates/wall-app`'s `agents_panel`;
     `options_from_launch_config` stays in `native/src/wall/agents/`.
   - `crates/wall-ui` (2026-12-05) — the wall's egui layer, lifted out of
@@ -278,7 +293,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `pointer`, `keyboard`, `clipboard`, `lifecycle`, `effects`, `control`,
     `pump`, `frame`, `scripted`), `window/` (`mod.rs` and `placement`),
     `script/` (`mod.rs` and `chords`), `keys`, `perf`, `latency`,
-    `run_mode`, `focus_publish`, `wake`, and `agents_panel`
+    `run_mode`, `wake`, and `agents_panel`
     (`WallAgentsPanel`). Its `egui-ui` feature (default) brings in `wall-ui`
     and egui; off, the windowed rung holds `wall-app` without them. It never
     reads the launch config: `WallOptions::agent_options`, a one-shot builder
@@ -353,8 +368,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     team's header shows its members' open tasks from the fleet's work as chips,
     the lead's first; a click opens the task, `wall.fleet.open tasks <id>`;
     a team header on screen keeps the tasks wanted, 2026-12-05), `focus_publish` (the focused agent or
-    terminal as `agent focus --client wall ...` for a voice bot, off by
-    default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
+    terminal as one `focus_set` record for client `wall` on the bus's
+    `control.sock`, for a voice bot; off by default: `wall.focus.publish`, the `focusPublish`/`focusForBot` knobs;
     the voice bot's `docs/research/wall-focus-voice-contract.md`),
     `WallStore`, and `import` for browser `localStorage` exports). Depends on
     `term-cells` and `serde`/`serde_json` alone: must not depend on a window,
@@ -384,16 +399,6 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     a Loro document until 2026-12-03, which only mirrored the layout and held
     the log; sync, when it comes, goes behind `LayoutHistory`. Depends on
     `wall-core` alone.
-  - `crates/agent-feed` — `rmuxai` integration for the wall: host CLI
-    discovery (`AgentCli::to_manager_cli`), pure projection from
-    `agent-manager-core`'s shared `Model` / `View` (`agent -q events
-    --all-hosts --json --all-kinds` + sliced `agent manage view --json --only
-    ...`) onto `FleetSnapshot`, deduplicated backlog + live message edges, and
-    Agent View `SessionInfo` lists (retiring `agent export --follow` and the
-    10 s `agent sessions` poll), plus `TranscriptFollower` and `LineFollower`
-    over `agent transcript <id> --follow` with tail-window `load_earlier`.
-    Depends on `agent-manager-core`, `agent-manage`, `chrono`, and `serde`/`serde_json`
-    alone: must not depend on a window, GPU, or async runtime.
   - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
     16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound
     resize coalescing, and a post-resize redraw hold, 2026-11-29: for 300 ms
@@ -435,13 +440,16 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   scratch daemon, typed into `cat` or the shell, read from `app.latency`;
   its window must be on screen and uncovered, or it measures the
   compositor's throttling instead),
-  `tools/wall-smoke-focus.sh` (2026-11-28: focus publishing against a stub
-  `agent` that records each `agent focus` argv and can reject the flags as
-  an older CLI does), `tools/wall-smoke-graph.sh` (2026-11-28: the relationship graph against a
-  stub fleet and command log: spawn, backlog and live message edges, and the
-  `wall.graph` verbs), `tools/wall-smoke.sh` and `tools/wall-smoke-text.sh` (end-to-end
-  scratch-daemon + window + `wallctl` gesture and selection-lifetime smoke
-  checks), `tools/wall-relax.sh` (runs the wall under Makepad's `relax` JIT
+  `tools/fake-bus.py` (2026-12-09: the wall smokes' stand-in for `agent bus
+  run`: serves `control.sock` and `stream.sock` beside the stub `agent` from the
+  smoke's fixture files and records what the wall asked; the wall smokes feed
+  the wall through it), `tools/wall-smoke-focus.sh` (2026-11-28: focus
+  publishing, read back as the `focus_set`/`focus_clear` the fake bus
+  recorded, and a bus that refuses one), `tools/wall-smoke-graph.sh` (2026-11-28:
+  the relationship graph against a fake fleet and command log: spawn, backlog
+  and live message edges, and the `wall.graph` verbs), `tools/wall-smoke.sh` and
+  `tools/wall-smoke-text.sh` (end-to-end scratch-daemon + window + `wallctl`
+  gesture and selection-lifetime smoke checks), `tools/wall-relax.sh` (runs the wall under Makepad's `relax` JIT
   against a scratch daemon with `GLYPH_WALL_SHADER_DIR=crates/wall-render/shaders` live
   shader reload), `tools/vt-diff.sh` (differential VT corpus check comparing
   `glyph-vt` against reference emulators), `tools/wall-perf.sh` (flood

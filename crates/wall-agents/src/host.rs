@@ -4,11 +4,11 @@
 
 use std::collections::HashMap;
 
-use agent_feed::FleetSnapshot;
 use wall_core::agent_view::AgentViewDims;
 use wall_core::agent_views::{
     AgentTerminalSnapshot, AgentViewsConfig, AgentViewsHost, BusAgentHint,
 };
+use wall_core::bus::find_bus_agent_ref;
 use wall_core::layout::BAR_ROOM;
 use wall_core::snap::GridSpec;
 use wall_core::wall::Wall;
@@ -16,11 +16,10 @@ use wall_core::wall::Wall;
 use super::options::LiveTerminalMeta;
 use super::WallAgents;
 
-/// Borrowed [`AgentViewsHost`] adapter over `Wall`, the latest [`FleetSnapshot`], and optional
-/// live [`term_session::Sessions`] metadata.
+/// Borrowed [`AgentViewsHost`] adapter over `Wall` (with the fleet it shows) and optional live
+/// [`term_session::Sessions`] metadata.
 pub(super) struct WallHostAdapter<'a> {
     pub(super) wall: &'a Wall,
-    pub(super) fleet: Option<&'a FleetSnapshot>,
     pub(super) live_meta: &'a HashMap<String, LiveTerminalMeta>,
 }
 
@@ -105,7 +104,7 @@ impl AgentViewsHost for WallHostAdapter<'_> {
     }
 
     fn bus_agent(&self, target: &str) -> Option<BusAgentHint> {
-        let hit = self.fleet.and_then(|snap| snap.find(target))?;
+        let hit = find_bus_agent_ref(self.wall.bus_snapshot(), target)?;
         Some(BusAgentHint {
             session_id: hit.session_id.clone(),
             cwd: hit.cwd.clone(),
@@ -126,13 +125,12 @@ impl AgentViewsHost for WallHostAdapter<'_> {
 }
 
 impl WallAgents {
-    /// The wall as [`AgentViewsHost`] for this feed: `wall` with the latest fleet snapshot and the
+    /// The wall as [`AgentViewsHost`] for this feed: `wall` with the fleet it shows and the
     /// live per-terminal metadata, as a UI host needs it to build its Agent View panel input
     /// beside [`WallAgents::views`].
     pub fn views_host<'a>(&'a self, wall: &'a Wall) -> impl AgentViewsHost + 'a {
         WallHostAdapter {
             wall,
-            fleet: self.last_fleet.as_ref(),
             live_meta: &self.live_meta,
         }
     }
@@ -151,7 +149,6 @@ impl WallAgents {
             {
                 let host = WallHostAdapter {
                     wall,
-                    fleet: self.last_fleet.as_ref(),
                     live_meta: &self.live_meta,
                 };
                 for (id, at_bottom) in &stick_changes {

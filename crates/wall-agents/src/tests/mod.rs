@@ -1,14 +1,14 @@
-//! [`WallAgents`] tests, by area; most drive a stub `agent` CLI.
+//! [`WallAgents`] tests, by area, against an in-process fake bus (`crate::fake_bus`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use wall_core::model::WallEffect;
 use wall_core::wall::{TerminalAppeared, WallOptions as RulesOptions};
 
 use super::*;
 
+mod control;
 mod feed;
 mod projection;
 mod slices;

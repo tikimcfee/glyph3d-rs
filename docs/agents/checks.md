@@ -732,7 +732,7 @@ and the union is not:
   They see the wall's chrome, layout and cells in those eight layouts only: nothing live
   (termd, input, resize timing, the window, egui panels) reaches them. Its crate unit tests
   (`term-cells`, `termd-client`, `glyph-vt`, `glyph-font`, `wall-core`,
-  `wall-control`, `agent-feed`, `term-session`) and `native::wall::*` unit/GPU
+  `wall-control`, `wall-agents`, `term-session`) and `native::wall::*` unit/GPU
   tests (including offscreen `WallRenderer` cell/shape/chrome renders and
   headless egui panel passes) run inside `cargo-test`, and `cargo-build`,
   `cargo-clippy`, `cargo-fmt`, `cargo-doc`, `cargo-check-no-ui` (every feature rung), and

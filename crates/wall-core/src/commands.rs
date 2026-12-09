@@ -1404,7 +1404,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.focus.publish",
         "[on|off|any|<bot>]",
-        "Publish the focused terminal to the agent bus (agent focus --client wall) for a voice bot to follow: on, off, any (for any bot), or a bot's name (for that bot only, and on); with nothing, what it publishes and what it last did",
+        "Publish the focused terminal to the agent bus (focus for client wall) for a voice bot to follow: on, off, any (for any bot), or a bot's name (for that bot only, and on); with nothing, what it publishes and what it last did",
         |args, wall| {
             let knob = |wall: &dyn WallApi, key: &str| wall.config_get(key).unwrap_or(Value::Null);
             match args.first().map(String::as_str) {

@@ -2,7 +2,7 @@
 //! self-pipe wake/stop triggers and zero polling timers.
 //!
 //! Two flavors share the same OS watch primitives:
-//! - `SocketWatcher` (`pub(crate)`): blocking wait over a `g3d-termd` socket directory (and
+//! - [`SocketWatcher`]: blocking wait over a `g3d-termd` socket directory (and
 //!   optional daemon log file for `brain_failed` recovery) with an explicit `WatchWake` trigger.
 //! - [`PathWatcher`] (`pub`): background-thread watcher over one or more file paths (used for
 //!   live wall config reload and `GLYPH_WALL_SHADER_DIR` WGSL hot reload), handling in-place
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 /// Why [`SocketWatcher::wait`] returned.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WatchEvent {
+pub enum WatchEvent {
     /// A watched directory or file changed on disk.
     Changed,
     /// [`WatchWake::trigger`] woke the watcher explicitly.
@@ -40,14 +40,14 @@ pub(crate) enum WatchEvent {
 /// Thread-safe handle that wakes a blocked [`SocketWatcher::wait`] immediately.
 #[cfg(unix)]
 #[derive(Clone)]
-pub(crate) struct WatchWake {
+pub struct WatchWake {
     write_fd: Arc<OwnedFd>,
 }
 
 #[cfg(unix)]
 impl WatchWake {
     /// Wakes the paired [`SocketWatcher`] without blocking.
-    pub(crate) fn trigger(&self) {
+    pub fn trigger(&self) {
         let byte: u8 = 1;
         // SAFETY: `write_fd` is a valid non-blocking pipe write end and `&byte` is 1 readable byte.
         unsafe {
@@ -415,7 +415,10 @@ fn collect_socket_watch_plan(
 // ── SocketWatcher: Linux (`inotify` + `poll`) ────────────────────────────────
 
 #[cfg(target_os = "linux")]
-pub(crate) struct SocketWatcher {
+/// Kernel-event wait over one socket path's directory (plus an optional extra file): wakes on
+/// creation, replacement, `chmod` (the post-`listen` signal) or removal of that socket, on
+/// [`WatchWake::trigger`], or when every [`WatchWake`] is dropped. Zero timers.
+pub struct SocketWatcher {
     inotify_fd: OwnedFd,
     wake_r: OwnedFd,
     socket_dir_target: PathBuf,
@@ -431,10 +434,8 @@ pub(crate) struct SocketWatcher {
 
 #[cfg(target_os = "linux")]
 impl SocketWatcher {
-    pub(crate) fn new(
-        socket_path: PathBuf,
-        extra_file: Option<PathBuf>,
-    ) -> io::Result<(Self, WatchWake)> {
+    /// Creates an armed watcher for `socket_path` (and `extra_file`) with its wake handle.
+    pub fn new(socket_path: PathBuf, extra_file: Option<PathBuf>) -> io::Result<(Self, WatchWake)> {
         let (mut watcher, wake) = Self::new_unarmed(socket_path, extra_file)?;
         watcher.arm();
         Ok((watcher, wake))
@@ -470,9 +471,9 @@ impl SocketWatcher {
     }
 
     /// Re-plans and applies kernel watches until a post-registration re-stat reaches a fixed point
-    /// (bounded by [`MAX_SOCKET_ARM_PASSES`]), closing any race window where the socket directory
+    /// (bounded by `MAX_SOCKET_ARM_PASSES`), closing any race window where the socket directory
     /// or extra log file is created or replaced between planning and `inotify_add_watch`.
-    pub(crate) fn arm(&mut self) {
+    pub fn arm(&mut self) {
         self.arm_with_hook(|_| {});
     }
 
@@ -546,14 +547,15 @@ impl SocketWatcher {
         changed
     }
 
-    pub(crate) fn wait(&mut self) -> WatchEvent {
+    /// Blocks until a watched path changes, a [`WatchWake`] fires, or every wake handle is gone.
+    pub fn wait(&mut self) -> WatchEvent {
         self.wait_inner(None).unwrap_or(WatchEvent::Closed)
     }
 
     /// Blocks up to `timeout` for a filesystem event, explicit wake, or closure, returning `None`
     /// if `timeout` elapses with no event. Used solely to bridge the narrow `bind(2)`-to-`listen(2)`
     /// scheduler window while staying immediately interruptible by `WatchWake` / `Drop`.
-    pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
         self.wait_inner(Some(timeout))
     }
 
@@ -720,7 +722,8 @@ impl SocketWatcher {
     target_os = "netbsd",
     target_os = "dragonfly",
 ))]
-pub(crate) struct SocketWatcher {
+/// The `kqueue` form of the Linux `SocketWatcher`, with the same contract.
+pub struct SocketWatcher {
     kq_fd: OwnedFd,
     wake_r: OwnedFd,
     socket_dir_target: PathBuf,
@@ -739,10 +742,8 @@ pub(crate) struct SocketWatcher {
     target_os = "dragonfly",
 ))]
 impl SocketWatcher {
-    pub(crate) fn new(
-        socket_path: PathBuf,
-        extra_file: Option<PathBuf>,
-    ) -> io::Result<(Self, WatchWake)> {
+    /// Creates an armed watcher for `socket_path` (and `extra_file`) with its wake handle.
+    pub fn new(socket_path: PathBuf, extra_file: Option<PathBuf>) -> io::Result<(Self, WatchWake)> {
         let (mut watcher, wake) = Self::new_unarmed(socket_path, extra_file)?;
         watcher.arm();
         Ok((watcher, wake))
@@ -768,8 +769,8 @@ impl SocketWatcher {
     }
 
     /// Re-plans and applies `EVFILT_VNODE` watches until a post-registration re-stat reaches a
-    /// fixed point (bounded by [`MAX_SOCKET_ARM_PASSES`]), closing any plan-to-register window.
-    pub(crate) fn arm(&mut self) {
+    /// fixed point (bounded by `MAX_SOCKET_ARM_PASSES`), closing any plan-to-register window.
+    pub fn arm(&mut self) {
         self.arm_with_hook(|_| {});
     }
 
@@ -820,14 +821,15 @@ impl SocketWatcher {
         changed
     }
 
-    pub(crate) fn wait(&mut self) -> WatchEvent {
+    /// Blocks until a watched path changes, a [`WatchWake`] fires, or every wake handle is gone.
+    pub fn wait(&mut self) -> WatchEvent {
         self.wait_inner(None).unwrap_or(WatchEvent::Closed)
     }
 
     /// Blocks up to `timeout` for a `kevent`, explicit wake, or closure, returning `None` if
     /// `timeout` elapses with no event. Used solely to bridge the narrow `bind(2)`-to-`listen(2)`
     /// scheduler window while staying immediately interruptible by `WatchWake` / `Drop`.
-    pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
         self.wait_inner(Some(timeout))
     }
 

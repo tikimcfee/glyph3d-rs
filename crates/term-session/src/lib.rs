@@ -14,8 +14,7 @@ pub mod sessions;
 pub mod trace;
 
 pub use bus_links::{
-    bus_status_stream_serving, default_stream_socket_path, discover_stream_socket,
-    parse_stream_socket_from_bus_status, probe_bus_stream, BusLinkEvent, RemoteAttachError,
+    default_stream_socket_path, probe_bus_stream, BusLinkEvent, RemoteAttachError,
 };
 pub use coalesce::{
     CoalescePolicy, DEFAULT_COALESCE_INTERVAL, DEFAULT_FEED_QUANTUM_BYTES,

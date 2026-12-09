@@ -1,11 +1,13 @@
-//! Projections: the local clock, the export fold parity, and Fleet work rows.
+//! Projections of the bus's view onto the wall: the snapshot is a straight copy of the bus's
+//! facts; work, clocks and offers.
+
+use agent_manager_core::{AgentRow, DecisionRow, SessionRow, TaskRow};
 
 use super::*;
-use crate::projection::local_clock_hhmm;
-use crate::projection::view_to_fleet_work;
-use agent_feed::DecisionRow;
-use agent_feed::TaskRow;
-use wall_core::bus::AgentsSnapshot;
+use crate::projection::{
+    local_clock_hhmm, local_sessions, project_agent_offers, view_to_bus_snapshot,
+    view_to_fleet_work,
+};
 
 #[test]
 fn local_clock_is_an_hh_mm_of_this_machines_zone() {
@@ -26,349 +28,6 @@ fn local_clock_is_an_hh_mm_of_this_machines_zone() {
     }
 }
 
-/// Replay parity test (hub-t7 / Phase 4a):
-/// Derives `manage view --departed` views and `agent events` JSONL directly from the same
-/// `crates/agent-feed/tests/fixtures/parity_de85497e/export_*.jsonl` stream that produced the
-/// `de85497e` `FleetState` oracle JSONs, and diffs both the projected `AgentsSnapshot` and the
-/// structured drained message list (plus `wall.graph`) against the oracle.
-#[test]
-fn replay_parity_against_de85497e_export_fold_oracle() {
-    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
-    struct OracleMsg {
-        msg: String,
-        origin: String,
-        from: String,
-        to: String,
-        at: String,
-        state: String,
-        via: String,
-        preview: String,
-        live: bool,
-    }
-    #[derive(serde::Deserialize)]
-    struct OracleFile {
-        snapshot: AgentsSnapshot,
-        messages: Vec<OracleMsg>,
-    }
-
-    fn export_agent_to_manage_row(a: &serde_json::Value) -> serde_json::Value {
-        let mut obj = a.as_object().cloned().expect("agent object");
-        obj.remove("host");
-        obj.remove("store");
-        if let Some(dialect) = obj.remove("dialect") {
-            obj.insert("harness".to_string(), dialect);
-        }
-        serde_json::Value::Object(obj)
-    }
-
-    fn derive_views_and_events_from_export_jsonl(
-        export_jsonl: &str,
-    ) -> (serde_json::Value, serde_json::Value, Vec<serde_json::Value>) {
-        let mut lines = export_jsonl.lines().filter(|l| !l.trim().is_empty());
-        let snap: serde_json::Value = serde_json::from_str(lines.next().expect("snapshot line"))
-            .expect("parse snapshot line");
-        assert_eq!(snap["type"], "snapshot");
-        let local_host = snap["host"].as_str().unwrap_or("").to_string();
-
-        let mut host_order: Vec<String> = Vec::new();
-        let mut host_agents: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
-        let mut host_msgs: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
-        let ensure_host = |h: &str, order: &mut Vec<String>| {
-            if !order.iter().any(|x| x == h) {
-                order.push(h.to_string());
-            }
-        };
-        for a in snap["agents"].as_array().expect("snapshot agents") {
-            let h = a["host"].as_str().unwrap_or(&local_host).to_string();
-            ensure_host(&h, &mut host_order);
-            host_agents
-                .entry(h)
-                .or_default()
-                .push(export_agent_to_manage_row(a));
-        }
-        for m in snap["messages"].as_array().expect("snapshot messages") {
-            let h = m["origin"].as_str().unwrap_or(&local_host).to_string();
-            ensure_host(&h, &mut host_order);
-            let mut m_obj = m.as_object().cloned().expect("message object");
-            m_obj.remove("type");
-            host_msgs
-                .entry(h)
-                .or_default()
-                .push(serde_json::Value::Object(m_obj));
-        }
-
-        let build_view = |at: &str,
-                          order: &[String],
-                          agents: &HashMap<String, Vec<serde_json::Value>>,
-                          msgs: &HashMap<String, Vec<serde_json::Value>>| {
-            let hosts: Vec<serde_json::Value> = order
-                .iter()
-                .map(|h| {
-                    serde_json::json!({
-                        "host": h,
-                        "local": h == &local_host,
-                        "reachable": true,
-                        "slices": ["agents"],
-                        "agents": agents.get(h).cloned().unwrap_or_default(),
-                        "messages": msgs.get(h).cloned().unwrap_or_default(),
-                    })
-                })
-                .collect();
-            serde_json::json!({
-                "at": at,
-                "host": local_host,
-                "hosts": hosts,
-            })
-        };
-
-        let initial_view = build_view(
-            "2026-12-04T10:00:00Z",
-            &host_order,
-            &host_agents,
-            &host_msgs,
-        );
-        let mut after_agents = host_agents;
-        let mut events = Vec::new();
-        let mut last_at = "2026-12-04T10:00:00Z".to_string();
-
-        for raw in lines {
-            let ev: serde_json::Value = serde_json::from_str(raw).expect("parse export line");
-            if let Some(at) = ev["at"].as_str() {
-                last_at = at.to_string();
-            }
-            match ev["type"].as_str().unwrap_or("") {
-                "changed" => {
-                    let a = &ev["agent"];
-                    let h = a["host"].as_str().unwrap_or(&local_host).to_string();
-                    let name = a["name"].as_str().unwrap_or("").to_string();
-                    let row = export_agent_to_manage_row(a);
-                    let list = after_agents.entry(h.clone()).or_default();
-                    if let Some(slot) = list.iter_mut().find(|x| x["name"] == name) {
-                        *slot = row;
-                    } else {
-                        list.push(row);
-                    }
-                    // Real `agent events` redacts `tool_input`; the wall fetches it via
-                    // `Slice::Agents` host read when `status == "waiting"`.
-                    events.push(serde_json::json!({
-                        "kind": "status",
-                        "host": h,
-                        "agent": name,
-                        "status": a["status"],
-                        "event": a["event"],
-                        "tool": a["tool"],
-                        "detail": a["detail"],
-                        "at": ev["at"],
-                    }));
-                }
-                "message" => {
-                    let mut m_obj = ev.as_object().cloned().expect("message object");
-                    m_obj.remove("type");
-                    m_obj.insert("kind".to_string(), serde_json::json!("message"));
-                    events.push(serde_json::Value::Object(m_obj));
-                }
-                "removed" => {
-                    let a = &ev["agent"];
-                    let h = a["host"].as_str().unwrap_or(&local_host).to_string();
-                    let name = a["name"].as_str().unwrap_or("").to_string();
-                    let row = export_agent_to_manage_row(a);
-                    let list = after_agents.entry(h.clone()).or_default();
-                    if let Some(slot) = list.iter_mut().find(|x| x["name"] == name) {
-                        *slot = row;
-                    } else {
-                        list.push(row);
-                    }
-                    events.push(serde_json::json!({
-                        "kind": "agent",
-                        "host": h,
-                        "agent": name,
-                        "change": "removed",
-                        "reason": a["end_reason"].as_str().unwrap_or("closed"),
-                        "at": ev["at"],
-                    }));
-                }
-                other => panic!("unexpected export fixture line type: {other}"),
-            }
-        }
-
-        let view_after = build_view(&last_at, &host_order, &after_agents, &host_msgs);
-        (initial_view, view_after, events)
-    }
-
-    fn run_case(
-        label: &str,
-        filter: HostFilter,
-        export_jsonl: &str,
-        oracle_json: &str,
-        expect_initial_live: usize,
-    ) {
-        let oracle: OracleFile = serde_json::from_str(oracle_json).expect("parse oracle JSON");
-        let (initial_view, view_after, derived_events) =
-            derive_views_and_events_from_export_jsonl(export_jsonl);
-
-        let scratch = Scratch::new(label);
-        let stub = scratch.0.join("agent");
-        let view_file = scratch.0.join("view.json");
-        let events_file = scratch.0.join("events.jsonl");
-
-        fs::write(&view_file, initial_view.to_string()).unwrap();
-        fs::write(&events_file, "{\"kind\":\"connected\"}\n").unwrap();
-        write_stub(
-            &stub,
-            &format!(
-                "#!/bin/sh\n\
-                 while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
-                 case \"${{1:-}}\" in\n\
-                   manage) cat '{view}' ;;\n\
-                   events) exec tail -n +1 -f '{events}' ;;\n\
-                 esac\n",
-                view = view_file.display(),
-                events = events_file.display(),
-            ),
-        );
-
-        let mut wall_new = Wall::in_memory(RulesOptions::default());
-        let mut opts = fast_fleet_options(&stub);
-        opts.host_filter = filter;
-        let mut agents = WallAgents::with_options(opts, Arc::new(|| {}));
-        assert!(wall_new.run("wall.sidebar open").text.starts_with("OK"));
-        assert!(wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall_new, 1_000.0);
-            wall_core::bus::bus_hosts(wall_new.bus_snapshot())
-                .iter()
-                .map(|h| h.agents.len())
-                .sum::<usize>()
-                == expect_initial_live
-        }));
-
-        fs::write(&view_file, view_after.to_string()).unwrap();
-        {
-            use std::io::Write as _;
-            let mut f = fs::OpenOptions::new()
-                .append(true)
-                .open(&events_file)
-                .unwrap();
-            for line in &derived_events {
-                writeln!(f, "{line}").unwrap();
-            }
-        }
-
-        let expected_msg_count = oracle.messages.len();
-        let parity_ready = wait_until(STUB_WAIT, || {
-            let _ = agents.pump(&mut wall_new, 2_000.0);
-            let worker_ok =
-                wall_core::bus::find_bus_agent(wall_new.bus_snapshot(), "worker@laptop-2")
-                    .is_some_and(|w| {
-                        w.agent.status.as_deref() == Some("waiting")
-                            && w.agent.tool_input.as_deref() == Some("{\"command\":\"cargo test\"}")
-                    });
-            let eph_departed = wall_core::bus::find_departed_bus_agent(
-                wall_new.bus_snapshot(),
-                "ephemeral@laptop-2",
-            )
-            .is_some_and(|e| {
-                e.status.as_deref() == Some("ended") && e.end_reason.as_deref() == Some("cleanup")
-            });
-            worker_ok && eph_departed && agents.delivered_messages().len() == expected_msg_count
-        });
-        assert!(parity_ready, "{label}: timed out waiting for parity state");
-        agents.shutdown();
-
-        // Normalize only the intentionally different fields (`gen` counts incremental updates;
-        // `dirs`/`data_dir` belong to `Slice::Data`, omitted by the wall's `Slice::Agents`
-        // subscription and unread by `wall-core`). Every other field must match the real
-        // `de85497e` `FleetState` oracle byte-for-byte.
-        let mut expected_snap = oracle.snapshot;
-        expected_snap.dirs.clear();
-        for a in &mut expected_snap.agents {
-            a.data_dir.clear();
-        }
-        let mut actual_snap = wall_new.bus_snapshot().cloned().expect("bus snapshot");
-        actual_snap.gen = expected_snap.gen;
-        // `offers` is projected from `agent-manager-core::commands::agent_offers` (added in
-        // hub-t8, absent in the historical `de85497e` export-fold oracle).
-        for a in &mut actual_snap.agents {
-            a.offers = None;
-        }
-        assert_eq!(actual_snap.host, expected_snap.host, "{label}: host");
-        assert_eq!(actual_snap.agents, expected_snap.agents, "{label}: agents");
-        assert_eq!(
-            wall_core::bus::bus_hosts(Some(&actual_snap)),
-            wall_core::bus::bus_hosts(Some(&expected_snap)),
-            "{label}: bus_hosts"
-        );
-        for dep in [
-            "old-departed@laptop-2",
-            "remote-old@workstation",
-            "ephemeral@laptop-2",
-        ] {
-            assert_eq!(
-                wall_core::bus::find_departed_bus_agent(Some(&actual_snap), dep),
-                wall_core::bus::find_departed_bus_agent(Some(&expected_snap), dep),
-                "{label}: departed {dep}"
-            );
-        }
-
-        // Compare the drained message list as structured data, not only via `wall.graph`.
-        let actual_msgs: Vec<OracleMsg> = agents
-            .delivered_messages()
-            .iter()
-            .map(|(m, live)| OracleMsg {
-                msg: m.msg.clone(),
-                origin: m.origin.clone(),
-                from: m.from.clone(),
-                to: m.to.clone(),
-                at: m.at.clone(),
-                state: m.state.clone(),
-                via: m.via.clone(),
-                preview: m.preview.clone(),
-                live: *live,
-            })
-            .collect();
-        assert_eq!(
-            actual_msgs, oracle.messages,
-            "{label}: structured drained message list must match de85497e oracle"
-        );
-
-        let mut wall_oracle = Wall::in_memory(RulesOptions::default());
-        wall_oracle.set_bus_snapshot(Some(expected_snap), String::new());
-        for m in &oracle.messages {
-            let arrived = m.live.then_some(2_000.0);
-            let _ = wall_oracle.note_message(&m.from, &m.to, &m.preview, Some(&m.at), arrived);
-        }
-        assert_eq!(
-            wall_new.run("wall.graph").text,
-            wall_oracle.run("wall.graph").text,
-            "{label}: wall.graph edges must match de85497e oracle verbatim"
-        );
-    }
-
-    // Feed the exact same `export_all_hosts.jsonl` through both unfiltered (`All`) and
-    // filtered (`Only(["workstation"])`) modes to prove host filtering drops `ignored-host`
-    // identically to `export_filtered_workstation.jsonl`.
-    let all_jsonl =
-        include_str!("../../../agent-feed/tests/fixtures/parity_de85497e/export_all_hosts.jsonl");
-    run_case(
-        "parity-all",
-        HostFilter::All,
-        all_jsonl,
-        include_str!("../../../agent-feed/tests/fixtures/parity_de85497e/expected_all_hosts.json"),
-        6,
-    );
-    run_case(
-        "parity-filtered",
-        HostFilter::Only(vec!["workstation".to_string()]),
-        all_jsonl,
-        include_str!(
-            "../../../agent-feed/tests/fixtures/parity_de85497e/expected_filtered_workstation.json"
-        ),
-        5,
-    );
-}
-
-/// Direct projection test from `agent_manage::TaskRow` / `DecisionRow` fixtures onto
-/// `wall_core::fleet::FleetWork` (`open_tasks`, `open_tasks_by_owner`, `open_decisions`,
-/// explicit `owner` vs `claim_agent@claim_host` fallback, and `known`/`stale` flags).
 #[test]
 fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
     let view = View {
@@ -484,4 +143,117 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
     assert_eq!(open_dec[0].id, "hub-d17");
     assert_eq!(open_dec[0].item_id, "hub-t8");
     assert!(open_dec[0].blocking);
+}
+
+/// The snapshot copies the bus's facts as served (status, end reason, namespace, session,
+/// model): the wall no longer normalizes departed rows, namespaces or session ids itself.
+/// Agents sort oldest first; hosts the filter drops are gone; unreachable hosts say so.
+#[test]
+fn the_snapshot_copies_the_bus_facts_and_applies_only_the_host_filter() {
+    let mut worker = agent_row("worker", "waiting");
+    worker.tool = "Bash".into();
+    worker.tool_input = r#"{"command":"cargo test"}"#.into();
+    worker.transcript_size = 4096;
+    worker.transcript_mtime = "2026-12-04T10:01:02.5Z".into();
+    worker.model = "claude-opus-5-5".into();
+    worker.created_at = "2026-12-04T10:00:00Z".into();
+    let departed = AgentRow {
+        name: "old".into(),
+        backend: "agy".into(),
+        status: "ended".into(),
+        end_reason: "gone".into(),
+        namespace: "agents".into(),
+        live: false,
+        ended_at: "2026-12-04T11:00:00Z".into(),
+        created_at: "2026-12-04T09:00:00Z".into(),
+        ..AgentRow::default()
+    };
+    let mut local = host_view("laptop-2", vec![worker, departed]);
+    local.data.dir = "/s/local".into();
+    let mut far_agent = agent_row("far-agent", "idle");
+    far_agent.created_at = "2026-12-04T10:30:00Z".into();
+    let mut far = host_view("far", vec![far_agent]);
+    far.reachable = false;
+    far.error = "far didn't answer".into();
+    let other = host_view("other", vec![agent_row("nope", "idle")]);
+    let view = view_of("laptop-2", vec![local, far, other]);
+
+    let offers = project_agent_offers(&view);
+    let snap = view_to_bus_snapshot(&view, &HostFilter::Only(vec!["far".into()]), &offers);
+    assert_eq!(snap.host.as_deref(), Some("laptop-2"));
+    assert_eq!(snap.dirs, ["/s/local"]);
+    let names: Vec<&str> = snap.agents.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["old", "worker", "far-agent"],
+        "oldest first; `other` filtered"
+    );
+    let old = &snap.agents[0];
+    assert_eq!(
+        (old.status.as_deref(), old.end_reason.as_deref(), old.live),
+        (Some("ended"), Some("gone"), false),
+        "departed rows as the bus resolved them"
+    );
+    assert_eq!(old.ended_at, "2026-12-04T11:00:00Z");
+    let w = &snap.agents[1];
+    assert_eq!(w.host.as_deref(), Some("laptop-2"));
+    assert_eq!(w.namespace.as_deref(), Some("agents"));
+    assert_eq!(w.session_id.as_deref(), Some("sess-worker"));
+    assert_eq!(w.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(w.tool_input.as_deref(), Some(r#"{"command":"cargo test"}"#));
+    assert_eq!(w.transcript_size, Some(4096));
+    assert_eq!(w.transcript_mtime, Some(1_796_378_462_500));
+    assert_eq!(w.status_at.as_deref(), Some(STATUS_AT));
+    assert!(w.offers.as_ref().is_some_and(|o| o.approve.ready));
+    let f = &snap.agents[2];
+    assert!(!f.host_reachable);
+    assert_eq!(f.host_error.as_deref(), Some("far didn't answer"));
+    assert_eq!(
+        snap.unreachable_hosts
+            .iter()
+            .map(|u| u.host.as_str())
+            .collect::<Vec<_>>(),
+        ["far"]
+    );
+}
+
+/// This host's tracked sessions become Agent View sessions; untracked ones and other hosts'
+/// don't.
+#[test]
+fn local_sessions_are_this_hosts_tracked_sessions() {
+    let mut local = host_view("laptop-2", Vec::new());
+    local.sessions = vec![
+        SessionRow {
+            session_id: "s-1".into(),
+            harness: "claude".into(),
+            size: 10,
+            agent: "coder".into(),
+            parent_session: "s-0".into(),
+            ..SessionRow::default()
+        },
+        SessionRow {
+            session_id: "s-untracked".into(),
+            untracked: true,
+            ..SessionRow::default()
+        },
+    ];
+    let mut far = host_view("far", Vec::new());
+    far.sessions = vec![SessionRow {
+        session_id: "s-far".into(),
+        ..SessionRow::default()
+    }];
+    let sessions = local_sessions(&view_of("laptop-2", vec![local, far]));
+    assert_eq!(sessions.len(), 1);
+    let s = &sessions[0];
+    assert_eq!((s.session_id.as_str(), s.size), ("s-1", 10));
+    assert_eq!(
+        s.workgroup
+            .as_ref()
+            .map(|w| (w.name.as_str(), w.host.as_deref())),
+        Some(("coder", Some("laptop-2")))
+    );
+    assert_eq!(
+        s.parent_session.as_ref().map(|p| p.session_id.as_str()),
+        Some("s-0")
+    );
 }

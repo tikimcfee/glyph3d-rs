@@ -104,7 +104,8 @@ no_ui = false
 # Where rmuxai looks for each app's sessions (optional). Per app: a path set
 # here is the ONLY place it looks; "" turns the app off; unset uses the app's
 # own default locations that exist on this machine (`agent sessions --help`
-# lists them). Set, these are passed to rmuxai as its app config.
+# lists them). Set, these are passed to rmuxai as its app config by the
+# standalone viewer; the terminal wall reads sessions from the bus instead.
 # claude_projects_dir = "~/.claude/projects"
 # agy_brain_dir = "~/.gemini/antigravity/brain"
 # kimi_sessions_dir = ""

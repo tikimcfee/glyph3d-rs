@@ -1325,7 +1325,7 @@ impl App {
         // 4. Live `agent_hosts` fleet host filter.
         if let Some(new_hosts) = &delta.agent_hosts_changed {
             if let Some(agents) = &mut self.agents {
-                agents.set_host_filter(agent_feed::HostFilter::parse(new_hosts.as_deref()));
+                agents.set_host_filter(wall_agents::HostFilter::parse(new_hosts.as_deref()));
             }
         }
 
@@ -1354,12 +1354,12 @@ impl App {
         let mut ui_heard = false;
         let mut ended_any = false;
         if let (Some(wall), Some(Terminals::Live(sessions))) = (&mut self.wall, &mut self.terms) {
-            if let Some(ref rx) = self.stream_socket_rx {
-                if let Ok(found) = rx.try_recv() {
-                    self.stream_socket_rx = None;
-                    if let Some(path) = found {
-                        sessions.set_remote_stream_socket(path);
-                    }
+            // The bus says where its `stream.sock` is (`control.sock` `hello`); remote terminals
+            // dial it.
+            if let Some(path) = self.agents.as_ref().and_then(|a| a.stream_socket()) {
+                if self.applied_stream_socket.as_ref() != Some(&path) {
+                    sessions.set_remote_stream_socket(path.clone());
+                    self.applied_stream_socket = Some(path);
                 }
             }
             sessions.set_live_status_updates(wall.store().status_window().open);
@@ -1703,8 +1703,10 @@ impl App {
                 }
             }
         }
-        if let (Some(wall), Some(fp)) = (&mut self.wall, &mut self.focus_publisher) {
-            let fp_changed = fp.update(wall);
+        if let (Some(wall), Some(agents), Some(ns)) =
+            (&mut self.wall, &mut self.agents, &self.focus_ns)
+        {
+            let fp_changed = agents.publish_focus(wall, ns);
             agents_changed |= fp_changed;
             agents_ui_relevant |= fp_changed;
         }

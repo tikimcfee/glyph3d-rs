@@ -235,7 +235,6 @@ impl App {
                         cols,
                         rows,
                     } => {
-                        let need_discover = !self.stream_discovery_started;
                         match sessions.attach_remote(&id) {
                             Ok(term_session::RemoteAttachOutcome::Attached {
                                 cols: c,
@@ -322,9 +321,6 @@ impl App {
                             }
                         }
                         self.refresh_termd_status();
-                        if need_discover {
-                            self.ensure_stream_discovered();
-                        }
                     }
                     WallEffect::KillTerminal { id } => {
                         self.pending_remote_attaches.remove(&id);

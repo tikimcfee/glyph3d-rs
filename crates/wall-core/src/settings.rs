@@ -980,7 +980,7 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
             label: "Publish focus",
             summary: "Tell the agent bus which terminal is focused, for voice.",
             kind: KnobKind::Bool,
-            description: "Publish the focused terminal to the agent bus (agent focus --client wall), so a voice bot that follows the wall sends what you say to the agent or terminal you are looking at. Cleared when nothing is focused and when the wall quits. wall.focus.publish on|off|<bot>.",
+            description: "Publish the focused terminal to the agent bus (focus for client wall), so a voice bot that follows the wall sends what you say to the agent or terminal you are looking at. Cleared when nothing is focused and when the wall quits. wall.focus.publish on|off|<bot>.",
         },
     ),
     (

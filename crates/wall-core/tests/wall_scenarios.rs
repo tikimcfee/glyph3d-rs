@@ -6879,7 +6879,7 @@ fn wall_mode_restart_is_the_switch_into_the_mode_the_wall_is_in() {
 
 #[test]
 fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
-    use wall_core::focus_publish::{focus_argv, FocusTarget};
+    use wall_core::focus_publish::{focus_record, FocusRecord, FocusTarget};
     let mut h = Harness::new();
     h.wall.set_bus_snapshot(
         Some(AgentsSnapshot {
@@ -6919,15 +6919,13 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
         FocusTarget::Agent("helper@laptop-2".into())
     );
     assert_eq!(
-        focus_argv(&h.wall.focus_target(), "rs-wall", "voicebot"),
-        [
-            "focus",
-            "--client",
-            "wall",
-            "helper@laptop-2",
-            "--for-bot",
-            "voicebot"
-        ]
+        focus_record(&h.wall.focus_target(), "rs-wall", "voicebot"),
+        Some(FocusRecord {
+            target_host: "laptop-2".into(),
+            agent: Some("helper".into()),
+            for_bot: Some("voicebot".into()),
+            ..FocusRecord::default()
+        })
     );
 
     // A bot's name turns it on for that bot; `any` keeps it on for every bot;
@@ -6954,16 +6952,15 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
         h.wall.run("wall.focus.publish -bad").is_err(),
         "not a bot's name"
     );
-    h.wall
-        .set_focus_report(Some("agent focus --client wall --clear · ok".into()));
+    h.wall.set_focus_report(Some("focus_clear · ok".into()));
     assert!(h
         .wall
         .run("wall.focus.publish")
         .text
-        .ends_with("last: agent focus --client wall --clear · ok"));
+        .ends_with("last: focus_clear · ok"));
 
-    // Generic remote terminal (`<host>/<ns>/<id>`) splits into `--terminal`, `--ns`,
-    // and `--target-host`; remote agent panels still publish as `<name>@<host>`.
+    // Generic remote terminal (`<host>/<ns>/<id>`) splits into `terminal`, `ns` and
+    // `target_host`; remote agent panels publish as the agent on its host.
     h.wall
         .terminal_appeared(TerminalAppeared::new("peer-a/rs-wall/clock-1", 80, 24));
     h.run_ok("wall.focus peer-a/rs-wall/clock-1");
@@ -6976,20 +6973,14 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
         }
     );
     assert_eq!(
-        focus_argv(&h.wall.focus_target(), "local-wall", "voicebot"),
-        [
-            "focus",
-            "--client",
-            "wall",
-            "--terminal",
-            "clock-1",
-            "--ns",
-            "rs-wall",
-            "--target-host",
-            "peer-a",
-            "--for-bot",
-            "voicebot",
-        ]
+        focus_record(&h.wall.focus_target(), "local-wall", "voicebot"),
+        Some(FocusRecord {
+            target_host: "peer-a".into(),
+            ns: "rs-wall".into(),
+            terminal: "clock-1".into(),
+            agent: None,
+            for_bot: Some("voicebot".into()),
+        })
     );
 
     h.wall
@@ -7000,11 +6991,15 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
         FocusTarget::Agent("lead@peer-a".into())
     );
     assert_eq!(
-        focus_argv(&h.wall.focus_target(), "local-wall", ""),
-        ["focus", "--client", "wall", "lead@peer-a"]
+        focus_record(&h.wall.focus_target(), "local-wall", ""),
+        Some(FocusRecord {
+            target_host: "peer-a".into(),
+            agent: Some("lead".into()),
+            ..FocusRecord::default()
+        })
     );
 
-    // Local extra-namespace non-agent terminal (`<ns>/<id>`) publishes with its own `--ns`.
+    // Local extra-namespace non-agent terminal (`<ns>/<id>`) publishes with its own `ns`.
     h.wall
         .terminal_appeared(TerminalAppeared::new("extra-ns/t9", 80, 24));
     h.run_ok("wall.focus extra-ns/t9");
@@ -7017,16 +7012,12 @@ fn wall_focus_publish_is_off_until_asked_and_names_what_is_focused() {
         }
     );
     assert_eq!(
-        focus_argv(&h.wall.focus_target(), "rs-wall", ""),
-        [
-            "focus",
-            "--client",
-            "wall",
-            "--terminal",
-            "t9",
-            "--ns",
-            "extra-ns",
-        ]
+        focus_record(&h.wall.focus_target(), "rs-wall", ""),
+        Some(FocusRecord {
+            ns: "extra-ns".into(),
+            terminal: "t9".into(),
+            ..FocusRecord::default()
+        })
     );
 
     // `wall.close` help distinguishes detaching remote/agent panels from killing local shells.

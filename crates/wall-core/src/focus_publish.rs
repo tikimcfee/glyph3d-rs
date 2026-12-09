@@ -2,19 +2,18 @@
 //! it (`wall.focus.publish`, 2026-11-28; the contract is voicebot's
 //! `docs/research/wall-focus-voice-contract.md`).
 //!
-//! When it is on (the `focusPublish` knob, off by default), the host publishes
-//! what is focused with `agent focus --client wall ...` whenever that changes,
-//! when the wall starts, and `--clear` when nothing is focused and when the
-//! wall quits:
-//! - a terminal that shows an agent: `agent focus --client wall NAME[@HOST]`;
-//! - a local terminal: `agent focus --client wall --terminal T --ns NS`;
-//! - a remote terminal (`<host>/<ns>/<id>`):
-//!   `agent focus --client wall --terminal ID --ns NS --target-host HOST`;
-//! - nothing: `agent focus --client wall --clear`;
+//! When it is on (the `focusPublish` knob, off by default), the host sends what
+//! is focused to the local bus's `control.sock` as one `focus_set` record for
+//! client `wall` whenever that changes and when the wall starts, and
+//! `focus_clear` when nothing is focused:
+//! - a terminal that shows an agent: `agent` (and `target_host` for `NAME@HOST`);
+//! - a local terminal: `terminal` and `ns`;
+//! - a remote terminal (`<host>/<ns>/<id>`): `terminal`, `ns` and `target_host`;
 //!
-//! each with `--for-bot B` when the `focusForBot` knob names one. This module
-//! is the model: what is focused, and the command line that says so. Running
-//! it, coalescing rapid changes and reporting failures are the host's.
+//! each with `for_bot` when the `focusForBot` knob names one. The bus clears
+//! the wall's focus itself when the wall's connection closes, so quitting needs
+//! no clear. This module is the model: what is focused, and the record that
+//! says so. Sending it and reporting failures are the host's.
 
 /// The client name the wall publishes under.
 pub const CLIENT: &str = "wall";
@@ -70,82 +69,127 @@ fn parse_local_scoped_terminal_id(id: &str) -> Option<(&str, &str)> {
         .then_some((ns, terminal))
 }
 
-fn push_terminal_args(argv: &mut Vec<String>, host: Option<&str>, ns: &str, terminal: &str) {
-    argv.extend([
-        "--terminal".to_string(),
-        terminal.to_string(),
-        "--ns".to_string(),
-        ns.to_string(),
-    ]);
-    if let Some(h) = host {
-        argv.extend(["--target-host".to_string(), h.to_string()]);
+/// One `focus_set` record (its client is always [`CLIENT`]), as the bus's
+/// `control.sock` takes it. Empty strings are omitted on the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FocusRecord {
+    /// The host the focused thing is on; empty for this host.
+    pub target_host: String,
+    /// The termd namespace; empty lets the bus pick (an agent's own).
+    pub ns: String,
+    /// The bare termd terminal id; empty for an agent (the bus fills it in).
+    pub terminal: String,
+    /// The agent, by its name on `target_host`.
+    pub agent: Option<String>,
+    /// The bot this focus is meant for.
+    pub for_bot: Option<String>,
+}
+
+impl FocusRecord {
+    /// A short human form for reports: `helper@laptop-2 for voicebot`,
+    /// `terminal clock-1 in rs-wall on peer-a`.
+    pub fn describe(&self) -> String {
+        let mut out = match &self.agent {
+            Some(a) => a.clone(),
+            None => format!("terminal {} in {}", self.terminal, self.ns),
+        };
+        if !self.target_host.is_empty() {
+            out.push_str(if self.agent.is_some() { "@" } else { " on " });
+            out.push_str(&self.target_host);
+        }
+        if let Some(b) = &self.for_bot {
+            out.push_str(" for ");
+            out.push_str(b);
+        }
+        out
     }
 }
 
-/// The `agent` arguments that publish `target` from a wall on termd namespace `ns`.
-pub fn focus_argv(target: &FocusTarget, ns: &str, for_bot: &str) -> Vec<String> {
-    let mut argv: Vec<String> = vec!["focus".into(), "--client".into(), CLIENT.into()];
-    match target {
-        FocusTarget::Nothing => {
-            argv.push("--clear".into());
-            return argv;
+fn terminal_record(host: Option<&str>, ns: &str, terminal: &str) -> FocusRecord {
+    FocusRecord {
+        target_host: host.unwrap_or_default().to_string(),
+        ns: ns.to_string(),
+        terminal: terminal.to_string(),
+        ..FocusRecord::default()
+    }
+}
+
+/// The record that publishes `target` from a wall on termd namespace `ns`;
+/// `None` means clear (a clear names no bot: it clears the wall's focus for
+/// every one).
+pub fn focus_record(target: &FocusTarget, ns: &str, for_bot: &str) -> Option<FocusRecord> {
+    let mut rec = match target {
+        FocusTarget::Nothing => return None,
+        FocusTarget::Agent(agent) => {
+            let (name, host) = agent.split_once('@').unwrap_or((agent.as_str(), ""));
+            FocusRecord {
+                target_host: host.to_string(),
+                agent: Some(name.to_string()),
+                ..FocusRecord::default()
+            }
         }
-        FocusTarget::Agent(agent) => argv.push(agent.clone()),
         FocusTarget::Terminal(id) => match FocusTarget::for_terminal(id) {
             FocusTarget::ScopedTerminal {
                 host,
                 ns: target_ns,
                 terminal,
-            } => push_terminal_args(&mut argv, host.as_deref(), &target_ns, &terminal),
-            _ => push_terminal_args(&mut argv, None, ns, id),
+            } => terminal_record(host.as_deref(), &target_ns, &terminal),
+            _ => terminal_record(None, ns, id),
         },
         FocusTarget::ScopedTerminal {
             host,
             ns: target_ns,
             terminal,
-        } => push_terminal_args(&mut argv, host.as_deref(), target_ns, terminal),
-    }
+        } => terminal_record(host.as_deref(), target_ns, terminal),
+    };
     let bot = for_bot.trim();
     if !bot.is_empty() {
-        argv.extend(["--for-bot".to_string(), bot.to_string()]);
+        rec.for_bot = Some(bot.to_string());
     }
-    argv
+    Some(rec)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn term(host: &str, ns: &str, terminal: &str, bot: Option<&str>) -> Option<FocusRecord> {
+        Some(FocusRecord {
+            target_host: host.into(),
+            ns: ns.into(),
+            terminal: terminal.into(),
+            agent: None,
+            for_bot: bot.map(Into::into),
+        })
+    }
+
     #[test]
-    fn the_command_line_says_what_is_focused_and_for_which_bot() {
+    fn the_record_says_what_is_focused_and_for_which_bot() {
         let agent = FocusTarget::Agent("helper@laptop-2".into());
+        let rec = focus_record(&agent, "rs-wall", "voicebot").unwrap();
         assert_eq!(
-            focus_argv(&agent, "rs-wall", "voicebot"),
-            [
-                "focus",
-                "--client",
-                "wall",
-                "helper@laptop-2",
-                "--for-bot",
-                "voicebot"
-            ]
+            rec,
+            FocusRecord {
+                target_host: "laptop-2".into(),
+                agent: Some("helper".into()),
+                for_bot: Some("voicebot".into()),
+                ..FocusRecord::default()
+            }
+        );
+        assert_eq!(rec.describe(), "helper@laptop-2 for voicebot");
+        let local = focus_record(&FocusTarget::Agent("helper".into()), "rs-wall", "").unwrap();
+        assert_eq!(
+            (local.agent.as_deref(), local.target_host.as_str()),
+            (Some("helper"), "")
         );
         assert_eq!(
-            focus_argv(&FocusTarget::Terminal("t3".into()), "rs-wall", " "),
-            [
-                "focus",
-                "--client",
-                "wall",
-                "--terminal",
-                "t3",
-                "--ns",
-                "rs-wall"
-            ]
+            focus_record(&FocusTarget::Terminal("t3".into()), "rs-wall", " "),
+            term("", "rs-wall", "t3", None)
         );
-        // A clear names no bot: it clears the wall's focus for every one.
+        // Nothing focused is a clear, whatever the bot.
         assert_eq!(
-            focus_argv(&FocusTarget::Nothing, "rs-wall", "voicebot"),
-            ["focus", "--client", "wall", "--clear"]
+            focus_record(&FocusTarget::Nothing, "rs-wall", "voicebot"),
+            None
         );
     }
 
@@ -160,42 +204,22 @@ mod tests {
                 terminal: "clock-1".into(),
             }
         );
+        let rec = focus_record(&remote, "local-wall", "voicebot");
+        assert_eq!(rec, term("peer-a", "rs-wall", "clock-1", Some("voicebot")));
         assert_eq!(
-            focus_argv(&remote, "local-wall", "voicebot"),
-            [
-                "focus",
-                "--client",
-                "wall",
-                "--terminal",
-                "clock-1",
-                "--ns",
-                "rs-wall",
-                "--target-host",
-                "peer-a",
-                "--for-bot",
-                "voicebot",
-            ]
+            rec.unwrap().describe(),
+            "terminal clock-1 in rs-wall on peer-a for voicebot"
         );
         // Defensive: even a raw FocusTarget::Terminal holding `<host>/<ns>/<id>` splits cleanly.
         assert_eq!(
-            focus_argv(
+            focus_record(
                 &FocusTarget::Terminal("peer-a/rs-wall/clock-1".into()),
                 "local-wall",
                 "",
             ),
-            [
-                "focus",
-                "--client",
-                "wall",
-                "--terminal",
-                "clock-1",
-                "--ns",
-                "rs-wall",
-                "--target-host",
-                "peer-a",
-            ]
+            term("peer-a", "rs-wall", "clock-1", None)
         );
-        // Local extra-namespace panel `<ns>/<id>` uses its own namespace without `--target-host`.
+        // Local extra-namespace panel `<ns>/<id>` uses its own namespace and no target host.
         let local_extra = FocusTarget::for_terminal("extra-ns/t9");
         assert_eq!(
             local_extra,
@@ -206,16 +230,8 @@ mod tests {
             }
         );
         assert_eq!(
-            focus_argv(&local_extra, "rs-wall", ""),
-            [
-                "focus",
-                "--client",
-                "wall",
-                "--terminal",
-                "t9",
-                "--ns",
-                "extra-ns",
-            ]
+            focus_record(&local_extra, "rs-wall", ""),
+            term("", "extra-ns", "t9", None)
         );
     }
 }
