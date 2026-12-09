@@ -136,7 +136,7 @@
 # and `in_flight_reads` dispatch-ordering regression test (`wall-agents::feed`) (frictions #128/#129).
 # 1771 -> 1772 (2026-12-08): `SetHostFilter` dispatch-before-wake regression test (`wall-agents::feed`).
 # 1772 -> 1773 (2026-12-08): post-reconnect `view_fresh_gen` outage-clear regression test (`wall-agents::feed`).
-test_floor = 1773
+test_floor = 1776
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
