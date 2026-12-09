@@ -891,6 +891,8 @@ mod path_watch {
 
     type DevIno = (u64, u64);
 
+    const MAX_ARM_PASSES: usize = 8;
+
     /// Deduplicated directory watch plan keyed by `(dev, ino)` so relative paths and symlinked
     /// directories share a single OS watch descriptor / vnode fd.
     struct WantedDir {
@@ -1106,6 +1108,24 @@ mod path_watch {
         }
 
         pub(super) fn arm(&mut self) {
+            self.arm_with_hook(|_| {});
+        }
+
+        /// Re-plans and applies kernel watches until a post-registration re-stat reaches a fixed
+        /// point (bounded by `MAX_ARM_PASSES`). Any directory or file created in the window
+        /// between planning and `inotify_add_watch` is caught on the next pass, and anything
+        /// created after the final re-stat hits an already-registered watch.
+        pub(super) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+            for pass in 0..MAX_ARM_PASSES {
+                let plan = collect_watch_plan(&self.targets);
+                after_plan(pass);
+                if !self.apply_watch_plan(plan) {
+                    break;
+                }
+            }
+        }
+
+        fn apply_watch_plan(&mut self, plan: WatchPlan) -> bool {
             const DIR_MASK: u32 = libc::IN_CLOSE_WRITE
                 | libc::IN_MOVED_TO
                 | libc::IN_MOVED_FROM
@@ -1119,16 +1139,23 @@ mod path_watch {
             let WatchPlan {
                 dirs: wanted_dirs,
                 files: wanted_files,
-            } = collect_watch_plan(&self.targets);
+            } = plan;
+            let mut changed = false;
 
             let old_dirs = std::mem::take(&mut self.dir_watches);
             for mut dw in old_dirs {
                 if let Some(wanted) = wanted_dirs.iter().find(|w| w.dev_ino == dw.dev_ino) {
-                    dw.exact_names = wanted.exact_names.clone();
-                    dw.watch_ancestor_create = wanted.watch_ancestor_create;
+                    if dw.exact_names != wanted.exact_names
+                        || dw.watch_ancestor_create != wanted.watch_ancestor_create
+                    {
+                        dw.exact_names = wanted.exact_names.clone();
+                        dw.watch_ancestor_create = wanted.watch_ancestor_create;
+                        changed = true;
+                    }
                     self.dir_watches.push(dw);
                 } else {
                     inotify_rm_watch(self.inotify_fd.as_raw_fd(), dw.wd);
+                    changed = true;
                 }
             }
             for wanted in wanted_dirs {
@@ -1137,6 +1164,7 @@ mod path_watch {
                     .iter()
                     .any(|dw| dw.dev_ino == wanted.dev_ino)
                 {
+                    changed = true;
                     if let Some(wd) =
                         inotify_add_watch(self.inotify_fd.as_raw_fd(), &wanted.path, DIR_MASK)
                     {
@@ -1165,10 +1193,12 @@ mod path_watch {
                     self.file_watches.push(fw);
                 } else {
                     inotify_rm_watch(self.inotify_fd.as_raw_fd(), fw.wd);
+                    changed = true;
                 }
             }
             for (file, dev_ino) in wanted_files {
                 if !self.file_watches.iter().any(|fw| fw.dev_ino == dev_ino) {
+                    changed = true;
                     if let Some(wd) =
                         inotify_add_watch(self.inotify_fd.as_raw_fd(), &file, FILE_MASK)
                     {
@@ -1178,6 +1208,7 @@ mod path_watch {
                     }
                 }
             }
+            changed
         }
 
         fn wait(&mut self) -> WaitResult {
@@ -1425,11 +1456,29 @@ mod path_watch {
         }
 
         pub(super) fn arm(&mut self) {
+            self.arm_with_hook(|_| {});
+        }
+
+        /// Re-plans and applies `EVFILT_VNODE` watches until a post-registration re-stat reaches a
+        /// fixed point (bounded by `MAX_ARM_PASSES`). Any directory or file created in the window
+        /// between planning and `kevent(EV_ADD)` is caught on the next pass, and anything created
+        /// after the final re-stat hits an already-registered watch.
+        pub(super) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+            for pass in 0..MAX_ARM_PASSES {
+                let plan = collect_watch_plan(&self.targets);
+                after_plan(pass);
+                if !self.apply_watch_plan(plan) {
+                    break;
+                }
+            }
+        }
+
+        fn apply_watch_plan(&mut self, plan: WatchPlan) -> bool {
             let WatchPlan {
                 dirs: wanted_dirs,
                 files: wanted_files,
-            } = collect_watch_plan(&self.targets);
-            let mut want: Vec<(PathBuf, (u64, u64))> =
+            } = plan;
+            let mut want: Vec<(PathBuf, DevIno)> =
                 Vec::with_capacity(wanted_dirs.len() + wanted_files.len());
             for d in wanted_dirs {
                 if !want.iter().any(|(_, id)| *id == d.dev_ino) {
@@ -1441,10 +1490,16 @@ mod path_watch {
                     want.push((path, dev_ino));
                 }
             }
+            let mut changed = false;
+            let before = self.watches.len();
             self.watches
                 .retain(|w| want.iter().any(|(_, id)| *id == w.dev_ino));
+            if self.watches.len() != before {
+                changed = true;
+            }
             for (path, want_id) in want {
                 if !self.watches.iter().any(|w| w.dev_ino == want_id) {
+                    changed = true;
                     if let Some(fd) = open_vnode(&path) {
                         let actual_id = fd_dev_ino(fd.as_raw_fd()).unwrap_or(want_id);
                         if !self.watches.iter().any(|w| w.dev_ino == actual_id)
@@ -1458,6 +1513,7 @@ mod path_watch {
                     }
                 }
             }
+            changed
         }
 
         fn wait(&mut self) -> WaitResult {
@@ -2142,5 +2198,112 @@ mod tests {
             backend.drain_inotify(),
             "ancestor dir watch must wake on IN_CREATE"
         );
+    }
+
+    #[test]
+    fn path_watcher_arm_reaches_fixed_point_across_plan_to_register_create() {
+        // Scenario 1: missing subdirectory is created between Pass 0's `collect_watch_plan`
+        // (which plans the parent dir) and OS watch registration, and the target file is then
+        // created between Pass 1's plan (which plans the subdir) and its registration.
+        // Without fixed-point re-arming, the backend stays stuck on the parent dir and misses
+        // subsequent in-place writes to the file.
+        let dir = TmpDir::new("arm-fixed-point");
+        let sub = dir.0.join("glyph3d");
+        let cfg = sub.join("config.toml");
+
+        let (stop_rd, _stop_wr) = make_nonblocking_pipe().unwrap();
+        let mut backend = path_watch::Backend::new(vec![cfg.clone()], stop_rd).unwrap();
+        let mut passes = 0usize;
+        backend.arm_with_hook(|pass| {
+            passes += 1;
+            if pass == 0 {
+                fs::create_dir(&sub).unwrap();
+            } else if pass == 1 {
+                fs::write(&cfg, b"v1").unwrap();
+            }
+        });
+        assert!(
+            passes >= 3,
+            "fixed-point arm must re-plan after registrations that raced creates (passes={passes})"
+        );
+        let sub_id = dir_dev_ino(&sub).unwrap();
+        let cfg_id = file_dev_ino(&cfg).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                backend.dir_watches.iter().any(|d| d.dev_ino == sub_id),
+                "subdir created between plan and inotify_add_watch must be armed"
+            );
+            assert!(
+                backend.file_watches.iter().any(|f| f.dev_ino == cfg_id),
+                "file created between plan and inotify_add_watch must be armed"
+            );
+            let _ = backend.drain_inotify();
+            fs::write(&cfg, b"v2").unwrap();
+            assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+            assert!(
+                backend.drain_inotify(),
+                "subsequent in-place edit must wake the fixed-point watch"
+            );
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            assert!(
+                backend.watches.iter().any(|w| w.dev_ino == sub_id),
+                "subdir created between plan and kevent(EV_ADD) must be armed"
+            );
+            assert!(
+                backend.watches.iter().any(|w| w.dev_ino == cfg_id),
+                "file created between plan and kevent(EV_ADD) must be armed"
+            );
+        }
+
+        // Scenario 2: parent dir is already armed, subdir appears, and the target file is
+        // created between `arm()`'s plan of the subdir and its registration (the exact
+        // `config_watcher_detects_late_directory_and_file_creation` race).
+        let sub2 = dir.0.join("glyph3d_b");
+        let cfg2 = sub2.join("config.toml");
+        let (stop_rd2, _stop_wr2) = make_nonblocking_pipe().unwrap();
+        let mut backend2 = path_watch::Backend::new(vec![cfg2.clone()], stop_rd2).unwrap();
+        backend2.arm();
+
+        fs::create_dir(&sub2).unwrap();
+        backend2.arm_with_hook(|pass| {
+            if pass == 0 {
+                fs::write(&cfg2, b"v1").unwrap();
+            }
+        });
+        let sub2_id = dir_dev_ino(&sub2).unwrap();
+        let cfg2_id = file_dev_ino(&cfg2).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(backend2.dir_watches.iter().any(|d| d.dev_ino == sub2_id));
+            assert!(backend2.file_watches.iter().any(|f| f.dev_ino == cfg2_id));
+            let _ = backend2.drain_inotify();
+            fs::write(&cfg2, b"v2").unwrap();
+            assert!(poll_readable(backend2.inotify_fd.as_raw_fd(), 1000));
+            assert!(backend2.drain_inotify());
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            assert!(backend2.watches.iter().any(|w| w.dev_ino == sub2_id));
+            assert!(backend2.watches.iter().any(|w| w.dev_ino == cfg2_id));
+        }
     }
 }
