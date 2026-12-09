@@ -394,6 +394,8 @@ impl App {
                 TerminalAppeared::new("pattern", u32::from(screen.cols), u32::from(screen.rows))
                     .with_title(screen.title.clone()),
             );
+            // Arriving unasked, it wouldn't take focus; the pattern is the one thing to type to.
+            wall.run("wall.focus pattern");
             wall.run("wall.fit");
             Terminals::Fixed(BTreeMap::from([("pattern".to_string(), screen)]))
         };

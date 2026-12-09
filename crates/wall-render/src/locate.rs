@@ -218,6 +218,8 @@ mod tests {
             ..WallOptions::default()
         });
         wall.terminal_appeared(TerminalAppeared::new("t1", 100, 30));
+        // A terminal the wall didn't ask for arrives unfocused.
+        wall.run("wall.focus t1");
         wall.run("wall.fit");
         // Settle the camera framing ease.
         for i in 1..=60 {

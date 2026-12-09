@@ -879,6 +879,7 @@ mod pointer_fidelity_tests {
             ..RulesOptions::default()
         });
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        wall.run("wall.focus t1");
         wall.run("wall.fit");
         for i in 1..=60 {
             wall.tick(1.0 / 60.0, f64::from(i) * 16.0);
@@ -994,6 +995,7 @@ mod pointer_fidelity_tests {
             ..RulesOptions::default()
         });
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        wall.run("wall.focus t1");
         wall.run("wall.fit");
         for i in 1..=60 {
             wall.tick(1.0 / 60.0, f64::from(i) * 16.0);
@@ -1112,6 +1114,7 @@ mod pointer_fidelity_tests {
             ..RulesOptions::default()
         });
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        wall.run("wall.focus t1");
         wall.run("wall.fit");
         for i in 1..=60 {
             wall.tick(1.0 / 60.0, f64::from(i) * 16.0);

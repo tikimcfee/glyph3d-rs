@@ -1028,6 +1028,66 @@ fn cmd_t_opens_a_terminal_and_cmd_w_closes_the_focused_one() {
     );
 }
 
+/// A terminal nobody at the wall asked for (another client's, a remote agent the fleet
+/// attaches) joins the wall where it lands: focus and the camera stay where they were. One a
+/// person asked for (an attach, Cmd+T) still takes focus.
+#[test]
+fn a_terminal_that_arrives_unasked_leaves_focus_and_camera_alone() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
+    let pose = h.wall.camera().pose();
+
+    let arrived = "gx-helper";
+    h.screens.insert(arrived.to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(arrived, 80, 24).with_title("helper"));
+    h.settle();
+    assert!(
+        h.wall.terminal(arrived).is_some(),
+        "the arrival is on the wall"
+    );
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()), "focus stays on t1");
+    assert_eq!(h.wall.camera().pose(), pose, "the camera stays put");
+
+    // A remote agent the fleet attaches on its own joins the same way...
+    let fleet_attached = "peer-b/agents/agent-helper";
+    h.wall.auto_attach_terminal(fleet_attached);
+    h.screens
+        .insert(fleet_attached.to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(fleet_attached, 80, 24));
+    h.settle();
+    assert!(h.wall.terminal(fleet_attached).is_some());
+    assert_eq!(
+        h.wall.focused_id(),
+        Some(t1.as_str()),
+        "a fleet attach leaves focus on t1"
+    );
+    assert_eq!(h.wall.camera().pose(), pose, "and the camera put");
+
+    // ...while one a person attaches takes focus.
+    let asked = "peer-b/agents/agent-asked";
+    h.run_ok(&format!("terminal.attach {asked}"));
+    h.screens.insert(asked.to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(asked, 80, 24));
+    h.settle();
+    assert_eq!(
+        h.wall.focused_id(),
+        Some(asked),
+        "an asked attach is focused"
+    );
+
+    h.key_press("t", "KeyT", MODS_META);
+    h.settle();
+    assert_eq!(
+        h.wall.focused_id(),
+        Some("t2"),
+        "Cmd+T's terminal is focused"
+    );
+}
+
 /// A split made in fullscreen stays in fullscreen: solo fullscreen becomes the
 /// new split group's, a group's takes the new pane in, and leaving restores
 /// the panes' canvas sizes (halves of the canvas size, not of the fullscreen one).
@@ -3681,6 +3741,16 @@ fn frame_title_bar_and_map_label_expose_structured_agent_status() {
     assert_eq!(bar.text, "build-bot@local · waiting");
     assert_eq!(bar.attached_agent.as_deref(), Some("build-bot@local"));
     assert_eq!(bar.agent_status, Some(AgentStatus::Waiting));
+    // The terminal frame carries the same status for its border; the plain one has none.
+    let term_status = |f: &wall_core::wall::WallFrame, id: &str| {
+        f.terminals
+            .iter()
+            .find(|t| t.id == id)
+            .expect("terminal frame")
+            .agent_status
+    };
+    assert_eq!(term_status(&f1, &attached_id), Some(AgentStatus::Waiting));
+    assert_eq!(term_status(&f1, &plain), None);
 
     // Even when a custom name itself contains ` · `, `name` stays distinct from `agent_status`.
     h.run_ok(&format!("wall.rename {attached_id} \"job · waiting\""));
@@ -3718,6 +3788,43 @@ fn frame_title_bar_and_map_label_expose_structured_agent_status() {
     assert_eq!(ml_proc.name, "job · waiting");
     assert_eq!(ml_proc.text, "job · waiting · processing");
     assert_eq!(ml_proc.agent_status, Some(AgentStatus::Processing));
+    // Zoomed out, the window still carries its status for the border.
+    assert_eq!(
+        term_status(&f_proc, &attached_id),
+        Some(AgentStatus::Processing)
+    );
+
+    // A panel that isn't live wears its own card, not the status border.
+    h.wall.terminal_conn_state(
+        &attached_id,
+        wall_core::conn::PanelConnState::Reconnecting {
+            reason: wall_core::conn::ReconnectReason::Waking,
+            host: None,
+        },
+    );
+    assert_eq!(term_status(&h.frame(), &attached_id), None);
+    h.wall.terminal_conn_state(
+        &attached_id,
+        wall_core::conn::PanelConnState::Live {
+            instance: String::new(),
+            generation: 0,
+        },
+    );
+    assert_eq!(
+        term_status(&h.frame(), &attached_id),
+        Some(AgentStatus::Processing)
+    );
+    // A stale feed's "processing" may be long over: no border until it is fresh again.
+    h.wall.set_bus_stale(Some(wall_core::sidebar::BusStale {
+        since_ms: 1,
+        clock: "00:00".to_owned(),
+    }));
+    assert_eq!(term_status(&h.frame(), &attached_id), None);
+    h.wall.set_bus_stale(None);
+    assert_eq!(
+        term_status(&h.frame(), &attached_id),
+        Some(AgentStatus::Processing)
+    );
 }
 
 #[test]

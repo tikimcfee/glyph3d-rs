@@ -15,12 +15,12 @@ use super::camera::WallCamera;
 use super::chrome::{
     push_clip, push_conn_overlay, push_drop_preview, push_fullscreen_veil, push_graph_edge,
     push_group_frame, push_lasso, push_map_label, push_message_flight, push_notice,
-    push_resize_confirm_card, push_scrollback_indicator, push_selection_outline, push_team_chips,
-    push_tie_line, push_tie_mark, push_title_bar, ChromeFonts, ChromeStyle, ChromeView, ClipDesc,
-    ConnOverlayDesc, DropPreviewDesc, FullscreenVeilDesc, GraphEdgeDesc, GraphEdgeStyle,
-    GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry, MessageFlightDesc, NoticeDesc,
-    NoticeKind, ResizeConfirmCardDesc, ScrollbackIndicatorDesc, SelectionOutlineDesc, TeamChipDesc,
-    TitleBarDesc,
+    push_resize_confirm_card, push_scrollback_indicator, push_selection_outline,
+    push_status_border, push_team_chips, push_tie_line, push_tie_mark, push_title_bar, ChromeFonts,
+    ChromeStyle, ChromeView, ClipDesc, ConnOverlayDesc, DropPreviewDesc, FullscreenVeilDesc,
+    GraphEdgeDesc, GraphEdgeStyle, GroupFrameDesc, LassoDesc, MapLabelDesc, MapLabelGeometry,
+    MessageFlightDesc, NoticeDesc, NoticeKind, ResizeConfirmCardDesc, ScrollbackIndicatorDesc,
+    SelectionOutlineDesc, StatusBorderDesc, TeamChipDesc, TitleBarDesc,
 };
 
 /// Plain-data scrollback view position supplied per terminal by the host session layer.
@@ -168,6 +168,30 @@ fn to_world_rect(r: Rect) -> WorldRect {
 }
 
 #[inline]
+/// The corner radius (logical px) a window is drawn with, so a band hugging it follows its
+/// curve: the body's corners clamp to a quarter of the panel and three text insets
+/// (`fs_panel` in `wall_cells.wgsl`), a title strip's to half its height (`wall_shapes.wgsl`).
+/// The smaller of the two, so the band never cuts inside a corner.
+fn drawn_window_corner_px(
+    corner_radius_px: f32,
+    view: ChromeView,
+    body: WorldRect,
+    cell_origin: Vec2,
+    strip: Option<WorldRect>,
+) -> f32 {
+    let px_per_world = 1.0 / view.css_to_world(1.0).max(1e-9);
+    let size = body.max - body.min;
+    let inset = (cell_origin.x - body.min.x).min(body.max.y - cell_origin.y);
+    let mut r = corner_radius_px
+        .min(0.25 * size.x.min(size.y) * px_per_world)
+        .min(3.0 * inset * px_per_world);
+    if let Some(strip) = strip {
+        let strip_size = strip.max - strip.min;
+        r = r.min(0.5 * strip_size.x.min(strip_size.y) * px_per_world);
+    }
+    r.max(0.0)
+}
+
 fn to_vec2(p: Point) -> Vec2 {
     Vec2::new(p.x as f32, p.y as f32)
 }
@@ -482,6 +506,44 @@ pub fn describe_frame_chrome_full(
                 screen_rect: project_screen_rect(world_rect),
             });
         }
+    }
+
+    // 2a. Agent-status borders: a coloured band around each window (body and title strip)
+    //     whose agent is working, blocked on a prompt, or failed. Idle draws nothing.
+    let strip_by_id: HashMap<&str, WorldRect> = described
+        .title_bars
+        .iter()
+        .filter(|b| b.rect.height() > 0.0)
+        .map(|b| (b.terminal_id.as_str(), to_world_rect(b.rect)))
+        .collect();
+    let status_pad = style.status_border_px * view.safe_scale() / camera.zoom.max(1e-3);
+    for term in &described.terminals {
+        let Some(status) = term.agent_status.filter(|s| s.shows_border()) else {
+            continue;
+        };
+        let body_rect = to_world_rect(term.body_rect);
+        let strip = strip_by_id.get(term.id.as_str()).copied();
+        let window_rect = strip.map_or(body_rect, |strip| body_rect.union(strip));
+        if !window_rect.expand(status_pad).intersects(visible) {
+            continue;
+        }
+        push_status_border(
+            shapes,
+            &style,
+            view,
+            StatusBorderDesc {
+                window_rect,
+                status,
+                z: term.z as f32,
+                window_corner_radius_px: drawn_window_corner_px(
+                    described.corner_radius as f32,
+                    view,
+                    body_rect,
+                    to_vec2(term.cell_origin),
+                    strip,
+                ),
+            },
+        );
     }
 
     // 2b. Per-terminal cleared non-`Live` overlays / `[exited]` cards, or scrolled-back indicators
@@ -1142,6 +1204,118 @@ mod tests {
             s,
             Shape::Rect(r) if r.fill == Some(style.notice_red_fill)
         )));
+    }
+
+    /// Only the window whose agent is busy wears a status band (idle and plain ones don't),
+    /// hugging the whole window from outside; zoomed far out, the band's corners follow the
+    /// panel's clamped corners instead of cutting inside them.
+    #[test]
+    fn describe_bands_only_a_busy_window_and_follows_its_drawn_corners() {
+        use wall_core::bus::{AgentRecord, AgentsSnapshot};
+
+        let (metrics, mut atlas, family) = load_test_fonts();
+        let mut wall = make_wall(metrics);
+        let agent = |name: &str, status: &str| AgentRecord {
+            name: name.to_owned(),
+            host: Some("local".to_owned()),
+            live: true,
+            status: Some(status.to_owned()),
+            ..Default::default()
+        };
+        wall.set_bus_snapshot(
+            Some(AgentsSnapshot {
+                gen: 1,
+                host: Some("local".to_owned()),
+                agents: vec![agent("busy", "processing"), agent("idler", "idle")],
+                ..Default::default()
+            }),
+            "",
+        );
+        wall.terminal_appeared(TerminalAppeared::new("plain", 80, 24));
+        let _ = wall.run("wall.attach busy");
+        wall.terminal_appeared(TerminalAppeared::new("t-busy", 80, 24));
+        let _ = wall.run("wall.attach idler");
+        wall.terminal_appeared(TerminalAppeared::new("t-idle", 80, 24));
+        let _ = wall.run("wall.fit");
+        let _ = wall.tick(2.0, 2000.0);
+
+        let sf = 2.0_f32;
+        let processing = srgb_hex(0x7fb0ff, 1.0);
+        let mut bands = |frame: &DescribedFrame| -> Vec<crate::shapes::RectShape> {
+            let cam = WallCamera::new(
+                Vec2::new(frame.camera.x as f32, frame.camera.y as f32),
+                frame.camera.zoom as f32 * sf,
+            );
+            let mut shapes = Vec::new();
+            let mut labels = Vec::new();
+            let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
+            describe_frame_chrome(
+                frame,
+                &cam,
+                (3200, 2000),
+                sf,
+                &mut fonts,
+                &mut shapes,
+                &mut labels,
+            );
+            shapes
+                .into_iter()
+                .filter_map(|s| match s {
+                    Shape::Rect(r) if r.fill.is_none() && r.stroke == Some(processing) => Some(r),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let near = wall.frame();
+        let near_bands = bands(&near);
+        let [band] = near_bands.as_slice() else {
+            panic!("one band, around t-busy only: {near_bands:?}");
+        };
+        let window = |frame: &DescribedFrame, id: &str| {
+            let body = to_world_rect(
+                frame
+                    .terminals
+                    .iter()
+                    .find(|t| t.id == id)
+                    .expect(id)
+                    .body_rect,
+            );
+            frame
+                .title_bars
+                .iter()
+                .find(|b| b.terminal_id == id && b.rect.height() > 0.0)
+                .map_or(body, |b| body.union(to_world_rect(b.rect)))
+        };
+        let busy = window(&near, "t-busy");
+        let band_world =
+            ChromeStyle::default().status_border_px * sf / (near.camera.zoom as f32 * sf);
+        assert!(
+            (band.rect.min.x - (busy.min.x - band_world)).abs() < 1e-3
+                && (band.rect.max.y - (busy.max.y + band_world)).abs() < 1e-3,
+            "the band hugs t-busy's window (title strip included) from outside: {:?} vs {busy:?}",
+            band.rect
+        );
+        for other in ["plain", "t-idle"] {
+            let w = window(&near, other);
+            assert!(!band.rect.contains(w.center()), "{other} wears no band");
+        }
+
+        // Far out, the panel's corners clamp to a quarter of its size and three insets: the
+        // band's inner arc follows them rather than the configured radius.
+        wall.pinch(800.0, 500.0, 0.05);
+        let _ = wall.tick(2.0, 4000.0);
+        let far = wall.frame();
+        let far_bands = bands(&far);
+        let [far_band] = far_bands.as_slice() else {
+            panic!("one band far out: {far_bands:?}");
+        };
+        let configured = sf * (near.corner_radius as f32 + ChromeStyle::default().status_border_px);
+        assert!(
+            far_band.corner_radius_px < configured - 0.5,
+            "far out the band's corners clamp with the panel's ({} vs configured {configured})",
+            far_band.corner_radius_px
+        );
     }
 
     #[test]

@@ -643,6 +643,7 @@ mod tests {
         let mut wall = Wall::in_memory(rules);
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24).with_title("zsh"));
         wall.terminal_appeared(TerminalAppeared::new("t2", 80, 24).with_title("cargo test"));
+        let _ = wall.run("wall.focus t2");
         let _ = wall.drain_effects();
         wall
     }

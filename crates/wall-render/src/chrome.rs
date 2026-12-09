@@ -83,6 +83,11 @@ pub struct ChromeStyle {
     pub selection_corner_radius_px: f32,
     pub selection_color: [f32; 4],
 
+    // ── Agent-status border ──────────────────────────────────────────────────
+    /// Logical width of the coloured band hugging a window whose agent is busy, blocked or
+    /// failed ([`AgentStatus::shows_border`]).
+    pub status_border_px: f32,
+
     pub lasso_fill: [f32; 4],
     pub lasso_stroke: [f32; 4],
     pub lasso_stroke_px: f32,
@@ -176,6 +181,8 @@ impl Default for ChromeStyle {
             selection_stroke_px: 1.25,
             selection_corner_radius_px: 3.0,
             selection_color: srgb_hex(0x8ab4f8, 0.85),
+
+            status_border_px: 2.0,
 
             lasso_fill: srgb_hex(0x8ab4f8, 0.06),
             lasso_stroke: srgb_hex(0x8ab4f8, 0.85),
@@ -1035,6 +1042,51 @@ pub fn build_selection_outline(
     let mut shapes = Vec::with_capacity(1);
     push_selection_outline(&mut shapes, style, view, desc);
     shapes
+}
+
+// ── 3b. Agent-status border ───────────────────────────────────────────────────
+
+/// Plain-data description of the status border around one terminal window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusBorderDesc {
+    /// World rectangle of the window (body, plus its title strip when one shows).
+    pub window_rect: WorldRect,
+    /// Status of the agent the terminal runs or is attached to.
+    pub status: AgentStatus,
+    /// World depth (the terminal's own, so a window stacked above covers it).
+    pub z: f32,
+    /// Logical corner radius of the window the band hugs.
+    pub window_corner_radius_px: f32,
+}
+
+/// Append a band of `style.status_border_px` in the status colour hugging `window_rect` from
+/// outside, returning its outer world rectangle; `None` (and nothing drawn) for a status that
+/// keeps the plain border ([`AgentStatus::shows_border`]).
+pub fn push_status_border(
+    shapes: &mut Vec<Shape>,
+    style: &ChromeStyle,
+    view: ChromeView,
+    desc: StatusBorderDesc,
+) -> Option<WorldRect> {
+    if !desc.status.shows_border() || style.status_border_px <= 0.0 {
+        return None;
+    }
+    // A rect's stroke is drawn inward from its edge: grow the rect by the band so the band
+    // sits just outside the window and never over its cells or title.
+    let rect = desc
+        .window_rect
+        .expand(view.css_to_world(style.status_border_px));
+    shapes.push(Shape::Rect(RectShape {
+        rect,
+        z: desc.z,
+        fill: None,
+        stroke: Some(agent_status_srgb(desc.status)),
+        stroke_px: view.phys_px(style.status_border_px),
+        dash: DashStyle::SOLID,
+        corner_radius_px: view.phys_px(desc.window_corner_radius_px + style.status_border_px),
+        corners: Corners::ALL,
+    }));
+    Some(rect)
 }
 
 // ── 4. Lasso (`wall/SelectionOverlay.js`) ─────────────────────────────────────
@@ -3595,6 +3647,52 @@ mod tests {
         };
         assert!((sel_r.rect.min.x - 0.7).abs() < 1e-5);
         assert!((sel_r.corner_radius_px - 6.0).abs() < 1e-5);
+
+        // Status border: a busy, blocked or failed agent's window wears a band of its status
+        // colour just outside it (`2 * 2 / 20 = 0.2` world units on Retina 2x); idle, ended
+        // and the rest draw nothing.
+        let window_rect = WorldRect::new(Vec2::new(1.0, 2.0), Vec2::new(11.0, 8.0));
+        let status_border = |status| {
+            let mut shapes = Vec::new();
+            let rect = push_status_border(
+                &mut shapes,
+                &style,
+                view,
+                StatusBorderDesc {
+                    window_rect,
+                    status,
+                    z: 10.0,
+                    window_corner_radius_px: 6.0,
+                },
+            );
+            (rect, shapes)
+        };
+        for status in [
+            AgentStatus::Idle,
+            AgentStatus::Ended,
+            AgentStatus::Unknown,
+            AgentStatus::Offline,
+        ] {
+            assert_eq!(status_border(status), (None, Vec::new()), "{status:?}");
+        }
+        for status in [
+            AgentStatus::Processing,
+            AgentStatus::Waiting,
+            AgentStatus::Error,
+        ] {
+            let (rect, shapes) = status_border(status);
+            let Some(rect) = rect else {
+                panic!("{status:?} draws a border");
+            };
+            assert!((rect.min.x - 0.8).abs() < 1e-5 && (rect.max.y - 8.2).abs() < 1e-5);
+            let [Shape::Rect(band)] = shapes.as_slice() else {
+                panic!("{status:?}: one rect, got {shapes:?}");
+            };
+            assert_eq!(band.fill, None, "the band never covers the window");
+            assert_eq!(band.stroke, Some(agent_status_srgb(status)));
+            assert!((band.stroke_px - 4.0).abs() < 1e-5);
+            assert!((band.corner_radius_px - 16.0).abs() < 1e-5);
+        }
 
         // Drop preview: accepted is solid blue, refused is dashed red.
         let ok = build_drop_preview(
