@@ -1169,16 +1169,34 @@ pub fn split_friction_resolve_raw(
     Ok(Some((id, false, rest_after_sep)))
 }
 
+/// Verbs whose text after `--` is kept verbatim, with options before it (`wall.decision.answer`
+/// and the `wall.practice.*` verbs).
+pub fn is_dd_tail_verb(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "wall.decision.answer"
+            | "wall.practice.edit"
+            | "wall.practice.propose"
+            | "wall.practice.answer"
+    )
+}
+
 fn match_verbatim_note_head<S: AsRef<str>>(words: &[S]) -> Option<(&'static str, usize)> {
     match words.first()?.as_ref() {
         "wall.decision.answer" => Some(("wall.decision.answer", 1)),
         "wall.friction.resolve" => Some(("wall.friction.resolve", 1)),
+        "wall.practice.edit" => Some(("wall.practice.edit", 1)),
+        "wall.practice.propose" => Some(("wall.practice.propose", 1)),
+        "wall.practice.answer" => Some(("wall.practice.answer", 1)),
         "wall" => match (
             words.get(1).map(AsRef::as_ref),
             words.get(2).map(AsRef::as_ref),
         ) {
             (Some("decision"), Some("answer")) => Some(("wall.decision.answer", 3)),
             (Some("friction"), Some("resolve")) => Some(("wall.friction.resolve", 3)),
+            (Some("practice"), Some("edit")) => Some(("wall.practice.edit", 3)),
+            (Some("practice"), Some("propose")) => Some(("wall.practice.propose", 3)),
+            (Some("practice"), Some("answer")) => Some(("wall.practice.answer", 3)),
             _ => None,
         },
         _ => None,
@@ -1206,7 +1224,7 @@ pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String>
 
     if let Some((canonical, head_len)) = match_verbatim_note_head(&head_words) {
         let after_verb = after_head[head_len - 1];
-        if canonical == "wall.decision.answer" {
+        if is_dd_tail_verb(canonical) {
             match split_before_double_dash(after_verb) {
                 Ok((pre, tail))
                     if pre
@@ -1260,7 +1278,7 @@ pub fn format_palette_verb_line<S: AsRef<str>>(argv: &[S]) -> String {
         encode_call_invocation(&owned)
     };
     if let Some((canonical, head_len)) = match_verbatim_note_head(argv) {
-        if canonical == "wall.decision.answer"
+        if is_dd_tail_verb(canonical)
             && argv.len() >= head_len + 3
             && argv[argv.len() - 2].as_ref() == "--"
         {
@@ -2354,6 +2372,43 @@ mod tests {
         let empty_argv = router.execute([""]);
         assert_eq!(empty_argv.text, "ERR: empty command");
         assert_eq!(router.context, 0);
+    }
+
+    #[test]
+    fn palette_keeps_practice_verbs_text_after_double_dash_verbatim() {
+        for (line, expected) in [
+            (
+                "wall.practice.answer 7 decline -- \"not now\"",
+                &["wall.practice.answer", "7", "decline", "--", "\"not now\""][..],
+            ),
+            (
+                "wall.practice.answer 7 comment -- fix the 5\" pipe",
+                &[
+                    "wall.practice.answer",
+                    "7",
+                    "comment",
+                    "--",
+                    "fix the 5\" pipe",
+                ][..],
+            ),
+            (
+                "wall.practice.propose rules/x.md --why \"too long\" -- cut \"the\" intro",
+                &[
+                    "wall.practice.propose",
+                    "rules/x.md",
+                    "--why",
+                    "too long",
+                    "--",
+                    "cut \"the\" intro",
+                ][..],
+            ),
+        ] {
+            let parsed = parse_palette_verb_line(line)
+                .unwrap_or_else(|e| panic!("expected Ok for `{line}`, got Err({e})"));
+            let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(parsed, exp, "parse_palette_verb_line({line:?})");
+            assert_eq!(format_palette_verb_line(&parsed), line, "round trip");
+        }
     }
 
     #[test]

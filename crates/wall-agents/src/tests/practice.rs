@@ -72,6 +72,29 @@ fn practice_reads(rig: &Rig) -> usize {
         .count()
 }
 
+/// Waits until the worker has taken the latest demand and has no read in flight.
+fn settle(rig: &mut Rig) {
+    rig.pump();
+    let seq = rig.agents.control.0.lock().unwrap().demand_seq;
+    rig.wait_feed("demand taken, reads settled", |st| {
+        st.handled_demand_seq == seq && st.in_flight_reads == 0
+    });
+}
+
+/// Waits for a `view` read of `agents` past the first `views_before` reads.
+fn wait_agents_read_after(rig: &Rig, views_before: usize) {
+    rig.bus.wait_requests("the agents re-read", |reqs| {
+        reqs.iter()
+            .filter(|r| r.rpc == "view")
+            .skip(views_before)
+            .any(|r| {
+                r.payload["only"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s == "agents"))
+            })
+    });
+}
+
 fn shown_head(rig: &Rig) -> Option<String> {
     rig.wall
         .fleet_data()
@@ -116,8 +139,7 @@ fn practice_is_read_only_while_its_tab_is_open_and_again_when_it_changes() {
 
     // Another tab: practice is no longer read on its events.
     assert!(!rig.wall.run("wall.fleet.open history").is_err());
-    rig.pump();
-    rig.pump();
+    settle(&mut rig);
     let before = practice_reads(&rig);
     let views_before = rig.bus.requests_of("view").len();
     // A practice change, then an agents change: the worker handles them in order, so once the
@@ -132,9 +154,7 @@ fn practice_is_read_only_while_its_tab_is_open_and_again_when_it_changes() {
         what: "agents".into(),
         ..ChangedEvent::default()
     }));
-    rig.bus.wait_requests("the agents re-read", |reqs| {
-        reqs.iter().filter(|r| r.rpc == "view").count() > views_before
-    });
+    wait_agents_read_after(&rig, views_before);
     assert_eq!(practice_reads(&rig), before, "no practice read off its tab");
 }
 
@@ -142,7 +162,7 @@ fn practice_is_read_only_while_its_tab_is_open_and_again_when_it_changes() {
 /// that bus couldn't parse) is never asked for.
 #[test]
 fn an_older_bus_is_never_asked_for_practice_and_the_tab_hides() {
-    let mut rig = practice_rig_on(|bus| bus.without_practice());
+    let mut rig = practice_rig_on(|bus| bus.offer_practice(false));
     rig.open_sidebar();
     rig.wait_fleet();
     assert!(!rig.wall.run("wall.fleet.open practice").is_err());
@@ -153,17 +173,71 @@ fn an_older_bus_is_never_asked_for_practice_and_the_tab_hides() {
             .contains(&wall_core::fleet::FleetTab::Practice)
     });
     // An agents change is re-read; practice still never is.
+    settle(&mut rig);
     let views_before = rig.bus.requests_of("view").len();
     rig.bus.push_event(KindedEvent::Changed(ChangedEvent {
         host: "hub".into(),
         what: "agents".into(),
         ..ChangedEvent::default()
     }));
-    rig.bus.wait_requests("the agents re-read", |reqs| {
+    wait_agents_read_after(&rig, views_before);
+    assert_eq!(practice_reads(&rig), 0);
+}
+
+fn practice_tab_unavailable(rig: &Rig) -> bool {
+    rig.wall
+        .fleet_data()
+        .unavailable_tabs
+        .contains(&wall_core::fleet::FleetTab::Practice)
+}
+
+/// The Practice tab open on a bus without `practice`, then the bus comes back with it (an
+/// upgrade, or a wall that starts on its saved Practice tab before `hello`): the slice is read.
+#[test]
+fn practice_is_read_once_a_reconnected_bus_offers_it() {
+    let mut rig = practice_rig_on(|bus| bus.offer_practice(false));
+    rig.open_sidebar();
+    rig.wait_fleet();
+    assert!(!rig.wall.run("wall.fleet.open practice").is_err());
+    rig.pump_until("the tab marked unavailable", |r| {
+        practice_tab_unavailable(r)
+    });
+    rig.bus.go_down();
+    rig.bus.offer_practice(true);
+    rig.bus.come_up();
+    rig.pump_until("the store view", |r| {
+        shown_head(r).as_deref() == Some("head-1") && !practice_tab_unavailable(r)
+    });
+}
+
+/// The Practice tab open and read, then the bus comes back without `practice` (a downgrade):
+/// the reconnect's reads never name the slice that bus couldn't parse.
+#[test]
+fn a_reconnected_bus_without_practice_is_never_asked_for_it() {
+    let mut rig = practice_rig();
+    rig.open_sidebar();
+    rig.wait_fleet();
+    assert!(!rig.wall.run("wall.fleet.open practice").is_err());
+    rig.pump_until("the store view", |r| {
+        shown_head(r).as_deref() == Some("head-1")
+    });
+    let before = practice_reads(&rig);
+    let views_before = rig.bus.requests_of("view").len();
+    rig.bus.go_down();
+    rig.bus.offer_practice(false);
+    rig.bus.come_up();
+    rig.pump_until("the tab marked unavailable", |r| {
+        practice_tab_unavailable(r)
+    });
+    rig.bus.wait_requests("the reconnect's read", |reqs| {
         reqs.iter().filter(|r| r.rpc == "view").count() > views_before
     });
     rig.pump();
-    assert_eq!(practice_reads(&rig), 0);
+    assert_eq!(
+        practice_reads(&rig),
+        before,
+        "no practice read from the older bus"
+    );
 }
 
 /// A rig whose view (with the practice slice) is already loaded as healthy.
@@ -235,6 +309,33 @@ fn practice_verbs_send_the_typed_practice_ops_to_this_host() {
         }
     );
 
+    // A why of `--` in a call bundle is a value, not the delimiter.
+    let req = sent(
+        &mut rig,
+        &call(&[
+            "wall.practice.edit",
+            "rules/10-how-to-work.md",
+            "--base",
+            "blob-head-1",
+            "--why",
+            "--",
+            "--",
+            "a stray \" quote",
+        ]),
+    );
+    let edit: agent_wire::PracticeEditRequest = serde_json::from_value(req.payload).unwrap();
+    assert_eq!(
+        (edit.why.as_str(), edit.content.as_str()),
+        ("--", "a stray \" quote")
+    );
+    // Typed, with a stray quote in the content.
+    let req = sent(
+        &mut rig,
+        "wall.practice.edit rules/10-how-to-work.md --base blob-head-1 --why w -- stray \" quote",
+    );
+    let edit: agent_wire::PracticeEditRequest = serde_json::from_value(req.payload).unwrap();
+    assert_eq!(edit.content, "stray \" quote");
+
     let req = sent(
         &mut rig,
         "wall.practice.propose rules/10-how-to-work.md --why \"too long\" -- cut the intro",
@@ -263,6 +364,12 @@ fn practice_verbs_send_the_typed_practice_ops_to_this_host() {
             "comment",
             "looks right",
         ),
+        // A lone quote in the text after `--` is text, not an unclosed quote.
+        (
+            "wall.practice.answer 7 comment -- fix the 5\" pipe",
+            "comment",
+            "fix the 5\" pipe",
+        ),
     ] {
         let req = sent(&mut rig, verb);
         assert_eq!(req.rpc, "practice_proposal_answer", "{verb}");
@@ -274,6 +381,47 @@ fn practice_verbs_send_the_typed_practice_ops_to_this_host() {
             "{verb}"
         );
     }
+}
+
+/// A save the store refuses (`conflict:`, someone committed first without an event) still
+/// reads the practice slice again, so the wall shows the file it collided with.
+#[test]
+fn a_refused_practice_edit_reads_the_store_again() {
+    let mut rig = practice_rig();
+    rig.open_sidebar();
+    rig.wait_fleet();
+    assert!(!rig.wall.run("wall.fleet.open practice").is_err());
+    rig.pump_until("the store view", |r| {
+        shown_head(r).as_deref() == Some("head-1")
+    });
+    // An out-of-band commit: the bus serves the new file but pushes no event.
+    rig.bus
+        .edit_view(|v| v.hosts[0].practice = Some(practice_view("head-2")));
+    rig.bus.set_reply(
+        "practice_edit",
+        Err("conflict: rules/10-how-to-work.md moved (base blob-head-1)".into()),
+    );
+    let verb = call(&[
+        "wall.practice.edit",
+        "rules/10-how-to-work.md",
+        "--base",
+        "blob-head-1",
+        "--why",
+        "w",
+        "--",
+        "text",
+    ]);
+    assert!(!rig.agents.run_verb(&mut rig.wall, &verb).is_err());
+    rig.pump_until("the moved file", |r| {
+        shown_head(r).as_deref() == Some("head-2")
+    });
+    let out = rig
+        .wall
+        .fleet_data()
+        .last_action_output
+        .clone()
+        .unwrap_or_default();
+    assert!(out.contains("conflict:"), "the refusal is shown: {out:?}");
 }
 
 #[test]
@@ -290,6 +438,7 @@ fn practice_verbs_refuse_bad_lines_without_asking_the_bus() {
         "wall.practice.answer 7 approve",
         "wall.practice.answer 0 accept",
         "wall.practice.answer 7 comment",
+        "wall.practice.answer 7 decline stray_word -- the note",
     ] {
         let reply = rig.agents.run_verb(&mut rig.wall, verb);
         assert!(reply.is_err(), "{verb} should be refused: {reply:?}");

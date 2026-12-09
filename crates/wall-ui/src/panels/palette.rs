@@ -207,13 +207,16 @@ fn classify_person_destructive(cmd: &[String]) -> Option<DestructiveRoute> {
                 format_verb_line(&cmd[..cmd.len().min(6)])
             ),
         }),
-        "wall.practice.answer" if args.get(1).is_some_and(|a| a == "accept") => {
+        "wall.practice.answer" => {
+            let what = match args.get(1).map(String::as_str) {
+                Some("accept") => "applies its patch in one commit on the practice store",
+                Some("decline") => "closes the proposal as declined",
+                Some("withdraw") => "closes the proposal as withdrawn",
+                _ => return None,
+            };
             Some(DestructiveRoute::Confirm {
-                title: "Accept practice proposal?".to_string(),
-                body: format!(
-                    "Runs `{}` (applies its patch in one commit on the practice store).",
-                    format_verb_line(cmd)
-                ),
+                title: "Answer practice proposal?".to_string(),
+                body: format!("Runs `{}` ({what}).", format_palette_verb_line(cmd)),
             })
         }
         "wall.agent.cleanup" => Some(DestructiveRoute::Confirm {
@@ -821,6 +824,27 @@ mod tests {
 
     fn sample_input() -> PaletteInput {
         PaletteInput::from(sample_snapshot())
+    }
+
+    #[test]
+    fn practice_saves_and_closing_answers_confirm_and_comments_run() {
+        let route = |line: &str| {
+            let cmd: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+            classify_person_destructive(&cmd)
+        };
+        for line in [
+            "wall.practice.edit rules/x.md --base b --why w -- text",
+            "wall.practice.answer 7 accept",
+            "wall.practice.answer 7 decline -- no",
+            "wall.practice.answer 7 withdraw",
+        ] {
+            assert!(
+                matches!(route(line), Some(DestructiveRoute::Confirm { .. })),
+                "{line} confirms"
+            );
+        }
+        assert!(route("wall.practice.answer 7 comment -- looks right").is_none());
+        assert!(route("wall.practice.propose rules/x.md --why w -- shorter").is_none());
     }
 
     fn sample_snapshot() -> PaletteSnapshot {

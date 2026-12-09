@@ -573,7 +573,10 @@ impl WorkerState {
                         result: words,
                     },
                 });
-                if ok {
+                // A refused practice write (`conflict:`, `dirty:`, `branch:`, `check:`) most
+                // often means the store moved: read it again, so an open draft sees the file it
+                // collided with (Reload / Keep mine) instead of retrying the stale base.
+                if ok || refresh_slices.contains(&Slice::Practice) {
                     self.refresh_after_action(refresh_slices);
                 }
             }
@@ -871,6 +874,10 @@ impl WorkerState {
             return;
         }
         self.model.bus_started();
+        // What this bus offers decides what may be wanted (`practice` only from a bus whose
+        // `hello` offers it): recompute before `connected` reads every wanted slice. The read
+        // itself comes with `connected`, so the effect is not dispatched here.
+        let _ = self.model.set_wanted_slices(self.desired_slices());
         // Follows re-arm on the fresh session list the reconnect's reads deliver.
         self.pending_restart_follows |= self.active_want_sessions;
         let hosts = self.opts.host_filter.hosts(&self.local_host);

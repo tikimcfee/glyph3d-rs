@@ -292,6 +292,7 @@ pub(super) fn show_practice_tab(
 
     summary_line(ui, practice);
     section_strip(ui, ps, practice);
+    draft_banner(ui, ps, practice, inner_w);
 
     let used = (ui.cursor().top() - start_y).max(0.0);
     let body_h = (avail_h - used - 4.0).max(80.0);
@@ -355,6 +356,44 @@ pub(super) fn show_practice_tab(
         *pending_confirm = Some(c);
     }
     focused
+}
+
+/// An edit in progress that isn't on screen (another section or file, or its file is gone):
+/// where it is, with Open (while its file exists) and Discard, so it never blocks other edits.
+fn draft_banner(ui: &mut egui::Ui, ps: &mut PracticeUiState, p: &FleetPractice, inner_w: f32) {
+    let Some(d) = ps.draft.as_ref() else {
+        return;
+    };
+    let on_screen =
+        ps.section == PracticeSection::Files && ps.open_path.as_deref() == Some(d.path.as_str());
+    if on_screen {
+        return;
+    }
+    let gone = draft_state(p, d) == DraftState::Gone;
+    let text = if gone {
+        format!(
+            "Your edit of {} has no file to save to: it is gone from the store.",
+            clean_line(&d.path)
+        )
+    } else {
+        format!("Editing {} (one edit at a time).", clean_line(&d.path))
+    };
+    draw_banner(ui, inner_w - 10.0, &text, AMBER, AMBER_BG);
+    let path = d.path.clone();
+    ui.horizontal(|ui| {
+        if !gone && small_button(ui, "Open", TEXT, FIELD_BG) {
+            ps.section = PracticeSection::Files;
+            ps.open_path = Some(path);
+        }
+        if small_button(ui, "Discard", TEXT, FIELD_BG) {
+            ps.draft = None;
+        }
+    });
+}
+
+/// Whether a draft holds changes (text its file doesn't have), so it must not be replaced.
+fn draft_has_changes(p: &FleetPractice, d: &PracticeDraft) -> bool {
+    p.item(&d.path).is_none_or(|item| item.content != d.text)
 }
 
 fn summary_line(ui: &mut egui::Ui, p: &FleetPractice) {
@@ -547,14 +586,6 @@ fn files_section(
                     why: String::new(),
                     proposal: 0,
                 });
-            }
-            if let Some(d) = ps.draft.as_ref().filter(|d| d.path != item.path) {
-                label(
-                    ui,
-                    format!("Editing {} (one edit at a time)", clean_line(&d.path)),
-                    10.5,
-                    MUTED,
-                );
             }
             if ps.propose.is_none() && small_button(ui, "Propose a change", TEXT, FIELD_BG) {
                 ps.propose = Some((String::new(), String::new()));
@@ -854,11 +885,35 @@ fn patch_text(patch: &str) -> WrapText {
     t
 }
 
+/// Why "Edit to accept" is off for `pr`, if it is.
+fn edit_to_accept_blocked(
+    p: &FleetPractice,
+    ps: &PracticeUiState,
+    pr: &PracticeProposal,
+) -> Option<String> {
+    if !p.editable {
+        return Some("editing takes a person on the store host".to_string());
+    }
+    if p.item(&pr.path).is_none() {
+        return Some(format!("{} is not in the store", clean_line(&pr.path)));
+    }
+    match ps.draft.as_ref() {
+        Some(d) if draft_has_changes(p, d) && (d.path != pr.path || d.proposal != pr.id) => {
+            Some(format!(
+                "finish or discard your edit of {} first",
+                clean_line(&d.path)
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn proposal_card(
     pr: &PracticeProposal,
     editable: bool,
     has_note: bool,
     open_folds: &BTreeSet<String>,
+    edit_blocked: Option<&str>,
 ) -> Card {
     let open = pr.is_open();
     let mut header = WrapText::new()
@@ -926,15 +981,24 @@ pub(crate) fn proposal_card(
         );
     }
     if open {
-        let accept = if pr.patch.trim().is_empty() {
-            "Edit to accept"
+        card = if pr.patch.trim().is_empty() {
+            card.action_tip(
+                "Edit to accept",
+                edit_blocked.is_none(),
+                edit_blocked.unwrap_or_default(),
+            )
         } else {
-            "Accept"
+            card.action_tip(
+                "Accept",
+                editable,
+                "editing takes a person on the store host",
+            )
         };
-        card = card
-            .action_tip(accept, editable, "editing takes a person on the store host")
-            .action_enabled("Decline", true)
-            .action_tip("Comment", has_note, "write a note above first");
+        card = card.action_enabled("Decline", true).action_tip(
+            "Comment",
+            has_note,
+            "write a note above first",
+        );
     }
     card
 }
@@ -996,7 +1060,9 @@ fn proposals_section(
                 let pr = &p.proposals[i];
                 let resp = ui
                     .push_id(("practice_proposal", pr.id), |ui| {
-                        proposal_card(pr, p.editable, has_note, open_folds).show(ui, inner_w - 10.0)
+                        let blocked = edit_to_accept_blocked(p, ps, pr);
+                        proposal_card(pr, p.editable, has_note, open_folds, blocked.as_deref())
+                            .show(ui, inner_w - 10.0)
                     })
                     .inner;
                 if let Some(a) = resp.clicked {
@@ -1017,15 +1083,23 @@ fn proposals_section(
         let note = ps.answer_note.trim().to_string();
         match action {
             0 if pr.patch.trim().is_empty() => {
-                // A prose proposal is accepted by the edit that carries it out.
-                if let Some(item) = p.item(&pr.path) {
-                    ps.draft = Some(PracticeDraft {
-                        path: item.path.clone(),
-                        base_blob: item.blob.clone(),
-                        text: item.content.clone(),
-                        why: pr.what.clone(),
-                        proposal: pr.id,
-                    });
+                // A prose proposal is accepted by the edit that carries it out. An edit with
+                // changes is never replaced (the button is off then); this proposal's own draft
+                // is reopened as it stands.
+                if let (None, Some(item)) = (edit_to_accept_blocked(p, ps, pr), p.item(&pr.path)) {
+                    let own = ps
+                        .draft
+                        .as_ref()
+                        .is_some_and(|d| d.path == pr.path && d.proposal == pr.id);
+                    if !own {
+                        ps.draft = Some(PracticeDraft {
+                            path: item.path.clone(),
+                            base_blob: item.blob.clone(),
+                            text: item.content.clone(),
+                            why: pr.what.clone(),
+                            proposal: pr.id,
+                        });
+                    }
                     ps.open_path = Some(item.path.clone());
                     ps.section = PracticeSection::Files;
                 }
@@ -1053,8 +1127,24 @@ fn proposals_section(
                 });
             }
             1 => {
-                out.push(answer_verb(pr.id, "decline", &note));
-                ps.answer_note.clear();
+                // Declining closes the proposal for good: it asks first, like friction resolve.
+                *confirm = Some(PendingConfirm {
+                    tab: FleetTab::Practice,
+                    item_key: ConfirmItemKey::Practice(format!("proposal:{}", pr.id)),
+                    title: format!("Decline proposal #{}?", pr.id),
+                    body: if note.is_empty() {
+                        "Closes it as declined, with no note.".to_string()
+                    } else {
+                        format!(
+                            "Closes it as declined, with the note: {}",
+                            clean_line(&note)
+                        )
+                    },
+                    yes_label: "Decline".to_string(),
+                    verb: answer_verb(pr.id, "decline", &note),
+                    danger: false,
+                    expires_at_ms: None,
+                });
             }
             2 if has_note => {
                 out.push(answer_verb(pr.id, "comment", &note));
@@ -1625,11 +1715,17 @@ pub(crate) mod tests {
         assert!(rig.verbs.is_empty());
         rig.state.practice.answer_note = "not now".to_string();
         rig.click("Decline");
+        let c = rig
+            .state
+            .pending_confirm
+            .clone()
+            .expect("Decline asks first");
+        assert!(rig.verbs.is_empty() && c.body.contains("not now"), "{c:?}");
+        rig.click("Decline"); // the confirm's
         assert_eq!(
             argv(&rig.verbs[0]),
             ["wall.practice.answer", "7", "decline", "--", "not now"]
         );
-        assert!(rig.state.practice.answer_note.is_empty());
         // A prose proposal is accepted by editing: it opens the file with the proposal attached.
         rig.click("Edit to accept");
         let d = rig
@@ -1669,6 +1765,44 @@ pub(crate) mod tests {
         // Opened anyway (`wall.fleet.open practice`): it says why it is empty.
         rig.placement.tab = FleetTab::Practice;
         assert!(has(&rig.settle(), "needs a newer rmuxai"));
+    }
+
+    /// An edit whose file is gone from the store, or that sits off screen, shows where it is
+    /// with Discard, and never blocks editing another file once discarded; a changed draft
+    /// turns "Edit to accept" off instead of being replaced.
+    #[test]
+    fn practice_draft_banner_discards_a_gone_edit_and_guards_edit_to_accept() {
+        let mut rig = Rig::new(Some(sample_practice()));
+        rig.click("How to work");
+        rig.click("Edit");
+        rig.state.practice.draft.as_mut().unwrap().text = "MINE".to_string();
+        // Off screen (Proposals): the banner says where the edit is; Edit to accept is off.
+        rig.click("Proposals");
+        let shown = rig.settle();
+        assert!(has(&shown, "Editing rules/10-how-to-work.md"), "{shown:#?}");
+        let mut p = rig.data.practice.clone().unwrap();
+        p.proposals[1].path = "skills/fan-out/SKILL.md".to_string();
+        rig.data.practice = Some(p);
+        rig.click("Edit to accept");
+        let d = rig.state.practice.draft.clone().unwrap();
+        assert_eq!(
+            (d.path.as_str(), d.text.as_str()),
+            ("rules/10-how-to-work.md", "MINE")
+        );
+        // The file disappears from the store: the banner says so and Discard clears it.
+        rig.data.practice.as_mut().unwrap().items.remove(0);
+        let shown = rig.settle();
+        assert!(has(&shown, "gone from the store"), "{shown:#?}");
+        rig.click("Discard");
+        assert!(rig.state.practice.draft.is_none());
+        // Editing another file works again.
+        rig.click("Files");
+        rig.click("Fan out");
+        rig.click("Edit");
+        assert_eq!(
+            rig.state.practice.draft.as_ref().map(|d| d.path.as_str()),
+            Some("skills/fan-out/SKILL.md")
+        );
     }
 
     #[test]

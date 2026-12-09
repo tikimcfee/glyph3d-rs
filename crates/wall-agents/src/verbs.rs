@@ -24,8 +24,9 @@ use wall_core::commands::{
     PRACTICE_ANSWER_ACTIONS, PRACTICE_ANSWER_USAGE, PRACTICE_EDIT_USAGE, PRACTICE_PROPOSE_USAGE,
 };
 use wall_core::router::{
-    decode_call_invocation, redact_relay_secrets, split_before_double_dash, split_first_verb_word,
-    split_friction_resolve_raw, tokenize_whitespace_line, CommandReply, SplitDoubleDashError,
+    decode_call_invocation, is_dd_tail_verb, redact_relay_secrets, split_before_double_dash,
+    split_first_verb_word, split_friction_resolve_raw, tokenize_whitespace_line, CommandReply,
+    SplitDoubleDashError,
 };
 use wall_core::wall::{ScreenLookup, Wall};
 
@@ -448,7 +449,7 @@ fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
             }
             if let Some((canonical, head_len)) = match_fleet_action_verb(&head_words) {
                 let after_verb = after_head[head_len - 1];
-                if canonical == "wall.decision.answer" {
+                if is_dd_tail_verb(canonical) {
                     if let Ok((pre, tail)) = split_before_double_dash(after_verb) {
                         let mut words = head_words[..head_len].to_vec();
                         words.extend(pre);
@@ -1246,14 +1247,13 @@ fn parse_fleet_action(
             if !PRACTICE_ANSWER_ACTIONS.contains(&action.as_str()) {
                 return Err(PRACTICE_ANSWER_USAGE.to_string());
             }
-            // Without `--`, the words after the action are the note.
+            // Without `--`, the words after the action are the note; with it, nothing may
+            // stand between the action and `--`.
             let note = match note {
+                Some(_) if !rest.is_empty() => return Err(PRACTICE_ANSWER_USAGE.to_string()),
                 Some(n) => n,
                 None => rest.join(" "),
             };
-            if note.is_empty() && !rest.is_empty() {
-                return Err(PRACTICE_ANSWER_USAGE.to_string());
-            }
             Ok(ParsedFleetAction::PracticeAnswer {
                 id,
                 action: action.clone(),
@@ -1731,8 +1731,6 @@ pub(crate) fn validate_parsed_fleet_action(
     }
 }
 
-/// Locate the `--` delimiter in a `DecodedVerb::Argv` `wall.decision.answer` argument slice,
-/// stepping past `--option <key>` when `<key>` is literal `"--"` and another `--` delimiter follows.
 /// A practice verb's words before `--` and its verbatim tail after it (`None` without `--`).
 /// A typed line keeps the tail's bytes; a `call` bundle passes it as one argument.
 fn split_practice_args(
@@ -1752,7 +1750,17 @@ fn split_practice_args(
             Err(SplitDoubleDashError::UnclosedQuote) => Err("unclosed quote".to_string()),
         };
     }
-    match args.iter().position(|a| a == "--") {
+    // Step over `--opt <value>` pairs: a value may itself be `--` (a why of "--").
+    let mut at = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            at = Some(i);
+            break;
+        }
+        i += if args[i].starts_with("--") { 2 } else { 1 };
+    }
+    match at {
         Some(i) => match &args[i + 1..] {
             [] => Ok((args[..i].to_vec(), Some(String::new()))),
             [tail] => Ok((args[..i].to_vec(), Some(tail.clone()))),
@@ -1788,6 +1796,8 @@ fn practice_path_and_opts(
     Ok((path.clone(), opts))
 }
 
+/// Locate the `--` delimiter in a `DecodedVerb::Argv` `wall.decision.answer` argument slice,
+/// stepping past `--option <key>` when `<key>` is literal `"--"` and another `--` delimiter follows.
 fn find_decision_answer_double_dash(args: &[String]) -> Option<usize> {
     let mut i = 0;
     while i < args.len() {

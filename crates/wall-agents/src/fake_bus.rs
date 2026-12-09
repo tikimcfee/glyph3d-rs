@@ -326,9 +326,10 @@ impl FakeBus {
         self.inner.lock().hellos
     }
 
-    /// Answer `hello` as a bus from before the practice view (no `practice` capability).
-    pub fn without_practice(&self) {
-        self.inner.lock().no_practice = true;
+    /// Whether `hello` offers `practice` (off: a bus from before the practice view). Takes
+    /// effect on the next connection.
+    pub fn offer_practice(&self, offer: bool) {
+        self.inner.lock().no_practice = !offer;
     }
 
     /// Acts as a bus from before `events_unsubscribe`: `hello` doesn't offer it and the op is
@@ -675,6 +676,9 @@ fn view_for(st: &State, payload: &serde_json::Value) -> ManageView {
         if !only.is_empty() {
             hv.retain_slices(&host_only);
             hv.slices.clone_from(&host_only);
+        } else {
+            // `practice` is opt-in: an empty `only` (every slice) leaves it out, as the bus does.
+            hv.practice = None;
         }
     }
     if !only.is_empty() {
