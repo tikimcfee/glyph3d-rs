@@ -87,6 +87,12 @@ impl Peer {
         self.w.write_all(&line).unwrap();
     }
 
+    /// Sends one line exactly as written (a newline is added).
+    fn send_raw(&mut self, line: &str) {
+        self.w.write_all(line.as_bytes()).unwrap();
+        self.w.write_all(b"\n").unwrap();
+    }
+
     /// Reads `hello` and answers it as host `h1`, instance `inst` (a bus from before
     /// `events_unsubscribe`).
     fn hello(&mut self, inst: &str) {
@@ -224,6 +230,38 @@ fn control_hello_request_reply_and_events() {
     }
     drop(c);
     assert!(p.read_eof(), "dropping the client closes its connection");
+}
+
+/// A `changed` event names the record it touched in a string `id` (a task's id here, as
+/// `task update --batch` publishes it): the line is an event, not a reply with a bad id. The line
+/// is byte for byte the bus's shape for one, with neutral names.
+#[test]
+fn control_a_changed_event_with_a_string_record_id_is_an_event() {
+    let dir = TmpDir::new("chid");
+    let path = dir.0.join("control.sock");
+    let l = bind(&path);
+    let (_c, rx) = client(&path);
+    let mut p = Peer::accept(&l);
+    p.hello("i1");
+    expect_up(&rx);
+    p.send_raw(
+        r#"{"ev":"bus","bus_instance":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d","host_ver":63212,"kind":"changed","host":"h1","what":"tasks","id":"h1-t213","at":"2026-12-09T09:36:23.565902-06:00"}"#,
+    );
+    // A second event behind it, so a dropped line shows as this one arriving first.
+    p.send(serde_json::json!({"ev":"bus","bus_instance":"i1","host_ver":2,"kind":"changed","host":"h1","what":"agents"}));
+    match next(&rx) {
+        ControlNote::Event(e) => assert!(
+            matches!(e.event, KindedEvent::Changed(ref ch) if ch.what == "tasks" && ch.id == "h1-t213"),
+            "{e:?}"
+        ),
+        other => panic!("expected the tasks event, got {other:?}"),
+    }
+    match next(&rx) {
+        ControlNote::Event(e) => {
+            assert!(matches!(e.event, KindedEvent::Changed(ref ch) if ch.what == "agents"))
+        }
+        other => panic!("expected the agents event, got {other:?}"),
+    }
 }
 
 #[test]

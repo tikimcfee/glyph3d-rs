@@ -485,10 +485,13 @@ fn send_internal(conn: &mut Conn, op: ControlOp, what: &'static str) {
     }
 }
 
+/// Which of the three line shapes this is, read before the full decode. `id` is only checked for
+/// presence: an event's flattened body may carry an `id` of its own (a `changed` event's record id
+/// is a string such as `"host-t12"`), so typing it here would reject good events.
 #[derive(Deserialize)]
 struct LineKind {
     #[serde(default)]
-    id: Option<u64>,
+    id: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     ev: Option<String>,
 }
