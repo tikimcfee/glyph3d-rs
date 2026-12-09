@@ -234,7 +234,7 @@ fn control_hello_request_reply_and_events() {
 
 /// A `changed` event names the record it touched in a string `id` (a task's id here, as
 /// `task update --batch` publishes it): the line is an event, not a reply with a bad id. The line
-/// is byte for byte the bus's shape for one, with neutral names.
+/// is agent-wire's golden one, which rmuxai checks its serializer against byte for byte.
 #[test]
 fn control_a_changed_event_with_a_string_record_id_is_an_event() {
     let dir = TmpDir::new("chid");
@@ -244,9 +244,7 @@ fn control_a_changed_event_with_a_string_record_id_is_an_event() {
     let mut p = Peer::accept(&l);
     p.hello("i1");
     expect_up(&rx);
-    p.send_raw(
-        r#"{"ev":"bus","bus_instance":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d","host_ver":63212,"kind":"changed","host":"h1","what":"tasks","id":"h1-t213","at":"2026-12-09T09:36:23.565902-06:00"}"#,
-    );
+    p.send_raw(agent_wire::golden::EVENT_CHANGED);
     // A second event behind it, so a dropped line shows as this one arriving first.
     p.send(serde_json::json!({"ev":"bus","bus_instance":"i1","host_ver":2,"kind":"changed","host":"h1","what":"agents"}));
     match next(&rx) {
@@ -261,6 +259,57 @@ fn control_a_changed_event_with_a_string_record_id_is_an_event() {
             assert!(matches!(e.event, KindedEvent::Changed(ref ch) if ch.what == "agents"))
         }
         other => panic!("expected the agents event, got {other:?}"),
+    }
+}
+
+/// Every golden event line agent-wire holds (one per event kind) reaches the wall as that
+/// event, in order; a bus that adds or changes a shape fails here on the next pin.
+#[test]
+fn control_every_golden_event_line_arrives_as_its_event() {
+    let dir = TmpDir::new("gold");
+    let path = dir.0.join("control.sock");
+    let l = bind(&path);
+    let (_c, rx) = client(&path);
+    let mut p = Peer::accept(&l);
+    p.hello("i1");
+    expect_up(&rx);
+    let golden = agent_wire::golden::control_events();
+    assert!(
+        golden.len() >= 10,
+        "the golden set shrank: {}",
+        golden.len()
+    );
+    for g in golden {
+        p.send_raw(g.json);
+    }
+    for g in golden {
+        let want = match agent_wire::parse_control_line(g.json) {
+            agent_wire::ControlLine::Event(e) => e,
+            other => panic!("{}: agent-wire reads it as {other:?}", g.name),
+        };
+        match next(&rx) {
+            ControlNote::Event(e) => assert_eq!(e, want, "{}", g.name),
+            other => panic!("{}: expected its event, got {other:?}", g.name),
+        }
+    }
+}
+
+/// Each golden closing line ends the connection as a closing the wall reports.
+#[test]
+fn control_every_golden_closing_line_arrives_as_a_closing() {
+    for g in agent_wire::golden::control_closings() {
+        let dir = TmpDir::new("goldc");
+        let path = dir.0.join("control.sock");
+        let l = bind(&path);
+        let (_c, rx) = client(&path);
+        let mut p = Peer::accept(&l);
+        p.hello("i1");
+        expect_up(&rx);
+        p.send_raw(g.json);
+        match next(&rx) {
+            ControlNote::Closing(c) => assert!(!c.reason.is_empty(), "{}: {c:?}", g.name),
+            other => panic!("{}: expected a closing, got {other:?}", g.name),
+        }
     }
 }
 

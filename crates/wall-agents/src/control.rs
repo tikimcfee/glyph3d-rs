@@ -34,10 +34,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use agent_wire::{
-    ControlClosingEvent, ControlEvent, ControlHelloData, ControlOp, ControlRequest,
-    ControlResponse, CONTROL_EV_BUS, CONTROL_EV_CLOSING,
+    parse_control_line_bytes, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
+    ControlOp, ControlRequest, ControlResponse,
 };
-use serde::Deserialize;
 use term_session::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 use termd_client::paths::{check_socket_parent, current_uid, verify_peer_uid};
 use wall_core::focus_publish::FocusRecord;
@@ -485,17 +484,6 @@ fn send_internal(conn: &mut Conn, op: ControlOp, what: &'static str) {
     }
 }
 
-/// Which of the three line shapes this is, read before the full decode. `id` is only checked for
-/// presence: an event's flattened body may carry an `id` of its own (a `changed` event's record id
-/// is a string such as `"host-t12"`), so typing it here would reject good events.
-#[derive(Deserialize)]
-struct LineKind {
-    #[serde(default)]
-    id: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    ev: Option<String>,
-}
-
 /// Why a connection ended.
 struct Ended {
     reason: String,
@@ -617,8 +605,8 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     }
     let hello_data = loop {
         match read_line(&mut reader) {
-            Ok(Some(line)) => match classify(&line) {
-                Line::Reply(r) if r.id == 0 => {
+            Ok(Some(line)) => match parse_control_line_bytes(&line) {
+                ControlLine::Reply(r) if r.id == 0 => {
                     if !r.ok {
                         return fail(format!("control.sock hello: {}", r.error));
                     }
@@ -632,7 +620,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
                         None => return fail("control.sock hello reply has no data".into()),
                     }
                 }
-                Line::Closing(c) => {
+                ControlLine::Closing(c) => {
                     return fail(format!("control.sock closing: {} {}", c.reason, c.message))
                 }
                 _ => {}
@@ -692,8 +680,8 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
 
     let reason = loop {
         match read_line(&mut reader) {
-            Ok(Some(line)) => match classify(&line) {
-                Line::Reply(r) => {
+            Ok(Some(line)) => match parse_control_line_bytes(&line) {
+                ControlLine::Reply(r) => {
                     let mut conn = shared.conn();
                     if let Some(what) = conn.internal.remove(&r.id) {
                         if what == INTERNAL_FOCUS {
@@ -717,9 +705,12 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
                         (shared.sink)(ControlNote::Reply(r));
                     }
                 }
-                Line::Event(e) => (shared.sink)(ControlNote::Event(e)),
-                Line::Closing(c) => (shared.sink)(ControlNote::Closing(c)),
-                Line::Other(why) => log::warn!("control.sock: skipping a line: {why}"),
+                ControlLine::Event(e) => (shared.sink)(ControlNote::Event(e)),
+                ControlLine::Closing(c) => (shared.sink)(ControlNote::Closing(c)),
+                ControlLine::UnknownEvent(ev) => {
+                    log::warn!("control.sock: skipping an event of unknown kind {ev:?}")
+                }
+                ControlLine::Other(why) => log::warn!("control.sock: skipping a line: {why}"),
             },
             Ok(None) => break "control.sock closed".to_string(),
             Err(e) => break e,
@@ -758,38 +749,6 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     Ended {
         reason,
         was_up: true,
-    }
-}
-
-enum Line {
-    Reply(ControlResponse),
-    Event(Box<ControlEvent>),
-    Closing(ControlClosingEvent),
-    Other(String),
-}
-
-fn classify(line: &[u8]) -> Line {
-    let kind: LineKind = match serde_json::from_slice(line) {
-        Ok(k) => k,
-        Err(e) => return Line::Other(e.to_string()),
-    };
-    // `ev` first: an event's flattened body may carry its own `id` (a message line does), while
-    // a reply never carries `ev`.
-    match kind.ev.as_deref() {
-        Some(CONTROL_EV_BUS) => match serde_json::from_slice::<ControlEvent>(line) {
-            Ok(e) => Line::Event(Box::new(e)),
-            Err(e) => Line::Other(format!("event: {e}")),
-        },
-        Some(CONTROL_EV_CLOSING) => match serde_json::from_slice::<ControlClosingEvent>(line) {
-            Ok(c) => Line::Closing(c),
-            Err(e) => Line::Other(format!("closing: {e}")),
-        },
-        Some(other) => Line::Other(format!("unknown event kind {other:?}")),
-        None if kind.id.is_some() => match serde_json::from_slice::<ControlResponse>(line) {
-            Ok(r) => Line::Reply(r),
-            Err(e) => Line::Other(format!("reply: {e}")),
-        },
-        None => Line::Other("a line with neither `id` nor `ev`".to_string()),
     }
 }
 
