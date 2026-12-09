@@ -563,3 +563,164 @@ fn fleet_panel_per_tab_slices_gating_and_close_returns_to_zero_processes() {
     assert_eq!(work_after.open_decisions().len(), 1);
     agents.shutdown();
 }
+
+/// Deterministic regression test for friction #135: when `want_work` bounces `true -> false ->
+/// true` while a `fresh = true` full read covering `Tasks + Decisions` is already in flight
+/// (e.g. triggered by `BusLine::Connected`), `agent-manager-core::Model::set_wanted_slices`
+/// reuses that in-flight fresh read instead of queueing a duplicate work read in `full_again`.
+/// `WorkerState` must clear `work.stale` when that authoritative fresh read lands instead of
+/// leaving `work.stale == true` permanently stuck with `in_flight_reads == 0`.
+#[test]
+fn rewanting_work_during_in_flight_fresh_work_read_clears_stale_without_deadlock() {
+    use crate::worker::{FeedState, WorkerControl, WorkerInbox, WorkerMsg, WorkerState};
+    use agent_feed::{BusLine, Slice};
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex};
+
+    let scratch = Scratch::new("work-fresh-bounce");
+    let stub = scratch.0.join("agent");
+    let view_agents = scratch.0.join("view-agents.json");
+    let view_work = scratch.0.join("view-work.json");
+    let events = scratch.0.join("events.jsonl");
+
+    fs::write(&view_agents, fleet_view_json("coder", "idle")).unwrap();
+    fs::write(
+        &view_work,
+        serde_json::json!({
+            "at": "2026-12-08T10:00:00Z",
+            "host": "laptop-2",
+            "tasks_host": "hub",
+            "hosts": [{
+                "host": "laptop-2",
+                "local": true,
+                "reachable": true,
+                "slices": ["agents"],
+                "agents": [{
+                    "name": "coder",
+                    "backend": "claude",
+                    "status": "idle",
+                    "live": true
+                }]
+            }],
+            "tasks": [{
+                "id": "hub-t31",
+                "title": "Shared fleet work base",
+                "state": "in_progress",
+                "priority": 2,
+                "owner": "coder@laptop-2",
+                "source": "glyph3d-rs",
+                "updated_at": "2026-12-08T09:50:00Z"
+            }],
+            "decisions": [{
+                "id": "hub-d17",
+                "item_id": "hub-t8",
+                "kind": "design",
+                "blocking": true,
+                "question": "Topbar badge stale rule?",
+                "status": "open"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(&events, "").unwrap();
+    write_stub(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             raw=\"$*\"\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+             case \"${{1:-}}\" in\n\
+               manage)\n\
+                 case \"$raw\" in\n\
+                   *tasks*|*decisions*) cat '{vw}' ;;\n\
+                   *) cat '{va}' ;;\n\
+                 esac ;;\n\
+               events) exec tail -n +1 -f '{events}' ;;\n\
+             esac\n",
+            vw = view_work.display(),
+            va = view_agents.display(),
+            events = events.display(),
+        ),
+    );
+
+    let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
+    let inbox = Arc::new(Mutex::new(WorkerInbox::default()));
+    let feed_state = Arc::new(Mutex::new(FeedState::default()));
+    let followers = Arc::new(Mutex::new(HashMap::new()));
+    let shutdown_cancel = Arc::new(AtomicBool::new(false));
+    let mut worker = WorkerState::new(
+        fast_fleet_options(&stub),
+        Arc::clone(&control),
+        inbox,
+        Arc::clone(&feed_state),
+        followers,
+        shutdown_cancel,
+        Arc::new(|| {}),
+    );
+
+    let wait_full_read_done = |control: &Arc<(Mutex<WorkerControl>, Condvar)>| -> WorkerMsg {
+        let (lock, cvar) = &**control;
+        let mut ctrl = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pos) = ctrl
+                .internal
+                .iter()
+                .position(|m| matches!(m, WorkerMsg::FullReadDone { .. }))
+            {
+                return ctrl.internal.remove(pos).unwrap();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for FullReadDone");
+            let (next, _) = cvar.wait_timeout(ctrl, remaining).unwrap();
+            ctrl = next;
+        }
+    };
+
+    // 1. Start feed with work wanted (`Tasks` tab open) and let initial read settle.
+    worker.handle_demand(true, false, true, None, 1);
+    let gen = worker.follower.generation();
+    let initial_done = wait_full_read_done(&control);
+    worker.handle_internal(initial_done);
+    {
+        let st = feed_state.lock().unwrap();
+        assert!(st.work.known && !st.work.stale);
+        assert_eq!(st.in_flight_reads, 0);
+    }
+
+    // 2. `BusLine::Connected` starts a `fresh = true` full read covering `[Agents, Tasks,
+    //    Decisions]`. Hold its completion unprocessed to keep `model.reads.full` occupied.
+    worker.handle_internal(WorkerMsg::BusLine(gen, BusLine::Connected));
+    let connected_read_done = wait_full_read_done(&control);
+
+    // 3. Bounce `want_work`: `true -> false` (switch to Friction tab), then `false -> true`
+    //    (enable topbar badge) WHILE the `fresh = true` work read is still in flight.
+    worker.handle_demand(true, false, false, Some(Slice::Friction), 1);
+    assert!(
+        feed_state.lock().unwrap().work.stale,
+        "unwanting work marks work.stale = true"
+    );
+    worker.handle_demand(true, false, true, Some(Slice::Friction), 1);
+
+    // 4. Now the in-flight `fresh = true` read covering `[Agents, Tasks, Decisions]` finishes,
+    //    followed by any queued `[Friction]` refresh. Once `in_flight_reads == 0`, `work.stale`
+    //    MUST be `false` (not stuck `true` forever).
+    worker.handle_internal(connected_read_done);
+    while feed_state.lock().unwrap().in_flight_reads > 0 {
+        let follow_up = wait_full_read_done(&control);
+        worker.handle_internal(follow_up);
+    }
+    {
+        let st = feed_state.lock().unwrap();
+        assert_eq!(st.in_flight_reads, 0);
+        assert!(st.work.known);
+        assert!(
+            !st.work.stale,
+            "work.stale must clear once the in-flight fresh work read reused by Model completes (friction #135)"
+        );
+        assert_eq!(st.work.open_decisions().len(), 1);
+    }
+
+    worker.stop_all_feeds(false, true);
+}

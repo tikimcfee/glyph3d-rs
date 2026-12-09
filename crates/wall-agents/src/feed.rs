@@ -323,6 +323,17 @@ impl WorkerState {
         }
     }
 
+    fn effect_refreshes_both_work(effect: &ModelEffect) -> bool {
+        match effect {
+            ModelEffect::Refresh { slices, .. } => {
+                is_all_slices(slices)
+                    || (slices.contains(&Slice::Tasks) && slices.contains(&Slice::Decisions))
+            }
+            ModelEffect::Batch(items) => items.iter().any(Self::effect_refreshes_both_work),
+            _ => false,
+        }
+    }
+
     pub(super) fn stop_all_feeds(&mut self, wake_ui: bool, immediate_kill: bool) {
         self.active_want_fleet = false;
         self.active_want_sessions = false;
@@ -822,9 +833,11 @@ impl WorkerState {
                                     && probe_slices.contains(&Slice::Decisions));
                             let had_sessions = is_all_slices(&probe_slices)
                                 || probe_slices.contains(&Slice::Sessions);
+                            let mut probe_applied = false;
                             let mut follow_eff = if let Some(read) =
                                 self.model.begin_refresh_with(&probe_slices, false)
                             {
+                                probe_applied = true;
                                 let next = self.model.full_read_done(&read, Ok(view), Utc::now());
                                 self.record_loaded_slices(&probe_slices);
                                 if view_fresh_gen == self.view_fresh_gen {
@@ -835,11 +848,6 @@ impl WorkerState {
                                         || self.model.view.decisions_error.is_empty())
                                 {
                                     self.work_known = true;
-                                }
-                                if had_both_work && work_want_gen == self.work_want_gen {
-                                    self.work_fresh = self.active_want_work
-                                        && self.model.view.tasks_error.is_empty()
-                                        && self.model.view.decisions_error.is_empty();
                                 }
                                 next
                             } else {
@@ -855,6 +863,16 @@ impl WorkerState {
                             follow_eff = Self::merge_missing_refresh(follow_eff, missing);
                             if visible_fresh {
                                 follow_eff = Self::force_effect_fresh(follow_eff);
+                            }
+                            if probe_applied
+                                && had_both_work
+                                && (work_want_gen == self.work_want_gen
+                                    || (view_fresh_gen == self.view_fresh_gen
+                                        && !Self::effect_refreshes_both_work(&follow_eff)))
+                            {
+                                self.work_fresh = self.active_want_work
+                                    && self.model.view.tasks_error.is_empty()
+                                    && self.model.view.decisions_error.is_empty();
                             }
                             if let Err(why) = self.start_bus_stream() {
                                 self.model.following = Follow::Ended(why.clone());
@@ -964,7 +982,16 @@ impl WorkerState {
                     {
                         self.work_known = true;
                     }
-                    if had_both_work && work_want_gen == self.work_want_gen {
+                    // Accept an in-flight `fresh` read covering both work slices even if
+                    // `work_want_gen` bumped during a `true -> false -> true` bounce:
+                    // `Model::set_wanted_slices` reuses that in-flight fresh read instead of
+                    // queueing a duplicate work refresh in `full_again`, so rejecting it would
+                    // leave `work.stale == true` permanently (friction #135).
+                    let work_read_authoritative = work_want_gen == self.work_want_gen
+                        || (read.fresh
+                            && view_fresh_gen == self.view_fresh_gen
+                            && !Self::effect_refreshes_both_work(&eff));
+                    if had_both_work && work_read_authoritative {
                         self.work_fresh = self.active_want_work
                             && self.model.view.tasks_error.is_empty()
                             && self.model.view.decisions_error.is_empty();
