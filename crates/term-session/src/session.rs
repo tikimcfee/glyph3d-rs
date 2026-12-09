@@ -297,6 +297,9 @@ pub(crate) struct SessionShared {
     panel_visible: AtomicBool,
     window_suspended: AtomicBool,
     awaiting_unsuspend_state: AtomicBool,
+    /// Set by `set_conn_state_and_clear` before closing the inbox and joining the worker so
+    /// `session_worker_loop` exits without publishing a stale `Live` / ghost-text snapshot.
+    suppress_publish: AtomicBool,
 }
 
 impl SessionShared {
@@ -344,8 +347,7 @@ pub(crate) enum AsyncCmd {
         handle: u32,
         id: String,
         view: View,
-        shared: Arc<SessionShared>,
-        wake: Arc<dyn Fn() + Send + Sync>,
+        inbox: Arc<SessionInbox>,
     },
     Repaint {
         handle: u32,
@@ -607,6 +609,7 @@ impl TerminalSession {
             panel_visible: AtomicBool::new(panel_visible),
             window_suspended: AtomicBool::new(window_suspended),
             awaiting_unsuspend_state: AtomicBool::new(false),
+            suppress_publish: AtomicBool::new(false),
         });
 
         let vt = Arc::new(Mutex::new(initial_vt));
@@ -709,12 +712,10 @@ impl TerminalSession {
     }
 
     pub(crate) fn note_status_scrollback(&mut self, scrollback_rows: u64) {
-        let mut guard = self
-            .shared
-            .published
-            .lock()
-            .expect("published mutex poisoned");
-        apply_status_scrollback(&mut guard.meta, &mut self.meta, scrollback_rows);
+        let next_max = scrollback_rows.max(self.meta.scrollback.offset);
+        self.meta.scrollback.max = next_max;
+        self.inbox
+            .push_control(WorkerControl::StatusScrollback { max: next_max });
     }
 
     pub fn bell_count(&self) -> u64 {
@@ -937,11 +938,25 @@ impl TerminalSession {
 
     /// Updates transport `conn_state` on the window thread (e.g. `HostLink(down)` or
     /// `DaemonEvent::Gone`), blanking `front_screen`, `slot.screen`, and `Vt` whenever leaving
-    /// `Live`. Returns `true` if the screen or state changed.
+    /// `Live`.
+    ///
+    /// Preserves the single-writer invariant: whenever `leaving_live` is true, this suppresses any
+    /// final worker publish, closes the inbox, unregisters the handle, and joins `self.worker`
+    /// BEFORE touching `self.vt` or `self.shared.published`, so a queued `Event::Disconnected` or
+    /// coalesced output burst can never race in after teardown and clobber `next` or paint ghost
+    /// text.
     pub(crate) fn set_conn_state_and_clear(&mut self, next: PanelConnState) -> bool {
         let mut changed = false;
         let leaving_live = !next.is_live();
         let drop_ownership = next.is_ended() || next.is_lost();
+        if leaving_live {
+            self.shared.suppress_publish.store(true, Ordering::Release);
+            self.inbox.close();
+            self.hub.unregister_session(self.handle);
+            if let Some(join) = self.worker.take() {
+                let _ = join.join();
+            }
+        }
         if self.meta.conn_state != next {
             self.meta.conn_state = next.clone();
             changed = true;
@@ -1180,23 +1195,17 @@ impl TerminalSession {
 
     pub fn view(&mut self, view: View) -> Result<ViewReply, Error> {
         let reply = self.hub.termd_handle().view(self.handle, view)?;
-        {
-            let mut guard = self
-                .shared
-                .published
-                .lock()
-                .expect("published mutex poisoned");
-            guard.meta.scrollback.offset = reply.offset;
-            guard.meta.scrollback.max = reply.max;
-            if reply.offset == 0 {
-                guard.meta.scrollback.viewing = false;
-            }
-            guard.meta.scrollback.at_bottom =
-                guard.meta.scrollback.offset == 0 && !guard.meta.scrollback.viewing;
-            guard.meta.meta_gen += 1;
-            self.meta.scrollback = guard.meta.scrollback;
-            self.seen_meta_gen = guard.meta.meta_gen;
+        self.meta.scrollback.offset = reply.offset;
+        self.meta.scrollback.max = reply.max.max(reply.offset);
+        if reply.offset == 0 {
+            self.meta.scrollback.viewing = false;
         }
+        self.meta.scrollback.at_bottom =
+            self.meta.scrollback.offset == 0 && !self.meta.scrollback.viewing;
+        self.inbox.push_control(WorkerControl::ViewReply {
+            offset: reply.offset,
+            max: reply.max,
+        });
         Ok(reply)
     }
 
@@ -1305,8 +1314,7 @@ impl TerminalSession {
             handle: self.handle,
             id: self.id.clone(),
             view,
-            shared: Arc::clone(&self.shared),
-            wake: self.hub.wake_fn(),
+            inbox: Arc::clone(&self.inbox),
         });
     }
 
@@ -1513,6 +1521,8 @@ fn session_worker_loop(
     let mut mouse_sgr = false;
     let mut state_modes: Option<Modes> = None;
     let mut viewing_scrollback = false;
+    let mut scrollback_offset: u64 = 0;
+    let mut scrollback_max: u64 = 0;
     let mut view_offset_zeroed = false;
     let mut bell_delta = 0u64;
     let mut vt_errors_since_publish = 0u64;
@@ -1602,6 +1612,23 @@ fn session_worker_loop(
                     take_first,
                 } => {
                     deferred_unsuspend_resize = Some((cols, rows, take_first));
+                }
+                WorkerControl::ViewReply { offset, max } => {
+                    scrollback_offset = offset;
+                    scrollback_max = max.max(offset);
+                    if offset == 0 {
+                        viewing_scrollback = false;
+                    }
+                    meta_dirty = true;
+                    coalescer.mark_immediate();
+                }
+                WorkerControl::StatusScrollback { max } => {
+                    let next_max = max.max(scrollback_offset);
+                    if scrollback_max != next_max {
+                        scrollback_max = next_max;
+                        meta_dirty = true;
+                        coalescer.mark_dirty();
+                    }
                 }
             }
         }
@@ -2377,6 +2404,20 @@ fn session_worker_loop(
             }
             (d, _) => d,
         };
+        if view_offset_zeroed {
+            view_offset_zeroed = false;
+            if scrollback_offset != 0 {
+                scrollback_offset = 0;
+                meta_dirty = true;
+            }
+        }
+
+        let publish_suppressed = shared.suppress_publish.load(Ordering::Acquire)
+            || hub_weak.upgrade().is_none_or(|h| h.is_closing());
+        if publish_suppressed {
+            return;
+        }
+
         match decision {
             PublishDecision::PublishNow => {
                 publish_snapshot(
@@ -2396,7 +2437,8 @@ fn session_worker_loop(
                     mouse_sgr,
                     state_modes,
                     viewing_scrollback,
-                    &mut view_offset_zeroed,
+                    scrollback_offset,
+                    scrollback_max,
                     &mut bell_delta,
                     &mut vt_errors_since_publish,
                     current_role,
@@ -2427,43 +2469,48 @@ fn session_worker_loop(
             }
             PublishDecision::WaitUntil(deadline) => {
                 if !alive {
-                    publish_snapshot(
-                        &vt_mutex,
-                        &mut working_screen,
-                        &mut fill_scratch,
-                        &shared,
-                        state_events_active,
-                        &mut seen_cursor,
-                        &mut latest_state_event,
-                        &mut synthetic_ver,
-                        &mut synth_dirty,
-                        created_at,
-                        &mut osc_title,
-                        &mut prev_vt_title,
-                        &pwd,
-                        mouse_sgr,
-                        state_modes,
-                        viewing_scrollback,
-                        &mut view_offset_zeroed,
-                        &mut bell_delta,
-                        &mut vt_errors_since_publish,
-                        current_role,
-                        &current_owner,
-                        &current_writer,
-                        transient_own,
-                        &last_transient_lease,
-                        was_durable_owner,
-                        current_suspended,
-                        &conn_state,
-                        effective_visible,
-                        screen_cleared,
-                        &mut cleared_for_delta,
-                        &exit_info,
-                        closed,
-                        &last_error,
-                        &mut meta_dirty,
-                        wake.as_ref(),
-                    );
+                    if !shared.suppress_publish.load(Ordering::Acquire)
+                        && hub_weak.upgrade().is_some_and(|h| !h.is_closing())
+                    {
+                        publish_snapshot(
+                            &vt_mutex,
+                            &mut working_screen,
+                            &mut fill_scratch,
+                            &shared,
+                            state_events_active,
+                            &mut seen_cursor,
+                            &mut latest_state_event,
+                            &mut synthetic_ver,
+                            &mut synth_dirty,
+                            created_at,
+                            &mut osc_title,
+                            &mut prev_vt_title,
+                            &pwd,
+                            mouse_sgr,
+                            state_modes,
+                            viewing_scrollback,
+                            scrollback_offset,
+                            scrollback_max,
+                            &mut bell_delta,
+                            &mut vt_errors_since_publish,
+                            current_role,
+                            &current_owner,
+                            &current_writer,
+                            transient_own,
+                            &last_transient_lease,
+                            was_durable_owner,
+                            current_suspended,
+                            &conn_state,
+                            effective_visible,
+                            screen_cleared,
+                            &mut cleared_for_delta,
+                            &exit_info,
+                            closed,
+                            &last_error,
+                            &mut meta_dirty,
+                            wake.as_ref(),
+                        );
+                    }
                     return;
                 }
                 let wake_at = grow_repaint_due.map_or(deadline, |g| deadline.min(g));
@@ -2611,7 +2658,8 @@ fn publish_snapshot(
     mouse_sgr: bool,
     state_modes: Option<Modes>,
     viewing_scrollback: bool,
-    view_offset_zeroed: &mut bool,
+    scrollback_offset: u64,
+    scrollback_max: u64,
     bell_delta: &mut u64,
     vt_errors_since_publish: &mut u64,
     current_role: Role,
@@ -2796,20 +2844,14 @@ fn publish_snapshot(
         slot.meta.mouse_sgr = mouse_sgr;
         metadata_updated = true;
     }
-    if slot.meta.scrollback.viewing != viewing_scrollback {
-        slot.meta.scrollback.viewing = viewing_scrollback;
-        metadata_updated = true;
-    }
-    if *view_offset_zeroed {
-        *view_offset_zeroed = false;
-        if slot.meta.scrollback.offset != 0 {
-            slot.meta.scrollback.offset = 0;
-            metadata_updated = true;
-        }
-    }
-    let at_bottom = slot.meta.scrollback.offset == 0 && !slot.meta.scrollback.viewing;
-    if slot.meta.scrollback.at_bottom != at_bottom {
-        slot.meta.scrollback.at_bottom = at_bottom;
+    let next_scrollback = ScrollbackState {
+        offset: scrollback_offset,
+        max: scrollback_max.max(scrollback_offset),
+        viewing: viewing_scrollback,
+        at_bottom: scrollback_offset == 0 && !viewing_scrollback,
+    };
+    if slot.meta.scrollback != next_scrollback {
+        slot.meta.scrollback = next_scrollback;
         metadata_updated = true;
     }
     if *bell_delta > 0 {
@@ -3145,22 +3187,13 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 handle,
                 id,
                 view,
-                shared,
-                wake,
+                inbox,
             } => match termd.view(handle, view) {
                 Ok(reply) => {
-                    let mut guard = shared.published.lock().expect("published mutex poisoned");
-                    guard.meta.scrollback.offset = reply.offset;
-                    guard.meta.scrollback.max = reply.max;
-                    if reply.offset == 0 {
-                        guard.meta.scrollback.viewing = false;
-                    }
-                    guard.meta.scrollback.at_bottom =
-                        guard.meta.scrollback.offset == 0 && !guard.meta.scrollback.viewing;
-                    guard.meta.meta_gen += 1;
-                    drop(guard);
-                    shared.has_news.store(true, Ordering::Release);
-                    wake();
+                    inbox.push_control(WorkerControl::ViewReply {
+                        offset: reply.offset,
+                        max: reply.max,
+                    });
                 }
                 Err(e) => log::debug!("terminal {id}: view did not move: {e}"),
             },
@@ -3273,21 +3306,6 @@ fn format_take_refused(err: &termd_client::Error) -> String {
     }
 }
 
-fn apply_status_scrollback(
-    published_meta: &mut PublishedMeta,
-    front_meta: &mut PublishedMeta,
-    scrollback_rows: u64,
-) {
-    let next_max = scrollback_rows.max(published_meta.scrollback.offset);
-    if published_meta.scrollback.max != next_max {
-        published_meta.scrollback.max = next_max;
-    }
-    let front_max = scrollback_rows.max(front_meta.scrollback.offset);
-    if front_meta.scrollback.max != front_max {
-        front_meta.scrollback.max = front_max;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3393,6 +3411,7 @@ mod tests {
             panel_visible: AtomicBool::new(true),
             window_suspended: AtomicBool::new(false),
             awaiting_unsuspend_state: AtomicBool::new(false),
+            suppress_publish: AtomicBool::new(false),
         })
     }
 
@@ -3563,19 +3582,74 @@ mod tests {
     #[test]
     fn status_scrollback_update_preserves_unread_worker_meta_gen() {
         let shared = dummy_shared();
-        let mut front = shared.published.lock().unwrap().meta.clone();
-        let seen_meta_gen = front.meta_gen;
+        let seen_meta_gen = shared.published.lock().unwrap().meta.meta_gen;
         {
             let mut slot = shared.published.lock().unwrap();
             slot.meta.role = Role::Attach;
             slot.meta.meta_gen += 1;
         }
-        {
-            let mut slot = shared.published.lock().unwrap();
-            apply_status_scrollback(&mut slot.meta, &mut front, 42);
-            assert_eq!(slot.meta.scrollback.max, 42);
-            assert_ne!(slot.meta.meta_gen, seen_meta_gen);
-        }
+        // Routing `StatusScrollback` through `publish_snapshot` on the worker advances `max`
+        // without clobbering unread worker `meta_gen` changes.
+        let theme = Theme::default();
+        let vt = Arc::new(Mutex::new(Vt::new(80, 24, &theme)));
+        let mut screen = Screen::new(80, 24);
+        let mut fill_scratch = PendingFillDelta::default();
+        let mut seen_cursor = None;
+        let mut latest_state_event = None;
+        let mut synthetic_ver = 0u64;
+        let mut synth_dirty = false;
+        let mut osc_title = String::new();
+        let mut prev_vt_title = String::new();
+        let mut bell_delta = 0u64;
+        let mut vt_errors_since_publish = 0u64;
+        let mut cleared_for_delta = false;
+        let mut meta_dirty = true;
+        let live = PanelConnState::Live {
+            instance: "inst".into(),
+            generation: 1,
+        };
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            true,
+            &mut seen_cursor,
+            &mut latest_state_event,
+            &mut synthetic_ver,
+            &mut synth_dirty,
+            None,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            None,
+            false,
+            0,
+            42,
+            &mut bell_delta,
+            &mut vt_errors_since_publish,
+            Role::Attach,
+            &None,
+            &None,
+            false,
+            &None,
+            false,
+            false,
+            &live,
+            true,
+            false,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &|| {},
+        );
+        let slot = shared.published.lock().unwrap();
+        assert_eq!(slot.meta.scrollback.max, 42);
+        assert_eq!(slot.meta.role, Role::Attach);
+        assert!(slot.meta.meta_gen > seen_meta_gen);
     }
     #[test]
     fn publish_snapshot_advances_published_bytes_after_screen_publish() {
@@ -3590,7 +3664,6 @@ mod tests {
         let mut synth_dirty = false;
         let mut osc_title = String::new();
         let mut prev_vt_title = String::new();
-        let mut view_offset_zeroed = false;
         let mut bell_delta = 0u64;
         let mut vt_errors_since_publish = 0u64;
         let mut cleared_for_delta = false;
@@ -3623,7 +3696,8 @@ mod tests {
             false,
             None,
             false,
-            &mut view_offset_zeroed,
+            0,
+            0,
             &mut bell_delta,
             &mut vt_errors_since_publish,
             Role::Own,
@@ -3670,7 +3744,8 @@ mod tests {
             false,
             None,
             false,
-            &mut view_offset_zeroed,
+            0,
+            0,
             &mut bell_delta,
             &mut vt_errors_since_publish,
             Role::Own,

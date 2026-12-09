@@ -39,6 +39,12 @@ pub(crate) enum WorkerControl {
         rows: u16,
         take_first: bool,
     },
+    /// Scrollback view reply (`AsyncCmd::View` / `TerminalSession::view`) routed to the worker so
+    /// `session_worker_loop` remains the sole writer of `PublishedMeta.scrollback`.
+    ViewReply { offset: u64, max: u64 },
+    /// Scrollback max rows reported by `status_follow`, routed to the worker so
+    /// `session_worker_loop` remains the sole writer of `PublishedMeta.scrollback`.
+    StatusScrollback { max: u64 },
 }
 
 struct QueueState {

@@ -2676,6 +2676,233 @@ fn two_flag_suspend_mixed_visibility_background_subscribe_and_reconnect() {
     let _ = prim_srv.join();
 }
 
+/// Regression test for K1 / S4 (`set_conn_state_and_clear` + `teardown_remote_ns_hub` closing
+/// inboxes while the worker has coalesced output pending in `WaitUntil`) and R7 (single-writer
+/// `ViewReply` scrollback routing through `session_worker_loop`).
+#[test]
+fn single_writer_teardown_never_resurrects_live_or_ghost_text() {
+    let scratch = ScratchDir::new("k1s4");
+    let prim_sock = scratch.socket("termd-prim.sock");
+    let stream_sock = scratch.socket("stream.sock");
+    let (prim_srv, prim_stop) = spawn_idle_primary(prim_sock.clone());
+
+    let stream_listener = UnixListener::bind(&stream_sock).unwrap();
+    stream_listener.set_nonblocking(true).unwrap();
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stop_stream_bg = Arc::clone(&stop_stream);
+    let (link_tx, link_rx) = mpsc::channel::<String>();
+    let link_rx = Arc::new(Mutex::new(link_rx));
+    let (burst_tx, burst_rx) = mpsc::channel::<()>();
+    let burst_rx = Arc::new(Mutex::new(burst_rx));
+    let (burst_sent_tx, burst_sent_rx) = mpsc::channel::<()>();
+
+    let stream_srv = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_stream_bg.load(Ordering::Acquire) {
+            match stream_listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    let Some(req) = read_json_line(&mut s) else {
+                        continue;
+                    };
+                    match req["op"].as_str().unwrap_or("") {
+                        "watch_links" => {
+                            let rx = Arc::clone(&link_rx);
+                            workers.push(thread::spawn(move || {
+                                let _ = s.write_all(
+                                    b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-k1\",\"up\":true,\"ver\":1}\n",
+                                );
+                                let guard = rx.lock().unwrap();
+                                while let Ok(ev) = guard.recv() {
+                                    if s.write_all(ev.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                        "dial" => {
+                            let burst_rx = Arc::clone(&burst_rx);
+                            let burst_sent_tx = burst_sent_tx.clone();
+                            workers.push(thread::spawn(move || {
+                                let _ = s.write_all(b"{\"ok\":true}\n");
+                                let mut dec = FrameDecoder::default();
+                                if read_frame(&mut s, &mut dec).is_none() {
+                                    return;
+                                }
+                                send_welcome_1_10(&mut s, "rem-k1", 1, 70);
+                                let mut sub_h = 0u32;
+                                while let Some(f) = read_frame(&mut s, &mut dec) {
+                                    if f.ty != ty::REQUEST {
+                                        continue;
+                                    }
+                                    let v: serde_json::Value =
+                                        serde_json::from_slice(&f.payload).unwrap();
+                                    let r = v["req"].as_u64().unwrap();
+                                    match v["op"].as_str().unwrap_or("") {
+                                        "subscribe" => {
+                                            sub_h = 1;
+                                            send_reply(
+                                                &mut s,
+                                                r,
+                                                serde_json::json!({
+                                                    "handle": 1, "role": "attach", "seq": 1,
+                                                    "cols": 80, "rows": 24, "generation": 1, "created_at": 100
+                                                }),
+                                            );
+                                            send_state(
+                                                &mut s,
+                                                1,
+                                                1,
+                                                1,
+                                                100,
+                                                80,
+                                                24,
+                                                "k1",
+                                                None,
+                                                70,
+                                                Role::Attach,
+                                                false,
+                                                None,
+                                                false,
+                                                None,
+                                            );
+                                            send_repaint(&mut s, 1, 80, 24, b"LIVE-INITIAL");
+                                        }
+                                        "view" => {
+                                            send_reply(
+                                                &mut s,
+                                                r,
+                                                serde_json::json!({"offset": 12, "max": 50}),
+                                            );
+                                            // Wait until client asks us to flood trailing output
+                                            // right before teardown so worker sits in `WaitUntil`!
+                                            if burst_rx
+                                                .lock()
+                                                .unwrap()
+                                                .recv_timeout(Duration::from_secs(5))
+                                                .is_ok()
+                                            {
+                                                // Two rapid OUTPUT frames: 1st publishes leading
+                                                // edge, 2nd sits held inside the 16 ms coalescer!
+                                                send_output(&mut s, sub_h, b"\r\nEDGE-1");
+                                                send_output(&mut s, sub_h, b"\r\nGHOST-COALESCED");
+                                                let _ = burst_sent_tx.send(());
+                                            }
+                                        }
+                                        _ => send_reply(&mut s, r, serde_json::json!({})),
+                                    }
+                                }
+                            }));
+                        }
+                        _ => {
+                            let _ = s.write_all(b"{\"ok\":true}\n");
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&prim_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_stream_socket(stream_sock);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.bus_host_link_up("peer-k1") == Some(true)
+    }));
+
+    let wid = "peer-k1/agents/t-flood";
+    assert_eq!(
+        sessions.attach_remote(wid).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(wid)
+            .is_some_and(|s| screen_text(s).contains("LIVE-INITIAL"))
+    }));
+
+    // R7: verify async `ViewReply` updates `scrollback()` strictly via `session_worker_loop`.
+    sessions.scroll(wid, -12, 0.0, 0.0);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .session(wid)
+            .is_some_and(|s| s.scrollback().offset == 12 && s.scrollback().max == 50)
+    }));
+
+    // S4 trigger: send two rapid OUTPUT frames (holding the second inside the 16 ms coalescer's
+    // `WaitUntil`) and IMMEDIATELY drop `HostLink(down)` -> `teardown_remote_ns_hub` calls
+    // `prev.shutdown()` (closing inbox) + `set_conn_state_and_clear(Reconnecting)`.
+    burst_tx.send(()).unwrap();
+    burst_sent_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("burst sent");
+    // Wait until the leading edge parsed so the worker is actively holding the 2nd chunk in
+    // `WaitUntil` when `HostLink(down)` tears down the hub!
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .session(wid)
+            .is_some_and(|s| s.stats().bytes_parsed >= 20)
+    }));
+
+    link_tx
+        .send("{\"ev\":\"link\",\"host\":\"peer-k1\",\"up\":false,\"ver\":2}\n".into())
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(wid),
+            Some(PanelConnState::Reconnecting {
+                reason: ReconnectReason::HostOffline,
+                ..
+            })
+        )
+    }));
+    // Pump repeatedly after teardown: worker MUST already be joined & suppressed, NEVER flipping
+    // `conn_state` back to `Live` or painting `GHOST-COALESCED`!
+    for _ in 0..8 {
+        sessions.pump();
+        assert!(
+            matches!(
+                sessions.conn_state(wid),
+                Some(PanelConnState::Reconnecting {
+                    reason: ReconnectReason::HostOffline,
+                    ..
+                })
+            ),
+            "S4: teardown worker must never resurrect Live: {:?}",
+            sessions.conn_state(wid)
+        );
+        let text = screen_text(sessions.screen(wid).unwrap());
+        assert!(
+            text.trim().is_empty(),
+            "S4: teardown worker must never paint ghost text after clear, saw: {text:?}"
+        );
+    }
+
+    drop(link_tx);
+    drop(sessions);
+    stop_stream.store(true, Ordering::Release);
+    let _ = stream_srv.join();
+    prim_stop.store(true, Ordering::Release);
+    let _ = prim_srv.join();
+}
+
 /// Group 5d: `attach_remote_watch` subscribes as `Role::Watch`, rejects `Role::Own`, blocks
 /// interactive PTY input while allowing `view`/`repaint`, and preserves `Role::Watch` across
 /// `HostLink(down -> up)` reconnect!

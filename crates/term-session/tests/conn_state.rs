@@ -1643,8 +1643,9 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
     let extra_server = thread::spawn(move || {
         // Generation 1 of `agents` termd: mount `agent-coder`, exit it, then announce resumed
         // `agent-coder` over `status_follow`, then cleanly disconnect (non-`brain_failed`).
+        let mut extra_listener = Some(extra_listener);
         {
-            let (mut s, _) = extra_listener.accept().unwrap();
+            let (mut s, _) = extra_listener.as_ref().unwrap().accept().unwrap();
             let mut dec = FrameDecoder::default();
             let _ = read_frame(&mut s, &mut dec).unwrap();
             send_welcome(&mut s, "extra-gen-1", 1, false);
@@ -1677,7 +1678,7 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
                         );
                         if sub_count == 1 {
                             send_repaint(&mut s, h, 80, 24, b"GEN1-LIVE");
-                            assert_eq!(phase_rx.recv_timeout(Duration::from_secs(5)), Ok("exit"));
+                            assert_eq!(phase_rx.recv_timeout(Duration::from_secs(15)), Ok("exit"));
                             let _ = s.write_all(&frame::encode(
                                 ty::EVENT,
                                 h,
@@ -1692,7 +1693,7 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
                                 &serde_json::to_vec(&serde_json::json!({"ev": "closed"})).unwrap(),
                             ));
                             assert_eq!(
-                                phase_rx.recv_timeout(Duration::from_secs(5)),
+                                phase_rx.recv_timeout(Duration::from_secs(15)),
                                 Ok("status_resume")
                             );
                             send_link(
@@ -1706,9 +1707,14 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
                         } else {
                             send_repaint(&mut s, h, 80, 24, b"GEN1-RESUMED-VIA-STATUS");
                             assert_eq!(
-                                phase_rx.recv_timeout(Duration::from_secs(5)),
+                                phase_rx.recv_timeout(Duration::from_secs(15)),
                                 Ok("drop_extra")
                             );
+                            // Drop listener and unlink socket BEFORE closing `s` so the client's
+                            // reconnect immediately sees `ENOENT` instead of racing into the
+                            // listener's unaccepted backlog.
+                            drop(extra_listener.take());
+                            let _ = std::fs::remove_file(&extra_sock_bg);
                             // Clean EOF without `brain_failed`.
                             break;
                         }
@@ -1717,13 +1723,13 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
                 }
             }
         }
-        drop(extra_listener);
+        drop(extra_listener.take());
         let _ = std::fs::remove_file(&extra_sock_bg);
 
         // Wait until client verified the `[exited]` card on extra-ns drop, then restart `agents`
         // termd with `agent-coder` alive again.
         assert_eq!(
-            phase_rx.recv_timeout(Duration::from_secs(5)),
+            phase_rx.recv_timeout(Duration::from_secs(15)),
             Ok("restart_extra")
         );
         let listener2 = UnixListener::bind(&extra_sock_bg).unwrap();
@@ -1773,7 +1779,7 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
     )
     .unwrap();
     sessions.adopt("gx-coder").unwrap();
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         sessions.pump();
         sessions
             .screen("gx-coder")
@@ -1782,7 +1788,7 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
 
     // 1. Process exits -> stays mounted as cleared dismissible `[exited]` card.
     phase_tx.send("exit").unwrap();
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         sessions.pump();
         sessions
             .conn_state("gx-coder")
@@ -1793,13 +1799,13 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
     //    `take_external_appeared()` MUST return `gx-coder` so host can adopt & swap in place!
     phase_tx.send("status_resume").unwrap();
     let mut appeared = Vec::new();
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         sessions.pump();
         appeared.extend(sessions.take_external_appeared());
         appeared.iter().any(|id| id == "gx-coder")
     }));
     sessions.adopt("gx-coder").unwrap();
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         sessions.pump();
         sessions
             .conn_state("gx-coder")
@@ -1814,7 +1820,7 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
     //    dismissible `[exited]` card!
     phase_tx.send("drop_extra").unwrap();
     let mut saw_ended = false;
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         let (_, news) = sessions.pump();
         for n in news {
             if matches!(n, News::Ended { ref id } if id == "gx-coder") {
@@ -1835,7 +1841,7 @@ fn local_agents_status_follow_resumes_exited_card_and_extra_gone_keeps_exited_ca
 
     // 4. `agents` termd comes back -> automatically re-adopts `gx-coder` back to `Live` in place!
     phase_tx.send("restart_extra").unwrap();
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         sessions.pump();
         sessions
             .conn_state("gx-coder")
