@@ -291,6 +291,18 @@ pub(super) fn show_practice_tab(
     }
 
     summary_line(ui, practice);
+    if !practice.read_error.is_empty() {
+        draw_banner(
+            ui,
+            inner_w - 10.0,
+            &format!(
+                "Couldn't refresh the practice store; this may be out of date: {}",
+                clean_line(&practice.read_error)
+            ),
+            ERR_RED,
+            RED_BG,
+        );
+    }
     section_strip(ui, ps, practice);
     draft_banner(ui, ps, practice, inner_w);
 
@@ -1446,6 +1458,7 @@ pub(crate) mod tests {
                 ver: 6,
                 stale: true,
             }],
+            read_error: String::new(),
         }
     }
 
@@ -1816,6 +1829,18 @@ pub(crate) mod tests {
         rig.data.practice.as_mut().unwrap().items.remove(0);
         let shown = rig.frame(Vec::new());
         assert!(has(&shown, "gone from the store"), "{shown:#?}");
+    }
+
+    #[test]
+    fn practice_failed_read_shows_a_banner() {
+        let mut p = sample_practice();
+        p.read_error = "busy: 32 local requests already in flight".to_string();
+        let mut rig = Rig::new(Some(p));
+        let shown = rig.settle();
+        assert!(
+            has(&shown, "may be out of date") && has(&shown, "busy: 32 local"),
+            "{shown:#?}"
+        );
     }
 
     #[test]

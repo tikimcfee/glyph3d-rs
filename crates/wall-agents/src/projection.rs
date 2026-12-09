@@ -452,6 +452,8 @@ pub(crate) fn project_practice(view: &View) -> Option<FleetPractice> {
                     })
             })
             .collect(),
+        // The worker's, set where the snapshot is published.
+        read_error: String::new(),
     })
 }
 

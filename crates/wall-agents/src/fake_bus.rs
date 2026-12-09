@@ -74,6 +74,7 @@ struct State {
     /// Act as a bus from before `events_unsubscribe` (not offered, refused).
     no_unsubscribe: bool,
     no_practice: bool,
+    practice_read_error: Option<String>,
 }
 
 struct Inner {
@@ -324,6 +325,11 @@ impl FakeBus {
     /// How many `hello`s were answered.
     pub fn hellos(&self) -> usize {
         self.inner.lock().hellos
+    }
+
+    /// Refuse every `view` read that names `practice` with `error` (`None`: serve them again).
+    pub fn refuse_practice_reads(&self, error: Option<&str>) {
+        self.inner.lock().practice_read_error = error.map(str::to_string);
     }
 
     /// Whether `hello` offers `practice` (off: a bus from before the practice view). Takes
@@ -594,6 +600,14 @@ fn handle_request(
                 payload: payload.clone(),
             });
             let answer: Result<serde_json::Value, String> = match rpc.as_str() {
+                "view"
+                    if st.practice_read_error.is_some()
+                        && payload["only"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|s| s == "practice")) =>
+                {
+                    Err(st.practice_read_error.clone().unwrap_or_default())
+                }
                 "view" => Ok(serde_json::to_value(view_for(&st, &payload)).expect("view json")),
                 "transcript" => {
                     let key = match payload["session_id"].as_str().filter(|s| !s.is_empty()) {

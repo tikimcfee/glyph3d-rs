@@ -299,6 +299,9 @@ pub(crate) struct WorkerState {
     pub(crate) model: FleetModel,
     /// The bus's `hello` while connected.
     pub(crate) hello: Option<ControlHelloData>,
+    /// The last read of the practice slice failed, and why (cleared by the next that succeeds):
+    /// the model keeps what it showed, so the panel says it may be out of date.
+    pub(crate) practice_read_error: Option<String>,
     /// The bus's local host name, kept across outages.
     pub(crate) local_host: String,
     pub(crate) pending: HashMap<u64, Pending>,
@@ -358,6 +361,7 @@ impl WorkerState {
             wake,
             model,
             hello: None,
+            practice_read_error: None,
             local_host: String::new(),
             pending: HashMap::new(),
             deferred: VecDeque::new(),
@@ -1080,22 +1084,51 @@ impl WorkerState {
             }
         }
         let ok = result.is_ok();
+        let practice = read
+            .slices
+            .contains(&Slice::Practice)
+            .then(|| result.as_ref().err().cloned());
         let eff = self.model.full_read_done(&read, result, Utc::now());
         if !self.active_want_fleet {
             self.sync_reads_state();
             return;
         }
         self.after_full_read(&read, ok, eff, view_fresh_gen, work_want_gen);
+        if let Some(err) = practice {
+            self.note_practice_read("the fleet view", err);
+        }
     }
 
     fn host_read_done(&mut self, read: HostRead, result: Result<View, String>) {
         let ok = result.is_ok();
+        let practice = read
+            .slices
+            .contains(&Slice::Practice)
+            .then(|| result.as_ref().err().cloned());
         let eff = self.model.host_read_done(&read, result, Utc::now());
         if !self.active_want_fleet {
             self.sync_reads_state();
             return;
         }
         self.after_host_read(&read, ok, eff);
+        if let Some(err) = practice {
+            self.note_practice_read(&read.host, err);
+        }
+    }
+
+    /// Records how the latest practice read ended. A failure is logged and shown (the model
+    /// keeps the last view without a word); the next success clears it.
+    fn note_practice_read(&mut self, host: &str, err: Option<String>) {
+        if err == self.practice_read_error {
+            return;
+        }
+        if let Some(e) = &err {
+            log::warn!("practice read from {host} failed: {e}");
+        }
+        self.practice_read_error = err;
+        if self.model.has_view && self.publish_snapshot(false) {
+            (self.wake)();
+        }
     }
 
     fn item_read_done(&mut self, read: ItemRead, result: Result<ItemAnswer, String>) {

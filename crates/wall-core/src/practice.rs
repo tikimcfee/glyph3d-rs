@@ -35,6 +35,8 @@ pub struct FleetPractice {
     pub hosts: Vec<PracticeHostStatus>,
     /// Agents' practice versions (from the fleet view, not the practice slice).
     pub agents: Vec<PracticeAgentStatus>,
+    /// The latest read of the store failed (this is the last view that arrived), and why.
+    pub read_error: String,
 }
 
 impl FleetPractice {

@@ -461,6 +461,51 @@ fn a_practice_commit_with_a_warning_reads_as_words() {
     assert!(!out.contains('{'), "no raw JSON: {out:?}");
 }
 
+/// A practice read the bus refuses (the live smoke met `busy: ...`) keeps the last view, which
+/// the panel marks as possibly out of date with the reason, until a read succeeds again.
+#[test]
+fn a_failed_practice_read_is_shown_until_one_succeeds() {
+    let mut rig = practice_rig();
+    rig.open_sidebar();
+    rig.wait_fleet();
+    assert!(!rig.wall.run("wall.fleet.open practice").is_err());
+    rig.pump_until("the store view", |r| {
+        shown_head(r).as_deref() == Some("head-1")
+    });
+    let read_error = |r: &Rig| {
+        r.wall
+            .fleet_data()
+            .practice
+            .as_ref()
+            .map(|p| p.read_error.clone())
+            .unwrap_or_default()
+    };
+    assert!(read_error(&rig).is_empty());
+    rig.bus
+        .refuse_practice_reads(Some("busy: 32 local requests already in flight"));
+    rig.bus
+        .edit_view(|v| v.hosts[0].practice = Some(practice_view("head-2")));
+    let changed = || {
+        KindedEvent::Changed(ChangedEvent {
+            host: "hub".into(),
+            what: "practice".into(),
+            ..ChangedEvent::default()
+        })
+    };
+    rig.bus.push_event(changed());
+    rig.pump_until("the refusal shown", |r| read_error(r).starts_with("busy:"));
+    assert_eq!(
+        shown_head(&rig).as_deref(),
+        Some("head-1"),
+        "the last view stays"
+    );
+    rig.bus.refuse_practice_reads(None);
+    rig.bus.push_event(changed());
+    rig.pump_until("the new view, no error", |r| {
+        shown_head(r).as_deref() == Some("head-2") && read_error(r).is_empty()
+    });
+}
+
 #[test]
 fn practice_verbs_refuse_bad_lines_without_asking_the_bus() {
     let mut rig = seeded_practice_rig();

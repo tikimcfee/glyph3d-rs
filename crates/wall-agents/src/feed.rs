@@ -668,6 +668,9 @@ impl WorkerState {
             &self.loaded_slices,
             self.model.load_error.as_deref(),
         );
+        if let (Some(p), Some(e)) = (panel_data.practice.as_mut(), &self.practice_read_error) {
+            p.read_error.clone_from(e);
+        }
         if self.bus_offers(agent_wire::CAP_PRACTICE) == Some(false) {
             panel_data
                 .unavailable_tabs
