@@ -188,6 +188,15 @@ struct RemoteNsHub {
     /// Whether this connection has already had the current `window_suspended` flag applied via
     /// `Op::Suspend { all: true }` (either prepended to the first `attach_batch` or sent directly).
     conn_suspended_synced: bool,
+    /// Monotonic `RemotePool::link_seq` captured when the current dial started (B4: detects
+    /// `HostLink(up)` / `Bus(up)` arriving while a dial is in flight).
+    dial_link_seq: u64,
+    /// Monotonic `RemotePool::link_seq` captured when the currently connected hub finished dialing
+    /// (S7: detects a fresh link-up already processed before `DaemonEvent::Gone`).
+    connected_link_seq: u64,
+    /// Bounded 1-shot retry budget for transient `BatchTransportFailed` (`restart` / writer race)
+    /// while the bus & peer link remain up (B5).
+    transient_retry_budget: u8,
     pending: BTreeMap<String, PendingRemoteSub>,
     in_flight: BTreeMap<String, PendingRemoteSub>,
 }
@@ -237,9 +246,23 @@ struct RemotePool {
     bus_up: bool,
     ever_served: bool,
     stream_unavailable: Option<String>,
+    /// Monotonic local event counter bumped on every `Bus { up: true }` and `HostLink` event
+    /// (never resets when a restarted `agent bus run` resets wire `ver` back to 1).
+    link_seq: u64,
+    /// Keyed by ASCII-lowercased host name (R9: matches `rmuxai` case-folded canonical names).
     host_links: BTreeMap<String, HostLinkStatus>,
     hubs: BTreeMap<(String, String), RemoteNsHub>,
     outcomes: Arc<Mutex<VecDeque<RemoteNsOutcome>>>,
+}
+
+impl RemotePool {
+    fn host_link(&self, host: &str) -> Option<&HostLinkStatus> {
+        self.host_links.get(&host.to_ascii_lowercase())
+    }
+
+    fn host_link_up_or_unknown(&self, host: &str) -> bool {
+        self.host_link(host).is_none_or(|st| st.up)
+    }
 }
 
 struct ExtraNamespace {
@@ -489,9 +512,9 @@ impl Sessions {
         self.remote.bus_up
     }
 
-    /// Last link liveness reported by `watch_links` for `host`, if known.
+    /// Last link liveness reported by `watch_links` for `host`, if known (case-insensitive, R9).
     pub fn bus_host_link_up(&self, host: &str) -> Option<bool> {
-        self.remote.host_links.get(host).map(|st| st.up)
+        self.remote.host_link(host).map(|st| st.up)
     }
 
     /// Passively attach an extra namespace (`name` or `role=namespace`) at runtime.
@@ -978,7 +1001,7 @@ impl Sessions {
 
         // If `watch_links` already told us this host is offline, skip a futile dial.
         if !force_dial {
-            if let Some(link) = self.remote.host_links.get(&host).filter(|st| !st.up) {
+            if let Some(link) = self.remote.host_link(&host).filter(|st| !st.up) {
                 let detail = link
                     .reason
                     .clone()
@@ -1079,13 +1102,14 @@ impl Sessions {
             return;
         };
         if !force {
-            if self.remote.host_links.get(host).is_some_and(|st| !st.up) {
+            if self.remote.host_link(host).is_some_and(|st| !st.up) {
                 return;
             }
             if self.remote.stream_unavailable.is_some() && !self.remote.ever_served {
                 return;
             }
         }
+        let dial_link_seq = self.remote.link_seq;
         let key = (host.to_owned(), ns.to_owned());
         let Some(ns_hub) = self.remote.hubs.get_mut(&key) else {
             return;
@@ -1094,6 +1118,7 @@ impl Sessions {
             return;
         }
         ns_hub.dialing = true;
+        ns_hub.dial_link_seq = dial_link_seq;
         let gen = ns_hub.gen;
         let opts = (*self.options).clone();
         let outcomes = Arc::clone(&self.remote.outcomes);
@@ -1293,7 +1318,7 @@ impl Sessions {
     }
 
     fn enqueue_non_live_remote_panels_for_host(&mut self, host: &str) {
-        let to_rearm: Vec<(String, String, String, Role, Option<u64>, SessionSeed)> = self
+        let to_rearm: Vec<(String, String, String, String, Role, Option<u64>, SessionSeed)> = self
             .live
             .iter()
             .filter_map(|(wid, t)| match &t.origin {
@@ -1302,12 +1327,13 @@ impl Sessions {
                     ns,
                     terminal,
                     requested_role,
-                } if h == host
+                } if h.eq_ignore_ascii_case(host)
                     && !t.session.conn_state().is_live()
                     && !t.session.conn_state().is_ended() =>
                 {
                     Some((
                         wid.clone(),
+                        h.clone(),
                         ns.clone(),
                         terminal.clone(),
                         *requested_role,
@@ -1325,18 +1351,18 @@ impl Sessions {
             })
             .collect();
 
-        for (wid, ns, terminal, role, last_created_at, seed) in to_rearm {
+        for (wid, orig_host, ns, terminal, role, last_created_at, seed) in to_rearm {
             let ns_hub = self
                 .remote
                 .hubs
-                .entry((host.to_owned(), ns.clone()))
+                .entry((orig_host.clone(), ns.clone()))
                 .or_default();
             ns_hub
                 .pending
                 .entry(wid.clone())
                 .or_insert(PendingRemoteSub {
                     wall_id: wid,
-                    host: host.to_owned(),
+                    host: orig_host,
                     ns,
                     terminal,
                     role,
@@ -1359,15 +1385,18 @@ impl Sessions {
     ) {
         let key = (host.to_owned(), ns.to_owned());
         let recoverable_wait = match &error {
-            RemoteAttachError::HostOffline(_) => true,
+            RemoteAttachError::HostOffline(_) | RemoteAttachError::BusDown(_) => true,
             RemoteAttachError::BusStreamUnavailable(_) => self.remote.ever_served,
-            // Timeout NEVER auto-redials; manual retry or HostLink(up) redials.
+            // Timeout, NoHost, Refused, TooMany, BadRequest, Other, and exhausted
+            // TransientTransport NEVER park in dead-end Reconnecting: they land in explicit
+            // Lost(...) with manual Retry (or HostLink(up) for Timeout).
             RemoteAttachError::Timeout(_)
             | RemoteAttachError::NoHost(_)
             | RemoteAttachError::Refused(_)
             | RemoteAttachError::NoTerminal { .. }
             | RemoteAttachError::TooMany(_)
             | RemoteAttachError::BadRequest(_)
+            | RemoteAttachError::TransientTransport(_)
             | RemoteAttachError::Other(_) => false,
         };
         let keep_boot_unavailable =
@@ -1385,6 +1414,10 @@ impl Sessions {
                 let next_state = match &error {
                     RemoteAttachError::HostOffline(_) => PanelConnState::Reconnecting {
                         reason: ReconnectReason::HostOffline,
+                        host: Some(host.to_owned()),
+                    },
+                    RemoteAttachError::BusDown(_) => PanelConnState::Reconnecting {
+                        reason: ReconnectReason::BusDropped,
                         host: Some(host.to_owned()),
                     },
                     RemoteAttachError::BusStreamUnavailable(_) if self.remote.ever_served => {
@@ -1408,11 +1441,13 @@ impl Sessions {
                         host: Some(host.to_owned()),
                         detail: detail.clone(),
                     },
-                    RemoteAttachError::Refused(detail) => PanelConnState::Lost {
-                        reason: LostReason::Refused,
-                        host: Some(host.to_owned()),
-                        detail: detail.clone(),
-                    },
+                    RemoteAttachError::Refused(detail) | RemoteAttachError::TooMany(detail) => {
+                        PanelConnState::Lost {
+                            reason: LostReason::Refused,
+                            host: Some(host.to_owned()),
+                            detail: detail.clone(),
+                        }
+                    }
                     other => PanelConnState::Lost {
                         reason: LostReason::BridgeFailed,
                         host: Some(host.to_owned()),
@@ -2686,6 +2721,7 @@ impl Sessions {
                     self.remote.bus_up = true;
                     self.remote.ever_served = true;
                     self.remote.stream_unavailable = None;
+                    self.remote.link_seq = self.remote.link_seq.wrapping_add(1);
                     let hosts: BTreeSet<String> = self
                         .live
                         .values()
@@ -2699,7 +2735,7 @@ impl Sessions {
                         })
                         .collect();
                     for host in hosts {
-                        if self.remote.host_links.get(&host).is_none_or(|st| st.up) {
+                        if self.remote.host_link_up_or_unknown(&host) {
                             self.enqueue_non_live_remote_panels_for_host(&host);
                         }
                     }
@@ -2711,7 +2747,7 @@ impl Sessions {
                                 req.notified_unavailable = false;
                             }
                         }
-                        if self.remote.host_links.get(&host).is_none_or(|st| st.up) {
+                        if self.remote.host_link_up_or_unknown(&host) {
                             self.start_remote_dial(&host, &ns, false);
                         }
                     }
@@ -2721,6 +2757,9 @@ impl Sessions {
                     was_serving,
                 } => {
                     self.remote.bus_up = false;
+                    // Clear stale peer link statuses from the old bus instance so a bus restart
+                    // waits cleanly or re-arms on fresh `HostLink(up)` edges (B4).
+                    self.remote.host_links.clear();
                     if was_serving || self.remote.ever_served {
                         self.remote.ever_served = true;
                         let keys: Vec<(String, String)> =
@@ -2750,8 +2789,9 @@ impl Sessions {
                     reason,
                     ver: _,
                 } => {
+                    self.remote.link_seq = self.remote.link_seq.wrapping_add(1);
                     self.remote.host_links.insert(
-                        host.clone(),
+                        host.to_ascii_lowercase(),
                         HostLinkStatus {
                             up,
                             reason: reason.clone(),
@@ -2762,7 +2802,7 @@ impl Sessions {
                             .remote
                             .hubs
                             .keys()
-                            .filter(|(h, _)| h == &host)
+                            .filter(|(h, _)| h.eq_ignore_ascii_case(&host))
                             .cloned()
                             .collect();
                         let detail = reason
@@ -2795,7 +2835,7 @@ impl Sessions {
                             .remote
                             .hubs
                             .keys()
-                            .filter(|(h, _)| h == &host)
+                            .filter(|(h, _)| h.eq_ignore_ascii_case(&host))
                             .cloned()
                             .collect();
                         for (h, ns) in keys {
@@ -2836,6 +2876,8 @@ impl Sessions {
                         Some(ns_hub) if ns_hub.gen == gen => {
                             ns_hub.dialing = false;
                             ns_hub.conn_suspended_synced = false;
+                            ns_hub.connected_link_seq = ns_hub.dial_link_seq;
+                            ns_hub.transient_retry_budget = 1;
                             hub.set_theme(self.options.theme.clone());
                             if self.window_suspended && ns_hub.pending.is_empty() {
                                 hub.send_suspend_all(true);
@@ -2862,26 +2904,42 @@ impl Sessions {
                     error,
                 } => {
                     let key = (host.clone(), ns.clone());
-                    let matches_gen = match self.remote.hubs.get_mut(&key) {
+                    let dial_seq = match self.remote.hubs.get_mut(&key) {
                         Some(ns_hub) if ns_hub.gen == gen => {
                             ns_hub.dialing = false;
-                            true
+                            Some(ns_hub.dial_link_seq)
                         }
-                        _ => false,
+                        _ => None,
                     };
-                    if matches_gen {
-                        if matches!(error, RemoteAttachError::BusStreamUnavailable(_))
-                            && !self.remote.ever_served
-                        {
-                            self.remote.stream_unavailable = Some(error.to_string());
-                        }
-                        self.apply_remote_dial_error(
-                            &host,
-                            &ns,
+                    if let Some(dial_seq) = dial_seq {
+                        let recoverable_race = matches!(
                             error,
-                            &mut news,
-                            &mut any_screen_changed,
+                            RemoteAttachError::HostOffline(_)
+                                | RemoteAttachError::BusDown(_)
+                                | RemoteAttachError::TransientTransport(_)
                         );
+                        // B4: if a fresher `HostLink(up)` or `Bus(up)` landed while this dial was
+                        // in flight, immediately redial instead of parking in `Reconnecting`!
+                        let fresher_link_up = recoverable_race
+                            && self.remote.bus_up
+                            && self.remote.host_link_up_or_unknown(&host)
+                            && self.remote.link_seq > dial_seq;
+                        if fresher_link_up {
+                            self.start_remote_dial(&host, &ns, false);
+                        } else {
+                            if matches!(error, RemoteAttachError::BusStreamUnavailable(_))
+                                && !self.remote.ever_served
+                            {
+                                self.remote.stream_unavailable = Some(error.to_string());
+                            }
+                            self.apply_remote_dial_error(
+                                &host,
+                                &ns,
+                                error,
+                                &mut news,
+                                &mut any_screen_changed,
+                            );
+                        }
                     }
                 }
                 RemoteNsOutcome::BatchTransportFailed {
@@ -2892,10 +2950,17 @@ impl Sessions {
                     error,
                 } => {
                     let key = (host.clone(), ns.clone());
-                    let matches_gen = match self.remote.hubs.get_mut(&key) {
+                    let retry_info = match self.remote.hubs.get_mut(&key) {
                         Some(ns_hub) if ns_hub.gen == gen => {
                             ns_hub.gen = ns_hub.gen.wrapping_add(1);
                             ns_hub.subscribing = false;
+                            let dial_seq = ns_hub.dial_link_seq;
+                            let can_retry_transient =
+                                matches!(error, RemoteAttachError::TransientTransport(_))
+                                    && ns_hub.transient_retry_budget > 0;
+                            if can_retry_transient {
+                                ns_hub.transient_retry_budget -= 1;
+                            }
                             if let Some(prev) = ns_hub.hub.take() {
                                 prev.shutdown();
                             }
@@ -2904,18 +2969,32 @@ impl Sessions {
                                     ns_hub.pending.entry(req.wall_id.clone()).or_insert(req);
                                 }
                             }
-                            true
+                            Some((dial_seq, can_retry_transient))
                         }
-                        _ => false,
+                        _ => None,
                     };
-                    if matches_gen {
-                        self.apply_remote_dial_error(
-                            &host,
-                            &ns,
-                            error,
-                            &mut news,
-                            &mut any_screen_changed,
-                        );
+                    if let Some((dial_seq, can_retry_transient)) = retry_info {
+                        let link_ok =
+                            self.remote.bus_up && self.remote.host_link_up_or_unknown(&host);
+                        let fresher_link = link_ok
+                            && self.remote.link_seq > dial_seq
+                            && matches!(
+                                error,
+                                RemoteAttachError::HostOffline(_)
+                                    | RemoteAttachError::BusDown(_)
+                                    | RemoteAttachError::TransientTransport(_)
+                            );
+                        if (can_retry_transient && link_ok) || fresher_link {
+                            self.start_remote_dial(&host, &ns, false);
+                        } else {
+                            self.apply_remote_dial_error(
+                                &host,
+                                &ns,
+                                error,
+                                &mut news,
+                                &mut any_screen_changed,
+                            );
+                        }
                     }
                 }
                 RemoteNsOutcome::BatchAttached {
@@ -3165,19 +3244,41 @@ impl Sessions {
         }
 
         // 6. Poll connection-level `DaemonEvent::Gone` on every connected remote `(host, ns)` hub.
-        let mut remote_gone: Vec<(String, String, Option<String>, String)> = Vec::new();
+        // R1: match EVERY error code consistently with initial dial so no non-link failure ever
+        // parks in dead-end `Reconnecting(HostOffline)`.
+        let mut remote_gone: Vec<(String, String, Option<String>, String, u64)> = Vec::new();
         for ((host, ns), ns_hub) in &self.remote.hubs {
             if let Some(ref rhub) = ns_hub.hub {
                 for ev in rhub.poll_daemon_events() {
                     if let DaemonEvent::Gone { code, message, .. } = ev {
-                        remote_gone.push((host.clone(), ns.clone(), code, message));
+                        remote_gone.push((
+                            host.clone(),
+                            ns.clone(),
+                            code,
+                            message,
+                            ns_hub.connected_link_seq,
+                        ));
                     }
                 }
             }
         }
-        for (host, ns, gone_code, gone_msg) in remote_gone {
+        for (host, ns, gone_code, gone_msg, connected_link_seq) in remote_gone {
             log::info!("remote stream {host}/{ns} closed (code={gone_code:?}): {gone_msg}");
             let (next_state, requeue_live) = match gone_code.as_deref() {
+                Some(code::HOST_OFFLINE | code::NOT_READY) => (
+                    PanelConnState::Reconnecting {
+                        reason: ReconnectReason::HostOffline,
+                        host: Some(host.clone()),
+                    },
+                    true,
+                ),
+                Some(code::BUS_DOWN) => (
+                    PanelConnState::Reconnecting {
+                        reason: ReconnectReason::BusDropped,
+                        host: Some(host.clone()),
+                    },
+                    true,
+                ),
                 Some(code::TIMEOUT) => (
                     PanelConnState::Lost {
                         reason: LostReason::Timeout,
@@ -3186,7 +3287,15 @@ impl Sessions {
                     },
                     false,
                 ),
-                Some(code::REFUSED | code::NOT_FOUND) => (
+                Some(code::NO_HOST) => (
+                    PanelConnState::Lost {
+                        reason: LostReason::HostUnreachable,
+                        host: Some(host.clone()),
+                        detail: gone_msg,
+                    },
+                    false,
+                ),
+                Some(code::REFUSED | code::NOT_FOUND | code::TOO_MANY) => (
                     PanelConnState::Lost {
                         reason: LostReason::Refused,
                         host: Some(host.clone()),
@@ -3210,6 +3319,14 @@ impl Sessions {
                     },
                     false,
                 ),
+                Some(code::HOLDER_LOST) => (
+                    PanelConnState::Lost {
+                        reason: LostReason::HolderLost,
+                        host: Some(host.clone()),
+                        detail: gone_msg,
+                    },
+                    false,
+                ),
                 Some(code::EXITING) => (
                     PanelConnState::Ended {
                         exit: None,
@@ -3219,19 +3336,13 @@ impl Sessions {
                     },
                     false,
                 ),
-                Some(code::BUS_DOWN) => (
-                    PanelConnState::Reconnecting {
-                        reason: ReconnectReason::BusDropped,
-                        host: Some(host.clone()),
-                    },
-                    true,
-                ),
                 _ => (
-                    PanelConnState::Reconnecting {
-                        reason: ReconnectReason::HostOffline,
+                    PanelConnState::Lost {
+                        reason: LostReason::BridgeFailed,
                         host: Some(host.clone()),
+                        detail: gone_msg,
                     },
-                    true,
+                    false,
                 ),
             };
             self.teardown_remote_ns_hub(
@@ -3242,6 +3353,20 @@ impl Sessions {
                 &mut news,
                 &mut any_screen_changed,
             );
+            // S7: if a `Bus(up)` or `HostLink(up)` edge was already processed in step 4 while the
+            // dead hub was still `Some`, immediately dial now instead of waiting for a second edge
+            // that will never come!
+            if requeue_live && self.remote.bus_up && self.remote.host_link_up_or_unknown(&host) {
+                let link_already_up = self.remote.link_seq > connected_link_seq
+                    || (gone_code.as_deref() == Some(code::BUS_DOWN) && self.remote.bus_up)
+                    || (matches!(
+                        gone_code.as_deref(),
+                        Some(code::HOST_OFFLINE | code::NOT_READY)
+                    ) && self.bus_host_link_up(&host) == Some(true));
+                if link_already_up {
+                    self.start_remote_dial(&host, &ns, false);
+                }
+            }
         }
 
         // 7. Extra namespace gone handling.

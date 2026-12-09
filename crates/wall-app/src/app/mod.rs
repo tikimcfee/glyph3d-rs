@@ -296,6 +296,12 @@ pub(super) fn restored_remote_failure_state(
                 host,
             }
         }
+        term_session::RemoteAttachError::BusDown(_) => {
+            wall_core::conn::PanelConnState::Reconnecting {
+                reason: wall_core::conn::ReconnectReason::BusDropped,
+                host,
+            }
+        }
         term_session::RemoteAttachError::BusStreamUnavailable(_) => {
             wall_core::conn::PanelConnState::Lost {
                 reason: wall_core::conn::LostReason::BusStreamUnavailable,
@@ -315,6 +321,7 @@ pub(super) fn restored_remote_failure_state(
         },
         term_session::RemoteAttachError::TooMany(_)
         | term_session::RemoteAttachError::BadRequest(_)
+        | term_session::RemoteAttachError::TransientTransport(_)
         | term_session::RemoteAttachError::Other(_) => wall_core::conn::PanelConnState::Lost {
             reason: wall_core::conn::LostReason::Failed,
             host,

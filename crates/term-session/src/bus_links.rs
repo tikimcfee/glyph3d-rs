@@ -38,8 +38,13 @@ pub enum RemoteAttachError {
     /// Target host is not linked on the local bus (`code: "no_host"`).
     NoHost(String),
     /// Target host is linked but currently offline or not serving streams
-    /// (`host_offline`, `not_ready`, `bus_down`).
+    /// (`host_offline`, `not_ready`).
     HostOffline(String),
+    /// Local `rmuxai` bus router is temporarily down (`code: "bus_down"`).
+    BusDown(String),
+    /// Transient transport interruption during an active connection or batch write (`restart`,
+    /// `NotConnected`, `BrokenPipe`, `UnexpectedEof`, `ConnectionReset`).
+    TransientTransport(String),
     /// Target host refused the stream (`code: "refused"` or `"not_found"`).
     Refused(String),
     /// Remote terminal does not exist (`code: "no_terminal"`), optionally carrying exact 1.10
@@ -74,9 +79,8 @@ impl RemoteAttachError {
         match err {
             Error::BusDial(d) => match d.code.as_str() {
                 code::NO_HOST => Self::NoHost(d.message),
-                code::HOST_OFFLINE | code::NOT_READY | code::BUS_DOWN => {
-                    Self::HostOffline(d.message)
-                }
+                code::HOST_OFFLINE | code::NOT_READY => Self::HostOffline(d.message),
+                code::BUS_DOWN => Self::BusDown(d.message),
                 code::REFUSED | code::NOT_FOUND => Self::Refused(d.message),
                 code::TOO_MANY => Self::TooMany(d.message),
                 code::TIMEOUT => Self::Timeout(d.message),
@@ -89,23 +93,29 @@ impl RemoteAttachError {
                     ended: w.ended.map(|e| *e),
                 },
                 code::NO_HOST => Self::NoHost(w.message),
-                code::HOST_OFFLINE | code::NOT_READY | code::BUS_DOWN => {
-                    Self::HostOffline(w.message)
-                }
+                code::HOST_OFFLINE | code::NOT_READY => Self::HostOffline(w.message),
+                code::BUS_DOWN => Self::BusDown(w.message),
                 code::REFUSED | code::NOT_FOUND => Self::Refused(w.message),
                 code::TOO_MANY => Self::TooMany(w.message),
                 code::TIMEOUT => Self::Timeout(w.message),
                 code::BAD_REQUEST => Self::BadRequest(w.message),
                 _ => Self::Other(w.to_string()),
             },
-            Error::Io(io_err)
-                if matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                Self::BusStreamUnavailable(io_err.to_string())
-            }
+            Error::Io(io_err) => match io_err.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                    Self::BusStreamUnavailable(io_err.to_string())
+                }
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    Self::Timeout(io_err.to_string())
+                }
+                std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset => {
+                    Self::TransientTransport(io_err.to_string())
+                }
+                _ => Self::Other(io_err.to_string()),
+            },
             Error::Timeout { .. } => Self::Timeout(err.to_string()),
             Error::Disconnected {
                 code: Some(ref c),
@@ -113,14 +123,20 @@ impl RemoteAttachError {
                 ..
             } => match c.as_str() {
                 code::NO_HOST => Self::NoHost(message.clone()),
-                code::HOST_OFFLINE | code::NOT_READY | code::BUS_DOWN => {
-                    Self::HostOffline(message.clone())
-                }
+                code::HOST_OFFLINE | code::NOT_READY => Self::HostOffline(message.clone()),
+                code::BUS_DOWN => Self::BusDown(message.clone()),
                 code::REFUSED | code::NOT_FOUND => Self::Refused(message.clone()),
                 code::TOO_MANY => Self::TooMany(message.clone()),
                 code::TIMEOUT => Self::Timeout(message.clone()),
-                _ => Self::BusStreamUnavailable(message.clone()),
+                code::BAD_REQUEST | "local" => Self::BadRequest(message.clone()),
+                code::RESTART => Self::TransientTransport(message.clone()),
+                _ => Self::Other(message.clone()),
             },
+            Error::Disconnected {
+                code: None,
+                ref message,
+                ..
+            } => Self::TransientTransport(message.clone()),
             other => Self::Other(other.to_string()),
         }
     }
@@ -132,6 +148,8 @@ impl fmt::Display for RemoteAttachError {
             Self::BusStreamUnavailable(m) => write!(f, "bus stream unavailable: {m}"),
             Self::NoHost(m) => write!(f, "host not linked on bus: {m}"),
             Self::HostOffline(m) => write!(f, "host offline: {m}"),
+            Self::BusDown(m) => write!(f, "local bus down: {m}"),
+            Self::TransientTransport(m) => write!(f, "remote stream interrupted: {m}"),
             Self::Refused(m) => write!(f, "remote host refused stream: {m}"),
             Self::NoTerminal { message, .. } => write!(f, "remote terminal not found: {message}"),
             Self::TooMany(m) => write!(f, "too many remote streams: {m}"),
@@ -467,6 +485,7 @@ fn watch_links_loop(
 
     let mut ever_served = false;
     let mut reported_unavailable = false;
+    let mut immediate_redial_used = false;
 
     loop {
         if stopped.load(Ordering::SeqCst) {
@@ -474,14 +493,29 @@ fn watch_links_loop(
         }
         if let Ok(guard) = path_slot.lock() {
             if *guard != current_path {
-                if let Ok((next_w, next_wake)) = SocketWatcher::new(guard.clone(), None) {
-                    if let Ok(mut wg) = watch_wake_slot.lock() {
+                let next_path = guard.clone();
+                drop(guard);
+                match SocketWatcher::new(next_path.clone(), None) {
+                    Ok((next_w, next_wake)) => {
+                        let mut wg = watch_wake_slot
+                            .lock()
+                            .expect("bus_links wake mutex poisoned");
+                        if stopped.load(Ordering::SeqCst) {
+                            break;
+                        }
                         *wg = Some(next_wake);
+                        watcher = next_w;
                     }
-                    watcher = next_w;
-                    current_path = guard.clone();
-                    reported_unavailable = false;
+                    Err(err) => {
+                        log::warn!(
+                            "bus_links: failed to open watcher for {}: {err}",
+                            next_path.display()
+                        );
+                    }
                 }
+                current_path = next_path;
+                reported_unavailable = false;
+                immediate_redial_used = false;
             }
         }
 
@@ -517,6 +551,7 @@ fn watch_links_loop(
                                 Ok(WireWatchEvent::Bus { up }) => {
                                     conn_served = true;
                                     ever_served = true;
+                                    immediate_redial_used = false;
                                     reported_unavailable = false;
                                     push_link_event(
                                         &events,
@@ -535,6 +570,7 @@ fn watch_links_loop(
                                 }) => {
                                     conn_served = true;
                                     ever_served = true;
+                                    immediate_redial_used = false;
                                     reported_unavailable = false;
                                     let accept = seen_ver.get(&host).is_none_or(|&prev| ver > prev);
                                     if accept {
@@ -588,9 +624,16 @@ fn watch_links_loop(
                     );
                 }
                 // If the socket was already replaced (e.g. fast bus restart), redial immediately
-                // without waiting for another fs event.
+                // without waiting for another fs event. Also attempt ONE immediate redial after an
+                // EOF that followed serving while the socket inode stayed the same (covers
+                // `rmuxai` dropping a slow watcher on queue overflow without a bus restart, R8).
                 let new_sig = path_signature(&current_path);
                 if new_sig.is_some() && new_sig != sock_sig {
+                    immediate_redial_used = false;
+                    continue;
+                }
+                if new_sig.is_some() && conn_served && !immediate_redial_used {
+                    immediate_redial_used = true;
                     continue;
                 }
             }
@@ -620,6 +663,7 @@ fn watch_links_loop(
                 }
                 WatchEvent::Woken => {
                     reported_unavailable = false;
+                    immediate_redial_used = false;
                     break;
                 }
                 WatchEvent::Changed => {
@@ -627,6 +671,7 @@ fn watch_links_loop(
                         watcher.arm();
                         continue;
                     }
+                    immediate_redial_used = false;
                     break;
                 }
             }
@@ -839,6 +884,144 @@ mod tests {
         let _ = done_tx.send(());
         drop(watcher);
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_termd_error_distinguishes_bus_down_transient_and_non_link_errors() {
+        use termd_client::{BusDialError, WireError};
+
+        assert!(matches!(
+            RemoteAttachError::from_termd_error(Error::Disconnected {
+                restart: true,
+                code: Some(code::RESTART.into()),
+                message: "restarting".into(),
+            }),
+            RemoteAttachError::TransientTransport(_)
+        ));
+        assert!(matches!(
+            RemoteAttachError::from_termd_error(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "socket reconnecting"
+            ))),
+            RemoteAttachError::TransientTransport(_)
+        ));
+        assert!(matches!(
+            RemoteAttachError::from_termd_error(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "handshake timed out"
+            ))),
+            RemoteAttachError::Timeout(_)
+        ));
+        assert!(matches!(
+            RemoteAttachError::from_termd_error(Error::BusDial(BusDialError {
+                code: code::BUS_DOWN.into(),
+                message: "bus down".into(),
+            })),
+            RemoteAttachError::BusDown(_)
+        ));
+        for non_stream_code in [
+            code::BRAIN_FAILED,
+            code::NAMESPACE_RESET,
+            code::EXITING,
+            code::HOLDER_LOST,
+        ] {
+            assert!(
+                matches!(
+                    RemoteAttachError::from_termd_error(Error::Disconnected {
+                        restart: false,
+                        code: Some(non_stream_code.into()),
+                        message: "failed".into(),
+                    }),
+                    RemoteAttachError::Other(_)
+                ),
+                "{non_stream_code} must NOT be mislabelled as BusStreamUnavailable"
+            );
+        }
+        assert!(matches!(
+            RemoteAttachError::from_termd_error(Error::Wire(WireError::new(
+                code::TOO_MANY,
+                "cap reached"
+            ))),
+            RemoteAttachError::TooMany(_)
+        ));
+    }
+
+    #[test]
+    fn watcher_redials_once_immediately_after_serving_eof_with_same_inode() {
+        let dir = PathBuf::from(format!("/tmp/g3d-blw-r8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let sock_path = dir.join("stream.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (drop_first_tx, drop_first_rx) = std::sync::mpsc::channel::<()>();
+        let (hold_second_tx, hold_second_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&s1).read_line(&mut line);
+            s1.write_all(b"{\"ev\":\"bus\",\"up\":true}\n").unwrap();
+            let _ = drop_first_rx.recv_timeout(Duration::from_secs(5));
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut line2 = String::new();
+            let _ = BufReader::new(&s2).read_line(&mut line2);
+            s2.write_all(b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-a\",\"up\":true,\"ver\":1}\n").unwrap();
+            let _ = hold_second_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wc = Arc::clone(&wake_count);
+        let watcher = BusLinkWatcher::start(
+            sock_path,
+            Arc::new(move || {
+                wc.fetch_add(1, Ordering::Release);
+            }),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_first_up = false;
+        while std::time::Instant::now() < deadline && !saw_first_up {
+            for ev in watcher.poll_events() {
+                if matches!(ev, BusLinkEvent::Bus { up: true, .. }) {
+                    saw_first_up = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_first_up, "first watch_links must connect");
+
+        drop_first_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_down = false;
+        let mut saw_recovered_link = false;
+        while std::time::Instant::now() < deadline && !saw_recovered_link {
+            for ev in watcher.poll_events() {
+                match ev {
+                    BusLinkEvent::Bus { up: false, .. } => saw_down = true,
+                    BusLinkEvent::HostLink { host, up: true, .. } if host == "peer-a" => {
+                        saw_recovered_link = true;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_down, "EOF must emit Bus(up=false)");
+        assert!(
+            saw_recovered_link,
+            "R8: watcher must redial once immediately after serving EOF even with unchanged inode"
+        );
+
+        let _ = hold_second_tx.send(());
+        drop(watcher);
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

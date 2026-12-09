@@ -2152,6 +2152,10 @@ fn reader_loop(
                         if let Ok(mut ctl_guard) = shared.reader_ctl.lock() {
                             *ctl_guard = None;
                         }
+                        if shared.closed_by_client.load(Ordering::Acquire) {
+                            fail_all_pending(&shared, false, None, "client closed", true);
+                            return;
+                        }
                         fail_all_pending(
                             &shared,
                             fatal.restart,
@@ -2368,9 +2372,12 @@ fn reconnect_and_restore(
             {
                 eof_retries += 1;
                 if eof_retries >= max_eof_retries {
+                    // For `Target::BusStream`, `stream.sock` already answered `{"ok":true}` before
+                    // this EOF (the remote `g3d-termd` closed before `WELCOME`), so do NOT mislabel
+                    // it as `BUS_DOWN`: the bus itself is up and no `Bus(up)` edge will arrive.
                     return Err(DisconnectFatal {
                         restart: false,
-                        code: is_bus.then(|| code::BUS_DOWN.to_owned()),
+                        code: Some(code::HOLDER_LOST.to_owned()),
                         message: format!("daemon closed during reconnect handshake: {io_err}"),
                     });
                 }
@@ -2499,9 +2506,20 @@ fn reconnect_and_restore(
             Ok(f) => f,
             Err(err) => {
                 let _ = new_sock.shutdown(Shutdown::Both);
+                let code = match &err {
+                    Error::Io(io_err)
+                        if matches!(
+                            io_err.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        Some(code::TIMEOUT.to_owned())
+                    }
+                    _ => err.code().map(str::to_owned),
+                };
                 return Err(DisconnectFatal {
                     restart: false,
-                    code: err.code().map(str::to_owned),
+                    code,
                     message: format!("pipelined re-subscribe read failed: {err}"),
                 });
             }
@@ -2838,15 +2856,25 @@ fn route_json_event(
         ),
         WireEvent::Bell => push_event(events_tx, wake, Event::Bell { handle }),
         WireEvent::Pwd { pwd } => push_event(events_tx, wake, Event::Pwd { handle, pwd }),
-        WireEvent::Role { role, reason } => push_event(
-            events_tx,
-            wake,
-            Event::Role {
-                handle,
-                role,
-                reason,
-            },
-        ),
+        WireEvent::Role { role, reason } => {
+            {
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                if let Some(tracked) = table.by_handle.get_mut(&handle) {
+                    if !tracked.state_events {
+                        tracked.role = role;
+                    }
+                }
+            }
+            push_event(
+                events_tx,
+                wake,
+                Event::Role {
+                    handle,
+                    role,
+                    reason,
+                },
+            )
+        }
         WireEvent::Owner { owner, .. } => {
             push_event(events_tx, wake, Event::Owner { handle, owner })
         }
@@ -3822,18 +3850,19 @@ mod tests {
             drop(s1);
 
             // Connection 2: `{"ok":true}\n` immediately followed by raw WELCOME + EVENT state in
-            // the same write so exact 1-byte line reading is proven not to consume frame bytes.
+            // ONE single `write_all` BEFORE reading HELLO so any `BufReader` over-read would
+            // consume WELCOME bytes and fail the test!
             let (mut s2, _) = listener.accept().unwrap();
             let line2 = read_json_line_exact(&mut s2).unwrap();
             let req2: serde_json::Value = serde_json::from_slice(&line2).unwrap();
             assert_eq!(req2["service"], "termd/agents");
-            s2.write_all(b"{\"ok\":true}\n").unwrap();
 
-            let mut dec = FrameDecoder::default();
-            let hello = read_raw_frame(&mut s2, &mut dec).unwrap();
-            assert_eq!(hello.ty, ty::HELLO);
-            let mut reply_burst =
-                frame::encode_json(ty::WELCOME, 0, &mock_welcome("inst-remote", 3, 16 << 20));
+            let mut combined_reply = b"{\"ok\":true}\n".to_vec();
+            combined_reply.extend_from_slice(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-remote", 3, 16 << 20),
+            ));
             let state_ev = WireEvent::State(Box::new(StateEvent {
                 ver: 7,
                 generation: 3,
@@ -3855,8 +3884,12 @@ mod tests {
                 },
                 reason: Some(StateReason::Take),
             }));
-            reply_burst.extend_from_slice(&frame::encode_json(ty::EVENT, 9, &state_ev));
-            s2.write_all(&reply_burst).unwrap();
+            combined_reply.extend_from_slice(&frame::encode_json(ty::EVENT, 9, &state_ev));
+            s2.write_all(&combined_reply).unwrap();
+
+            let mut dec = FrameDecoder::default();
+            let hello = read_raw_frame(&mut s2, &mut dec).unwrap();
+            assert_eq!(hello.ty, ty::HELLO);
 
             // Expect `Op::Suspend { all: Some(true), suspended: true }`.
             let susp = read_raw_frame(&mut s2, &mut dec).unwrap();

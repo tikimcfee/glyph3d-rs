@@ -1359,7 +1359,11 @@ impl App {
                         }
                         wall.terminal_appeared(appeared);
                     }
-                } else if matches!(item.error, term_session::RemoteAttachError::HostOffline(_)) {
+                } else if matches!(
+                    item.error,
+                    term_session::RemoteAttachError::HostOffline(_)
+                        | term_session::RemoteAttachError::BusDown(_)
+                ) {
                     // Direct `terminal.attach <host>/<ns>/<terminal>` while peer host is offline:
                     // mount in `Reconnecting(HostOffline)` and keep queued on `BusLinkWatcher`.
                     let host = wall_core::conn::remote_terminal_host(&item.id).map(str::to_owned);

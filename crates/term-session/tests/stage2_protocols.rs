@@ -1797,15 +1797,16 @@ fn bus_stream_unavailable_fails_loud_and_timeout_never_auto_redials() {
         }
         got_timeout
     }));
-    // Pump repeatedly — ZERO automatic redials after `Timeout`!
-    for _ in 0..5 {
-        sessions.pump();
-    }
-    assert_eq!(
-        dial_count.load(Ordering::Acquire),
-        1,
+    // Wait across a bounded window on `wake` to prove ZERO background `term-bus-dial` threads
+    // accept a second dial after `Timeout`!
+    assert!(
+        !wake.wait_until(Duration::from_millis(80), || {
+            sessions.pump();
+            dial_count.load(Ordering::Acquire) > 1
+        }),
         "Timeout must NEVER auto-redial without manual Retry or HostLink(up)"
     );
+    assert_eq!(dial_count.load(Ordering::Acquire), 1);
 
     // Explicit `retry_terminal` dials once and succeeds!
     sessions.retry_terminal("peer-t/agents/agent-to");
@@ -2894,6 +2895,347 @@ fn single_writer_teardown_never_resurrects_live_or_ghost_text() {
             "S4: teardown worker must never paint ghost text after clear, saw: {text:?}"
         );
     }
+
+    drop(link_tx);
+    drop(sessions);
+    stop_stream.store(true, Ordering::Release);
+    let _ = stream_srv.join();
+    prim_stop.store(true, Ordering::Release);
+    let _ = prim_srv.join();
+}
+
+/// Regression test for B4 (`HostLink(up)` racing an in-flight dial + local bus restart via
+/// `watch_links` EOF & socket replacement), R1 (non-link remote `DaemonEvent::Gone` lands in
+/// explicit `Lost` instead of dead-end `Reconnecting(HostOffline)`), and R9 (case-insensitive
+/// host matching between panel id `Peer-R` and canonical `watch_links` host `peer-r`).
+#[test]
+fn b4_r1_r9_link_up_racing_in_flight_dial_bus_restart_and_case_folded_hosts() {
+    let scratch = ScratchDir::new("b4r1r9");
+    let prim_sock = scratch.socket("termd-prim.sock");
+    let stream_sock = scratch.socket("stream.sock");
+    let (prim_srv, prim_stop) = spawn_idle_primary(prim_sock.clone());
+
+    let (dial1_accepted_tx, dial1_accepted_rx) = mpsc::channel::<()>();
+    let (release_dial1_tx, release_dial1_rx) = mpsc::channel::<()>();
+    let (link_tx, link_rx) = mpsc::channel::<String>();
+    let (restart_bus_tx, restart_bus_rx) = mpsc::channel::<()>();
+    let (kill_with_too_many_tx, kill_with_too_many_rx) = mpsc::channel::<()>();
+    let dial_count = Arc::new(AtomicUsize::new(0));
+    let dial_count_bg = Arc::clone(&dial_count);
+
+    let stream_sock_bg = stream_sock.clone();
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stop_stream_bg = Arc::clone(&stop_stream);
+
+    let stream_srv = thread::spawn(move || {
+        // Generation 1 of local `stream.sock`:
+        // - Dial 1 holds until `HostLink(peer-r, up=true, ver=1)` is already delivered, THEN
+        //   replies `host_offline` (simulating the exact B4 race!).
+        // - Dial 2 (triggered automatically by B4!) succeeds and stays live until bus restart!
+        let listener1 = UnixListener::bind(&stream_sock_bg).unwrap();
+        listener1.set_nonblocking(true).unwrap();
+        let link_rx = Arc::new(Mutex::new(link_rx));
+        let release_dial1_rx = Arc::new(Mutex::new(release_dial1_rx));
+        let mut workers1 = Vec::new();
+        let (stop_gen1_tx, stop_gen1_rx) = mpsc::channel::<()>();
+        let stop_gen1_rx = Arc::new(Mutex::new(stop_gen1_rx));
+
+        while !stop_stream_bg.load(Ordering::Acquire) {
+            if restart_bus_rx.try_recv().is_ok() {
+                break;
+            }
+            match listener1.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    let Some(req) = read_json_line(&mut s) else {
+                        continue;
+                    };
+                    match req["op"].as_str().unwrap_or("") {
+                        "watch_links" => {
+                            let rx = Arc::clone(&link_rx);
+                            workers1.push(thread::spawn(move || {
+                                let _ = s.write_all(b"{\"ev\":\"bus\",\"up\":true}\n");
+                                let guard = rx.lock().unwrap();
+                                while let Ok(ev) = guard.recv() {
+                                    if ev == "__CLOSE__" || s.write_all(ev.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                        "dial" => {
+                            let n = dial_count_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                            let dial1_accepted_tx = dial1_accepted_tx.clone();
+                            let release_dial1_rx = Arc::clone(&release_dial1_rx);
+                            let stop_gen1_rx = Arc::clone(&stop_gen1_rx);
+                            workers1.push(thread::spawn(move || {
+                                if n == 1 {
+                                    let _ = dial1_accepted_tx.send(());
+                                    let _ = release_dial1_rx
+                                        .lock()
+                                        .unwrap()
+                                        .recv_timeout(Duration::from_secs(5));
+                                    let _ = s.write_all(
+                                        b"{\"ok\":false,\"code\":\"host_offline\",\"message\":\"stale pre-link dial\"}\n",
+                                    );
+                                    return;
+                                }
+                                let _ = s.write_all(b"{\"ok\":true}\n");
+                                let mut dec = FrameDecoder::default();
+                                if read_frame(&mut s, &mut dec).is_none() {
+                                    return;
+                                }
+                                send_welcome_1_10(&mut s, "rem-b4", 1, 80);
+                                let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+                                loop {
+                                    if stop_gen1_rx.lock().unwrap().try_recv().is_ok() {
+                                        break;
+                                    }
+                                    match read_frame(&mut s, &mut dec) {
+                                        Some(f) if f.ty == ty::REQUEST => {
+                                            let v: serde_json::Value =
+                                                serde_json::from_slice(&f.payload).unwrap();
+                                            let r = v["req"].as_u64().unwrap();
+                                            if v["op"] == "subscribe" {
+                                                send_reply(
+                                                    &mut s,
+                                                    r,
+                                                    serde_json::json!({
+                                                        "handle": 1, "role": "attach", "seq": 1,
+                                                        "cols": 80, "rows": 24, "generation": 1, "created_at": 100
+                                                    }),
+                                                );
+                                                send_state(
+                                                    &mut s,
+                                                    1,
+                                                    1,
+                                                    1,
+                                                    100,
+                                                    80,
+                                                    24,
+                                                    "b4",
+                                                    None,
+                                                    80,
+                                                    Role::Attach,
+                                                    false,
+                                                    None,
+                                                    false,
+                                                    None,
+                                                );
+                                                send_repaint(&mut s, 1, 80, 24, b"B4-GEN1-LIVE");
+                                            } else {
+                                                send_reply(&mut s, r, serde_json::json!({}));
+                                            }
+                                        }
+                                        Some(_) => {}
+                                        None => {
+                                            // Timed out or closed — check stop signal.
+                                            if stop_gen1_rx.lock().unwrap().try_recv().is_ok() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }));
+                        }
+                        _ => {
+                            let _ = s.write_all(b"{\"ok\":true}\n");
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stop_gen1_tx.send(());
+        drop(listener1);
+        let _ = std::fs::remove_file(&stream_sock_bg);
+        for w in workers1 {
+            let _ = w.join();
+        }
+        if stop_stream_bg.load(Ordering::Acquire) {
+            return;
+        }
+
+        // Generation 2 of local `stream.sock` (new inode after bus restart!):
+        // - Emits `bus: up` + `link: peer-r up=true ver=1` (wire ver restarted at 1!).
+        // - Dial 3 succeeds (`B4-GEN2-RECOVERED`), then responds to `kill_with_too_many_rx` by
+        //   sending `ERROR too_many` (non-link error -> must land in `Lost(Refused)`, NOT stuck
+        //   `Reconnecting(HostOffline)`!).
+        let listener2 = UnixListener::bind(&stream_sock_bg).unwrap();
+        listener2.set_nonblocking(true).unwrap();
+        let kill_rx = Arc::new(Mutex::new(kill_with_too_many_rx));
+        let mut workers2 = Vec::new();
+        while !stop_stream_bg.load(Ordering::Acquire) {
+            match listener2.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    let Some(req) = read_json_line(&mut s) else {
+                        continue;
+                    };
+                    match req["op"].as_str().unwrap_or("") {
+                        "watch_links" => {
+                            let stop_bg = Arc::clone(&stop_stream_bg);
+                            workers2.push(thread::spawn(move || {
+                                let _ = s.write_all(
+                                    b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-r\",\"up\":true,\"ver\":1}\n",
+                                );
+                                while !stop_bg.load(Ordering::Acquire) {
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                            }));
+                        }
+                        "dial" => {
+                            let n = dial_count_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                            let kill_rx = Arc::clone(&kill_rx);
+                            let stop_bg = Arc::clone(&stop_stream_bg);
+                            workers2.push(thread::spawn(move || {
+                                if n >= 4 {
+                                    // Redial during R1 test returns `too_many`!
+                                    let _ = s.write_all(
+                                        b"{\"ok\":false,\"code\":\"too_many\",\"message\":\"stream cap reached\"}\n",
+                                    );
+                                    return;
+                                }
+                                let _ = s.write_all(b"{\"ok\":true}\n");
+                                let mut dec = FrameDecoder::default();
+                                if read_frame(&mut s, &mut dec).is_none() {
+                                    return;
+                                }
+                                send_welcome_1_10(&mut s, "rem-b4", 2, 81);
+                                let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+                                while !stop_bg.load(Ordering::Acquire) {
+                                    if kill_rx.lock().unwrap().try_recv().is_ok() {
+                                        // Force a drop -> termd-client's 1 redial hits `n >= 4`
+                                        // (`code: "too_many"`), testing R1!
+                                        break;
+                                    }
+                                    if let Some(f) = read_frame(&mut s, &mut dec) {
+                                        if f.ty == ty::REQUEST {
+                                            let v: serde_json::Value =
+                                                serde_json::from_slice(&f.payload).unwrap();
+                                            let r = v["req"].as_u64().unwrap();
+                                            if v["op"] == "subscribe" {
+                                                send_reply(
+                                                    &mut s,
+                                                    r,
+                                                    serde_json::json!({
+                                                        "handle": 1, "role": "attach", "seq": 2,
+                                                        "cols": 80, "rows": 24, "generation": 2, "created_at": 100
+                                                    }),
+                                                );
+                                                send_state(
+                                                    &mut s,
+                                                    1,
+                                                    2,
+                                                    2,
+                                                    100,
+                                                    80,
+                                                    24,
+                                                    "b4",
+                                                    None,
+                                                    81,
+                                                    Role::Attach,
+                                                    false,
+                                                    None,
+                                                    false,
+                                                    None,
+                                                );
+                                                send_repaint(&mut s, 1, 80, 24, b"B4-GEN2-RECOVERED");
+                                            } else {
+                                                send_reply(&mut s, r, serde_json::json!({}));
+                                            }
+                                        }
+                                    }
+                                }
+                            }));
+                        }
+                        _ => {
+                            let _ = s.write_all(b"{\"ok\":true}\n");
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers2 {
+            let _ = w.join();
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&prim_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_stream_socket(stream_sock);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.is_bus_stream_serving()
+    }));
+
+    // Mixed-case host `Peer-R` (R9!) attaches while `watch_links` hasn't emitted `peer-r` yet:
+    // Dial 1 starts immediately and blocks on the server.
+    let wid = "Peer-R/agents/t1";
+    assert_eq!(
+        sessions.attach_remote_restored(wid).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    dial1_accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dial 1 must start");
+
+    // While dial 1 is STILL in flight, canonical lowercase `peer-r` `HostLink(up)` lands and is
+    // pumped by `Sessions` (B4 + R9!).
+    link_tx
+        .send("{\"ev\":\"link\",\"host\":\"peer-r\",\"up\":true,\"ver\":1}\n".into())
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.bus_host_link_up("Peer-R") == Some(true)
+    }));
+
+    // Now release dial 1 with `host_offline`: B4 MUST detect `link_seq > dial_link_seq` and
+    // automatically launch dial 2 -> `B4-GEN1-LIVE` instead of parking in Reconnecting!
+    release_dial1_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(wid)
+            .is_some_and(|s| screen_text(s).contains("B4-GEN1-LIVE"))
+    }));
+    assert_eq!(dial_count.load(Ordering::SeqCst), 2);
+
+    // Local bus restart via `watch_links` EOF + socket replacement (new inode):
+    link_tx.send("__CLOSE__".into()).unwrap();
+    restart_bus_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(wid)
+            .is_some_and(|s| screen_text(s).contains("B4-GEN2-RECOVERED"))
+    }));
+
+    // R1: non-link remote `DaemonEvent::Gone` (`code: "too_many"`) MUST transition to explicit
+    // `Lost(Refused)` instead of dead-end `Reconnecting(HostOffline)`!
+    kill_with_too_many_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(wid),
+            Some(PanelConnState::Lost {
+                reason: term_session::LostReason::Refused,
+                ..
+            })
+        )
+    }));
 
     drop(link_tx);
     drop(sessions);
