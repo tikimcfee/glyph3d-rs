@@ -2134,9 +2134,17 @@ fn part2_extra_namespaces_lossy_flow_detach_on_kill_and_isolation() {
 
     // Verify on the daemon status document that extra-namespace subscriptions use
     // `role: "attach"` AND `flow: "lossy"` (never stealing PTY size or blocking an agent's PTY!).
+    // No wait needed: termd publishes a terminal's subscriber stats before it sends the
+    // subscribe reply (protocol 1.10, `owner.rs` `*_published`), and `adopt` above returned
+    // on that reply, so this status read already lists `Sessions`' subscription. A missing
+    // subscriber here is a termd ordering regression, not a slow daemon.
     let ag_status = agents_hub.status().expect("agents status");
     let sub_json = &ag_status["terminals"][0]["subscribers"][0];
-    assert_eq!(sub_json["role"].as_str(), Some("attach"));
+    assert_eq!(
+        sub_json["role"].as_str(),
+        Some("attach"),
+        "adopted extra-namespace terminal must list Sessions' attach subscription: {ag_status}"
+    );
     assert_eq!(
         sub_json["flow"].as_str(),
         Some("lossy"),
