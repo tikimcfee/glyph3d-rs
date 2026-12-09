@@ -147,7 +147,7 @@ pub struct PaletteTerminal {
 pub struct PaletteGroup {
     pub id: String,
     pub name: String,
-    /// True when the group has a custom name rather than default `"group N"`.
+    /// True when the group has a custom name rather than one named for its members.
     pub named: bool,
     pub layout: GroupLayout,
     pub columns: usize,
@@ -886,8 +886,8 @@ impl Palette {
                 };
                 exists.then(|| {
                     let fallback = match kind {
-                        RenameKind::Group => "\"group N\"",
-                        RenameKind::Terminal => "the shell's title",
+                        RenameKind::Group => "its first terminal's name",
+                        RenameKind::Terminal => "its agent's name or its program's title",
                     };
                     format!("rename {id} — empty uses {fallback}")
                 })

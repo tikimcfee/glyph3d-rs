@@ -1661,7 +1661,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.rename",
         "<id> [name…]",
-        "Name a terminal; empty gives back its shell's title",
+        "Name a terminal; empty gives back its agent's name or its program's title",
         |args, wall| {
             let first_slice = &args[..args.len().min(1)];
             let ids = terminal_ids(wall, first_slice, 1)?;
@@ -2134,7 +2134,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.group.rename",
         "<gid> [name…]",
-        "Name a group; empty gives back \"group N\"",
+        "Name a group; empty names it for its members again",
         |args, wall| {
             let gid = args.first().map_or("undefined", String::as_str);
             let name = args.get(1..).unwrap_or(&[]).join(" ");

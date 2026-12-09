@@ -1267,22 +1267,16 @@ impl WallModel {
             .is_some_and(|entry| entry.mouse_reporting)
     }
 
-    /// Display name of terminal `id`: custom store name, else attached agent target,
-    /// else shortened shell title, else `id` (`TerminalWall.nameOf`).
+    /// Display name of terminal `id` ([`crate::names::terminal_name`]'s order).
     pub fn name_of(&self, id: &str) -> String {
-        if let Some(custom) = self.store.name(id) {
-            return custom.to_owned();
-        }
-        if let Some(attached) = self.store.attached(id) {
-            return attached.to_owned();
-        }
-        if let Some(entry) = self.terminals.get(id) {
-            let shortened = short_title(&entry.shell_title);
-            if !shortened.is_empty() {
-                return shortened.to_owned();
-            }
-        }
-        id.to_owned()
+        crate::names::terminal_name(
+            id,
+            self.store.name(id),
+            self.store.attached(id),
+            self.terminals
+                .get(id)
+                .map(|entry| entry.shell_title.as_str()),
+        )
     }
 
     /// Set or clear (when empty/whitespace) a custom name for terminal `id`.

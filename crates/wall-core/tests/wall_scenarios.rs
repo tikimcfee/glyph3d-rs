@@ -2989,7 +2989,14 @@ fn state_survives_restart_through_store() {
         h2.wall.groups().group(&gid).map(|g| g.layout),
         Some(GroupLayout::Split)
     );
-    assert_eq!(h2.wall.groups().name_of(&gid).ok().as_deref(), Some("work"));
+    assert_eq!(
+        h2.wall
+            .groups()
+            .name_of(&gid, &|id| h2.wall.name_of(id))
+            .ok()
+            .as_deref(),
+        Some("work")
+    );
     assert_eq!(
         frame.fullscreen_backdrop.as_ref().map(|b| b.mode),
         Some(FullscreenMode::Group),
@@ -11951,7 +11958,13 @@ fn groups_tile_cycle_focus_across_groups_and_spawn_at_snaps_window_corner() {
     h.run_ok(&format!("wall.group.rename {gid} backend"));
     h.run_ok(&format!("wall.group.columns {gid} 2"));
     h.run_ok(&format!("wall.group.gap {gid} 2"));
-    assert_eq!(h.wall.groups().name_of(&gid).unwrap(), "backend");
+    assert_eq!(
+        h.wall
+            .groups()
+            .name_of(&gid, &|id| h.wall.name_of(id))
+            .unwrap(),
+        "backend"
+    );
 
     // Snapshot reflects group from `Groups`.
     let snap = h.wall.snapshot();

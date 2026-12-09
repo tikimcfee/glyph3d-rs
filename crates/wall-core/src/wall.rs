@@ -1270,7 +1270,9 @@ impl FullscreenHost for FullscreenBridge<'_> {
     }
 
     fn group_name(&self, gid: &str) -> String {
-        self.groups.name_of(gid).unwrap_or_else(|_| gid.to_owned())
+        self.groups
+            .name_of(gid, &|id| self.model.name_of(id))
+            .unwrap_or_else(|_| gid.to_owned())
     }
 
     fn notify(&mut self, text: String) {
@@ -1402,7 +1404,9 @@ impl FullscreenHost for ReadFullscreenView<'_> {
     }
 
     fn group_name(&self, gid: &str) -> String {
-        self.groups.name_of(gid).unwrap_or_else(|_| gid.to_owned())
+        self.groups
+            .name_of(gid, &|id| self.model.name_of(id))
+            .unwrap_or_else(|_| gid.to_owned())
     }
 
     fn notify(&mut self, _text: String) {}
@@ -2185,19 +2189,7 @@ impl WallCore {
             .store()
             .attached(id)
             .map(str::to_owned)
-            .or_else(|| {
-                id.strip_prefix("gx-")
-                    .or_else(|| id.strip_prefix("agents/agent-"))
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .or_else(|| match crate::conn::parse_remote_id(id)? {
-                crate::conn::RemoteId::Agent { name, host } => Some(format!("{name}@{host}")),
-                crate::conn::RemoteId::Terminal { host, ns, terminal } => (ns == "agents")
-                    .then(|| terminal.strip_prefix("agent-").filter(|s| !s.is_empty()))
-                    .flatten()
-                    .map(|agent_name| format!("{agent_name}@{host}")),
-            });
+            .or_else(|| names::agent_of_terminal_id(id));
         let agent_status = attached_agent
             .as_deref()
             .and_then(|target| self.find_bus_agent_fast(target))
@@ -4079,7 +4071,10 @@ impl WallCore {
             else {
                 continue;
             };
-            let name = self.groups.name_of(&gid).unwrap_or_else(|_| gid.clone());
+            let name = self
+                .groups
+                .name_of(&gid, &|id| self.model.name_of(id))
+                .unwrap_or_else(|_| gid.clone());
             // A team whose lead the fleet no longer lists keeps its group.
             let name = match group.team.as_deref() {
                 Some(lead) if self.bus.is_some() && self.find_bus_agent_fast(lead).is_none() => {
@@ -5407,7 +5402,10 @@ impl WallApi for WallCore {
                 let g = self.groups.group(&gid)?;
                 Some(GroupSummary {
                     id: gid.clone(),
-                    name: self.groups.name_of(&gid).unwrap_or_else(|_| gid.clone()),
+                    name: self
+                        .groups
+                        .name_of(&gid, &|id| self.model.name_of(id))
+                        .unwrap_or_else(|_| gid.clone()),
                     layout: g.layout.as_str().to_owned(),
                     columns: g.columns,
                     gap: g.gap,
@@ -5639,7 +5637,10 @@ impl WallApi for WallCore {
         let g = self.groups.get(gid).map_err(|e| e.to_string())?;
         Ok(GroupSummary {
             id: gid.to_owned(),
-            name: self.groups.name_of(gid).map_err(|e| e.to_string())?,
+            name: self
+                .groups
+                .name_of(gid, &|id| self.model.name_of(id))
+                .map_err(|e| e.to_string())?,
             layout: g.layout.as_str().to_owned(),
             columns: g.columns,
             gap: g.gap,
@@ -5651,7 +5652,9 @@ impl WallApi for WallCore {
     }
 
     fn group_name(&self, gid: &str) -> Result<String, String> {
-        self.groups.name_of(gid).map_err(|e| e.to_string())
+        self.groups
+            .name_of(gid, &|id| self.model.name_of(id))
+            .map_err(|e| e.to_string())
     }
 
     fn group_create(&mut self, ids: &[String]) -> Result<String, String> {
@@ -9955,7 +9958,10 @@ impl Wall {
             .into_iter()
             .filter_map(|gid| {
                 let g = core.groups.group(&gid)?;
-                let name = core.groups.name_of(&gid).ok()?;
+                let name = core
+                    .groups
+                    .name_of(&gid, &|id| core.model.name_of(id))
+                    .ok()?;
                 Some(GroupSnapshot {
                     id: gid,
                     name,

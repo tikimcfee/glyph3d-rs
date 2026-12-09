@@ -548,14 +548,33 @@ impl Groups {
         None
     }
 
-    /// Display name of group `gid`: its custom name when non-empty, else `"group N"`.
-    pub fn name_of(&self, gid: &str) -> Result<String, GroupError> {
+    /// Display name of group `gid`: its custom name when non-empty, else named
+    /// for its first terminal and how many others it holds, nested groups
+    /// included (`"planner +3"`, or `"planner"` alone; 2026-12-08), with
+    /// `terminal_name` naming a terminal; a group holding only nested groups is
+    /// named for the first of them, and an empty one is `"group N"`. A team's
+    /// group carries its lead's name as its custom name.
+    pub fn name_of(
+        &self,
+        gid: &str,
+        terminal_name: &dyn Fn(&str) -> String,
+    ) -> Result<String, GroupError> {
         let group = self.get(gid)?;
-        if group.name.is_empty() {
-            Ok(format!("group {}", group_numeral(gid)))
-        } else {
-            Ok(group.name.clone())
+        if !group.name.is_empty() {
+            return Ok(group.name.clone());
         }
+        let children = self.children(gid);
+        let held = group.members.len() + children.len();
+        let first = match (group.members.first(), children.first()) {
+            (Some(id), _) => terminal_name(id),
+            // Bounded: `from_map` and `nest` keep chains acyclic.
+            (None, Some(child)) => self.name_of(child, terminal_name)?,
+            (None, None) => return Ok(format!("group {}", group_numeral(gid))),
+        };
+        Ok(match held {
+            0 | 1 => first,
+            n => format!("{first} +{}", n - 1),
+        })
     }
 
     /// Whether terminal `id`'s spot is owned by a tiled group.
@@ -1810,7 +1829,8 @@ impl Groups {
         self.commit(wall, gid, next, &[])
     }
 
-    /// Rename group `gid` (an empty/whitespace name restores its default `"group N"` label).
+    /// Rename group `gid` (an empty/whitespace name goes back to one named for its
+    /// members: [`Self::name_of`]).
     pub fn rename<W: WallHost>(
         &mut self,
         wall: &mut W,
@@ -3402,7 +3422,7 @@ mod tests {
             wall.remembered.get("d").copied(),
             Some(wall.terminals["d"].position)
         );
-        assert_eq!(groups.name_of(&gid).unwrap(), "group 1");
+        assert_eq!(groups.name_of(&gid, &upper).unwrap(), "A +3");
         assert!(groups.tiles("a"));
     }
 
@@ -4370,6 +4390,26 @@ mod tests {
     // ── nesting (2026-12-03) ─────────────────────────────────────────────────
 
     /// g-1 tiles a and b, g-2 tiles c and d, each two across.
+    /// Names terminals in tests: `a` is `A`.
+    fn upper(id: &str) -> String {
+        id.to_uppercase()
+    }
+
+    /// An unnamed group is named for its first terminal and how many others it
+    /// holds, nested groups included (2026-12-08); a person's name comes first.
+    #[test]
+    fn an_unnamed_group_is_named_for_its_first_terminal_and_the_count_of_the_rest() {
+        let (mut wall, mut groups) = two_tiles();
+        assert_eq!(groups.name_of("g-1", &upper).unwrap(), "A +1");
+        groups.nest(&mut wall, "g-2", "g-1").unwrap();
+        assert_eq!(groups.name_of("g-1", &upper).unwrap(), "A +2");
+        assert_eq!(groups.name_of("g-2", &upper).unwrap(), "C +1");
+        groups.rename(&mut wall, "g-1", "plans").unwrap();
+        assert_eq!(groups.name_of("g-1", &upper).unwrap(), "plans");
+        groups.rename(&mut wall, "g-1", " ").unwrap();
+        assert_eq!(groups.name_of("g-1", &upper).unwrap(), "A +2");
+    }
+
     fn two_tiles() -> (FakeSplitWall, Groups) {
         let (mut wall, mut groups) = FakeSplitWall::new(&[
             ("a", 80, 24, 0.0, 0.0),

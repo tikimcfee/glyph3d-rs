@@ -102,9 +102,33 @@ fn strip_user_host_prefix(title: &str) -> Option<&str> {
     Some(&after_at[colon_pos + 1..])
 }
 
-/// Resolve a terminal's display name (`TerminalWall.nameOf`):
-/// custom store name, else attached agent target, else shortened shell title,
-/// else the terminal's `id`.
+/// The agent whose terminal `id` is, as the fleet addresses it: `NAME` for a
+/// local agent's terminal (`gx-NAME`, `agents/agent-NAME`), `NAME@HOST` for a
+/// remote one (`HOST/agents/agent-NAME`, or the shorthand `NAME@HOST`); `None`
+/// for a terminal that is no agent's.
+pub fn agent_of_terminal_id(id: &str) -> Option<String> {
+    if let Some(name) = id
+        .strip_prefix("gx-")
+        .or_else(|| id.strip_prefix("agents/agent-"))
+    {
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    match crate::conn::parse_remote_id(id)? {
+        crate::conn::RemoteId::Agent { name, host } => Some(format!("{name}@{host}")),
+        crate::conn::RemoteId::Terminal { host, ns, terminal } => (ns == "agents")
+            .then(|| terminal.strip_prefix("agent-").filter(|s| !s.is_empty()))
+            .flatten()
+            .map(|name| format!("{name}@{host}")),
+    }
+}
+
+/// Resolve a terminal's display name (`TerminalWall.nameOf`): custom store
+/// name, else attached agent target, else the name of the agent whose terminal
+/// it is ([`agent_of_terminal_id`], without `@HOST`: the sidebar files a
+/// terminal under its host), else shortened shell title, else the terminal's
+/// `id`. An agent's own name comes before its program's title because programs
+/// title their terminal with whatever they like (a working directory, a launch
+/// command).
 pub fn terminal_name(
     id: &str,
     custom_name: Option<&str>,
@@ -116,6 +140,12 @@ pub fn terminal_name(
     }
     if let Some(target) = attached.filter(|s| !s.is_empty()) {
         return target.to_string();
+    }
+    if let Some(agent) = agent_of_terminal_id(id) {
+        let name = agent
+            .split_once('@')
+            .map_or(agent.as_str(), |(name, _)| name);
+        return name.to_string();
     }
     if let Some(raw_title) = window_title {
         let shortened = short_title(raw_title);
@@ -760,6 +790,55 @@ mod tests {
         assert_eq!(terminal_name("term-1", None, None, Some("")), "term-1");
         assert_eq!(bar_title("helper", Some("waiting")), "helper · waiting");
         assert_eq!(bar_title("term-1", None), "term-1");
+    }
+
+    /// An agent's terminal is named for its agent, whatever title its program
+    /// sets (agy titles it with its working directory or launch command): the id
+    /// says which agent it is (2026-12-08).
+    #[test]
+    fn an_agents_terminal_is_named_for_its_agent_not_its_programs_title() {
+        assert_eq!(
+            terminal_name("gx-lead-agy", None, None, Some("~/dev")),
+            "lead-agy"
+        );
+        assert_eq!(
+            terminal_name(
+                "far-host/agents/agent-helper-root",
+                None,
+                None,
+                Some("sh agent run")
+            ),
+            "helper-root"
+        );
+        assert_eq!(
+            terminal_name("agents/agent-phone", None, None, Some("~")),
+            "phone"
+        );
+        assert_eq!(agent_of_terminal_id("gx-planner"), Some("planner".into()));
+        assert_eq!(
+            agent_of_terminal_id("far-host/agents/agent-far-lead"),
+            Some("far-lead@far-host".into())
+        );
+        // A person's rename and an attached agent still come first.
+        assert_eq!(
+            terminal_name("gx-planner", Some("plans"), None, Some("~")),
+            "plans"
+        );
+        assert_eq!(
+            terminal_name("gx-planner", None, Some("other@far"), Some("~")),
+            "other@far"
+        );
+        // A terminal that is no agent's keeps its program's title.
+        assert_eq!(
+            terminal_name("t3", None, None, Some("~/src/tools")),
+            "~/src/tools"
+        );
+        assert_eq!(
+            terminal_name("far-host/default/t1", None, None, Some("htop")),
+            "htop"
+        );
+        assert_eq!(agent_of_terminal_id("gx-"), None);
+        assert_eq!(agent_of_terminal_id("far-host/default/t1"), None);
     }
 
     #[test]
