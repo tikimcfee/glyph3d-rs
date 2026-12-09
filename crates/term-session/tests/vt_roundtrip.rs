@@ -411,32 +411,42 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
             })
             .expect("spawn fixture terminal");
 
-        // Wait for `stty raw -echo` to complete and initial empty repaint to arrive.
+        // Wait for `stty raw -echo` to complete and initial empty repaint to be published.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut seen = 0u64;
-        while (!ready_file.exists() || live_session.stats().publishes == 0)
-            && Instant::now() < deadline
+        while (!ready_file.exists() || {
+            let st = live_session.stats();
+            st.publishes == 0 || st.published_bytes < st.bytes_parsed
+        }) && Instant::now() < deadline
         {
             wake_sig.wait_step(&mut seen, Duration::from_millis(10));
             live_session.pump();
         }
+        live_session.pump();
         assert!(ready_file.exists(), "{stem}: shell did not become ready");
 
-        let baseline_bytes = live_session.stats().bytes_parsed;
+        let baseline_bytes = live_session.stats().published_bytes;
+        let target_bytes = baseline_bytes + bytes.len() as u64;
         live_session.input(b"g").expect("send trigger byte");
 
-        // Wait until `cat` finishes AND `live_session` has parsed all fixture bytes and settled.
+        // Wait event-driven until `cat` finishes AND `live_session` has published a `Screen`
+        // snapshot covering all fixture bytes (never exit on `bytes_parsed` before publish).
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (!done_file.exists()
-            || live_session.stats().bytes_parsed < baseline_bytes + bytes.len() as u64)
+        while (!done_file.exists() || live_session.stats().published_bytes < target_bytes)
             && Instant::now() < deadline
         {
             wake_sig.wait_step(&mut seen, Duration::from_millis(10));
             live_session.pump();
         }
-        // Wait > 16 ms coalescing window so any trailing batch on `live_session` publishes.
-        std::thread::sleep(Duration::from_millis(25));
         live_session.pump();
+        assert!(
+            done_file.exists() && live_session.stats().published_bytes >= target_bytes,
+            "{stem}: live session did not publish all {} fixture bytes (done={}, published={}, target={})",
+            bytes.len(),
+            done_file.exists(),
+            live_session.stats().published_bytes,
+            target_bytes
+        );
 
         let live_diffs = diff_screens(&direct_screen, live_session.screen());
         if live_diffs.is_empty() {
@@ -450,16 +460,24 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
         let mut late_session = late_hub
             .attach_with_role(&term_id, Role::Watch, None, 0)
             .expect("attach late watch subscriber");
+        let expect_title = !direct_screen.title.is_empty();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while late_session.stats().publishes == 0 && Instant::now() < deadline {
-            wake_sig.wait_step(&mut seen, Duration::from_millis(10));
+        while {
             late_session.pump();
+            let st = late_session.stats();
+            st.publishes == 0
+                || st.published_bytes == 0
+                || st.published_bytes < st.bytes_parsed
+                || (expect_title && late_session.screen().title != direct_screen.title)
+        } && Instant::now() < deadline
+        {
+            wake_sig.wait_step(&mut seen, Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(20));
         late_session.pump();
         assert!(
-            late_session.stats().publishes > 0,
-            "{stem}: late subscriber never published its initial repaint"
+            late_session.stats().publishes > 0 && late_session.stats().published_bytes > 0,
+            "{stem}: late subscriber never published its initial repaint (stats={:?})",
+            late_session.stats()
         );
 
         let repaint_diffs = diff_screens(&direct_screen, late_session.screen());

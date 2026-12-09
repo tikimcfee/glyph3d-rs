@@ -105,6 +105,9 @@ pub struct TakeRefusal {
 pub struct SessionStats {
     /// Total raw `OUTPUT` + `REPAINT` VT payload bytes fed into this session's emulator.
     pub bytes_parsed: u64,
+    /// Total raw `OUTPUT` + `REPAINT` VT payload bytes already reflected in the latest published
+    /// [`Screen`] snapshot (lags [`Self::bytes_parsed`] while output is held by the coalescer).
+    pub published_bytes: u64,
     /// Total coalesced snapshots published from the session thread to the window slot.
     pub publishes: u64,
     /// Total `resize` RPCs actually sent over the wire for this session.
@@ -294,6 +297,7 @@ pub(crate) struct SessionShared {
     published: Mutex<PublishedSlot>,
     has_news: AtomicBool,
     bytes_parsed: AtomicU64,
+    published_bytes: AtomicU64,
     publishes: AtomicU64,
     resizes_sent: AtomicU64,
     repaints_sent: AtomicU64,
@@ -614,6 +618,7 @@ impl TerminalSession {
             }),
             has_news: AtomicBool::new(false),
             bytes_parsed: AtomicU64::new(0),
+            published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
@@ -1023,6 +1028,7 @@ impl TerminalSession {
     pub fn stats(&self) -> SessionStats {
         SessionStats {
             bytes_parsed: self.shared.bytes_parsed.load(Ordering::Relaxed),
+            published_bytes: self.shared.published_bytes.load(Ordering::Acquire),
             publishes: self.shared.publishes.load(Ordering::Relaxed),
             resizes_sent: self.shared.resizes_sent.load(Ordering::Relaxed),
             repaints_sent: self.shared.repaints_sent.load(Ordering::Relaxed),
@@ -2657,6 +2663,7 @@ fn publish_snapshot(
     wake: &(dyn Fn() + Send + Sync),
 ) {
     fill_scratch.has_fill = false;
+    let parsed_snapshot = shared.bytes_parsed.load(Ordering::Relaxed);
     let publish_screen = visible || screen_cleared;
     let (mut screen_changed, cursor_color) = if !publish_screen {
         (false, None)
@@ -2857,7 +2864,18 @@ fn publish_snapshot(
     if screen_changed || copied || metadata_updated || fill_scratch.has_fill {
         shared.publishes.fetch_add(1, Ordering::Relaxed);
         shared.has_news.store(true, Ordering::Release);
+        if publish_screen {
+            shared
+                .published_bytes
+                .store(parsed_snapshot, Ordering::Release);
+        }
         wake();
+    } else if publish_screen {
+        // Screen was unchanged for these bytes (e.g. no-op control sequences): still advance
+        // `published_bytes` so waiters know the coalescer has processed and checked them.
+        shared
+            .published_bytes
+            .store(parsed_snapshot, Ordering::Release);
     }
 }
 
@@ -3616,6 +3634,7 @@ mod tests {
             }),
             has_news: AtomicBool::new(false),
             bytes_parsed: AtomicU64::new(0),
+            published_bytes: AtomicU64::new(0),
             publishes: AtomicU64::new(0),
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
@@ -4145,5 +4164,108 @@ mod tests {
         assert_eq!(slot.meta.role_reason.as_deref(), Some("upgrade"));
         assert!(slot.meta.meta_gen > gen_before);
         assert!(woke.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn publish_snapshot_advances_published_bytes_after_screen_publish() {
+        let theme = Theme::default();
+        let vt = Arc::new(Mutex::new(Vt::new(80, 24, &theme)));
+        let mut screen = Screen::new(80, 24);
+        let shared = dummy_shared();
+        let mut fill_scratch = PendingFillDelta::default();
+        let mut osc_title = String::new();
+        let mut prev_vt_title = String::new();
+        let mut view_offset_zeroed = false;
+        let mut bell_delta = 0u64;
+        let mut vt_errors_since_publish = 0u64;
+        let mut role_override = None;
+        let mut owner_override = None;
+        let mut writer_override = None;
+        let mut clear_cached_lease = false;
+        let mut lease_check_gen = None;
+        let mut cleared_for_delta = false;
+        let mut meta_dirty = false;
+        let live = PanelConnState::Live {
+            instance: "inst".into(),
+            generation: 1,
+        };
+
+        // Feeding bytes into `Vt` and advancing `bytes_parsed` must NOT advance `published_bytes`
+        // while the coalescer has not published yet (or while the panel is hidden).
+        vt.lock().unwrap().feed(b"hello");
+        shared.bytes_parsed.fetch_add(5, Ordering::Relaxed);
+        assert_eq!(shared.published_bytes.load(Ordering::Acquire), 0);
+
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            false,
+            &mut view_offset_zeroed,
+            &mut bell_delta,
+            &mut vt_errors_since_publish,
+            &mut role_override,
+            &mut owner_override,
+            &mut writer_override,
+            &mut clear_cached_lease,
+            &mut lease_check_gen,
+            &live,
+            false, // hidden: screen not published
+            false,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &|| {},
+        );
+        assert_eq!(
+            shared.published_bytes.load(Ordering::Acquire),
+            0,
+            "hidden publish must not advance published_bytes before the screen is published"
+        );
+
+        // Once published visibly, `published_bytes` catches up with `has_news` and the updated
+        // screen already visible in the published slot.
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        publish_snapshot(
+            &vt,
+            &mut screen,
+            &mut fill_scratch,
+            &shared,
+            &mut osc_title,
+            &mut prev_vt_title,
+            &None,
+            false,
+            false,
+            &mut view_offset_zeroed,
+            &mut bell_delta,
+            &mut vt_errors_since_publish,
+            &mut role_override,
+            &mut owner_override,
+            &mut writer_override,
+            &mut clear_cached_lease,
+            &mut lease_check_gen,
+            &live,
+            true,
+            false,
+            &mut cleared_for_delta,
+            &None,
+            false,
+            &None,
+            &mut meta_dirty,
+            &move || woke_cb.store(true, Ordering::Release),
+        );
+        assert_eq!(shared.published_bytes.load(Ordering::Acquire), 5);
+        assert!(shared.has_news.load(Ordering::Acquire));
+        assert!(woke.load(Ordering::Acquire));
+        let slot = shared.published.lock().unwrap();
+        assert_eq!(slot.screen.row(0)[0].content, u32::from('h'));
     }
 }

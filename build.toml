@@ -126,7 +126,9 @@
 # recreate, dangling symlinks, symlinked dir retarget, relative/symlink dedup,
 # IN_MOVE_SELF wd cleanup, IN_Q_OVERFLOW reset, ancestor filtering, and fixed-point arm)
 # + zero-idle-wakeup `ShaderWatcher` test in `wall-render`.
-test_floor = 1761
+# 1761 -> 1762 (2026-12-08): `SessionStats::published_bytes` publish-ordering test in
+# `term-session::session` (friction #123).
+test_floor = 1762
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
