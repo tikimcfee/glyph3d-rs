@@ -2992,7 +2992,7 @@ fn state_survives_restart_through_store() {
     assert_eq!(
         h2.wall
             .groups()
-            .name_of(&gid, &|id| h2.wall.name_of(id))
+            .name_of(&gid, &|id| Some(h2.wall.name_of(id)))
             .ok()
             .as_deref(),
         Some("work")
@@ -11961,7 +11961,7 @@ fn groups_tile_cycle_focus_across_groups_and_spawn_at_snaps_window_corner() {
     assert_eq!(
         h.wall
             .groups()
-            .name_of(&gid, &|id| h.wall.name_of(id))
+            .name_of(&gid, &|id| Some(h.wall.name_of(id)))
             .unwrap(),
         "backend"
     );

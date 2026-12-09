@@ -83,26 +83,10 @@ fn canonical_agent_target(name: &str, host: &str) -> String {
 }
 
 fn agent_identity_of_panel(panel_id: &str, local_host: &str) -> Option<(String, String)> {
-    if let Some(name) = panel_id
-        .strip_prefix("gx-")
-        .or_else(|| panel_id.strip_prefix("agents/agent-"))
-        .filter(|s| !s.is_empty())
-    {
-        if !local_host.is_empty() {
-            return Some((name.to_owned(), local_host.to_owned()));
-        }
-        return None;
-    }
-    match wall_core::conn::parse_remote_id(panel_id)? {
-        wall_core::conn::RemoteId::Agent { name, host } => Some((name.to_owned(), host.to_owned())),
-        wall_core::conn::RemoteId::Terminal { host, ns, terminal } => {
-            if ns == "agents" {
-                if let Some(name) = terminal.strip_prefix("agent-").filter(|s| !s.is_empty()) {
-                    return Some((name.to_owned(), host.to_owned()));
-                }
-            }
-            None
-        }
+    let agent = wall_core::names::agent_of_terminal_id(panel_id)?;
+    match agent.split_once('@') {
+        Some((name, host)) => Some((name.to_owned(), host.to_owned())),
+        None => (!local_host.is_empty()).then(|| (agent, local_host.to_owned())),
     }
 }
 

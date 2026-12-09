@@ -549,32 +549,60 @@ impl Groups {
     }
 
     /// Display name of group `gid`: its custom name when non-empty, else named
-    /// for its first terminal and how many others it holds, nested groups
-    /// included (`"planner +3"`, or `"planner"` alone; 2026-12-08), with
-    /// `terminal_name` naming a terminal; a group holding only nested groups is
-    /// named for the first of them, and an empty one is `"group N"`. A team's
-    /// group carries its lead's name as its custom name.
+    /// for its first shown terminal and how many other cells are shown in it,
+    /// nested groups included (`"planner +3"`, or `"planner"` alone; 2026-12-08);
+    /// `shown_name` names a terminal, `None` when it is gone or hidden. A group
+    /// whose terminals are all out of sight is named for its first nested group
+    /// that has a name to give (`lead_name`, counted once), and one with
+    /// nothing shown is `"group N"`. A team's group carries its lead's name as
+    /// its custom name.
     pub fn name_of(
         &self,
         gid: &str,
-        terminal_name: &dyn Fn(&str) -> String,
+        shown_name: &dyn Fn(&str) -> Option<String>,
     ) -> Result<String, GroupError> {
         let group = self.get(gid)?;
         if !group.name.is_empty() {
             return Ok(group.name.clone());
         }
-        let children = self.children(gid);
-        let held = group.members.len() + children.len();
-        let first = match (group.members.first(), children.first()) {
-            (Some(id), _) => terminal_name(id),
-            // Bounded: `from_map` and `nest` keep chains acyclic.
-            (None, Some(child)) => self.name_of(child, terminal_name)?,
-            (None, None) => return Ok(format!("group {}", group_numeral(gid))),
+        let terminals: Vec<String> = group
+            .members
+            .iter()
+            .filter_map(|id| shown_name(id))
+            .collect();
+        let children: Vec<String> = self
+            .children(gid)
+            .iter()
+            .filter_map(|child| self.lead_name(child, shown_name))
+            .collect();
+        let shown = terminals.len() + children.len();
+        let Some(first) = terminals.first().or(children.first()) else {
+            return Ok(format!("group {}", group_numeral(gid)));
         };
-        Ok(match held {
-            0 | 1 => first,
+        Ok(match shown {
+            1 => first.clone(),
             n => format!("{first} +{}", n - 1),
         })
+    }
+
+    /// The name a nested group lends its parent's: its custom name, else its
+    /// first shown terminal's, else its first nested group's; `None` when
+    /// nothing in it is shown. No count: the parent counts the group as one cell.
+    fn lead_name(&self, gid: &str, shown_name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let group = self.groups.get(gid)?;
+        if !group.name.is_empty() {
+            return Some(group.name.clone());
+        }
+        group
+            .members
+            .iter()
+            .find_map(|id| shown_name(id))
+            // Bounded: `from_map` and `nest` keep chains acyclic.
+            .or_else(|| {
+                self.children(gid)
+                    .iter()
+                    .find_map(|child| self.lead_name(child, shown_name))
+            })
     }
 
     /// Whether terminal `id`'s spot is owned by a tiled group.
@@ -4390,9 +4418,9 @@ mod tests {
     // ── nesting (2026-12-03) ─────────────────────────────────────────────────
 
     /// g-1 tiles a and b, g-2 tiles c and d, each two across.
-    /// Names terminals in tests: `a` is `A`.
-    fn upper(id: &str) -> String {
-        id.to_uppercase()
+    /// Names shown terminals in tests: `a` is `A`.
+    fn upper(id: &str) -> Option<String> {
+        Some(id.to_uppercase())
     }
 
     /// An unnamed group is named for its first terminal and how many others it
@@ -4408,6 +4436,49 @@ mod tests {
         assert_eq!(groups.name_of("g-1", &upper).unwrap(), "plans");
         groups.rename(&mut wall, "g-1", " ").unwrap();
         assert_eq!(groups.name_of("g-1", &upper).unwrap(), "A +2");
+
+        // Only shown terminals name and count: a gone or hidden first member
+        // hands the name on; a group of nested groups alone is named once.
+        let without = |gone: &'static [&'static str]| {
+            move |id: &str| (!gone.contains(&id)).then(|| id.to_uppercase())
+        };
+        assert_eq!(groups.name_of("g-1", &without(&["a"])).unwrap(), "B +1");
+        assert_eq!(
+            groups.name_of("g-1", &without(&["a", "b"])).unwrap(),
+            "C" // one shown cell left, the nested g-2: its name, no count
+        );
+        assert_eq!(groups.name_of("g-2", &without(&["c"])).unwrap(), "D");
+        assert_eq!(
+            groups
+                .name_of("g-1", &without(&["a", "b", "c", "d"]))
+                .unwrap(),
+            "group 1"
+        );
+    }
+
+    #[test]
+    fn a_group_of_nested_groups_alone_is_named_once() {
+        let (mut wall, mut groups) = FakeSplitWall::new(&[
+            ("a", 80, 24, 0.0, 0.0),
+            ("b", 80, 24, 90.0, 0.0),
+            ("c", 60, 20, 0.0, -200.0),
+            ("d", 60, 20, 70.0, -200.0),
+            ("x", 60, 20, 0.0, -400.0),
+        ]);
+        let tile = CreateGroupOptions {
+            layout: Some(GroupLayout::Tile),
+            columns: Some(2),
+            ..CreateGroupOptions::default()
+        };
+        let g1 = groups.create(&mut wall, &["a", "b"], tile.clone()).unwrap();
+        let g2 = groups.create(&mut wall, &["c", "d"], tile.clone()).unwrap();
+        let g3 = groups.create(&mut wall, &["x"], tile).unwrap();
+        groups.nest(&mut wall, &g1, &g3).unwrap();
+        groups.nest(&mut wall, &g2, &g3).unwrap();
+        let no_x = |id: &str| (id != "x").then(|| id.to_uppercase());
+        assert_eq!(groups.name_of(&g3, &no_x).unwrap(), "A +1");
+        groups.rename(&mut wall, &g1, "front").unwrap();
+        assert_eq!(groups.name_of(&g3, &no_x).unwrap(), "front +1");
     }
 
     fn two_tiles() -> (FakeSplitWall, Groups) {

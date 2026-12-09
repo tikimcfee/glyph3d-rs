@@ -1271,7 +1271,7 @@ impl FullscreenHost for FullscreenBridge<'_> {
 
     fn group_name(&self, gid: &str) -> String {
         self.groups
-            .name_of(gid, &|id| self.model.name_of(id))
+            .name_of(gid, &|id| self.model.shown_name(id))
             .unwrap_or_else(|_| gid.to_owned())
     }
 
@@ -1405,7 +1405,7 @@ impl FullscreenHost for ReadFullscreenView<'_> {
 
     fn group_name(&self, gid: &str) -> String {
         self.groups
-            .name_of(gid, &|id| self.model.name_of(id))
+            .name_of(gid, &|id| self.model.shown_name(id))
             .unwrap_or_else(|_| gid.to_owned())
     }
 
@@ -4073,7 +4073,7 @@ impl WallCore {
             };
             let name = self
                 .groups
-                .name_of(&gid, &|id| self.model.name_of(id))
+                .name_of(&gid, &|id| self.model.shown_name(id))
                 .unwrap_or_else(|_| gid.clone());
             // A team whose lead the fleet no longer lists keeps its group.
             let name = match group.team.as_deref() {
@@ -5404,7 +5404,7 @@ impl WallApi for WallCore {
                     id: gid.clone(),
                     name: self
                         .groups
-                        .name_of(&gid, &|id| self.model.name_of(id))
+                        .name_of(&gid, &|id| self.model.shown_name(id))
                         .unwrap_or_else(|_| gid.clone()),
                     layout: g.layout.as_str().to_owned(),
                     columns: g.columns,
@@ -5639,7 +5639,7 @@ impl WallApi for WallCore {
             id: gid.to_owned(),
             name: self
                 .groups
-                .name_of(gid, &|id| self.model.name_of(id))
+                .name_of(gid, &|id| self.model.shown_name(id))
                 .map_err(|e| e.to_string())?,
             layout: g.layout.as_str().to_owned(),
             columns: g.columns,
@@ -5653,7 +5653,7 @@ impl WallApi for WallCore {
 
     fn group_name(&self, gid: &str) -> Result<String, String> {
         self.groups
-            .name_of(gid, &|id| self.model.name_of(id))
+            .name_of(gid, &|id| self.model.shown_name(id))
             .map_err(|e| e.to_string())
     }
 
@@ -9960,7 +9960,7 @@ impl Wall {
                 let g = core.groups.group(&gid)?;
                 let name = core
                     .groups
-                    .name_of(&gid, &|id| core.model.name_of(id))
+                    .name_of(&gid, &|id| core.model.shown_name(id))
                     .ok()?;
                 Some(GroupSnapshot {
                     id: gid,

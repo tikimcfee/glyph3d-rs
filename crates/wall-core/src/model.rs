@@ -583,21 +583,6 @@ struct FlowAnchor {
     spot: Point,
 }
 
-/// Strip a leading `user@host:` prompt prefix from a shell window title (`shortTitle` in `TerminalWall.js`).
-pub fn short_title(title: &str) -> &str {
-    if let Some((before_colon, after_colon)) = title.split_once(':') {
-        if let Some((user, host)) = before_colon.split_once('@') {
-            let valid_user =
-                !user.is_empty() && !user.chars().any(|ch| ch.is_whitespace() || ch == '@');
-            let valid_host = !host.is_empty() && !host.chars().any(char::is_whitespace);
-            if valid_user && valid_host {
-                return after_colon.trim();
-            }
-        }
-    }
-    title.trim()
-}
-
 /// Extract the last non-blank line from visible screen lines for `TerminalSnapshot::preview`.
 pub fn preview_from_lines<S: AsRef<str>>(lines: &[S]) -> String {
     for line in lines.iter().rev() {
@@ -1265,6 +1250,12 @@ impl WallModel {
         self.terminals
             .get(id)
             .is_some_and(|entry| entry.mouse_reporting)
+    }
+
+    /// Display name of terminal `id` when it is on the wall and not hidden
+    /// (what a group's name reads: [`crate::groups::Groups::name_of`]).
+    pub fn shown_name(&self, id: &str) -> Option<String> {
+        (self.terminals.contains_key(id) && !self.store.hidden(id)).then(|| self.name_of(id))
     }
 
     /// Display name of terminal `id` ([`crate::names::terminal_name`]'s order).
@@ -2862,8 +2853,11 @@ mod tests {
         let reloaded = make_wall_with_storage(mem, "relay-9");
         assert_eq!(reloaded.snapshot().settings_panel, snap.settings_panel);
 
-        assert_eq!(short_title("user@laptop-2:~/dev/glyph3d "), "~/dev/glyph3d");
-        assert_eq!(short_title("cargo test"), "cargo test");
+        assert_eq!(
+            crate::names::short_title("user@laptop-2:~/dev/glyph3d "),
+            "~/dev/glyph3d"
+        );
+        assert_eq!(crate::names::short_title("cargo test"), "cargo test");
     }
 
     #[test]

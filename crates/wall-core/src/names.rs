@@ -81,25 +81,22 @@ pub const GROUP_HEADER_STYLE: BarStyle = BarStyle {
 };
 
 /// Shorten a shell-set window title by stripping a leading `user@host:` prompt
-/// prefix and trimming outer whitespace (`shortTitle` in `TerminalWall.js`).
+/// prefix and trimming outer whitespace (`shortTitle` in `TerminalWall.js`):
+/// the text before the first `:` must be `user@host`, neither part empty or
+/// holding whitespace, so a URL (`https://me@host:8080/x`) or an scp-style
+/// remote keeps its whole text.
 pub fn short_title(title: &str) -> String {
-    let stripped = strip_user_host_prefix(title).unwrap_or(title);
-    stripped.trim().to_string()
-}
-
-fn strip_user_host_prefix(title: &str) -> Option<&str> {
-    let at_pos = title.find('@')?;
-    let user = &title[..at_pos];
-    if user.is_empty() || user.chars().any(char::is_whitespace) {
-        return None;
+    if let Some((before_colon, after_colon)) = title.split_once(':') {
+        if let Some((user, host)) = before_colon.split_once('@') {
+            let valid_user =
+                !user.is_empty() && !user.chars().any(|ch| ch.is_whitespace() || ch == '@');
+            let valid_host = !host.is_empty() && !host.chars().any(char::is_whitespace);
+            if valid_user && valid_host {
+                return after_colon.trim().to_string();
+            }
+        }
     }
-    let after_at = &title[at_pos + 1..];
-    let colon_pos = after_at.find(':')?;
-    let host = &after_at[..colon_pos];
-    if host.is_empty() || host.chars().any(char::is_whitespace) {
-        return None;
-    }
-    Some(&after_at[colon_pos + 1..])
+    title.trim().to_string()
 }
 
 /// The agent whose terminal `id` is, as the fleet addresses it: `NAME` for a
@@ -123,10 +120,10 @@ pub fn agent_of_terminal_id(id: &str) -> Option<String> {
 }
 
 /// Resolve a terminal's display name (`TerminalWall.nameOf`): custom store
-/// name, else attached agent target, else the name of the agent whose terminal
-/// it is ([`agent_of_terminal_id`], without `@HOST`: the sidebar files a
-/// terminal under its host), else shortened shell title, else the terminal's
-/// `id`. An agent's own name comes before its program's title because programs
+/// name, else attached agent target, else the agent whose terminal it is
+/// ([`agent_of_terminal_id`]: `NAME`, or `NAME@HOST` for another host's, which
+/// the sidebar shortens under that host's own row), else shortened shell
+/// title, else the terminal's `id`. An agent's own name comes before its program's title because programs
 /// title their terminal with whatever they like (a working directory, a launch
 /// command).
 pub fn terminal_name(
@@ -142,10 +139,7 @@ pub fn terminal_name(
         return target.to_string();
     }
     if let Some(agent) = agent_of_terminal_id(id) {
-        let name = agent
-            .split_once('@')
-            .map_or(agent.as_str(), |(name, _)| name);
-        return name.to_string();
+        return agent;
     }
     if let Some(raw_title) = window_title {
         let shortened = short_title(raw_title);
@@ -808,7 +802,7 @@ mod tests {
                 None,
                 Some("sh agent run")
             ),
-            "helper-root"
+            "helper-root@far-host"
         );
         assert_eq!(
             terminal_name("agents/agent-phone", None, None, Some("~")),
@@ -836,6 +830,27 @@ mod tests {
         assert_eq!(
             terminal_name("far-host/default/t1", None, None, Some("htop")),
             "htop"
+        );
+        // A remote agent keeps its host: the canvas has no host section, and the
+        // sidebar drops an @HOST its own row already says (sidebar::row_name).
+        assert_eq!(
+            terminal_name("far-host/agents/agent-lead", None, None, Some("~")),
+            "lead@far-host"
+        );
+        assert_eq!(
+            terminal_name("lead@far-host", None, None, None),
+            "lead@far-host"
+        );
+        assert_eq!(agent_of_terminal_id("agents/agent-"), None);
+        assert_eq!(agent_of_terminal_id("far-host/agents/agent-"), None);
+        // A URL's user@host: is not a prompt prefix.
+        assert_eq!(
+            short_title("https://user@host:8080/app"),
+            "https://user@host:8080/app"
+        );
+        assert_eq!(
+            short_title("git+ssh://deploy@build-box:org/repo"),
+            "git+ssh://deploy@build-box:org/repo"
         );
         assert_eq!(agent_of_terminal_id("gx-"), None);
         assert_eq!(agent_of_terminal_id("far-host/default/t1"), None);

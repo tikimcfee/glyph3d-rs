@@ -2696,11 +2696,11 @@ impl AgentViews {
         let grid = host.terminal(id);
         let attached = host.attached_target(id).unwrap_or_default();
         let bus_lookup = if !attached.is_empty() {
-            Some(attached.as_str())
+            Some(attached.clone())
         } else {
-            id.strip_prefix("gx-").filter(|s| !s.is_empty())
+            crate::names::agent_of_terminal_id(id)
         };
-        let bus_agent = bus_lookup.and_then(|target| host.bus_agent(target));
+        let bus_agent = bus_lookup.and_then(|target| host.bus_agent(&target));
         let pwd = sync.map(|s| s.pwd.clone()).unwrap_or_default();
         let cwd = sync
             .map(|s| s.cwd.clone())
