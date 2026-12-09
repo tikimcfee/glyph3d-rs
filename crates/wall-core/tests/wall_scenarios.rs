@@ -155,16 +155,34 @@ impl Harness {
             }
             for eff in effects {
                 match eff {
-                    WallEffect::SpawnTerminal { cols, rows, .. } => {
+                    WallEffect::SpawnTerminal {
+                        request,
+                        cols,
+                        rows,
+                        ..
+                    } => {
                         let id = format!("t{}", self.next_id);
                         self.next_id += 1;
                         self.screens
                             .insert(id.clone(), Screen::new(cols as u16, rows as u16));
-                        self.wall
-                            .terminal_appeared(TerminalAppeared::new(id, cols, rows));
+                        self.wall.terminal_appeared(
+                            TerminalAppeared::new(id, cols, rows).answering(request),
+                        );
                     }
-                    WallEffect::ReattachTerminal { id, cols, rows, .. }
-                    | WallEffect::AttachTerminal { id, cols, rows, .. } => {
+                    WallEffect::ReattachTerminal {
+                        request,
+                        id,
+                        cols,
+                        rows,
+                        ..
+                    } => {
+                        self.screens
+                            .insert(id.clone(), Screen::new(cols as u16, rows as u16));
+                        self.wall.terminal_appeared(
+                            TerminalAppeared::new(id, cols, rows).answering(request),
+                        );
+                    }
+                    WallEffect::AttachTerminal { id, cols, rows, .. } => {
                         self.screens
                             .insert(id.clone(), Screen::new(cols as u16, rows as u16));
                         self.wall
@@ -1025,6 +1043,59 @@ fn cmd_t_opens_a_terminal_and_cmd_w_closes_the_focused_one() {
     assert!(
         h.wall.terminal(&t1).is_some(),
         "t1 was not focused and stays"
+    );
+}
+
+/// A spawn's answer is matched by its request number, never by the order terminals arrive:
+/// an unasked terminal landing while a spawn is in flight takes neither its place nor its
+/// focus, the asked one gets both, and a request the host never answered (dropped while
+/// terminals were still connecting) never hands its place to a later one.
+#[test]
+fn spawn_answers_match_their_request_not_the_order_terminals_arrive() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+
+    // Ask for a terminal at a point; before termd answers, an unasked one lands.
+    let reply = h.wall.run("wall.spawn 300 400");
+    assert!(!reply.is_err(), "{}", reply.text);
+    let asked = spawn_request(&h.wall.drain_effects());
+    h.screens
+        .insert("gx-helper".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("gx-helper", 80, 24));
+    let helper_at = h
+        .wall
+        .model()
+        .terminal("gx-helper")
+        .expect("helper")
+        .position;
+    assert!(
+        (helper_at.x - 300.0).abs() > 1.0,
+        "the unasked terminal doesn't take the spawn's place: {helper_at:?}"
+    );
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()), "nor its focus");
+
+    // The asked terminal arrives and gets both.
+    h.screens.insert("t-asked".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t-asked", 80, 24).answering(asked));
+    h.settle();
+    let asked_at = h.wall.model().terminal("t-asked").expect("asked").position;
+    assert!((asked_at.x - 300.0).abs() < 1e-3, "{asked_at:?}");
+    assert_eq!(h.wall.focused_id(), Some("t-asked"));
+
+    // A request never answered doesn't give its place to the next one's answer.
+    let _ = h.wall.run("wall.spawn 900 900");
+    let _never_answered = spawn_request(&h.wall.drain_effects());
+    let _ = h.wall.run("wall.spawn -500 400");
+    let later = spawn_request(&h.wall.drain_effects());
+    h.screens.insert("t-later".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t-later", 80, 24).answering(later));
+    let later_at = h.wall.model().terminal("t-later").expect("later").position;
+    assert!(
+        (later_at.x + 500.0).abs() < 1e-3,
+        "the later spawn lands at its own point, not the unanswered one's: {later_at:?}"
     );
 }
 
@@ -5633,8 +5704,11 @@ fn attach_agent_prefers_local_reattach_when_agents_extra_ns_connected() {
 
     // Simulate `Sessions::reattach("gx-coder")` succeeding with default title `coder`.
     h2.screens.insert("gx-coder".into(), Screen::new(80, 24));
-    h2.wall
-        .terminal_appeared(TerminalAppeared::new("gx-coder", 80, 24).with_title("coder"));
+    h2.wall.terminal_appeared(
+        TerminalAppeared::new("gx-coder", 80, 24)
+            .with_title("coder")
+            .answering(spawn_request(&effs_local)),
+    );
     h2.pump();
     assert_eq!(h2.wall.focused_id(), Some("gx-coder"));
     let frame = h2.frame();
@@ -7675,6 +7749,19 @@ fn team_fleet(agents: &[(&str, &str)]) -> AgentsSnapshot {
     }
 }
 
+/// The request number of the (first) spawn or reattach effect in `effects`, for answering it
+/// by hand with [`TerminalAppeared::answering`].
+fn spawn_request(effects: &[WallEffect]) -> u64 {
+    effects
+        .iter()
+        .find_map(|e| match e {
+            WallEffect::SpawnTerminal { request, .. }
+            | WallEffect::ReattachTerminal { request, .. } => Some(*request),
+            _ => None,
+        })
+        .expect("a spawn or reattach effect")
+}
+
 fn appear_agent(h: &mut Harness, name: &str) -> String {
     let id = format!("gx-{name}");
     h.screens.insert(id.clone(), Screen::new(80, 24));
@@ -9671,9 +9758,9 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
     // Concurrently request a plain local spawn (`pending_spawns` FIFO), and deliver it FIRST.
     let spawn_reply = h.wall.run("terminal.spawn");
     assert!(!spawn_reply.is_err(), "{}", spawn_reply.text);
-    let _ = h.wall.drain_effects();
+    let local = spawn_request(&h.wall.drain_effects());
     h.wall
-        .terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        .terminal_appeared(TerminalAppeared::new("t1", 80, 24).answering(local));
     assert!(
         h.wall.store().agent_view("t1").is_none(),
         "local spawn finishing first must NOT steal pending remote attach's open_agent_view"
@@ -9694,10 +9781,10 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
     // Cancelling a second named pending attach must NOT pop an unrelated local spawn from FIFO.
     let _ = h.wall.run("terminal.attach host-b/rs-wall/missing");
     let _ = h.wall.run("wall.spawn 300 400");
-    let _ = h.wall.drain_effects();
+    let at = spawn_request(&h.wall.drain_effects());
     h.wall.cancel_pending_spawn_for("host-b/rs-wall/missing");
     h.wall
-        .terminal_appeared(TerminalAppeared::new("t2", 80, 24));
+        .terminal_appeared(TerminalAppeared::new("t2", 80, 24).answering(at));
     let pos_t2 = h.wall.model().terminal("t2").unwrap().position;
     assert!(
         (pos_t2.x - 300.0).abs() < 1e-3,
@@ -10831,9 +10918,9 @@ fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
     //    `box_size` cleanly back to confirmed durable (80, 24).
     let split = h.wall.run("wall.split right t1");
     assert!(!split.is_err(), "{}", split.text);
-    h.wall.drain_effects();
+    let split_request = spawn_request(&h.wall.drain_effects());
     h.wall
-        .terminal_appeared(TerminalAppeared::new("t2", 80, 24));
+        .terminal_appeared(TerminalAppeared::new("t2", 80, 24).answering(split_request));
     let split_effs = h.wall.drain_effects();
     assert!(
         split_effs

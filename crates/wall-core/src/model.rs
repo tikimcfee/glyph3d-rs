@@ -412,7 +412,10 @@ pub enum LandedAs {
 #[derive(Clone, Debug, PartialEq)]
 pub enum WallEffect {
     /// Ask `termd` to create a new terminal session (optionally placed at `window_top_left` once it arrives).
+    /// The host answers with [`crate::wall::TerminalAppeared::answering`]`(request)`, or
+    /// `cancel_pending_spawn(request)` when it can't.
     SpawnTerminal {
+        request: u64,
         window_top_left: Option<Point>,
         argv: Option<Vec<String>>,
         cols: u32,
@@ -420,8 +423,10 @@ pub enum WallEffect {
     },
     /// Ask the host to subscribe directly to extra-namespace terminal `id` (e.g. `gx-<name>` via
     /// `Sessions::reattach`), falling back to spawning `fallback_argv` in the primary namespace
-    /// when `id` is not hosted in the extra namespace.
+    /// when `id` is not hosted in the extra namespace. Answered like
+    /// [`WallEffect::SpawnTerminal`], with its `request`.
     ReattachTerminal {
+        request: u64,
         id: String,
         fallback_argv: Vec<String>,
         cols: u32,

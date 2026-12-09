@@ -331,12 +331,15 @@ fn undo_keeps_a_split_pane_that_appeared_since_in_its_split() {
     ok(&mut wall, "wall.rename t1 build");
     ok(&mut wall, "wall.split right t1");
     // termd answers the split's spawn: the new pane joins t1's split.
-    let spawned = wall
+    let request = wall
         .drain_effects()
         .into_iter()
-        .any(|e| matches!(e, WallEffect::SpawnTerminal { .. }));
-    assert!(spawned);
-    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24));
+        .find_map(|e| match e {
+            WallEffect::SpawnTerminal { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("the split asks for a terminal");
+    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24).answering(request));
     let gid = wall.groups().group_of("t2").expect("t2 joined the split");
     let t2_at = at(&wall, "t2");
     asked(&mut wall);
@@ -361,8 +364,15 @@ fn passing_over_every_step_says_so_and_leaves_the_history_on_the_wall_as_it_is()
     let mut wall = wall_with(&["t1"]);
     ok(&mut wall, "terminal.move t1 40 0");
     ok(&mut wall, "wall.split right t1");
-    wall.drain_effects();
-    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24));
+    let request = wall
+        .drain_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            WallEffect::SpawnTerminal { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("the split asks for a terminal");
+    wall.terminal_appeared(TerminalAppeared::new("t2", 40, 24).answering(request));
     let t1_now = at(&wall, "t1");
     let reply = wall.run("wall.undo");
     assert!(reply.is_err(), "{}", reply.text);

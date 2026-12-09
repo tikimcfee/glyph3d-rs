@@ -317,10 +317,14 @@ pub struct TerminalAppeared {
     pub owner: Option<OwnerInfo>,
     /// Initial most recent interactive writer from `g3d-termd`.
     pub last_writer: Option<WriterInfo>,
-    /// `false` for a newly spawned terminal (consumes a pending spawn/split and
-    /// lands focused + framed); `true` for a pre-existing session adopted on
+    /// `false` for a newly appeared terminal; `true` for a pre-existing session adopted on
     /// connect or restart (restores its saved spot and fullscreen state).
     pub adopted: bool,
+    /// The [`WallEffect::SpawnTerminal`] / [`WallEffect::ReattachTerminal`] request this
+    /// terminal answers ([`TerminalAppeared::answering`]): it takes that request's placement,
+    /// split, attach target and focus. `None` for a terminal nobody here asked for, which
+    /// joins the wall where it lands and never takes another request's place.
+    pub request: Option<u64>,
 }
 
 impl TerminalAppeared {
@@ -338,7 +342,14 @@ impl TerminalAppeared {
             owner: None,
             last_writer: None,
             adopted: false,
+            request: None,
         }
+    }
+
+    /// The terminal the host started for spawn request `request`.
+    pub fn answering(mut self, request: u64) -> Self {
+        self.request = Some(request);
+        self
     }
 
     /// A pre-existing terminal adopted on daemon connect / restart.
@@ -959,10 +970,14 @@ struct WallCore {
     /// Agent teams have something new to read (the fleet, a terminal, the
     /// knob): [`WallCore::form_teams`] runs at the end of the change.
     teams_due: bool,
-    pending_spawns: VecDeque<PendingSpawn>,
+    /// Spawn requests in flight, keyed by the request number their effect carries; only a
+    /// terminal answering that number ([`TerminalAppeared::request`]) takes one.
+    pending_spawns: VecDeque<(u64, PendingSpawn)>,
+    /// The number the next spawn request gets.
+    next_spawn_request: u64,
     /// Named pending attaches keyed by expected terminal id (`<host>/<ns>/<terminal>`), kept
-    /// separate from the anonymous `pending_spawns` FIFO so an unrelated local spawn finishing
-    /// first can never steal an async remote attach's placement or agent-view metadata.
+    /// separate from `pending_spawns` so a local spawn finishing first can never take an async
+    /// remote attach's placement or agent-view metadata.
     pending_named_spawns: VecDeque<(String, PendingSpawn)>,
     close_hold: Option<CloseHold>,
     palette_open: bool,
@@ -1840,6 +1855,7 @@ impl WallCore {
             ended_group_drag: None,
             teams_due: false,
             pending_spawns: VecDeque::new(),
+            next_spawn_request: 1,
             pending_named_spawns: VecDeque::new(),
             close_hold: None,
             palette_open: false,
@@ -2477,6 +2493,24 @@ impl WallCore {
         None
     }
 
+    /// Record a spawn request; its effect carries the returned number and the terminal that
+    /// answers it ([`TerminalAppeared::answering`]) takes `pending`.
+    fn ask_spawn(&mut self, pending: PendingSpawn) -> u64 {
+        let request = self.next_spawn_request;
+        self.next_spawn_request += 1;
+        self.pending_spawns.push_back((request, pending));
+        request
+    }
+
+    /// Take spawn request `request` out of the queue, if it's still there.
+    fn take_pending_spawn(&mut self, request: u64) -> Option<PendingSpawn> {
+        let pos = self
+            .pending_spawns
+            .iter()
+            .position(|(r, _)| *r == request)?;
+        self.pending_spawns.remove(pos).map(|(_, pending)| pending)
+    }
+
     fn focus(&mut self, id: Option<&str>, frame: bool) -> bool {
         self.pending_rekey_focus = None;
         let prev_focused = self.model.focused_id().map(str::to_owned);
@@ -2869,7 +2903,8 @@ impl WallCore {
         } else if let Some(pos) = self.pending_named_spawns.iter().position(|(k, _)| k == &id) {
             self.pending_named_spawns.remove(pos).map(|(_, p)| p)
         } else {
-            self.pending_spawns.pop_front()
+            info.request
+                .and_then(|request| self.take_pending_spawn(request))
         };
         let track_flow = pending
             .as_ref()
@@ -5614,7 +5649,7 @@ impl WallApi for WallCore {
     fn spawn(&mut self, at: Option<Point>) -> Result<String, String> {
         let zoom = self.model.camera().zoom();
         self.termd.dismiss_lost();
-        self.pending_spawns.push_back(PendingSpawn {
+        let request = self.ask_spawn(PendingSpawn {
             window_top_left: at,
             zoom_when_asked: zoom,
             split: None,
@@ -5623,6 +5658,7 @@ impl WallApi for WallCore {
             take_focus: true,
         });
         self.model.push_effect(WallEffect::SpawnTerminal {
+            request,
             window_top_left: at,
             argv: None,
             cols: self.new_terminal_cells().0,
@@ -5947,7 +5983,7 @@ impl WallApi for WallCore {
         // (in `add_terminal`'s split branch) and fullscreen re-forms around
         // the group it made, rather than dropping back to the canvas.
         let zoom = self.model.camera().zoom();
-        self.pending_spawns.push_back(PendingSpawn {
+        let request = self.ask_spawn(PendingSpawn {
             window_top_left: None,
             zoom_when_asked: zoom,
             split: Some((target, split_dir)),
@@ -5956,6 +5992,7 @@ impl WallApi for WallCore {
             take_focus: true,
         });
         self.model.push_effect(WallEffect::SpawnTerminal {
+            request,
             window_top_left: None,
             argv: None,
             cols: self.new_terminal_cells().0,
@@ -6579,7 +6616,7 @@ impl WallApi for WallCore {
             return self.attach_remote_terminal(rid, Some(canonical_target), Some(argv), false);
         }
         let zoom = self.model.camera().zoom();
-        self.pending_spawns.push_back(PendingSpawn {
+        let request = self.ask_spawn(PendingSpawn {
             window_top_left: None,
             zoom_when_asked: zoom,
             split: None,
@@ -6591,6 +6628,7 @@ impl WallApi for WallCore {
             if let Some(ref ln) = local_name {
                 let gx_id = agent_screen_id(ln);
                 self.model.push_effect(WallEffect::ReattachTerminal {
+                    request,
                     id: gx_id.clone(),
                     fallback_argv: argv,
                     cols: self.new_terminal_cells().0,
@@ -6605,6 +6643,7 @@ impl WallApi for WallCore {
             }
         }
         self.model.push_effect(WallEffect::SpawnTerminal {
+            request,
             window_top_left: None,
             argv: Some(argv),
             cols: self.new_terminal_cells().0,
@@ -6634,7 +6673,7 @@ impl WallApi for WallCore {
             pending.open_agent_view = true;
         } else if self.pending_spawns.len() > asked_before {
             // The terminal is on its way: its view opens when it lands.
-            if let Some(pending) = self.pending_spawns.back_mut() {
+            if let Some((_, pending)) = self.pending_spawns.back_mut() {
                 pending.open_agent_view = true;
             }
         }
@@ -7059,7 +7098,7 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 .map(|idx| args[idx + 1..].to_vec())
                 .filter(|v| !v.is_empty());
             let zoom = core.model.camera().zoom();
-            core.pending_spawns.push_back(PendingSpawn {
+            let request = core.ask_spawn(PendingSpawn {
                 window_top_left: None,
                 zoom_when_asked: zoom,
                 split: None,
@@ -7068,6 +7107,7 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 take_focus: true,
             });
             core.model.push_effect(WallEffect::SpawnTerminal {
+                request,
                 window_top_left: None,
                 argv: argv.clone(),
                 cols: core.new_terminal_cells().0,
@@ -9383,10 +9423,10 @@ impl Wall {
         reply
     }
 
-    /// Discard the oldest unfulfilled anonymous pending spawn metadata when the host fails to
-    /// spawn a requested terminal so it cannot bleed onto a later unrelated spawn.
-    pub fn cancel_pending_spawn(&mut self) {
-        let _ = self.router.context.pending_spawns.pop_front();
+    /// Forget spawn request `request` when the host can't start its terminal (or never got
+    /// to ask), so nothing waits for it.
+    pub fn cancel_pending_spawn(&mut self, request: u64) {
+        let _ = self.router.context.take_pending_spawn(request);
     }
 
     /// Discard pending spawn metadata keyed by `id` (used when an async named attach fails).

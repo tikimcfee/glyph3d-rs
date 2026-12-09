@@ -893,6 +893,20 @@ mod tests {
         (metrics, atlas, family)
     }
 
+    /// Answer the spawn the wall just asked for with terminal `id`, as termd would.
+    fn answer_spawn(wall: &mut Wall, id: &str) {
+        let request = wall
+            .drain_effects()
+            .into_iter()
+            .find_map(|e| match e {
+                wall_core::model::WallEffect::SpawnTerminal { request, .. }
+                | wall_core::model::WallEffect::ReattachTerminal { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("the wall asked for a terminal");
+        wall.terminal_appeared(TerminalAppeared::new(id, 80, 24).answering(request));
+    }
+
     fn make_wall(metrics: CellMetrics) -> Wall {
         let cell_scale = 2.4 / metrics.cell_height;
         let opts = WallOptions {
@@ -1145,7 +1159,7 @@ mod tests {
             "",
         );
         let _ = wall.run("wall.attach helper");
-        wall.terminal_appeared(TerminalAppeared::new("t3", 80, 24));
+        answer_spawn(&mut wall, "t3");
         let _ = wall.run("wall.fit");
         let _ = wall.tick(2.0, 2000.0);
 
@@ -1233,9 +1247,9 @@ mod tests {
         );
         wall.terminal_appeared(TerminalAppeared::new("plain", 80, 24));
         let _ = wall.run("wall.attach busy");
-        wall.terminal_appeared(TerminalAppeared::new("t-busy", 80, 24));
+        answer_spawn(&mut wall, "t-busy");
         let _ = wall.run("wall.attach idler");
-        wall.terminal_appeared(TerminalAppeared::new("t-idle", 80, 24));
+        answer_spawn(&mut wall, "t-idle");
         let _ = wall.run("wall.fit");
         let _ = wall.tick(2.0, 2000.0);
 
