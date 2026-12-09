@@ -300,7 +300,8 @@ pub(crate) struct WorkerState {
     /// The bus's `hello` while connected.
     pub(crate) hello: Option<ControlHelloData>,
     /// The last read of the practice slice failed, and why (cleared by the next that succeeds):
-    /// the model keeps what it showed, so the panel says it may be out of date.
+    /// the model keeps what it showed, so the panel says it may be out of date. One value for
+    /// the whole worker, not one per host: only the store host serves the practice slice.
     pub(crate) practice_read_error: Option<String>,
     /// The bus's local host name, kept across outages.
     pub(crate) local_host: String,
@@ -1090,12 +1091,15 @@ impl WorkerState {
             .then(|| result.as_ref().err().cloned());
         let eff = self.model.full_read_done(&read, result, Utc::now());
         if !self.active_want_fleet {
+            if let Some(err) = practice {
+                self.note_practice_read("the fleet view", err, false);
+            }
             self.sync_reads_state();
             return;
         }
         self.after_full_read(&read, ok, eff, view_fresh_gen, work_want_gen);
         if let Some(err) = practice {
-            self.note_practice_read("the fleet view", err);
+            self.note_practice_read("the fleet view", err, true);
         }
     }
 
@@ -1107,18 +1111,22 @@ impl WorkerState {
             .then(|| result.as_ref().err().cloned());
         let eff = self.model.host_read_done(&read, result, Utc::now());
         if !self.active_want_fleet {
+            if let Some(err) = practice {
+                self.note_practice_read(&read.host, err, false);
+            }
             self.sync_reads_state();
             return;
         }
         self.after_host_read(&read, ok, eff);
         if let Some(err) = practice {
-            self.note_practice_read(&read.host, err);
+            self.note_practice_read(&read.host, err, true);
         }
     }
 
     /// Records how the latest practice read ended. A failure is logged and shown (the model
-    /// keeps the last view without a word); the next success clears it.
-    fn note_practice_read(&mut self, host: &str, err: Option<String>) {
+    /// keeps the last view without a word); the next success clears it. `publish` is off while
+    /// the feed is inactive (nothing shows it then; the next publish carries it).
+    fn note_practice_read(&mut self, host: &str, err: Option<String>, publish: bool) {
         if err == self.practice_read_error {
             return;
         }
@@ -1126,7 +1134,7 @@ impl WorkerState {
             log::warn!("practice read from {host} failed: {e}");
         }
         self.practice_read_error = err;
-        if self.model.has_view && self.publish_snapshot(false) {
+        if publish && self.model.has_view && self.publish_snapshot(false) {
             (self.wake)();
         }
     }
