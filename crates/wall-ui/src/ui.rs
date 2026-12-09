@@ -1223,17 +1223,24 @@ fn for_egui_winit(mods: ModifiersState) -> ModifiersState {
 
 /// While no panel draws, [`WallUi::on_window_event`] still hands `egui_winit`
 /// every modifier and focus change (so neither it nor egui is left holding a
-/// key let go meanwhile), and nothing else: keep only the newest
-/// `ModifiersChanged` and `WindowFocused` waiting for the next run, so the
-/// queue stays bounded however long the panels stay closed.
+/// key let go meanwhile), and nothing else. Keep the queue bounded however long
+/// the panels stay closed: a blur (`WindowFocused(false)`, which makes egui
+/// forget every held key) supersedes everything before it and is kept; after
+/// it, only the newest `ModifiersChanged` and `WindowFocused(true)` are.
 fn keep_latest_state_events(events: &mut Vec<egui::Event>) {
+    if let Some(blur) = events
+        .iter()
+        .rposition(|ev| matches!(ev, egui::Event::WindowFocused(false)))
+    {
+        events.drain(..blur);
+    }
     let (mut seen_mods, mut seen_focus) = (false, false);
     let mut kept: Vec<egui::Event> = events
         .drain(..)
         .rev()
         .filter(|ev| match ev {
             egui::Event::ModifiersChanged(_) => !std::mem::replace(&mut seen_mods, true),
-            egui::Event::WindowFocused(_) => !std::mem::replace(&mut seen_focus, true),
+            egui::Event::WindowFocused(true) => !std::mem::replace(&mut seen_focus, true),
             _ => true,
         })
         .collect();
@@ -1790,7 +1797,19 @@ mod tests {
             m(true),
         ];
         keep_latest_state_events(&mut events);
-        assert_eq!(events, vec![egui::Event::WindowFocused(true), m(true)]);
+        let blur = egui::Event::WindowFocused(false);
+        let focus = egui::Event::WindowFocused(true);
+        assert_eq!(events, vec![blur.clone(), focus.clone(), m(true)]);
+
+        // A blur is what makes egui forget held keys, so a focus after it never
+        // erases it, and nothing from before it survives it.
+        let mut events = vec![m(true), blur.clone(), focus.clone()];
+        keep_latest_state_events(&mut events);
+        assert_eq!(events, vec![blur.clone(), focus.clone()]);
+
+        let mut events = vec![focus.clone(), m(true), m(false)];
+        keep_latest_state_events(&mut events);
+        assert_eq!(events, vec![focus, m(false)]);
     }
 
     use super::*;
