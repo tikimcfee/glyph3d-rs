@@ -1359,10 +1359,7 @@ impl App {
                         }
                         wall.terminal_appeared(appeared);
                     }
-                } else if matches!(
-                    item.error,
-                    term_session::RemoteAttachError::HostOffline(_)
-                ) {
+                } else if matches!(item.error, term_session::RemoteAttachError::HostOffline(_)) {
                     // Direct `terminal.attach <host>/<ns>/<terminal>` while peer host is offline:
                     // mount in `Reconnecting(HostOffline)` and keep queued on `BusLinkWatcher`.
                     let host = wall_core::conn::remote_terminal_host(&item.id).map(str::to_owned);
@@ -2154,8 +2151,7 @@ mod tests {
             TerminalAppeared::adopted("gx-coder", 80, 24).with_role(Role::Attach),
         );
         wall.terminal_appeared(
-            TerminalAppeared::adopted("peer-b/agents/agent-worker", 80, 24)
-                .with_role(Role::Attach),
+            TerminalAppeared::adopted("peer-b/agents/agent-worker", 80, 24).with_role(Role::Attach),
         );
         wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
         assert!(wall.run("wall.group gx-coder t1").text.starts_with("OK"));
@@ -2694,8 +2690,7 @@ mod tests {
         // Nit 2: a newly spawned agent reusing a previously cleaned-up name right before an older
         // departed seed arrives must NOT be released by the old departed row.
         wall.terminal_appeared(
-            TerminalAppeared::new("peer-b/agents/agent-reused", 80, 24)
-                .with_role(Role::Attach),
+            TerminalAppeared::new("peer-b/agents/agent-reused", 80, 24).with_role(Role::Attach),
         );
         let _ = apply_fleet_lifecycle_pump(
             &mut wall,
@@ -3757,8 +3752,7 @@ mod tests {
                 TerminalAppeared::new(&long_local_id, 80, 24).with_role(Role::Attach),
             );
             wall.terminal_appeared(
-                TerminalAppeared::new("peer-b/agents/agent-rem", 80, 24)
-                    .with_role(Role::Attach),
+                TerminalAppeared::new("peer-b/agents/agent-rem", 80, 24).with_role(Role::Attach),
             );
             assert!(wall.run("wall.group gx-saved t1").text.starts_with("OK"));
             wall.drain_effects();
@@ -3873,11 +3867,7 @@ mod tests {
         wall.terminal_appeared(TerminalAppeared::adopted("t5", 80, 24));
         wall.terminal_appeared(TerminalAppeared::adopted("t6", 80, 24));
         wall.terminal_appeared(TerminalAppeared::adopted("t7", 80, 24));
-        wall.terminal_appeared(TerminalAppeared::adopted(
-            "peer-b/agents/agent-dup",
-            80,
-            24,
-        ));
+        wall.terminal_appeared(TerminalAppeared::adopted("peer-b/agents/agent-dup", 80, 24));
         wall.run("wall.group t3 t4");
         let g1 = wall.groups().group_of("t3").expect("t3 grouped with t4");
         wall.run("wall.hide t3");
@@ -3983,7 +3973,9 @@ mod tests {
         assert!(wall.model().terminal("t7").is_some());
         assert!(wall.model().terminal("peer-b/agents/agent-dup").is_some());
         assert_eq!(
-            wall.groups().group_of("peer-b/agents/agent-lead").as_deref(),
+            wall.groups()
+                .group_of("peer-b/agents/agent-lead")
+                .as_deref(),
             Some(g1.as_str())
         );
         assert_eq!(wall.store().name("peer-b/agents/agent-lead"), Some("Lead"));
@@ -4000,7 +3992,9 @@ mod tests {
             24,
         ));
         assert_eq!(
-            wall.groups().group_of("peer-b/agents/agent-lead").as_deref(),
+            wall.groups()
+                .group_of("peer-b/agents/agent-lead")
+                .as_deref(),
             Some(g1.as_str())
         );
         assert_eq!(wall.model().name_of("peer-b/agents/agent-lead"), "Lead");
@@ -4019,7 +4013,7 @@ mod tests {
             "second boot must be 100% idempotent with zero conversions"
         );
         assert_eq!(
-            wall2.store().group_of("peer-b/agents/agent-lead").as_deref(),
+            wall2.store().group_of("peer-b/agents/agent-lead"),
             Some(g1.as_str())
         );
         assert_eq!(wall2.store().name("peer-b/agents/agent-lead"), Some("Lead"));

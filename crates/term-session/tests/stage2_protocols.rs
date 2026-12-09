@@ -185,6 +185,10 @@ fn send_event(sock: &mut UnixStream, handle: u32, body: serde_json::Value) {
     let _ = sock.write_all(&frame::encode_json(ty::EVENT, handle, &body));
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors wire Event::State fields directly"
+)]
 fn send_state(
     sock: &mut UnixStream,
     handle: u32,
@@ -533,11 +537,7 @@ fn state_ver_monotonic_non_dense_gaps_new_instance_and_rpc_replies_never_mutate_
                     }
                 }
                 Some("resize") => {
-                    send_reply_err(
-                        &mut s1,
-                        req,
-                        &WireError::new("too_large", "exceeds cap"),
-                    );
+                    send_reply_err(&mut s1, req, &WireError::new("too_large", "exceeds cap"));
                     if stage_rx.recv_timeout(Duration::from_secs(5)).ok() == Some(2) {
                         // Planned restart into NEW instance `inst-2` starting back at `ver: 1`!
                         let _ = s1.write_all(&frame::encode_json(
@@ -619,7 +619,10 @@ fn state_ver_monotonic_non_dense_gaps_new_instance_and_rpc_replies_never_mutate_
             .is_some_and(|st| st.ver == 5)
     }));
     let st = sessions.session("t1").unwrap().state_event().unwrap();
-    assert_eq!((st.cols, st.rows, st.title.as_str(), st.you.role), (90, 28, "v5", Role::Attach));
+    assert_eq!(
+        (st.cols, st.rows, st.title.as_str(), st.you.role),
+        (90, 28, "v5", Role::Attach)
+    );
 
     // 2. Refused `take(if_vacant)` emits `News::TakeRefused` WITHOUT mutating view.
     sessions.take(
@@ -882,7 +885,10 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
     // suppressed before post-unsuspend `EVENT state` lands!
     sessions.panel_shown("t1");
     assert!(
-        sessions.session("t1").unwrap().is_awaiting_unsuspend_state(),
+        sessions
+            .session("t1")
+            .unwrap()
+            .is_awaiting_unsuspend_state(),
         "panel_shown must arm awaiting_unsuspend_state until post-unsuspend EVENT state arrives"
     );
     sessions.resize("t1", 80, 24);
@@ -904,9 +910,9 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
             }
         }
         post_unsuspend_state.is_some()
-            && sessions
-                .screen("t1")
-                .is_some_and(|s| (s.cols, s.rows) == (120, 40) && screen_text(s).contains("HANDSET-120x40"))
+            && sessions.screen("t1").is_some_and(|s| {
+                (s.cols, s.rows) == (120, 40) && screen_text(s).contains("HANDSET-120x40")
+            })
     }));
 
     let st = post_unsuspend_state.unwrap();
@@ -919,7 +925,10 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
         !sessions.session("t1").unwrap().was_durable_owner(),
         "post-unsuspend preemption must clear was_durable_owner"
     );
-    assert!(!sessions.session("t1").unwrap().is_awaiting_unsuspend_state());
+    assert!(!sessions
+        .session("t1")
+        .unwrap()
+        .is_awaiting_unsuspend_state());
 
     // Verify ZERO stale `resize` or `take` ops were ever sent on the wire!
     {
@@ -948,7 +957,10 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
     );
     let entry = wall.model().terminal("t1").unwrap();
     assert_eq!(entry.role, Role::Attach);
-    assert_eq!(entry.owner.as_ref().map(|o| o.client.as_str()), Some("handset"));
+    assert_eq!(
+        entry.owner.as_ref().map(|o| o.client.as_str()),
+        Some("handset")
+    );
     assert_eq!((entry.cols, entry.rows), (120, 40));
 
     // Part B: 20 handles on 1 hub -> `set_window_suspended(true/false)` emits EXACTLY 1
@@ -1018,7 +1030,9 @@ fn ownership_recovery_transient_recall_and_all_7_reset_points() {
             let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
             let req = v["req"].as_u64().unwrap();
             match v["op"].as_str() {
-                Some("status_follow") => send_reply(&mut s1, req, serde_json::json!({"interval_ms": 500})),
+                Some("status_follow") => {
+                    send_reply(&mut s1, req, serde_json::json!({"interval_ms": 500}))
+                }
                 Some("subscribe") => {
                     let tid = v["id"].as_str().unwrap().to_owned();
                     let h = next_h;
@@ -1248,7 +1262,9 @@ fn ownership_recovery_transient_recall_and_all_7_reset_points() {
                         break;
                     }
                 }
-                Some("status_follow") => send_reply(&mut s2, req, serde_json::json!({"interval_ms": 500})),
+                Some("status_follow") => {
+                    send_reply(&mut s2, req, serde_json::json!({"interval_ms": 500}))
+                }
                 _ => send_reply(&mut s2, req, serde_json::json!({})),
             }
         }
@@ -1301,7 +1317,9 @@ fn ownership_recovery_transient_recall_and_all_7_reset_points() {
                 Some("take") if v["recall"].as_bool() == Some(true) => {
                     panic!("gen-2 reconnect must NOT fire stale gen-1 recall: {v}");
                 }
-                Some("status_follow") => send_reply(&mut s3, req, serde_json::json!({"interval_ms": 500})),
+                Some("status_follow") => {
+                    send_reply(&mut s3, req, serde_json::json!({"interval_ms": 500}))
+                }
                 _ => send_reply(&mut s3, req, serde_json::json!({})),
             }
         }
@@ -1329,8 +1347,7 @@ fn ownership_recovery_transient_recall_and_all_7_reset_points() {
     }
     assert!(wake.wait_until(Duration::from_secs(5), || {
         sessions.pump();
-        sessions.cached_lease("t_recall").is_some()
-            && sessions.cached_lease("r7_hidden").is_some()
+        sessions.cached_lease("t_recall").is_some() && sessions.cached_lease("r7_hidden").is_some()
     }));
 
     // Reset point (3): explicit release (even with error reply) clears `r3_release`'s lease.
@@ -1407,7 +1424,9 @@ fn ownership_recovery_durable_owner_wake_reclaim_vacant_vs_occupied() {
             let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
             let req = v["req"].as_u64().unwrap();
             match v["op"].as_str() {
-                Some("status_follow") => send_reply(&mut s1, req, serde_json::json!({"interval_ms": 500})),
+                Some("status_follow") => {
+                    send_reply(&mut s1, req, serde_json::json!({"interval_ms": 500}))
+                }
                 Some("subscribe") => {
                     let tid = v["id"].as_str().unwrap().to_owned();
                     let h = next_h;
@@ -1534,7 +1553,9 @@ fn ownership_recovery_durable_owner_wake_reclaim_vacant_vs_occupied() {
                         Some("take"),
                     );
                 }
-                Some("status_follow") => send_reply(&mut s2, req, serde_json::json!({"interval_ms": 500})),
+                Some("status_follow") => {
+                    send_reply(&mut s2, req, serde_json::json!({"interval_ms": 500}))
+                }
                 Some("sync") => send_reply(&mut s2, req, serde_json::json!({"seq": 2})),
                 _ => send_reply(&mut s2, req, serde_json::json!({})),
             }

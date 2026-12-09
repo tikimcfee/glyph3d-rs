@@ -5,10 +5,7 @@ use std::time::Instant;
 use wall_core::model::WallEffect;
 use wall_core::wall::TerminalAppeared;
 
-use super::{
-    lifecycle::revive_gone_termd, App,
-    PendingRemoteFallback, Terminals,
-};
+use super::{lifecycle::revive_gone_termd, App, PendingRemoteFallback, Terminals};
 
 /// Launch a scheme-checked external URL (`http`, `https`, `mailto`) via the OS handler
 /// (`open` on macOS, `xdg-open` on other Unix platforms) without blocking the event loop.

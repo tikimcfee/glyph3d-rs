@@ -6,10 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Subscription ownership role (`g3d-wire` canonical type: `Watch | Attach | Own`).
-pub use g3d_wire::Role;
 /// Active PTY owner metadata (`g3d-wire` canonical type).
 pub use g3d_wire::OwnerInfo;
+/// Subscription ownership role (`g3d-wire` canonical type: `Watch | Attach | Own`).
+pub use g3d_wire::Role;
 /// Most recent interactive writer metadata (`g3d-wire` canonical type).
 pub use g3d_wire::WriterInfo;
 
@@ -672,10 +672,7 @@ mod tests {
             LostReason::from_wire(Some("bus_stream_unavailable")),
             LostReason::BusStreamUnavailable
         );
-        assert_eq!(
-            LostReason::from_wire(Some("timeout")),
-            LostReason::Timeout
-        );
+        assert_eq!(LostReason::from_wire(Some("timeout")), LostReason::Timeout);
         assert_eq!(LostReason::from_wire(Some("refused")), LostReason::Refused);
         assert_eq!(LostReason::from_wire(Some("failed")), LostReason::Failed);
         assert_eq!(
@@ -871,10 +868,7 @@ mod tests {
                 "expected invalid remote id: {bad:?}"
             );
         }
-        assert_eq!(
-            remote_terminal_host("peer-a/rs-wall/t1"),
-            Some("peer-a")
-        );
+        assert_eq!(remote_terminal_host("peer-a/rs-wall/t1"), Some("peer-a"));
         assert_eq!(remote_terminal_host("coder@peer-a"), None);
         assert!(!is_remote_terminal_id("coder@peer-a"));
         assert_eq!(remote_agent_terminal_id("peer-a", ""), None);
@@ -897,8 +891,7 @@ mod tests {
         assert!(badge.can_take);
         assert!(!badge.read_only);
 
-        let vacant =
-            PanelOwnerBadge::for_panel(true, Role::Attach, 127, 40, None).expect("shared");
+        let vacant = PanelOwnerBadge::for_panel(true, Role::Attach, 127, 40, None).expect("shared");
         assert_eq!(vacant.text, "127×40 · shared");
         assert_eq!(vacant.owner_label, None);
         assert!(!vacant.owner_transient);

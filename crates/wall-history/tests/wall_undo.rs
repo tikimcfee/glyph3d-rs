@@ -164,7 +164,10 @@ fn a_foreign_take_never_becomes_the_durable_size_and_unconfirmed_resize_never_en
     ok(&mut wall, "terminal.resize t1 100 30");
     asked(&mut wall);
     wall.terminal_resized("t1", 48, 28);
-    assert_eq!(wall.model().terminal("t1").unwrap().durable_size(), (80, 24));
+    assert_eq!(
+        wall.model().terminal("t1").unwrap().durable_size(),
+        (80, 24)
+    );
     ok(&mut wall, "terminal.move t1 9 9");
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), []);
@@ -508,7 +511,7 @@ fn pending_resize_entering_fullscreen_records_no_fullscreen_or_revert_step() {
 
     // Redo restores the rename, then the confirmed 100x30 size (never the fullscreen size).
     ok(&mut wall, "wall.redo");
-    assert_eq!(wall.store().name("t1").as_deref(), Some("focus"));
+    assert_eq!(wall.store().name("t1"), Some("focus"));
     assert_eq!(asked(&mut wall), []);
     ok(&mut wall, "wall.redo");
     assert_eq!(asked(&mut wall), [("t1".to_string(), 100, 30)]);

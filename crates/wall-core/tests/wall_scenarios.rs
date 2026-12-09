@@ -7096,8 +7096,16 @@ fn a_late_resize_answer_does_not_undo_a_newer_ask() {
     let (id, c, r) = held[0].clone();
     h.wall.terminal_resized(&id, c, r);
     let t = h.wall.terminal(&t1).expect("t1");
-    assert_eq!(t.durable_size(), canvas, "the stale answer does not change durable size");
-    assert_eq!(t.box_size(), canvas, "the stale answer does not change canvas box");
+    assert_eq!(
+        t.durable_size(),
+        canvas,
+        "the stale answer does not change durable size"
+    );
+    assert_eq!(
+        t.box_size(),
+        canvas,
+        "the stale answer does not change canvas box"
+    );
     let (id, c, r) = held[1].clone();
     h.wall.terminal_resized(&id, c, r);
     let t = h.wall.terminal(&t1).expect("t1");
@@ -9367,9 +9375,7 @@ fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit()
     wall.set_viewport(1400.0, 900.0, 1.0);
     wall.set_live_terminals(&["t1", "gx-agent"]);
     wall.terminal_appeared(TerminalAppeared::adopted("t1", 80, 24).with_role(Role::Own));
-    wall.terminal_appeared(
-        TerminalAppeared::adopted("gx-agent", 90, 28).with_role(Role::Attach),
-    );
+    wall.terminal_appeared(TerminalAppeared::adopted("gx-agent", 90, 28).with_role(Role::Attach));
     let boot_effs = wall.drain_effects();
     assert!(
         !boot_effs
@@ -9648,12 +9654,10 @@ fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group()
 
     h.wall
         .terminal_appeared(TerminalAppeared::new(lead_id, 80, 24).with_role(Role::Attach));
-    h.wall.terminal_appeared(
-        TerminalAppeared::new(remote_sub_id, 80, 24).with_role(Role::Attach),
-    );
-    h.wall.terminal_appeared(
-        TerminalAppeared::new(remote_leaf_id, 80, 24).with_role(Role::Attach),
-    );
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(remote_sub_id, 80, 24).with_role(Role::Attach));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(remote_leaf_id, 80, 24).with_role(Role::Attach));
     h.wall.drain_effects();
 
     // Direct `<host>/agents/agent-<name>` ids are recognized by `title_parts` and land in their

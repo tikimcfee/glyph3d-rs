@@ -119,9 +119,10 @@ impl Target {
         match self {
             Target::Namespace(ns) => log_path(ns),
             Target::NamespaceIn { dir, ns } => dir.join(format!("termd-{ns}.log")),
-            Target::Socket(path) | Target::BusStream { socket_path: path, .. } => {
-                PathBuf::from(format!("{}.log", path.display()))
-            }
+            Target::Socket(path)
+            | Target::BusStream {
+                socket_path: path, ..
+            } => PathBuf::from(format!("{}.log", path.display())),
         }
     }
 
@@ -519,9 +520,11 @@ mod tests {
         assert!(Target::bus_stream("/tmp/b/stream.sock", "peer-a", "agents")
             .resolve_socket()
             .is_ok());
-        assert!(Target::bus_stream("/tmp/b/stream.sock", "bad/host", "agents")
-            .resolve_socket()
-            .is_err());
+        assert!(
+            Target::bus_stream("/tmp/b/stream.sock", "bad/host", "agents")
+                .resolve_socket()
+                .is_err()
+        );
         assert!(Target::bus_stream("/tmp/b/stream.sock", "peer-a", "bad/ns")
             .resolve_socket()
             .is_err());

@@ -301,8 +301,7 @@ pub(crate) struct SessionShared {
 
 impl SessionShared {
     fn effective_visible(&self) -> bool {
-        self.panel_visible.load(Ordering::Acquire)
-            && !self.window_suspended.load(Ordering::Acquire)
+        self.panel_visible.load(Ordering::Acquire) && !self.window_suspended.load(Ordering::Acquire)
     }
 }
 
@@ -836,7 +835,8 @@ impl TerminalSession {
                 });
             }
         } else {
-            let awaiting = supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
+            let awaiting =
+                supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
             self.shared
                 .awaiting_unsuspend_state
                 .store(awaiting, Ordering::Release);
@@ -1738,12 +1738,7 @@ fn session_worker_loop(
                             .synchronized_output();
                         for slice in bytes.chunks(policy.feed_quantum_bytes.max(1024)) {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
-                            feed_vt_slice(
-                                &mut vt,
-                                slice,
-                                &mut vt_errors_since_publish,
-                                &shared,
-                            );
+                            feed_vt_slice(&mut vt, slice, &mut vt_errors_since_publish, &shared);
                         }
                         if effective_visible {
                             coalescer.note_output(Instant::now());
@@ -2078,93 +2073,91 @@ fn session_worker_loop(
                             shared.pending_live.store(true, Ordering::Release);
                         }
                     }
-                    Event::Disconnected { code, message, .. } => {
-                        if !conn_state.is_ended() {
-                            pending_live = None;
-                            shared.pending_live.store(false, Ordering::Release);
-                            awaiting_unsuspend_state = false;
-                            shared
-                                .awaiting_unsuspend_state
-                                .store(false, Ordering::Release);
-                            current_owner = None;
-                            current_writer = None;
-                            // Reset point (6): permanent disconnect (`Lost`/`Ended`) clears
-                            // ownership recovery unless the parent `Sessions` is riding a bus/host
-                            // link outage (`host_offline`, `not_ready`, `bus_down`).
-                            let recoverable_bus_link = matches!(
-                                code.as_deref(),
-                                Some(code::HOST_OFFLINE | code::NOT_READY | code::BUS_DOWN)
-                            );
-                            if !recoverable_bus_link {
-                                last_transient_lease = None;
-                                was_durable_owner = false;
-                                transient_own = false;
-                            }
-                            conn_state = match code.as_deref() {
-                                Some(code::BRAIN_FAILED) => PanelConnState::Lost {
-                                    reason: LostReason::BrainFailed,
-                                    host: None,
-                                    detail: message,
-                                },
-                                Some(code::NAMESPACE_RESET) => PanelConnState::Lost {
-                                    reason: LostReason::NamespaceReset,
-                                    host: None,
-                                    detail: message,
-                                },
-                                Some(code::EXITING) => PanelConnState::Ended {
-                                    exit: exit_info.as_ref().map(|e| PanelExitInfo {
-                                        code: e.code,
-                                        signal: e.signal.clone(),
-                                    }),
-                                    ended_at_ms: Some(epoch_now_ms()),
-                                    ended_at_approx: false,
-                                    dismissible: false,
-                                },
-                                Some(code::TIMEOUT) => PanelConnState::Lost {
-                                    reason: LostReason::Timeout,
-                                    host: None,
-                                    detail: message,
-                                },
-                                Some(code::UNAVAILABLE | code::NO_HOST) => PanelConnState::Lost {
-                                    reason: LostReason::HostUnreachable,
-                                    host: None,
-                                    detail: message,
-                                },
-                                Some(code::REFUSED | code::NOT_FOUND) => PanelConnState::Lost {
-                                    reason: LostReason::Refused,
-                                    host: None,
-                                    detail: message,
-                                },
-                                Some(code::HOST_OFFLINE | code::NOT_READY) => {
-                                    PanelConnState::Reconnecting {
-                                        reason: ReconnectReason::HostOffline,
-                                        host: None,
-                                    }
-                                }
-                                Some(code::BUS_DOWN) => PanelConnState::Reconnecting {
-                                    reason: ReconnectReason::BusDropped,
-                                    host: None,
-                                },
-                                _ => PanelConnState::Lost {
-                                    reason: LostReason::HolderLost,
-                                    host: None,
-                                    detail: message,
-                                },
-                            };
-                            clear_session_on_leave_live(
-                                &vt_mutex,
-                                &mut working_screen,
-                                &theme,
-                                &mut clear_awaits_frame,
-                                &mut grow_repaint_due,
-                                &mut viewing_scrollback,
-                                &mut view_offset_zeroed,
-                                &mut screen_cleared,
-                                &mut cleared_for_delta,
-                            );
-                            meta_dirty = true;
-                            coalescer.mark_immediate();
+                    Event::Disconnected { code, message, .. } if !conn_state.is_ended() => {
+                        pending_live = None;
+                        shared.pending_live.store(false, Ordering::Release);
+                        awaiting_unsuspend_state = false;
+                        shared
+                            .awaiting_unsuspend_state
+                            .store(false, Ordering::Release);
+                        current_owner = None;
+                        current_writer = None;
+                        // Reset point (6): permanent disconnect (`Lost`/`Ended`) clears
+                        // ownership recovery unless the parent `Sessions` is riding a bus/host
+                        // link outage (`host_offline`, `not_ready`, `bus_down`).
+                        let recoverable_bus_link = matches!(
+                            code.as_deref(),
+                            Some(code::HOST_OFFLINE | code::NOT_READY | code::BUS_DOWN)
+                        );
+                        if !recoverable_bus_link {
+                            last_transient_lease = None;
+                            was_durable_owner = false;
+                            transient_own = false;
                         }
+                        conn_state = match code.as_deref() {
+                            Some(code::BRAIN_FAILED) => PanelConnState::Lost {
+                                reason: LostReason::BrainFailed,
+                                host: None,
+                                detail: message,
+                            },
+                            Some(code::NAMESPACE_RESET) => PanelConnState::Lost {
+                                reason: LostReason::NamespaceReset,
+                                host: None,
+                                detail: message,
+                            },
+                            Some(code::EXITING) => PanelConnState::Ended {
+                                exit: exit_info.as_ref().map(|e| PanelExitInfo {
+                                    code: e.code,
+                                    signal: e.signal.clone(),
+                                }),
+                                ended_at_ms: Some(epoch_now_ms()),
+                                ended_at_approx: false,
+                                dismissible: false,
+                            },
+                            Some(code::TIMEOUT) => PanelConnState::Lost {
+                                reason: LostReason::Timeout,
+                                host: None,
+                                detail: message,
+                            },
+                            Some(code::UNAVAILABLE | code::NO_HOST) => PanelConnState::Lost {
+                                reason: LostReason::HostUnreachable,
+                                host: None,
+                                detail: message,
+                            },
+                            Some(code::REFUSED | code::NOT_FOUND) => PanelConnState::Lost {
+                                reason: LostReason::Refused,
+                                host: None,
+                                detail: message,
+                            },
+                            Some(code::HOST_OFFLINE | code::NOT_READY) => {
+                                PanelConnState::Reconnecting {
+                                    reason: ReconnectReason::HostOffline,
+                                    host: None,
+                                }
+                            }
+                            Some(code::BUS_DOWN) => PanelConnState::Reconnecting {
+                                reason: ReconnectReason::BusDropped,
+                                host: None,
+                            },
+                            _ => PanelConnState::Lost {
+                                reason: LostReason::HolderLost,
+                                host: None,
+                                detail: message,
+                            },
+                        };
+                        clear_session_on_leave_live(
+                            &vt_mutex,
+                            &mut working_screen,
+                            &theme,
+                            &mut clear_awaits_frame,
+                            &mut grow_repaint_due,
+                            &mut viewing_scrollback,
+                            &mut view_offset_zeroed,
+                            &mut screen_cleared,
+                            &mut cleared_for_delta,
+                        );
+                        meta_dirty = true;
+                        coalescer.mark_immediate();
                     }
                     _ => {}
                 }
@@ -3045,8 +3038,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                         e.code(),
                         Some(code::NOT_OWNER | code::TOO_LARGE | code::READ_ONLY | code::OWNED)
                     ) {
-                        let mut guard =
-                            shared.published.lock().expect("published mutex poisoned");
+                        let mut guard = shared.published.lock().expect("published mutex poisoned");
                         guard.pending_take_refusals.push(TakeRefusal {
                             code: e.code().unwrap_or("error").to_owned(),
                             message: e.to_string(),
@@ -3081,11 +3073,7 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 }
                 Err(e) => log::debug!("terminal {id}: view did not move: {e}"),
             },
-            AsyncCmd::Repaint {
-                handle,
-                id,
-                shared,
-            } => {
+            AsyncCmd::Repaint { handle, id, shared } => {
                 shared.repaints_sent.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = termd.repaint(handle) {
                     if !matches!(e, Error::Disconnected { .. }) && !id.is_empty() {

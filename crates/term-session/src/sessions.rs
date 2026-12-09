@@ -14,7 +14,7 @@
 //!   never stall the window's event loop.
 //! - Remote terminals connect through a uniform per-`(host, ns)` [`SessionHub`] pool dialing
 //!   `rmuxai`'s generic byte-stream socket (`<bus_dir>/stream.sock`, [`Target::BusStream`]), driven
-//!   by [`BusLinkWatcher`] (`watch_links` + passive `SocketWatcher`, zero timers) with 1-RTT
+//!   by `BusLinkWatcher` (`watch_links` + passive `SocketWatcher`, zero timers) with 1-RTT
 //!   pipelined [`SessionHub::attach_batch`] on connect and reconnect.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -206,7 +206,10 @@ enum RemoteNsOutcome {
         host: String,
         ns: String,
         gen: u64,
-        items: Vec<(PendingRemoteSub, Result<TerminalSession, termd_client::Error>)>,
+        items: Vec<(
+            PendingRemoteSub,
+            Result<TerminalSession, termd_client::Error>,
+        )>,
     },
     BatchTransportFailed {
         host: String,
@@ -841,7 +844,7 @@ impl Sessions {
     }
 
     /// Configures `rmuxai`'s generic byte-stream socket (`<bus_dir>/stream.sock`) and starts (or
-    /// updates) the passive zero-timer [`BusLinkWatcher`].
+    /// updates) the passive zero-timer `BusLinkWatcher`.
     pub fn set_remote_stream_socket(&mut self, socket_path: PathBuf) {
         let changed = self.remote.socket_path.as_ref() != Some(&socket_path);
         self.remote.socket_path = Some(socket_path.clone());
@@ -1180,9 +1183,8 @@ impl Sessions {
             return;
         };
 
-        let batch: Vec<PendingRemoteSub> = std::mem::take(&mut ns_hub.pending)
-            .into_values()
-            .collect();
+        let batch: Vec<PendingRemoteSub> =
+            std::mem::take(&mut ns_hub.pending).into_values().collect();
         for req in &batch {
             ns_hub.in_flight.insert(req.wall_id.clone(), req.clone());
         }
@@ -1261,9 +1263,9 @@ impl Sessions {
             .live
             .iter()
             .filter_map(|(wid, t)| match &t.origin {
-                SessionOrigin::Remote {
-                    host: h, ns: n, ..
-                } if h == host && n == ns && !t.session.conn_state().is_ended() => {
+                SessionOrigin::Remote { host: h, ns: n, .. }
+                    if h == host && n == ns && !t.session.conn_state().is_ended() =>
+                {
                     Some(wid.clone())
                 }
                 _ => None,
@@ -1362,18 +1364,21 @@ impl Sessions {
                 .hubs
                 .entry((host.to_owned(), ns.clone()))
                 .or_default();
-            ns_hub.pending.entry(wid.clone()).or_insert(PendingRemoteSub {
-                wall_id: wid,
-                host: host.to_owned(),
-                ns,
-                terminal,
-                role,
-                restored: true,
-                resubscribe: true,
-                last_created_at,
-                seed,
-                notified_unavailable: false,
-            });
+            ns_hub
+                .pending
+                .entry(wid.clone())
+                .or_insert(PendingRemoteSub {
+                    wall_id: wid,
+                    host: host.to_owned(),
+                    ns,
+                    terminal,
+                    role,
+                    restored: true,
+                    resubscribe: true,
+                    last_created_at,
+                    seed,
+                    notified_unavailable: false,
+                });
         }
     }
 
@@ -1398,15 +1403,14 @@ impl Sessions {
             | RemoteAttachError::BadRequest(_)
             | RemoteAttachError::Other(_) => false,
         };
-        let keep_boot_unavailable = matches!(error, RemoteAttachError::BusStreamUnavailable(_))
-            && !self.remote.ever_served;
+        let keep_boot_unavailable =
+            matches!(error, RemoteAttachError::BusStreamUnavailable(_)) && !self.remote.ever_served;
 
         let Some(ns_hub) = self.remote.hubs.get_mut(&key) else {
             return;
         };
-        let drained: Vec<PendingRemoteSub> = std::mem::take(&mut ns_hub.pending)
-            .into_values()
-            .collect();
+        let drained: Vec<PendingRemoteSub> =
+            std::mem::take(&mut ns_hub.pending).into_values().collect();
         let mut keep = BTreeMap::new();
 
         for mut req in drained {

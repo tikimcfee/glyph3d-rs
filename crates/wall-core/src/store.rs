@@ -1716,6 +1716,24 @@ fn parse_fleet_panel(raw: Option<&serde_json::Value>) -> FleetPanelPlacement {
     out
 }
 
+fn rekey_split_node(node: &mut SplitNode, old_id: &str, new_id: &str) -> bool {
+    match node {
+        SplitNode::Leaf { id } => {
+            if id == old_id {
+                *id = new_id.to_owned();
+                true
+            } else {
+                false
+            }
+        }
+        SplitNode::Branch { a, b, .. } => {
+            let ca = rekey_split_node(a, old_id, new_id);
+            let cb = rekey_split_node(b, old_id, new_id);
+            ca || cb
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2446,23 +2464,5 @@ mod tests {
             split::leaves(&g.split.as_ref().unwrap().tree),
             vec![new.to_owned()]
         );
-    }
-}
-
-fn rekey_split_node(node: &mut SplitNode, old_id: &str, new_id: &str) -> bool {
-    match node {
-        SplitNode::Leaf { id } => {
-            if id == old_id {
-                *id = new_id.to_owned();
-                true
-            } else {
-                false
-            }
-        }
-        SplitNode::Branch { a, b, .. } => {
-            let ca = rekey_split_node(a, old_id, new_id);
-            let cb = rekey_split_node(b, old_id, new_id);
-            ca || cb
-        }
     }
 }

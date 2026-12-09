@@ -951,10 +951,8 @@ impl WallModel {
         entry.role = role;
         if !role_is_owner(role) {
             self.deferred_resizes.remove(id);
-            let had_unconfirmed_preview = self
-                .pending_resize
-                .get(id)
-                .is_some_and(|p| !p.fullscreen);
+            let had_unconfirmed_preview =
+                self.pending_resize.get(id).is_some_and(|p| !p.fullscreen);
             if had_unconfirmed_preview
                 && (entry.box_cols != entry.durable_cols || entry.box_rows != entry.durable_rows)
             {

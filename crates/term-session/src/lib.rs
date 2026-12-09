@@ -31,9 +31,9 @@ pub use sessions::{wall_id_for_extra, News, RemoteAttachOutcome, Sessions, NAMES
 pub use term_cells::{Modes, MouseTracking, Screen};
 pub use termd_client::{
     code, subscribe_raw, BusDialError, Capture, CaptureFormat, CaptureReply, Colors,
-    ConnectOptions, EndedInfo, Error, Flow, IfExists, Key, KeyAction, Mode, Mouse, MouseAction,
-    MouseButton, OptionAsAlt, OwnerInfo, ReleaseReply, Role, Size, StateEvent, StateReason,
-    StateYou, Subscribe, SubscribeExt, Suspend, SyncReply, TakeOptions, TakeReply, Target,
-    TermInfo, View, ViewReply, Welcome, WelcomeExt, WireError, WriterInfo, Modes as WireModes,
+    ConnectOptions, EndedInfo, Error, Flow, IfExists, Key, KeyAction, Mode, Modes as WireModes,
+    Mouse, MouseAction, MouseButton, OptionAsAlt, OwnerInfo, ReleaseReply, Role, Size, StateEvent,
+    StateReason, StateYou, Subscribe, SubscribeExt, Suspend, SyncReply, TakeOptions, TakeReply,
+    Target, TermInfo, View, ViewReply, Welcome, WelcomeExt, WireError, WriterInfo,
 };
 pub use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};

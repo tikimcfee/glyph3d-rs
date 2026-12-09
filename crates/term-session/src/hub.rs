@@ -612,16 +612,11 @@ impl SessionHub {
             .map(|(_, opts, seed)| self.prepare_subscribe(opts, seed))
             .collect();
         let mut pending = self.inner.begin_subscribe_n(items.len());
-        let replies = self
-            .inner
-            .termd_handle()
-            .subscribe_batch(&effective_reqs)?;
+        let replies = self.inner.termd_handle().subscribe_batch(&effective_reqs)?;
 
         let mut out = Vec::with_capacity(replies.len());
-        for (((wall_id, _, seed), req), reply) in items
-            .iter()
-            .zip(effective_reqs.iter())
-            .zip(replies.into_iter())
+        for (((wall_id, _, seed), req), reply) in
+            items.iter().zip(effective_reqs.iter()).zip(replies)
         {
             match reply {
                 Ok(sub) => {

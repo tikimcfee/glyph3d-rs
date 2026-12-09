@@ -270,13 +270,10 @@ pub(super) fn restored_remote_failure_state(
     match err {
         term_session::RemoteAttachError::NoTerminal { ended, .. } => match ended {
             Some(info) => wall_core::conn::PanelConnState::Ended {
-                exit: info
-                    .exit
-                    .as_ref()
-                    .map(|e| wall_core::conn::PanelExitInfo {
-                        code: e.code,
-                        signal: e.signal.clone(),
-                    }),
+                exit: info.exit.as_ref().map(|e| wall_core::conn::PanelExitInfo {
+                    code: e.code,
+                    signal: e.signal.clone(),
+                }),
                 ended_at_ms: Some(info.at_ms),
                 ended_at_approx: false,
                 dismissible: true,

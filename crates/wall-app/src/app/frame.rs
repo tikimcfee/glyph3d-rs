@@ -1014,7 +1014,7 @@ mod pointer_fidelity_tests {
 
     #[test]
     fn ime_preedit_target_skips_focused_watch_and_non_live_panels() {
-        use wall_core::conn::{PanelConnState, Role, ReconnectReason};
+        use wall_core::conn::{PanelConnState, ReconnectReason, Role};
 
         let mut wall = Wall::in_memory(RulesOptions {
             viewport: Size::new(1600.0, 1000.0),
@@ -1058,9 +1058,10 @@ mod pointer_fidelity_tests {
 /// Returns the focused terminal that may render inline IME preedit composition: it must be live
 /// and not read-only (`Role::Watch`).
 pub(super) fn ime_preedit_target(described: &Described) -> Option<&wall_core::wall::TerminalFrame> {
-    described.terminals.iter().find(|t| {
-        t.focused && t.conn_state.is_live() && t.role != wall_core::conn::Role::Watch
-    })
+    described
+        .terminals
+        .iter()
+        .find(|t| t.focused && t.conn_state.is_live() && t.role != wall_core::conn::Role::Watch)
 }
 
 /// Computes the world-space cursor top-left and cell size for inline IME preedit composition,

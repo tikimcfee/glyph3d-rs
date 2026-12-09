@@ -200,7 +200,6 @@ fn is_screen_completely_blank(screen: &term_cells::Screen) -> bool {
         && screen.link_spans.is_empty()
 }
 
-
 #[test]
 fn sessions_local_restart_clears_restores_and_emits_news_conn_state_and_role() {
     let scratch = ScratchDir::new("locrest");
@@ -1382,7 +1381,6 @@ fn local_attach_resize_sends_take_then_resize_and_confirms_role_and_size() {
     let _ = primary_server.join();
 }
 
-
 #[test]
 fn refused_take_before_resize_emits_user_notice_and_sends_no_resize() {
     let scratch = ScratchDir::new("takeref");
@@ -2139,7 +2137,6 @@ fn boot_list_for_boot_filters_first_status_follow_when_initial_list_fails() {
     let _ = primary_server.join();
 }
 
-
 /// Real scratch `g3d-termd` 1.9 end-to-end test: exercises `Sessions::{take, take_sync, release,
 /// viewport, sync_input, owner, last_writer}` and `News::{Owner, Writer, Role, TakeRefused}`.
 #[test]
@@ -2309,7 +2306,6 @@ fn protocol_1_9_live_sessions_owner_writer_take_release_viewport_and_sync() {
     let _ = sess_b.hub().stop();
 }
 
-
 /// the refusal cleanly with zero user notices and without disturbing the live session.
 #[test]
 fn viewport_unsupported_on_1_8_peer_is_ignored_silently() {
@@ -2387,9 +2383,6 @@ fn viewport_unsupported_on_1_8_peer_is_ignored_silently() {
     let _ = server.join();
 }
 
-/// Verifies alignment with `rmuxai` `acd2146` rounds 3–4 mux behavior:
-/// 1. `release` sent while a remote handle is `Reconnecting` still reaches `mux.sock` (canceling
-///    mux's stored `saved_lease`/`owed_attach` and demoting to `Attach` without `cols`/`rows`).
 /// Live attach/detach/reattach of extra namespaces (`t120`).
 #[test]
 fn live_attach_detach_and_reattach_extra_namespaces_preserves_ptys_and_indices() {
@@ -2613,4 +2606,3 @@ fn live_attach_detach_and_reattach_extra_namespaces_preserves_ptys_and_indices()
     let _ = agents_srv.join();
     let _ = primary_server.join();
 }
-

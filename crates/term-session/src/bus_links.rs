@@ -231,7 +231,7 @@ pub fn probe_bus_stream(socket_path: &Path, reason: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Events produced by [`BusLinkWatcher`] onto the window-facing `Sessions::pump` loop.
+/// Events produced by `BusLinkWatcher` onto the window-facing `Sessions::pump` loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BusLinkEvent {
     /// `stream.sock` could not be dialed (`ENOENT`, `ECONNREFUSED`, unsafe parent dir, UID
@@ -536,9 +536,7 @@ fn watch_links_loop(
                                     conn_served = true;
                                     ever_served = true;
                                     reported_unavailable = false;
-                                    let accept = seen_ver
-                                        .get(&host)
-                                        .is_none_or(|&prev| ver > prev);
+                                    let accept = seen_ver.get(&host).is_none_or(|&prev| ver > prev);
                                     if accept {
                                         seen_ver.insert(host.clone(), ver);
                                         push_link_event(

@@ -136,7 +136,11 @@ impl std::fmt::Display for BusDialError {
         if self.message.is_empty() {
             write!(f, "bus stream dial refused ({})", self.code)
         } else {
-            write!(f, "bus stream dial refused ({}): {}", self.code, self.message)
+            write!(
+                f,
+                "bus stream dial refused ({}): {}",
+                self.code, self.message
+            )
         }
     }
 }
@@ -261,10 +265,7 @@ impl From<io::Error> for Error {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// (1.10, feature `state_table`) Authoritative per-terminal state snapshot (`EVENT state`).
-    State {
-        handle: u32,
-        state: Box<StateEvent>,
-    },
+    State { handle: u32, state: Box<StateEvent> },
     /// Raw PTY bytes starting at byte cursor `seq`.
     Output {
         handle: u32,
@@ -769,10 +770,7 @@ impl TermdHandle {
     /// Subscribes with explicit [`Mode`], [`Flow`](crate::Flow), and 1.9/1.10 options.
     pub fn subscribe_with(&self, opts: &Subscribe) -> Result<Subscription, Error> {
         paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
-        self.request_with_effect(
-            Op::Subscribe(opts.clone()),
-            subscribe_pending_effect(opts),
-        )
+        self.request_with_effect(Op::Subscribe(opts.clone()), subscribe_pending_effect(opts))
     }
 
     /// Pipelines all `N` `subscribe` requests in ONE socket write burst (`1 RTT` total), returning
@@ -2512,11 +2510,7 @@ fn reconnect_and_restore(
     )))
 }
 
-fn apply_pending_effect(
-    shared: &Shared,
-    effect: PendingEffect,
-    outcome: &Result<Vec<u8>, Error>,
-) {
+fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result<Vec<u8>, Error>) {
     match effect {
         PendingEffect::None => {}
         PendingEffect::Subscribe {
@@ -3063,7 +3057,10 @@ mod tests {
         client.paste(9, sample).unwrap();
 
         let chunks = chunks_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(chunks.len() >= 3, "expected multiple chunks, got {chunks:?}");
+        assert!(
+            chunks.len() >= 3,
+            "expected multiple chunks, got {chunks:?}"
+        );
         for (_, more) in &chunks[..chunks.len() - 1] {
             assert!(*more);
         }
@@ -3731,11 +3728,8 @@ mod tests {
             let mut dec = FrameDecoder::default();
             let hello = read_raw_frame(&mut s2, &mut dec).unwrap();
             assert_eq!(hello.ty, ty::HELLO);
-            let mut reply_burst = frame::encode_json(
-                ty::WELCOME,
-                0,
-                &mock_welcome("inst-remote", 3, 16 << 20),
-            );
+            let mut reply_burst =
+                frame::encode_json(ty::WELCOME, 0, &mock_welcome("inst-remote", 3, 16 << 20));
             let state_ev = WireEvent::State(Box::new(StateEvent {
                 ver: 7,
                 generation: 3,
@@ -3837,7 +3831,10 @@ mod tests {
                 let f = read_raw_frame(&mut s1, &mut dec1).unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                 assert_eq!(v["op"], "subscribe");
-                reqs1.push((v["req"].as_u64().unwrap(), v["id"].as_str().unwrap().to_owned()));
+                reqs1.push((
+                    v["req"].as_u64().unwrap(),
+                    v["id"].as_str().unwrap().to_owned(),
+                ));
             }
             for (idx, (req, _id)) in reqs1.iter().enumerate() {
                 let h = (idx + 1) as u32;
@@ -3884,10 +3881,16 @@ mod tests {
                 let f = read_raw_frame(&mut s2, &mut dec2).unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                 assert_eq!(v["op"], "subscribe");
-                assert_eq!(v["role"], "attach", "state_events handle re-subscribes Attach");
+                assert_eq!(
+                    v["role"], "attach",
+                    "state_events handle re-subscribes Attach"
+                );
                 assert_eq!(v["state_events"], true);
                 assert!(v["last_created_at"].as_u64().is_some());
-                reqs2.push((v["req"].as_u64().unwrap(), v["id"].as_str().unwrap().to_owned()));
+                reqs2.push((
+                    v["req"].as_u64().unwrap(),
+                    v["id"].as_str().unwrap().to_owned(),
+                ));
             }
             for (idx, (req, id)) in reqs2.iter().enumerate() {
                 if id == "t23" {
