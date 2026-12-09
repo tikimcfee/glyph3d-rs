@@ -419,7 +419,10 @@ struct TrackedSub {
     flow: Option<crate::Flow>,
     viewport: Option<Size>,
     state_events: bool,
-    suspended: bool,
+    /// Per-handle suspend flag ONLY (`wall.hide` / `Op::Suspend { handle }`). Orthogonal to
+    /// `SubTable.conn_suspended` (`Op::Suspend { all: true }`), matching `g3d-termd`
+    /// (`is_suspended = handle_suspended || conn_suspended`).
+    handle_suspended: bool,
     last_created_at: Option<u64>,
 }
 
@@ -487,6 +490,9 @@ struct ConnState {
 struct SubTable {
     by_handle: BTreeMap<u32, TrackedSub>,
     status_follow: Option<Option<u64>>,
+    /// Connection-wide suspend flag (`Op::Suspend { all: Some(true), suspended }`), orthogonal to
+    /// per-handle [`TrackedSub::handle_suspended`].
+    conn_suspended: bool,
 }
 
 struct Shared {
@@ -779,7 +785,20 @@ impl TermdHandle {
         &self,
         reqs: &[Subscribe],
     ) -> Result<Vec<Result<Subscription, Error>>, Error> {
-        if reqs.is_empty() {
+        self.subscribe_batch_with_conn_suspend(reqs, false)
+    }
+
+    /// Same as [`Self::subscribe_batch`], optionally prepending `Op::Suspend { all: Some(true),
+    /// suspended: true }` as the first request in the same 1-RTT write burst when `conn_suspended`
+    /// is true and the daemon advertises `suspend`. Each `Subscribe` in `reqs` carries ONLY its
+    /// orthogonal per-handle `suspended` flag.
+    pub fn subscribe_batch_with_conn_suspend(
+        &self,
+        reqs: &[Subscribe],
+        conn_suspended: bool,
+    ) -> Result<Vec<Result<Subscription, Error>>, Error> {
+        let prepend_conn_suspend = conn_suspended && self.welcome().has_feature("suspend");
+        if reqs.is_empty() && !prepend_conn_suspend {
             return Ok(Vec::new());
         }
         for opts in reqs {
@@ -790,16 +809,50 @@ impl TermdHandle {
         let start = Instant::now();
         self.wait_until_writable()?;
 
-        let count = reqs.len() as u64;
-        let base_req = self.shared.next_req.fetch_add(count, Ordering::Relaxed);
+        let count = reqs.len() as u64 + u64::from(prepend_conn_suspend);
+        let mut next_req = self.shared.next_req.fetch_add(count, Ordering::Relaxed);
         let max_frame = self.shared.max_frame_bytes();
 
-        let mut combined = Vec::with_capacity(reqs.len() * 192);
+        let mut combined = Vec::with_capacity(reqs.len() * 192 + 96);
+        let mut suspend_chan: Option<(u64, mpsc::Receiver<Result<Vec<u8>, Error>>)> = None;
         let mut channels = Vec::with_capacity(reqs.len());
-        let mut pending_entries = Vec::with_capacity(reqs.len());
+        let mut pending_entries =
+            Vec::with_capacity(reqs.len() + usize::from(prepend_conn_suspend));
 
-        for (i, opts) in reqs.iter().enumerate() {
-            let req = base_req + i as u64;
+        if prepend_conn_suspend {
+            let req = next_req;
+            next_req += 1;
+            let bytes = frame::encode_json(
+                ty::REQUEST,
+                0,
+                &Request {
+                    req,
+                    op: Op::Suspend(Suspend {
+                        handle: None,
+                        all: Some(true),
+                        suspended: true,
+                    }),
+                },
+            );
+            combined.extend_from_slice(&bytes);
+            let (tx, rx) = mpsc::sync_channel(1);
+            suspend_chan = Some((req, rx));
+            pending_entries.push((
+                req,
+                PendingReq {
+                    tx,
+                    effect: PendingEffect::Suspend {
+                        handle: None,
+                        all: true,
+                        suspended: true,
+                    },
+                },
+            ));
+        }
+
+        for opts in reqs {
+            let req = next_req;
+            next_req += 1;
             let bytes = frame::encode_json(
                 ty::REQUEST,
                 0,
@@ -853,6 +906,9 @@ impl TermdHandle {
         if let Err(io_err) = write_result {
             let fatal = {
                 let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+                if let Some((sreq, _)) = &suspend_chan {
+                    state.pending.remove(sreq);
+                }
                 for (req, _) in &channels {
                     state.pending.remove(req);
                 }
@@ -862,6 +918,29 @@ impl TermdHandle {
                 return Err(fatal.to_error());
             }
             return Err(Error::Io(io_err));
+        }
+
+        if let Some((sreq, srx)) = suspend_chan {
+            let remaining = timeout
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_millis(1));
+            match srx.recv_timeout(remaining) {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    if matches!(err, Error::Disconnected { .. } | Error::Io(_)) {
+                        return Err(err);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+                    state.pending.remove(&sreq);
+                    return Err(Error::Timeout {
+                        op: "suspend",
+                        timeout,
+                    });
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.disconnected_err()),
+            }
         }
 
         let mut results = Vec::with_capacity(channels.len());
@@ -1563,6 +1642,7 @@ impl Termd {
             subs: Mutex::new(SubTable {
                 by_handle: BTreeMap::new(),
                 status_follow: None,
+                conn_suspended: false,
             }),
             closed_by_client: AtomicBool::new(false),
             dialing: AtomicBool::new(false),
@@ -2311,11 +2391,12 @@ fn reconnect_and_restore(
     let _ = new_sock.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = new_sock.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let (subs_snapshot, status_follow) = {
+    let (subs_snapshot, status_follow, conn_suspended) = {
         let table = shared.subs.lock().expect("subs mutex poisoned");
         (
             table.by_handle.values().cloned().collect::<Vec<_>>(),
             table.status_follow,
+            table.conn_suspended,
         )
     };
 
@@ -2323,7 +2404,27 @@ fn reconnect_and_restore(
     let supports_state_table = welcome.has_feature("state_table");
     let supports_suspend = welcome.has_feature("suspend");
 
-    let mut burst = Vec::with_capacity(subs_snapshot.len() * 192 + 64);
+    let mut burst = Vec::with_capacity(subs_snapshot.len() * 192 + 128);
+    let mut suspend_req: Option<u64> = None;
+    if conn_suspended && supports_suspend {
+        // Restore the orthogonal connection-wide suspend flag BEFORE the N pipelined `Subscribe`
+        // frames so `g3d-termd` inherits `conn_suspended = true` onto every re-subscribed handle
+        // without polluting per-handle `handle_suspended` (which `all: false` cannot clear).
+        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
+        burst.extend_from_slice(&frame::encode_json(
+            ty::REQUEST,
+            0,
+            &Request {
+                req,
+                op: Op::Suspend(Suspend {
+                    handle: None,
+                    all: Some(true),
+                    suspended: true,
+                }),
+            },
+        ));
+        suspend_req = Some(req);
+    }
     let mut pending_subs: HashMap<u64, TrackedSub> = HashMap::with_capacity(subs_snapshot.len());
     for tracked in subs_snapshot {
         let want_role = if tracked.role == Role::Watch {
@@ -2349,7 +2450,7 @@ fn reconnect_and_restore(
             lease: None,
             viewport: supports_viewport.then_some(tracked.viewport).flatten(),
             state_events: (tracked.state_events && supports_state_table).then_some(true),
-            suspended: (tracked.suspended && supports_suspend).then_some(true),
+            suspended: (tracked.handle_suspended && supports_suspend).then_some(true),
             last_created_at: tracked.last_created_at,
         };
         let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
@@ -2393,7 +2494,7 @@ fn reconnect_and_restore(
     let mut closed_handles = Vec::new();
     let mut updated_subs = BTreeMap::new();
 
-    while !pending_subs.is_empty() || status_req.is_some() {
+    while !pending_subs.is_empty() || status_req.is_some() || suspend_req.is_some() {
         let frame = match read_next_frame(&mut new_sock, &mut new_decoder) {
             Ok(f) => f,
             Err(err) => {
@@ -2417,6 +2518,10 @@ fn reconnect_and_restore(
                     });
                 }
             };
+            if suspend_req == Some(head.req) {
+                suspend_req = None;
+                continue;
+            }
             if status_req == Some(head.req) {
                 status_req = None;
                 continue;
@@ -2538,7 +2643,7 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                             flow,
                             viewport,
                             state_events,
-                            suspended,
+                            handle_suspended: suspended,
                             last_created_at: sub.created_at.or(last_created_at),
                         },
                     );
@@ -2567,12 +2672,10 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
             if outcome.is_ok() {
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
                 if all {
-                    for tracked in table.by_handle.values_mut() {
-                        tracked.suspended = suspended;
-                    }
+                    table.conn_suspended = suspended;
                 } else if let Some(h) = handle {
                     if let Some(tracked) = table.by_handle.get_mut(&h) {
-                        tracked.suspended = suspended;
+                        tracked.handle_suspended = suspended;
                     }
                 }
             }
@@ -2702,7 +2805,8 @@ fn route_json_event(
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
                 if let Some(tracked) = table.by_handle.get_mut(&handle) {
                     tracked.last_created_at = Some(state.created_at);
-                    tracked.suspended = state.you.suspended;
+                    // Do NOT copy `state.you.suspended` into `handle_suspended`: `you.suspended`
+                    // is the effective `handle_suspended || conn_suspended` OR.
                     tracked.viewport = state.you.viewport;
                 }
             }
@@ -3984,6 +4088,273 @@ mod tests {
                 }),
             }
         ));
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reconnect_while_conn_suspended_pipelines_suspend_all_before_subscribes_and_preserves_handle_flags()
+    {
+        let scratch = ScratchDir::new("susp-ortho");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (restart1_tx, restart1_rx) = mpsc::channel::<()>();
+        let (restart2_tx, restart2_rx) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            // Generation 1: subscribe t1 (visible) and t2 (handle-suspended), receive all:true,
+            // send EVENT state with effective you.suspended=true for t1, then ERROR restart.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec1 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-ortho", 1, 0),
+            ))
+            .unwrap();
+
+            for idx in 1..=2u32 {
+                let f = read_raw_frame(&mut s1, &mut dec1).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                assert_eq!(v["op"], "subscribe");
+                if idx == 1 {
+                    assert!(v.get("suspended").is_none());
+                } else {
+                    assert_eq!(v["suspended"], true);
+                }
+                s1.write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({
+                        "req": req, "ok": true, "handle": idx, "role": "attach",
+                        "seq": 1, "cols": 80, "rows": 24, "created_at": 100 + u64::from(idx)
+                    }),
+                ))
+                .unwrap();
+            }
+
+            // Receive Op::Suspend { all: true, suspended: true }.
+            let sf = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let sv: serde_json::Value = serde_json::from_slice(&sf.payload).unwrap();
+            assert_eq!(sv["op"], "suspend");
+            assert_eq!(sv["all"], true);
+            assert_eq!(sv["suspended"], true);
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": sv["req"], "ok": true}),
+            ))
+            .unwrap();
+
+            // Send an EVENT state with effective `you.suspended = true` on handle 1; client MUST
+            // NOT copy that effective OR into handle 1's per-handle `handle_suspended` flag!
+            s1.write_all(&frame::encode_json(
+                ty::EVENT,
+                1,
+                &serde_json::json!({
+                    "ev": "state", "ver": 2, "generation": 1, "created_at": 101,
+                    "cols": 80, "rows": 24,
+                    "modes": {
+                        "alt": false, "mouse": false, "mouse_sgr": false,
+                        "bracketed_paste": false, "app_cursor": false, "focus": false
+                    },
+                    "title": "", "pwd": "", "owner": null, "last_writer": null,
+                    "you": { "conn": 10, "role": "attach", "transient": false, "suspended": true }
+                }),
+            ))
+            .unwrap();
+
+            restart1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "upgrade"),
+            ))
+            .unwrap();
+            drop(s1);
+
+            // Generation 2: reconnect burst MUST send `suspend { all: true, suspended: true }`
+            // FIRST, then `t1` with `suspended` unset (visible), then `t2` with `suspended: true`!
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-ortho", 2, 0),
+            ))
+            .unwrap();
+
+            let mut burst = Vec::new();
+            for _ in 0..3 {
+                let f = read_raw_frame(&mut s2, &mut dec2).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                burst.push(v);
+            }
+            assert_eq!(
+                burst[0]["op"], "suspend",
+                "first request in conn-suspended reconnect burst must be Op::Suspend(all=true)"
+            );
+            assert_eq!(burst[0]["all"], true);
+            assert_eq!(burst[0]["suspended"], true);
+            assert!(burst[0].get("handle").is_none());
+
+            let sub1 = burst.iter().find(|v| v["id"] == "t1").unwrap();
+            let sub2 = burst.iter().find(|v| v["id"] == "t2").unwrap();
+            assert!(
+                sub1.get("suspended").is_none() || sub1["suspended"] == false,
+                "visible handle t1 must NOT be resubscribed with handle_suspended=true: {sub1}"
+            );
+            assert_eq!(
+                sub2["suspended"], true,
+                "individually hidden handle t2 must keep handle_suspended=true: {sub2}"
+            );
+
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": burst[0]["req"], "ok": true}),
+            ))
+            .unwrap();
+            for (h, sub) in [(1u32, sub1), (2u32, sub2)] {
+                s2.write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({
+                        "req": sub["req"], "ok": true, "handle": h, "role": "attach",
+                        "seq": 2, "cols": 80, "rows": 24, "created_at": 100 + u64::from(h)
+                    }),
+                ))
+                .unwrap();
+            }
+
+            // Now receive `suspend { all: true, suspended: false }` -> MUST clear conn_suspended
+            // ONLY and MUST NOT clear t2's per-handle `handle_suspended`!
+            let uf = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let uv: serde_json::Value = serde_json::from_slice(&uf.payload).unwrap();
+            assert_eq!(uv["op"], "suspend");
+            assert_eq!(uv["all"], true);
+            assert_eq!(uv["suspended"], false);
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": uv["req"], "ok": true}),
+            ))
+            .unwrap();
+
+            restart2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            s2.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "upgrade2"),
+            ))
+            .unwrap();
+            drop(s2);
+
+            // Generation 3: conn_suspended is now false (no suspend frame in burst), t1 stays
+            // unsuspended, and t2 STILL carries per-handle `suspended: true`!
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut dec3 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s3, &mut dec3).unwrap();
+            s3.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-ortho", 3, 0),
+            ))
+            .unwrap();
+            let mut burst3 = Vec::new();
+            for _ in 0..2 {
+                let f = read_raw_frame(&mut s3, &mut dec3).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                burst3.push(v);
+            }
+            assert!(
+                burst3.iter().all(|v| v["op"] == "subscribe"),
+                "no conn_suspended frame expected after all=false: {burst3:?}"
+            );
+            let s3_t1 = burst3.iter().find(|v| v["id"] == "t1").unwrap();
+            let s3_t2 = burst3.iter().find(|v| v["id"] == "t2").unwrap();
+            assert!(s3_t1.get("suspended").is_none() || s3_t1["suspended"] == false);
+            assert_eq!(
+                s3_t2["suspended"], true,
+                "all=false must NOT wipe t2's orthogonal per-handle suspended flag: {s3_t2}"
+            );
+            for (h, sub) in [(1u32, s3_t1), (2u32, s3_t2)] {
+                s3.write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({
+                        "req": sub["req"], "ok": true, "handle": h, "role": "attach",
+                        "seq": 3, "cols": 80, "rows": 24, "created_at": 100 + u64::from(h)
+                    }),
+                ))
+                .unwrap();
+            }
+            let _ = read_raw_frame(&mut s3, &mut dec3);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let s1 = client
+            .subscribe_with(&Subscribe {
+                state_events: Some(true),
+                ..subscribe_raw("t1", Role::Attach)
+            })
+            .unwrap();
+        assert_eq!(s1.handle, 1);
+        let s2 = client
+            .subscribe_with(&Subscribe {
+                state_events: Some(true),
+                suspended: Some(true),
+                ..subscribe_raw("t2", Role::Attach)
+            })
+            .unwrap();
+        assert_eq!(s2.handle, 2);
+
+        client
+            .suspend(&Suspend {
+                handle: None,
+                all: Some(true),
+                suspended: true,
+            })
+            .unwrap();
+        // Wait for the effective-suspended `EVENT state` on handle 1 before restarting.
+        let ev = client
+            .events()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(ev, Event::State { handle: 1, .. }));
+
+        restart1_tx.send(()).unwrap();
+        loop {
+            match client.events().recv_timeout(Duration::from_secs(3)).unwrap() {
+                Event::Reconnected {
+                    generation: Some(2),
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+
+        client
+            .suspend(&Suspend {
+                handle: None,
+                all: Some(true),
+                suspended: false,
+            })
+            .unwrap();
+        restart2_tx.send(()).unwrap();
+        loop {
+            match client.events().recv_timeout(Duration::from_secs(3)).unwrap() {
+                Event::Reconnected {
+                    generation: Some(3),
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
 
         drop(client);
         server.join().unwrap();

@@ -185,6 +185,9 @@ struct RemoteNsHub {
     gen: u64,
     dialing: bool,
     subscribing: bool,
+    /// Whether this connection has already had the current `window_suspended` flag applied via
+    /// `Op::Suspend { all: true }` (either prepended to the first `attach_batch` or sent directly).
+    conn_suspended_synced: bool,
     pending: BTreeMap<String, PendingRemoteSub>,
     in_flight: BTreeMap<String, PendingRemoteSub>,
 }
@@ -206,6 +209,7 @@ enum RemoteNsOutcome {
         host: String,
         ns: String,
         gen: u64,
+        batch_conn_suspended: bool,
         items: Vec<(
             PendingRemoteSub,
             Result<TerminalSession, termd_client::Error>,
@@ -741,14 +745,17 @@ impl Sessions {
     }
 
     /// Sets individual panel `id`'s visibility (`true` = `wall.show`, `false` = `wall.hide`),
-    /// sending per-handle `Op::Suspend` when effective visibility changes.
+    /// always maintaining the orthogonal per-handle `Op::Suspend` flag on `g3d-termd`.
     pub fn set_panel_visible(&mut self, id: &str, visible: bool) {
         if let Some(tracked) = self.live.get(id) {
             tracked.session.set_visible(visible);
         }
-        // Keep any queued remote re-subscribe seed aligned with panel visibility.
+        // Keep any queued or in-flight remote subscribe seed aligned with panel visibility.
         for ns_hub in self.remote.hubs.values_mut() {
             if let Some(req) = ns_hub.pending.get_mut(id) {
+                req.seed.panel_visible = visible;
+            }
+            if let Some(req) = ns_hub.in_flight.get_mut(id) {
                 req.seed.panel_visible = visible;
             }
         }
@@ -756,13 +763,10 @@ impl Sessions {
 
     /// Sets window-wide suspension (minimize / occlude vs restore).
     ///
-    /// - On `suspended == true`: releases transient leases locally, then sends ONE connection-wide
-    ///   `Op::Suspend { all: Some(true), suspended: true }` per active hub.
-    /// - On `suspended == false`: marks every visible panel `awaiting_unsuspend_state = true` so
-    ///   pre-hide `role`/`owner`/`size` are never acted upon, then sends ONE connection-wide
-    ///   `Op::Suspend { all: Some(true), suspended: false }` per active hub when all panels on
-    ///   that hub are shown (or per-handle `suspended: false` for only the shown panels when some
-    ///   panels on that hub are individually hidden).
+    /// Connection-wide suspend (`conn_suspended`) is orthogonal to per-handle suspend
+    /// (`handle_suspended`, `is_suspended = handle_suspended || conn_suspended` in `g3d-termd`),
+    /// so this ALWAYS sends ONE `Op::Suspend { all: Some(true), suspended }` frame per connected
+    /// hub — even if a hub currently has 0 handles or has individually hidden panels.
     pub fn set_window_suspended(&mut self, suspended: bool) {
         if self.window_suspended == suspended {
             return;
@@ -775,66 +779,22 @@ impl Sessions {
             for req in ns_hub.pending.values_mut() {
                 req.seed.window_suspended = suspended;
             }
+            for req in ns_hub.in_flight.values_mut() {
+                req.seed.window_suspended = suspended;
+            }
         }
 
-        // Helper to emit 1 connection-wide `Op::Suspend { all: true }` when possible.
-        let dispatch_for_hub = |hub: &SessionHub, handles: &[(u32, bool)]| {
-            if handles.is_empty() {
-                return;
+        self.hub.send_suspend_all(suspended);
+        for extra in &self.extras {
+            if let Some(ref ehub) = extra.hub {
+                ehub.send_suspend_all(suspended);
             }
-            if suspended {
-                hub.send_suspend_all(true);
-            } else if handles.iter().all(|&(_, pv)| pv) {
-                hub.send_suspend_all(false);
-            } else {
-                for &(h, pv) in handles {
-                    if pv {
-                        hub.send_suspend_handle(h, false);
-                    }
-                }
-            }
-        };
-
-        let primary_handles: Vec<(u32, bool)> = self
-            .live
-            .values()
-            .filter(|t| matches!(t.origin, SessionOrigin::Primary) && !t.session.is_ended())
-            .map(|t| (t.session.handle(), t.session.is_panel_visible()))
-            .collect();
-        dispatch_for_hub(&self.hub, &primary_handles);
-
-        for (idx, extra) in self.extras.iter().enumerate() {
-            let Some(ref ehub) = extra.hub else {
-                continue;
-            };
-            let handles: Vec<(u32, bool)> = self
-                .live
-                .values()
-                .filter(|t| {
-                    matches!(t.origin, SessionOrigin::Extra { idx: i, .. } if i == idx)
-                        && !t.session.is_ended()
-                })
-                .map(|t| (t.session.handle(), t.session.is_panel_visible()))
-                .collect();
-            dispatch_for_hub(ehub, &handles);
         }
-
-        for ((host, ns), ns_hub) in &self.remote.hubs {
-            let Some(ref rhub) = ns_hub.hub else {
-                continue;
-            };
-            let handles: Vec<(u32, bool)> = self
-                .live
-                .values()
-                .filter(|t| {
-                    matches!(
-                        &t.origin,
-                        SessionOrigin::Remote { host: h, ns: n, .. } if h == host && n == ns
-                    ) && !t.session.is_ended()
-                })
-                .map(|t| (t.session.handle(), t.session.is_panel_visible()))
-                .collect();
-            dispatch_for_hub(rhub, &handles);
+        for ns_hub in self.remote.hubs.values_mut() {
+            if let Some(ref rhub) = ns_hub.hub {
+                rhub.send_suspend_all(suspended);
+                ns_hub.conn_suspended_synced = true;
+            }
         }
     }
 
@@ -1189,6 +1149,11 @@ impl Sessions {
             ns_hub.in_flight.insert(req.wall_id.clone(), req.clone());
         }
         ns_hub.subscribing = true;
+        let batch_conn_suspended = self.window_suspended;
+        let prepend_conn_suspend = batch_conn_suspended && !ns_hub.conn_suspended_synced;
+        if prepend_conn_suspend {
+            ns_hub.conn_suspended_synced = true;
+        }
         let gen = ns_hub.gen;
         let worker_hub = hub.clone_handle();
         let outcomes = Arc::clone(&self.remote.outcomes);
@@ -1208,24 +1173,26 @@ impl Sessions {
                     (req.wall_id.clone(), sub, req.seed.clone())
                 })
                 .collect();
-            let outcome = match worker_hub.attach_batch(&sub_items) {
-                Ok(results) => {
-                    let items = batch.into_iter().zip(results).collect();
-                    RemoteNsOutcome::BatchAttached {
+            let outcome =
+                match worker_hub.attach_batch_with_conn_suspend(&sub_items, prepend_conn_suspend) {
+                    Ok(results) => {
+                        let items = batch.into_iter().zip(results).collect();
+                        RemoteNsOutcome::BatchAttached {
+                            host: host_owned,
+                            ns: ns_owned,
+                            gen,
+                            batch_conn_suspended,
+                            items,
+                        }
+                    }
+                    Err(err) => RemoteNsOutcome::BatchTransportFailed {
                         host: host_owned,
                         ns: ns_owned,
                         gen,
-                        items,
-                    }
-                }
-                Err(err) => RemoteNsOutcome::BatchTransportFailed {
-                    host: host_owned,
-                    ns: ns_owned,
-                    gen,
-                    reqs: batch,
-                    error: RemoteAttachError::from_termd_error(err),
-                },
-            };
+                        reqs: batch,
+                        error: RemoteAttachError::from_termd_error(err),
+                    },
+                };
             if let Ok(mut guard) = outcomes.lock() {
                 guard.push_back(outcome);
             }
@@ -2411,6 +2378,9 @@ impl Sessions {
                 .take();
             if let Some(new_hub) = arrived_hub {
                 log::info!("extra termd ({}) connected", self.extras[idx].name);
+                if self.window_suspended {
+                    let _ = new_hub.suspend_all_sync(true);
+                }
                 let alive_terms = new_hub.list().ok();
                 self.extras[idx].hub = Some(new_hub);
                 if let Some(terms) = alive_terms {
@@ -2865,7 +2835,12 @@ impl Sessions {
                     let accepted = match self.remote.hubs.get_mut(&key) {
                         Some(ns_hub) if ns_hub.gen == gen => {
                             ns_hub.dialing = false;
+                            ns_hub.conn_suspended_synced = false;
                             hub.set_theme(self.options.theme.clone());
+                            if self.window_suspended && ns_hub.pending.is_empty() {
+                                hub.send_suspend_all(true);
+                                ns_hub.conn_suspended_synced = true;
+                            }
                             ns_hub.hub = Some(hub);
                             true
                         }
@@ -2947,6 +2922,7 @@ impl Sessions {
                     host,
                     ns,
                     gen,
+                    batch_conn_suspended,
                     items,
                 } => {
                     let key = (host.clone(), ns.clone());
@@ -2960,6 +2936,7 @@ impl Sessions {
                     if !valid {
                         continue;
                     }
+                    let mut mounted_ids: Vec<String> = Vec::new();
                     for (req, result) in items {
                         let in_flight = self
                             .remote
@@ -2971,9 +2948,14 @@ impl Sessions {
                             continue;
                         };
                         let restored = in_flight.restored && req.restored;
+                        let latest_panel_visible = in_flight.seed.panel_visible;
+                        let panel_vis_changed = latest_panel_visible != req.seed.panel_visible;
                         if !req.resubscribe {
                             match result {
                                 Ok(mut session) => {
+                                    if panel_vis_changed {
+                                        session.set_visible(latest_panel_visible);
+                                    }
                                     if session.pump() {
                                         any_screen_changed = true;
                                     }
@@ -2996,6 +2978,7 @@ impl Sessions {
                                         },
                                     );
                                     tracked.reported_state_cursor = early_cursor;
+                                    mounted_ids.push(req.wall_id.clone());
                                     self.live.insert(req.wall_id.clone(), tracked);
                                     news.push(News::RemoteAttached {
                                         id: req.wall_id.clone(),
@@ -3036,6 +3019,9 @@ impl Sessions {
                             }
                             match result {
                                 Ok(mut new_session) => {
+                                    if panel_vis_changed {
+                                        new_session.set_visible(latest_panel_visible);
+                                    }
                                     if new_session.pump() {
                                         any_screen_changed = true;
                                     }
@@ -3084,6 +3070,7 @@ impl Sessions {
                                             state: Box::new(state),
                                         });
                                     }
+                                    mounted_ids.push(req.wall_id.clone());
                                     self.live.insert(req.wall_id, next);
                                 }
                                 Err(err) if err.is_code(code::NO_TERMINAL) => {
@@ -3157,6 +3144,18 @@ impl Sessions {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if self.window_suspended != batch_conn_suspended {
+                        if let Some(ref rhub) =
+                            self.remote.hubs.get(&key).and_then(|h| h.hub.as_ref())
+                        {
+                            rhub.send_suspend_all(self.window_suspended);
+                        }
+                        for id in &mounted_ids {
+                            if let Some(tracked) = self.live.get(id) {
+                                tracked.session.note_window_suspended(self.window_suspended);
                             }
                         }
                     }

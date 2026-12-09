@@ -812,20 +812,22 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
                 "suspend" => {
                     let suspended = v["suspended"].as_bool().unwrap();
                     let is_all = v["all"].as_bool() == Some(true);
-                    send_reply(&mut s, req, serde_json::json!({}));
                     if is_all && !suspended {
+                        send_reply(&mut s, req, serde_json::json!({}));
                         let _ = all_unsuspend_seen_tx.send(());
-                    }
-                    if !is_all && v["handle"].as_u64() == Some(u64::from(t1_handle)) {
+                    } else if !is_all && v["handle"].as_u64() == Some(u64::from(t1_handle)) {
                         if suspended {
                             // While suspended, handset takes Own and resizes to 120x40; per v2,
                             // ZERO frames are sent to this suspended subscriber!
+                            send_reply(&mut s, req, serde_json::json!({}));
                             let _ = suspend_true_seen_tx.send(());
                         } else {
                             let _ = unsuspend_seen_tx.send(());
                             // Hold post-unsuspend state briefly while client tests that stale
                             // pre-hide `resize`/`take` calls are blocked!
                             let _ = allow_unsuspend_reply_rx.recv_timeout(Duration::from_secs(5));
+                            // Match real `g3d-termd` ordering (PROTOCOL.md §suspend): queue
+                            // post-unsuspend `EVENT state` + `REPAINT` BEFORE replying `ok`!
                             send_state(
                                 &mut s,
                                 t1_handle,
@@ -848,7 +850,10 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
                                 Some("take"),
                             );
                             send_repaint(&mut s, t1_handle, 120, 40, b"HANDSET-120x40");
+                            send_reply(&mut s, req, serde_json::json!({}));
                         }
+                    } else {
+                        send_reply(&mut s, req, serde_json::json!({}));
                     }
                 }
                 "sync" => send_reply(&mut s, req, serde_json::json!({"seq": 1})),
@@ -900,16 +905,23 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
     // Release authoritative post-unsuspend `EVENT state` (Attach, handset, 120x40) + `REPAINT`.
     allow_unsuspend_reply_tx.send(()).unwrap();
     let mut post_unsuspend_state = None;
+    let mut refusals: Vec<String> = Vec::new();
     assert!(wake.wait_until(Duration::from_secs(5), || {
         let (_, news) = sessions.pump();
         for n in news {
-            if let News::State { id, state } = n {
-                if id == "t1" && state.ver == 7 {
+            match n {
+                News::State { id, state } if id == "t1" && state.ver == 7 => {
                     post_unsuspend_state = Some(*state);
                 }
+                News::TakeRefused { id, code, .. } if id == "t1" => {
+                    refusals.push(code);
+                }
+                _ => {}
             }
         }
         post_unsuspend_state.is_some()
+            && refusals.iter().any(|c| c == code::BUSY)
+            && refusals.iter().any(|c| c == code::NOT_OWNER)
             && sessions.screen("t1").is_some_and(|s| {
                 (s.cols, s.rows) == (120, 40) && screen_text(s).contains("HANDSET-120x40")
             })
@@ -2099,6 +2111,568 @@ fn bus_stream_24_handle_1_rtt_pipelined_attach_host_link_reconnect_and_exact_off
     stop.store(true, Ordering::Release);
     let _ = stream_srv.join();
     prim_stop.store(true, Ordering::Release);
+    let _ = prim_srv.join();
+}
+
+/// Regression test for B1, B2 (local subscribe, local restart, remote HostLink reconnect while
+/// window-suspended), B3 (`wall.hide`/`wall.show` while window-suspended), R6 (deferred resize
+/// dispatched once unsuspend settles when still Own), and N3 (EVENT state + REPAINT before ok).
+///
+/// The mock servers faithfully enforce `g3d-termd`'s orthogonal `handle_suspended || conn_suspended`
+/// rule, so every one of B1–B3 fails on `e50e32c7`.
+#[test]
+fn two_flag_suspend_mixed_visibility_background_subscribe_and_reconnect() {
+    use std::collections::HashMap;
+
+    let scratch = ScratchDir::new("susp2flag");
+    let prim_sock = scratch.socket("termd-prim.sock");
+    let stream_sock = scratch.socket("stream.sock");
+
+    let prim_listener = UnixListener::bind(&prim_sock).unwrap();
+    let (restart_tx, restart_rx) = mpsc::channel::<()>();
+    let (gen2_ready_tx, gen2_ready_rx) = mpsc::channel::<()>();
+    let (resize_seen_tx, resize_seen_rx) = mpsc::channel::<(u16, u16)>();
+    let (t1_hide_while_min_tx, t1_hide_while_min_rx) = mpsc::channel::<()>();
+    let (t2_show_while_min_tx, t2_show_while_min_rx) = mpsc::channel::<()>();
+    let t2_frames_while_hidden = Arc::new(AtomicUsize::new(0));
+    let t2_frames_bg = Arc::clone(&t2_frames_while_hidden);
+
+    // Local primary mock modeling exact `g3d-termd` orthogonal `handle_suspended || conn_suspended`.
+    let prim_srv = thread::spawn(move || {
+        #[derive(Clone)]
+        struct HandleState {
+            id: String,
+            handle_suspended: bool,
+            ver: u64,
+        }
+
+        let mut gen = 0u64;
+        for conn_idx in 0..2usize {
+            gen += 1;
+            let (mut s, _) = prim_listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_frame(&mut s, &mut dec).unwrap();
+            send_welcome_1_10(&mut s, "ortho-prim", gen, 10 + gen);
+
+            let mut conn_suspended = false;
+            let mut handles: HashMap<u32, HandleState> = HashMap::new();
+            let mut id_to_handle: HashMap<String, u32> = HashMap::new();
+            let mut next_h = 1u32;
+            let mut phase_tag = 0usize;
+
+            while let Some(f) = read_frame(&mut s, &mut dec) {
+                if f.ty != ty::REQUEST {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                match v["op"].as_str().unwrap_or("") {
+                    "status_follow" => {
+                        send_reply(&mut s, req, serde_json::json!({"interval_ms": 500}))
+                    }
+                    "subscribe" => {
+                        let tid = v["id"].as_str().unwrap().to_owned();
+                        let h = *id_to_handle.entry(tid.clone()).or_insert_with(|| {
+                            let cur = next_h;
+                            next_h += 1;
+                            cur
+                        });
+                        let handle_suspended = v["suspended"].as_bool().unwrap_or(false);
+                        let st = HandleState {
+                            id: tid.clone(),
+                            handle_suspended,
+                            ver: 1,
+                        };
+                        let eff_susp = handle_suspended || conn_suspended;
+                        handles.insert(h, st);
+                        if conn_idx == 1 && handles.len() == 3 {
+                            // Verify B2b reconnect burst preserved orthogonal flags on gen 2!
+                            assert!(
+                                conn_suspended,
+                                "B2b: reconnect while window-suspended must restore conn_suspended=true BEFORE subscribes"
+                            );
+                            for hs in handles.values() {
+                                if hs.id == "t1" {
+                                    assert!(
+                                        hs.handle_suspended,
+                                        "B2b: hidden t1 must stay handle_suspended=true on reconnect"
+                                    );
+                                } else {
+                                    assert!(
+                                        !hs.handle_suspended,
+                                        "B2b: visible {} must NOT become handle_suspended on reconnect",
+                                        hs.id
+                                    );
+                                }
+                            }
+                            let _ = gen2_ready_tx.send(());
+                        }
+                        send_reply(
+                            &mut s,
+                            req,
+                            serde_json::json!({
+                                "handle": h, "role": "own", "seq": 1, "cols": 80, "rows": 24,
+                                "generation": gen, "created_at": 200 + u64::from(h)
+                            }),
+                        );
+                        if !eff_susp {
+                            send_state(
+                                &mut s,
+                                h,
+                                1,
+                                gen,
+                                200 + u64::from(h),
+                                80,
+                                24,
+                                &tid,
+                                Some(&OwnerInfo {
+                                    conn: 10 + gen,
+                                    client: "wall".into(),
+                                    transient: false,
+                                }),
+                                10 + gen,
+                                Role::Own,
+                                false,
+                                None,
+                                false,
+                                None,
+                            );
+                            send_repaint(
+                                &mut s,
+                                h,
+                                80,
+                                24,
+                                format!("INIT-G{gen}-{tid}").as_bytes(),
+                            );
+                        }
+                    }
+                    "suspend" => {
+                        let suspended = v["suspended"].as_bool().unwrap();
+                        let is_all = v["all"].as_bool() == Some(true);
+                        if is_all {
+                            let prev_conn = conn_suspended;
+                            conn_suspended = suspended;
+                            if prev_conn && !conn_suspended {
+                                phase_tag += 1;
+                                // Deliver post-unsuspend EVENT state + REPAINT BEFORE `ok` ONLY
+                                // for handles whose `handle_suspended == false`!
+                                let mut keys: Vec<u32> = handles.keys().copied().collect();
+                                keys.sort();
+                                for h in keys {
+                                    let st = handles.get_mut(&h).unwrap();
+                                    if !st.handle_suspended {
+                                        st.ver += 1;
+                                        send_state(
+                                            &mut s,
+                                            h,
+                                            st.ver,
+                                            gen,
+                                            200 + u64::from(h),
+                                            80,
+                                            24,
+                                            &st.id,
+                                            Some(&OwnerInfo {
+                                                conn: 10 + gen,
+                                                client: "wall".into(),
+                                                transient: false,
+                                            }),
+                                            10 + gen,
+                                            Role::Own,
+                                            false,
+                                            None,
+                                            false,
+                                            None,
+                                        );
+                                        send_repaint(
+                                            &mut s,
+                                            h,
+                                            80,
+                                            24,
+                                            format!("UNSUSP-G{gen}-P{phase_tag}-{}", st.id)
+                                                .as_bytes(),
+                                        );
+                                        if st.id == "t2" && phase_tag == 1 {
+                                            t2_frames_bg.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            send_reply(&mut s, req, serde_json::json!({}));
+                        } else if let Some(h) = v["handle"].as_u64().map(|x| x as u32) {
+                            if let Some(st) = handles.get_mut(&h) {
+                                let was_eff = st.handle_suspended || conn_suspended;
+                                st.handle_suspended = suspended;
+                                let now_eff = st.handle_suspended || conn_suspended;
+                                if conn_suspended && st.id == "t1" && suspended {
+                                    let _ = t1_hide_while_min_tx.send(());
+                                }
+                                if conn_suspended && st.id == "t2" && !suspended {
+                                    let _ = t2_show_while_min_tx.send(());
+                                }
+                                if was_eff && !now_eff {
+                                    st.ver += 1;
+                                    send_state(
+                                        &mut s,
+                                        h,
+                                        st.ver,
+                                        gen,
+                                        200 + u64::from(h),
+                                        80,
+                                        24,
+                                        &st.id,
+                                        Some(&OwnerInfo {
+                                            conn: 10 + gen,
+                                            client: "wall".into(),
+                                            transient: false,
+                                        }),
+                                        10 + gen,
+                                        Role::Own,
+                                        false,
+                                        None,
+                                        false,
+                                        None,
+                                    );
+                                    send_repaint(
+                                        &mut s,
+                                        h,
+                                        80,
+                                        24,
+                                        format!("SHOW-{}", st.id).as_bytes(),
+                                    );
+                                }
+                            }
+                            send_reply(&mut s, req, serde_json::json!({}));
+                        }
+                    }
+                    "resize" => {
+                        let cols = v["cols"].as_u64().unwrap_or(0) as u16;
+                        let rows = v["rows"].as_u64().unwrap_or(0) as u16;
+                        let _ = resize_seen_tx.send((cols, rows));
+                        send_reply(&mut s, req, serde_json::json!({}));
+                    }
+                    _ => send_reply(&mut s, req, serde_json::json!({})),
+                }
+                if conn_idx == 0 && restart_rx.try_recv().is_ok() {
+                    let _ = s.write_all(&frame::encode_json(
+                        ty::ERROR,
+                        0,
+                        &WireError::new(code::RESTART, "upgrade while minimized"),
+                    ));
+                    break;
+                }
+            }
+        }
+    });
+
+    // Remote `stream.sock` mock modeling exact `g3d-termd` orthogonal `handle || conn` suspend!
+    let stream_listener = UnixListener::bind(&stream_sock).unwrap();
+    stream_listener.set_nonblocking(true).unwrap();
+    let stop_stream = Arc::new(AtomicBool::new(false));
+    let stop_stream_bg = Arc::clone(&stop_stream);
+    let (link_tx, link_rx) = mpsc::channel::<String>();
+    let link_rx = Arc::new(Mutex::new(link_rx));
+    let remote_dial_count = Arc::new(AtomicUsize::new(0));
+    let remote_dial_bg = Arc::clone(&remote_dial_count);
+
+    let stream_srv = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_stream_bg.load(Ordering::Acquire) {
+            match stream_listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    let Some(req) = read_json_line(&mut s) else {
+                        continue;
+                    };
+                    match req["op"].as_str().unwrap_or("") {
+                        "watch_links" => {
+                            let rx = Arc::clone(&link_rx);
+                            workers.push(thread::spawn(move || {
+                                let _ = s.write_all(
+                                    b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-s\",\"up\":true,\"ver\":1}\n",
+                                );
+                                let guard = rx.lock().unwrap();
+                                while let Ok(ev) = guard.recv() {
+                                    if s.write_all(ev.as_bytes()).is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                        "dial" => {
+                            let dial_n = remote_dial_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                            workers.push(thread::spawn(move || {
+                                let _ = s.write_all(b"{\"ok\":true}\n");
+                                let mut dec = FrameDecoder::default();
+                                if read_frame(&mut s, &mut dec).is_none() {
+                                    return;
+                                }
+                                send_welcome_1_10(&mut s, "rem-ortho", dial_n as u64, 50);
+                                let mut conn_suspended = false;
+                                let mut handle_suspended = false;
+                                let mut subbed = false;
+                                let mut ver = 1u64;
+                                while let Some(f) = read_frame(&mut s, &mut dec) {
+                                    if f.ty != ty::REQUEST {
+                                        continue;
+                                    }
+                                    let v: serde_json::Value =
+                                        serde_json::from_slice(&f.payload).unwrap();
+                                    let r = v["req"].as_u64().unwrap();
+                                    match v["op"].as_str().unwrap_or("") {
+                                        "subscribe" => {
+                                            subbed = true;
+                                            handle_suspended =
+                                                v["suspended"].as_bool().unwrap_or(false);
+                                            send_reply(
+                                                &mut s,
+                                                r,
+                                                serde_json::json!({
+                                                    "handle": 1, "role": "attach", "seq": 1,
+                                                    "cols": 80, "rows": 24,
+                                                    "generation": dial_n as u64, "created_at": 777
+                                                }),
+                                            );
+                                            if !(handle_suspended || conn_suspended) {
+                                                send_state(
+                                                    &mut s,
+                                                    1,
+                                                    ver,
+                                                    dial_n as u64,
+                                                    777,
+                                                    80,
+                                                    24,
+                                                    "rem",
+                                                    None,
+                                                    50,
+                                                    Role::Attach,
+                                                    false,
+                                                    None,
+                                                    false,
+                                                    None,
+                                                );
+                                                send_repaint(
+                                                    &mut s,
+                                                    1,
+                                                    80,
+                                                    24,
+                                                    format!("REM-LIVE-D{dial_n}").as_bytes(),
+                                                );
+                                            }
+                                        }
+                                        "suspend" => {
+                                            let susp = v["suspended"].as_bool().unwrap();
+                                            let is_all = v["all"].as_bool() == Some(true);
+                                            let was_eff = handle_suspended || conn_suspended;
+                                            if is_all {
+                                                conn_suspended = susp;
+                                            } else {
+                                                handle_suspended = susp;
+                                            }
+                                            let now_eff = handle_suspended || conn_suspended;
+                                            if subbed && was_eff && !now_eff {
+                                                ver += 1;
+                                                send_state(
+                                                    &mut s,
+                                                    1,
+                                                    ver,
+                                                    dial_n as u64,
+                                                    777,
+                                                    80,
+                                                    24,
+                                                    "rem",
+                                                    None,
+                                                    50,
+                                                    Role::Attach,
+                                                    false,
+                                                    None,
+                                                    false,
+                                                    None,
+                                                );
+                                                send_repaint(
+                                                    &mut s,
+                                                    1,
+                                                    80,
+                                                    24,
+                                                    format!("REM-UNSUSP-D{dial_n}").as_bytes(),
+                                                );
+                                            }
+                                            send_reply(&mut s, r, serde_json::json!({}));
+                                        }
+                                        _ => send_reply(&mut s, r, serde_json::json!({})),
+                                    }
+                                }
+                            }));
+                        }
+                        _ => {
+                            let _ = s.write_all(b"{\"ok\":true}\n");
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&prim_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_stream_socket(stream_sock);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.bus_host_link_up("peer-s") == Some(true)
+    }));
+
+    // Mount t1 (visible), t2 (individually hidden), and remote `peer-s/agents/rem`.
+    sessions.adopt("t1").unwrap();
+    sessions.adopt("t2").unwrap();
+    let rem_id = "peer-s/agents/rem";
+    assert_eq!(
+        sessions.attach_remote(rem_id).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen("t1")
+            .is_some_and(|s| screen_text(s).contains("INIT-G1-t1"))
+            && sessions
+                .screen("t2")
+                .is_some_and(|s| screen_text(s).contains("INIT-G1-t2"))
+            && sessions
+                .screen(rem_id)
+                .is_some_and(|s| screen_text(s).contains("REM-LIVE-D1"))
+    }));
+
+    // B1: hide t2, minimize window, restore window -> t1 MUST unfreeze (conn_suspended cleared),
+    // while t2 stays handle-suspended (0 frames).
+    sessions.panel_hidden("t2");
+    sessions.set_window_suspended(true);
+    sessions.set_window_suspended(false);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        !sessions
+            .session("t1")
+            .unwrap()
+            .is_awaiting_unsuspend_state()
+            && sessions
+                .screen("t1")
+                .is_some_and(|s| screen_text(s).contains("UNSUSP-G1-P1-t1"))
+    }));
+    assert_eq!(
+        t2_frames_while_hidden.load(Ordering::Relaxed),
+        0,
+        "hidden t2 must stay handle-suspended across window restore"
+    );
+
+    // B3 + B2a: minimize window; while minimized, show t2, hide t1, AND open brand-new t3!
+    sessions.set_window_suspended(true);
+    sessions.panel_shown("t2");
+    sessions.panel_hidden("t1");
+    t1_hide_while_min_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B3: wall.hide while minimized must send per-handle suspend(true)");
+    t2_show_while_min_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B3: wall.show while minimized must send per-handle suspend(false)");
+    sessions.adopt("t3").unwrap();
+
+    // B2c: while STILL minimized, drop & recover remote peer-s (`HostLink down -> up`) so the
+    // remote `attach_batch` runs while window_suspended == true!
+    link_tx
+        .send("{\"ev\":\"link\",\"host\":\"peer-s\",\"up\":false,\"ver\":2}\n".into())
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state(rem_id),
+            Some(PanelConnState::Reconnecting { .. })
+        )
+    }));
+    link_tx
+        .send("{\"ev\":\"link\",\"host\":\"peer-s\",\"up\":true,\"ver\":3}\n".into())
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        remote_dial_count.load(Ordering::SeqCst) >= 2
+            && sessions.conn_state(rem_id).is_some_and(|c| c.is_live())
+    }));
+
+    // B2b: while STILL minimized, trigger local primary `ERROR restart` (trigger with a benign
+    // repaint write so server loop reads a frame and sends ERROR restart). Because the connection
+    // is suspended, `g3d-termd` streams 0 frames on gen 2 until restore — wait for gen 2 burst
+    // completion on the server, then verify restore promotes `pending_live` -> `Live(gen=2)`.
+    restart_tx.send(()).unwrap();
+    sessions.repaint("t2");
+    gen2_ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B2b: primary reconnect burst must complete on generation 2 while minimized");
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.session("t2").unwrap().is_pending_live()
+    }));
+
+    // Now restore the window! Also test R6: queue a resize on Own `t2` during
+    // `awaiting_unsuspend_state` and assert it IS dispatched once post-unsuspend state lands!
+    sessions.set_window_suspended(false);
+    assert!(sessions
+        .session("t2")
+        .unwrap()
+        .is_awaiting_unsuspend_state());
+    sessions.resize("t2", 104, 32);
+
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        matches!(
+            sessions.conn_state("t2"),
+            Some(PanelConnState::Live { generation: 2, .. })
+        ) && !sessions
+            .session("t2")
+            .unwrap()
+            .is_awaiting_unsuspend_state()
+            && !sessions
+                .session("t3")
+                .unwrap()
+                .is_awaiting_unsuspend_state()
+            && !sessions
+                .session(rem_id)
+                .unwrap()
+                .is_awaiting_unsuspend_state()
+            && sessions
+                .screen("t2")
+                .is_some_and(|s| screen_text(s).contains("UNSUSP-G2-P1-t2"))
+            && sessions
+                .screen("t3")
+                .is_some_and(|s| screen_text(s).contains("UNSUSP-G2-P1-t3"))
+            && sessions
+                .screen(rem_id)
+                .is_some_and(|s| screen_text(s).contains("REM-UNSUSP-D2"))
+    }));
+    // Verify R6: deferred resize during `awaiting_unsuspend_state` landed cleanly!
+    assert_eq!(
+        resize_seen_rx.recv_timeout(Duration::from_secs(5)),
+        Ok((104, 32)),
+        "R6: resize queued during awaiting_unsuspend_state while Own must dispatch after unsuspend"
+    );
+    // Verify B3: t1 (hidden while minimized) stayed suspended and received NO restore repaint!
+    assert!(
+        !screen_text(sessions.screen("t1").unwrap()).contains("UNSUSP-G2"),
+        "B3: t1 hidden while minimized must stay suspended on restore"
+    );
+
+    drop(link_tx);
+    drop(sessions);
+    stop_stream.store(true, Ordering::Release);
+    let _ = stream_srv.join();
     let _ = prim_srv.join();
 }
 

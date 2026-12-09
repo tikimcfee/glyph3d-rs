@@ -39,12 +39,6 @@ impl Default for SessionSeed {
     }
 }
 
-impl SessionSeed {
-    pub(crate) fn effective_visible(&self) -> bool {
-        self.panel_visible && !self.window_suspended
-    }
-}
-
 /// Current lifecycle state of the underlying `g3d-termd` connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DaemonState {
@@ -604,7 +598,18 @@ impl SessionHub {
         &self,
         items: &[(String, Subscribe, SessionSeed)],
     ) -> Result<Vec<Result<TerminalSession, Error>>, Error> {
-        if items.is_empty() {
+        self.attach_batch_with_conn_suspend(items, false)
+    }
+
+    /// Same as [`Self::attach_batch`], optionally prepending `Op::Suspend { all: Some(true),
+    /// suspended: true }` as the first frame in the 1-RTT burst so fresh connections opened while
+    /// the window is suspended inherit `conn_suspended` without polluting per-handle suspend flags.
+    pub fn attach_batch_with_conn_suspend(
+        &self,
+        items: &[(String, Subscribe, SessionSeed)],
+        conn_suspended: bool,
+    ) -> Result<Vec<Result<TerminalSession, Error>>, Error> {
+        if items.is_empty() && !conn_suspended {
             return Ok(Vec::new());
         }
         let effective_reqs: Vec<Subscribe> = items
@@ -612,7 +617,10 @@ impl SessionHub {
             .map(|(_, opts, seed)| self.prepare_subscribe(opts, seed))
             .collect();
         let mut pending = self.inner.begin_subscribe_n(items.len());
-        let replies = self.inner.termd_handle().subscribe_batch(&effective_reqs)?;
+        let replies = self
+            .inner
+            .termd_handle()
+            .subscribe_batch_with_conn_suspend(&effective_reqs, conn_suspended)?;
 
         let mut out = Vec::with_capacity(replies.len());
         for (((wall_id, _, seed), req), reply) in
@@ -639,15 +647,32 @@ impl SessionHub {
         Ok(out)
     }
 
+    /// Synchronously sets the connection-wide suspend flag (`Op::Suspend { all: Some(true) }`)
+    /// when the daemon advertises `suspend`. Used before adopting handles on a freshly-reconnected
+    /// extra hub while the window is already suspended.
+    pub(crate) fn suspend_all_sync(&self, suspended: bool) -> Result<(), Error> {
+        if !self.inner.termd_handle().welcome().has_feature("suspend") {
+            return Ok(());
+        }
+        self.inner.termd_handle().suspend(&Suspend {
+            handle: None,
+            all: Some(true),
+            suspended,
+        })
+    }
+
     fn prepare_subscribe(&self, opts: &Subscribe, seed: &SessionSeed) -> Subscribe {
         let welcome = self.inner.termd_handle().welcome();
         let mut effective = opts.clone();
         if effective.state_events.is_none() && welcome.has_feature("state_table") {
             effective.state_events = Some(true);
         }
+        // Per-handle suspend ONLY (`!seed.panel_visible`): window-wide suspension is orthogonal
+        // and carried by `conn_suspended` (`Op::Suspend { all: true }`), never baked into the
+        // per-handle flag (which `all: false` cannot clear).
         if effective.suspended.is_none()
             && welcome.has_feature("suspend")
-            && !seed.effective_visible()
+            && !seed.panel_visible
         {
             effective.suspended = Some(true);
         }

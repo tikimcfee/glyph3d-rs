@@ -787,11 +787,15 @@ impl TerminalSession {
 
     /// Marks this individual panel visible (`wall.show`) or hidden (`wall.hide`).
     ///
-    /// - On hide (`false`): releases any transient lease first (in FIFO order), then sends
-    ///   per-handle `Op::Suspend { handle: Some(h), all: None, suspended: true }`.
-    /// - On show (`true`): marks `awaiting_unsuspend_state = true` so pre-hide `role`/`owner`/`size`
-    ///   never drive decisions, then sends `Op::Suspend { handle: Some(h), all: None, suspended: false }`
-    ///   (unless the entire window is currently suspended).
+    /// Per-handle suspend (`handle_suspended`) is orthogonal to connection-wide window suspend
+    /// (`conn_suspended`), so `Op::Suspend { handle: Some(h), all: None, suspended: !visible }` is
+    /// ALWAYS sent whenever `panel_visible` changes, even while the window is suspended.
+    ///
+    /// - When effective visibility transitions `true -> false`: releases any transient lease first
+    ///   (in FIFO order), then sends per-handle suspend.
+    /// - When effective visibility transitions `false -> true`: marks `awaiting_unsuspend_state =
+    ///   true` so pre-hide `role`/`owner`/`size` never drive decisions before the post-unsuspend
+    ///   `EVENT state` lands.
     pub fn set_visible(&self, visible: bool) {
         let prev_panel = self.shared.panel_visible.swap(visible, Ordering::AcqRel);
         if prev_panel == visible {
@@ -800,12 +804,11 @@ impl TerminalSession {
         let win_susp = self.shared.window_suspended.load(Ordering::Acquire);
         let prev_eff = prev_panel && !win_susp;
         let next_eff = visible && !win_susp;
-        if prev_eff == next_eff {
-            return;
-        }
-
         let supports_suspend = self.hub.termd_handle().welcome().has_feature("suspend");
-        if !next_eff {
+        let can_send_suspend =
+            supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
+
+        if prev_eff && !next_eff {
             self.shared
                 .awaiting_unsuspend_state
                 .store(false, Ordering::Release);
@@ -825,18 +828,8 @@ impl TerminalSession {
                 window_suspended: win_susp,
                 awaiting_unsuspend: false,
             });
-            if supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended() {
-                self.hub.send_async(AsyncCmd::Suspend {
-                    req: Suspend {
-                        handle: Some(self.handle),
-                        all: None,
-                        suspended: true,
-                    },
-                });
-            }
-        } else {
-            let awaiting =
-                supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
+        } else if !prev_eff && next_eff {
+            let awaiting = can_send_suspend;
             self.shared
                 .awaiting_unsuspend_state
                 .store(awaiting, Ordering::Release);
@@ -845,21 +838,31 @@ impl TerminalSession {
                 window_suspended: win_susp,
                 awaiting_unsuspend: awaiting,
             });
-            if awaiting {
-                self.hub.send_async(AsyncCmd::Suspend {
-                    req: Suspend {
-                        handle: Some(self.handle),
-                        all: None,
-                        suspended: false,
-                    },
-                });
-            }
+        } else {
+            // Window is currently suspended (`prev_eff == false && next_eff == false`): still keep
+            // worker `panel_visible` and termd's orthogonal per-handle `handle_suspended` in sync
+            // so restoring the window later unfreezes shown panels and keeps hidden ones quiet.
+            self.inbox.push_control(WorkerControl::Visibility {
+                panel_visible: visible,
+                window_suspended: win_susp,
+                awaiting_unsuspend: false,
+            });
+        }
+
+        if can_send_suspend {
+            self.hub.send_async(AsyncCmd::Suspend {
+                req: Suspend {
+                    handle: Some(self.handle),
+                    all: None,
+                    suspended: !visible,
+                },
+            });
         }
     }
 
     /// Updates window-wide suspension state locally on this session without emitting a per-handle
     /// `Op::Suspend` (because `Sessions::set_window_suspended` sends ONE connection-wide
-    /// `Op::Suspend { all: Some(true), suspended }` frame per active hub!).
+    /// `Op::Suspend { all: Some(true), suspended }` frame per connected hub).
     pub(crate) fn note_window_suspended(&self, window_suspended: bool) {
         let prev_win = self
             .shared
@@ -871,11 +874,8 @@ impl TerminalSession {
         let panel_vis = self.shared.panel_visible.load(Ordering::Acquire);
         let prev_eff = panel_vis && !prev_win;
         let next_eff = panel_vis && !window_suspended;
-        if prev_eff == next_eff {
-            return;
-        }
         let supports_suspend = self.hub.termd_handle().welcome().has_feature("suspend");
-        if !next_eff {
+        if prev_eff && !next_eff {
             self.shared
                 .awaiting_unsuspend_state
                 .store(false, Ordering::Release);
@@ -895,7 +895,7 @@ impl TerminalSession {
                 window_suspended,
                 awaiting_unsuspend: false,
             });
-        } else {
+        } else if !prev_eff && next_eff {
             let awaiting =
                 supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
             self.shared
@@ -905,6 +905,14 @@ impl TerminalSession {
                 panel_visible: panel_vis,
                 window_suspended,
                 awaiting_unsuspend: awaiting,
+            });
+        } else {
+            // Individually hidden panel while window visibility toggles: keep worker's
+            // `window_suspended` accurate without marking `awaiting_unsuspend_state`.
+            self.inbox.push_control(WorkerControl::Visibility {
+                panel_visible: panel_vis,
+                window_suspended,
+                awaiting_unsuspend: false,
             });
         }
     }
@@ -1249,7 +1257,32 @@ impl TerminalSession {
     }
 
     fn send_resize_inner(&self, cols: u16, rows: u16, take_first: bool) {
-        if !self.accepts_input() || self.is_awaiting_unsuspend_state() {
+        if self.is_awaiting_unsuspend_state()
+            && (self.is_live() || self.is_pending_live())
+            && self.role() != Role::Watch
+        {
+            if take_first {
+                // Never blindly steal ownership before post-unsuspend `EVENT state` reveals the
+                // current owner; emit a refusal so `wall-core` snaps any preview box back.
+                if let Ok(mut guard) = self.shared.published.lock() {
+                    guard.pending_take_refusals.push(TakeRefusal {
+                        code: code::BUSY.to_owned(),
+                        message: "panel is refreshing after show; retry".to_owned(),
+                        owner: None,
+                    });
+                }
+                self.shared.has_news.store(true, Ordering::Release);
+                (self.hub.wake_fn())();
+            } else {
+                self.inbox.push_control(WorkerControl::DeferredResize {
+                    cols,
+                    rows,
+                    take_first: false,
+                });
+            }
+            return;
+        }
+        if !self.accepts_input() {
             return;
         }
         self.shared.resize_asked.store(true, Ordering::Release);
@@ -1289,7 +1322,21 @@ impl TerminalSession {
     }
 
     pub fn send_take(&self, opts: TakeOptions) {
-        if !self.accepts_input() || self.is_awaiting_unsuspend_state() {
+        if !self.accepts_input() {
+            return;
+        }
+        if self.is_awaiting_unsuspend_state() {
+            // Never blindly send a pre-hide `take` before post-unsuspend `EVENT state` lands;
+            // push a refusal so `wall-core` snaps any preview box back instead of sticking.
+            if let Ok(mut guard) = self.shared.published.lock() {
+                guard.pending_take_refusals.push(TakeRefusal {
+                    code: code::BUSY.to_owned(),
+                    message: "panel is refreshing after show; retry".to_owned(),
+                    owner: None,
+                });
+            }
+            self.shared.has_news.store(true, Ordering::Release);
+            (self.hub.wake_fn())();
             return;
         }
         if opts.size.is_some() {
@@ -1477,6 +1524,7 @@ fn session_worker_loop(
             .upgrade()
             .is_some_and(|h| h.termd_handle().welcome().has_feature("suspend"));
     let mut awaiting_unsuspend_state = false;
+    let mut deferred_unsuspend_resize: Option<(u16, u16, bool)> = None;
     let mut saw_state_this_conn = false;
     let mut recall_sent_for_conn = false;
     let mut reclaim_sent_for_conn = false;
@@ -1512,6 +1560,7 @@ fn session_worker_loop(
                     let next_eff = panel_visible && !window_suspended;
                     awaiting_unsuspend_state = awaiting_unsuspend;
                     if !next_eff {
+                        deferred_unsuspend_resize = None;
                         // Reset point (7): hiding cancels any pending recall.
                         if last_transient_lease.take().is_some() {
                             transient_own = false;
@@ -1546,6 +1595,13 @@ fn session_worker_loop(
                         meta_dirty = true;
                         coalescer.mark_dirty();
                     }
+                }
+                WorkerControl::DeferredResize {
+                    cols,
+                    rows,
+                    take_first,
+                } => {
+                    deferred_unsuspend_resize = Some((cols, rows, take_first));
                 }
             }
         }
@@ -1945,6 +2001,7 @@ fn session_worker_loop(
                     }
                     Event::Closed { ended, .. } => {
                         closed = true;
+                        deferred_unsuspend_resize = None;
                         pending_live = None;
                         shared.pending_live.store(false, Ordering::Release);
                         awaiting_unsuspend_state = false;
@@ -2027,6 +2084,7 @@ fn session_worker_loop(
                     }
                     Event::Reconnecting { .. } => {
                         if !conn_state.is_ended() {
+                            deferred_unsuspend_resize = None;
                             pending_live = None;
                             shared.pending_live.store(false, Ordering::Release);
                             saw_state_this_conn = false;
@@ -2074,6 +2132,7 @@ fn session_worker_loop(
                         }
                     }
                     Event::Disconnected { code, message, .. } if !conn_state.is_ended() => {
+                        deferred_unsuspend_resize = None;
                         pending_live = None;
                         shared.pending_live.store(false, Ordering::Release);
                         awaiting_unsuspend_state = false;
@@ -2173,6 +2232,38 @@ fn session_worker_loop(
         //    `saw_state_this_conn`, and all queued wire events have drained).
         if let PanelConnState::Live { generation, .. } = &conn_state {
             if !inbox.has_queued_items() && !awaiting_unsuspend_state {
+                // Flush any user resize queued during the brief `awaiting_unsuspend_state`
+                // window using the fresh post-unsuspend role/owner (never silently dropping it).
+                if effective_visible && !closed && exit_info.is_none() {
+                    if let Some((cols, rows, take_first)) = deferred_unsuspend_resize.take() {
+                        if current_role == Role::Own || take_first {
+                            shared.resize_asked.store(true, Ordering::Release);
+                            if let Some(hub) = hub_weak.upgrade() {
+                                hub.send_async(AsyncCmd::Resize {
+                                    handle,
+                                    id: session_id.clone(),
+                                    cols,
+                                    rows,
+                                    take_first,
+                                    shared: Arc::clone(&shared),
+                                    wake: hub.wake_fn(),
+                                });
+                            }
+                        } else {
+                            // Demoted while hidden: push a refusal so `wall-core` snaps the
+                            // preview box back and offers ownership confirmation cleanly.
+                            if let Ok(mut guard) = shared.published.lock() {
+                                guard.pending_take_refusals.push(TakeRefusal {
+                                    code: code::NOT_OWNER.to_owned(),
+                                    message: "only the owner resizes; use take".to_owned(),
+                                    owner: current_owner.clone(),
+                                });
+                            }
+                            shared.has_news.store(true, Ordering::Release);
+                            wake();
+                        }
+                    }
+                }
                 if !effective_visible {
                     if last_transient_lease.take().is_some() {
                         transient_own = false;

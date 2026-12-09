@@ -31,6 +31,14 @@ pub(crate) enum WorkerControl {
     RecallRefused,
     /// `take(if_vacant)` durable wake reclaim refused.
     DurableReclaimRefused,
+    /// User resize queued while `awaiting_unsuspend_state == true`; dispatched once the
+    /// post-unsuspend `EVENT state` settles role/owner (or rejected with `NOT_OWNER` if demoted
+    /// while hidden, so `wall-core` snaps the preview box back).
+    DeferredResize {
+        cols: u16,
+        rows: u16,
+        take_first: bool,
+    },
 }
 
 struct QueueState {
