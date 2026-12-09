@@ -1203,7 +1203,12 @@ fn parse_fleet_action(
             })
         }
         "wall.practice.edit" => {
-            let (pre, content) = split_practice_args(args, raw_after_verb, PRACTICE_EDIT_USAGE)?;
+            let (pre, content) = split_practice_args(
+                args,
+                raw_after_verb,
+                &["--base", "--why", "--proposal"],
+                PRACTICE_EDIT_USAGE,
+            )?;
             let content = content.ok_or_else(|| PRACTICE_EDIT_USAGE.to_string())?;
             let (path, opts) = practice_path_and_opts(&pre, &["--base", "--why", "--proposal"])?;
             let proposal = match opts.get("--proposal") {
@@ -1223,7 +1228,12 @@ fn parse_fleet_action(
             })
         }
         "wall.practice.propose" => {
-            let (pre, what) = split_practice_args(args, raw_after_verb, PRACTICE_PROPOSE_USAGE)?;
+            let (pre, what) = split_practice_args(
+                args,
+                raw_after_verb,
+                &["--base", "--why"],
+                PRACTICE_PROPOSE_USAGE,
+            )?;
             let what = what.ok_or_else(|| PRACTICE_PROPOSE_USAGE.to_string())?;
             let (path, opts) = practice_path_and_opts(&pre, &["--base", "--why"])?;
             Ok(ParsedFleetAction::PracticePropose {
@@ -1234,7 +1244,8 @@ fn parse_fleet_action(
             })
         }
         "wall.practice.answer" => {
-            let (pre, note) = split_practice_args(args, raw_after_verb, PRACTICE_ANSWER_USAGE)?;
+            let (pre, note) =
+                split_practice_args(args, raw_after_verb, &[], PRACTICE_ANSWER_USAGE)?;
             let (id, action, rest) = match pre.as_slice() {
                 [id, action, rest @ ..] => (id, action, rest),
                 _ => return Err(PRACTICE_ANSWER_USAGE.to_string()),
@@ -1736,6 +1747,7 @@ pub(crate) fn validate_parsed_fleet_action(
 fn split_practice_args(
     args: &[String],
     raw_after_verb: Option<&str>,
+    options: &[&str],
     usage: &str,
 ) -> Result<(Vec<String>, Option<String>), String> {
     if let Some(after_verb) = raw_after_verb {
@@ -1750,7 +1762,8 @@ fn split_practice_args(
             Err(SplitDoubleDashError::UnclosedQuote) => Err("unclosed quote".to_string()),
         };
     }
-    // Step over `--opt <value>` pairs: a value may itself be `--` (a why of "--").
+    // Step over this verb's `--opt <value>` pairs: a value may itself be `--` (a why of "--").
+    // Any other `--word` is one word, left for the caller to refuse.
     let mut at = None;
     let mut i = 0;
     while i < args.len() {
@@ -1758,7 +1771,11 @@ fn split_practice_args(
             at = Some(i);
             break;
         }
-        i += if args[i].starts_with("--") { 2 } else { 1 };
+        i += if options.contains(&args[i].as_str()) {
+            2
+        } else {
+            1
+        };
     }
     match at {
         Some(i) => match &args[i + 1..] {

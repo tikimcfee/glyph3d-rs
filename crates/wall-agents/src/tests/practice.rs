@@ -476,6 +476,8 @@ fn practice_verbs_refuse_bad_lines_without_asking_the_bus() {
         "wall.practice.answer 0 accept",
         "wall.practice.answer 7 comment",
         "wall.practice.answer 7 decline stray_word -- the note",
+        // An option the verb doesn't take is not stepped over as if it took a value.
+        &call(&["wall.practice.answer", "7", "comment", "--foo", "--", "bar"]),
     ] {
         let reply = rig.agents.run_verb(&mut rig.wall, verb);
         assert!(reply.is_err(), "{verb} should be refused: {reply:?}");

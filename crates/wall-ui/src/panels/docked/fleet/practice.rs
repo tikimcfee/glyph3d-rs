@@ -364,12 +364,13 @@ fn draft_banner(ui: &mut egui::Ui, ps: &mut PracticeUiState, p: &FleetPractice, 
     let Some(d) = ps.draft.as_ref() else {
         return;
     };
+    let gone = draft_state(p, d) == DraftState::Gone;
     let on_screen =
         ps.section == PracticeSection::Files && ps.open_path.as_deref() == Some(d.path.as_str());
-    if on_screen {
+    // A gone file's editor can't show (its file view closes), so the banner shows at once.
+    if on_screen && !gone {
         return;
     }
-    let gone = draft_state(p, d) == DraftState::Gone;
     let text = if gone {
         format!(
             "Your edit of {} has no file to save to: it is gone from the store.",
@@ -1803,6 +1804,18 @@ pub(crate) mod tests {
             rig.state.practice.draft.as_ref().map(|d| d.path.as_str()),
             Some("skills/fan-out/SKILL.md")
         );
+    }
+
+    /// The file being edited, open on screen, disappears from the store: the gone-draft
+    /// banner shows on that very frame.
+    #[test]
+    fn practice_gone_draft_banner_shows_on_the_frame_the_open_file_goes() {
+        let mut rig = Rig::new(Some(sample_practice()));
+        rig.click("How to work");
+        rig.click("Edit");
+        rig.data.practice.as_mut().unwrap().items.remove(0);
+        let shown = rig.frame(Vec::new());
+        assert!(has(&shown, "gone from the store"), "{shown:#?}");
     }
 
     #[test]
