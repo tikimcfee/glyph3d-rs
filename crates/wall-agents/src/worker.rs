@@ -430,7 +430,7 @@ impl WorkerState {
         }
     }
 
-    fn handle_cmd(&mut self, cmd: WorkerCmd) {
+    pub(super) fn handle_cmd(&mut self, cmd: WorkerCmd) {
         match cmd {
             WorkerCmd::ListSessions { restart_follows } => {
                 self.pending_restart_follows |= restart_follows;
@@ -441,6 +441,7 @@ impl WorkerState {
                 } else if self.active_want_fleet {
                     let eff = self.model.want_slice(Slice::Sessions);
                     self.dispatch_effect(eff);
+                    self.sync_reads_state();
                 }
             }
             WorkerCmd::ReadSession {
@@ -828,12 +829,14 @@ impl WorkerState {
                             self.schedule_reconnect();
                         }
                         self.dispatch_effect(eff);
+                        self.sync_reads_state();
                     } else {
                         let eff = self.model.set_hosts(cli_hosts);
+                        self.dispatch_effect(eff);
+                        self.sync_reads_state();
                         if self.model.has_view && self.publish_snapshot(false) {
                             (self.wake)();
                         }
-                        self.dispatch_effect(eff);
                     }
                 } else {
                     self.follower.stop_follow();
@@ -850,6 +853,7 @@ impl WorkerState {
                         self.probing_local_host = true;
                         self.spawn_local_probe();
                     }
+                    self.sync_reads_state();
                 }
             }
         }

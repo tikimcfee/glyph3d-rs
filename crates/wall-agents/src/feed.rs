@@ -55,6 +55,14 @@ impl WorkerState {
     }
 
     pub(super) fn record_bus_outage(&mut self, reason: String) {
+        self.record_bus_outage_inner(reason, false);
+    }
+
+    fn record_bus_outage_and_sync_reads(&mut self, reason: String) {
+        self.record_bus_outage_inner(reason, true);
+    }
+
+    fn record_bus_outage_inner(&mut self, reason: String, sync_reads: bool) {
         let changed = {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
             let was_down = state.down_since.is_some();
@@ -65,6 +73,13 @@ impl WorkerState {
             }
             state.error = Some(reason);
             state.down_since.get_or_insert_with(SystemTime::now);
+            if sync_reads {
+                state.in_flight_reads = self.in_flight_reads.len();
+                #[cfg(test)]
+                {
+                    state.model_reads_busy = self.model.reads.busy();
+                }
+            }
             if !was_down || reason_changed {
                 state.change_seq = state.change_seq.wrapping_add(1);
                 true
@@ -871,7 +886,6 @@ impl WorkerState {
                         }
                     }
                     Err(err) => {
-                        self.sync_reads_state();
                         if self.active_want_sessions && !self.ever_delivered_sessions {
                             self.inbox
                                 .lock()
@@ -879,7 +893,7 @@ impl WorkerState {
                                 .events
                                 .push_back(WorkerEvent::SessionsError(err.clone()));
                         }
-                        self.record_bus_outage(err);
+                        self.record_bus_outage_and_sync_reads(err);
                         self.schedule_read_retry();
                     }
                 }
@@ -977,7 +991,6 @@ impl WorkerState {
                         .unwrap_or_else(|| "manage view failed".to_string());
                     let no_follow_up = matches!(eff, ModelEffect::None);
                     self.dispatch_effect(eff);
-                    self.sync_reads_state();
                     if had_sessions && self.active_want_sessions && !self.ever_delivered_sessions {
                         self.inbox
                             .lock()
@@ -985,7 +998,7 @@ impl WorkerState {
                             .events
                             .push_back(WorkerEvent::SessionsError(err.clone()));
                     }
-                    self.record_bus_outage(err);
+                    self.record_bus_outage_and_sync_reads(err);
                     // While the bus stream stays up, recover from a failed full read via bounded
                     // exponential backoff (stops on first success and while idle).
                     if matches!(self.model.following, Follow::On)

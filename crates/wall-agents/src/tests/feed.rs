@@ -2435,6 +2435,143 @@ fn in_flight_reads_stays_nonzero_across_queued_read_done_and_follow_up_effect_di
     worker.stop_all_feeds(false, true);
 }
 
+/// Deterministic regression test: `WorkerCmd::SetHostFilter` (when already following) must
+/// dispatch its follow-up `Refresh` read and sync `feed_state.in_flight_reads` /
+/// `model_reads_busy` BEFORE publishing the pruned snapshot and waking waiters.
+#[test]
+fn set_host_filter_dispatches_refresh_before_waking_with_pruned_snapshot() {
+    use crate::worker::{FeedState, WorkerCmd, WorkerControl, WorkerInbox, WorkerMsg, WorkerState};
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex};
+
+    let scratch = Scratch::new("set-host-filter-order");
+    let stub = scratch.0.join("agent");
+    let view_agents = scratch.0.join("view-agents.json");
+    let events = scratch.0.join("events.jsonl");
+    fs::write(
+        &view_agents,
+        serde_json::json!({
+            "at": "2026-12-08T10:00:00Z",
+            "host": "laptop-2",
+            "hosts": [
+                {
+                    "host": "laptop-2",
+                    "local": true,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "coder",
+                        "host": "laptop-2",
+                        "backend": "claude",
+                        "status": "idle",
+                        "live": true
+                    }]
+                },
+                {
+                    "host": "peer-b",
+                    "local": false,
+                    "reachable": true,
+                    "slices": ["agents"],
+                    "agents": [{
+                        "name": "helper",
+                        "host": "peer-b",
+                        "backend": "claude",
+                        "status": "idle",
+                        "live": true
+                    }]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(&events, "").unwrap();
+    write_stub(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+             case \"${{1:-}}\" in\n\
+               manage) cat '{}' ;;\n\
+               events) exec tail -n +1 -f '{}' ;;\n\
+             esac\n",
+            view_agents.display(),
+            events.display(),
+        ),
+    );
+
+    let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
+    let inbox = Arc::new(Mutex::new(WorkerInbox::default()));
+    let feed_state = Arc::new(Mutex::new(FeedState::default()));
+    let followers = Arc::new(Mutex::new(HashMap::new()));
+    let shutdown_cancel = Arc::new(AtomicBool::new(false));
+    let wake_observations = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+    let wake_obs_cb = Arc::clone(&wake_observations);
+    let wake_state_cb = Arc::clone(&feed_state);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let st = wake_state_cb.lock().unwrap();
+        wake_obs_cb
+            .lock()
+            .unwrap()
+            .push((st.in_flight_reads, st.model_reads_busy));
+    });
+
+    let mut worker = WorkerState::new(
+        fast_fleet_options(&stub),
+        Arc::clone(&control),
+        inbox,
+        Arc::clone(&feed_state),
+        followers,
+        shutdown_cancel,
+        wake,
+    );
+
+    let wait_full_read_done = |control: &Arc<(Mutex<WorkerControl>, Condvar)>| -> WorkerMsg {
+        let (lock, cvar) = &**control;
+        let mut ctrl = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pos) = ctrl
+                .internal
+                .iter()
+                .position(|m| matches!(m, WorkerMsg::FullReadDone { .. }))
+            {
+                return ctrl.internal.remove(pos).unwrap();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for FullReadDone");
+            let (next, _) = cvar.wait_timeout(ctrl, remaining).unwrap();
+            ctrl = next;
+        }
+    };
+
+    // Initial full read loads `laptop-2` + `peer-b` and settles to `in_flight_reads == 0`.
+    worker.handle_demand(true, false, false, None, 1);
+    let full_done_1 = wait_full_read_done(&control);
+    worker.handle_internal(full_done_1);
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 0);
+
+    // Switching from `All` to `Only(["peer-c"])` prunes `peer-b` (triggering `publish_snapshot`
+    // + `wake()`) AND requests a refresh read for the newly added `peer-c`. Every `wake()` fired
+    // during `SetHostFilter` must already observe `in_flight_reads >= 1 && model_reads_busy`.
+    wake_observations.lock().unwrap().clear();
+    worker.handle_cmd(WorkerCmd::SetHostFilter(agent_feed::HostFilter::Only(
+        vec!["peer-c".to_string()],
+    )));
+    let obs = wake_observations.lock().unwrap().clone();
+    assert!(
+        !obs.is_empty() && obs.iter().all(|(in_flight, busy)| *in_flight >= 1 && *busy),
+        "SetHostFilter must dispatch its follow-up refresh before waking waiters: {obs:?}"
+    );
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 1);
+
+    let full_done_2 = wait_full_read_done(&control);
+    worker.handle_internal(full_done_2);
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 0);
+
+    worker.stop_all_feeds(false, true);
+}
+
 /// Under `HostFilter::LocalOnly` / `HostFilter::Only`, events that arrive before `local_host` is
 /// populated in `model.view` must be buffered (never dropped) and flushed once the view read
 /// supplies `local_host`, while projecting real departed `ended_at` timestamps onto `AgentRecord`.

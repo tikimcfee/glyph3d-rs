@@ -340,7 +340,7 @@ impl WorkerState {
         }
     }
 
-    pub(super) fn request_item_detail(&mut self, kind: ItemKind, id: &str) {
+    fn dispatch_item_detail(&mut self, kind: ItemKind, id: &str) {
         if !self.active_want_fleet || self.probing_local_host {
             self.pending_detail_item = Some((kind, id.to_string()));
             return;
@@ -378,12 +378,18 @@ impl WorkerState {
             }
         };
         self.dispatch_effect(eff);
-        self.sync_reads_busy();
+    }
+
+    pub(super) fn request_item_detail(&mut self, kind: ItemKind, id: &str) {
+        self.dispatch_item_detail(kind, id);
+        self.sync_reads_state();
     }
 
     pub(super) fn flush_pending_detail_item(&mut self) {
         if let Some((kind, id)) = self.pending_detail_item.clone() {
-            self.request_item_detail(kind, &id);
+            // Caller publishes `snapshot` and syncs `in_flight_reads` + `model_reads_busy`
+            // atomically afterwards, so do not flip `model_reads_busy` early here.
+            self.dispatch_item_detail(kind, &id);
         }
     }
 
