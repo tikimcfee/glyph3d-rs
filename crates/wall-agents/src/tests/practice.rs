@@ -424,6 +424,43 @@ fn a_refused_practice_edit_reads_the_store_again() {
     assert!(out.contains("conflict:"), "the refusal is shown: {out:?}");
 }
 
+/// A landed commit reads as such, with a non-fatal warning beside it (here: the proposal it
+/// accepts couldn't be linked), never as raw JSON.
+#[test]
+fn a_practice_commit_with_a_warning_reads_as_words() {
+    let mut rig = seeded_practice_rig();
+    rig.bus.set_reply(
+        "practice_edit",
+        Ok(serde_json::json!({
+            "commit": "0123456789abcdef",
+            "head": "0123456789abcdef",
+            "warning": "proposal #7 link failed after commit 01234567 landed"
+        })),
+    );
+    let verb = call(&[
+        "wall.practice.edit",
+        "rules/10-how-to-work.md",
+        "--base",
+        "blob-head-1",
+        "--why",
+        "w",
+        "--proposal",
+        "7",
+        "--",
+        "text",
+    ]);
+    assert!(!rig.agents.run_verb(&mut rig.wall, &verb).is_err());
+    rig.pump_until("the outcome", |r| {
+        r.wall.fleet_data().last_action_output.is_some()
+    });
+    let out = rig.wall.fleet_data().last_action_output.clone().unwrap();
+    assert!(
+        out.contains("committed 01234567") && out.contains("warning: proposal #7 link failed"),
+        "{out:?}"
+    );
+    assert!(!out.contains('{'), "no raw JSON: {out:?}");
+}
+
 #[test]
 fn practice_verbs_refuse_bad_lines_without_asking_the_bus() {
     let mut rig = seeded_practice_rig();

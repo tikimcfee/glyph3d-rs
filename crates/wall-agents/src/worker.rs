@@ -973,11 +973,14 @@ fn action_words(raw: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
     let text = match &v {
         serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Object(o) => o
+        serde_json::Value::Object(o) => match o
             .get("output")
             .or_else(|| o.get("message"))
             .and_then(serde_json::Value::as_str)
-            .map_or_else(|| raw.to_string(), str::to_string),
+        {
+            Some(text) => text.to_string(),
+            None => outcome_words(o).unwrap_or_else(|| raw.to_string()),
+        },
         serde_json::Value::Null => String::new(),
         _ => raw.to_string(),
     };
@@ -986,6 +989,32 @@ fn action_words(raw: &str) -> String {
     } else {
         text
     }
+}
+
+/// A typed outcome without prose (the practice ops: `commit`, a new proposal's `id`, and a
+/// non-fatal `warning` beside a landed commit) in words; `None` for any other shape.
+fn outcome_words(o: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let text_of = |k: &str| o.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
+    let mut words = Vec::new();
+    let commit = text_of("commit");
+    if !commit.is_empty() {
+        words.push(format!("committed {}", commit.get(..8).unwrap_or(commit)));
+    }
+    if let Some(id) = o.get("id").and_then(serde_json::Value::as_i64) {
+        words.push(format!("#{id}"));
+    }
+    let warning = text_of("warning");
+    if !warning.is_empty() {
+        words.push(format!("warning: {warning}"));
+    }
+    if words.is_empty() {
+        // An empty outcome (`{}`, or only fields with nothing to say) is plain success.
+        return o
+            .values()
+            .all(|v| v.is_null() || v.as_str() == Some("") || v.as_bool() == Some(false))
+            .then(String::new);
+    }
+    Some(words.join("; "))
 }
 
 fn action_reply(label: &str, result: &Result<String, String>) -> CommandReply {
