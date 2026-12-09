@@ -11,6 +11,8 @@ pub(super) const MENU_MIN_WIDTH: f32 = 196.0;
 pub(super) const MENU_MAX_WIDTH: f32 = 360.0;
 pub(super) const ROW_MIN_HEIGHT: f32 = 22.0;
 pub(super) const MARK_BOX_SIZE: f32 = 14.0;
+/// Maximum vertical height of a wrapped choice chip list before it scrolls.
+pub(super) const CHOICE_SCROLL_MAX_H: f32 = 132.0;
 
 /// Compute the menu's header caption for `target` (`captionOf` in `wall/ContextMenu.jsx`).
 pub fn caption_of(target: &MenuTarget, state: &MenuState) -> String {
@@ -205,25 +207,36 @@ pub(super) fn estimate_menu_size_dims(
     _menu_hint: bool,
 ) -> (f32, f32) {
     let caption_w = caption_size(ctx, &menu.caption, f32::INFINITY).x + CAPTION_INSET;
-    let width = caption_w.clamp(MENU_MIN_WIDTH, MENU_MAX_WIDTH);
+    let mut width = caption_w.clamp(MENU_MIN_WIDTH, MENU_MAX_WIDTH);
+    let has_many_choices = menu
+        .items
+        .iter()
+        .any(|it| matches!(it, MenuItem::Choice { id, options, .. } if id == "add-to" && options.len() > 2));
+    if has_many_choices {
+        width = MENU_MAX_WIDTH;
+    }
     let caption_h = caption_size(ctx, &menu.caption, width - CAPTION_INSET).y + 6.0;
     let row_h = menu
         .items
         .iter()
-        .map(|it| {
-            if it.is_sep() {
-                9.0
-            } else {
-                ROW_MIN_HEIGHT + 2.0
+        .map(|it| match it {
+            MenuItem::Sep { .. } => 9.0,
+            MenuItem::Choice { id, options, .. } if id == "add-to" && options.len() > 2 => {
+                let chip_lines = (options.len() as f32 / 2.5).ceil();
+                ROW_MIN_HEIGHT + 6.0 + (chip_lines * 21.0).min(CHOICE_SCROLL_MAX_H)
             }
+            _ => ROW_MIN_HEIGHT + 2.0,
         })
         .sum::<f32>()
         .max(ROW_MIN_HEIGHT);
     (width.max(236.0), 24.0 + caption_h + row_h)
 }
 
-/// The widest an add-to option's chip gets (its label shrinks, then cuts, to fit).
+/// The widest an add-to option's chip gets when inline (its label shrinks, then cuts, to fit).
 pub(super) const ADD_TO_CHIP_W: f32 = 108.0;
+/// The widest an add-to option's chip text gets when wrapped onto its own lines (one uniform
+/// 12 px size, elided with `…` and whole on hover; two fit side-by-side even with a scrollbar).
+pub(super) const ADD_TO_WRAP_CHIP_W: f32 = 140.0;
 
 /// The sans size, between `min_px` and `max_px`, at which `text` fits `max_width` on one
 /// line, measured (glyph widths vary: an all-caps or W-heavy label is wider than its length

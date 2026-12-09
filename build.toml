@@ -149,7 +149,8 @@
 # projection/visibility/feed +13, hosts +1, options +1; -48 + 26 = -22). Raised 1737 -> 1745 (+8,
 # 2026-12-09): the Stage 5 review fix round (Agent View cursors and merge rule +3, control.sock
 # client +3, event backlog +1, transcript session change +1).
-test_floor = 1745
+# Merged with main's context-menu tests (1759 -> 1765 there, +6): 1745 + 6 = 1751.
+test_floor = 1751
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"

@@ -244,6 +244,33 @@ fn middle_paste_target_at(described: &Described, pt: Point) -> Option<String> {
     best.map(|(_, id)| id.to_string())
 }
 
+/// Dispatch a canvas pointer press (`!ui_pointer`) after docked inputs have been blurred
+/// and egui focus surrendered. Clears stale `FieldFocus`, then opens (or moves) the wall's
+/// context menu on a secondary press unless a focused mouse-reporting program claims it.
+///
+/// Returns `true` when the secondary press was handled as a context menu (no wall drag
+/// started); `false` when the press was forwarded to `Wall::pointer_down`.
+fn dispatch_canvas_press(
+    wall: &mut Wall,
+    ev: &PointerEvent,
+    secondary: bool,
+    lookup: &dyn wall_core::wall::ScreenLookup,
+) -> bool {
+    wall.set_field_focus(wall_core::keymap::FieldFocus::None);
+    // A secondary press (right-click, or Ctrl+left-click on macOS) opens (or moves) the wall's
+    // menu unless a focused mouse-reporting program claims it; no browser-menu passthrough.
+    if secondary {
+        if wall.menu().is_some() {
+            let _ = wall.run("wall.menu close");
+        }
+        if wall.context_menu(ev.x, ev.y, ev.mods).verdict != Verdict::Program {
+            return true;
+        }
+    }
+    wall.pointer_down(ev, lookup);
+    false
+}
+
 /// Executes a clicked title-bar pill (`Retry`, `Dismiss`, `Take`) or in-panel overlay /
 /// 2-step resize-confirm button against `wall`.
 pub(super) fn apply_conn_action(wall: &mut Wall, tid: &str, kind: ConnActionKind) -> CommandReply {
@@ -616,19 +643,11 @@ impl App {
                         ui.surrender_focus();
                     }
                 }
-                // A secondary press (right-click, or Ctrl+left-click on macOS) opens (or moves) the wall's menu unless a focused
-                // mouse-reporting program claims it; no browser-menu passthrough.
-                if secondary {
-                    if wall.menu().is_some() {
-                        let _ = wall.run("wall.menu close");
-                    }
-                    if wall.context_menu(ev.x, ev.y, ev.mods).verdict != Verdict::Program {
-                        self.apply_effects();
-                        self.redraw();
-                        return;
-                    }
+                if dispatch_canvas_press(wall, &ev, secondary, &lookup) {
+                    self.apply_effects();
+                    self.redraw();
+                    return;
                 }
-                wall.pointer_down(&ev, &lookup);
             } else {
                 wall.pointer_up(&ev, &lookup);
                 if b == Button::Left && !secondary {
@@ -1557,6 +1576,87 @@ mod pointer_fidelity_tests {
             hit_conn_action_at(Some(&wall), &hits, screen.x, screen.y),
             None,
             "higher-Z GroupHeader must block clicks from reaching an occluded Dismiss button"
+        );
+    }
+
+    #[test]
+    fn secondary_press_on_group_bar_replaces_open_menu_despite_stale_field_focus() {
+        use wall_core::keymap::FieldFocus;
+        use wall_core::menu::MenuTarget;
+        use wall_core::wall::NoScreens;
+
+        let mut wall = Wall::in_memory(RulesOptions {
+            viewport: Size::new(1600.0, 1000.0),
+            scale_factor: 1.0,
+            ..RulesOptions::default()
+        });
+        wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
+        wall.terminal_appeared(TerminalAppeared::new("t2", 80, 24));
+        wall.terminal_appeared(TerminalAppeared::new("t3", 80, 24));
+        assert!(wall.run("wall.group t1 t2").text.starts_with("OK"));
+        assert!(wall.run("wall.fit").text.starts_with("OK"));
+        for i in 1..=60 {
+            wall.tick(1.0 / 60.0, f64::from(i) * 16.0);
+        }
+        let _ = wall.drain_effects();
+
+        let described = wall.frame();
+        let t3_body = described
+            .terminals
+            .iter()
+            .find(|t| t.id == "t3")
+            .expect("t3")
+            .body_rect;
+        let t3_screen = wall.camera().to_screen(Point::new(
+            0.5 * (t3_body.min_x + t3_body.max_x),
+            0.5 * (t3_body.min_y + t3_body.max_y),
+        ));
+        let g1 = described
+            .groups
+            .iter()
+            .find(|g| g.id == "g-1")
+            .expect("g-1");
+        let g1_screen = wall.camera().to_screen(Point::new(
+            0.5 * (g1.header_rect.min_x + g1.header_rect.max_x),
+            0.5 * (g1.header_rect.min_y + g1.header_rect.max_y),
+        ));
+
+        // 1. Open t3's menu and simulate `Panels::sync_after_pass` setting `FieldFocus::Input`
+        //    while a menu is open.
+        let open_t3 = PointerEvent {
+            pointer_id: 1,
+            x: t3_screen.x,
+            y: t3_screen.y,
+            button: Some(Button::Right),
+            buttons: Buttons::RIGHT,
+            mods: Mods::default(),
+            time_ms: 1000.0,
+        };
+        assert!(dispatch_canvas_press(&mut wall, &open_t3, true, &NoScreens));
+        assert!(matches!(
+            wall.menu().map(|m| &m.target),
+            Some(MenuTarget::Terminal { id, .. }) if id == "t3"
+        ));
+        wall.set_field_focus(FieldFocus::Input);
+
+        // 2. Right-click g-1's group bar while t3's menu is still open: must close t3's menu
+        //    and immediately open g-1's group menu rather than dropping the click as `editable`.
+        let open_g1 = PointerEvent {
+            pointer_id: 1,
+            x: g1_screen.x,
+            y: g1_screen.y,
+            button: Some(Button::Right),
+            buttons: Buttons::RIGHT,
+            mods: Mods::default(),
+            time_ms: 1100.0,
+        };
+        assert!(dispatch_canvas_press(&mut wall, &open_g1, true, &NoScreens));
+        assert_eq!(
+            wall.menu().map(|m| &m.target),
+            Some(&MenuTarget::Group {
+                id: "g-1".to_owned(),
+            }),
+            "right-clicking a group bar while another menu is open must open the group menu"
         );
     }
 }

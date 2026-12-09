@@ -129,6 +129,7 @@ pub(super) fn handle_menu_navigation_keys(
                             NavCmd::Right => (cur + 1) % opt_len,
                             _ => (cur + opt_len - 1) % opt_len,
                         };
+                        state.scroll_to_active_chip = true;
                     }
                 }
             }

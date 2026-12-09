@@ -2421,7 +2421,16 @@ impl WallCore {
             ) {
                 let target = [HitTarget::new(id.clone(), win, body)];
                 if let Some(hit) = hit_test(&target, point.x, point.y, tol) {
-                    return Some(CanvasHit::from(hit));
+                    // A terminal's outer border-grab halo (`tol` outside `win`) must not steal
+                    // hits that fall inside any group's header bar (its own, a nested child's,
+                    // or a neighbouring group's) at low zoom; hits inside `win` itself still
+                    // beat any header behind it.
+                    let halo_over_header = matches!(hit.part, HitPart::Edge(_))
+                        && !win.contains(point)
+                        && self.groups.header_at(&groups_view, point, zoom).is_some();
+                    if !halo_over_header {
+                        return Some(CanvasHit::from(hit));
+                    }
                 }
             }
             if let Some(gid) = gid_opt {
