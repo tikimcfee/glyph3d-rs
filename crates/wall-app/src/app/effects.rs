@@ -124,11 +124,33 @@ impl App {
             }
             other => {
                 let Terminals::Live(sessions) = terms else {
+                    // No terminals to ask (still connecting, or the fixed test pattern): forget
+                    // the request so nothing waits for it, and tell the person who asked.
+                    let asked = match &other {
+                        WallEffect::SpawnTerminal { request, .. }
+                        | WallEffect::ReattachTerminal { request, .. } => {
+                            wall.cancel_pending_spawn(*request)
+                        }
+                        WallEffect::AttachTerminal { id, .. } => wall.cancel_pending_spawn_for(id),
+                        _ => false,
+                    };
+                    if asked {
+                        wall.notify(match terms {
+                            Terminals::Connecting => {
+                                "terminals aren't connected yet: try again in a moment"
+                            }
+                            _ => "the test pattern has no terminals to start",
+                        });
+                    }
                     return;
                 };
                 match other {
                     WallEffect::SpawnTerminal {
-                        argv, cols, rows, ..
+                        request,
+                        argv,
+                        cols,
+                        rows,
+                        ..
                     } => {
                         revive_gone_termd(
                             wall,
@@ -146,7 +168,8 @@ impl App {
                                     id.clone(),
                                     u32::from(cols),
                                     u32::from(rows),
-                                );
+                                )
+                                .answering(request);
                                 if let Some(state) = sessions.conn_state(&id) {
                                     appeared = appeared.with_conn_state(state.clone());
                                 }
@@ -159,7 +182,7 @@ impl App {
                                 wall.terminal_appeared(appeared);
                             }
                             Err(e) => {
-                                wall.cancel_pending_spawn();
+                                wall.cancel_pending_spawn(request);
                                 log::error!("the wall could not start a terminal: {e}");
                                 wall.notify(&format!("could not start a terminal: {e}"));
                             }
@@ -167,6 +190,7 @@ impl App {
                         self.refresh_termd_status();
                     }
                     WallEffect::ReattachTerminal {
+                        request,
                         id,
                         fallback_argv,
                         cols,
@@ -175,7 +199,8 @@ impl App {
                         match sessions.reattach(&id) {
                             Ok((c, r)) => {
                                 let mut appeared =
-                                    TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r));
+                                    TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r))
+                                        .answering(request);
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
                                 }
@@ -210,7 +235,8 @@ impl App {
                                             spawn_id.clone(),
                                             u32::from(c),
                                             u32::from(r),
-                                        );
+                                        )
+                                        .answering(request);
                                         if let Some(state) = sessions.conn_state(&spawn_id) {
                                             appeared = appeared.with_conn_state(state.clone());
                                         }
@@ -220,7 +246,7 @@ impl App {
                                         wall.terminal_appeared(appeared);
                                     }
                                     Err(err) => {
-                                        wall.cancel_pending_spawn();
+                                        wall.cancel_pending_spawn(request);
                                         log::error!("the wall could not attach terminal: {err}");
                                         wall.notify(&format!("could not start a terminal: {err}"));
                                     }

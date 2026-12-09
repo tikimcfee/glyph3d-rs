@@ -160,7 +160,8 @@
 # 1775 -> 1776 (+1, 2026-12-09): another host's agent terminals keep the fleet feed on.
 # Merged with main's status-border tests (1753 -> 1755 there, +2): 1776 + 2 = 1778.
 # 1778 -> 1779 (+1, 2026-12-09): the gone-draft banner shows on the frame its open file goes.
-test_floor = 1779
+# Merged with main's spawn-request tests (1755 -> 1756 there, +1): 1779 + 1 = 1780.
+test_floor = 1780
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
