@@ -523,8 +523,9 @@ pub struct TerminalFrame {
     pub hovered: bool,
     pub selected: bool,
     pub border: BorderState,
-    /// Live rmuxai status of the agent this terminal runs or is attached to, when the bus
-    /// snapshot has it; [`AgentStatus::shows_border`] picks the ones drawn as a border.
+    /// Live rmuxai status of the agent this terminal runs or is attached to, for its border:
+    /// `None` unless the panel is live and the bus feed is fresh (the title bar keeps naming a
+    /// stale status). [`AgentStatus::shows_border`] picks the ones drawn as a border.
     pub agent_status: Option<AgentStatus>,
     pub text_selection: Option<TextSelectionFrame>,
     /// Active link span under the pointer when the link-open modifier (`⌘` / `Ctrl`) is held.
@@ -810,6 +811,10 @@ struct PendingSpawn {
     attach_target: Option<String>,
     /// Open the terminal's Agent View when it arrives (`wall.attach <target> view`).
     open_agent_view: bool,
+    /// Focus and frame the terminal when it arrives: true for whatever a person asked for,
+    /// false for a remote agent's terminal the fleet attaches on its own
+    /// ([`Wall::auto_attach_terminal`]), which joins the wall where it lands.
+    take_focus: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2775,6 +2780,7 @@ impl WallCore {
                 split: None,
                 attach_target: attach_agent_target,
                 open_agent_view,
+                take_focus: true,
             },
         ));
         let (cols, rows) = self.new_terminal_cells();
@@ -3015,9 +3021,9 @@ impl WallCore {
             }
         }
 
-        // Only a terminal this wall asked for takes focus and the camera. One that arrives on
-        // its own (another agent's spawn, another client) joins the wall where it lands.
-        if pending.is_some() {
+        // Only a terminal a person asked for takes focus and the camera. One that arrives on
+        // its own (another client, a remote agent the fleet attaches) joins where it lands.
+        if pending.as_ref().is_some_and(|p| p.take_focus) {
             self.focus(Some(&id), true);
         }
         if let Some(PendingSpawn {
@@ -4416,7 +4422,12 @@ impl WallCore {
                         focused,
                         hovered,
                     },
-                    agent_status: title_meta.get(id).and_then(|meta| meta.2),
+                    // Only a live panel on a fresh feed: an exited or reconnecting card wears
+                    // its own frame, and a stale snapshot's "processing" may be long over.
+                    agent_status: title_meta
+                        .get(id)
+                        .and_then(|meta| meta.2)
+                        .filter(|_| entry.conn_state.is_live() && self.bus_stale.is_none()),
                     text_selection,
                     hovered_link: self
                         .hovered_link
@@ -5609,6 +5620,7 @@ impl WallApi for WallCore {
             split: None,
             attach_target: None,
             open_agent_view: false,
+            take_focus: true,
         });
         self.model.push_effect(WallEffect::SpawnTerminal {
             window_top_left: at,
@@ -5941,6 +5953,7 @@ impl WallApi for WallCore {
             split: Some((target, split_dir)),
             attach_target: None,
             open_agent_view: false,
+            take_focus: true,
         });
         self.model.push_effect(WallEffect::SpawnTerminal {
             window_top_left: None,
@@ -6572,6 +6585,7 @@ impl WallApi for WallCore {
             split: None,
             attach_target: Some(canonical_target),
             open_agent_view: false,
+            take_focus: true,
         });
         if self.agents_extra_connected {
             if let Some(ref ln) = local_name {
@@ -7051,6 +7065,7 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 split: None,
                 attach_target: None,
                 open_agent_view: false,
+                take_focus: true,
             });
             core.model.push_effect(WallEffect::SpawnTerminal {
                 window_top_left: None,
@@ -9349,6 +9364,23 @@ impl Wall {
     /// over the wall-owned mux bridge, focusing it if already mounted.
     pub fn attach_terminal(&mut self, remote_id: &str) -> CommandReply {
         self.run(["terminal.attach", remote_id])
+    }
+
+    /// Attach a remote terminal nobody at this wall asked for (another host's agent the fleet
+    /// just spawned): like [`Wall::attach_terminal`], but it joins the wall where it lands,
+    /// leaving focus and the camera alone.
+    pub fn auto_attach_terminal(&mut self, remote_id: &str) -> CommandReply {
+        let reply = self.attach_terminal(remote_id);
+        if let Some((_, pending)) = self
+            .router
+            .context
+            .pending_named_spawns
+            .iter_mut()
+            .find(|(id, _)| id == remote_id)
+        {
+            pending.take_focus = false;
+        }
+        reply
     }
 
     /// Discard the oldest unfulfilled anonymous pending spawn metadata when the host fails to

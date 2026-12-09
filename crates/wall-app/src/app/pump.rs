@@ -902,7 +902,7 @@ fn apply_fleet_lifecycle_pump(
     }
 
     for remote_id in change_actions.auto_attach_remote {
-        let _ = wall.attach_terminal(&remote_id);
+        let _ = wall.auto_attach_terminal(&remote_id);
         out.mutated = true;
     }
 
