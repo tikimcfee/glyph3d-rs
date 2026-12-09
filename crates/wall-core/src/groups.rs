@@ -590,10 +590,7 @@ impl Groups {
     /// nothing in it is shown. No count: the parent counts the group as one cell.
     fn lead_name(&self, gid: &str, shown_name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         let group = self.groups.get(gid)?;
-        if !group.name.is_empty() {
-            return Some(group.name.clone());
-        }
-        group
+        let shown = group
             .members
             .iter()
             .find_map(|id| shown_name(id))
@@ -602,7 +599,12 @@ impl Groups {
                 self.children(gid)
                     .iter()
                     .find_map(|child| self.lead_name(child, shown_name))
-            })
+            })?;
+        Some(if group.name.is_empty() {
+            shown
+        } else {
+            group.name.clone()
+        })
     }
 
     /// Whether terminal `id`'s spot is owned by a tiled group.
@@ -4479,6 +4481,21 @@ mod tests {
         assert_eq!(groups.name_of(&g3, &no_x).unwrap(), "A +1");
         groups.rename(&mut wall, &g1, "front").unwrap();
         assert_eq!(groups.name_of(&g3, &no_x).unwrap(), "front +1");
+        // A named nested group with nothing shown lends no name and no cell.
+        let without = |gone: &'static [&'static str]| {
+            move |id: &str| (!gone.contains(&id)).then(|| id.to_uppercase())
+        };
+        assert_eq!(
+            groups.name_of(&g3, &without(&["x", "a", "b"])).unwrap(),
+            "C"
+        );
+        assert_eq!(groups.name_of(&g3, &without(&["a", "b"])).unwrap(), "X +1");
+        assert_eq!(
+            groups
+                .name_of(&g3, &without(&["x", "a", "b", "c", "d"]))
+                .unwrap(),
+            "group 3"
+        );
     }
 
     fn two_tiles() -> (FakeSplitWall, Groups) {
