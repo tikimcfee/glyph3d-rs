@@ -47,8 +47,9 @@ people using it except through landing, and that is where the bar is:
 
 - **The landing check** is `glyph3d-rs-check`: fmt, clippy `-D warnings`,
   `cargo nextest run --workspace`, `cargo test --workspace --doc`, and a clean tree
-  afterwards. The lead runs it once per landing through rmuxai's task store
-  (`agent run --task <id> --dir <checkout> glyph3d-rs-check`), after a review.
+  afterwards. The lead runs it once per batch landing, on the integration branch's tip,
+  after the batch's one review (`agent run --task <id> --dir <checkout> glyph3d-rs-check`).
+  Live walls relaunch once per landed batch, not per task.
 - **What that check can't see**, so it's worth running yourself before you call
   work done: `cargo glyph gate cargo-doc` (rustdoc warnings) and
   `cargo glyph gate cargo-check-no-ui` (the `--no-default-features` builds);
