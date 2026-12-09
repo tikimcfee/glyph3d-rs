@@ -2421,7 +2421,28 @@ impl WallCore {
             ) {
                 let target = [HitTarget::new(id.clone(), win, body)];
                 if let Some(hit) = hit_test(&target, point.x, point.y, tol) {
-                    return Some(CanvasHit::from(hit));
+                    // A member terminal's outer border-grab band (`tol` outside `win`)
+                    // must not steal hits that fall inside its own group's (or an ancestor
+                    // group's) header bar at low zoom when `tol > group_pad`.
+                    let steals_own_group_header = matches!(hit.part, HitPart::Edge(_))
+                        && !win.contains(point)
+                        && gid_opt.as_deref().is_some_and(|start| {
+                            let mut cur = Some(start);
+                            while let Some(gid) = cur {
+                                if let Ok(Some(header)) =
+                                    self.groups.header_rect(&groups_view, gid, zoom, None)
+                                {
+                                    if header.contains(point) {
+                                        return true;
+                                    }
+                                }
+                                cur = self.groups.parent_of(gid);
+                            }
+                            false
+                        });
+                    if !steals_own_group_header {
+                        return Some(CanvasHit::from(hit));
+                    }
                 }
             }
             if let Some(gid) = gid_opt {

@@ -783,20 +783,27 @@ impl App {
                 if !panel_verbs.is_empty() {
                     let lookup = screen_lookup(|id| terms.screen(id));
                     // The palette, menus and panels are a person's hands.
-                    let mut wall = wall.as_person();
-                    for verb in &panel_verbs {
-                        if verb.starts_with("wall.status") {
-                            status_opened = true;
-                        }
-                        let reply = match &mut self.agents {
-                            Some(agents) => {
-                                agents.run_verb_with_screens(&mut wall, verb.as_str(), &lookup)
+                    {
+                        let mut person = wall.as_person();
+                        for verb in &panel_verbs {
+                            if verb.starts_with("wall.status") {
+                                status_opened = true;
                             }
-                            None => wall.run_with_screens(verb.as_str(), &lookup),
-                        };
-                        self.panels.record_verb_reply(verb, &reply.text);
+                            let reply = match &mut self.agents {
+                                Some(agents) => agents.run_verb_with_screens(
+                                    &mut person,
+                                    verb.as_str(),
+                                    &lookup,
+                                ),
+                                None => person.run_with_screens(verb.as_str(), &lookup),
+                            };
+                            self.panels.record_verb_reply(verb, &reply.text);
+                        }
                     }
-                    drop(wall);
+                    // Re-sync `field_focus` after panel verbs (e.g. `wall.menu close`) so
+                    // `Wall::context_menu` does not see stale `FieldFocus::Input` before the
+                    // next draw.
+                    let _ = self.panels.sync_after_pass(wall, panel_egui_keys);
                     changed = true;
                 }
                 if let Some(agents) = &mut self.agents {

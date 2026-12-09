@@ -12366,3 +12366,82 @@ fn boot_restore_adopts_fullscreen_before_group_relayout_without_canvas_resize() 
     assert!(h_b.wall.fullscreen().active());
     assert_eq!(h_b.wall.fullscreen().solo_id(), Some("t2"));
 }
+
+#[test]
+fn low_zoom_group_header_right_click_beats_member_outer_edge_halo() {
+    use wall_core::menu::MenuTarget;
+    use wall_core::pointer::CanvasHit;
+
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
+    h.run_ok("wall.fit");
+    h.settle();
+
+    // Zoom out until `EDGE_GRAB_PX (6.0) / zoom > group_pad` (so a member terminal's outer top
+    // edge-grab band would otherwise reach upward into its own group's header bar).
+    h.wall.pinch(700.0, 450.0, 0.25);
+    h.settle();
+    let zoom = h.wall.camera().zoom();
+    assert!(
+        6.0 / zoom > h.wall.config().group_pad,
+        "test requires low zoom where EDGE_GRAB_PX/zoom ({}) > group_pad ({})",
+        6.0 / zoom,
+        h.wall.config().group_pad
+    );
+
+    let frame = h.frame();
+    let g_frame = frame
+        .groups
+        .iter()
+        .find(|g| g.id == gid)
+        .expect("group frame");
+    // Point 1 logical px above the bottom edge of the group header (inside `header_rect`,
+    // outside member windows, yet well within `EDGE_GRAB_PX` of the member's top edge).
+    let header_screen_bot = h.wall.camera().to_screen(Point::new(
+        0.5 * (g_frame.header_rect.min_x + g_frame.header_rect.max_x),
+        g_frame.header_rect.min_y,
+    ));
+    let click_x = header_screen_bot.x;
+    let click_y = header_screen_bot.y - 1.0;
+    let click_world = h.wall.camera().to_world(Point::new(click_x, click_y));
+    assert!(
+        g_frame.header_rect.contains(click_world),
+        "probe point must lie inside the group header rect"
+    );
+
+    // Hit-test and right-click must resolve to the group header (never the member's outer edge).
+    assert_eq!(
+        h.wall.hit(click_world),
+        Some(CanvasHit::GroupHeader { group: gid.clone() }),
+        "member outer resize halo must not steal hits inside its own group header"
+    );
+    let dec = h.wall.context_menu(click_x, click_y, MODS_NONE);
+    assert_eq!(dec.verdict, Verdict::Ours);
+    assert_eq!(
+        h.wall.menu().map(|m| m.target.clone()),
+        Some(MenuTarget::Group { id: gid.clone() })
+    );
+    h.run_ok(&format!("wall.group.layout {gid} split"));
+    assert_eq!(
+        h.wall.groups().group(&gid).expect("group").layout,
+        GroupLayout::Split
+    );
+    h.run_ok("wall.menu close");
+
+    // An unrelated higher-Z terminal overlapping the group's header must still win hits.
+    h.run_ok(&format!(
+        "terminal.move {t3} {:.2} {:.2}",
+        g_frame.header_rect.min_x,
+        g_frame.header_rect.max_y + 10.0
+    ));
+    h.run_ok(&format!("terminal.focus {t3}"));
+    let t3_hit = h.wall.hit(click_world);
+    assert!(
+        matches!(t3_hit, Some(CanvasHit::Terminal { ref id, .. }) if id == &t3),
+        "unrelated higher-Z terminal overlapping group header must keep its hit, got {t3_hit:?}"
+    );
+}
