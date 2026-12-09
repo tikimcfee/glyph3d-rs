@@ -19,7 +19,7 @@
 //! [`WallModel::drain_effects`]. Time (`now_ms`, `dt_secs`), viewport size, and
 //! cell metrics ([`CellGeometry`]) are passed in as plain values.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -148,6 +148,22 @@ impl Default for CellGeometry {
 /// Maximum cell difference on either axis between a pending resize ask and `termd`'s confirmed
 /// `EVENT state` dimensions that still counts as settling that ask (daemon clamping / rounding).
 const RESIZE_SETTLE_TOLERANCE: u32 = 2;
+
+/// Bounded per-terminal FIFO depth for in-flight resize asks so rapid drag bursts can still
+/// distinguish stale older answers from the newest ask without unbounded growth.
+const MAX_PENDING_RESIZES: usize = 64;
+
+/// Classification of an incoming `g3d-termd` `EVENT state` `(cols, rows)` against the terminal's
+/// pending resize FIFO queue ([`WallModel::take_settled_resize`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResizeSettle {
+    /// Confirmed the newest pending ask (exact match, or clamped within tolerance when PTY changed).
+    Settled(PendingResize),
+    /// Late answer to an older ask while a newer ask is still in flight; older entries drained.
+    StaleAsk,
+    /// Unrelated/foreign PTY size (or unchanged PTY size from an OSC title/writer/mode event).
+    Unsolicited,
+}
 
 /// Latest resize requested by the wall for a terminal that has not yet been confirmed by
 /// `g3d-termd`. Used strictly to distinguish confirmed canvas resizes from unsolicited/stale
@@ -616,9 +632,10 @@ pub struct WallModel {
     preview_generation: u64,
     dirty: bool,
     effects: Vec<WallEffect>,
-    /// Latest unconfirmed resize requested for a terminal (for confirmed-only history recording
-    /// and `ResizeTakeConfirm` on refusal). Never mutates `entry.{cols, rows}` or durable size.
-    pending_resize: HashMap<String, PendingResize>,
+    /// Bounded FIFO of unconfirmed resizes requested for each terminal (for stale-ask detection,
+    /// confirmed-only history recording, passive-resize projection, and `ResizeTakeConfirm` on
+    /// refusal). Never mutates `entry.{cols, rows}` or `durable_{cols, rows}` optimistically.
+    pending_resizes: HashMap<String, VecDeque<PendingResize>>,
     /// Latest `(cols, rows)` deferred while an `Own` terminal was non-`Live`, reapplied on `Live`.
     deferred_resizes: HashMap<String, (u32, u32)>,
     /// Pending 2-step `"Owned by <device> · Take & resize?"` confirmation when the user attempts
@@ -673,7 +690,7 @@ impl WallModel {
             preview_generation: 0,
             dirty: false,
             effects: Vec::new(),
-            pending_resize: HashMap::new(),
+            pending_resizes: HashMap::new(),
             deferred_resizes: HashMap::new(),
             pending_resize_confirm: None,
         }
@@ -951,8 +968,10 @@ impl WallModel {
         entry.role = role;
         if !role_is_owner(role) {
             self.deferred_resizes.remove(id);
-            let had_unconfirmed_preview =
-                self.pending_resize.get(id).is_some_and(|p| !p.fullscreen);
+            let had_unconfirmed_preview = self
+                .pending_resizes
+                .get(id)
+                .is_some_and(|asks| asks.back().is_some_and(|p| !p.fullscreen));
             if had_unconfirmed_preview
                 && (entry.box_cols != entry.durable_cols || entry.box_rows != entry.durable_rows)
             {
@@ -961,12 +980,16 @@ impl WallModel {
                 self.dirty = true;
             }
             if role == Role::Watch {
-                self.pending_resize.remove(id);
-            } else if let Some(pending) = self.pending_resize.get(id) {
-                // Keep only a user-initiated ask briefly so a racing `not_owner` reply can open
-                // the `"Owned by <device> · Take & resize?"` confirmation at the dragged size.
-                if !pending.user_initiated {
-                    self.pending_resize.remove(id);
+                self.pending_resizes.remove(id);
+            } else if let Some(asks) = self.pending_resizes.get_mut(id) {
+                // Keep only the latest user-initiated ask briefly so a racing `not_owner` reply
+                // can open the `"Owned by <device> · Take & resize?"` confirmation at the dragged
+                // size.
+                if let Some(last_user) = asks.iter().rev().find(|p| p.user_initiated).copied() {
+                    asks.clear();
+                    asks.push_back(last_user);
+                } else {
+                    self.pending_resizes.remove(id);
                 }
             }
         }
@@ -1042,26 +1065,74 @@ impl WallModel {
 
     /// Clear any pending/deferred resize ask for terminal `id`.
     pub fn clear_pending_resizes(&mut self, id: &str) {
-        self.pending_resize.remove(id);
+        self.pending_resizes.remove(id);
         self.deferred_resizes.remove(id);
+    }
+
+    fn push_pending_resize(&mut self, id: &str, ask: PendingResize) {
+        let queue = self.pending_resizes.entry(id.to_owned()).or_default();
+        if let Some(back) = queue.back_mut() {
+            if back.cols == ask.cols && back.rows == ask.rows && back.fullscreen == ask.fullscreen {
+                back.user_initiated |= ask.user_initiated;
+                return;
+            }
+        }
+        queue.push_back(ask);
+        while queue.len() > MAX_PENDING_RESIZES {
+            queue.pop_front();
+        }
     }
 
     /// Handle a `g3d-termd` refusal to resize or `if_vacant`-take terminal `id`.
     ///
-    /// Clears the pending ask and snaps any unconfirmed preview `box_size` back to the confirmed
-    /// durable size (live PTY `(cols, rows)` and `durable_{cols, rows}` were never optimistically
-    /// mutated). When refused with [`ResizeRejectReason::Owned`] (or
-    /// [`ResizeRejectReason::NotOwner`] on a live `Attach` panel with a known owner), opens the
-    /// `"Owned by <device> · Take & resize?"` confirmation prompt for the attempted size.
+    /// For [`ResizeRejectReason::TooLarge`], pops only the oldest in-flight ask in FIFO order so
+    /// a drag that crossed the daemon limit and returned to a valid size keeps the newer valid ask
+    /// pending (snapping `box_size` back to durable only when the queue becomes empty, R10).
+    /// For ownership/read-only refusals (`Owned`, `NotOwner`, `ReadOnly`), clears the whole queue,
+    /// snaps any unconfirmed preview `box_size` back to the confirmed durable size, and opens the
+    /// `"Owned by <device> · Take & resize?"` confirmation prompt at the latest user-asked size.
     pub fn reject_terminal_resize(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
         if !self.terminals.contains_key(id) {
             return false;
         }
-        let pending = self.pending_resize.remove(id);
+        if matches!(reason, ResizeRejectReason::TooLarge) {
+            let remaining = if let Some(asks) = self.pending_resizes.get_mut(id) {
+                let _ = asks.pop_front();
+                if asks.is_empty() {
+                    self.pending_resizes.remove(id);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if remaining {
+                return true;
+            }
+            self.deferred_resizes.remove(id);
+            let mut box_snapped = false;
+            if let Some(entry) = self.terminals.get_mut(id) {
+                if entry.box_cols != entry.durable_cols || entry.box_rows != entry.durable_rows {
+                    entry.box_cols = entry.durable_cols;
+                    entry.box_rows = entry.durable_rows;
+                    box_snapped = true;
+                }
+            }
+            if box_snapped {
+                self.emit_change();
+            }
+            return true;
+        }
+
+        let pending = self.pending_resizes.remove(id);
         self.deferred_resizes.remove(id);
-        let user_asked = pending
-            .filter(|p| p.user_initiated)
-            .map(|p| (p.cols, p.rows));
+        let user_asked = pending.as_ref().and_then(|asks| {
+            asks.iter()
+                .rev()
+                .find(|p| p.user_initiated)
+                .map(|p| (p.cols, p.rows))
+        });
         let mut box_snapped = false;
         if let Some(entry) = self.terminals.get_mut(id) {
             if entry.box_cols != entry.durable_cols || entry.box_rows != entry.durable_rows {
@@ -1320,17 +1391,13 @@ impl WallModel {
                 }
             }
             self.deferred_resizes.remove(id);
-            let prev_user = self
-                .pending_resize
-                .get(id)
-                .is_some_and(|p| !p.fullscreen && p.user_initiated);
-            self.pending_resize.insert(
-                id.clone(),
+            self.push_pending_resize(
+                id,
                 PendingResize {
                     cols: *cols,
                     rows: *rows,
                     fullscreen: false,
-                    user_initiated: *take || prev_user,
+                    user_initiated: *take,
                 },
             );
             if let Some(entry) = self.terminals.get_mut(id) {
@@ -1361,9 +1428,11 @@ impl WallModel {
     ///   - if `!force` and `entry.owner` is `Some(owner)` (actively owned by another device):
     ///     opens `pending_resize_confirm` (`"Owned by <device> · Take & resize?"`) and emits
     ///     no wire effect.
-    ///   - otherwise (`force` or vacant `owner.is_none()`): updates visual `box_{cols, rows}`
-    ///     preview without mutating `cols`/`rows` or `durable_{cols, rows}` and queues
-    ///     [`WallEffect::TakeTerminal`] (`if_vacant: !force`, `transient: false`).
+    ///   - otherwise (`force` or vacant `owner.is_none()`): records the pending user ask without
+    ///     mutating `cols`/`rows`, `durable_{cols, rows}`, or `box_{cols, rows}` (so an
+    ///     unconfirmed left/top-edge border drag cannot slide a non-owner panel's position before
+    ///     ownership is granted) and queues [`WallEffect::TakeTerminal`] (`if_vacant: !force`,
+    ///     `transient: false`).
     /// - `Role::Watch` or non-`Live` non-owner: ignored.
     pub fn push_user_resize_with_force(
         &mut self,
@@ -1401,8 +1470,8 @@ impl WallModel {
             {
                 self.pending_resize_confirm = None;
             }
-            self.pending_resize.insert(
-                id.to_owned(),
+            self.push_pending_resize(
+                id,
                 PendingResize {
                     cols,
                     rows,
@@ -1451,8 +1520,8 @@ impl WallModel {
             self.pending_resize_confirm = None;
         }
         if pty != (cols, rows) {
-            self.pending_resize.insert(
-                id.to_owned(),
+            self.push_pending_resize(
+                id,
                 PendingResize {
                     cols,
                     rows,
@@ -1461,7 +1530,7 @@ impl WallModel {
                 },
             );
         } else {
-            self.pending_resize.remove(id);
+            self.pending_resizes.remove(id);
         }
         self.effects.push(WallEffect::TakeTerminal {
             id: id.to_owned(),
@@ -1488,8 +1557,8 @@ impl WallModel {
             }
         }
         self.deferred_resizes.remove(id);
-        self.pending_resize.insert(
-            id.to_owned(),
+        self.push_pending_resize(
+            id,
             PendingResize {
                 cols,
                 rows,
@@ -1523,35 +1592,122 @@ impl WallModel {
         self.deferred_resizes.remove(id);
     }
 
-    /// Inspects the pending resize request for `id`, if any.
+    /// Inspects the latest pending resize request for `id`, if any.
     #[cfg(test)]
     pub(crate) fn pending_resize_info(&self, id: &str) -> Option<PendingResize> {
-        self.pending_resize.get(id).copied()
+        self.pending_resizes
+            .get(id)
+            .and_then(VecDeque::back)
+            .copied()
     }
 
-    /// Returns whether `(cols, rows)` settles the latest pending resize for `id` (within daemon
-    /// rounding tolerance), consuming and returning it on match.
+    /// Returns the target `(cols, rows)` of the newest in-flight passive (`!fullscreen &&
+    /// !user_initiated`) canvas resize for `id`, if any. Used by `Wall`'s `LayoutProjection` so
+    /// a person's move taken before `termd` answers a font re-wrap, layout fit, or undo-applied
+    /// size never records the stale pre-rewrap size (B10).
+    pub(crate) fn pending_passive_canvas_resize(&self, id: &str) -> Option<(u32, u32)> {
+        self.pending_resizes
+            .get(id)
+            .and_then(VecDeque::back)
+            .filter(|p| !p.fullscreen && !p.user_initiated)
+            .map(|p| (p.cols, p.rows))
+    }
+
+    /// Terminal ids whose newest pending resize is an unconfirmed user-initiated canvas resize.
+    pub(crate) fn pending_user_canvas_resize_ids(&self) -> HashSet<String> {
+        self.pending_resizes
+            .iter()
+            .filter_map(|(id, asks)| {
+                asks.back()
+                    .filter(|p| !p.fullscreen && p.user_initiated)
+                    .map(|_| id.clone())
+            })
+            .collect()
+    }
+
+    /// Classifies an incoming `g3d-termd` `(cols, rows)` against the pending resize FIFO for `id`
+    /// given the terminal's previous live PTY dimensions `prev_pty` (B9):
+    ///
+    /// 1. Exact match on the newest ask settles and clears the queue.
+    /// 2. Exact match on an older ask drains up to that ask and returns [`ResizeSettle::StaleAsk`]
+    ///    so adjacent drag steps (`80 -> 81 -> 82 -> 83`) never prematurely settle the newest ask.
+    /// 3. Unchanged PTY size (`(cols, rows) == prev_pty`, e.g. OSC title / writer / mode
+    ///    `EVENT state`) NEVER settles a differing pending ask via tolerance.
+    /// 4. When PTY size actually changed, tolerance (`±RESIZE_SETTLE_TOLERANCE`) prefers an older
+    ///    ask that is strictly closer (or when newest is outside tolerance) as `StaleAsk`, and
+    ///    otherwise settles the newest ask if within tolerance.
     pub(crate) fn take_settled_resize(
         &mut self,
         id: &str,
+        prev_pty: (u32, u32),
         cols: u32,
         rows: u32,
-    ) -> Option<PendingResize> {
-        let pending = self.pending_resize.get(id).copied()?;
-        if pending.cols.abs_diff(cols) <= RESIZE_SETTLE_TOLERANCE
-            && pending.rows.abs_diff(rows) <= RESIZE_SETTLE_TOLERANCE
-        {
-            self.pending_resize.remove(id);
-            Some(pending)
-        } else {
-            None
+    ) -> ResizeSettle {
+        let Some(asks) = self.pending_resizes.get_mut(id) else {
+            return ResizeSettle::Unsolicited;
+        };
+        let Some(newest) = asks.back().copied() else {
+            self.pending_resizes.remove(id);
+            return ResizeSettle::Unsolicited;
+        };
+
+        // 1. Exact match on newest ask.
+        if (newest.cols, newest.rows) == (cols, rows) {
+            self.pending_resizes.remove(id);
+            return ResizeSettle::Settled(newest);
         }
+
+        // 2. Exact match on an older ask while a newer ask is still in flight.
+        let older_len = asks.len().saturating_sub(1);
+        if let Some(i) = asks
+            .iter()
+            .take(older_len)
+            .position(|a| (a.cols, a.rows) == (cols, rows))
+        {
+            asks.drain(..=i);
+            return ResizeSettle::StaleAsk;
+        }
+
+        // 3. Unrelated `EVENT state` (OSC title, writer, mode change) with unchanged PTY size
+        //    must never settle a differing pending ask via ±tolerance.
+        if (cols, rows) == prev_pty {
+            return ResizeSettle::Unsolicited;
+        }
+
+        // 4. Daemon rounding/clamping tolerance when PTY size actually changed.
+        let dist = |a: &PendingResize| a.cols.abs_diff(cols).max(a.rows.abs_diff(rows));
+        let newest_dist = dist(&newest);
+        let newest_ok = newest_dist <= RESIZE_SETTLE_TOLERANCE;
+        let closer_older = asks
+            .iter()
+            .take(older_len)
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let d = dist(a);
+                (d <= RESIZE_SETTLE_TOLERANCE && (!newest_ok || d < newest_dist)).then_some(i)
+            })
+            .next();
+        if let Some(i) = closer_older {
+            asks.drain(..=i);
+            return ResizeSettle::StaleAsk;
+        }
+        if newest_ok {
+            self.pending_resizes.remove(id);
+            return ResizeSettle::Settled(newest);
+        }
+
+        ResizeSettle::Unsolicited
     }
 
-    /// Marks an unconfirmed canvas resize carried across fullscreen entry/exit as user-initiated
-    /// when `fullscreen.exit` restores it onto the canvas.
+    /// Marks an unconfirmed fullscreen-exit restore as a canvas resize, preserving passive vs
+    /// user-initiated provenance (`user_initiated` is `true` only when a user-initiated canvas
+    /// resize was carried across fullscreen, N9).
     pub(crate) fn mark_pending_resize_canvas(&mut self, id: &str, user_initiated: bool) {
-        if let Some(pending) = self.pending_resize.get_mut(id) {
+        if let Some(pending) = self
+            .pending_resizes
+            .get_mut(id)
+            .and_then(VecDeque::back_mut)
+        {
             pending.fullscreen = false;
             pending.user_initiated |= user_initiated;
         }
@@ -1608,8 +1764,9 @@ impl WallModel {
         }
         if !state.is_live() {
             let pending_canvas = self
-                .pending_resize
+                .pending_resizes
                 .remove(id)
+                .and_then(|asks| asks.back().copied())
                 .filter(|p| !p.fullscreen)
                 .map(|p| (p.cols, p.rows));
             if pending_canvas.is_some() {
@@ -1856,7 +2013,7 @@ impl WallModel {
     /// Unmount `id` from the live maps and prune focus history without running inline
     /// group relayout or focus restoration. Returns `(existed, was_focused)`.
     pub(crate) fn unmount_terminal_raw(&mut self, id: &str) -> (bool, bool) {
-        self.pending_resize.remove(id);
+        self.pending_resizes.remove(id);
         self.deferred_resizes.remove(id);
         if self
             .pending_resize_confirm
@@ -2829,11 +2986,18 @@ mod tests {
         assert!((t1.fit_ratio() - 1.0).abs() > 1e-6);
 
         // Older intermediate answer does not settle the latest ask (110x34); rounded latest does.
-        assert_eq!(wall.take_settled_resize("t1", 100, 30), None);
-        assert_eq!(wall.take_settled_resize("t1", 48, 28), None);
-        let settled = wall
-            .take_settled_resize("t1", 109, 34)
-            .expect("rounded latest ask settles");
+        assert_eq!(
+            wall.take_settled_resize("t1", (80, 24), 100, 30),
+            ResizeSettle::StaleAsk
+        );
+        assert_eq!(
+            wall.take_settled_resize("t1", (100, 30), 48, 28),
+            ResizeSettle::Unsolicited
+        );
+        let ResizeSettle::Settled(settled) = wall.take_settled_resize("t1", (48, 28), 109, 34)
+        else {
+            panic!("rounded latest ask must settle");
+        };
         assert!(!settled.fullscreen && settled.user_initiated);
         assert_eq!(wall.pending_resize_info("t1"), None);
 

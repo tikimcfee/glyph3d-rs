@@ -234,16 +234,51 @@ fn a_font_change_is_no_ones_step() {
     wall.set_geometry_preserving_panels(g);
     let rewrapped = asked(&mut wall);
     assert!(!rewrapped.is_empty(), "the font change re-wraps t1");
+    // A person's move lands before termd has answered the re-wrap.
+    ok(&mut wall, "terminal.move t1 5 5");
     for (id, c, r) in &rewrapped {
         wall.terminal_resized(id, *c, *r);
     }
-    ok(&mut wall, "terminal.move t1 5 5");
     ok(&mut wall, "wall.undo");
     assert_eq!(asked(&mut wall), [], "undoing the move asks for no size");
     assert!(
         wall.run("wall.undo").is_err(),
         "the font change is not undoable"
     );
+}
+
+#[test]
+fn passive_resize_carried_across_fullscreen_never_records_user_step() {
+    let mut wall = wall_with(&["t1"]);
+    asked(&mut wall);
+
+    // Passive font re-wrap leaves an unanswered passive canvas ask on t1.
+    let mut g = wall.model().geometry();
+    g.stride.y *= 1.25;
+    wall.set_geometry_preserving_panels(g);
+    let rewrapped = asked(&mut wall);
+    assert_eq!(rewrapped.len(), 1);
+    let (_, rw_cols, rw_rows) = rewrapped[0];
+
+    // Enter fullscreen BEFORE termd answers the passive re-wrap, answer fullscreen, then exit.
+    ok(&mut wall, "wall.fullscreen on t1");
+    let fs_asks = asked(&mut wall);
+    assert_eq!(fs_asks.len(), 1);
+    wall.terminal_resized("t1", fs_asks[0].1, fs_asks[0].2);
+
+    ok(&mut wall, "wall.fullscreen off");
+    let exit_asks = asked(&mut wall);
+    assert_eq!(exit_asks, [("t1".to_string(), rw_cols, rw_rows)]);
+    wall.terminal_resized("t1", rw_cols, rw_rows);
+
+    // Settling the carried passive re-wrap MUST NOT fabricate a person `terminal.resize` step (N9).
+    let log = wall.run("wall.history 20 person");
+    let entries = log.data.unwrap()["entries"].as_array().unwrap().clone();
+    assert!(
+        entries.is_empty(),
+        "passive re-wrap carried across fullscreen must not record a person step: {entries:?}"
+    );
+    assert!(wall.run("wall.undo").is_err());
 }
 
 #[test]

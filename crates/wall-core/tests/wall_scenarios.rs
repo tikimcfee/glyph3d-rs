@@ -9858,6 +9858,124 @@ fn read_only_pty_resize_previews_box_confirms_durable_and_snaps_on_reject_or_dem
     assert_eq!(h.wall.model().terminal(tid).unwrap().pty_size(), (109, 34));
 }
 
+/// Stage 2 R2 regressions (B9, R10, N7):
+/// - Adjacent drag steps (`80 -> 81 -> 82 -> 83`) keep earlier answers classified as stale asks so
+///   durable/box never drift behind the final PTY size (`83`).
+/// - An unrelated `EVENT state` (title/writer/mode change at unchanged PTY size `80`) while `81`
+///   is pending never settles the ask at `80` via ±2 tolerance.
+/// - An older `too_large` refusal while a newer valid ask is pending pops only the older ask and
+///   keeps the newer preview & pending ask intact (`R10`).
+/// - Resizing a vacant `Attach` panel updates `box_size` preview immediately (`N7`), snapping back
+///   to durable on `Owned` refusal.
+#[test]
+fn adjacent_drag_unrelated_state_too_large_and_attach_preview_stay_aligned() {
+    use wall_core::conn::{OwnerInfo, ResizeRejectReason, Role};
+    use wall_core::wall::TerminalStateUpdate;
+
+    let mut h = Harness::new();
+    let tid = "t1";
+    h.wall.terminal_appeared(TerminalAppeared::new(tid, 80, 24));
+    h.wall.drain_effects();
+
+    // B9 case B: unrelated OSC title EVENT state at unchanged PTY (80x24) while adjacent ask
+    // (81x24) is pending MUST NOT settle the ask at 80x24!
+    let _ = h.wall.run("terminal.resize t1 81 24");
+    h.wall.drain_effects();
+    assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (81, 24));
+    h.wall.terminal_state_updated(
+        tid,
+        TerminalStateUpdate {
+            role: Role::Own,
+            owner: None,
+            last_writer: None,
+            cols: 80,
+            rows: 24,
+            title: Some("prompt-title"),
+            modes: None,
+        },
+    );
+    let mid_title = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(mid_title.pty_size(), (80, 24));
+    assert_eq!(mid_title.durable_size(), (80, 24));
+    assert_eq!(
+        mid_title.box_size(),
+        (81, 24),
+        "unchanged-PTY title EVENT state must not settle pending 81x24 ask"
+    );
+    // Real 81x24 answer now settles cleanly!
+    h.wall.terminal_resized(tid, 81, 24);
+    assert_eq!(
+        h.wall.model().terminal(tid).unwrap().durable_size(),
+        (81, 24)
+    );
+
+    // B9 case A: adjacent drag burst 81 -> 82 -> 83 -> 84.
+    let _ = h.wall.run("terminal.resize t1 82 24");
+    let _ = h.wall.run("terminal.resize t1 83 24");
+    let _ = h.wall.run("terminal.resize t1 84 24");
+    h.wall.drain_effects();
+    // Answer for 82 arrives while 84 is pending (within ±2 of 84!): MUST stay stale ask!
+    h.wall.terminal_resized(tid, 82, 24);
+    let after_82 = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(after_82.pty_size(), (82, 24));
+    assert_eq!(after_82.durable_size(), (81, 24));
+    assert_eq!(after_82.box_size(), (84, 24));
+    // Answer for 83 arrives while 84 is pending (within ±1 of 84!): MUST stay stale ask!
+    h.wall.terminal_resized(tid, 83, 24);
+    let after_83 = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(after_83.pty_size(), (83, 24));
+    assert_eq!(after_83.durable_size(), (81, 24));
+    assert_eq!(after_83.box_size(), (84, 24));
+    // Final answer 84 settles cleanly: durable == box == pty == 84!
+    h.wall.terminal_resized(tid, 84, 24);
+    let after_84 = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(after_84.pty_size(), (84, 24));
+    assert_eq!(after_84.durable_size(), (84, 24));
+    assert_eq!(after_84.box_size(), (84, 24));
+
+    // R10: drag crosses max (500x200 -> too_large) then returns into valid range (100x30).
+    let _ = h.wall.run("terminal.resize t1 500 200");
+    let _ = h.wall.run("terminal.resize t1 100 30");
+    h.wall.drain_effects();
+    assert!(h.wall.terminal_resize_rejected(tid, ResizeRejectReason::TooLarge));
+    // Newer 100x30 preview & pending ask must remain intact (no premature snap back to 84x24).
+    assert_eq!(h.wall.model().terminal(tid).unwrap().box_size(), (100, 30));
+    h.wall.terminal_resized(tid, 100, 30);
+    let after_r10 = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(after_r10.pty_size(), (100, 30));
+    assert_eq!(after_r10.durable_size(), (100, 30));
+    assert_eq!(after_r10.box_size(), (100, 30));
+
+    // N7: vacant `Attach` user resize keeps box/pty/durable un-drifted until ownership is granted
+    // (preventing left/top-edge drags from sliding unowned panels), and opens the confirm card at
+    // the requested size on `Owned` refusal (with `rmuxai-input/` prefix stripped, N11).
+    h.wall.terminal_role(tid, Role::Attach);
+    h.wall.terminal_owner(tid, None);
+    let _ = h.wall.run("terminal.resize t1 116 32");
+    h.wall.drain_effects();
+    let att_pending = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(att_pending.box_size(), (100, 30));
+    assert_eq!(att_pending.pty_size(), (100, 30));
+    assert_eq!(att_pending.durable_size(), (100, 30));
+    assert!(h.wall.terminal_resize_rejected(
+        tid,
+        ResizeRejectReason::Owned(Some(OwnerInfo {
+            conn: 9,
+            client: "rmuxai-input/handset".into(),
+            transient: true,
+        }))
+    ));
+    let att_snapped = h.wall.model().terminal(tid).unwrap();
+    assert_eq!(att_snapped.box_size(), (100, 30));
+    let confirm = h
+        .wall
+        .model()
+        .pending_resize_confirm()
+        .expect("owned refusal opens confirm card");
+    assert_eq!((confirm.cols, confirm.rows), (116, 32));
+    assert_eq!(confirm.prompt, "Owned by handset · Take & resize?");
+}
+
 #[test]
 fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_badge() {
     use wall_core::conn::{OwnerInfo, Role};

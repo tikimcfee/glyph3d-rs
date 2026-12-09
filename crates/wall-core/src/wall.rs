@@ -76,9 +76,9 @@ use crate::layout::{
 use crate::links::{is_allowed_url_scheme, link_at_cell, HoveredLink, ScreenView};
 use crate::menu::{self, ContextDecision, ContextEvent, MenuTarget, TerminalPart, Verdict};
 use crate::model::{
-    CellGeometry, GroupSnapshot, LandedAs, MemoryStorage, OpenMenu, SplitAxis, TerminalEntry,
-    TerminalSpec, UserResizeOutcome, WallEffect, WallModel, WallSnapshot, EDGE_GRAB_PX,
-    FIT_ALL_MARGIN, FRAME_MAX_LINE_PX,
+    CellGeometry, GroupSnapshot, LandedAs, MemoryStorage, OpenMenu, ResizeSettle, SplitAxis,
+    TerminalEntry, TerminalSpec, UserResizeOutcome, WallEffect, WallModel, WallSnapshot,
+    EDGE_GRAB_PX, FIT_ALL_MARGIN, FRAME_MAX_LINE_PX,
 };
 use crate::mouse::MouseTracking;
 use crate::names::{self, NamedTerminal, NamesFrame, TitleBarModel, WallNames, GROUP_HEADER_STYLE};
@@ -982,6 +982,9 @@ struct WallCore {
     /// Each terminal's durable size: what it appeared at or termd answered to
     /// the wall's own ask, never another viewer's take (`crate::history`).
     durable_sizes: HashMap<String, (u32, u32)>,
+    /// Terminals that entered fullscreen while carrying an unconfirmed user-initiated canvas
+    /// resize, so fullscreen exit preserves passive vs user-initiated provenance (N9).
+    carried_fullscreen_user_resize: HashSet<String>,
 }
 
 // ── Zero-cost borrow bridges implementing host traits ────────────────────────
@@ -1843,6 +1846,7 @@ impl WallCore {
             person_input: false,
             history_last: None,
             durable_sizes: HashMap::new(),
+            carried_fullscreen_user_resize: HashSet::new(),
         }
     }
 
@@ -1952,6 +1956,7 @@ impl WallCore {
         } else {
             HashSet::new()
         };
+        let pre_fs_user_canvas = self.model.pending_user_canvas_resize_ids();
         let mut bridge = FullscreenBridge {
             model: &mut self.model,
             groups: &mut self.groups,
@@ -1972,19 +1977,31 @@ impl WallCore {
         } else {
             HashSet::new()
         };
+        // Record whether any terminal entering fullscreen carried an unconfirmed user-initiated
+        // canvas resize so leaving fullscreen preserves passive vs user provenance (N9).
+        for id in &now_in_fs {
+            if !was_in_fs.contains(id) {
+                if pre_fs_user_canvas.contains(id) {
+                    self.carried_fullscreen_user_resize.insert(id.clone());
+                } else {
+                    self.carried_fullscreen_user_resize.remove(id);
+                }
+            }
+        }
         // Any terminal leaving fullscreen:
         // - Non-owners restore their visual panel box to durable BEFORE `Groups::relayout` re-fits
         //   grouped panes.
         // - Owned terminals whose fullscreen-exit restore differs from their confirmed durable size
         //   (e.g. an unconfirmed canvas resize carried across fullscreen) settle as a canvas resize
-        //   once `g3d-termd` confirms it.
+        //   once `g3d-termd` confirms it, keeping its original user-initiated vs passive provenance.
         for id in &was_in_fs {
             if !now_in_fs.contains(id) {
+                let carried_user = self.carried_fullscreen_user_resize.remove(id);
                 if let Some(entry) = self.model.terminal(id) {
                     if !entry.is_owner() {
                         self.model.restore_box_to_durable(id);
                     } else if entry.box_size() != entry.durable_size() {
-                        self.model.mark_pending_resize_canvas(id, true);
+                        self.model.mark_pending_resize_canvas(id, carried_user);
                     }
                 }
             }
@@ -2791,6 +2808,7 @@ impl WallCore {
         }
         let (_, was_focused) = self.model.unmount_terminal_raw(id);
         self.durable_sizes.remove(id);
+        self.carried_fullscreen_user_resize.remove(id);
         self.names.prune(|tid| self.model.terminal(tid).is_some());
         if let Some(ref g) = gid {
             if self.groups.group(g).is_some() {
@@ -3028,7 +3046,7 @@ impl WallCore {
 
         if currently_in_fs {
             if is_owner {
-                let _ = self.model.take_settled_resize(id, cols, rows);
+                let _ = self.model.take_settled_resize(id, prev_pty, cols, rows);
                 if !self.model.set_terminal_fullscreen_size_raw(id, cols, rows) {
                     return ResizeOutcome::Ignored;
                 }
@@ -3053,7 +3071,9 @@ impl WallCore {
         }
 
         if is_owner {
-            if let Some(settled) = self.model.take_settled_resize(id, cols, rows) {
+            if let ResizeSettle::Settled(settled) =
+                self.model.take_settled_resize(id, prev_pty, cols, rows)
+            {
                 let ok = if settled.fullscreen {
                     if self
                         .model
@@ -3206,6 +3226,7 @@ impl WallCore {
             self.apply_z_order();
         }
         if leaving_live {
+            self.carried_fullscreen_user_resize.remove(id);
             self.clear_text_selection(id);
             if self.hovered_link.as_ref().is_some_and(|(tid, _)| tid == id) {
                 self.set_hovered_link(None);
@@ -3307,19 +3328,10 @@ impl WallCore {
         }
     }
 
-    fn terminal_role(&mut self, id: &str, role: Role) -> (bool, bool) {
-        let prev_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
+    fn terminal_role(&mut self, id: &str, role: Role) -> bool {
         let changed = self.model.set_terminal_role(id, role);
-        let next_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
-        let durable_changed = prev_durable != next_durable;
-        if durable_changed {
-            if let Some(d) = next_durable {
-                self.durable_sizes.insert(id.to_owned(), d);
-            }
-            self.relayout_tile_group_of(id);
-            self.apply_z_order();
-        }
         if changed && !role_is_owner(role) {
+            self.carried_fullscreen_user_resize.remove(id);
             if let Some(entry) = self.model.terminal(id) {
                 if entry.is_live() {
                     let (cols, rows) = entry.durable_size();
@@ -3331,7 +3343,7 @@ impl WallCore {
                 }
             }
         }
-        (changed, durable_changed)
+        changed
     }
 
     fn terminal_owner(&mut self, id: &str, owner: Option<OwnerInfo>) -> bool {
@@ -3343,17 +3355,10 @@ impl WallCore {
     }
 
     fn terminal_resize_rejected(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
-        let prev_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
-        let changed = self.model.reject_terminal_resize(id, reason);
-        let next_durable = self.model.terminal(id).map(TerminalEntry::durable_size);
-        if prev_durable != next_durable {
-            if let Some(d) = next_durable {
-                self.durable_sizes.insert(id.to_owned(), d);
-            }
-            self.relayout_tile_group_of(id);
-            self.apply_z_order();
+        if !matches!(reason, ResizeRejectReason::TooLarge) {
+            self.carried_fullscreen_user_resize.remove(id);
         }
-        changed
+        self.model.reject_terminal_resize(id, reason)
     }
 
     fn take_terminal(&mut self, id: &str, force: bool, explicit_if_vacant: bool) -> CommandReply {
@@ -3518,6 +3523,7 @@ impl WallCore {
         let had_pending_focus = self.pending_rekey_focus.as_deref() == Some(old_id);
         let (_, was_focused) = self.model.unmount_terminal_raw(old_id);
         self.durable_sizes.remove(old_id);
+        self.carried_fullscreen_user_resize.remove(old_id);
         self.names.prune(|tid| self.model.terminal(tid).is_some());
 
         let new_gid = self.groups.group_of(new_id);
@@ -3595,6 +3601,7 @@ impl WallCore {
         }
         let (_, was_focused) = self.model.unmount_terminal_raw(id);
         self.durable_sizes.remove(id);
+        self.carried_fullscreen_user_resize.remove(id);
         self.names.prune(|tid| self.model.terminal(tid).is_some());
         if let Some(ref g) = gid {
             if self.groups.group(g).is_some() {
@@ -3626,6 +3633,10 @@ impl WallCore {
         let (existed, was_focused) = self.model.unmount_terminal_raw(id);
         if !existed {
             return;
+        }
+        self.carried_fullscreen_user_resize.remove(id);
+        if self.pending_rekey_focus.as_deref() == Some(id) {
+            self.pending_rekey_focus = None;
         }
         self.selections.remove(id);
         self.selection_text_cache.remove(id);
@@ -7814,9 +7825,22 @@ impl WallCore {
             })
     }
 
-    /// The confirmed durable size the history keeps for `id`. A fullscreen
-    /// member keeps the canvas size it had before entering fullscreen.
+    /// The durable size the history keeps for `id`: an in-flight passive (font re-wrap, group
+    /// layout, reconnect reapply, or undo-applied) canvas resize target while waiting for `termd`
+    /// to confirm it, else the confirmed durable size. Unconfirmed user-initiated resizes are
+    /// excluded until `termd` confirms them, while passive resizes are projected immediately so a
+    /// person's subsequent move never records the stale pre-rewrap size (B10).
     fn durable_size(&self, id: &str) -> (u32, u32) {
+        if let Some(passive) = self.model.pending_passive_canvas_resize(id) {
+            return passive;
+        }
+        if let Some(sv) = self.saved_fullscreen_canvas(id) {
+            if self.model.terminal(id).is_some_and(TerminalEntry::is_owner)
+                && !self.carried_fullscreen_user_resize.contains(id)
+            {
+                return (sv.cols, sv.rows);
+            }
+        }
         let entry_durable = self
             .model
             .terminal(id)
@@ -9166,10 +9190,15 @@ impl Wall {
     pub fn terminal_conn_state(&mut self, id: &str, state: PanelConnState) -> bool {
         let leaving_live = !state.is_live();
         let changed = self.router.context.terminal_conn_state(id, state);
-        if leaving_live && changed {
+        if changed {
+            let label = if leaving_live {
+                "termd disconnected"
+            } else {
+                "termd reconnected"
+            };
             self.router
                 .context
-                .record_layout("termd disconnected", Source::System("termd"));
+                .record_layout(label, Source::System("termd"));
         }
         changed
     }
@@ -9210,17 +9239,11 @@ impl Wall {
     /// Update terminal `id`'s subscription ownership role (`Own`, `Attach`, `Watch`) as reported
     /// by `termd`.
     pub fn terminal_role(&mut self, id: &str, role: Role) -> bool {
-        let (changed, durable_changed) = self.router.context.terminal_role(id, role);
-        if changed || durable_changed {
-            if role_is_owner(role) && durable_changed {
-                self.router
-                    .context
-                    .record_layout("terminal.resize", Source::Input);
-            } else {
-                self.router
-                    .context
-                    .record_layout("termd changed role", Source::System("termd"));
-            }
+        let changed = self.router.context.terminal_role(id, role);
+        if changed {
+            self.router
+                .context
+                .record_layout("termd changed role", Source::System("termd"));
         }
         changed
     }
