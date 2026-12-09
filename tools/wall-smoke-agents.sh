@@ -40,8 +40,8 @@ source "$REPO_ROOT/tools/lib/fresh-exec.sh"
 # shellcheck source=lib/window-note.sh
 source "$REPO_ROOT/tools/lib/window-note.sh"
 
-BIN="$REPO_ROOT/target/release/glyph3d-native"
-WALLCTL="$REPO_ROOT/target/release/wallctl"
+BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
+WALLCTL="${WALLCTL:-$REPO_ROOT/target/release/wallctl}"
 G3D="${HOME}/.local/bin/g3d"
 G3D_TERMD="${HOME}/.local/bin/g3d-termd"
 NS="probe"
@@ -64,7 +64,7 @@ export GLYPH_WALL_CLIPBOARD="memory"
 
 SHOT_DIR="$REPO_ROOT/target/glyph-scratch/wall-smoke-agents"
 mkdir -p "$SHOT_DIR"
-rm -f "$SHOT_DIR"/fail-*.png "$SHOT_DIR"/wall.log
+rm -f "$SHOT_DIR"/fail-*.png "$SHOT_DIR"/wall.log "$SHOT_DIR"/fake-bus.log
 WALL_SMOKE_SHOTS="${WALL_SMOKE_SHOTS:-0}"
 if [[ "${1:-}" == "--shots" ]]; then
     WALL_SMOKE_SHOTS=1
@@ -78,6 +78,7 @@ mkfifo "$FIFO"
 exec 3<>"$FIFO"
 
 WALL_PID=""
+FAKE_BUS_PID=""
 cleanup() {
     exec 3>&- 2>/dev/null || true
     "$WALLCTL" --ns "$NS" app.quit >/dev/null 2>&1 || true
@@ -89,6 +90,10 @@ cleanup() {
         kill "$WALL_PID" 2>/dev/null || true
         wait "$WALL_PID" 2>/dev/null || true
     fi
+    if [[ -n "$FAKE_BUS_PID" ]]; then
+        kill "$FAKE_BUS_PID" 2>/dev/null || true
+        wait "$FAKE_BUS_PID" 2>/dev/null || true
+    fi
     if [[ -x "$G3D" ]]; then
         "$G3D" --ns "$NS" stop >/dev/null 2>&1 || true
         "$G3D" --ns "$EXTRA_NS" stop >/dev/null 2>&1 || true
@@ -99,6 +104,7 @@ trap cleanup EXIT INT TERM
 
 # ── Build stub `agent` CLI and recorded EVENTS.md / manage view fixtures ─────
 INVOCATIONS_LOG="$D/data/invocations.log"
+REQUESTS_LOG="$D/data/requests.jsonl"
 TRANSCRIPT_FILE="$D/data/coder-session.jsonl"
 VIEW_JSON="$D/data/view.json"
 EVENTS_STREAM="$D/data/events.jsonl"
@@ -107,6 +113,7 @@ PAGE_TAIL="$D/data/page-tail.jsonl"
 PAGE_EARLIER="$D/data/page-earlier.jsonl"
 
 : >"$INVOCATIONS_LOG"
+: >"$REQUESTS_LOG"
 : >"$FOLLOW_STREAM"
 
 python3 - "$D" "$TRANSCRIPT_FILE" "$VIEW_JSON" "$EVENTS_STREAM" "$PAGE_TAIL" "$PAGE_EARLIER" <<'PY'
@@ -172,8 +179,8 @@ view_doc = {
                     "transcript": transcript_file,
                     "harness": "claude",
                 },
-                # A record whose terminal session is gone (`attached: false`): manage view reports
-                # its last status, `idle`, and the wall reads it as `agent status` does, ended (gone).
+                # A live agent whose terminal session is gone (`attached: false`): the bus resolves
+                # it to `status: "ended"`, `end_reason: "gone"` before serving the view.
                 {
                     "name": "reviewer",
                     "backend": "agy",
@@ -183,7 +190,8 @@ view_doc = {
                     "created_at": "2026-11-26T18:05:00Z",
                     "live": True,
                     "attached": False,
-                    "status": "idle",
+                    "status": "ended",
+                    "end_reason": "gone",
                     "detail": "ready for diff",
                     "session_id": "sess-reviewer-2",
                     "harness": "agy",
@@ -421,16 +429,6 @@ done
 sub="\${1:-}"
 [ \$# -gt 0 ] && shift
 case "\$sub" in
-    manage)
-        if [ -f "$D/data/feed-down" ]; then echo 'the bus is down (smoke)' >&2; exit 1; fi
-        cat "$VIEW_JSON"
-        ;;
-    events)
-        # The feed down (#18): the CLI dies at once, as one whose bus is gone does.
-        if [ -f "$D/data/feed-down" ]; then echo 'the bus is down (smoke)' >&2; exit 1; fi
-        echo \$\$ >"$D/data/events.pid"
-        exec tail -n +1 -f "$EVENTS_STREAM"
-        ;;
     attach)
         case "\${1:-}" in
             ghost*)
@@ -458,24 +456,6 @@ case "\$sub" in
             *) printf '%s: idle\n' "\${1:-}" ;;
         esac
         ;;
-    transcript)
-        mode="window"
-        until_val=""
-        while [ \$# -gt 0 ]; do
-            case "\$1" in
-                --follow) mode="follow" ;;
-                --until) shift; until_val="\${1:-}" ;;
-            esac
-            shift
-        done
-        if [ "\$mode" = "follow" ]; then
-            exec tail -n +1 -f "$FOLLOW_STREAM"
-        elif [ "\$until_val" = "700" ]; then
-            cat "$PAGE_EARLIER"
-        else
-            cat "$PAGE_TAIL"
-        fi
-        ;;
     *)
         exit 1
         ;;
@@ -487,6 +467,31 @@ warm_up_exec "$D/bin/agent"
 : >"$INVOCATIONS_LOG"
 
 export PATH="$D/bin:${HOME}/.local/bin:${PATH}"
+
+BUS_DIR="$D/bin/.rmuxai/bus"
+python3 -I "$REPO_ROOT/tools/fake-bus.py" \
+    --bus-dir "$BUS_DIR" \
+    --view "$VIEW_JSON" \
+    --events "$EVENTS_STREAM" \
+    --transcript-tail "$PAGE_TAIL" \
+    --transcript-earlier "$PAGE_EARLIER" \
+    --transcript-follow "$FOLLOW_STREAM" \
+    --down-flag "$D/data/feed-down" \
+    --requests-log "$REQUESTS_LOG" >"$SHOT_DIR/fake-bus.log" 2>&1 &
+FAKE_BUS_PID=$!
+BUS_READY=0
+for _ in $(seq 1 100); do
+    if [[ -f "$BUS_DIR/ready" && -S "$BUS_DIR/control.sock" && -S "$BUS_DIR/stream.sock" ]]; then
+        BUS_READY=1
+        break
+    fi
+    kill -0 "$FAKE_BUS_PID" 2>/dev/null || break
+    sleep 0.05
+done
+if [[ "$BUS_READY" -ne 1 ]]; then
+    echo "FAIL  startup: fake-bus sockets never appeared (see $SHOT_DIR/fake-bus.log)" >&2
+    exit 1
+fi
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -577,13 +582,19 @@ W="$(wait_settled)"
 CHORD="$(awk '$1 == "platform" { for (i = 3; i <= NF; i++) if ($i ~ /^chord=/) print substr($i, 7) }' <<<"$W")"
 CHORD="${CHORD:-cmd}"
 
-# ── 1. 10-second idle guarantee: zero `agent` commands while idle ────────────
+# ── 1. 10-second idle guarantee: zero bus subscriptions/RPCs or CLI runs ─────
 sleep 10.2
 IDLE_CALLS="$(wc -l <"$INVOCATIONS_LOG" | tr -d ' ')"
-if [[ "$IDLE_CALLS" -eq 0 ]]; then
-    record_pass "idle 10s zero agent commands" "invocations=0 over 10.2s with plain terminal"
+IDLE_BUS_REQS="$(python3 -c '
+import json, sys
+non_hello = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+non_hello = [r for r in non_hello if r.get("op") != "hello"]
+print(len(non_hello))
+' "$REQUESTS_LOG")"
+if [[ "$IDLE_CALLS" -eq 0 && "$IDLE_BUS_REQS" -eq 0 ]]; then
+    record_pass "idle 10s zero bus traffic" "cli=0 bus_non_hello=0 over 10.2s with plain terminal"
 else
-    record_fail "idle 10s zero agent commands" "expected 0 invocations, got $IDLE_CALLS: $(tr '\n' ';' <"$INVOCATIONS_LOG")"
+    record_fail "idle 10s zero bus traffic" "cli=$IDLE_CALLS bus_non_hello=$IDLE_BUS_REQS log=$(tr '\n' ';' <"$REQUESTS_LOG")"
 fi
 
 # Start FIFO reader in `t1`, set OSC-0 title `gx-coder` so `resolve_terminal_session` pairs `t1`
@@ -619,13 +630,34 @@ ctl wall.fit >/dev/null
 W="$(wait_settled)"
 maybe_shot "$SHOT_DIR/01-card-normal-zoom.png"
 
-# Pairing needs a read of the sessions: `agent sessions`, or (since the wall reads its fleet
-# through one view) `manage view ... --only <slices>` with `sessions` among the slices.
-SESSIONS_READ='^(-[^ ]+ )*(sessions( |$)|manage view .*--only ([^ ]*,)?sessions(,| |$))'
-if [[ "$PAIRED_EXP" -ge 4 ]] && grep -Eq "$SESSIONS_READ" "$INVOCATIONS_LOG" && grep -q "^transcript .* --follow" "$INVOCATIONS_LOG"; then
-    record_pass "${CHORD}+a chord opens & pairs card" "paired sess-coder-1, hydrated $PAIRED_EXP expandable events, started --follow"
+# Pairing reads sessions via `rpc view` (with `sessions` in `only`, or all slices), fetches
+# the tail page via `rpc transcript`, and opens a live follow stream on `stream.sock`.
+PAIR_BUS_OK="$(python3 -c '
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+has_sub = any(r.get("op") == "events_subscribe" for r in reqs)
+has_sessions = any(
+    r.get("op") == "rpc" and r.get("rpc") == "view"
+    and (not (r.get("payload") or {}).get("only") or "sessions" in (r.get("payload") or {}).get("only", []))
+    for r in reqs
+)
+has_tx = any(
+    r.get("op") == "rpc" and r.get("rpc") == "transcript"
+    and (r.get("payload") or {}).get("session_id") == "claude:sess-coder-1"
+    and (r.get("payload") or {}).get("tail") is True
+    for r in reqs
+)
+has_dial = any(
+    r.get("op") == "stream_dial"
+    and r.get("service") == "transcript-session/claude:sess-coder-1"
+    for r in reqs
+)
+print(int(has_sub and has_sessions and has_tx and has_dial))
+' "$REQUESTS_LOG")"
+if [[ "$PAIRED_EXP" -ge 4 && "$PAIR_BUS_OK" == "1" ]]; then
+    record_pass "${CHORD}+a chord opens & pairs card" "paired sess-coder-1, hydrated $PAIRED_EXP expandable events, dialed transcript-session/claude:sess-coder-1 stream"
 else
-    record_fail "${CHORD}+a chord opens & pairs card" "expanded=$PAIRED_EXP log=$(tr '\n' ';' <"$INVOCATIONS_LOG")"
+    record_fail "${CHORD}+a chord opens & pairs card" "expanded=$PAIRED_EXP bus_ok=$PAIR_BUS_OK log=$(tr '\n' ';' <"$REQUESTS_LOG")"
 fi
 
 # ── 3. Close with `${CHORD}+a`, reopen via hovered title-bar `≡` button ──────
@@ -1441,18 +1473,17 @@ else
 fi
 
 # ── 18. The fleet feed down: the list says when it was last seen ────────────
-# The stub's `events` is killed and cannot come back while `feed-down` exists. The wall
-# keeps the fleet it last read, heads the list with `agents: last seen HH:MM`, and dims
-# every agent's row, so a frozen list never passes as live. With the feed back, the mark goes.
+# The fake bus unlinks control.sock/stream.sock and drops all connections while `feed-down`
+# exists. The wall keeps the fleet it last read, heads the list with `agents: last seen HH:MM`,
+# and dims every agent's row, so a frozen list never passes as live. With the bus back, the
+# wall reconnects on the socket watcher event and the mark goes.
 ctl wall.sidebar left >/dev/null
 ctl wall.sidebar mode group >/dev/null
 W_18_LIVE="$(wait_sidebar_rows "a:reviewer@laptop-2=ended")"
 ROWS_18_LIVE="$(sb_tok "$W_18_LIVE" rows)"
 STALE_18_LIVE="$(sb_tok "$W_18_LIVE" stale)"
-touch "$D/data/feed-down"
-EVENTS_PID="$(cat "$D/data/events.pid" 2>/dev/null || true)"
 CLOCK_A="$(date +%H:%M)"
-[[ -n "$EVENTS_PID" ]] && kill "$EVENTS_PID" 2>/dev/null
+touch "$D/data/feed-down"
 STALE_18_DOWN="none"
 W_18_DOWN=""
 for _ in $(seq 1 200); do
@@ -1466,7 +1497,7 @@ ROWS_18_DOWN="$(sb_tok "$W_18_DOWN" rows)"
 BUS_18_DOWN="$(ctl wall.bus 2>&1 | head -1)"
 ctl app.move "$PARK_X" "$PARK_Y" >/dev/null
 ctl app.shot "$SHOT_DIR/sidebar-stale.png" >/dev/null 2>&1 || true
-# The bus is back: the follower restarts the CLI after its backoff (5 s).
+# The bus is back: fake-bus rebinds control.sock and the wall reconnects via SocketWatcher.
 rm -f "$D/data/feed-down"
 STALE_18_BACK="?"
 for _ in $(seq 1 400); do

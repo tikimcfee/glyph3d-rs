@@ -3,13 +3,14 @@
 # bus for a voice bot (`wall.focus.publish`; voicebot's docs/research/wall-focus-voice-contract.md).
 #
 # Starts an isolated scratch g3d-termd + glyph3d-native --wall in namespace `focus` under
-# /tmp/g3d-focus-$$, with a stub `agent` that records the argv of every `agent focus` it is
-# asked to run (the flags exist only on rmuxai's zenoh-bus build, not in the installed CLI),
-# and that rejects them as an older agent does while $D/data/reject exists. It checks that
-# publishing is off by default; publishes a raw terminal and an agent's terminal with
-# --for-bot; coalesces a burst of focus changes into one run; clears when turned off and when
-# the wall quits; and, against an agent that rejects the flags, says so once and then runs
-# nothing more until publishing is turned on again. It kills only the PIDs it started.
+# /tmp/g3d-focus-$$, with a fake control.sock (`tools/fake-bus.py`) that records every
+# `focus_set`, `focus_clear`, and client disconnect as NDJSON, holds replies while
+# `$D/data/hold-focus` exists, and answers `focus_set` with an error while `$D/data/reject`
+# exists. It checks that publishing is off by default; publishes a raw terminal and an agent's
+# terminal with `for_bot`; coalesces an in-flight burst of focus changes (newest wins); clears
+# when turned off; on a rejected `focus_set`, posts one notice and stays quiet while unchanged;
+# retries when turned on again; and on quit closes the connection without sending a clobbering
+# `focus_clear` (the bus clears on EOF). It kills only the PIDs it started.
 
 set -uo pipefail
 
@@ -22,7 +23,7 @@ source "$REPO_ROOT/tools/lib/window-note.sh"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
-WALLCTL="$REPO_ROOT/target/release/wallctl"
+WALLCTL="${WALLCTL:-$REPO_ROOT/target/release/wallctl}"
 G3D="${HOME}/.local/bin/g3d"
 NS="focus"
 
@@ -37,7 +38,7 @@ export G3D_TERMD_DIR="$D"
 # Covered or minimised, the window keeps its agents feed: anything on a person's desktop
 # may cover it mid-run, and the checks read the feed (`window_note` says when it was).
 export GLYPH_WALL_VISIBILITY="always"
-FOCUS_LOG="$D/data/focus.log"
+FOCUS_LOG="$D/data/focus.jsonl"
 : >"$FOCUS_LOG"
 
 python3 - "$D" <<'PY'
@@ -61,19 +62,7 @@ while [ \$# -gt 0 ]; do
     esac
 done
 case "\${1:-}" in
-    manage) cat "$D/data/view.json"; printf '\n' ;;
-    events) printf '{"kind":"connected"}\n'; exec sleep 600 ;;
-    history) printf '[]\n' ;;
     attach) printf 'STUB_ATTACHED %s\n' "\${2:-}"; exec sleep 600 ;;
-    focus)
-        shift
-        if [ -f "$D/data/reject" ]; then
-            echo "REJECTED \$*" >>"$FOCUS_LOG"
-            echo "error: unexpected argument '--client' found" >&2
-            exit 2
-        fi
-        echo "\$*" >>"$FOCUS_LOG"
-        ;;
     *) exit 0 ;;
 esac
 EOF
@@ -83,9 +72,10 @@ export PATH="$D/bin:${PATH}"
 
 SHOT_DIR="$REPO_ROOT/target/glyph-scratch/wall-smoke-focus"
 mkdir -p "$SHOT_DIR"
-rm -f "$SHOT_DIR"/*.png "$SHOT_DIR"/wall.log
+rm -f "$SHOT_DIR"/*.png "$SHOT_DIR"/wall.log "$SHOT_DIR"/fake-bus.log
 
 WALL_PID=""
+FAKE_BUS_PID=""
 cleanup() {
     "$WALLCTL" --ns "$NS" app.quit >/dev/null 2>&1 || true
     if [[ -n "$WALL_PID" ]]; then
@@ -96,12 +86,38 @@ cleanup() {
         kill "$WALL_PID" 2>/dev/null || true
         wait "$WALL_PID" 2>/dev/null || true
     fi
+    if [[ -n "$FAKE_BUS_PID" ]]; then
+        kill "$FAKE_BUS_PID" 2>/dev/null || true
+        wait "$FAKE_BUS_PID" 2>/dev/null || true
+    fi
     if [[ -x "$G3D" ]]; then
         "$G3D" --ns "$NS" stop >/dev/null 2>&1 || true
     fi
     rm -rf "$D"
 }
 trap cleanup EXIT INT TERM
+
+BUS_DIR="$D/bin/.rmuxai/bus"
+python3 -I "$REPO_ROOT/tools/fake-bus.py" \
+    --bus-dir "$BUS_DIR" \
+    --view "$D/data/view.json" \
+    --focus-log "$FOCUS_LOG" \
+    --hold-focus-flag "$D/data/hold-focus" \
+    --reject-focus-flag "$D/data/reject" >"$SHOT_DIR/fake-bus.log" 2>&1 &
+FAKE_BUS_PID=$!
+BUS_READY=0
+for _ in $(seq 1 100); do
+    if [[ -f "$BUS_DIR/ready" && -S "$BUS_DIR/control.sock" && -S "$BUS_DIR/stream.sock" ]]; then
+        BUS_READY=1
+        break
+    fi
+    kill -0 "$FAKE_BUS_PID" 2>/dev/null || break
+    sleep 0.05
+done
+if [[ "$BUS_READY" -ne 1 ]]; then
+    echo "FAIL  startup: fake-bus sockets never appeared (see $SHOT_DIR/fake-bus.log)" >&2
+    exit 1
+fi
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -123,6 +139,10 @@ wait_lines() {
     return 1
 }
 where_focus() { ctl app.where | grep '^focus_publish '; }
+focus_matches() {
+    local line="$1" expr="$2"
+    python3 -c "import json, sys; d = json.loads(sys.argv[1]); sys.exit(0 if ($expr) else 1)" "$line" 2>/dev/null
+}
 
 (cd "$D" && "$BIN" --wall --wall-ns "$NS") >"$SHOT_DIR/wall.log" 2>&1 &
 WALL_PID=$!
@@ -150,36 +170,47 @@ fi
 SAID="$(ctl wall.focus.publish voicebot)"
 wait_lines 1
 LAST="$(tail -1 "$FOCUS_LOG")"
-if [[ "$LAST" == "--client wall --terminal t1 --ns focus --for-bot voicebot" ]] && grep -q "focus publishing on · for voicebot" <<<"$SAID"; then
-    record_pass "raw terminal, --for-bot" "$LAST"
+if focus_matches "$LAST" "d.get('op')=='focus_set' and d.get('client')=='wall' and d.get('terminal')=='t1' and d.get('ns')=='focus' and d.get('for_bot')=='voicebot' and not d.get('agent')" \
+    && grep -q "focus publishing on · for voicebot" <<<"$SAID"; then
+    record_pass "raw terminal, for_bot" "$LAST"
 else
-    record_fail "raw terminal, --for-bot" "log: $LAST / said: $SAID"
+    record_fail "raw terminal, for_bot" "log: $LAST / said: $SAID"
 fi
 
-# ── 3. A burst of focus changes publishes once, the last ─────────────────────
+# ── 3. An in-flight burst of focus changes coalesces (newest wins) ───────────
 BEFORE="$(lines)"
-ctl wall.focus t2 >/dev/null
-ctl wall.focus t1 >/dev/null
+touch "$D/data/hold-focus"
 ctl wall.focus t2 >/dev/null
 wait_lines $((BEFORE + 1))
-sleep 0.6
-if [[ "$(lines)" -eq $((BEFORE + 1)) && "$(tail -1 "$FOCUS_LOG")" == "--client wall --terminal t2 --ns focus --for-bot voicebot" ]]; then
-    record_pass "a burst is coalesced" "3 changes -> 1 run: $(tail -1 "$FOCUS_LOG")"
+ctl wall.focus t1 >/dev/null
+ctl wall.focus t2 >/dev/null
+rm -f "$D/data/hold-focus"
+for _ in $(seq 1 100); do
+    where_focus | grep -q 'state=ok last="focus_set terminal t2 in focus for voicebot · ok"' && break
+    sleep 0.05
+done
+sleep 0.3
+LAST="$(tail -1 "$FOCUS_LOG")"
+if [[ "$(lines)" -eq $((BEFORE + 1)) ]] \
+    && focus_matches "$LAST" "d.get('op')=='focus_set' and d.get('client')=='wall' and d.get('terminal')=='t2' and d.get('ns')=='focus' and d.get('for_bot')=='voicebot'"; then
+    record_pass "a burst is coalesced" "3 changes -> 1 request: $LAST"
 else
-    record_fail "a burst is coalesced" "$(( $(lines) - BEFORE )) runs: $(tail -3 "$FOCUS_LOG" | tr '\n' '|')"
+    record_fail "a burst is coalesced" "$(( $(lines) - BEFORE )) requests: $(tail -3 "$FOCUS_LOG" | tr '\n' '|')"
 fi
 
-# ── 4. An agent's terminal publishes the agent; `any` drops --for-bot ────────
+# ── 4. An agent's terminal publishes the agent; `any` drops for_bot ──────────
 for _ in $(seq 1 100); do ctl wall.bus 2>/dev/null | grep -q "helper@laptop-2" && break; sleep 0.05; done
 ctl wall.focus.publish any >/dev/null
 ctl wall.attach helper >/dev/null
 for _ in $(seq 1 100); do
-    tail -1 "$FOCUS_LOG" | grep -q "helper" && break
+    tail -1 "$FOCUS_LOG" | grep -q '"agent":"helper"' \
+        && where_focus | grep -q 'state=ok last="focus_set helper@laptop-2 · ok"' && break
     sleep 0.05
 done
 LAST="$(tail -1 "$FOCUS_LOG")"
 W="$(where_focus)"
-if [[ "$LAST" == "--client wall helper@laptop-2" ]] && grep -q 'state=ok last="focus --client wall helper@laptop-2"' <<<"$W"; then
+if focus_matches "$LAST" "d.get('op')=='focus_set' and d.get('client')=='wall' and d.get('agent')=='helper' and d.get('target_host')=='laptop-2' and not d.get('for_bot')" \
+    && grep -q 'state=ok last="focus_set helper@laptop-2 · ok"' <<<"$W"; then
     record_pass "agent terminal, any bot" "$LAST; $W"
 else
     record_fail "agent terminal, any bot" "log: $LAST / $W"
@@ -187,54 +218,60 @@ fi
 
 # ── 5. Turned off: the focus is taken back ───────────────────────────────────
 ctl wall.focus.publish off >/dev/null
-for _ in $(seq 1 100); do tail -1 "$FOCUS_LOG" | grep -q -- "--clear" && break; sleep 0.05; done
+for _ in $(seq 1 100); do tail -1 "$FOCUS_LOG" | grep -q '"op":"focus_clear"' && break; sleep 0.05; done
 BEFORE="$(lines)"
 ctl wall.focus t1 >/dev/null
-sleep 0.6
-if [[ "$(tail -1 "$FOCUS_LOG")" == "--client wall --clear" && "$(lines)" -eq "$BEFORE" ]]; then
-    record_pass "off clears, then stays quiet" "$(tail -1 "$FOCUS_LOG")"
+sleep 0.5
+LAST="$(tail -1 "$FOCUS_LOG")"
+if focus_matches "$LAST" "d.get('op')=='focus_clear' and d.get('client')=='wall'" && [[ "$(lines)" -eq "$BEFORE" ]]; then
+    record_pass "off clears, then stays quiet" "$LAST"
 else
     record_fail "off clears, then stays quiet" "$(tail -2 "$FOCUS_LOG" | tr '\n' '|')"
 fi
 
-# ── 6. An agent that rejects the flags: one notice, then nothing ─────────────
+# ── 6. Bus rejects focus_set: one notice, then quiet while unchanged ─────────
 touch "$D/data/reject"
 ctl wall.focus.publish on >/dev/null
 wait_lines $((BEFORE + 1))
-for _ in $(seq 1 60); do where_focus | grep -q "state=unsupported" && break; sleep 0.05; done
+for _ in $(seq 1 60); do where_focus | grep -q "state=failed" && break; sleep 0.05; done
 NOTICE="$(ctl app.where | grep '^notice ')"
-REJECTS="$(grep -c '^REJECTED' "$FOCUS_LOG")"
-ctl wall.focus t2 >/dev/null
+REJECTS="$(grep -c '"rejected":true' "$FOCUS_LOG")"
 sleep 0.5
-ctl wall.focus t1 >/dev/null
-sleep 0.6
-REJECTS_AFTER="$(grep -c '^REJECTED' "$FOCUS_LOG")"
+REJECTS_AFTER="$(grep -c '"rejected":true' "$FOCUS_LOG")"
 REPORT="$(ctl wall.focus.publish | tail -1)"
-if [[ "$REJECTS" -eq 1 && "$REJECTS_AFTER" -eq 1 ]] && grep -q "does not know \`agent focus --client\`" <<<"$NOTICE" \
-    && grep -q "not supported by this agent" <<<"$REPORT"; then
-    record_pass "rejected flags: once, then quiet" "1 run; ${NOTICE:0:90}…"
+if [[ "$REJECTS" -eq 1 && "$REJECTS_AFTER" -eq 1 ]] \
+    && grep -q "focus publishing failed: focus rejected (smoke) (said once" <<<"$NOTICE" \
+    && grep -q "failed: focus rejected (smoke)" <<<"$REPORT"; then
+    record_pass "bus error: one notice, no retry" "1 rejected request; ${NOTICE:0:90}…"
 else
-    record_fail "rejected flags: once, then quiet" "runs $REJECTS then $REJECTS_AFTER; $NOTICE; $REPORT"
+    record_fail "bus error: one notice, no retry" "rejects $REJECTS then $REJECTS_AFTER; $NOTICE; $REPORT"
 fi
 
-# ── 7. Turned on again with a newer agent, then the wall quits: it clears ────
+# ── 7. Retried once bus accepts again; quitting closes cleanly (EOF clears) ──
 rm -f "$D/data/reject"
-ctl wall.focus.publish off >/dev/null
 ctl wall.focus.publish on >/dev/null
 for _ in $(seq 1 100); do
-    tail -1 "$FOCUS_LOG" | grep -qx -- "--client wall --terminal t1 --ns focus" \
-        && where_focus | grep -q 'state=ok ' && break
+    where_focus | grep -q 'state=ok last="focus_set terminal t1 in focus · ok"' && break
     sleep 0.05
 done
 PUBLISHED="$(tail -1 "$FOCUS_LOG")"
 PERSISTED="$(grep -o '"focusPublish": *true' "$D"/wall-*.json 2>/dev/null | head -1)"
+BEFORE_QUIT="$(lines)"
 ctl app.quit >/dev/null 2>&1 || true
 for _ in $(seq 1 60); do kill -0 "$WALL_PID" 2>/dev/null || break; sleep 0.05; done
+wait_lines $((BEFORE_QUIT + 1)) || true
+AFTER_QUIT="$(tail -n +"$((BEFORE_QUIT + 1))" "$FOCUS_LOG")"
+QUIT_ONLY_EOF="$(python3 -c '
+import json, sys
+rows = [json.loads(l) for l in sys.stdin if l.strip()]
+print(int(len(rows) >= 1 and all(r.get("op") == "disconnect" and r.get("client") == "wall" for r in rows)))
+' <<<"$AFTER_QUIT")"
 LAST="$(tail -1 "$FOCUS_LOG")"
-if [[ "$PUBLISHED" == "--client wall --terminal t1 --ns focus" && "$LAST" == "--client wall --clear" ]]; then
-    record_pass "retried, and quitting clears" "$PUBLISHED, then $LAST"
+if focus_matches "$PUBLISHED" "d.get('op')=='focus_set' and d.get('terminal')=='t1' and d.get('ns')=='focus' and not d.get('rejected')" \
+    && [[ "$QUIT_ONLY_EOF" == "1" ]]; then
+    record_pass "retried, and quit closes on EOF" "$PUBLISHED, then $LAST (no focus_clear)"
 else
-    record_fail "retried, and quitting clears" "published: $PUBLISHED / last: $LAST"
+    record_fail "retried, and quit closes on EOF" "published: $PUBLISHED / after_quit: $(tr '\n' '|' <<<"$AFTER_QUIT")"
 fi
 if [[ -n "$PERSISTED" ]]; then
     record_pass "the setting is kept" "wall-$NS.json: $PERSISTED"

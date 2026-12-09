@@ -18,8 +18,8 @@ source "$REPO_ROOT/tools/lib/fresh-exec.sh"
 source "$REPO_ROOT/tools/lib/window-note.sh"
 export PATH="${HOME}/.local/bin:${PATH}"
 
-BIN="$REPO_ROOT/target/release/glyph3d-native"
-WALLCTL="$REPO_ROOT/target/release/wallctl"
+BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
+WALLCTL="${WALLCTL:-$REPO_ROOT/target/release/wallctl}"
 G3D="${HOME}/.local/bin/g3d"
 NS="probe"
 
@@ -36,30 +36,11 @@ export G3D_TERMD_DIR="$D"
 export GLYPH_WALL_VISIBILITY="always"
 export GLYPH_WALL_CLIPBOARD="memory"
 
-# Isolate the smoke window from the host's live rmuxai fleet (same pattern as
-# tools/wall-smoke-agents.sh): return an empty snapshot/session list on PATH.
+# Isolate the smoke window from the host's live rmuxai fleet: keep a stub `agent` on PATH
+# (for `agent_cli` discovery and attach terminals) and serve its fake control.sock/stream.sock.
 cat >"$D/bin/agent" <<'EOF'
 #!/bin/sh
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --backend-config) shift; shift ;;
-        -q|--quiet) shift ;;
-        --*) shift ;;
-        *) break ;;
-    esac
-done
-case "${1:-}" in
-    manage)
-        printf '{"at":"2026-12-04T00:00:00Z","host":"smoke","hosts":[{"host":"smoke","reachable":true,"agents":[],"sessions":[]}]}\n'
-        ;;
-    events)
-        printf '{"kind":"connected"}\n'
-        exec tail -f /dev/null
-        ;;
-    *)
-        exit 0
-        ;;
-esac
+exit 0
 EOF
 chmod +x "$D/bin/agent"
 warm_up_exec "$D/bin/agent"
@@ -67,11 +48,12 @@ export PATH="$D/bin:${HOME}/.local/bin:${PATH}"
 
 SHOT_DIR="$REPO_ROOT/target/glyph-scratch/wall-smoke"
 mkdir -p "$SHOT_DIR"
-rm -f "$SHOT_DIR"/*.png "$SHOT_DIR"/wall.log
+rm -f "$SHOT_DIR"/*.png "$SHOT_DIR"/wall.log "$SHOT_DIR"/fake-bus.log
 
 START_EPOCH="$(python3 -c 'import time; print(f"{time.time():.2f}")')"
 
 WALL_PID=""
+FAKE_BUS_PID=""
 cleanup() {
     "$WALLCTL" --ns "$NS" app.quit >/dev/null 2>&1 || true
     if [[ -n "$WALL_PID" ]]; then
@@ -82,12 +64,33 @@ cleanup() {
         kill "$WALL_PID" 2>/dev/null || true
         wait "$WALL_PID" 2>/dev/null || true
     fi
+    if [[ -n "$FAKE_BUS_PID" ]]; then
+        kill "$FAKE_BUS_PID" 2>/dev/null || true
+        wait "$FAKE_BUS_PID" 2>/dev/null || true
+    fi
     if [[ -x "$G3D" ]]; then
         "$G3D" --ns "$NS" stop >/dev/null 2>&1 || true
     fi
     rm -rf "$D"
 }
 trap cleanup EXIT INT TERM
+
+BUS_DIR="$D/bin/.rmuxai/bus"
+python3 -I "$REPO_ROOT/tools/fake-bus.py" --bus-dir "$BUS_DIR" --host smoke >"$SHOT_DIR/fake-bus.log" 2>&1 &
+FAKE_BUS_PID=$!
+BUS_READY=0
+for _ in $(seq 1 100); do
+    if [[ -f "$BUS_DIR/ready" && -S "$BUS_DIR/control.sock" && -S "$BUS_DIR/stream.sock" ]]; then
+        BUS_READY=1
+        break
+    fi
+    kill -0 "$FAKE_BUS_PID" 2>/dev/null || break
+    sleep 0.05
+done
+if [[ "$BUS_READY" -ne 1 ]]; then
+    echo "FAIL  startup: fake-bus sockets never appeared (see $SHOT_DIR/fake-bus.log)" >&2
+    exit 1
+fi
 
 PASS_COUNT=0
 FAIL_COUNT=0
