@@ -132,7 +132,9 @@
 # literal `--` prefix re-quoting, and multi-line `call` fallback), `wall ` default runnable
 # match, arrow-key error clearing, and untrimmed `decode_verb_line` raw line (+7 tests).
 # 1768 -> 1769 (2026-12-08): merge of both: t100's +7 on top of f123's 1762.
-test_floor = 1769
+# 1769 -> 1771 (2026-12-08): deterministic takeover socket-unlink race test (`wall-app::run_mode`)
+# and `in_flight_reads` dispatch-ordering regression test (`wall-agents::feed`) (frictions #128/#129).
+test_floor = 1771
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"

@@ -32,6 +32,13 @@ pub(super) struct InFlightRead {
     kind: InFlightReadKind,
 }
 
+#[cfg(test)]
+impl InFlightRead {
+    pub(super) fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+}
+
 fn kill_and_reap_view_child(child: &mut std::process::Child, pid: u32) {
     kill_process_group(pid);
     let _ = child.kill();
@@ -319,7 +326,10 @@ impl WorkerState {
         self.next_read_id
     }
 
-    pub(super) fn finish_in_flight_read(&mut self, read_id: u64) {
+    /// Remove `read_id` from `self.in_flight_reads` and join its thread without lowering
+    /// `feed_state.in_flight_reads` yet, so the caller can dispatch any follow-up `ModelEffect`
+    /// reads before publishing the final `in_flight_reads` count.
+    pub(super) fn take_in_flight_read(&mut self, read_id: u64) {
         if let Some(pos) = self.in_flight_reads.iter().position(|r| r.id == read_id) {
             let read = self.in_flight_reads.swap_remove(pos);
             // The read thread pushed its completion message as its final action before returning,
@@ -327,10 +337,6 @@ impl WorkerState {
             // from staying stuck at >0 when `handle.is_finished()` is still false as the worker
             // wakes and then sleeps on `cvar.wait()`.
             let _ = read.handle.join();
-            self.feed_state
-                .lock()
-                .expect("feed state mutex poisoned")
-                .in_flight_reads = self.in_flight_reads.len();
         }
     }
 
@@ -463,6 +469,15 @@ impl WorkerState {
             .expect("feed state mutex poisoned")
             .in_flight_reads = 0;
         self.sync_reads_busy();
+    }
+
+    pub(super) fn sync_reads_state(&self) {
+        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+        state.in_flight_reads = self.in_flight_reads.len();
+        #[cfg(test)]
+        {
+            state.model_reads_busy = self.model.reads.busy();
+        }
     }
 
     pub(super) fn sync_reads_busy(&self) {

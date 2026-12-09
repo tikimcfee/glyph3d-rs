@@ -196,11 +196,23 @@ fn take_over_within(
     ask_wait: Duration,
     quit_wait: Duration,
 ) -> Result<wall_control::Server, String> {
-    use std::os::unix::fs::MetadataExt;
+    take_over_with_hooks(target, wake, ask_wait, quit_wait, || {}, |_| {})
+}
+
+fn take_over_with_hooks(
+    target: &wall_control::Target,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ask_wait: Duration,
+    quit_wait: Duration,
+    mut on_after_quit_written: impl FnMut(),
+    mut on_before_bind: impl FnMut(bool),
+) -> Result<wall_control::Server, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     // The socket file's identity, to tell the wall asked from one bound after it.
     let socket_id = |path: &std::path::Path| {
         std::fs::symlink_metadata(path)
             .ok()
+            .filter(|m| m.file_type().is_socket())
             .map(|m| (m.dev(), m.ino()))
     };
     let started = Instant::now();
@@ -211,19 +223,21 @@ fn take_over_within(
     loop {
         if asked.is_none() && last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             last_try = Some(Instant::now());
-            // Read before connecting and again once asked: a socket that changed
-            // in between is not known to be the one asked.
+            // Read before and right after connecting (before writing `app.quit`): a socket that
+            // changed during `connect` is not known to be the one asked, while reading after
+            // `app.quit` would race an old wall that unlinks its socket immediately.
             let before = target.resolve_socket().ok().and_then(|p| socket_id(&p));
             match wall_control::Client::connect(target) {
                 Ok(mut client) => {
+                    let after = socket_id(client.socket_path());
+                    let id = before.filter(|_| after == before);
                     let _ = client.set_timeout(Some(Duration::from_secs(5)));
                     match client.request("app.quit") {
                         Ok(()) => {
+                            on_after_quit_written();
                             log::warn!(
                                 "asked the wall being replaced to quit; waiting for it to leave"
                             );
-                            let after = socket_id(client.socket_path());
-                            let id = before.filter(|_| after == before);
                             asked = Some((client, Instant::now(), id));
                             last_note = Instant::now();
                         }
@@ -235,6 +249,7 @@ fn take_over_within(
                 Err(e) => log::warn!("could not reach the wall being replaced (trying again): {e}"),
             }
         }
+        on_before_bind(asked.is_some());
         match wall_control::Server::bind(target, wake.clone()) {
             Ok(server) => return Ok(server),
             Err(wall_control::Error::AlreadyRunning { path, .. }) => {
@@ -460,20 +475,35 @@ mod tests {
         let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
         let old = wall_control::Server::bind(&target, wake.clone()).unwrap();
         let path2 = path.clone();
+        let (replaced_tx, replaced_rx) = std::sync::mpsc::channel::<()>();
         let leaving = std::thread::spawn(move || {
             let asked = old
                 .recv_timeout(Duration::from_secs(5))
                 .map(|r| r.line().to_string());
             drop(old);
             std::fs::write(&path2, b"not a socket").unwrap();
+            let _ = replaced_tx.send(());
             asked
         });
         let started = Instant::now();
-        let took = take_over_within(
+        let mut waited_for_replace = false;
+        let took = take_over_with_hooks(
             &target,
             wake,
             Duration::from_secs(1),
             Duration::from_secs(10),
+            || {},
+            |is_asked| {
+                // Synchronize with `leaving` so `Server::bind` runs strictly after `drop(old)` and
+                // `fs::write(&path2, b"not a socket")`, preventing a race where `Server::bind`
+                // re-binds the socket path and causes `fs::write` to fail with ENXIO.
+                if is_asked && !waited_for_replace {
+                    waited_for_replace = true;
+                    replaced_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("old wall dropped and replaced socket with plain file");
+                }
+            },
         );
         let took_for = started.elapsed();
         let asked = leaving.join().unwrap();
@@ -484,6 +514,62 @@ mod tests {
         assert!(
             took_for < Duration::from_secs(5),
             "gave up after {took_for:?}"
+        );
+    }
+
+    /// Deterministic regression test: if the old wall reacts immediately to `app.quit`, drops its
+    /// socket, and a non-socket file appears before the successor checks the path after writing
+    /// `app.quit`, the successor must still know which socket it asked (captured before writing
+    /// `app.quit`) and give up at once instead of waiting out `quit_wait`.
+    #[test]
+    fn a_takeover_gives_up_at_once_even_if_old_wall_unlinks_right_after_quit_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PathBuf::from(format!("/tmp/g3d-tkq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("wall-tkq.sock");
+        let target = wall_control::Target::socket(&path);
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(|| {});
+        let old = wall_control::Server::bind(&target, wake.clone()).unwrap();
+        let path2 = path.clone();
+        let (replaced_tx, replaced_rx) = std::sync::mpsc::channel::<()>();
+        let leaving = std::thread::spawn(move || {
+            let asked = old
+                .recv_timeout(Duration::from_secs(5))
+                .map(|r| r.line().to_string());
+            drop(old);
+            std::fs::write(&path2, b"not a socket").unwrap();
+            let _ = replaced_tx.send(());
+            asked
+        });
+        let started = Instant::now();
+        let took = take_over_with_hooks(
+            &target,
+            wake,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            || {
+                // Force the old wall to finish unlinking + plain-file replacement right after
+                // `client.request("app.quit")` succeeds.
+                replaced_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("old wall dropped and replaced socket with plain file");
+            },
+            |_| {},
+        );
+        let took_for = started.elapsed();
+        let asked = leaving.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(asked.as_deref(), Ok("app.quit"));
+        let err = took.err().expect("must fail over a plain file");
+        assert!(
+            err.contains("non-socket") && !err.contains("could not bind within"),
+            "must give up immediately on permanent non-socket error, not wait out quit_wait: {err}"
+        );
+        assert!(
+            took_for < Duration::from_secs(1),
+            "gave up after {took_for:?}, expected immediate exit"
         );
     }
 

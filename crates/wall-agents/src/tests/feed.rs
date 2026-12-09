@@ -2205,7 +2205,10 @@ fn explicit_agent_change_and_alive_events_are_plumbed_through_wall_agents() {
                 && seen_alive.len() >= 2
                 && saw_connected
                 && saw_departed.full
-                && agents.feed_state.lock().unwrap().in_flight_reads == 0
+                && {
+                    let st = agents.feed_state.lock().unwrap();
+                    st.in_flight_reads == 0 && !st.model_reads_busy
+                }
         }),
         "expected 5 agent change events, 2 alive events, connected & full departed read; got changes={seen_changes:?} alive={seen_alive:?} connected={saw_connected} dep={saw_departed:?}"
     );
@@ -2284,6 +2287,152 @@ fn explicit_agent_change_and_alive_events_are_plumbed_through_wall_agents() {
         ]
     );
     agents.shutdown();
+}
+
+/// Deterministic regression test for friction #129: `feed_state.in_flight_reads` must never drop
+/// to 0 while (1) a finished read's `FullReadDone` is still queued behind an earlier `BusLine` in
+/// `ctrl.internal`, (2) `FullReadDone` triggers a queued `full_again` refresh, or (3)
+/// `BusLine::Connected` spawns a follow-up refresh before waking waiters.
+#[test]
+fn in_flight_reads_stays_nonzero_across_queued_read_done_and_follow_up_effect_dispatch() {
+    use crate::worker::{FeedState, WorkerControl, WorkerInbox, WorkerMsg, WorkerState};
+    use agent_feed::BusLine;
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex};
+
+    let scratch = Scratch::new("in-flight-ordering");
+    let stub = scratch.0.join("agent");
+    let view_agents = scratch.0.join("view-agents.json");
+    let events = scratch.0.join("events.jsonl");
+    fs::write(&view_agents, fleet_view_json("coder", "idle")).unwrap();
+    fs::write(&events, "").unwrap();
+    write_stub(
+        &stub,
+        &format!(
+            "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --backend-config) shift; shift ;; -q|--quiet) shift ;; --*) shift ;; *) break ;; esac; done\n\
+             case \"${{1:-}}\" in\n\
+               manage) cat '{}' ;;\n\
+               events) exec tail -n +1 -f '{}' ;;\n\
+             esac\n",
+            view_agents.display(),
+            events.display(),
+        ),
+    );
+
+    let control = Arc::new((Mutex::new(WorkerControl::default()), Condvar::new()));
+    let inbox = Arc::new(Mutex::new(WorkerInbox::default()));
+    let feed_state = Arc::new(Mutex::new(FeedState::default()));
+    let followers = Arc::new(Mutex::new(HashMap::new()));
+    let shutdown_cancel = Arc::new(AtomicBool::new(false));
+    let wake_observations = Arc::new(Mutex::new(Vec::<(usize, bool, bool)>::new()));
+    let wake_obs_cb = Arc::clone(&wake_observations);
+    let wake_state_cb = Arc::clone(&feed_state);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let st = wake_state_cb.lock().unwrap();
+        wake_obs_cb.lock().unwrap().push((
+            st.in_flight_reads,
+            st.pending_bus_connected,
+            st.pending_departed_reads.full,
+        ));
+    });
+
+    let mut worker = WorkerState::new(
+        fast_fleet_options(&stub),
+        Arc::clone(&control),
+        inbox,
+        Arc::clone(&feed_state),
+        followers,
+        shutdown_cancel,
+        wake,
+    );
+
+    // Helper: wait on `control`'s condvar (zero sleeps) until a `FullReadDone` lands in `internal`.
+    let wait_full_read_done = |control: &Arc<(Mutex<WorkerControl>, Condvar)>| -> WorkerMsg {
+        let (lock, cvar) = &**control;
+        let mut ctrl = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pos) = ctrl
+                .internal
+                .iter()
+                .position(|m| matches!(m, WorkerMsg::FullReadDone { .. }))
+            {
+                return ctrl.internal.remove(pos).unwrap();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for FullReadDone");
+            let (next, _) = cvar.wait_timeout(ctrl, remaining).unwrap();
+            ctrl = next;
+        }
+    };
+
+    // Start fleet demand -> spawns Full Read #1 (`in_flight_reads == 1`).
+    worker.handle_demand(true, false, false, None, 1);
+    let stream_gen = worker.follower.generation();
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 1);
+
+    // Wait for Full Read #1 to enqueue its `FullReadDone` AND let its OS thread exit, while
+    // holding `FullReadDone #1` unprocessed (simulating it sitting behind a `BusLine` in
+    // `ctrl.internal`).
+    let full_done_1 = wait_full_read_done(&control);
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while !worker.in_flight_reads[0].is_finished() && Instant::now() < exit_deadline {
+        std::thread::yield_now();
+    }
+    assert!(
+        worker.in_flight_reads[0].is_finished(),
+        "Full Read #1 thread should exit right after notifying control"
+    );
+
+    // 1. Handling `BusLine::Connected` while Full Read #1's `FullReadDone` is still queued must
+    //    NOT reap Full Read #1 prematurely and drop `in_flight_reads` to 0 (`Connected` only
+    //    records `full_again` while `model.reads.full` is still occupied).
+    worker.handle_internal(WorkerMsg::BusLine(stream_gen, BusLine::Connected));
+    assert_eq!(
+        feed_state.lock().unwrap().in_flight_reads,
+        1,
+        "handle_internal(BusLine) must not prematurely reap a finished read before its FullReadDone is processed"
+    );
+
+    // 2. Now process `FullReadDone #1`: `model.full_read_done` drains `full_again` and returns
+    //    `ModelEffect::Refresh` (Full Read #2). `dispatch_effect` must spawn Full Read #2 BEFORE
+    //    lowering `in_flight_reads` or waking callers, so inside `wake()` `in_flight_reads` is 1.
+    wake_observations.lock().unwrap().clear();
+    worker.handle_internal(full_done_1);
+    let obs_after_full_1 = wake_observations.lock().unwrap().clone();
+    assert!(
+        !obs_after_full_1.is_empty() && obs_after_full_1.iter().all(|(in_flight, _, _)| *in_flight >= 1),
+        "FullReadDone with queued full_again refresh must never wake with in_flight_reads == 0: {obs_after_full_1:?}"
+    );
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 1);
+
+    // Drain Full Read #2 cleanly to quiescence (`in_flight_reads == 0`).
+    let full_done_2 = wait_full_read_done(&control);
+    worker.handle_internal(full_done_2);
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 0);
+
+    // 3. When `in_flight_reads == 0`, a fresh `BusLine::Connected` triggers a `Refresh` read.
+    //    `dispatch_effect` must spawn that read BEFORE publishing `pending_bus_connected` and
+    //    waking callers, so inside `wake()` `in_flight_reads` is already 1.
+    feed_state.lock().unwrap().pending_bus_connected = false;
+    wake_observations.lock().unwrap().clear();
+    worker.handle_internal(WorkerMsg::BusLine(stream_gen, BusLine::Connected));
+    let obs_after_conn = wake_observations.lock().unwrap().clone();
+    assert!(
+        !obs_after_conn.is_empty()
+            && obs_after_conn
+                .iter()
+                .all(|(in_flight, conn, _)| *in_flight >= 1 && *conn),
+        "BusLine::Connected must spawn its refresh read before waking with pending_bus_connected=true: {obs_after_conn:?}"
+    );
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 1);
+
+    let full_done_3 = wait_full_read_done(&control);
+    worker.handle_internal(full_done_3);
+    assert_eq!(feed_state.lock().unwrap().in_flight_reads, 0);
+
+    worker.stop_all_feeds(false, true);
 }
 
 /// Under `HostFilter::LocalOnly` / `HostFilter::Only`, events that arrive before `local_host` is

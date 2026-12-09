@@ -329,7 +329,7 @@ pub(super) struct WorkerState {
 }
 
 impl WorkerState {
-    fn new(
+    pub(super) fn new(
         opts: WallAgentsOptions,
         control: Arc<(Mutex<WorkerControl>, Condvar)>,
         inbox: Arc<Mutex<WorkerInbox>>,

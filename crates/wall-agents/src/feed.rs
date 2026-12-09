@@ -468,6 +468,7 @@ impl WorkerState {
                     self.schedule_reconnect();
                 }
                 self.dispatch_effect(eff);
+                self.sync_reads_state();
             } else {
                 // Non-`All` host filter before `local_host` is known: run a fast local-only
                 // `manage view --local` probe first so we include this host in `--hosts` and
@@ -476,6 +477,7 @@ impl WorkerState {
                 self.local_only_view = matches!(self.opts.host_filter, HostFilter::LocalOnly);
                 self.pending_visible_fresh = fresh_on_visible;
                 self.spawn_local_probe();
+                self.sync_reads_state();
             }
             return;
         }
@@ -540,6 +542,12 @@ impl WorkerState {
             } else {
                 self.model.set_wanted_slices(desired)
             };
+            if self.probing_local_host {
+                self.pending_visible_fresh |= fresh_on_visible;
+            } else {
+                self.dispatch_effect(eff);
+            }
+            self.sync_reads_state();
             if (work_changed && !want_work || tab_changed)
                 && self.model.has_view
                 && self.publish_snapshot(false)
@@ -549,17 +557,14 @@ impl WorkerState {
             if emit_cached_sessions && self.maybe_emit_sessions(true) {
                 (self.wake)();
             }
-            if self.probing_local_host {
-                self.pending_visible_fresh |= fresh_on_visible;
-            } else {
-                self.dispatch_effect(eff);
-            }
-            self.sync_reads_busy();
         }
     }
 
     pub(super) fn handle_internal(&mut self, msg: WorkerMsg) {
-        self.reap_finished_reads();
+        // Do NOT call `reap_finished_reads()` here: each read removes and joins itself via
+        // `take_in_flight_read(read_id)` when its own `*ReadDone` message is processed. Reaping
+        // finished threads on an earlier `BusLine` would drop `feed_state.in_flight_reads` to 0
+        // while the read's `*ReadDone` is still queued in `ctrl.internal`.
         match msg {
             WorkerMsg::BusLine(stream_gen, line) => {
                 if !self.active_want_fleet || stream_gen != self.follower.generation() {
@@ -608,6 +613,28 @@ impl WorkerState {
                         }
                     }
                 }
+                match &line {
+                    BusLine::Waiting => {
+                        self.awaiting_bus_connected = true;
+                        self.work_want_gen = self.work_want_gen.wrapping_add(1);
+                        self.work_fresh = false;
+                        self.retry_read_at = None;
+                    }
+                    BusLine::Connected => {
+                        self.awaiting_bus_connected = false;
+                        self.reconnect_at = None;
+                        self.reconnect_delay = self.initial_backoff();
+                        self.retry_read_at = None;
+                        self.retry_read_delay = self.initial_backoff();
+                    }
+                    _ => {}
+                }
+                // Dispatch follow-up reads (`Connected` refresh, `Agent`/`Alive` host reads) BEFORE
+                // publishing `pending_*` events and waking callers so `feed_state.in_flight_reads`
+                // already reflects the new read when waiters observe the event.
+                self.dispatch_effect(eff);
+                self.sync_reads_state();
+
                 let mut should_wake = self.drain_model_messages();
                 let local_host = self.effective_local_host();
                 let need_local_host_for_filter =
@@ -656,19 +683,10 @@ impl WorkerState {
                 }
                 match &line {
                     BusLine::Waiting => {
-                        self.awaiting_bus_connected = true;
-                        self.work_want_gen = self.work_want_gen.wrapping_add(1);
-                        self.work_fresh = false;
-                        self.retry_read_at = None;
                         self.record_bus_outage("waiting for the agent bus".to_string());
                         should_wake = false; // already woke inside `record_bus_outage` if changed
                     }
                     BusLine::Connected => {
-                        self.awaiting_bus_connected = false;
-                        self.reconnect_at = None;
-                        self.reconnect_delay = self.initial_backoff();
-                        self.retry_read_at = None;
-                        self.retry_read_delay = self.initial_backoff();
                         self.feed_state
                             .lock()
                             .expect("feed state mutex poisoned")
@@ -697,8 +715,6 @@ impl WorkerState {
                 if should_wake {
                     (self.wake)();
                 }
-                self.dispatch_effect(eff);
-                self.sync_reads_busy();
             }
             WorkerMsg::BusEnded(stream_gen, ended) => {
                 if !self.follower.on_ended(stream_gen) || !self.active_want_fleet {
@@ -731,11 +747,12 @@ impl WorkerState {
                 slices: probe_slices,
                 result,
             } => {
-                self.finish_in_flight_read(read_id);
+                self.take_in_flight_read(read_id);
                 if !self.active_want_fleet
                     || session_gen != self.session_gen
                     || !self.probing_local_host
                 {
+                    self.sync_reads_state();
                     return;
                 }
                 self.probing_local_host = false;
@@ -803,27 +820,6 @@ impl WorkerState {
                             if visible_fresh {
                                 follow_eff = Self::force_effect_fresh(follow_eff);
                             }
-                            let mut should_wake = self.drain_model_messages();
-                            should_wake |= self.flush_pending_bus_events();
-                            if self.manager_cli.departed
-                                && (is_all_slices(&probe_slices)
-                                    || probe_slices.contains(&Slice::Agents))
-                            {
-                                self.feed_state
-                                    .lock()
-                                    .expect("feed state mutex poisoned")
-                                    .pending_departed_reads
-                                    .full = true;
-                                should_wake = true;
-                            }
-                            should_wake |= self.publish_snapshot(true);
-                            if had_sessions && self.active_want_sessions {
-                                self.sessions_loaded = true;
-                                should_wake |= self.maybe_emit_sessions(false);
-                            }
-                            if should_wake {
-                                (self.wake)();
-                            }
                             if let Err(why) = self.start_bus_stream() {
                                 self.model.following = Follow::Ended(why.clone());
                                 self.awaiting_bus_connected = true;
@@ -832,6 +828,32 @@ impl WorkerState {
                             }
                             self.dispatch_effect(follow_eff);
                             self.flush_pending_detail_item();
+                            let mut should_wake = self.drain_model_messages();
+                            should_wake |= self.flush_pending_bus_events();
+                            should_wake |= self.publish_snapshot(true);
+                            if had_sessions && self.active_want_sessions {
+                                self.sessions_loaded = true;
+                                should_wake |= self.maybe_emit_sessions(false);
+                            }
+                            let mark_full_departed = self.manager_cli.departed
+                                && (is_all_slices(&probe_slices)
+                                    || probe_slices.contains(&Slice::Agents));
+                            {
+                                let mut state =
+                                    self.feed_state.lock().expect("feed state mutex poisoned");
+                                if mark_full_departed {
+                                    state.pending_departed_reads.full = true;
+                                    should_wake = true;
+                                }
+                                state.in_flight_reads = self.in_flight_reads.len();
+                                #[cfg(test)]
+                                {
+                                    state.model_reads_busy = self.model.reads.busy();
+                                }
+                            }
+                            if should_wake {
+                                (self.wake)();
+                            }
                         } else {
                             let eff = if visible_fresh {
                                 Self::force_effect_fresh(eff)
@@ -845,10 +867,11 @@ impl WorkerState {
                                 self.schedule_reconnect();
                             }
                             self.dispatch_effect(eff);
+                            self.sync_reads_state();
                         }
-                        self.sync_reads_busy();
                     }
                     Err(err) => {
+                        self.sync_reads_state();
                         if self.active_want_sessions && !self.ever_delivered_sessions {
                             self.inbox
                                 .lock()
@@ -868,13 +891,14 @@ impl WorkerState {
                 read,
                 result,
             } => {
-                self.finish_in_flight_read(read_id);
+                self.take_in_flight_read(read_id);
                 if !self.active_want_fleet || session_gen != self.session_gen {
                     // `stop_all_feeds` already cleared every joined and detached read's marker
                     // in `model.reads` before `session_gen` can advance; drop late arrivals
                     // without calling `full_read_done(Err)` (which would clear `reads.stale` /
                     // `came_up` / `items_stale` and take `full_again` regardless of `seq`).
                     self.detached_read_seqs.remove(&read.seq);
+                    self.sync_reads_state();
                     return;
                 }
                 let ok = result.is_ok();
@@ -912,27 +936,36 @@ impl WorkerState {
                     }
                     self.retry_read_at = None;
                     self.retry_read_delay = self.initial_backoff();
+                    // Dispatch any follow-up reads (`full_again`, stale hosts, pending item
+                    // detail) BEFORE lowering `feed_state.in_flight_reads` or waking waiters so
+                    // `in_flight_reads` never transiently dips to 0 while a follow-up read is
+                    // pending.
+                    self.dispatch_effect(eff);
+                    self.flush_pending_detail_item();
                     let mut should_wake = self.drain_model_messages();
                     should_wake |= self.flush_pending_bus_events();
-                    if self.manager_cli.departed
-                        && (is_all_slices(&read.slices) || read.slices.contains(&Slice::Agents))
-                    {
-                        self.feed_state
-                            .lock()
-                            .expect("feed state mutex poisoned")
-                            .pending_departed_reads
-                            .full = true;
-                        should_wake = true;
-                    }
                     should_wake |= self.publish_snapshot(true);
                     if had_sessions && self.active_want_sessions {
                         self.sessions_loaded = true;
                         should_wake |= self.maybe_emit_sessions(false);
                     }
+                    let mark_full_departed = self.manager_cli.departed
+                        && (is_all_slices(&read.slices) || read.slices.contains(&Slice::Agents));
+                    {
+                        let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+                        if mark_full_departed {
+                            state.pending_departed_reads.full = true;
+                            should_wake = true;
+                        }
+                        state.in_flight_reads = self.in_flight_reads.len();
+                        #[cfg(test)]
+                        {
+                            state.model_reads_busy = self.model.reads.busy();
+                        }
+                    }
                     if should_wake {
                         (self.wake)();
                     }
-                    self.flush_pending_detail_item();
                 } else {
                     if had_work {
                         self.work_fresh = false;
@@ -942,6 +975,9 @@ impl WorkerState {
                         .load_error
                         .clone()
                         .unwrap_or_else(|| "manage view failed".to_string());
+                    let no_follow_up = matches!(eff, ModelEffect::None);
+                    self.dispatch_effect(eff);
+                    self.sync_reads_state();
                     if had_sessions && self.active_want_sessions && !self.ever_delivered_sessions {
                         self.inbox
                             .lock()
@@ -954,13 +990,11 @@ impl WorkerState {
                     // exponential backoff (stops on first success and while idle).
                     if matches!(self.model.following, Follow::On)
                         && !self.awaiting_bus_connected
-                        && matches!(eff, ModelEffect::None)
+                        && no_follow_up
                     {
                         self.schedule_read_retry();
                     }
                 }
-                self.dispatch_effect(eff);
-                self.sync_reads_busy();
             }
             WorkerMsg::HostReadDone {
                 read_id,
@@ -968,27 +1002,26 @@ impl WorkerState {
                 read,
                 result,
             } => {
-                self.finish_in_flight_read(read_id);
+                self.take_in_flight_read(read_id);
                 if !self.active_want_fleet || session_gen != self.session_gen {
                     self.detached_read_seqs.remove(&read.seq);
+                    self.sync_reads_state();
                     return;
                 }
                 let ok = result.is_ok();
                 let had_sessions = read.slices.is_empty() || read.slices.contains(&Slice::Sessions);
                 let eff = self.model.host_read_done(&read, result, Utc::now());
+                self.dispatch_effect(eff);
+                let mut should_wake = false;
+                let mut departed_host = None;
                 if ok && self.model.has_view {
-                    let mut should_wake = self.drain_model_messages();
+                    should_wake |= self.drain_model_messages();
                     should_wake |= self.flush_pending_bus_events();
                     if self.manager_cli.departed
                         && read.departed
                         && (is_all_slices(&read.slices) || read.slices.contains(&Slice::Agents))
                     {
-                        self.feed_state
-                            .lock()
-                            .expect("feed state mutex poisoned")
-                            .pending_departed_reads
-                            .hosts
-                            .insert(read.host.clone());
+                        departed_host = Some(read.host.clone());
                         should_wake = true;
                     }
                     should_wake |= self.publish_snapshot(false);
@@ -996,12 +1029,21 @@ impl WorkerState {
                         self.sessions_loaded = true;
                         should_wake |= self.maybe_emit_sessions(false);
                     }
-                    if should_wake {
-                        (self.wake)();
+                }
+                {
+                    let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
+                    if let Some(host) = departed_host {
+                        state.pending_departed_reads.hosts.insert(host);
+                    }
+                    state.in_flight_reads = self.in_flight_reads.len();
+                    #[cfg(test)]
+                    {
+                        state.model_reads_busy = self.model.reads.busy();
                     }
                 }
-                self.dispatch_effect(eff);
-                self.sync_reads_busy();
+                if should_wake {
+                    (self.wake)();
+                }
             }
             WorkerMsg::ItemReadDone {
                 read_id,
@@ -1009,18 +1051,20 @@ impl WorkerState {
                 read,
                 result,
             } => {
-                self.finish_in_flight_read(read_id);
+                self.take_in_flight_read(read_id);
                 if !self.active_want_fleet || session_gen != self.session_gen {
                     self.detached_read_seqs.remove(&read.seq);
+                    self.sync_reads_state();
                     return;
                 }
                 let ok = result.is_ok();
                 let eff = self.model.item_read_done(&read, result, Utc::now());
-                if ok && self.model.has_view && self.publish_snapshot(false) {
+                self.dispatch_effect(eff);
+                let should_wake = ok && self.model.has_view && self.publish_snapshot(false);
+                self.sync_reads_state();
+                if should_wake {
                     (self.wake)();
                 }
-                self.dispatch_effect(eff);
-                self.sync_reads_busy();
             }
             WorkerMsg::ActionDone { refresh_slices } => {
                 if !self.active_want_fleet || self.probing_local_host || refresh_slices.is_empty() {
