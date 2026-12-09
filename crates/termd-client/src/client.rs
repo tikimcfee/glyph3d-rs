@@ -952,7 +952,12 @@ impl TermdHandle {
             let item = match rx.recv_timeout(remaining) {
                 Ok(Ok(payload)) => serde_json::from_slice::<Subscription>(&payload)
                     .map_err(|err| Error::Protocol(format!("subscribe reply: {err}"))),
-                Ok(Err(err)) => Err(err),
+                Ok(Err(err)) => {
+                    if matches!(err, Error::Disconnected { .. } | Error::Io(_)) {
+                        return Err(err);
+                    }
+                    Err(err)
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
                     state.pending.remove(&req);
@@ -961,7 +966,7 @@ impl TermdHandle {
                         timeout,
                     })
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.disconnected_err()),
             };
             results.push(item);
         }
@@ -2074,7 +2079,14 @@ fn reader_loop(
                 if let Ok(mut ctl_guard) = shared.reader_ctl.lock() {
                     *ctl_guard = None;
                 }
-                if !verdict.recoverable {
+                // On `Target::BusStream`, when zero handles or status followers are registered
+                // yet (e.g. a mid-initial-`subscribe_batch` drop), let `Sessions` own the single
+                // bounded retry rather than racing a redundant 0-sub reconnect inside `reader_loop`.
+                let bus_stream_nothing_to_restore = target.bus_stream_target().is_some() && {
+                    let table = shared.subs.lock().expect("subs mutex poisoned");
+                    table.by_handle.is_empty() && table.status_follow.is_none()
+                };
+                if !verdict.recoverable || bus_stream_nothing_to_restore {
                     fail_all_pending(
                         &shared,
                         verdict.planned,
@@ -2397,6 +2409,18 @@ fn reconnect_and_restore(
                         message: format!("daemon closed during reconnect handshake: {io_err}"),
                     });
                 }
+            }
+            Err(Error::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(DisconnectFatal {
+                    restart: false,
+                    code: Some(code::TIMEOUT.to_owned()),
+                    message: format!("reconnect handshake timed out: {io_err}"),
+                });
             }
             Err(err) => {
                 return Err(DisconnectFatal {

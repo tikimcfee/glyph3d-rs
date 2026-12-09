@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use termd_client::paths::{check_socket_parent, current_uid, verify_peer_uid};
@@ -99,6 +99,7 @@ impl RemoteAttachError {
                 code::TOO_MANY => Self::TooMany(w.message),
                 code::TIMEOUT => Self::Timeout(w.message),
                 code::BAD_REQUEST => Self::BadRequest(w.message),
+                code::RESTART => Self::TransientTransport(w.message),
                 _ => Self::Other(w.to_string()),
             },
             Error::Io(io_err) => match io_err.kind() {
@@ -426,16 +427,16 @@ fn push_link_event(
 }
 
 #[cfg(unix)]
-fn path_signature(path: &Path) -> Option<(u64, u64)> {
+fn path_signature(path: &Path) -> Option<(u64, u64, i64, i64)> {
     use std::os::unix::fs::MetadataExt as _;
     let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino()))
+    Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 #[cfg(not(unix))]
-fn path_signature(path: &Path) -> Option<(u64, u64)> {
+fn path_signature(path: &Path) -> Option<(u64, u64, i64, i64)> {
     let m = std::fs::metadata(path).ok()?;
-    Some((m.len(), 0))
+    Some((m.len(), 0, 0, 0))
 }
 
 fn connect_watch_links(socket_path: &Path) -> Result<UnixStream, String> {
@@ -534,6 +535,7 @@ fn watch_links_loop(
                     *guard = Some(ctl);
                 }
 
+                let connected_at = Instant::now();
                 let mut seen_ver: BTreeMap<String, u64> = BTreeMap::new();
                 let mut conn_served = false;
                 let mut reader = BufReader::new(sock);
@@ -551,7 +553,6 @@ fn watch_links_loop(
                                 Ok(WireWatchEvent::Bus { up }) => {
                                     conn_served = true;
                                     ever_served = true;
-                                    immediate_redial_used = false;
                                     reported_unavailable = false;
                                     push_link_event(
                                         &events,
@@ -570,7 +571,6 @@ fn watch_links_loop(
                                 }) => {
                                     conn_served = true;
                                     ever_served = true;
-                                    immediate_redial_used = false;
                                     reported_unavailable = false;
                                     let accept = seen_ver.get(&host).is_none_or(|&prev| ver > prev);
                                     if accept {
@@ -626,11 +626,17 @@ fn watch_links_loop(
                 // If the socket was already replaced (e.g. fast bus restart), redial immediately
                 // without waiting for another fs event. Also attempt ONE immediate redial after an
                 // EOF that followed serving while the socket inode stayed the same (covers
-                // `rmuxai` dropping a slow watcher on queue overflow without a bus restart, R8).
+                // `rmuxai` dropping a slow watcher on queue overflow without a bus restart, R8),
+                // restoring that one-shot budget only when the connection stayed healthy >= 1 s
+                // (timestamp check, zero timers) so an overloaded server that greets and closes
+                // immediately can never spin at 100% CPU.
                 let new_sig = path_signature(&current_path);
                 if new_sig.is_some() && new_sig != sock_sig {
                     immediate_redial_used = false;
                     continue;
+                }
+                if conn_served && connected_at.elapsed() >= Duration::from_secs(1) {
+                    immediate_redial_used = false;
                 }
                 if new_sig.is_some() && conn_served && !immediate_redial_used {
                     immediate_redial_used = true;
@@ -945,6 +951,13 @@ mod tests {
             ))),
             RemoteAttachError::TooMany(_)
         ));
+        assert!(matches!(
+            RemoteAttachError::from_termd_error(Error::Wire(WireError::new(
+                code::RESTART,
+                "daemon restarting"
+            ))),
+            RemoteAttachError::TransientTransport(_)
+        ));
     }
 
     #[test]
@@ -1021,6 +1034,85 @@ mod tests {
 
         let _ = hold_second_tx.send(());
         drop(watcher);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_caps_immediate_redial_after_greeting_eof_without_spinning() {
+        // H1 / R8 regression: if `stream.sock` on the SAME inode accepts `watch_links`, sends
+        // `{"ev":"bus","up":true}\n`, and immediately closes repeatedly, `BusLinkWatcher` must
+        // perform at most ONE immediate redial (2 dials total) and then park in `watcher.wait()`,
+        // never resetting `immediate_redial_used` on the greeting line into a 100% CPU spin-loop.
+        let dir = PathBuf::from(format!("/tmp/g3d-blw-h1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let sock_path = dir.join("stream.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dial_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dial_count_bg = Arc::clone(&dial_count);
+        let (dial2_tx, dial2_rx) = std::sync::mpsc::channel::<()>();
+        let (dial3_tx, dial3_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let mut dial2_tx = Some(dial2_tx);
+            let mut dial3_tx = Some(dial3_tx);
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut line = String::new();
+                        let _ = BufReader::new(&s).read_line(&mut line);
+                        let n = dial_count_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = s.write_all(b"{\"ev\":\"bus\",\"up\":true}\n");
+                        drop(s);
+                        if n == 2 {
+                            if let Some(tx) = dial2_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        } else if n == 3 {
+                            if let Some(tx) = dial3_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let watcher = BusLinkWatcher::start(sock_path, Arc::new(|| {}));
+        dial2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watcher should perform initial dial plus 1 immediate redial");
+
+        // Confirm it parks cleanly in `watcher.wait()` with ZERO third dial before nudge!
+        assert!(
+            dial3_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "H1: watcher must NOT spin-redial past 2 dials on immediate greeting+EOF (dials={})",
+            dial_count.load(Ordering::Acquire)
+        );
+        assert_eq!(dial_count.load(Ordering::Acquire), 2);
+
+        // Explicit nudge wakes it out of `watcher.wait()` for a 3rd dial cleanly.
+        watcher.nudge();
+        dial3_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("explicit nudge must wake parked watcher");
+
+        drop(watcher);
+        stop.store(true, Ordering::Release);
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }

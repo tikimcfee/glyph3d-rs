@@ -3475,3 +3475,745 @@ fn bus_stream_watch_role_blocks_input_and_preserves_role_across_host_link_reconn
     prim_stop.store(true, Ordering::Release);
     let _ = prim_srv.join();
 }
+
+/// Regression test for H2 (`Dialed` must not reset `transient_retry_budget` before `BatchAttached`
+/// succeeds) and H4 (`subscribe_batch_with_conn_suspend` must return outer `Err(Disconnected)` on
+/// mid-batch connection drop even when `conn_suspended == false`, and restored panels encountering
+/// mid-batch `host_offline` must re-queue instead of wedging in `Reconnecting`).
+#[test]
+fn h2_h4_mid_batch_disconnect_retries_strictly_once_and_never_wedges_restored() {
+    let scratch = ScratchDir::new("h2h4");
+    let prim_sock = scratch.socket("termd-prim.sock");
+    let stream_sock = scratch.socket("stream.sock");
+    let (prim_srv, prim_stop) = spawn_idle_primary(prim_sock.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let dial_count = Arc::new(AtomicUsize::new(0));
+    let dial_count_bg = Arc::clone(&dial_count);
+    // Phase 0: drop mid-subscribe with `ERROR restart` (tests H4 + H2 bounded 1-shot retry).
+    // Phase 1: drop mid-subscribe with `ERROR host_offline` on restored panel (tests H4 requeue).
+    // Phase 2: succeed normally.
+    let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mode_bg = Arc::clone(&mode);
+    let (link_tx, link_rx) = mpsc::channel::<String>();
+
+    let listener = UnixListener::bind(&stream_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stream_srv = thread::spawn(move || {
+        let mut link_rx = Some(link_rx);
+        let mut threads = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let v = read_json_line(&mut s).unwrap_or(serde_json::Value::Null);
+                    if v["op"].as_str() == Some("watch_links") {
+                        let _ = s.write_all(
+                            b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-h2\",\"up\":true,\"ver\":1}\n",
+                        );
+                        let rx = link_rx.take();
+                        let stop_w = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            if let Some(rx) = rx {
+                                while !stop_w.load(Ordering::Acquire) {
+                                    match rx.recv_timeout(Duration::from_millis(20)) {
+                                        Ok(line) => {
+                                            if s.write_all(line.as_bytes()).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
+                            }
+                        }));
+                        continue;
+                    }
+                    if v["op"].as_str() == Some("dial") {
+                        let cur_mode = mode_bg.load(Ordering::Acquire);
+                        let n = dial_count_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                        let stop_d = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            let mut dec = FrameDecoder::default();
+                            while !stop_d.load(Ordering::Acquire) {
+                                let Some(f) = read_frame(&mut s, &mut dec) else {
+                                    break;
+                                };
+                                if f.ty == ty::HELLO {
+                                    send_welcome_1_10(&mut s, &format!("h2-{n}"), 1, n as u64);
+                                    continue;
+                                }
+                                if f.ty != ty::REQUEST {
+                                    continue;
+                                }
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&f.payload).unwrap();
+                                let r = req["req"].as_u64().unwrap();
+                                if req["op"].as_str() == Some("subscribe") {
+                                    match cur_mode {
+                                        0 => {
+                                            // Drop mid-batch BEFORE replying to subscribe!
+                                            let _ = s.write_all(&frame::encode_json(
+                                                ty::ERROR,
+                                                0,
+                                                &WireError::new(
+                                                    code::RESTART,
+                                                    "mid-batch restart drop",
+                                                ),
+                                            ));
+                                            break;
+                                        }
+                                        1 => {
+                                            let _ = s.write_all(&frame::encode_json(
+                                                ty::ERROR,
+                                                0,
+                                                &WireError::new(
+                                                    code::HOST_OFFLINE,
+                                                    "mid-batch host offline",
+                                                ),
+                                            ));
+                                            break;
+                                        }
+                                        _ => {
+                                            let tid = req["id"].as_str().unwrap_or("t1");
+                                            send_reply(
+                                                &mut s,
+                                                r,
+                                                serde_json::json!({
+                                                    "handle": 1, "role": "attach",
+                                                    "seq": 1, "cols": 80, "rows": 24,
+                                                }),
+                                            );
+                                            send_state(
+                                                &mut s,
+                                                1,
+                                                1,
+                                                1,
+                                                100,
+                                                80,
+                                                24,
+                                                "",
+                                                None,
+                                                n as u64,
+                                                Role::Attach,
+                                                false,
+                                                None,
+                                                false,
+                                                None,
+                                            );
+                                            send_repaint(
+                                                &mut s,
+                                                1,
+                                                80,
+                                                24,
+                                                format!("RECOVERED:{tid}").as_bytes(),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    send_reply(&mut s, r, serde_json::json!({}));
+                                }
+                            }
+                        }));
+                    } else {
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+                Err(_) => break,
+            }
+        }
+        for t in threads {
+            let _ = t.join();
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&prim_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_stream_socket(stream_sock);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.is_bus_stream_serving() && sessions.bus_host_link_up("peer-h2") == Some(true)
+    }));
+
+    // Part 1 (H4 + H2): `window_suspended == false` (so `suspend_chan == None`), direct attach
+    // hits `ERROR restart` mid-batch. Must route to `BatchTransportFailed`, retry STRICTLY ONCE
+    // (total dials == 2, NEVER 1 and NEVER spinning!), then emit `RemoteAttachFailed`.
+    let wid1 = "peer-h2/agents/t1";
+    assert_eq!(
+        sessions.attach_remote(wid1).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    let mut saw_failed = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::RemoteAttachFailed {
+                id,
+                error: RemoteAttachError::TransientTransport(_),
+                restored: false,
+            } = n
+            {
+                if id == wid1 {
+                    saw_failed = true;
+                }
+            }
+        }
+        saw_failed
+    }));
+    assert_eq!(
+        dial_count.load(Ordering::Acquire),
+        2,
+        "H4+H2: mid-batch restart drop must perform strictly 1 retry (2 dials total)"
+    );
+    // Confirm zero background spin after the 2nd dial failed.
+    thread::sleep(Duration::from_millis(80));
+    sessions.pump();
+    assert_eq!(
+        dial_count.load(Ordering::Acquire),
+        2,
+        "H2: exhausted transient retry budget must stop dialing"
+    );
+
+    // Part 2 (H4 restored panel): boot-restored attach hits `ERROR host_offline` mid-batch ->
+    // must report `RemoteAttachFailed { HostOffline, restored: true }` AND remain queued so a
+    // subsequent `HostLink(up)` mounts it cleanly without manual intervention.
+    mode.store(1, Ordering::Release);
+    let wid2 = "peer-h2/agents/t2";
+    assert_eq!(
+        sessions.attach_remote_restored(wid2).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    let mut saw_offline = false;
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        for n in news {
+            if let News::RemoteAttachFailed {
+                id,
+                error: RemoteAttachError::HostOffline(_),
+                restored: true,
+            } = n
+            {
+                if id == wid2 {
+                    saw_offline = true;
+                }
+            }
+        }
+        saw_offline
+    }));
+
+    mode.store(2, Ordering::Release);
+    link_tx
+        .send("{\"ev\":\"link\",\"host\":\"peer-h2\",\"up\":true,\"ver\":2}\n".into())
+        .unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(wid2)
+            .is_some_and(|s| screen_text(s).contains("RECOVERED:t2"))
+    }));
+
+    drop(link_tx);
+    drop(sessions);
+    stop.store(true, Ordering::Release);
+    let _ = stream_srv.join();
+    prim_stop.store(true, Ordering::Release);
+    let _ = prim_srv.join();
+}
+
+/// Regression test for H3: when `P1` is already `Live` on `(host, ns)` and a second panel `P2`'s
+/// `attach_batch` drops mid-batch (`BatchTransportFailed`), `P1` MUST also be torn down (cleared
+/// out of `Live`) and re-queued so both recover cleanly on retry — and on exhausted budget `P1`
+/// lands in `Lost(BridgeFailed)` rather than remaining stuck `Live` with frozen ghost cells.
+#[test]
+fn h3_batch_transport_failed_tears_down_live_sibling_and_recovers_both() {
+    let scratch = ScratchDir::new("h3live");
+    let prim_sock = scratch.socket("termd-prim.sock");
+    let stream_sock = scratch.socket("stream.sock");
+    let (prim_srv, prim_stop) = spawn_idle_primary(prim_sock.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let dial_num = Arc::new(AtomicUsize::new(0));
+    let dial_num_bg = Arc::clone(&dial_num);
+    let (allow_dial2_tx, allow_dial2_rx) = mpsc::channel::<()>();
+    let (dial1_dropped_tx, dial1_dropped_rx) = mpsc::channel::<()>();
+    let (link_tx, link_rx) = mpsc::channel::<String>();
+
+    let listener = UnixListener::bind(&stream_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stream_srv = thread::spawn(move || {
+        let mut link_rx = Some(link_rx);
+        let mut allow_dial2_rx = Some(allow_dial2_rx);
+        let mut dial1_dropped_tx = Some(dial1_dropped_tx);
+        let mut threads = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let v = read_json_line(&mut s).unwrap_or(serde_json::Value::Null);
+                    if v["op"].as_str() == Some("watch_links") {
+                        let _ = s.write_all(
+                            b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-h3\",\"up\":true,\"ver\":1}\n",
+                        );
+                        let rx = link_rx.take();
+                        let stop_w = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            if let Some(rx) = rx {
+                                while !stop_w.load(Ordering::Acquire) {
+                                    match rx.recv_timeout(Duration::from_millis(20)) {
+                                        Ok(line) => {
+                                            if s.write_all(line.as_bytes()).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
+                            }
+                        }));
+                        continue;
+                    }
+                    if v["op"].as_str() == Some("dial") {
+                        let n = dial_num_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                        let gate = if n == 2 { allow_dial2_rx.take() } else { None };
+                        let dropped_notify = if n == 1 { dial1_dropped_tx.take() } else { None };
+                        let stop_d = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            if let Some(rx) = gate {
+                                let _ = rx.recv_timeout(Duration::from_secs(10));
+                            }
+                            let _ = s.write_all(b"{\"ok\":true}\n");
+                            let mut dec = FrameDecoder::default();
+                            let mut next_handle = 1u32;
+                            while !stop_d.load(Ordering::Acquire) {
+                                let Some(f) = read_frame(&mut s, &mut dec) else {
+                                    break;
+                                };
+                                if f.ty == ty::HELLO {
+                                    send_welcome_1_10(&mut s, &format!("h3-{n}"), 1, n as u64);
+                                    continue;
+                                }
+                                if f.ty != ty::REQUEST {
+                                    continue;
+                                }
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&f.payload).unwrap();
+                                let r = req["req"].as_u64().unwrap();
+                                if req["op"].as_str() == Some("subscribe") {
+                                    let tid = req["id"].as_str().unwrap_or("?");
+                                    if n == 1 && tid == "p2" {
+                                        // Drop dial 1 mid-batch when p2 subscribes while p1 is live!
+                                        let _ = s.write_all(&frame::encode_json(
+                                            ty::ERROR,
+                                            0,
+                                            &WireError::new(
+                                                code::RESTART,
+                                                "drop mid-p2-subscribe",
+                                            ),
+                                        ));
+                                        if let Some(tx) = dropped_notify {
+                                            let _ = tx.send(());
+                                        }
+                                        break;
+                                    }
+                                    let h = next_handle;
+                                    next_handle += 1;
+                                    send_reply(
+                                        &mut s,
+                                        r,
+                                        serde_json::json!({
+                                            "handle": h, "role": "attach",
+                                            "seq": 1, "cols": 80, "rows": 24,
+                                        }),
+                                    );
+                                    send_state(
+                                        &mut s,
+                                        h,
+                                        1,
+                                        1,
+                                        100,
+                                        80,
+                                        24,
+                                        "",
+                                        None,
+                                        n as u64,
+                                        Role::Attach,
+                                        false,
+                                        None,
+                                        false,
+                                        None,
+                                    );
+                                    let banner = if n == 1 {
+                                        format!("DIAL1:{tid}")
+                                    } else {
+                                        format!("DIAL2:{tid}")
+                                    };
+                                    send_repaint(&mut s, h, 80, 24, banner.as_bytes());
+                                } else {
+                                    send_reply(&mut s, r, serde_json::json!({}));
+                                }
+                            }
+                        }));
+                    } else {
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+                Err(_) => break,
+            }
+        }
+        for t in threads {
+            let _ = t.join();
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&prim_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_stream_socket(stream_sock);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.is_bus_stream_serving() && sessions.bus_host_link_up("peer-h3") == Some(true)
+    }));
+
+    // 1. Mount P1 live on dial 1.
+    let p1 = "peer-h3/agents/p1";
+    let p2 = "peer-h3/agents/p2";
+    assert_eq!(sessions.attach_remote(p1).unwrap(), RemoteAttachOutcome::Pending);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(p1)
+            .is_some_and(|s| screen_text(s).contains("DIAL1:p1"))
+    }));
+
+    // 2. Attach P2 on the same `(peer-h3, agents)` hub; dial 1 drops mid-batch while dial 2 is
+    //    gated so we observe P1's intermediate teardown state!
+    assert_eq!(sessions.attach_remote(p2).unwrap(), RemoteAttachOutcome::Pending);
+    dial1_dropped_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dial 1 must drop on p2 subscribe");
+    assert!(
+        wake.wait_until(Duration::from_secs(5), || {
+            sessions.pump();
+            matches!(
+                sessions.conn_state(p1),
+                Some(PanelConnState::Reconnecting { .. })
+            )
+        }),
+        "H3: P1 must leave Live and enter Reconnecting when P2's BatchTransportFailed tears down the hub (state={:?})",
+        sessions.conn_state(p1)
+    );
+    assert!(
+        screen_text(sessions.screen(p1).unwrap()).trim().is_empty(),
+        "H3: P1's cells must be cleared on hub teardown (no ghost text)"
+    );
+
+    // 3. Release dial 2 -> BOTH P1 and P2 resubscribe/attach and come back Live!
+    allow_dial2_tx.send(()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions
+            .screen(p1)
+            .is_some_and(|s| screen_text(s).contains("DIAL2:p1"))
+            && sessions
+                .screen(p2)
+                .is_some_and(|s| screen_text(s).contains("DIAL2:p2"))
+    }));
+
+    drop(link_tx);
+    drop(sessions);
+    stop.store(true, Ordering::Release);
+    let _ = stream_srv.join();
+    prim_stop.store(true, Ordering::Release);
+    let _ = prim_srv.join();
+}
+
+/// Regression test for H5: when the window restores (`set_window_suspended(false)`) while a remote
+/// `attach_batch` started under `window_suspended == true` has already subscribed and `g3d-termd`
+/// already unsuspended the connection (so a second `Op::Suspend { all: true, suspended: false }`
+/// from `BatchAttached` is a server no-op emitting zero `EVENT state`), `awaiting_unsuspend_state`
+/// must NOT wedge `true` — screen paints and `send_take` succeeds without synthetic `code::BUSY`.
+#[test]
+fn h5_window_restore_racing_in_flight_batch_attach_never_wedges_awaiting_unsuspend() {
+    let scratch = ScratchDir::new("h5susp");
+    let prim_sock = scratch.socket("termd-prim.sock");
+    let stream_sock = scratch.socket("stream.sock");
+    let (prim_srv, prim_stop) = spawn_idle_primary(prim_sock.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let (sub_replied_tx, sub_replied_rx) = mpsc::channel::<()>();
+    let (unsusp_sent_tx, unsusp_sent_rx) = mpsc::channel::<()>();
+    let (take_seen_tx, take_seen_rx) = mpsc::channel::<()>();
+    let (link_tx, link_rx) = mpsc::channel::<String>();
+
+    let listener = UnixListener::bind(&stream_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stream_srv = thread::spawn(move || {
+        let mut link_rx = Some(link_rx);
+        let mut sub_replied_tx = Some(sub_replied_tx);
+        let mut unsusp_sent_tx = Some(unsusp_sent_tx);
+        let mut take_seen_tx = Some(take_seen_tx);
+        let mut threads = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let v = read_json_line(&mut s).unwrap_or(serde_json::Value::Null);
+                    if v["op"].as_str() == Some("watch_links") {
+                        let _ = s.write_all(
+                            b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"peer-h5\",\"up\":true,\"ver\":1}\n",
+                        );
+                        let rx = link_rx.take();
+                        let stop_w = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            if let Some(rx) = rx {
+                                while !stop_w.load(Ordering::Acquire) {
+                                    match rx.recv_timeout(Duration::from_millis(20)) {
+                                        Ok(line) => {
+                                            if s.write_all(line.as_bytes()).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
+                            }
+                        }));
+                        continue;
+                    }
+                    if v["op"].as_str() == Some("dial") {
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                        let sub_tx = sub_replied_tx.take();
+                        let unsusp_tx = unsusp_sent_tx.take();
+                        let take_tx = take_seen_tx.take();
+                        let stop_d = Arc::clone(&stop_bg);
+                        threads.push(thread::spawn(move || {
+                            let mut dec = FrameDecoder::default();
+                            let mut conn_suspended = false;
+                            let mut sub_handle: Option<u32> = None;
+                            let mut ver = 0u64;
+                            let mut sub_tx = sub_tx;
+                            let mut unsusp_tx = unsusp_tx;
+                            let mut take_tx = take_tx;
+                            while !stop_d.load(Ordering::Acquire) {
+                                let Some(f) = read_frame(&mut s, &mut dec) else {
+                                    break;
+                                };
+                                if f.ty == ty::HELLO {
+                                    send_welcome_1_10(&mut s, "h5-inst", 1, 1);
+                                    continue;
+                                }
+                                if f.ty != ty::REQUEST {
+                                    continue;
+                                }
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&f.payload).unwrap();
+                                let r = req["req"].as_u64().unwrap();
+                                match req["op"].as_str() {
+                                    Some("suspend") => {
+                                        let next = req["suspended"].as_bool().unwrap_or(false);
+                                        let was = conn_suspended;
+                                        conn_suspended = next;
+                                        send_reply(&mut s, r, serde_json::json!({}));
+                                        // Exact `g3d-termd` semantics: NO-OP when `now == was`!
+                                        if was != next && !next {
+                                            if let Some(h) = sub_handle {
+                                                ver += 1;
+                                                send_state(
+                                                    &mut s,
+                                                    h,
+                                                    ver,
+                                                    1,
+                                                    100,
+                                                    80,
+                                                    24,
+                                                    "",
+                                                    None,
+                                                    1,
+                                                    Role::Attach,
+                                                    false,
+                                                    None,
+                                                    false,
+                                                    None,
+                                                );
+                                                send_repaint(&mut s, h, 80, 24, b"H5-RESTORED-OK");
+                                                if let Some(tx) = unsusp_tx.take() {
+                                                    let _ = tx.send(());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some("subscribe") => {
+                                        sub_handle = Some(1);
+                                        send_reply(
+                                            &mut s,
+                                            r,
+                                            serde_json::json!({
+                                                "handle": 1, "role": "attach",
+                                                "seq": 1, "cols": 80, "rows": 24,
+                                            }),
+                                        );
+                                        ver += 1;
+                                        send_state(
+                                            &mut s,
+                                            1,
+                                            ver,
+                                            1,
+                                            100,
+                                            80,
+                                            24,
+                                            "",
+                                            None,
+                                            1,
+                                            Role::Attach,
+                                            false,
+                                            None,
+                                            conn_suspended,
+                                            None,
+                                        );
+                                        if !conn_suspended {
+                                            send_repaint(&mut s, 1, 80, 24, b"H5-INITIAL");
+                                        }
+                                        if let Some(tx) = sub_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    }
+                                    Some("take") => {
+                                        send_reply(
+                                            &mut s,
+                                            r,
+                                            serde_json::json!({"role": "own", "cols": 80, "rows": 24}),
+                                        );
+                                        ver += 1;
+                                        send_state(
+                                            &mut s,
+                                            1,
+                                            ver,
+                                            1,
+                                            100,
+                                            80,
+                                            24,
+                                            "",
+                                            None,
+                                            1,
+                                            Role::Own,
+                                            false,
+                                            None,
+                                            conn_suspended,
+                                            None,
+                                        );
+                                        if let Some(tx) = take_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    }
+                                    _ => send_reply(&mut s, r, serde_json::json!({})),
+                                }
+                            }
+                        }));
+                    } else {
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::yield_now(),
+                Err(_) => break,
+            }
+        }
+        for t in threads {
+            let _ = t.join();
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&prim_sock),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.set_remote_stream_socket(stream_sock);
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        sessions.pump();
+        sessions.is_bus_stream_serving() && sessions.bus_host_link_up("peer-h5") == Some(true)
+    }));
+
+    // 1. Minimize window, start remote attach (dial + subscribe run while window_suspended=true).
+    sessions.set_window_suspended(true);
+    let wid = "peer-h5/agents/t1";
+    assert_eq!(
+        sessions.attach_remote(wid).unwrap(),
+        RemoteAttachOutcome::Pending
+    );
+    // Pump until `Dialed` completes and `flush_remote_pending` starts `attach_batch`!
+    // Wait until server has replied to `subscribe` (so `attach_batch` finishes and queues
+    // `BatchAttached` in `self.remote.outcomes`), WITHOUT calling `pump()` yet!
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        if sub_replied_rx.try_recv().is_ok() {
+            return true;
+        }
+        sessions.pump();
+        false
+    }));
+    // Give `BatchAttached` a brief moment to enqueue (without pumping it) while we restore the
+    // window: `set_window_suspended(false)` sends `Op::Suspend { all: true, suspended: false }`
+    // to `rhub` BEFORE `BatchAttached` is pumped!
+    sessions.set_window_suspended(false);
+    unsusp_sent_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server must receive first unsuspend and emit EVENT state(suspended=false)");
+
+    // Wait briefly so the new session's worker processes `EVENT state(suspended=false)` while
+    // `BatchAttached` is still sitting in `outcomes`, then pump `BatchAttached`!
+    thread::sleep(Duration::from_millis(30));
+
+    // 2. Now pump `BatchAttached`: reconciles `window_suspended (false) != batch_conn_suspended
+    //    (true)`, calls `note_window_suspended(false)` then sends redundant `send_suspend_all(false)`
+    //    (server NO-OP!). Worker MUST immediately clear `awaiting_unsuspend_state` and render!
+    assert!(
+        wake.wait_until(Duration::from_secs(5), || {
+            sessions.pump();
+            sessions.session(wid).is_some_and(|s| {
+                !s.is_awaiting_unsuspend_state()
+                    && screen_text(s.screen()).contains("H5-RESTORED-OK")
+            })
+        }),
+        "H5: awaiting_unsuspend_state must not wedge when window restore races BatchAttached"
+    );
+
+    // 3. Prove `take` is NOT rejected with synthetic `code::BUSY` and actually reaches the server!
+    sessions.take(wid, TakeOptions::default());
+    take_seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("H5: take must succeed cleanly after restore without synthetic BUSY");
+    assert!(wake.wait_until(Duration::from_secs(5), || {
+        let (_, news) = sessions.pump();
+        assert!(
+            !news.iter().any(|n| matches!(n, News::TakeRefused { .. })),
+            "H5: unexpected TakeRefused: {news:?}"
+        );
+        sessions.role(wid) == Some(Role::Own)
+    }));
+
+    drop(link_tx);
+    drop(sessions);
+    stop.store(true, Ordering::Release);
+    let _ = stream_srv.join();
+    prim_stop.store(true, Ordering::Release);
+    let _ = prim_srv.join();
+}

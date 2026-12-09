@@ -317,13 +317,13 @@ pub(super) fn restored_remote_failure_state(
             host,
             detail: err.to_string(),
         },
-        term_session::RemoteAttachError::Refused(_) => wall_core::conn::PanelConnState::Lost {
+        term_session::RemoteAttachError::Refused(_)
+        | term_session::RemoteAttachError::TooMany(_) => wall_core::conn::PanelConnState::Lost {
             reason: wall_core::conn::LostReason::Refused,
             host,
             detail: err.to_string(),
         },
-        term_session::RemoteAttachError::TooMany(_)
-        | term_session::RemoteAttachError::BadRequest(_)
+        term_session::RemoteAttachError::BadRequest(_)
         | term_session::RemoteAttachError::TransientTransport(_)
         | term_session::RemoteAttachError::Other(_) => wall_core::conn::PanelConnState::Lost {
             reason: wall_core::conn::LostReason::Failed,

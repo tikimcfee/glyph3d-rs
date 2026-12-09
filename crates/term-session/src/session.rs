@@ -1534,6 +1534,7 @@ fn session_worker_loop(
             .upgrade()
             .is_some_and(|h| h.termd_handle().welcome().has_feature("suspend"));
     let mut awaiting_unsuspend_state = false;
+    let mut saw_unsuspended_state_while_hidden = false;
     let mut deferred_unsuspend_resize: Option<(u16, u16, bool)> = None;
     let mut saw_state_this_conn = false;
     let mut recall_sent_for_conn = false;
@@ -1571,8 +1572,9 @@ fn session_worker_loop(
                     panel_visible = pv;
                     window_suspended = ws;
                     let next_eff = panel_visible && !window_suspended;
-                    awaiting_unsuspend_state = awaiting_unsuspend;
                     if !next_eff {
+                        awaiting_unsuspend_state = false;
+                        saw_unsuspended_state_while_hidden = false;
                         deferred_unsuspend_resize = None;
                         // Reset point (7): hiding cancels any pending recall.
                         if last_transient_lease.take().is_some() {
@@ -1580,9 +1582,32 @@ fn session_worker_loop(
                             meta_dirty = true;
                             coalescer.mark_immediate();
                         }
-                    } else if !prev_eff && !awaiting_unsuspend_state && conn_state.is_live() {
-                        // Non-suspend peer (e.g. legacy mock server): flush kept VT immediately.
-                        coalescer.mark_immediate();
+                    } else if !prev_eff {
+                        if awaiting_unsuspend && saw_unsuspended_state_while_hidden {
+                            // `g3d-termd` already unsuspended this handle and delivered the
+                            // authoritative `EVENT state { you.suspended: false }` before this
+                            // visibility control landed (e.g. window restore racing
+                            // `BatchAttached`), so a redundant `Op::Suspend` is a server no-op;
+                            // release `awaiting_unsuspend_state` immediately.
+                            awaiting_unsuspend_state = false;
+                            shared
+                                .awaiting_unsuspend_state
+                                .store(false, Ordering::Release);
+                            saw_unsuspended_state_while_hidden = false;
+                            if conn_state.is_live() {
+                                coalescer.mark_immediate();
+                            }
+                        } else {
+                            awaiting_unsuspend_state = awaiting_unsuspend;
+                            saw_unsuspended_state_while_hidden = false;
+                            if !awaiting_unsuspend_state && conn_state.is_live() {
+                                // Non-suspend peer (e.g. legacy mock server): flush kept VT
+                                // immediately.
+                                coalescer.mark_immediate();
+                            }
+                        }
+                    } else {
+                        awaiting_unsuspend_state = awaiting_unsuspend;
                     }
                 }
                 WorkerControl::ClearOwnershipOnRelease => {
@@ -1710,6 +1735,9 @@ fn session_worker_loop(
                         current_writer = state.last_writer.clone();
                         transient_own = state.you.role == Role::Own && state.you.transient;
                         current_suspended = state.you.suspended;
+                        if !effective_visible {
+                            saw_unsuspended_state_while_hidden = !state.you.suspended;
+                        }
 
                         // Post-unsuspend authority rule (`rmuxai-lead` note): once the
                         // authoritative `EVENT state` with `you.suspended == false` lands, clear
@@ -2022,6 +2050,7 @@ fn session_worker_loop(
                         pending_live = None;
                         shared.pending_live.store(false, Ordering::Release);
                         awaiting_unsuspend_state = false;
+                        saw_unsuspended_state_while_hidden = false;
                         shared
                             .awaiting_unsuspend_state
                             .store(false, Ordering::Release);
@@ -2105,6 +2134,7 @@ fn session_worker_loop(
                             pending_live = None;
                             shared.pending_live.store(false, Ordering::Release);
                             saw_state_this_conn = false;
+                            saw_unsuspended_state_while_hidden = false;
                             recall_sent_for_conn = false;
                             reclaim_sent_for_conn = false;
                             current_owner = None;
@@ -2153,6 +2183,7 @@ fn session_worker_loop(
                         pending_live = None;
                         shared.pending_live.store(false, Ordering::Release);
                         awaiting_unsuspend_state = false;
+                        saw_unsuspended_state_while_hidden = false;
                         shared
                             .awaiting_unsuspend_state
                             .store(false, Ordering::Release);

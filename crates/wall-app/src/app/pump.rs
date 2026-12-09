@@ -1419,11 +1419,18 @@ impl App {
                     term_session::RemoteAttachError::HostOffline(_)
                         | term_session::RemoteAttachError::BusDown(_)
                 ) {
-                    // Direct `terminal.attach <host>/<ns>/<terminal>` while peer host is offline:
-                    // mount in `Reconnecting(HostOffline)` and keep queued on `BusLinkWatcher`.
+                    // Direct `terminal.attach <host>/<ns>/<terminal>` while peer host or bus is
+                    // down: mount in `Reconnecting` and park in `BusLinkWatcher`'s pending queue
+                    // without issuing a redundant second dial.
+                    let is_bus_down =
+                        matches!(item.error, term_session::RemoteAttachError::BusDown(_));
                     let host = wall_core::conn::remote_terminal_host(&item.id).map(str::to_owned);
                     let recon = wall_core::conn::PanelConnState::Reconnecting {
-                        reason: wall_core::conn::ReconnectReason::HostOffline,
+                        reason: if is_bus_down {
+                            wall_core::conn::ReconnectReason::BusDropped
+                        } else {
+                            wall_core::conn::ReconnectReason::HostOffline
+                        },
                         host,
                     };
                     if wall.model().terminal(&item.id).is_some() {
@@ -1437,7 +1444,7 @@ impl App {
                         }
                         wall.terminal_appeared(appeared);
                     }
-                    let _ = sessions.attach_remote_restored(&item.id);
+                    let _ = sessions.park_remote_for_reconnect(&item.id);
                 } else if item.error.allows_unlinked_fallback() {
                     if let Some(fb) = pending
                         .and_then(|p| p.unlinked_fallback_argv.map(|argv| (argv, p.cols, p.rows)))
