@@ -1557,6 +1557,9 @@ fn session_worker_loop(
         // 1. Drain out-of-band control directives (visibility, release, refusal resets).
         controls.clear();
         inbox.drain_controls(&mut controls);
+        let mut clear_release_this_iter = false;
+        let mut recall_refused_this_iter = false;
+        let mut durable_reclaim_refused_this_iter = false;
         for ctrl in controls.drain(..) {
             match ctrl {
                 WorkerControl::Visibility {
@@ -1583,28 +1586,15 @@ fn session_worker_loop(
                     }
                 }
                 WorkerControl::ClearOwnershipOnRelease => {
-                    // Reset point (3): explicit release clears transient recall and durable reclaim.
-                    if last_transient_lease.take().is_some() || was_durable_owner || transient_own {
-                        was_durable_owner = false;
-                        transient_own = false;
-                        meta_dirty = true;
-                        coalescer.mark_dirty();
-                    }
+                    // Applied after draining any pre-release `Event::State` already queued in
+                    // `inbox` so an in-flight pre-release state cannot re-populate a released lease.
+                    clear_release_this_iter = true;
                 }
                 WorkerControl::RecallRefused => {
-                    // Reset point (5): any take(recall) refusal clears cached lease immediately.
-                    if last_transient_lease.take().is_some() || transient_own {
-                        transient_own = false;
-                        meta_dirty = true;
-                        coalescer.mark_dirty();
-                    }
+                    recall_refused_this_iter = true;
                 }
                 WorkerControl::DurableReclaimRefused => {
-                    if was_durable_owner {
-                        was_durable_owner = false;
-                        meta_dirty = true;
-                        coalescer.mark_dirty();
-                    }
+                    durable_reclaim_refused_this_iter = true;
                 }
                 WorkerControl::DeferredResize {
                     cols,
@@ -2253,6 +2243,30 @@ fn session_worker_loop(
                     .bytes_parsed
                     .fetch_add(parsed_this_batch, Ordering::Relaxed);
             }
+        }
+
+        if clear_release_this_iter {
+            // Reset point (3): explicit release clears transient recall and durable reclaim even
+            // if a pre-release `EVENT state` was still queued in `inbox` when release ran.
+            if last_transient_lease.take().is_some() || was_durable_owner || transient_own {
+                was_durable_owner = false;
+                transient_own = false;
+                meta_dirty = true;
+                coalescer.mark_immediate();
+            }
+        }
+        if recall_refused_this_iter {
+            // Reset point (5): any take(recall) refusal clears cached lease immediately.
+            if last_transient_lease.take().is_some() || transient_own {
+                transient_own = false;
+                meta_dirty = true;
+                coalescer.mark_immediate();
+            }
+        }
+        if durable_reclaim_refused_this_iter && was_durable_owner {
+            was_durable_owner = false;
+            meta_dirty = true;
+            coalescer.mark_immediate();
         }
 
         // 2. Sole ownership-recovery controller (runs ONLY once `Live`, `!awaiting_unsuspend_state`,

@@ -1370,7 +1370,12 @@ fn ownership_recovery_transient_recall_and_all_7_reset_points() {
             "r7_hidden",
         ]
         .iter()
-        .all(|id| sessions.cached_lease(id).is_some())
+        .all(|id| {
+            sessions
+                .session(id)
+                .is_some_and(|s| s.state_cursor().is_some())
+                && sessions.cached_lease(id).is_some()
+        })
     }));
 
     // Reset point (3): explicit release (even with error reply) clears `r3_release`'s lease.
@@ -1381,15 +1386,24 @@ fn ownership_recovery_transient_recall_and_all_7_reset_points() {
     // Trigger reset points (1), (2), (6) on server.
     step_tx.send(1).unwrap();
     let _ = sessions.sync_input("t_recall").unwrap();
-    assert!(wake.wait_until(Duration::from_secs(15), || {
-        sessions.pump();
-        sessions.cached_lease("r1_dur").is_none()
-            && sessions.cached_lease("r1_watch").is_none()
-            && sessions.cached_lease("r2_preempt").is_none()
-            && sessions.cached_lease("r3_release").is_none()
-            && sessions.cached_lease("r7_hidden").is_none()
-            && sessions.session("r6_closed").is_none()
-    }));
+    assert!(
+        wake.wait_until(Duration::from_secs(15), || {
+            sessions.pump();
+            sessions.cached_lease("r1_dur").is_none()
+                && sessions.cached_lease("r1_watch").is_none()
+                && sessions.cached_lease("r2_preempt").is_none()
+                && sessions.cached_lease("r3_release").is_none()
+                && sessions.cached_lease("r7_hidden").is_none()
+                && sessions.session("r6_closed").is_none()
+        }),
+        "reset points failed: r1_dur={:?} r1_watch={:?} r2_preempt={:?} r3_release={:?} r7_hidden={:?} r6_closed_present={}",
+        sessions.cached_lease("r1_dur"),
+        sessions.cached_lease("r1_watch"),
+        sessions.cached_lease("r2_preempt"),
+        sessions.cached_lease("r3_release"),
+        sessions.cached_lease("r7_hidden"),
+        sessions.session("r6_closed").is_some(),
+    );
 
     // Same-gen restart: `t_recall` recalls & regains transient Own; `r5_refuse` hits reset point
     // (5) `no_lease` and clears `cached_lease`; `r7_hidden` does NOT recall!
