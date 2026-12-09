@@ -17,56 +17,13 @@ use wall_core::commands::{
 };
 use wall_core::router::{
     decode_call_invocation, redact_relay_secrets, split_before_double_dash, split_first_verb_word,
-    split_friction_resolve_raw, CommandReply, SplitDoubleDashError,
+    split_friction_resolve_raw, tokenize_whitespace_line, CommandReply, SplitDoubleDashError,
 };
 use wall_core::wall::{ScreenLookup, Wall};
 
 use super::host::WallHostAdapter;
 use super::worker::{ControlReplyGuard, WorkerCmd};
 use super::WallAgents;
-
-fn split_verb_words(line: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_quote = false;
-    let mut saw_quote = false;
-    let mut escaped = false;
-    for ch in line.trim().chars() {
-        if escaped {
-            match ch {
-                'n' => cur.push('\n'),
-                't' => cur.push('\t'),
-                other => cur.push(other),
-            }
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_quote = !in_quote;
-            saw_quote = true;
-            continue;
-        }
-        if ch.is_whitespace() && !in_quote {
-            if !cur.is_empty() || saw_quote {
-                words.push(std::mem::take(&mut cur));
-                saw_quote = false;
-            }
-            continue;
-        }
-        cur.push(ch);
-    }
-    if in_quote {
-        return Err("unclosed quote".to_string());
-    }
-    if !cur.is_empty() || saw_quote {
-        words.push(cur);
-    }
-    Ok(words)
-}
 
 impl WallAgents {
     /// Execute a verb line, handling fleet action verbs (`wall.agent.{approve,deny,resume,revive,cleanup}`,
@@ -466,7 +423,7 @@ impl DecodedVerb {
 /// [`split_before_double_dash`]) and `wall.friction.resolve` (after `<id>` or `<id> --`, with
 /// `<id>` still checked by [`split_first_verb_word`]).
 fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
-    let words = match split_verb_words(line) {
+    let words = match tokenize_whitespace_line(line.trim()) {
         Ok(words) => words,
         Err(err) => {
             // Peel up to 3 leading verb words from the untrimmed `line` using real quote rules so
@@ -576,8 +533,8 @@ fn match_fleet_action_verb(words: &[String]) -> Option<(&'static str, usize)> {
     }
 }
 
-/// Skip `count` tokens from `raw` using the same quoting rules as [`split_verb_words`] and return
-/// the exact untouched remainder slice.
+/// Skip `count` tokens from `raw` using the same quoting rules as [`tokenize_whitespace_line`] and
+/// return the exact untouched remainder slice.
 fn skip_verb_words(raw: &str, count: usize) -> &str {
     if count == 0 {
         return raw;
@@ -1135,7 +1092,7 @@ fn parse_fleet_action(
                     .map_err(split_double_dash_decision_message)?;
                 (pre, tail.to_string())
             } else {
-                let Some(sep) = args.iter().position(|a| a == "--") else {
+                let Some(sep) = find_decision_answer_double_dash(args) else {
                     return Err(
                         "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
                             .to_string(),
@@ -1642,13 +1599,33 @@ pub(super) fn validate_parsed_fleet_action(
     }
 }
 
+/// Locate the `--` delimiter in a `DecodedVerb::Argv` `wall.decision.answer` argument slice,
+/// stepping past `--option <key>` when `<key>` is literal `"--"` and another `--` delimiter follows.
+fn find_decision_answer_double_dash(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            return Some(i);
+        }
+        if args[i] == "--option"
+            && i + 1 < args.len()
+            && (args[i + 1] != "--" || args[i + 2..].iter().any(|a| a == "--"))
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 // ── Background worker loop (`wall-agents-worker`) ────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::{
         decode_verb_line, parse_fleet_action, skip_verb_words, split_before_double_dash,
-        split_verb_words, DecodedVerb, ParsedFleetAction, SplitDoubleDashError,
+        tokenize_whitespace_line, DecodedVerb, ParsedFleetAction, SplitDoubleDashError,
     };
 
     #[test]
@@ -1679,19 +1656,19 @@ mod tests {
         for &(input, expected) in cases {
             let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(
-                split_verb_words(input).unwrap(),
+                tokenize_whitespace_line(input.trim()).unwrap(),
                 exp,
-                "split_verb_words({input:?})"
+                "tokenize_whitespace_line({input:?})"
             );
         }
 
-        // Unclosed quotes fail loud in `split_verb_words`, `decode_verb_line`, and
+        // Unclosed quotes fail loud in `tokenize_whitespace_line`, `decode_verb_line`, and
         // `split_before_double_dash`.
         for bad in ["\"", "v \"", "v \"abc", "wall.task.claim t1 --as \"lead"] {
             assert_eq!(
-                split_verb_words(bad),
+                tokenize_whitespace_line(bad.trim()),
                 Err("unclosed quote".to_string()),
-                "split_verb_words({bad:?}) must reject unclosed quote"
+                "tokenize_whitespace_line({bad:?}) must reject unclosed quote"
             );
             assert_eq!(
                 decode_verb_line(bad).unwrap_err(),
@@ -1844,6 +1821,103 @@ mod tests {
                     assert_eq!(verbatim_text, expected_text);
                 }
                 other => panic!("expected DecisionAnswer, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn format_palette_verb_line_roundtrips_double_dash_option_and_multiline_tails() {
+        use wall_core::router::format_palette_verb_line;
+
+        let parse_formatted = |line: &str| {
+            let decoded = decode_verb_line(line)
+                .unwrap_or_else(|e| panic!("decode_verb_line failed for `{line}`: {e}"));
+            let words = decoded.words();
+            let (canonical, head_len) = super::match_fleet_action_verb(words)
+                .unwrap_or_else(|| panic!("expected fleet action verb for `{line}`"));
+            let raw_after = match &decoded {
+                DecodedVerb::RawLine { raw, .. } => Some(skip_verb_words(raw, head_len)),
+                DecodedVerb::Argv(_) => None,
+            };
+            parse_fleet_action(canonical, &words[head_len..], raw_after)
+                .unwrap_or_else(|e| panic!("parse_fleet_action failed for `{line}`: {e}"))
+        };
+
+        // 1. Literal `"--"` option value before `--` delimiter in `wall.decision.answer`.
+        let dd_opt = format_palette_verb_line(&[
+            "wall.decision.answer",
+            "d1",
+            "--option",
+            "--",
+            "--",
+            "use 5\" pipe",
+        ]);
+        assert_eq!(
+            dd_opt,
+            "wall.decision.answer d1 --option \"--\" -- use 5\" pipe"
+        );
+        match parse_formatted(&dd_opt) {
+            ParsedFleetAction::DecisionAnswer {
+                id,
+                option,
+                verbatim_text,
+            } => {
+                assert_eq!(id, "d1");
+                assert_eq!(option, "--");
+                assert_eq!(verbatim_text, "use 5\" pipe");
+            }
+            other => panic!("expected DecisionAnswer, got {other:?}"),
+        }
+
+        // 2. Multi-line verbatim tails survive verbatim via `call <base64>` without being
+        //    rewritten into quoted `\\n` text.
+        let multiline_dec = format_palette_verb_line(&[
+            "wall.decision.answer",
+            "d1",
+            "--option",
+            "--",
+            "--",
+            "line1\nline2",
+        ]);
+        match parse_formatted(&multiline_dec) {
+            ParsedFleetAction::DecisionAnswer {
+                id,
+                option,
+                verbatim_text,
+            } => {
+                assert_eq!(id, "d1");
+                assert_eq!(option, "--");
+                assert_eq!(verbatim_text, "line1\nline2");
+            }
+            other => panic!("expected DecisionAnswer, got {other:?}"),
+        }
+
+        for argv in [
+            vec!["wall.friction.resolve", "14", "--", "line1\nline2"],
+            vec!["wall.friction.resolve", "14", "line1\nline2"],
+        ] {
+            let line = format_palette_verb_line(&argv);
+            match parse_formatted(&line) {
+                ParsedFleetAction::FrictionResolve { id, note } => {
+                    assert_eq!(id, 14);
+                    assert_eq!(note, "line1\nline2");
+                }
+                other => panic!("expected FrictionResolve, got {other:?}"),
+            }
+        }
+
+        // 3. First-word lone quotes in `wall.friction.resolve` roundtrip verbatim.
+        for (argv, expected_note) in [
+            (vec!["wall.friction.resolve", "14", "5\" pipe"], "5\" pipe"),
+            (vec!["wall.friction.resolve", "14", "\"pipe"], "\"pipe"),
+        ] {
+            let line = format_palette_verb_line(&argv);
+            match parse_formatted(&line) {
+                ParsedFleetAction::FrictionResolve { id, note } => {
+                    assert_eq!(id, 14);
+                    assert_eq!(note, expected_note);
+                }
+                other => panic!("expected FrictionResolve, got {other:?}"),
             }
         }
     }

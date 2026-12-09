@@ -1309,6 +1309,18 @@ mod tests {
                 "wall.friction.resolve 14 fixed the 5\" pipe",
             ),
             (
+                "wall.friction.resolve 14 5\" pipe",
+                "wall.friction.resolve 14 5\" pipe",
+            ),
+            (
+                "wall.friction.resolve 14 \"pipe",
+                "wall.friction.resolve 14 \"pipe",
+            ),
+            (
+                "wall.friction.resolve 14 foo\"",
+                "wall.friction.resolve 14 foo\"",
+            ),
+            (
                 "wall friction resolve 14 fixed the 5\" pipe",
                 "wall friction resolve 14 fixed the 5\" pipe",
             ),
@@ -1323,6 +1335,10 @@ mod tests {
             (
                 "wall decision answer d1 --option A -- use 5\" pipe",
                 "wall decision answer d1 --option A -- use 5\" pipe",
+            ),
+            (
+                "wall.decision.answer d1 --option \"--\" -- use 5\" pipe",
+                "wall.decision.answer d1 --option \"--\" -- use 5\" pipe",
             ),
         ] {
             let mut pal = Palette::new(PaletteMode::Find);

@@ -1233,6 +1233,13 @@ mod tests {
         state.palette.set_query("wall.config focusForBot \"");
         let mut out = Vec::new();
 
+        let err_text_count = |full: &egui::FullOutput| {
+            crate::test_support::collect_shape_texts(&full.shapes)
+                .iter()
+                .filter(|t| t.as_str() == "unclosed quote")
+                .count()
+        };
+
         // Enter on row 0 (dim error row) sets the inline error banner.
         let _ = crate::ui::headless_pass(
             &ctx,
@@ -1242,16 +1249,33 @@ mod tests {
         assert_eq!(state.error.as_deref(), Some("unclosed quote"));
         assert_eq!(state.palette.selected, 0);
 
-        // ArrowDown navigates to row 1 and clears the inline error banner on the same frame.
-        let _ = crate::ui::headless_pass(
+        // Next paint while the error is active paints both the dimmed row detail and the banner.
+        let banner_frame = crate::ui::headless_pass(&ctx, raw_with_events(vp, vec![]), |ui| {
+            show(ui.ctx(), &mut state, &input, &mut out)
+        });
+        assert_eq!(
+            err_text_count(&banner_frame),
+            2,
+            "error banner should paint alongside the dimmed error row before navigation"
+        );
+
+        // ArrowDown navigates to row 1 and clears the inline error banner BEFORE paint on the
+        // same frame (only the dimmed row detail remains painted, not the banner).
+        let down_frame = crate::ui::headless_pass(
             &ctx,
             raw_with_events(vp, vec![key_press(egui::Key::ArrowDown)]),
             |ui| show(ui.ctx(), &mut state, &input, &mut out),
         );
         assert_eq!(state.error, None);
         assert_eq!(state.palette.selected, 1);
+        assert_eq!(
+            err_text_count(&down_frame),
+            1,
+            "ArrowDown must clear the inline error banner before painting that frame"
+        );
 
-        // Navigate back to row 0, trigger the error again, and confirm ArrowUp also clears it.
+        // Navigate back to row 0, trigger the error again, and confirm ArrowUp also clears it
+        // before paint on the same frame.
         let _ = crate::ui::headless_pass(
             &ctx,
             raw_with_events(vp, vec![key_press(egui::Key::ArrowUp)]),
@@ -1264,12 +1288,21 @@ mod tests {
             |ui| show(ui.ctx(), &mut state, &input, &mut out),
         );
         assert_eq!(state.error.as_deref(), Some("unclosed quote"));
-        let _ = crate::ui::headless_pass(
+        let banner_again = crate::ui::headless_pass(&ctx, raw_with_events(vp, vec![]), |ui| {
+            show(ui.ctx(), &mut state, &input, &mut out)
+        });
+        assert_eq!(err_text_count(&banner_again), 2);
+        let up_frame = crate::ui::headless_pass(
             &ctx,
             raw_with_events(vp, vec![key_press(egui::Key::ArrowUp)]),
             |ui| show(ui.ctx(), &mut state, &input, &mut out),
         );
         assert_eq!(state.error, None);
+        assert_eq!(
+            err_text_count(&up_frame),
+            1,
+            "ArrowUp must clear the inline error banner before painting that frame"
+        );
     }
 
     #[test]
@@ -1305,6 +1338,8 @@ mod tests {
         };
         for line in [
             "wall.friction.resolve 14 fixed the 5\" pipe",
+            "wall.friction.resolve 14 5\" pipe",
+            "wall.friction.resolve 14 \"pipe",
             "wall.friction.resolve 14 -- fixed the 5\" pipe",
         ] {
             let mut state = PaletteState::default();

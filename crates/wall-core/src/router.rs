@@ -423,7 +423,11 @@ pub fn redact_relay_secrets(text: &str) -> String {
     redact_bearer(&s)
 }
 
-pub(crate) fn tokenize_whitespace_line(line: &str) -> Result<Vec<String>, String> {
+/// Tokenize a command line on any Unicode whitespace (`char::is_whitespace`), supporting `"..."`
+/// quoting, empty quoted tokens (`""`), and `\\`, `\"`, `\n`, `\t` escapes.
+///
+/// Fails with `Err("unclosed quote")` if a `"` is left open at end of input.
+pub fn tokenize_whitespace_line(line: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quote = false;
@@ -964,9 +968,8 @@ impl<C> CommandRouter<C> {
     }
 }
 
-/// Quote a single verb token so [`CommandRouter::parse_line`] (and
-/// `tokenize_whitespace_line` / `wall-agents::verbs::split_verb_words`) reads
-/// it back as one argument.
+/// Quote a single verb token so [`CommandRouter::parse_line`] and
+/// [`tokenize_whitespace_line`] read it back as one argument.
 ///
 /// Plain tokens pass through bare. Empty strings and tokens containing any
 /// whitespace (`char::is_whitespace`, including CR and Unicode whitespace),
@@ -1197,8 +1200,7 @@ pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String>
                 *slot = next_rest;
                 rest = next_rest;
             }
-            Ok(None) => break,
-            Err(err) => return Err(err),
+            Ok(None) | Err(_) => break,
         }
     }
 
@@ -1214,9 +1216,7 @@ pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String>
                     let mut words = head_words[..head_len].to_vec();
                     words.extend(pre);
                     words.push("--".to_string());
-                    if !tail.is_empty() {
-                        words.push(tail.to_string());
-                    }
+                    words.push(tail.to_string());
                     return Ok(words);
                 }
                 Err(SplitDoubleDashError::UnclosedQuote) => {
@@ -1249,16 +1249,44 @@ pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String>
 /// Format a palette `PaletteEffect::Run` argv into a command line while keeping the verbatim prose
 /// tail of `wall.decision.answer` (after `--`) and `wall.friction.resolve` (after `<id>` or
 /// `<id> --`) raw instead of wrapping/escaping it with [`quote_verb_token`].
+///
+/// Prefix tokens equal to `"--"` before the `wall.decision.answer` delimiter are quoted as `"--"`
+/// so downstream [`split_before_double_dash`] does not split early. Multi-line verbatim tails
+/// (`\n` or `\r`) are encoded via [`encode_call_invocation`] so downstream decoders receive the
+/// exact multi-line argument verbatim.
 pub fn format_palette_verb_line<S: AsRef<str>>(argv: &[S]) -> String {
+    let encode_owned = |argv: &[S]| {
+        let owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_string()).collect();
+        encode_call_invocation(&owned)
+    };
     if let Some((canonical, head_len)) = match_verbatim_note_head(argv) {
         if canonical == "wall.decision.answer"
             && argv.len() >= head_len + 3
             && argv[argv.len() - 2].as_ref() == "--"
         {
             let tail = argv[argv.len() - 1].as_ref();
-            if !tail.contains(['\n', '\r']) {
-                return format!("{} {tail}", format_verb_line(&argv[..argv.len() - 1]));
+            if tail.contains(['\n', '\r']) {
+                return encode_owned(argv);
             }
+            let mut prefix_tokens = Vec::with_capacity(argv.len() - 1);
+            for part in &argv[..head_len] {
+                prefix_tokens.push(quote_verb_token(part.as_ref()));
+            }
+            for part in &argv[head_len..argv.len() - 2] {
+                let s = part.as_ref();
+                if s == "--" {
+                    prefix_tokens.push("\"--\"".to_string());
+                } else {
+                    prefix_tokens.push(quote_verb_token(s));
+                }
+            }
+            prefix_tokens.push("--".to_string());
+            let prefix = prefix_tokens.join(" ");
+            return if tail.is_empty() {
+                prefix
+            } else {
+                format!("{prefix} {tail}")
+            };
         } else if canonical == "wall.friction.resolve"
             && argv
                 .get(head_len)
@@ -1266,14 +1294,26 @@ pub fn format_palette_verb_line<S: AsRef<str>>(argv: &[S]) -> String {
         {
             if argv.len() == head_len + 3 && argv[head_len + 1].as_ref() == "--" {
                 let tail = argv[head_len + 2].as_ref();
-                if !tail.contains(['\n', '\r']) {
-                    return format!("{} {tail}", format_verb_line(&argv[..=head_len + 1]));
+                if tail.contains(['\n', '\r']) {
+                    return encode_owned(argv);
                 }
+                let prefix = format_verb_line(&argv[..=head_len + 1]);
+                return if tail.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} {tail}")
+                };
             } else if argv.len() == head_len + 2 && argv[head_len + 1].as_ref() != "--" {
                 let tail = argv[head_len + 1].as_ref();
-                if !tail.contains(['\n', '\r']) {
-                    return format!("{} {tail}", format_verb_line(&argv[..=head_len]));
+                if tail.contains(['\n', '\r']) {
+                    return encode_owned(argv);
                 }
+                let prefix = format_verb_line(&argv[..=head_len]);
+                return if tail.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} {tail}")
+                };
             }
         }
     }
@@ -2314,5 +2354,95 @@ mod tests {
         let empty_argv = router.execute([""]);
         assert_eq!(empty_argv.text, "ERR: empty command");
         assert_eq!(router.context, 0);
+    }
+
+    #[test]
+    fn palette_verbatim_verbs_handle_first_word_quote_double_dash_prefix_and_multiline() {
+        // Bug #1: dotted `wall.friction.resolve <id> <note>` whose FIRST note word contains a
+        // lone quote must not fail during 3-word head peeling.
+        for (line, expected) in [
+            (
+                "wall.friction.resolve 14 5\" pipe",
+                &["wall.friction.resolve", "14", "5\" pipe"][..],
+            ),
+            (
+                "wall.friction.resolve 14 \"pipe",
+                &["wall.friction.resolve", "14", "\"pipe"][..],
+            ),
+            (
+                "wall.friction.resolve 14 foo\"",
+                &["wall.friction.resolve", "14", "foo\""][..],
+            ),
+            (
+                "\"wall.friction.resolve\" 14 5\" pipe",
+                &["wall.friction.resolve", "14", "5\" pipe"][..],
+            ),
+        ] {
+            let parsed = parse_palette_verb_line(line)
+                .unwrap_or_else(|e| panic!("expected Ok for `{line}`, got Err({e})"));
+            let exp: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(parsed, exp, "parse_palette_verb_line({line:?})");
+            assert_eq!(
+                format_palette_verb_line(&parsed),
+                format!("{} {} {}", expected[0], expected[1], expected[2])
+            );
+        }
+
+        // Bug #2: a literal `"--"` token before the `wall.decision.answer` `--` delimiter must be
+        // re-quoted as `"--"` so downstream `split_before_double_dash` does not split early.
+        let line = "wall.decision.answer d1 --option \"--\" -- use 5\" pipe";
+        let parsed = parse_palette_verb_line(line).expect("quoted `--` option value must parse");
+        assert_eq!(
+            parsed,
+            vec![
+                "wall.decision.answer",
+                "d1",
+                "--option",
+                "--",
+                "--",
+                "use 5\" pipe",
+            ]
+        );
+        let formatted = format_palette_verb_line(&parsed);
+        assert_eq!(formatted, line);
+        let after_verb = formatted
+            .strip_prefix("wall.decision.answer")
+            .expect("verb prefix");
+        assert_eq!(
+            split_before_double_dash(after_verb).unwrap(),
+            (
+                vec!["d1".to_string(), "--option".to_string(), "--".to_string()],
+                "use 5\" pipe"
+            )
+        );
+
+        // Empty tail after `--` with a literal `"--"` prefix token must not masquerade as tail `"--"`.
+        let empty_tail_line = "wall.decision.answer d1 \"--\" --";
+        let empty_parsed = parse_palette_verb_line(empty_tail_line).expect("empty tail parses");
+        assert_eq!(format_palette_verb_line(&empty_parsed), empty_tail_line);
+
+        // Risk #3: multi-line verbatim tails encode via `call <base64>` instead of `format_verb_line`
+        // escaping (`"line1\\nline2"`), so downstream `DecodedVerb::Argv` preserves exact newlines.
+        for argv in [
+            vec!["wall.decision.answer", "d1", "--", "line1\nline2"],
+            vec![
+                "wall.decision.answer",
+                "d1",
+                "--option",
+                "--",
+                "--",
+                "line1\r\nline2",
+            ],
+            vec!["wall.friction.resolve", "14", "--", "line1\nline2"],
+            vec!["wall.friction.resolve", "14", "line1\nline2"],
+        ] {
+            let encoded = format_palette_verb_line(&argv);
+            let b64 = encoded
+                .strip_prefix("call ")
+                .unwrap_or_else(|| panic!("expected `call <b64>` for {argv:?}, got `{encoded}`"));
+            let decoded = decode_call_invocation(b64).expect("valid call payload");
+            let exp: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(decoded, exp);
+        }
     }
 }
