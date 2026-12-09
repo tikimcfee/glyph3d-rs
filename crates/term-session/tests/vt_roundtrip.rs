@@ -412,11 +412,15 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
             .expect("spawn fixture terminal");
 
         // Wait for `stty raw -echo` to complete and initial empty repaint to be published.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Under protocol 1.10 `EVENT state` arrives before the initial `REPAINT` (bumping
+        // `publishes` to 1 while `published_bytes` is still 0), so require `published_bytes > 0`
+        // before snapshotting `baseline_bytes` to avoid counting the initial repaint against small
+        // fixtures like `tabs`.
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut seen = 0u64;
         while (!ready_file.exists() || {
             let st = live_session.stats();
-            st.publishes == 0 || st.published_bytes < st.bytes_parsed
+            st.publishes == 0 || st.published_bytes == 0 || st.published_bytes < st.bytes_parsed
         }) && Instant::now() < deadline
         {
             wake_sig.wait_step(&mut seen, Duration::from_millis(10));
@@ -431,9 +435,11 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
 
         // Wait event-driven until `cat` finishes AND `live_session` has published a `Screen`
         // snapshot covering all fixture bytes (never exit on `bytes_parsed` before publish).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while (!done_file.exists() || live_session.stats().published_bytes < target_bytes)
-            && Instant::now() < deadline
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while (!done_file.exists() || {
+            let st = live_session.stats();
+            st.published_bytes < target_bytes || st.published_bytes < st.bytes_parsed
+        }) && Instant::now() < deadline
         {
             wake_sig.wait_step(&mut seen, Duration::from_millis(10));
             live_session.pump();
