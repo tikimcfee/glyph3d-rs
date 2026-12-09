@@ -1201,8 +1201,6 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-        use std::sync::Condvar;
-        use std::time::Instant;
         use termd_client::frame::{self, ty, FrameDecoder};
 
         struct ScratchDir(PathBuf);
@@ -1291,6 +1289,9 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            use std::sync::Condvar;
+            use std::time::Instant;
+
             fn read_vol_ctxt(tid: u64) -> Option<u64> {
                 let status =
                     std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
