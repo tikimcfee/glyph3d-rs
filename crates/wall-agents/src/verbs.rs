@@ -15,7 +15,10 @@ use wall_core::bus::is_bus_target;
 use wall_core::commands::{
     AgentBulkExpandResult, AgentEarlierResult, AgentJumpResult, AgentToggleEventResult,
 };
-use wall_core::router::{decode_call_invocation, redact_relay_secrets, CommandReply};
+use wall_core::router::{
+    decode_call_invocation, redact_relay_secrets, split_before_double_dash, split_first_verb_word,
+    split_friction_resolve_raw, CommandReply, SplitDoubleDashError,
+};
 use wall_core::wall::{ScreenLookup, Wall};
 
 use super::host::WallHostAdapter;
@@ -453,94 +456,6 @@ impl DecodedVerb {
     }
 }
 
-/// Parse a single token from `input` using [`split_verb_words`] quoting/escaping rules,
-/// returning `(word, untouched_remainder)` starting at the separating whitespace (or end of
-/// `input`), `Ok(None)` if `input` is all whitespace, or `Err("unclosed quote")` if that token
-/// has an unclosed `"`.
-fn split_first_verb_word(input: &str) -> Result<Option<(String, &str)>, String> {
-    let mut i = 0usize;
-    while i < input.len() {
-        let ch = input[i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            i += ch.len_utf8();
-            continue;
-        }
-        break;
-    }
-    if i >= input.len() {
-        return Ok(None);
-    }
-    let mut cur = String::new();
-    let mut in_quote = false;
-    let mut saw_quote = false;
-    let mut escaped = false;
-    while i < input.len() {
-        let c = input[i..].chars().next().unwrap();
-        if escaped {
-            match c {
-                'n' => cur.push('\n'),
-                't' => cur.push('\t'),
-                other => cur.push(other),
-            }
-            escaped = false;
-            i += c.len_utf8();
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            i += c.len_utf8();
-            continue;
-        }
-        if c == '"' {
-            in_quote = !in_quote;
-            saw_quote = true;
-            i += c.len_utf8();
-            continue;
-        }
-        if c.is_whitespace() && !in_quote {
-            break;
-        }
-        cur.push(c);
-        i += c.len_utf8();
-    }
-    if in_quote {
-        return Err("unclosed quote".to_string());
-    }
-    if !cur.is_empty() || saw_quote {
-        Ok(Some((cur, &input[i..])))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Parse `<id> [--] <raw tail>` from the raw slice after `wall.friction.resolve`.
-///
-/// Only `<id>` (and an optional `--` delimiter token immediately after it) is parsed with quote
-/// rules; everything after `<id>` (or after `--`) is returned untouched so literal quotes,
-/// backslashes, and spacing in the note survive verbatim.
-fn split_friction_resolve_raw(after_verb: &str) -> Result<Option<(String, bool, &str)>, String> {
-    let Some((id, after_id)) = split_first_verb_word(after_verb)? else {
-        return Ok(None);
-    };
-    let trimmed_rest = after_id.trim_start();
-    if let Some(after_dd) = trimmed_rest.strip_prefix("--") {
-        if after_dd.is_empty() {
-            return Ok(Some((id, true, "")));
-        }
-        if let Some(next_ch) = after_dd.chars().next() {
-            if next_ch.is_whitespace() {
-                return Ok(Some((id, true, &after_dd[next_ch.len_utf8()..])));
-            }
-        }
-    }
-    let rest_after_sep = after_id
-        .chars()
-        .next()
-        .filter(|c| c.is_whitespace())
-        .map_or(after_id, |c| &after_id[c.len_utf8()..]);
-    Ok(Some((id, false, rest_after_sep)))
-}
-
 /// Decode a verb line, unwrapping a single `call <b64>` bundle so fleet and stream verbs work
 /// identically whether sent as a plain line or as a `call` bundle. Matches `CommandRouter`'s
 /// rule: nested `call`-in-`call` is NOT unwrapped (left for `CommandRouter` to refuse with
@@ -554,12 +469,12 @@ fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
     let words = match split_verb_words(line) {
         Ok(words) => words,
         Err(err) => {
-            let trimmed = line.trim();
-            // Peel up to 3 leading verb words using real quote rules so an unclosed quote inside
-            // the verb name itself still fails loud, while a quoted verb name like
-            // `"wall.friction.resolve" 14 fixed 5" pipe` is still recognised.
+            // Peel up to 3 leading verb words from the untrimmed `line` using real quote rules so
+            // an unclosed quote inside the verb name still fails loud, a quoted verb head like
+            // `"wall.friction.resolve" 14 fixed 5" pipe` is recognised, and trailing spaces in a
+            // verbatim tail are preserved identically to the `Ok` path.
             let mut head_words = Vec::with_capacity(3);
-            let mut rest = trimmed;
+            let mut rest = line;
             let mut after_head = [""; 3];
             for slot in &mut after_head {
                 match split_first_verb_word(rest) {
@@ -581,7 +496,7 @@ fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
                         words.push(tail.to_string());
                         return Ok(DecodedVerb::RawLine {
                             words,
-                            raw: trimmed.to_string(),
+                            raw: line.to_string(),
                         });
                     }
                 } else if canonical == "wall.friction.resolve" {
@@ -596,7 +511,7 @@ fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
                         }
                         return Ok(DecodedVerb::RawLine {
                             words,
-                            raw: trimmed.to_string(),
+                            raw: line.to_string(),
                         });
                     }
                 }
@@ -702,89 +617,13 @@ fn skip_verb_words(raw: &str, count: usize) -> &str {
     ""
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SplitDoubleDashError {
-    MissingDelimiter,
-    UnclosedQuote,
-}
-
-impl SplitDoubleDashError {
-    fn into_decision_message(self) -> String {
-        match self {
-            Self::MissingDelimiter => {
-                "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
-                    .to_string()
-            }
-            Self::UnclosedQuote => "unclosed quote".to_string(),
+fn split_double_dash_decision_message(err: SplitDoubleDashError) -> String {
+    match err {
+        SplitDoubleDashError::MissingDelimiter => {
+            "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>".to_string()
         }
+        SplitDoubleDashError::UnclosedQuote => "unclosed quote".to_string(),
     }
-}
-
-/// Split `after_verb` into `(prefix_words_before_dd, verbatim_tail_after_dd)` at the first
-/// unquoted `--` token. Everything after `--` (minus the single separating whitespace character)
-/// is returned untouched without quote stripping, backslash unescaping, or whitespace collapsing.
-fn split_before_double_dash(after_verb: &str) -> Result<(Vec<String>, &str), SplitDoubleDashError> {
-    let mut words = Vec::new();
-    let bytes = after_verb.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Skip whitespace before the next token.
-        let ch = after_verb[i..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            i += ch.len_utf8();
-            continue;
-        }
-        // Check for an unquoted `--` delimiter token.
-        if after_verb[i..].starts_with("--") {
-            let after_dd = i + 2;
-            if after_dd == after_verb.len() {
-                return Ok((words, ""));
-            }
-            if let Some(next_ch) = after_verb[after_dd..].chars().next() {
-                if next_ch.is_whitespace() {
-                    return Ok((words, &after_verb[after_dd + next_ch.len_utf8()..]));
-                }
-            }
-        }
-        // Parse one prefix word using `split_verb_words` rules.
-        let mut cur = String::new();
-        let mut in_quote = false;
-        let mut saw_quote = false;
-        let mut escaped = false;
-        while i < after_verb.len() {
-            let c = after_verb[i..].chars().next().unwrap();
-            i += c.len_utf8();
-            if escaped {
-                match c {
-                    'n' => cur.push('\n'),
-                    't' => cur.push('\t'),
-                    other => cur.push(other),
-                }
-                escaped = false;
-                continue;
-            }
-            if c == '\\' {
-                escaped = true;
-                continue;
-            }
-            if c == '"' {
-                in_quote = !in_quote;
-                saw_quote = true;
-                continue;
-            }
-            if c.is_whitespace() && !in_quote {
-                break;
-            }
-            cur.push(c);
-        }
-        if in_quote {
-            return Err(SplitDoubleDashError::UnclosedQuote);
-        }
-        if !cur.is_empty() || saw_quote {
-            words.push(cur);
-        }
-    }
-    Err(SplitDoubleDashError::MissingDelimiter)
 }
 
 enum FleetVerbDispatch {
@@ -1293,7 +1132,7 @@ fn parse_fleet_action(
                 raw_after_verb
             {
                 let (pre, tail) = split_before_double_dash(after_verb)
-                    .map_err(SplitDoubleDashError::into_decision_message)?;
+                    .map_err(split_double_dash_decision_message)?;
                 (pre, tail.to_string())
             } else {
                 let Some(sep) = args.iter().position(|a| a == "--") else {
@@ -1808,7 +1647,8 @@ pub(super) fn validate_parsed_fleet_action(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_verb_line, split_before_double_dash, split_verb_words, SplitDoubleDashError,
+        decode_verb_line, parse_fleet_action, skip_verb_words, split_before_double_dash,
+        split_verb_words, DecodedVerb, ParsedFleetAction, SplitDoubleDashError,
     };
 
     #[test]
@@ -1924,5 +1764,87 @@ mod tests {
             split_before_double_dash("\"\" -- 日本語").unwrap(),
             (vec![String::new()], "日本語")
         );
+    }
+
+    #[test]
+    fn decode_verb_line_preserves_trailing_spaces_on_lone_quote_verbatim_notes() {
+        for (line, expected_note) in [
+            (
+                "wall.friction.resolve 14 fixed 5\" pipe  ",
+                "fixed 5\" pipe  ",
+            ),
+            (
+                "  wall.friction.resolve 14 fixed 5\" pipe  ",
+                "fixed 5\" pipe  ",
+            ),
+            (
+                "wall.friction.resolve 14 -- fixed 5\" pipe  ",
+                "fixed 5\" pipe  ",
+            ),
+            (
+                "wall.friction.resolve 14 fixed 5in pipe  ",
+                "fixed 5in pipe  ",
+            ),
+        ] {
+            let decoded = decode_verb_line(line).expect("friction line must decode");
+            let raw = match &decoded {
+                DecodedVerb::RawLine { raw, .. } => raw.as_str(),
+                DecodedVerb::Argv(_) => panic!("expected RawLine for `{line}`"),
+            };
+            assert_eq!(
+                raw, line,
+                "decode_verb_line must store untrimmed raw line for `{line}`"
+            );
+            let parsed = parse_fleet_action(
+                "wall.friction.resolve",
+                &decoded.words()[1..],
+                Some(skip_verb_words(raw, 1)),
+            )
+            .expect("friction resolve must parse");
+            match parsed {
+                ParsedFleetAction::FrictionResolve { id, note } => {
+                    assert_eq!(id, 14);
+                    assert_eq!(note, expected_note);
+                }
+                other => panic!("expected FrictionResolve, got {other:?}"),
+            }
+        }
+
+        for (line, expected_text) in [
+            (
+                "wall.decision.answer d1 -- use 5\" pipe  ",
+                "use 5\" pipe  ",
+            ),
+            (
+                "  wall.decision.answer d1 --option A -- use 5\" pipe  ",
+                "use 5\" pipe  ",
+            ),
+            (
+                "wall.decision.answer d1 -- use 5in pipe  ",
+                "use 5in pipe  ",
+            ),
+        ] {
+            let decoded = decode_verb_line(line).expect("decision line must decode");
+            let raw = match &decoded {
+                DecodedVerb::RawLine { raw, .. } => raw.as_str(),
+                DecodedVerb::Argv(_) => panic!("expected RawLine for `{line}`"),
+            };
+            assert_eq!(
+                raw, line,
+                "decode_verb_line must store untrimmed raw line for `{line}`"
+            );
+            let parsed = parse_fleet_action(
+                "wall.decision.answer",
+                &decoded.words()[1..],
+                Some(skip_verb_words(raw, 1)),
+            )
+            .expect("decision answer must parse");
+            match parsed {
+                ParsedFleetAction::DecisionAnswer { verbatim_text, .. } => {
+                    assert_eq!(verbatim_text, expected_text);
+                }
+                other => panic!("expected DecisionAnswer, got {other:?}"),
+            }
+        }
     }
 }

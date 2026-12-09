@@ -741,7 +741,7 @@ pub fn palette_items(snap: &PaletteSnapshot, query: &str) -> Vec<PaletteItem> {
         && direct_token_input(trimmed_q).is_none()
         && !is_bare_token_command(trimmed_q)
     {
-        match crate::router::tokenize_whitespace_line(trimmed_q) {
+        match crate::router::parse_palette_verb_line(trimmed_q) {
             Ok(argv) if !argv.is_empty() => {
                 listed.push(PaletteItem {
                     key: format!("action:run:{trimmed_q}"),
@@ -762,22 +762,28 @@ pub fn palette_items(snap: &PaletteSnapshot, query: &str) -> Vec<PaletteItem> {
             }
             Ok(_) => {}
             Err(err) => {
-                listed.insert(
-                    0,
-                    PaletteItem {
-                        key: format!("action:run-err:{trimmed_q}"),
-                        kind: PaletteItemKind::Action {
-                            id: "run-verb-error".to_string(),
-                            effect: PaletteEffect::Error(err.clone()),
-                        },
-                        label: trimmed_q.to_string(),
-                        detail: err,
-                        depth: 0,
-                        hidden: false,
-                        dim: true,
-                        score: 0,
+                let err_item = PaletteItem {
+                    key: format!("action:run-err:{trimmed_q}"),
+                    kind: PaletteItemKind::Action {
+                        id: "run-verb-error".to_string(),
+                        effect: PaletteEffect::Error(err.clone()),
                     },
-                );
+                    label: trimmed_q.to_string(),
+                    detail: err,
+                    depth: 0,
+                    hidden: false,
+                    dim: true,
+                    score: 0,
+                };
+                // Dotted `wall.*` queries are unambiguously verbs, so the error row takes row 0
+                // and Enter refuses instead of running a fuzzy-matched terminal. Space-prefixed
+                // `wall ...` queries may be searching terminal names/previews, so matching
+                // runnable rows stay ahead of the error row (Enter defaults to the first match).
+                if trimmed_q.starts_with("wall.") {
+                    listed.insert(0, err_item);
+                } else {
+                    listed.push(err_item);
+                }
             }
         }
     }
@@ -1290,6 +1296,127 @@ mod tests {
                 cmd: vec!["wall.config".into(), "focusForBot".into(), String::new()],
                 close: true,
             }
+        );
+    }
+
+    #[test]
+    fn verbatim_note_verbs_with_lone_quotes_skip_error_row_when_head_and_id_are_valid() {
+        let snap = sample_snapshot();
+
+        for (query, expected_line) in [
+            (
+                "wall.friction.resolve 14 fixed the 5\" pipe",
+                "wall.friction.resolve 14 fixed the 5\" pipe",
+            ),
+            (
+                "wall friction resolve 14 fixed the 5\" pipe",
+                "wall friction resolve 14 fixed the 5\" pipe",
+            ),
+            (
+                "wall.friction.resolve 14 -- fixed the 5\" pipe",
+                "wall.friction.resolve 14 -- fixed the 5\" pipe",
+            ),
+            (
+                "wall.decision.answer d1 -- use 5\" pipe",
+                "wall.decision.answer d1 -- use 5\" pipe",
+            ),
+            (
+                "wall decision answer d1 --option A -- use 5\" pipe",
+                "wall decision answer d1 --option A -- use 5\" pipe",
+            ),
+        ] {
+            let mut pal = Palette::new(PaletteMode::Find);
+            pal.set_query(query);
+            let items = pal.items(&snap);
+            assert!(
+                items.iter().all(|i| !i.key.starts_with("action:run-err:")),
+                "`{query}` must not produce an unclosed-quote error row: {items:?}"
+            );
+            let run_row = items
+                .iter()
+                .find(|i| i.key == format!("action:run:{query}"))
+                .unwrap_or_else(|| panic!("expected runnable row for `{query}`: {items:?}"));
+            assert!(!run_row.dim);
+            assert_eq!(run_row.detail, "run command");
+            match choose_item(run_row) {
+                PaletteEffect::Run { cmd, close } => {
+                    assert!(close);
+                    assert_eq!(
+                        crate::router::format_palette_verb_line(&cmd),
+                        expected_line,
+                        "formatted palette line must preserve verbatim tail for `{query}`"
+                    );
+                }
+                other => panic!("expected Run effect for `{query}`, got {other:?}"),
+            }
+        }
+
+        // Malformed heads, ids, or missing `--` before a lone quote still produce an error row.
+        for bad in [
+            "wall.friction.resolve \"14 fixed",
+            "wall.friction.resolve \"\" fixed 5\" pipe",
+            "wall.friction.resolve -- fixed 5\" pipe",
+            "wall.decision.answer \"d1 -- use 5",
+            "wall.decision.answer d1 --option \"A -- use 5",
+            "wall.decision.answer d1 use 5\" pipe",
+            "wall.decision.answer -- use 5\" pipe",
+        ] {
+            let mut pal = Palette::new(PaletteMode::Find);
+            pal.set_query(bad);
+            let items = pal.items(&snap);
+            assert_eq!(
+                items.first().map(|i| i.detail.as_str()),
+                Some("unclosed quote"),
+                "malformed `{bad}` must show unclosed quote error row: {items:?}"
+            );
+            assert_eq!(
+                pal.submit(&snap),
+                PaletteEffect::Error("unclosed quote".to_string()),
+                "submitting malformed `{bad}` must return Error"
+            );
+        }
+    }
+
+    #[test]
+    fn space_wall_query_with_lone_quote_defaults_to_first_runnable_match_when_present() {
+        let mut snap = sample_snapshot();
+        snap.terminals[0].name = "wall-build".to_string();
+        snap.terminals[0].preview = "echo \"build".to_string();
+
+        // A `wall ` search that matches a runnable terminal keeps the terminal at row 0 so Enter
+        // defaults to the runnable match, while the dim error row stays visible below.
+        let mut pal = Palette::new(PaletteMode::Find);
+        pal.set_query("wall \"build");
+        let items = pal.items(&snap);
+        assert!(
+            items.len() >= 2,
+            "expected matching terminal plus trailing error row: {items:?}"
+        );
+        assert_eq!(items[0].key, "terminal:term-1");
+        let err_idx = items.len() - 1;
+        assert_eq!(items[err_idx].key, "action:run-err:wall \"build");
+        assert_eq!(items[err_idx].detail, "unclosed quote");
+        assert!(items[err_idx].dim);
+        assert_eq!(
+            pal.submit(&snap),
+            PaletteEffect::Run {
+                cmd: vec!["wall.reveal".into(), "term-1".into()],
+                close: true,
+            }
+        );
+        assert_eq!(
+            pal.choose_at(&snap, err_idx),
+            PaletteEffect::Error("unclosed quote".to_string())
+        );
+
+        // When no runnable rows match a `wall ` lone-quote query, Enter still reports the error.
+        pal.set_query("wall config focusForBot \"");
+        let no_match_items = pal.items(&snap);
+        assert_eq!(no_match_items.len(), 1);
+        assert_eq!(no_match_items[0].detail, "unclosed quote");
+        assert_eq!(
+            pal.submit(&snap),
+            PaletteEffect::Error("unclosed quote".to_string())
         );
     }
 }

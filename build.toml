@@ -126,7 +126,9 @@
 # recreate, dangling symlinks, symlinked dir retarget, relative/symlink dedup,
 # IN_MOVE_SELF wd cleanup, IN_Q_OVERFLOW reset, ancestor filtering, and fixed-point arm)
 # + zero-idle-wakeup `ShaderWatcher` test in `wall-render`.
-test_floor = 1761
+# 1761 -> 1766 (2026-12-08): palette verbatim lone-quote verbs, `wall ` default runnable
+# match, arrow-key error clearing, and untrimmed `decode_verb_line` raw line (+5 tests).
+test_floor = 1766
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
