@@ -22,6 +22,8 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 /// Why [`SocketWatcher::wait`] returned.
 #[cfg(unix)]
@@ -371,6 +373,45 @@ fn kqueue_register_vnode(kq_fd: RawFd, fd: RawFd) -> bool {
     unsafe { libc::kevent(kq_fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
 }
 
+// ── SocketWatcher: shared fixed-point plan helper ────────────────────────────
+
+#[cfg(unix)]
+const MAX_SOCKET_ARM_PASSES: usize = 8;
+
+#[cfg(unix)]
+struct SocketWatchPlan {
+    dirs: Vec<(PathBuf, (u64, u64))>,
+    extra_file: Option<(PathBuf, (u64, u64))>,
+}
+
+#[cfg(unix)]
+fn collect_socket_watch_plan(
+    socket_dir_target: &Path,
+    extra_file: Option<&Path>,
+) -> SocketWatchPlan {
+    let mut dirs: Vec<(PathBuf, (u64, u64))> = Vec::new();
+    let sock_dir = nearest_existing_dir(socket_dir_target);
+    if let Some(id) = dir_dev_ino(&sock_dir) {
+        dirs.push((sock_dir, id));
+    }
+    let mut extra_entry = None;
+    if let Some(extra) = extra_file {
+        let extra_dir = nearest_existing_dir(&target_dir_of(extra));
+        if let Some(id) = dir_dev_ino(&extra_dir) {
+            if !dirs.iter().any(|(_, existing)| *existing == id) {
+                dirs.push((extra_dir, id));
+            }
+        }
+        if let Some(id) = file_dev_ino(extra) {
+            extra_entry = Some((extra.to_path_buf(), id));
+        }
+    }
+    SocketWatchPlan {
+        dirs,
+        extra_file: extra_entry,
+    }
+}
+
 // ── SocketWatcher: Linux (`inotify` + `poll`) ────────────────────────────────
 
 #[cfg(target_os = "linux")]
@@ -382,16 +423,24 @@ pub(crate) struct SocketWatcher {
     extra_file: Option<PathBuf>,
     extra_file_name: Option<Vec<u8>>,
     extra_in_socket_dir: bool,
-    /// Deduplicated watched directories (`(path, wd)`): Linux `inotify_add_watch` returns the
-    /// same `wd` for identical paths, so keeping one deduplicated list avoids double-watching or
-    /// removing a shared `wd`.
-    dir_watches: Vec<(PathBuf, libc::c_int)>,
-    extra_file_watch: Option<(PathBuf, libc::c_int)>,
+    /// Deduplicated watched directories keyed by `(dev, ino)` so replaced directories at the same
+    /// path are detected and re-armed onto the new inode (`(path, dev_ino, wd)`).
+    dir_watches: Vec<(PathBuf, (u64, u64), libc::c_int)>,
+    extra_file_watch: Option<(PathBuf, (u64, u64), libc::c_int)>,
 }
 
 #[cfg(target_os = "linux")]
 impl SocketWatcher {
     pub(crate) fn new(
+        socket_path: PathBuf,
+        extra_file: Option<PathBuf>,
+    ) -> io::Result<(Self, WatchWake)> {
+        let (mut watcher, wake) = Self::new_unarmed(socket_path, extra_file)?;
+        watcher.arm();
+        Ok((watcher, wake))
+    }
+
+    fn new_unarmed(
         socket_path: PathBuf,
         extra_file: Option<PathBuf>,
     ) -> io::Result<(Self, WatchWake)> {
@@ -406,7 +455,7 @@ impl SocketWatcher {
         let extra_in_socket_dir = extra_file
             .as_ref()
             .is_some_and(|p| target_dir_of(p) == socket_dir_target);
-        let mut watcher = Self {
+        let watcher = Self {
             inotify_fd,
             wake_r,
             socket_dir_target,
@@ -417,14 +466,28 @@ impl SocketWatcher {
             dir_watches: Vec::new(),
             extra_file_watch: None,
         };
-        watcher.arm();
         Ok((watcher, wake))
     }
 
-    /// Ensures watches cover the socket's parent directory (or nearest existing ancestor) and
-    /// optional extra file (e.g. daemon log). Call before probing the socket so no event between
-    /// probe and [`Self::wait`] can be missed.
+    /// Re-plans and applies kernel watches until a post-registration re-stat reaches a fixed point
+    /// (bounded by [`MAX_SOCKET_ARM_PASSES`]), closing any race window where the socket directory
+    /// or extra log file is created or replaced between planning and `inotify_add_watch`.
     pub(crate) fn arm(&mut self) {
+        self.arm_with_hook(|_| {});
+    }
+
+    pub(crate) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+        for pass in 0..MAX_SOCKET_ARM_PASSES {
+            let plan =
+                collect_socket_watch_plan(&self.socket_dir_target, self.extra_file.as_deref());
+            after_plan(pass);
+            if !self.apply_watch_plan(plan) {
+                break;
+            }
+        }
+    }
+
+    fn apply_watch_plan(&mut self, plan: SocketWatchPlan) -> bool {
         // Socket directory watches creation/replacement/removal of the socket (not `IN_MODIFY`
         // on unrelated files in the same directory such as daemon logs).
         const DIR_MASK: u32 = libc::IN_CREATE
@@ -436,51 +499,66 @@ impl SocketWatcher {
         const FILE_MASK: u32 =
             libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
-        let mut want_dirs = vec![nearest_existing_dir(&self.socket_dir_target)];
-        if let Some(extra) = self.extra_file.as_ref() {
-            let extra_dir = nearest_existing_dir(&target_dir_of(extra));
-            if !want_dirs.contains(&extra_dir) {
-                want_dirs.push(extra_dir);
-            }
-        }
+        let mut changed = false;
 
-        // Remove watches for directories we no longer want before adding new ones, so a reused
-        // kernel `wd` can never be removed right after being added.
+        // Remove watches for directories we no longer want (or whose inode changed) before adding
+        // new ones, so a reused kernel `wd` can never be removed right after being added.
         let old_watches = std::mem::take(&mut self.dir_watches);
-        for (path, wd) in old_watches {
-            if want_dirs.contains(&path) {
-                self.dir_watches.push((path, wd));
+        for (path, dev_ino, wd) in old_watches {
+            if plan.dirs.iter().any(|(_, id)| *id == dev_ino) {
+                self.dir_watches.push((path, dev_ino, wd));
             } else {
                 inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
+                changed = true;
             }
         }
-        for dir in want_dirs {
-            if !self.dir_watches.iter().any(|(p, _)| p == &dir) {
+        for (dir, dev_ino) in plan.dirs {
+            if !self.dir_watches.iter().any(|(_, id, _)| *id == dev_ino) {
+                changed = true;
                 if let Some(wd) = inotify_add_watch(self.inotify_fd.as_raw_fd(), &dir, DIR_MASK) {
-                    self.dir_watches.push((dir, wd));
+                    self.dir_watches.push((dir, dev_ino, wd));
                 }
             }
         }
 
-        if let Some(extra) = self.extra_file.clone() {
-            if extra.exists() {
-                if self.extra_file_watch.as_ref().map(|(p, _)| p) != Some(&extra) {
-                    if let Some((_, old_wd)) = self.extra_file_watch.take() {
+        match plan.extra_file {
+            Some((extra, dev_ino)) => {
+                if self.extra_file_watch.as_ref().map(|(_, id, _)| *id) != Some(dev_ino) {
+                    changed = true;
+                    if let Some((_, _, old_wd)) = self.extra_file_watch.take() {
                         inotify_rm_watch(self.inotify_fd.as_raw_fd(), old_wd);
                     }
                     if let Some(wd) =
                         inotify_add_watch(self.inotify_fd.as_raw_fd(), &extra, FILE_MASK)
                     {
-                        self.extra_file_watch = Some((extra, wd));
+                        self.extra_file_watch = Some((extra, dev_ino, wd));
                     }
                 }
-            } else if let Some((_, old_wd)) = self.extra_file_watch.take() {
-                inotify_rm_watch(self.inotify_fd.as_raw_fd(), old_wd);
+            }
+            None => {
+                if let Some((_, _, old_wd)) = self.extra_file_watch.take() {
+                    inotify_rm_watch(self.inotify_fd.as_raw_fd(), old_wd);
+                    changed = true;
+                }
             }
         }
+
+        changed
     }
 
     pub(crate) fn wait(&mut self) -> WatchEvent {
+        self.wait_inner(None).unwrap_or(WatchEvent::Closed)
+    }
+
+    /// Blocks up to `timeout` for a filesystem event, explicit wake, or closure, returning `None`
+    /// if `timeout` elapses with no event. Used solely to bridge the narrow `bind(2)`-to-`listen(2)`
+    /// scheduler window while staying immediately interruptible by `WatchWake` / `Drop`.
+    pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
+        self.wait_inner(Some(timeout))
+    }
+
+    fn wait_inner(&mut self, timeout: Option<Duration>) -> Option<WatchEvent> {
+        let deadline = timeout.map(|d| Instant::now() + d);
         let mut fds = [
             libc::pollfd {
                 fd: self.inotify_fd.as_raw_fd(),
@@ -494,26 +572,39 @@ impl SocketWatcher {
             },
         ];
         loop {
+            let timeout_ms: libc::c_int = match deadline {
+                None => -1,
+                Some(end) => {
+                    let rem = end.checked_duration_since(Instant::now())?;
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+                }
+            };
             fds[0].revents = 0;
             fds[1].revents = 0;
-            // SAFETY: `fds` points to 2 valid `pollfd` entries; timeout -1 blocks until an event.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            // SAFETY: `fds` points to 2 valid `pollfd` entries.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+            if rc == 0 {
+                return None;
+            }
             if rc < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return WatchEvent::Closed;
+                return Some(WatchEvent::Closed);
             }
             if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
             {
                 if drain_wake_pipe(self.wake_r.as_raw_fd()) {
-                    return WatchEvent::Closed;
+                    return Some(WatchEvent::Closed);
                 }
-                return WatchEvent::Woken;
+                return Some(WatchEvent::Woken);
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
                 if self.drain_inotify() {
-                    return WatchEvent::Changed;
+                    return Some(WatchEvent::Changed);
                 }
                 // Only unrelated sibling files changed in the directory (e.g. `bus.log` or
                 // `bus.sock` beside `mux.sock`): re-arm any dropped watches and keep sleeping.
@@ -527,8 +618,8 @@ impl SocketWatcher {
         let socket_dir_wd = self
             .dir_watches
             .iter()
-            .find(|(p, _)| *p == self.socket_dir_target)
-            .map(|(_, wd)| *wd);
+            .find(|(p, _, _)| *p == self.socket_dir_target)
+            .map(|(_, _, wd)| *wd);
         let extra_dir_wd = self
             .extra_file
             .as_ref()
@@ -537,8 +628,8 @@ impl SocketWatcher {
                 let target = target_dir_of(p);
                 self.dir_watches
                     .iter()
-                    .find(|(dir, _)| *dir == target)
-                    .map(|(_, wd)| *wd)
+                    .find(|(dir, _, _)| *dir == target)
+                    .map(|(_, _, wd)| *wd)
             });
         let hdr_size = std::mem::size_of::<libc::inotify_event>();
         let mut relevant = false;
@@ -599,17 +690,18 @@ impl SocketWatcher {
                 offset = next_offset;
             }
         }
-        // Drop watches on deleted paths so the next `arm()` re-attaches cleanly.
+        // Drop watches on deleted or replaced paths (by `(dev, ino)`) so the next `arm()`
+        // re-attaches cleanly onto any replacement inode.
         let prev_dirs = std::mem::take(&mut self.dir_watches);
-        for (path, wd) in prev_dirs {
-            if path.is_dir() {
-                self.dir_watches.push((path, wd));
+        for (path, dev_ino, wd) in prev_dirs {
+            if dir_dev_ino(&path) == Some(dev_ino) {
+                self.dir_watches.push((path, dev_ino, wd));
             } else {
                 inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
             }
         }
-        if let Some((ref path, wd)) = self.extra_file_watch {
-            if !path.exists() {
+        if let Some((ref path, dev_ino, wd)) = self.extra_file_watch {
+            if file_dev_ino(path) != Some(dev_ino) {
                 inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
                 self.extra_file_watch = None;
             }
@@ -633,9 +725,9 @@ pub(crate) struct SocketWatcher {
     wake_r: OwnedFd,
     socket_dir_target: PathBuf,
     extra_file: Option<PathBuf>,
-    dir_watch: Option<(PathBuf, OwnedFd)>,
-    extra_dir_watch: Option<(PathBuf, OwnedFd)>,
-    extra_file_watch: Option<(PathBuf, OwnedFd)>,
+    /// Deduplicated `EVFILT_VNODE` watches keyed by `(dev, ino)` so late-created or replaced
+    /// directories and log files are detected and re-armed across fixed-point passes.
+    watches: Vec<((u64, u64), OwnedFd)>,
 }
 
 #[cfg(any(
@@ -651,70 +743,117 @@ impl SocketWatcher {
         socket_path: PathBuf,
         extra_file: Option<PathBuf>,
     ) -> io::Result<(Self, WatchWake)> {
+        let (mut watcher, wake) = Self::new_unarmed(socket_path, extra_file)?;
+        watcher.arm();
+        Ok((watcher, wake))
+    }
+
+    fn new_unarmed(
+        socket_path: PathBuf,
+        extra_file: Option<PathBuf>,
+    ) -> io::Result<(Self, WatchWake)> {
         let kq_fd = create_kqueue()?;
         let (wake_r, wake) = make_wake_pipe()?;
         kqueue_register_read(kq_fd.as_raw_fd(), wake_r.as_raw_fd())?;
 
         let socket_dir_target = target_dir_of(&socket_path);
-        let mut watcher = Self {
+        let watcher = Self {
             kq_fd,
             wake_r,
             socket_dir_target,
             extra_file,
-            dir_watch: None,
-            extra_dir_watch: None,
-            extra_file_watch: None,
+            watches: Vec::new(),
         };
-        watcher.arm();
         Ok((watcher, wake))
     }
 
+    /// Re-plans and applies `EVFILT_VNODE` watches until a post-registration re-stat reaches a
+    /// fixed point (bounded by [`MAX_SOCKET_ARM_PASSES`]), closing any plan-to-register window.
     pub(crate) fn arm(&mut self) {
-        let want_dir = nearest_existing_dir(&self.socket_dir_target);
-        if self.dir_watch.as_ref().map(|(p, _)| p) != Some(&want_dir) {
-            self.dir_watch = None;
-            if let Some(fd) = open_vnode(&want_dir) {
-                if kqueue_register_vnode(self.kq_fd.as_raw_fd(), fd.as_raw_fd()) {
-                    self.dir_watch = Some((want_dir.clone(), fd));
-                }
-            }
-        }
+        self.arm_with_hook(|_| {});
+    }
 
-        if let Some(extra) = self.extra_file.clone() {
-            let extra_dir = nearest_existing_dir(&target_dir_of(&extra));
-            if extra_dir != want_dir {
-                if self.extra_dir_watch.as_ref().map(|(p, _)| p) != Some(&extra_dir) {
-                    self.extra_dir_watch = None;
-                    if let Some(fd) = open_vnode(&extra_dir) {
-                        if kqueue_register_vnode(self.kq_fd.as_raw_fd(), fd.as_raw_fd()) {
-                            self.extra_dir_watch = Some((extra_dir, fd));
-                        }
-                    }
-                }
-            } else {
-                self.extra_dir_watch = None;
-            }
-
-            if extra.exists() {
-                if self.extra_file_watch.as_ref().map(|(p, _)| p) != Some(&extra) {
-                    self.extra_file_watch = None;
-                    if let Some(fd) = open_vnode(&extra) {
-                        if kqueue_register_vnode(self.kq_fd.as_raw_fd(), fd.as_raw_fd()) {
-                            self.extra_file_watch = Some((extra, fd));
-                        }
-                    }
-                }
-            } else {
-                self.extra_file_watch = None;
+    pub(crate) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+        for pass in 0..MAX_SOCKET_ARM_PASSES {
+            let plan =
+                collect_socket_watch_plan(&self.socket_dir_target, self.extra_file.as_deref());
+            after_plan(pass);
+            if !self.apply_watch_plan(plan) {
+                break;
             }
         }
     }
 
+    fn apply_watch_plan(&mut self, plan: SocketWatchPlan) -> bool {
+        let mut want: Vec<(PathBuf, (u64, u64))> =
+            Vec::with_capacity(plan.dirs.len() + usize::from(plan.extra_file.is_some()));
+        for (path, id) in plan.dirs {
+            if !want.iter().any(|(_, existing)| *existing == id) {
+                want.push((path, id));
+            }
+        }
+        if let Some((path, id)) = plan.extra_file {
+            if !want.iter().any(|(_, existing)| *existing == id) {
+                want.push((path, id));
+            }
+        }
+        let mut changed = false;
+        let before = self.watches.len();
+        self.watches
+            .retain(|(id, _)| want.iter().any(|(_, want_id)| *want_id == *id));
+        if self.watches.len() != before {
+            changed = true;
+        }
+        for (path, want_id) in want {
+            if !self.watches.iter().any(|(id, _)| *id == want_id) {
+                changed = true;
+                if let Some(fd) = open_vnode(&path) {
+                    let actual_id = fd_dev_ino(fd.as_raw_fd()).unwrap_or(want_id);
+                    if !self.watches.iter().any(|(id, _)| *id == actual_id)
+                        && kqueue_register_vnode(self.kq_fd.as_raw_fd(), fd.as_raw_fd())
+                    {
+                        self.watches.push((actual_id, fd));
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn wait(&mut self) -> WatchEvent {
+        self.wait_inner(None).unwrap_or(WatchEvent::Closed)
+    }
+
+    /// Blocks up to `timeout` for a `kevent`, explicit wake, or closure, returning `None` if
+    /// `timeout` elapses with no event. Used solely to bridge the narrow `bind(2)`-to-`listen(2)`
+    /// scheduler window while staying immediately interruptible by `WatchWake` / `Drop`.
+    pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> Option<WatchEvent> {
+        self.wait_inner(Some(timeout))
+    }
+
+    fn wait_inner(&mut self, timeout: Option<Duration>) -> Option<WatchEvent> {
+        let deadline = timeout.map(|d| Instant::now() + d);
         // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid.
         let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
         loop {
-            // SAFETY: `kq_fd` is valid and `events` has room for 8 entries; null timeout blocks.
+            let ts_storage = match deadline {
+                None => None,
+                Some(end) => {
+                    let rem = end.checked_duration_since(Instant::now())?;
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    Some(libc::timespec {
+                        tv_sec: rem.as_secs() as libc::time_t,
+                        tv_nsec: rem.subsec_nanos() as libc::c_long,
+                    })
+                }
+            };
+            let ts_ptr = ts_storage
+                .as_ref()
+                .map_or(std::ptr::null(), std::ptr::from_ref);
+            // SAFETY: `kq_fd` is valid, `events` has room for 8 entries, and `ts_ptr` is null or
+            // points to the initialized `ts_storage` on this stack frame.
             let n = unsafe {
                 libc::kevent(
                     self.kq_fd.as_raw_fd(),
@@ -722,14 +861,17 @@ impl SocketWatcher {
                     0,
                     events.as_mut_ptr(),
                     events.len() as libc::c_int,
-                    std::ptr::null(),
+                    ts_ptr,
                 )
             };
+            if n == 0 {
+                return None;
+            }
             if n < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return WatchEvent::Closed;
+                return Some(WatchEvent::Closed);
             }
             let count = n as usize;
             let mut woke = false;
@@ -746,38 +888,18 @@ impl SocketWatcher {
                     changed = true;
                     if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0 {
                         let ident = ev.ident;
-                        if self
-                            .dir_watch
-                            .as_ref()
-                            .is_some_and(|(_, f)| f.as_raw_fd() as usize == ident)
-                        {
-                            self.dir_watch = None;
-                        }
-                        if self
-                            .extra_dir_watch
-                            .as_ref()
-                            .is_some_and(|(_, f)| f.as_raw_fd() as usize == ident)
-                        {
-                            self.extra_dir_watch = None;
-                        }
-                        if self
-                            .extra_file_watch
-                            .as_ref()
-                            .is_some_and(|(_, f)| f.as_raw_fd() as usize == ident)
-                        {
-                            self.extra_file_watch = None;
-                        }
+                        self.watches.retain(|(_, f)| f.as_raw_fd() as usize != ident);
                     }
                 }
             }
             if closed {
-                return WatchEvent::Closed;
+                return Some(WatchEvent::Closed);
             }
             if woke {
-                return WatchEvent::Woken;
+                return Some(WatchEvent::Woken);
             }
             if changed {
-                return WatchEvent::Changed;
+                return Some(WatchEvent::Changed);
             }
         }
     }
@@ -1643,6 +1765,100 @@ mod tests {
             WatchEvent::Closed
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn socket_watcher_arm_reaches_fixed_point_across_plan_to_register_create_and_replace() {
+        // Reproduces the plan-then-register window on `SocketWatcher` (both Linux `inotify` and
+        // macOS `kqueue`):
+        // - Pass 0 plans the parent dir while `sub` does not yet exist; `sub` is created before
+        //   registration.
+        // - Pass 1 plans `sub` while `termd.log` does not yet exist; `termd.log` is created before
+        //   registration.
+        // Fixed-point `arm_with_hook` must re-plan until BOTH `sub` and `termd.log` are armed, and
+        // replacing `termd.log` at the same path must re-arm onto its new `(dev, ino)`.
+        let dir = TmpDir::new("sock-arm-fp");
+        let sub = dir.0.join("g3d");
+        let sock = sub.join("termd-ret.sock");
+        let log = sub.join("termd-ret.log");
+
+        let (mut watcher, _wake) =
+            SocketWatcher::new_unarmed(sock.clone(), Some(log.clone())).unwrap();
+        let mut passes = 0usize;
+        watcher.arm_with_hook(|pass| {
+            passes += 1;
+            if pass == 0 {
+                fs::create_dir(&sub).unwrap();
+            } else if pass == 1 {
+                fs::write(&log, b"boot\n").unwrap();
+            }
+        });
+        assert!(
+            passes >= 3,
+            "SocketWatcher fixed-point arm must re-plan after raced creates (passes={passes})"
+        );
+        let sub_id = dir_dev_ino(&sub).unwrap();
+        let log_id = file_dev_ino(&log).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                watcher.dir_watches.iter().any(|(_, id, _)| *id == sub_id),
+                "socket subdir created between plan and inotify_add_watch must be armed"
+            );
+            assert_eq!(
+                watcher.extra_file_watch.as_ref().map(|(_, id, _)| *id),
+                Some(log_id),
+                "extra log created between plan and inotify_add_watch must be armed"
+            );
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        {
+            assert!(
+                watcher.watches.iter().any(|(id, _)| *id == sub_id),
+                "socket subdir created between plan and kevent(EV_ADD) must be armed"
+            );
+            assert!(
+                watcher.watches.iter().any(|(id, _)| *id == log_id),
+                "extra log created between plan and kevent(EV_ADD) must be armed"
+            );
+        }
+
+        // Replacing `log` at the same path (new inode) must re-arm onto the new `(dev, ino)`.
+        let tmp_log = sub.join("termd-ret.log.new");
+        fs::write(&tmp_log, b"rotated\n").unwrap();
+        fs::rename(&tmp_log, &log).unwrap();
+        let new_log_id = file_dev_ino(&log).unwrap();
+        watcher.arm();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            watcher.extra_file_watch.as_ref().map(|(_, id, _)| *id),
+            Some(new_log_id),
+        );
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        assert!(watcher.watches.iter().any(|(id, _)| *id == new_log_id));
+
+        // Creating the socket file now wakes `wait_timeout` cleanly as `Some(WatchEvent::Changed)`.
+        let _ = watcher.wait_timeout(Duration::from_millis(1));
+        fs::write(&sock, b"").unwrap();
+        assert_eq!(
+            watcher.wait_timeout(Duration::from_secs(5)),
+            Some(WatchEvent::Changed)
+        );
     }
 
     #[cfg(target_os = "linux")]

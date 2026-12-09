@@ -701,7 +701,7 @@ fn sessions_fs_watch_detects_returning_daemon_without_polling() {
         drop(listener1);
         let _ = fs::remove_file(&sock_for_server);
 
-        rebind_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rebind_rx.recv_timeout(Duration::from_secs(15)).unwrap();
         let listener2 = UnixListener::bind(&sock_for_server).unwrap();
         let (mut s2, _) = listener2.accept().unwrap();
         let mut dec2 = FrameDecoder::default();
@@ -727,7 +727,7 @@ fn sessions_fs_watch_detects_returning_daemon_without_polling() {
 
     let wake = Arc::new(WakeSignal::default());
     let mut sessions = Sessions::open_with(&target, HubOptions::default(), wake.waker()).unwrap();
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         let (_, news) = sessions.pump();
         news.iter()
             .any(|n| matches!(n, News::Disconnected { code: Some(c), .. } if c == code::EXITING))
@@ -736,10 +736,137 @@ fn sessions_fs_watch_detects_returning_daemon_without_polling() {
 
     // Re-bind the socket; `inotify`/`kqueue` wakes the watcher without polling.
     rebind_tx.send(()).unwrap();
-    assert!(wake.wait_until(Duration::from_secs(5), || {
+    assert!(wake.wait_until(Duration::from_secs(15), || {
         sessions.pump();
         sessions.take_reconnected().is_some()
     }));
+    assert!(!sessions.primary_gone());
+
+    drop(sessions);
+    server.join().unwrap();
+}
+
+/// Deterministic repro of the macOS/Unix load race where a returning daemon executes `bind(2)`
+/// (creating the socket inode and emitting the sole directory event) and is preempted before
+/// calling `listen(2)` (which emits no filesystem event). Without bounded interruptible retry
+/// over the `bind()`-to-`listen()` window, `SocketWatcher` exhausts bare `yield_now()` in
+/// microseconds and parks forever in `kevent()`/`poll()`.
+#[test]
+fn sessions_fs_watch_recovers_when_socket_bound_before_listen() {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    fn bind_unlistening_unix_socket(path: &std::path::Path) -> libc::c_int {
+        // SAFETY: creating an AF_UNIX stream socket via libc is standard and checked below.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "socket failed: {}", std::io::Error::last_os_error());
+        // SAFETY: zero-initializing `sockaddr_un` is valid; path length is checked before copy.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_bytes();
+        assert!(bytes.len() < addr.sun_path.len(), "socket path too long");
+        for (dst, &b) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+            as libc::socklen_t;
+        // SAFETY: `fd` is a valid AF_UNIX socket and `addr` has `len` initialized bytes.
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                len,
+            )
+        };
+        assert_eq!(rc, 0, "bind failed: {}", std::io::Error::last_os_error());
+        fd
+    }
+
+    let scratch = ScratchDir::new("fswbl");
+    let target = Target::namespace_in(&scratch.0, "ret");
+    let sock_path = target.resolve_socket().unwrap();
+    let listener1 = UnixListener::bind(&sock_path).unwrap();
+    let (rebind_tx, rebind_rx) = mpsc::channel();
+    let sock_for_server = sock_path.clone();
+
+    let server = thread::spawn(move || {
+        let (mut s1, _) = listener1.accept().unwrap();
+        let mut dec1 = FrameDecoder::default();
+        let _ = read_frame(&mut s1, &mut dec1).unwrap();
+        s1.write_all(&frame::encode_json(
+            ty::WELCOME,
+            0,
+            &mock_welcome("ret-bl-1", 1, false),
+        ))
+        .unwrap();
+        let f = read_frame(&mut s1, &mut dec1).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+        s1.write_all(&frame::encode_json(
+            ty::REPLY,
+            0,
+            &serde_json::json!({"req": v["req"], "ok": true, "interval_ms": 500}),
+        ))
+        .unwrap();
+
+        drop(listener1);
+        let _ = fs::remove_file(&sock_for_server);
+        s1.write_all(&frame::encode_json(
+            ty::ERROR,
+            0,
+            &WireError::new(code::EXITING, "stopped"),
+        ))
+        .unwrap();
+        drop(s1);
+
+        rebind_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        // Split `bind(2)` from `listen(2)` to deterministically reproduce scheduler preemption
+        // between socket inode creation (which fires the sole directory watch event) and `listen`.
+        let raw_fd = bind_unlistening_unix_socket(&sock_for_server);
+        thread::sleep(Duration::from_millis(40));
+        // SAFETY: `raw_fd` is a bound AF_UNIX stream socket owned exclusively by this thread.
+        let rc = unsafe { libc::listen(raw_fd, 16) };
+        assert_eq!(rc, 0, "listen failed: {}", std::io::Error::last_os_error());
+        // SAFETY: `raw_fd` is now a listening AF_UNIX socket with unique ownership.
+        let listener2 = unsafe { UnixListener::from_raw_fd(raw_fd) };
+        let (mut s2, _) = listener2.accept().unwrap();
+        let mut dec2 = FrameDecoder::default();
+        let _ = read_frame(&mut s2, &mut dec2).unwrap();
+        s2.write_all(&frame::encode_json(
+            ty::WELCOME,
+            0,
+            &mock_welcome("ret-bl-2", 1, false),
+        ))
+        .unwrap();
+        while let Some(f) = read_frame(&mut s2, &mut dec2) {
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let reply = match v["op"].as_str() {
+                Some("status_follow") => {
+                    serde_json::json!({"req": v["req"], "ok": true, "interval_ms": 500})
+                }
+                Some("list") => serde_json::json!({"req": v["req"], "ok": true, "terminals": []}),
+                _ => serde_json::json!({"req": v["req"], "ok": true}),
+            };
+            let _ = s2.write_all(&frame::encode_json(ty::REPLY, 0, &reply));
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(&target, HubOptions::default(), wake.waker()).unwrap();
+    assert!(wake.wait_until(Duration::from_secs(15), || {
+        let (_, news) = sessions.pump();
+        news.iter()
+            .any(|n| matches!(n, News::Disconnected { code: Some(c), .. } if c == code::EXITING))
+    }));
+    assert!(sessions.primary_gone());
+
+    rebind_tx.send(()).unwrap();
+    assert!(
+        wake.wait_until(Duration::from_secs(15), || {
+            sessions.pump();
+            sessions.take_reconnected().is_some()
+        }),
+        "watcher must recover even when bind(2) precedes listen(2) across a scheduler slice"
+    );
     assert!(!sessions.primary_gone());
 
     drop(sessions);

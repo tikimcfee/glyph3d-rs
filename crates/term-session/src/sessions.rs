@@ -1933,7 +1933,15 @@ impl Sessions {
                     }
                     let sock_sig = path_signature(&socket_path);
 
-                    let mut attempt = 0u8;
+                    // Bridge a narrow scheduler preemption between a returning daemon's `bind(2)`
+                    // (which creates the socket inode and emits the sole directory watch event)
+                    // and `listen(2)` (which emits no filesystem event): while `connect` returns
+                    // `ConnectionRefused` on an existing socket, retry over a short bounded,
+                    // interruptible backoff (~315 ms total) before falling back to infinite
+                    // blocking `watcher.wait()`.
+                    const BIND_TO_LISTEN_WAITS_MS: [u64; 6] = [5, 10, 20, 40, 80, 160];
+                    let mut attempt = 0usize;
+                    let mut interrupted_by: Option<WatchEvent> = None;
                     let connect_res = loop {
                         let res =
                             SessionHub::connect_with(&target, opts.clone(), Arc::clone(&wake));
@@ -1941,15 +1949,52 @@ impl Sessions {
                             Err(termd_client::Error::Io(io_err))
                                 if io_err.kind() == std::io::ErrorKind::ConnectionRefused
                                     && socket_path.exists()
-                                    && attempt < 3 =>
+                                    && attempt < BIND_TO_LISTEN_WAITS_MS.len() =>
                             {
+                                let wait_dur =
+                                    std::time::Duration::from_millis(BIND_TO_LISTEN_WAITS_MS[attempt]);
                                 attempt += 1;
-                                thread::yield_now();
+                                if let Some(ev) = watcher.wait_timeout(wait_dur) {
+                                    match ev {
+                                        WatchEvent::Closed | WatchEvent::Woken => {
+                                            interrupted_by = Some(ev);
+                                            break res;
+                                        }
+                                        WatchEvent::Changed => {
+                                            if path_signature(&socket_path) != sock_sig {
+                                                interrupted_by = Some(ev);
+                                                break res;
+                                            }
+                                            // Unrelated sibling directory churn on kqueue; do not
+                                            // reset the bounded bind-to-listen budget.
+                                        }
+                                    }
+                                }
+                                if dropped.load(Ordering::Acquire)
+                                    || epoch.load(Ordering::Acquire) != mine
+                                {
+                                    break res;
+                                }
                                 continue;
                             }
                             _ => break res,
                         }
                     };
+
+                    if let Some(ev) = interrupted_by {
+                        match ev {
+                            WatchEvent::Closed => {
+                                if epoch.load(Ordering::Acquire) == mine {
+                                    if let Ok(mut guard) = wake_slot.lock() {
+                                        *guard = None;
+                                    }
+                                    watching.store(false, Ordering::Release);
+                                }
+                                return;
+                            }
+                            WatchEvent::Woken | WatchEvent::Changed => continue,
+                        }
+                    }
 
                     match connect_res {
                         Ok(new_hub) => {
@@ -3797,16 +3842,16 @@ fn file_len(path: &std::path::Path) -> u64 {
 }
 
 #[cfg(unix)]
-fn path_signature(path: &std::path::Path) -> Option<(u64, u64)> {
+fn path_signature(path: &std::path::Path) -> Option<(u64, u64, i64, i64)> {
     use std::os::unix::fs::MetadataExt as _;
     let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino()))
+    Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 #[cfg(not(unix))]
-fn path_signature(path: &std::path::Path) -> Option<(u64, u64)> {
+fn path_signature(path: &std::path::Path) -> Option<(u64, u64, i64, i64)> {
     let m = std::fs::metadata(path).ok()?;
-    Some((m.len(), 0))
+    Some((m.len(), 0, 0, 0))
 }
 
 fn log_grew_with_brain_recovery(path: &std::path::Path, prev_offset: u64) -> (bool, u64) {
