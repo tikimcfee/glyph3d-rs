@@ -4,6 +4,7 @@
 //! cards, resize grips and cards) and [`mount`] (the panels mounted on a wall and their verbs).
 //! Depends on no shell (`app`, `window`, `script`, keys, sessions) and no engine.
 
+pub mod kit;
 pub mod mount;
 pub mod panels;
 #[cfg(test)]

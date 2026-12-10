@@ -451,3 +451,61 @@ paper_minor_spacing = 4.0                            # world units between minor
 paper_major_every = 5                                # every Nth minor line is major (live)
 paper_line_px = 1.0                                  # grid line width in screen pixels (live)
 paper_min_px = 6.0                                   # hard-switch floor in screen px (live)
+
+[wall.theme]
+# The wall's UI kit (crates/ui-kit): every panel, list, detail page, bar and dialog is drawn
+# in these tokens (restart required). Colours are "#rrggbb" or "#rrggbbaa"; sizes are logical pixels.
+# Colour means state, and only in dots and badges; three surfaces step up from the panel.
+accent = "#6ee7a0"                 # selection, focus, primary buttons (the wall's focus green)
+
+[wall.theme.surface]
+bar = "#0b0d12"                    # activity bar and status bar
+panel = "#11141b"                  # a side panel's body
+raised = "#181c25"                 # a hovered row, a card, a field
+selected = "#1f2531"               # a selected row, an active view
+scrim = "#000000a0"                # what dims the canvas behind a dialog
+
+[wall.theme.border]
+subtle = "#222733"
+strong = "#303746"
+focus = "#6ee7a0"
+
+[wall.theme.text]
+primary = "#e6e9ef"                # what a row is
+secondary = "#aab2bf"              # what it says about itself
+muted = "#6f7787"                  # what can be skipped
+on_accent = "#0b0d12"
+
+[wall.theme.tone]
+# The same hues as the terminal status border (wall-render chrome.rs).
+info = "#7fb0ff"                   # working
+warn = "#f2b45a"                   # needs a person
+error = "#ef6f6c"
+ok = "#6ee7a0"
+idle = "#5d6574"                   # at rest
+
+[wall.theme.space]
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+
+[wall.theme.radius]
+sm = 4.0
+md = 6.0
+lg = 8.0
+
+[wall.theme.font]
+body = 13.0                        # UI sans (Noto Sans)
+small = 11.5
+title = 15.0
+mono = 12.5                        # paths, ids, code (Cousine)
+
+[wall.theme.size]
+row = 28.0
+row_two_line = 42.0
+activity_bar = 44.0
+status_bar = 24.0
+panel = 300.0
+detail = 440.0

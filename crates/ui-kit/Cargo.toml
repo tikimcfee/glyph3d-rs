@@ -1,0 +1,14 @@
+[package]
+name = "ui-kit"
+version = "0.1.0"
+edition = "2021"
+description = "The wall's UI described as plain data: theme tokens and list/detail/shell primitives any backend (egui, Makepad, gpui) can draw."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+toml = "1.1"
+
+[lints]
+workspace = true

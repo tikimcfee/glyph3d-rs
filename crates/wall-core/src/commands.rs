@@ -974,6 +974,11 @@ pub trait WallApi {
         crate::fleet::FleetWork::default()
     }
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
+
+    /// Show the UI kit's gallery at `page` (`None`: hide it) (`wall.kit`).
+    fn set_kit_gallery(&mut self, _page: Option<String>) -> Result<Value, String> {
+        Err("this wall draws no UI kit".into())
+    }
     fn attach_agent(&mut self, target: &str) -> Result<AttachOutcome, String>;
 
     /// Show the new-agent form in the open menu, landing the agent at `place`; `dir` is the
@@ -3192,6 +3197,25 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.kit",
+        "[list|detail|modal|close]",
+        "Show the UI kit's gallery over the canvas (every primitive, with sample data), or close it",
+        |args, wall| {
+            let page = match args.first().map(String::as_str) {
+                None => Some("list".to_owned()),
+                Some("close" | "off") => None,
+                Some(p @ ("list" | "detail" | "modal")) => Some(p.to_owned()),
+                Some(other) => {
+                    return Err(format!("wall.kit shows list, detail or modal, or close; not '{other}'"));
+                }
+            };
+            let data = wall.set_kit_gallery(page)?;
+            Ok(CommandReply::ok("kit", Some(data)))
+        },
+    );
+
+    reg(
+        router,
         "wall.practice.edit",
         "<path> --base <blob> --why <text> [--proposal <id>] -- <content...>",
         "Save a practice store file: one commit on the store host with a CHANGELOG line (a person on the store host only)",
@@ -5000,8 +5024,8 @@ mod tests {
         // prune,untrack,track} + wall.agent.{approve,deny,resume,revive,cleanup}
         // + wall.task.{claim,update,done} + wall.decision.answer +
         // wall.friction.resolve + wall.practice.{edit,propose,answer} +
-        // wall.agent.{new,form} + call + help.
-        assert_eq!(cmds.len(), 109);
+        // wall.agent.{new,form} + wall.kit + call + help.
+        assert_eq!(cmds.len(), 110);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

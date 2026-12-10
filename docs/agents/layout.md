@@ -270,6 +270,15 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     GPU, egui, the engine, an async runtime or native's launch config. The egui bridge (`WallAgentsPanel`,
     whose panel state `App` owns) is `crates/wall-app`'s `agents_panel`;
     `options_from_launch_config` stays in `native/src/wall/agents/`.
+  - `crates/ui-kit` (2026-12-09) — the wall's UI described as plain data, so
+    any backend (egui now; Makepad or gpui later) can draw it: `Theme` (the
+    tokens, read from `[wall.theme]` in `config/defaults.toml`), the view
+    primitives (`ListView` → `Section` → `Row`, `Detail` and its `Block`s,
+    `ActivityBar`, `StatusBar`, `Toast`, `Modal`, together a `Shell`), and
+    `gallery()` (sample views, `wall.kit`). Every click is an `Intent`, a wall
+    verb line, so a backend only draws and reports. serde only: no backend, no
+    wall types. Its egui backend is `crates/wall-ui`'s `kit` (codicons from the
+    bundled Meslo Nerd Font; Noto Sans for UI text).
   - `crates/wall-ui` (2026-12-05) — the wall's egui layer, lifted out of
     `native/src/wall/` (old re-exports removed; turned on under native's
     `egui-ui` optional dependency): `ui` (`WallUi`, the on-demand egui host over

@@ -8,6 +8,7 @@ description = "The terminal wall's egui layer: the egui host (WallUi, the debug 
 agent-wire = { workspace = true }
 wall-render = { path = "../wall-render" }
 wall-core = { path = "../wall-core" }
+ui-kit = { path = "../ui-kit" }
 glyph-config = { path = "../glyph-config" }
 glyph-gpu = { path = "../glyph-gpu" }
 glyph-field = { path = "../glyph-field" }
@@ -19,6 +20,8 @@ wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
 log = "0.4"
+# Reads `[wall.theme]` (a TOML table in the settings) into the UI kit's Theme.
+toml = "1.1"
 image = "0.25"
 # Grapheme clusters, so an over-long token never breaks inside one (the version epaint uses).
 unicode-segmentation = "1.13"

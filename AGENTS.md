@@ -184,6 +184,9 @@ The full map, with each crate's history and contracts, is
     `term-session`, `termd-client`: no window, GPU, egui, engine, async runtime
     or `agent` subprocess. Its egui panel bridge is `wall-app`'s; the
     launch-config options stay in `native/src/wall/agents/`.
+  - `ui-kit`: the wall's UI as plain data (theme tokens from `[wall.theme]`;
+    list, detail, activity-bar, status-bar, toast and modal primitives whose
+    clicks are wall verbs), drawn by a backend (`wall-ui`'s `kit`). serde only.
   - `wall-ui`: the wall's egui layer (`ui`: `WallUi`, the `F1` HUD and the
     composite pass with `wall_ui_composite.wgsl`; `panels/`; `mount`). Built
     only under native's `egui-ui`. No shell (`app`, `window`, `script`, keys,

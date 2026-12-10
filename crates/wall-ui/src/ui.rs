@@ -1422,6 +1422,9 @@ pub(crate) fn wall_font_definitions() -> Option<egui::FontDefinitions> {
         ("wall_meslo", dir.join("MesloLGS-NF-Mono.ttf")),
         ("wall_dejavu", dir.join("DejaVuSans.ttf")),
         ("wall_dejavu_bold", dir.join("DejaVuSans-Bold.ttf")),
+        // The UI kit's sans (`crate::kit`): Noto Sans, regular and medium.
+        ("kit_sans", dir.join("NotoSans-Regular.ttf")),
+        ("kit_sans_medium", dir.join("NotoSans-Medium.ttf")),
     ];
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded = Vec::new();
@@ -1479,7 +1482,62 @@ pub(crate) fn wall_font_definitions() -> Option<egui::FontDefinitions> {
             .cloned(),
     );
     fonts.families.insert(bold_family(), bold);
+    // The UI kit: Noto Sans (medium for titles), then the proportional chain for what it
+    // lacks; its icons are VS Code's codicons in the Meslo Nerd Font.
+    for (family, first) in [
+        (kit_family(false), "kit_sans"),
+        (kit_family(true), "kit_sans_medium"),
+    ] {
+        let mut chain: Vec<String> = [first, "kit_sans"]
+            .into_iter()
+            .filter(|n| loaded.iter().any(|l| l == n))
+            .map(str::to_owned)
+            .collect();
+        chain.dedup();
+        chain.extend(
+            fonts.families[&egui::FontFamily::Proportional]
+                .iter()
+                .cloned(),
+        );
+        fonts.families.insert(family, chain);
+    }
+    let mut icons: Vec<String> = ["wall_meslo"]
+        .into_iter()
+        .filter(|n| loaded.iter().any(|l| l == n))
+        .map(str::to_owned)
+        .collect();
+    icons.extend(
+        fonts.families[&egui::FontFamily::Proportional]
+            .iter()
+            .cloned(),
+    );
+    fonts.families.insert(kit_icon_family(), icons);
     Some(fonts)
+}
+
+/// The UI kit's sans family, medium weight or regular ([`wall_font_definitions`]).
+/// egui's own proportional family when the wall's fonts didn't load (the named ones then
+/// don't exist).
+pub(crate) fn kit_family(medium: bool) -> egui::FontFamily {
+    if wall_fonts_missing() {
+        return egui::FontFamily::Proportional;
+    }
+    egui::FontFamily::Name(
+        if medium {
+            "kit_sans_medium"
+        } else {
+            "kit_sans"
+        }
+        .into(),
+    )
+}
+
+/// The family the UI kit draws its icons in (codicons, [`wall_font_definitions`]).
+pub(crate) fn kit_icon_family() -> egui::FontFamily {
+    if wall_fonts_missing() {
+        return egui::FontFamily::Proportional;
+    }
+    egui::FontFamily::Name("kit_icons".into())
 }
 
 /// The family `WrapText::bold` asks for (registered by [`wall_font_definitions`]).

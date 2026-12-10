@@ -1001,6 +1001,8 @@ struct WallCore {
     refused_agent_form: Option<crate::new_agent::AgentForm>,
     /// The folder last used for a new agent, per host.
     agent_last_dirs: std::collections::BTreeMap<String, String>,
+    /// The UI kit's gallery page while it shows (`wall.kit`).
+    kit_gallery: Option<String>,
     close_hold: Option<CloseHold>,
     palette_open: bool,
     field_focus: FieldFocus,
@@ -1882,6 +1884,7 @@ impl WallCore {
             expected_agents: Vec::new(),
             refused_agent_form: None,
             agent_last_dirs: std::collections::BTreeMap::new(),
+            kit_gallery: None,
             close_hold: None,
             palette_open: false,
             field_focus: FieldFocus::None,
@@ -6790,6 +6793,12 @@ impl WallApi for WallCore {
         self.model.store().attached_to(target)
     }
 
+    fn set_kit_gallery(&mut self, page: Option<String>) -> Result<Value, String> {
+        self.kit_gallery.clone_from(&page);
+        self.model.notify_changed();
+        Ok(json!({ "page": page }))
+    }
+
     fn attach_agent(&mut self, target: &str) -> Result<AttachOutcome, String> {
         // Terminal-first: `wall.attach <host>/<ns>/<terminal>` attaches any remote shell directly.
         if crate::conn::is_remote_terminal_id(target) {
@@ -10547,6 +10556,11 @@ impl Wall {
         }
         let now = ctx.now_ms;
         ctx.model.notify(format!("new agent {name}: {error}"), now);
+    }
+
+    /// The UI kit's gallery page while it shows (`wall.kit`).
+    pub fn kit_gallery(&self) -> Option<&str> {
+        self.router.context.kit_gallery.as_deref()
     }
 
     pub fn notice(&self) -> Option<&str> {

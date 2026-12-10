@@ -58,6 +58,9 @@ pub struct Panels {
     pub status: status::StatusState,
     pub context_menu: context_menu::ContextMenuState,
     pub help: help::HelpPanelState,
+    /// The UI kit's theme (read once from the settings) and its egui state.
+    kit_theme: Option<ui_kit::Theme>,
+    pub kit: crate::kit::KitState,
     wall_dragging: bool,
     was_palette_open: bool,
     pending_palette_open: Option<bool>,
@@ -749,6 +752,14 @@ impl Panels {
             self.palette.open && ctx.memory(|m| m.has_focus(egui::Id::new(PALETTE_INPUT_ID)));
         self.settings_search_had_focus =
             settings_open && ctx.memory(|m| m.has_focus(egui::Id::new(SETTINGS_SEARCH_ID)));
+
+        // The UI kit's gallery (`wall.kit`): every primitive over the canvas, to look at.
+        if let Some(page) = wall.kit_gallery() {
+            let theme = self
+                .kit_theme
+                .get_or_insert_with(crate::kit::configured_theme);
+            crate::kit::show(ctx, theme, &ui_kit::gallery(page), &mut self.kit, &mut out);
+        }
 
         out
     }

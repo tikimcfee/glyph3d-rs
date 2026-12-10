@@ -518,6 +518,10 @@ pub struct WallSettings {
     /// validated against `wall_core::live_config::parse_config_knob` and live-applied).
     #[serde(default)]
     pub knobs: toml::Table,
+    /// The UI kit's tokens (`[wall.theme]`, live): colours, spacing, radii, type and shell
+    /// sizes, read into `ui_kit::Theme` by the wall's UI.
+    #[serde(default)]
+    pub theme: toml::Table,
     /// Canvas background clear colour (sRGB 0..1 RGBA; live).
     pub clear_color: [f32; 4],
     /// Default terminal panel background opacity (0..1).
