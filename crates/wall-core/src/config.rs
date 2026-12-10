@@ -342,6 +342,9 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "gridMinorColor",
     "gridMajorColor",
     "snap",
+    "autoArrange",
+    "arrangeBy",
+    "arrangeGap",
     "menuHint",
     "uiShell",
     "menuSizes",
@@ -456,6 +459,14 @@ pub struct WallConfig {
     pub background: String,
     /// Frame scheduling mode (`demand` vs `always`).
     pub render_loop: RenderLoop,
+    /// Arrange the wall again whenever what is on it changes (`wall.arrange auto`,
+    /// 2026-12-10): a terminal or group comes, goes or changes size.
+    pub auto_arrange: bool,
+    /// What `wall.arrange` gathers into sections ([`crate::arrange::ArrangeBy`]).
+    pub arrange_by: crate::arrange::ArrangeBy,
+    /// World gap `wall.arrange` keeps between two groups or terminals (four of it
+    /// between sections).
+    pub arrange_gap: f64,
     /// Whether the drafting-paper grid is drawn on the canvas.
     pub grid_show: bool,
     /// World spacing between minor grid lines (also the base snap step).
@@ -546,6 +557,9 @@ impl Default for WallConfig {
             notice_ms: 5000.0,
             background: "#07080b".to_string(),
             render_loop: RenderLoop::Demand,
+            auto_arrange: false,
+            arrange_by: crate::arrange::ArrangeBy::Host,
+            arrange_gap: 12.0,
             grid_show: true,
             grid_minor: 4.0,
             grid_major_every: 5.0,
@@ -651,6 +665,9 @@ impl WallConfig {
             "gridMinorColor" => KnobValue::Text(self.grid_minor_color.clone()),
             "gridMajorColor" => KnobValue::Text(self.grid_major_color.clone()),
             "snap" => KnobValue::Bool(self.snap),
+            "autoArrange" => KnobValue::Bool(self.auto_arrange),
+            "arrangeBy" => KnobValue::Text(self.arrange_by.as_str().to_string()),
+            "arrangeGap" => KnobValue::Number(self.arrange_gap),
             "menuHint" => KnobValue::Bool(self.menu_hint),
             "uiShell" => KnobValue::Bool(self.ui_shell),
             "menuSizes" => KnobValue::Text(self.menu_sizes.clone()),
@@ -781,6 +798,12 @@ impl WallConfig {
             "gridMinorColor" => self.grid_minor_color = text(checked).to_string(),
             "gridMajorColor" => self.grid_major_color = text(checked).to_string(),
             "snap" => self.snap = flag(checked),
+            "autoArrange" => self.auto_arrange = flag(checked),
+            "arrangeBy" => {
+                self.arrange_by = crate::arrange::ArrangeBy::parse(text(checked))
+                    .expect("checked arrangeBy option")
+            }
+            "arrangeGap" => self.arrange_gap = num(checked),
             "menuHint" => self.menu_hint = flag(checked),
             "uiShell" => self.ui_shell = flag(checked),
             "menuSizes" => self.menu_sizes = text(checked).to_string(),
@@ -845,8 +868,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 64);
-        assert_eq!(KNOBS.len(), 64);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 67);
+        assert_eq!(KNOBS.len(), 67);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

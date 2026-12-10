@@ -399,6 +399,18 @@ fn build_actions(
             effect: run_cmd(["wall.fit"], true),
         },
         RawAction {
+            id: "arrange".to_string(),
+            label: "arrange the wall".to_string(),
+            detail: "by host, names in order".to_string(),
+            effect: run_cmd(["wall.arrange"], true),
+        },
+        RawAction {
+            id: "arrange-auto".to_string(),
+            label: "arrange by itself: on or off".to_string(),
+            detail: "as terminals come, go or resize".to_string(),
+            effect: run_cmd(["wall.arrange", "auto", "toggle"], true),
+        },
+        RawAction {
             id: "tie-wires".to_string(),
             label: "tie wires with a clip…".to_string(),
             detail: "⌥⇧-drag".to_string(),

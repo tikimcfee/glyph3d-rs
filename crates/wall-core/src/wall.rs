@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use term_cells::{Modes, Screen};
 
 use crate::agent_view::{self, AgentViewDims};
+use crate::arrange::{self, ArrangeBy};
 use crate::bus::{
     agent_screen_id, attach_argv, bus_attachable, bus_hosts, find_bus_agent,
     find_departed_bus_agent, is_bus_target, local_bus_name, AgentsSnapshot,
@@ -877,6 +878,11 @@ const TEAM_WANT_MARGIN: f64 = 0.5;
 
 // ── WallCore: everything inside CommandRouter<WallCore> ──────────────────────
 
+/// One arranged unit as [`WallCore::keep_arranged`] compares it: its id, section, key,
+/// and its size in whole world units at [`WallCore::arrange_zoom`] (so a zoom alone
+/// arranges nothing).
+type ArrangeKey = (String, (u8, String), String, i64, i64);
+
 struct WallCore {
     model: WallModel,
     groups: Groups,
@@ -1026,6 +1032,13 @@ struct WallCore {
     person_input: bool,
     /// The layout last handed to `history`, so an unchanged one costs a comparison.
     history_last: Option<LayoutProjection>,
+    /// What the wall held when it was last arranged ([`WallCore::keep_arranged`]): with
+    /// `autoArrange` on, a change to it arranges the wall again.
+    arranged: Option<Vec<ArrangeKey>>,
+    /// How far from the left edge the window's UI (the kit's rail and side panel) covers
+    /// the canvas, in px, as the UI last drew it ([`Wall::set_ui_covers_left`]): framing
+    /// keeps clear of it as it does of docked panels.
+    ui_covers_left: f64,
     /// Each terminal's durable size: what it appeared at or termd answered to
     /// the wall's own ask, never another viewer's take (`crate::history`).
     durable_sizes: HashMap<String, (u32, u32)>,
@@ -1897,6 +1910,8 @@ impl WallCore {
             history_group: None,
             person_input: false,
             history_last: None,
+            arranged: None,
+            ui_covers_left: 0.0,
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
         }
@@ -2650,7 +2665,9 @@ impl WallCore {
     }
 
     fn dock_edges(&self) -> crate::dock::EdgeWidths {
-        dock_layout(&dock_state_from_store(self.model.store())).edges
+        let mut edges = dock_layout(&dock_state_from_store(self.model.store())).edges;
+        edges.left = edges.left.max(self.ui_covers_left);
+        edges
     }
 
     /// Compute the [`CameraPose`] that fits `rect` inside the viewport area left
@@ -2767,6 +2784,246 @@ impl WallCore {
         self.model.camera_mut().ease_to(target);
         self.model.notify_changed();
         Ok(true)
+    }
+
+    // ── arranging (`wall.arrange`, [`crate::arrange`]) ──────────────────────────
+
+    /// What `wall.arrange` places: each top-level group with a shown member and each
+    /// shown terminal in no group, with its outer box (frame and header, or window,
+    /// title bar and Agent View) at `zoom`.
+    fn arrange_units(&self, by: ArrangeBy, zoom: f64) -> Vec<(arrange::Unit, Rect, bool)> {
+        let view = self.read_groups_view();
+        let mut units = Vec::new();
+        for gid in self.groups.ids() {
+            if self.groups.group(&gid).is_none_or(|g| g.parent.is_some()) {
+                continue;
+            }
+            let Ok(Some(rect)) = self.groups.box_rect(&view, &gid, zoom, None) else {
+                continue;
+            };
+            let Some(first) = self.first_shown_member(&gid) else {
+                continue;
+            };
+            let name = self
+                .groups
+                .name_of(&gid, &|id| self.model.shown_name(id))
+                .unwrap_or_else(|_| gid.clone());
+            units.push((
+                arrange::Unit {
+                    id: gid.clone(),
+                    section: by.section_of(&first),
+                    key: name.to_lowercase(),
+                    w: rect.width(),
+                    h: rect.height(),
+                },
+                rect,
+                true,
+            ));
+        }
+        for id in self.model.shown_order() {
+            if self.groups.group_of(&id).is_some() {
+                continue;
+            }
+            let Some(rect) = self.footprint_rect(&id, zoom) else {
+                continue;
+            };
+            units.push((
+                arrange::Unit {
+                    section: by.section_of(&id),
+                    key: self.model.name_of(&id).to_lowercase(),
+                    w: rect.width(),
+                    h: rect.height(),
+                    id,
+                },
+                rect,
+                false,
+            ));
+        }
+        units
+    }
+
+    /// The first shown terminal of group `gid` in pane order, or of the first of its
+    /// nested groups that has one: a team's lead.
+    fn first_shown_member(&self, gid: &str) -> Option<String> {
+        if let Some(first) = self.group_pane_order(gid).into_iter().next() {
+            return Some(first);
+        }
+        self.groups
+            .children(gid)
+            .iter()
+            .find_map(|child| self.first_shown_member(child))
+    }
+
+    /// The zoom arranging measures title bars and headers at, whatever the camera's: the
+    /// one that frames a terminal for reading (a row [`FRAME_MAX_LINE_PX`] tall), so an
+    /// arrangement does not hang on how far out the camera was when it was made.
+    fn arrange_zoom(&self) -> f64 {
+        let line = self.model.geometry().stride.y;
+        if line > 0.0 {
+            FRAME_MAX_LINE_PX / line
+        } else {
+            1.0
+        }
+    }
+
+    /// What the wall holds, as arranging sees it ([`ArrangeKey`]).
+    fn arrange_keys(&self) -> Vec<ArrangeKey> {
+        let by = self.model.config().arrange_by;
+        let mut keys: Vec<ArrangeKey> = self
+            .arrange_units(by, self.arrange_zoom())
+            .into_iter()
+            .map(|(u, _, _)| {
+                (
+                    u.id,
+                    u.section,
+                    u.key,
+                    u.w.round() as i64,
+                    u.h.round() as i64,
+                )
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Arrange the wall ([`crate::arrange`]): every unit to its place, starting where
+    /// the top-left of what is there now is. With `fit`, the camera then eases to show
+    /// it all; without, it moves with the focused terminal's unit, so what a person
+    /// reads stays where it was on screen. Returns how many units moved.
+    fn arrange_wall(&mut self, fit: bool) -> usize {
+        if self.fullscreen.active() {
+            self.with_fullscreen(|fs, host| fs.exit(host));
+        }
+        let cfg = self.model.config();
+        let (by, gap) = (cfg.arrange_by, cfg.arrange_gap);
+        let units = self.arrange_units(by, self.arrange_zoom());
+        let rects: Vec<Rect> = units.iter().map(|(_, r, _)| *r).collect();
+        let Some(all) = union_rect(&rects) else {
+            self.arranged = Some(Vec::new());
+            return 0;
+        };
+        // The window's shape, not what panels leave of it: opening or closing a panel
+        // must not re-flow the wall.
+        let (vw, vh) = self.model.camera().view();
+        let spacing = arrange::Spacing {
+            gap,
+            section_gap: gap * 4.0,
+            aspect: vw.max(1.0) / vh.max(1.0),
+        };
+        let plain: Vec<arrange::Unit> = units.iter().map(|(u, _, _)| u.clone()).collect();
+        let placed = arrange::arrange(&plain, Point::new(all.min_x, all.max_y), spacing);
+        let focused_unit = self.model.focused_id().map(|id| {
+            let mut unit = self.groups.group_of(id);
+            while let Some(parent) = unit
+                .as_deref()
+                .and_then(|g| self.groups.group(g))
+                .and_then(|g| g.parent.clone())
+            {
+                unit = Some(parent);
+            }
+            unit.unwrap_or_else(|| id.to_owned())
+        });
+        let mut moved = 0;
+        let mut focused_shift = None;
+        for spot in placed {
+            let Some((_, rect, is_group)) = units.iter().find(|(u, _, _)| u.id == spot.id) else {
+                continue;
+            };
+            let (dx, dy) = (spot.top_left.x - rect.min_x, spot.top_left.y - rect.max_y);
+            if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+                continue;
+            }
+            if *is_group {
+                if WallApi::group_move(self, &spot.id, dx, dy).is_err() {
+                    continue;
+                }
+            } else if let Some(pos) = self
+                .model
+                .terminal(&spot.id)
+                .map(|t| Point::new(t.position.x + dx, t.position.y + dy))
+            {
+                self.model.set_terminal_position(&spot.id, pos);
+                self.model.remember_position(&spot.id);
+            }
+            if focused_unit.as_deref() == Some(spot.id.as_str()) {
+                focused_shift = Some((dx, dy));
+            }
+            moved += 1;
+        }
+        self.arranged = Some(self.arrange_keys());
+        if fit {
+            self.fit_all();
+        } else if let Some((dx, dy)) = focused_shift {
+            let z = self.model.camera().zoom();
+            self.model.camera_mut().pan_by(-dx * z, dy * z);
+        }
+        self.model.notify_changed();
+        moved
+    }
+
+    /// With `autoArrange` on, arrange the wall again when what it holds changed since
+    /// it was last arranged: a unit came, went, was renamed or changed size. A move
+    /// alone changes nothing here, so a terminal a person drags stays put until then.
+    fn keep_arranged(&mut self) {
+        if !self.model.config().auto_arrange || self.fullscreen.active() {
+            return;
+        }
+        if self.arranged.as_ref() == Some(&self.arrange_keys()) {
+            return;
+        }
+        self.arrange_wall(false);
+    }
+
+    /// The units in the order a person counts them (`⌘1`…`⌘9`, `wall.go`): reading order
+    /// of their boxes, top row first, left to right.
+    fn units_in_reading_order(&self) -> Vec<(String, bool)> {
+        let zoom = self.model.camera().zoom();
+        let units = self.arrange_units(ArrangeBy::Name, zoom);
+        let items: Vec<ReadingItem> = units
+            .iter()
+            .map(|(u, r, _)| ReadingItem::new(u.id.clone(), *r))
+            .collect();
+        reading_order(&items)
+            .into_iter()
+            .filter_map(|id| {
+                units
+                    .iter()
+                    .find(|(u, _, _)| u.id == id)
+                    .map(|(u, _, g)| (u.id.clone(), *g))
+            })
+            .collect()
+    }
+
+    /// Go to the `n`th unit (from 1) in reading order: focus its terminal (the one
+    /// focused already when it is in that unit, else its first) and frame it.
+    fn go_to_unit(&mut self, n: usize) -> Result<String, String> {
+        let units = self.units_in_reading_order();
+        let Some((id, is_group)) = n.checked_sub(1).and_then(|i| units.get(i)).cloned() else {
+            return Err(format!("no unit {n}: the wall has {}", units.len()));
+        };
+        if !is_group {
+            self.focus(Some(&id), true);
+            return Ok(id);
+        }
+        let focused = self.model.focused_id().map(str::to_owned);
+        let inside = |t: &str| {
+            let mut g = self.groups.group_of(t);
+            while let Some(gid) = g {
+                if gid == id {
+                    return true;
+                }
+                g = self.groups.group(&gid).and_then(|grp| grp.parent.clone());
+            }
+            false
+        };
+        let target = focused
+            .filter(|f| inside(f))
+            .or_else(|| self.first_shown_member(&id));
+        if let Some(t) = &target {
+            self.focus(Some(t), false);
+        }
+        self.frame_group(&id)?;
+        Ok(id)
     }
 
     fn hide_terminal(&mut self, id: &str) -> bool {
@@ -6063,6 +6320,17 @@ impl WallApi for WallCore {
         Ok(())
     }
 
+    fn arrange(&mut self, by: Option<ArrangeBy>) -> Result<usize, String> {
+        if let Some(by) = by {
+            self.config_set("arrangeBy", json!(by.as_str()))?;
+        }
+        Ok(self.arrange_wall(true))
+    }
+
+    fn go_to_unit(&mut self, n: usize) -> Result<String, String> {
+        WallCore::go_to_unit(self, n)
+    }
+
     fn group_move(&mut self, gid: &str, dx: f64, dy: f64) -> Result<(), String> {
         let riding = self.clips_riding(gid);
         self.with_groups(|g, host| g.move_group(host, gid, dx, dy))
@@ -8222,6 +8490,7 @@ impl WallCore {
     /// `source`'s maker; a change no one made (termd answering, a terminal
     /// coming or going, an undo settling) is kept, never undone on its own.
     fn record_layout(&mut self, what: &str, source: Source<'_>) {
+        self.keep_arranged();
         if self.history.is_none() {
             return;
         }
@@ -8753,6 +9022,13 @@ impl Wall {
     }
 
     // ── Viewport & clock ─────────────────────────────────────────────────────
+
+    /// How far from the left edge the window's UI covers the canvas, in px (the kit's
+    /// rail and open side panel), as it drew it last: framing (`wall.fit`, `wall.go`,
+    /// a focus that frames) centres what it shows in the canvas beside it.
+    pub fn set_ui_covers_left(&mut self, px: f64) {
+        self.router.context.ui_covers_left = if px.is_finite() { px.max(0.0) } else { 0.0 };
+    }
 
     /// Update the logical viewport size in px and display scale factor.
     pub fn set_viewport(&mut self, width: f64, height: f64, scale_factor: f64) {

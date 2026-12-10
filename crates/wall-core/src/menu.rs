@@ -1218,6 +1218,7 @@ fn canvas_items(world: Point, state: &MenuState) -> Vec<MenuItem> {
     }
     if any_shown {
         items.push(action("fit", "fit all", verb(["wall.fit"]), None));
+        items.push(action("arrange", "arrange", verb(["wall.arrange"]), None));
         items.push(action(
             "select-all",
             "select all",
@@ -2461,6 +2462,7 @@ mod tests {
             vec![
                 "spawn",
                 "fit",
+                "arrange",
                 "select-all",
                 "tie-wires",
                 "snap",

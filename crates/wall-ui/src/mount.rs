@@ -61,6 +61,9 @@ pub struct Panels {
     /// The UI kit's theme (read once from the settings) and its egui state.
     kit_theme: Option<ui_kit::Theme>,
     pub kit: crate::kit::KitState,
+    /// How far from the left the kit's shell covered the canvas on the last pass, in
+    /// points; handed to the wall after it ([`Self::sync_after_pass`]).
+    kit_covers_left: f64,
     wall_dragging: bool,
     was_palette_open: bool,
     pending_palette_open: Option<bool>,
@@ -764,11 +767,13 @@ impl Panels {
         self.settings_search_had_focus =
             settings_open && ctx.memory(|m| m.has_focus(egui::Id::new(SETTINGS_SEARCH_ID)));
 
+        self.kit_covers_left = 0.0;
         if let Some(shell) = &shell {
             let theme = self
                 .kit_theme
                 .get_or_insert_with(crate::kit::configured_theme);
-            crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out);
+            self.kit_covers_left =
+                f64::from(crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out));
         }
 
         // The UI kit's gallery (`wall.kit`): every primitive over the canvas, to look at.
@@ -787,6 +792,7 @@ impl Panels {
     /// mutated and effects should be applied.
     pub fn sync_after_pass(&mut self, wall: &mut Wall, egui_wants_keyboard: bool) -> bool {
         let mut mutated = false;
+        wall.set_ui_covers_left(self.kit_covers_left);
         if let Some(next) = self.pending_palette_open.take() {
             if wall.palette_open() != next {
                 wall.set_palette_open(next);

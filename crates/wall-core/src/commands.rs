@@ -769,6 +769,17 @@ pub trait WallApi {
     fn focus_and_frame(&mut self, id: &str) -> Result<(), String>;
     fn spawn(&mut self, at: Option<Point>) -> Result<String, String>;
     fn fit_all(&mut self) -> Result<(), String>;
+    /// Arrange every group and loose terminal ([`crate::arrange`]), by `by` (kept as
+    /// the `arrangeBy` knob) or the knob's; the camera then shows it all. Returns how
+    /// many moved.
+    fn arrange(&mut self, _by: Option<crate::arrange::ArrangeBy>) -> Result<usize, String> {
+        Err("this wall does not arrange".into())
+    }
+    /// Focus and frame the `n`th group or loose terminal (from 1) in reading order;
+    /// returns its id.
+    fn go_to_unit(&mut self, _n: usize) -> Result<String, String> {
+        Err("this wall does not count its groups".into())
+    }
     fn close_terminal(&mut self, id: &str) -> Result<CommandReply, String>;
     fn rename_terminal(&mut self, id: &str, name: &str) -> Result<(), String>;
     fn terminal_name(&self, id: &str) -> String;
@@ -1678,6 +1689,73 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             wall.fit_all()?;
             let n = wall.shown_order().len();
             Ok(CommandReply::ok(format!("fitting {n} terminal(s)"), None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.arrange",
+        "[host|name] | auto [on|off|toggle]",
+        "Put every group and loose terminal in its place: by host (this host's agents, each other host's, then shells, each a row of its own) or by name, names in order, the whole the shape of the view; auto keeps it arranged as terminals come, go or resize",
+        |args, wall| {
+            let first = args.first().map(String::as_str);
+            if first == Some("auto") {
+                let now = wall
+                    .config_get("autoArrange")?
+                    .as_bool()
+                    .unwrap_or(false);
+                let on = match args.get(1).map(String::as_str) {
+                    None => {
+                        return Ok(CommandReply::ok(
+                            format!("auto-arrange is {}", if now { "on" } else { "off" }),
+                            Some(json!({ "auto": now })),
+                        ))
+                    }
+                    Some("on") => true,
+                    Some("off") => false,
+                    Some("toggle") => !now,
+                    Some(other) => {
+                        return Err(format!("wall.arrange auto: expected on, off or toggle, got '{other}'"))
+                    }
+                };
+                wall.config_set("autoArrange", json!(on))?;
+                let moved = if on { wall.arrange(None)? } else { 0 };
+                return Ok(CommandReply::ok(
+                    if on {
+                        format!("auto-arrange on: {moved} moved")
+                    } else {
+                        "auto-arrange off".to_owned()
+                    },
+                    Some(json!({ "auto": on, "moved": moved })),
+                ));
+            }
+            let by = match first {
+                None => None,
+                Some(word) => Some(crate::arrange::ArrangeBy::parse(word).ok_or_else(|| {
+                    format!("wall.arrange: expected host, name or auto, got '{word}'")
+                })?),
+            };
+            let moved = wall.arrange(by)?;
+            Ok(CommandReply::ok(
+                format!("arranged: {moved} moved"),
+                Some(json!({ "moved": moved })),
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.go",
+        "<n>",
+        "Focus and frame the nth group or loose terminal, counting in reading order (top row first, left to right): what ⌘1…⌘9 do",
+        |args, wall| {
+            let n: usize = args
+                .first()
+                .and_then(|a| a.parse().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| "wall.go: expected a number from 1".to_owned())?;
+            let id = wall.go_to_unit(n)?;
+            Ok(CommandReply::ok(format!("went to {id}"), Some(json!({ "id": id, "n": n }))))
         },
     );
 
@@ -5374,8 +5452,8 @@ mod tests {
         // wall.agent.{new,form} + wall.kit
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
-        // .practice.propose} + call + help.
-        assert_eq!(cmds.len(), 129);
+        // .practice.propose} + wall.arrange + wall.go + call + help.
+        assert_eq!(cmds.len(), 131);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

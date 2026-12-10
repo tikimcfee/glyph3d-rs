@@ -226,6 +226,7 @@ impl KnobDef {
 }
 
 pub(crate) const RENDER_LOOP_OPTIONS: &[&str] = &["demand", "always"];
+pub(crate) const ARRANGE_BY_OPTIONS: &[&str] = &["host", "name"];
 pub(crate) const AGENT_SIDE_OPTIONS: &[&str] = &["right", "left", "top", "bottom"];
 pub(crate) const GROUP_LAYOUT_OPTIONS: &[&str] = &["tile", "freeform", "split"];
 pub(crate) const OPTION_AS_ALT_OPTIONS: &[&str] = &["auto", "true", "false"];
@@ -623,6 +624,43 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
             summary: "Redraw only when something changes, or on every frame.",
             kind: KnobKind::Enum { options: RENDER_LOOP_OPTIONS },
             description: "demand draws the canvas only when something changed (input, output, a move) and idles the GPU otherwise; always draws every display frame — a check when something looks stale.",
+        },
+    ),
+    (
+        "autoArrange",
+        KnobDef {
+            section: "canvas",
+            label: "Arrange by itself",
+            summary: "Arrange the wall again whenever a terminal or group comes, goes or resizes.",
+            kind: KnobKind::Bool,
+            description: "Keep the wall arranged (wall.arrange): when a terminal or group comes, goes, is renamed or changes size, every group and loose terminal goes back to its place, and the camera moves with the focused terminal so what you read stays put. A terminal you drag stays where you left it until the next change. wall.arrange auto on|off.",
+        },
+    ),
+    (
+        "arrangeBy",
+        KnobDef {
+            section: "canvas",
+            label: "Arrange by",
+            summary: "Arranging gathers rows by host (agents, then shells), or one list by name.",
+            kind: KnobKind::Enum { options: ARRANGE_BY_OPTIONS },
+            description: "host: this host's agents first, then each other host's, then plain shells, each starting its own row, names in order inside; name: one list, names in order.",
+        },
+    ),
+    (
+        "arrangeGap",
+        KnobDef {
+            section: "canvas",
+            label: "Arrange gap",
+            summary: "The room arranging leaves between groups and terminals.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: Some(200.0),
+                step: Some(1.0),
+                whole: false,
+                unit: None,
+            },
+            description: "World units between two groups or loose terminals wall.arrange places side by side or one above the other; sections are four gaps apart.",
         },
     ),
     (
@@ -1976,6 +2014,7 @@ mod tests {
         // The groups section, and agent teams and edge bundling, whose
         // descriptions say group.
         let mut expected_groups = expected_groups;
+        expected_groups.insert(0, "arrangeGap");
         expected_groups.push("agentTeams");
         expected_groups.push("edgeBundling");
         assert_eq!(keys("GROUPS"), expected_groups);
@@ -2079,6 +2118,9 @@ mod tests {
                     "gridMinorColor",
                     "gridMajorColor",
                     "renderLoop",
+                    "autoArrange",
+                    "arrangeBy",
+                    "arrangeGap",
                 ],
             ),
             (
@@ -2148,7 +2190,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 64);
+        assert_eq!(all.len(), 67);
     }
 
     #[test]
@@ -2176,14 +2218,14 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 61);
+        assert_eq!(v.matched, 64);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
             vec![
                 ("terminals", 8),
                 ("text", 9),
-                ("canvas", 9),
+                ("canvas", 12),
                 ("groups", 8),
                 ("fullscreen", 3),
                 ("selection", 6),

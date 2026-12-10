@@ -13275,3 +13275,170 @@ fn the_form_keeps_a_shells_folder_drops_a_shells_message_and_is_the_persons_alon
         .as_deref()
         .is_some_and(|e| e.contains("went down")));
 }
+
+/// Every shown terminal's window rect, by id.
+fn window_rects(h: &Harness) -> Vec<(String, Rect)> {
+    h.wall
+        .snapshot()
+        .terminals
+        .iter()
+        .filter(|t| !t.hidden)
+        .filter_map(|t| h.wall.window_rect(&t.id).map(|r| (t.id.clone(), r)))
+        .collect()
+}
+
+/// `wall.arrange` (2026-12-10): every group and loose terminal goes to its place, in
+/// name order, none overlapping; arranging again moves nothing; `wall.go n` counts
+/// them in reading order; and with auto on a new terminal is arranged in as it comes.
+#[test]
+fn arrange_puts_each_unit_in_its_place_and_again_moves_nothing() {
+    let mut h = Harness::new();
+    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
+    h.run_ok(&format!("wall.group {} {}", ids[0], ids[1]));
+    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
+    // Scatter: the group far down and right, the last terminal far up and left.
+    h.run_ok(&format!("wall.group.move {gid} 400 -300"));
+    let t5 = h.wall.terminal(&ids[4]).expect("t5").position;
+    h.run_ok("wall.fit");
+    h.settle();
+    let bar = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == ids[4])
+        .expect("t5 bar")
+        .rect;
+    h.drag_world(
+        rect_center(bar),
+        Point::new(rect_center(bar).x - 250.0, rect_center(bar).y + 180.0),
+        MODS_NONE,
+    );
+    assert_ne!(
+        h.wall.terminal(&ids[4]).expect("t5").position,
+        t5,
+        "the drag moved it"
+    );
+
+    h.run_ok("wall.arrange name");
+    h.settle();
+    assert_eq!(h.wall.config().arrange_by.as_str(), "name");
+    let arranged = window_rects(&h);
+    // The group's two members are one unit; the other three stand alone. No window of
+    // one unit comes near a window of another.
+    let unit_of = |id: &str| {
+        h.wall
+            .groups()
+            .group_of(id)
+            .unwrap_or_else(|| id.to_owned())
+    };
+    for (i, (a, ra)) in arranged.iter().enumerate() {
+        for (b, rb) in &arranged[i + 1..] {
+            if unit_of(a) != unit_of(b) {
+                assert!(!rects_overlap(*ra, *rb), "{a} {ra:?} overlaps {b} {rb:?}");
+            }
+        }
+    }
+    // Name order is reading order (rows top to bottom, left to right): the group
+    // ("t1 +1") first, then t3, t4, t5.
+    let rect_of =
+        |rects: &[(String, Rect)], id: &str| rects.iter().find(|(t, _)| t == id).expect("rect").1;
+    let reads_before = |a: Rect, b: Rect| {
+        a.max_y > b.max_y + 1e-6 || ((a.max_y - b.max_y).abs() < 1e-6 && a.min_x < b.min_x)
+    };
+    for pair in [&ids[0], &ids[2], &ids[3], &ids[4]].windows(2) {
+        assert!(
+            reads_before(rect_of(&arranged, pair[0]), rect_of(&arranged, pair[1])),
+            "{} reads before {}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Arranging an arranged wall moves nothing.
+    let positions = |h: &Harness| -> Vec<Point> {
+        ids.iter()
+            .map(|id| h.wall.terminal(id).expect("terminal").position)
+            .collect()
+    };
+    let once = positions(&h);
+    h.run_ok("wall.arrange");
+    assert_eq!(positions(&h), once);
+    // A move with auto off stays, and nothing re-arranges by itself.
+    h.run_ok(&format!("wall.group.move {gid} 0 -500"));
+    assert_ne!(positions(&h), once);
+    h.run_ok("wall.arrange");
+
+    // ⌘2 goes to the second unit in reading order: t3, focused.
+    let reply = h.wall.run("wall.go 2");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(h.wall.focused_id(), Some(ids[2].as_str()));
+    let reply = h.wall.run("wall.go 1");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(
+        h.wall
+            .groups()
+            .group_of(h.wall.focused_id().expect("focus")),
+        Some(gid.clone()),
+        "unit 1 is the group: one of its members is focused"
+    );
+    assert!(h.wall.run("wall.go 9").is_err(), "four units, no ninth");
+    assert!(h.wall.run("wall.go 0").is_err());
+
+    // Auto: a new terminal lands in its place, apart from the rest, with nothing else moving
+    // unless it has to.
+    h.run_ok("wall.arrange auto on");
+    assert!(h.wall.config().auto_arrange);
+    let t6 = h.spawn();
+    let after = window_rects(&h);
+    let r6 = after.iter().find(|(t, _)| *t == t6).expect("t6").1;
+    for (id, r) in &after {
+        if *id != t6 {
+            assert!(!rects_overlap(r6, *r), "the new terminal overlaps {id}");
+        }
+    }
+    assert!(
+        reads_before(rect_of(&after, &ids[4]), r6),
+        "t6 comes after t5 in name order"
+    );
+    // With auto on, a drag that changes nothing arranged stays; the next change puts it back.
+    h.run_ok(&format!("wall.group.move {gid} 0 -500"));
+    let moved = positions(&h);
+    h.run_ok("wall.arrange auto off");
+    assert_eq!(positions(&h), moved, "turning auto off moves nothing");
+}
+
+/// The kit's rail and side panel cover the canvas's left edge: fitting (and every
+/// framing) centres what it shows in the canvas beside them, not behind them.
+#[test]
+fn fit_keeps_clear_of_what_the_ui_covers_on_the_left() {
+    let mut h = Harness::new();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    let (vw, _) = h.wall.camera().view();
+    let covers = (vw * 0.4).round();
+    h.wall.set_ui_covers_left(covers);
+    h.run_ok("wall.fit");
+    h.settle();
+    for id in &ids {
+        let r = h.wall.window_rect(id).expect("rect");
+        let left = h.screen_pt(Point::new(r.min_x, r.max_y)).x;
+        assert!(
+            left >= covers - 1e-6,
+            "{id} starts at {left} px, under the {covers} px panel"
+        );
+    }
+    // Nothing covering: the same fit uses the whole width again.
+    h.wall.set_ui_covers_left(0.0);
+    h.run_ok("wall.fit");
+    h.settle();
+    let lefts: Vec<f64> = ids
+        .iter()
+        .map(|id| {
+            let r = h.wall.window_rect(id).expect("rect");
+            h.screen_pt(Point::new(r.min_x, r.max_y)).x
+        })
+        .collect();
+    assert!(
+        lefts.iter().cloned().fold(f64::INFINITY, f64::min) < covers,
+        "with nothing covering, the fit starts further left: {lefts:?}"
+    );
+}

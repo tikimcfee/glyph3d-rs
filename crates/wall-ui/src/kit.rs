@@ -158,14 +158,16 @@ fn wrapped(
     resp
 }
 
-/// Draw `shell` over the canvas; the verb lines it asks for go to `out`.
+/// Draw `shell` over the canvas; the verb lines it asks for go to `out`. Returns how
+/// far from the left edge the shell covers the canvas (the rail, and the side panel
+/// when one is open), in points, so the camera can frame what it shows beside them.
 pub fn show(
     ctx: &egui::Context,
     theme: &Theme,
     shell: &Shell,
     state: &mut KitState,
     out: &mut Vec<String>,
-) {
+) -> f32 {
     let screen = ctx.content_rect();
     let status_h = theme.size.status_bar;
     let bar_w = rail_width(theme, &shell.activity);
@@ -180,8 +182,10 @@ pub fn show(
     if ctx.dragged_id() != Some(grip) && ctx.drag_stopped_id() != Some(grip) {
         state.panel_drag = None;
     }
+    let mut covered = bar_w;
     if let Some(panel) = &shell.panel {
-        side_panel(ctx, theme, panel, body.min.x + bar_w, body, state, out);
+        covered =
+            side_panel(ctx, theme, panel, body.min.x + bar_w, body, state, out) - screen.min.x;
     }
     status_bar(ctx, theme, &shell.status, screen, state, out);
     toasts(ctx, theme, &shell.toasts, body, out);
@@ -191,6 +195,7 @@ pub fn show(
     // A field's buffer lives while its field is drawn (a page closed lets its text go).
     let drawn = std::mem::take(&mut state.drawn_fields);
     state.fields.retain(|id, _| drawn.contains(id));
+    covered
 }
 
 /// An area that is exactly `rect`: it takes the pointer there and nowhere else. Left to egui,
@@ -600,7 +605,7 @@ fn side_panel(
     body: egui::Rect,
     state: &mut KitState,
     out: &mut Vec<String>,
-) {
+) -> f32 {
     // A person's width, else the theme's; never so wide the canvas goes.
     let min_w = ui_kit::PANEL_MIN_WIDTH as f32;
     let max_w = (ui_kit::PANEL_MAX_WIDTH as f32)
@@ -703,6 +708,7 @@ fn side_panel(
             state.panel_drag = None;
         }
     });
+    rect.max.x
 }
 
 /// The panel's right edge takes a drag: the panel follows the pointer, and on release the
@@ -1824,7 +1830,7 @@ mod tests {
         let theme = configured_theme();
         let mut out = Vec::new();
         let _ = crate::ui::headless_pass(ctx, raw, |ui| {
-            show(ui.ctx(), &theme, shell, state, &mut out)
+            show(ui.ctx(), &theme, shell, state, &mut out);
         });
         out
     }
@@ -1845,6 +1851,38 @@ mod tests {
         let _ = pass(ctx, t, vec![egui::Event::PointerMoved(at)], shell, state);
         let _ = pass(ctx, t + 0.02, vec![button(true)], shell, state);
         pass(ctx, t + 0.04, vec![button(false)], shell, state)
+    }
+
+    /// What the shell covers on the left is what it drew there: the rail alone, or the
+    /// rail and the open panel; the wall frames beside it.
+    #[test]
+    fn the_shell_says_how_much_of_the_canvas_it_covers_on_the_left() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = configured_theme();
+        let mut state = KitState::default();
+        let covered = |shell: &Shell, state: &mut KitState| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut got = 0.0;
+            let _ = crate::ui::headless_pass(&ctx, raw, |ui| {
+                got = show(ui.ctx(), &theme, shell, state, &mut out);
+            });
+            got
+        };
+        let mut shell = ui_kit::gallery("list");
+        shell.activity.wide = false;
+        let mut panel = shell.panel.take().expect("the gallery's list has a panel");
+        assert_eq!(covered(&shell, &mut state), theme.size.activity_bar);
+        panel.width = Some(500);
+        shell.panel = Some(panel);
+        assert_eq!(covered(&shell, &mut state), theme.size.activity_bar + 500.0);
     }
 
     #[test]
@@ -1982,7 +2020,7 @@ mod tests {
             };
             let mut out = Vec::new();
             let full = crate::ui::headless_pass(&ctx, raw, |ui| {
-                show(ui.ctx(), &theme, &shell, &mut state, &mut out)
+                show(ui.ctx(), &theme, &shell, &mut state, &mut out);
             });
             let shown = texts(&full);
             let mut seen = 0;
@@ -2151,10 +2189,10 @@ mod tests {
         };
         let mut out = Vec::new();
         let _ = crate::ui::headless_pass(&ctx, raw(0.0), |ui| {
-            show(ui.ctx(), &theme, &shell, &mut state, &mut out)
+            show(ui.ctx(), &theme, &shell, &mut state, &mut out);
         });
         let full = crate::ui::headless_pass(&ctx, raw(0.1), |ui| {
-            show(ui.ctx(), &theme, &shell, &mut state, &mut out)
+            show(ui.ctx(), &theme, &shell, &mut state, &mut out);
         });
         let shown = texts(&full);
         let (title_rect, _, title_rows, _) = shown
