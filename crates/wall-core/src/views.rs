@@ -24,6 +24,8 @@ mod practice;
 mod usage;
 mod work;
 
+pub use practice::{PracticeCmd, PracticeDrafts, ProposeDraft};
+
 /// A view the activity bar opens in the side panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -158,6 +160,12 @@ pub enum Confirm {
     Resolve(String),
     /// Pruning this host's agent data older than so many days, as the dry run showed.
     Prune(u32),
+    /// Saving the edit of a practice file (its path).
+    PracticeSave(String),
+    /// Accepting a practice proposal (its id), with the note written on it.
+    PracticeAccept(i64),
+    /// Declining a practice proposal (its id), with the note written on it.
+    PracticeDecline(i64),
 }
 
 /// A note a person writes for one item (a friction record's resolution), kept by the wall
@@ -246,6 +254,9 @@ pub struct ShellState {
     pub answer: AnswerDraft,
     #[serde(skip)]
     pub note: NoteDraft,
+    /// A practice file's edit and a proposal, as they are written.
+    #[serde(skip)]
+    pub practice: PracticeDrafts,
     /// The side panel's width in px, as a person dragged it; `None`: the theme's.
     pub width: Option<u32>,
 }
@@ -259,6 +270,7 @@ impl ShellState {
             confirm: None,
             answer: AnswerDraft::default(),
             note: NoteDraft::default(),
+            practice: PracticeDrafts::default(),
             ..self.clone()
         }
     }
@@ -300,6 +312,8 @@ pub enum ShellCmd {
         item: String,
         text: String,
     },
+    /// A change to the Practice view's drafts (a file's edit, a proposal).
+    Practice(PracticeCmd),
     /// Close the dialog.
     Dismiss,
     /// Widen the activity bar to icons and names (`Some(true)`), narrow it to icons
@@ -368,6 +382,7 @@ impl ShellState {
                 self.answer = draft;
             }
             ShellCmd::Note { item, text } => self.note = NoteDraft { item, text },
+            ShellCmd::Practice(cmd) => self.practice.apply(cmd),
             ShellCmd::AnswerText { decision, text } => {
                 let mut draft = self.answer.of(&decision);
                 draft.text = text;
@@ -1190,6 +1205,9 @@ fn confirm_dialog(input: &ShellInput<'_>, what: &Confirm) -> ui_kit::Modal {
                 ),
             };
         }
+        Confirm::PracticeSave(path) => return practice::save_dialog(input, path),
+        Confirm::PracticeAccept(id) => return practice::answer_dialog(input, *id, true),
+        Confirm::PracticeDecline(id) => return practice::answer_dialog(input, *id, false),
         Confirm::Resolve(id) => {
             let note = input.state.note.of(id).trim().to_owned();
             let (links, number) = ops::friction(input, id).map_or_else(

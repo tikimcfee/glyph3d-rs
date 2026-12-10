@@ -3202,7 +3202,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     const CONFIRM_USAGE: &str = "usage: wall.view.confirm cleanup <name[@host]> | cancel <task> \
          | answer <decision> | untrack <host>/<session> | resolve <host>/<number> | prune <days> \
-         | close";
+         | save <practice path> | accept <proposal> | decline <proposal> | close";
     reg(
         router,
         "wall.view",
@@ -3372,6 +3372,61 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         },
     );
 
+    const PRACTICE_EDIT_DRAFT_USAGE: &str = "usage: wall.view.practice.edit start <path> <blob> \
+         <proposal|0> <why> <content…> | text <path> [text…] | why <path> [text…] \
+         | reload <path> <blob> <content…> | keep <path> <blob> | discard";
+    reg(
+        router,
+        "wall.view.practice.edit",
+        "start <path> <blob> <proposal|0> <why> <content…> | text <path> [text…] | why <path> [text…] | reload <path> <blob> <content…> | keep <path> <blob> | discard",
+        "Draft an edit of a practice file in the shell: start it from the file's content, set its text or why, reload it from the file as it now is, keep it over that, or discard it",
+        |args, wall| {
+            use crate::views::{PracticeCmd, ShellCmd};
+            let usage = || PRACTICE_EDIT_DRAFT_USAGE.to_owned();
+            let arg = |i: usize| args.get(i).filter(|s| !s.is_empty()).cloned().ok_or_else(usage);
+            let rest = |i: usize| args.get(i..).map(|r| r.join(" ")).unwrap_or_default();
+            let cmd = match args.first().map(String::as_str) {
+                Some("start") => PracticeCmd::Edit {
+                    path: arg(1)?,
+                    base: arg(2)?,
+                    proposal: arg(3)?.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(usage)?,
+                    why: args.get(4).cloned().ok_or_else(usage)?,
+                    text: rest(5),
+                },
+                Some("text") => PracticeCmd::Text { path: arg(1)?, text: rest(2) },
+                Some("why") => PracticeCmd::Why { path: arg(1)?, text: rest(2) },
+                Some("reload") => PracticeCmd::Reload { path: arg(1)?, base: arg(2)?, text: rest(3) },
+                Some("keep") => PracticeCmd::Keep { path: arg(1)?, base: arg(2)? },
+                Some("discard") => PracticeCmd::Discard,
+                _ => return Err(usage()),
+            };
+            let data = wall.shell_cmd(ShellCmd::Practice(cmd))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.practice.propose",
+        "open <path> | what <path> [text…] | why <path> [text…] | close",
+        "Draft a proposal for a practice file in the shell: start one, set what it changes or why, or close it",
+        |args, wall| {
+            use crate::views::{PracticeCmd, ShellCmd};
+            let usage = "usage: wall.view.practice.propose open <path> | what <path> [text…] | why <path> [text…] | close";
+            let path = || args.get(1).filter(|s| !s.is_empty()).cloned().ok_or(usage);
+            let rest = || args.get(2..).map(|r| r.join(" ")).unwrap_or_default();
+            let cmd = match args.first().map(String::as_str) {
+                Some("open") => PracticeCmd::Propose(path()?),
+                Some("what") => PracticeCmd::ProposeWhat { path: path()?, text: rest() },
+                Some("why") => PracticeCmd::ProposeWhy { path: path()?, text: rest() },
+                Some("close") => PracticeCmd::ProposeClose,
+                _ => return Err(usage.into()),
+            };
+            let data = wall.shell_cmd(ShellCmd::Practice(cmd))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
     reg(
         router,
         "wall.view.back",
@@ -3418,8 +3473,8 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.view.confirm",
-        "cleanup <name[@host]> | cancel <task> | answer <decision> | untrack <host>/<session> | resolve <host>/<number> | prune <days> | close",
-        "Ask a person to confirm cleaning up an agent, cancelling a task, staging an answer, untracking a session or resolving linked friction (a dialog), or close the dialog",
+        "cleanup <name[@host]> | cancel <task> | answer <decision> | untrack <host>/<session> | resolve <host>/<number> | prune <days> | save <practice path> | accept <proposal> | decline <proposal> | close",
+        "Ask a person to confirm cleaning up an agent, cancelling a task, staging an answer, untracking a session, resolving linked friction, saving a practice file or accepting or declining a practice proposal (a dialog), or close the dialog",
         |args, wall| {
             use crate::views::{Confirm, ShellCmd};
             let cmd = match (args.first().map(String::as_str), args.get(1)) {
@@ -3436,6 +3491,19 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                             .filter(|d| *d > 0)
                             .ok_or("prune takes the days, a whole number above zero")?,
                     )),
+                    "save" => ShellCmd::Confirm(Confirm::PracticeSave(target.clone())),
+                    "accept" | "decline" => {
+                        let id = target
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|id| *id > 0)
+                            .ok_or("a proposal is named by its number")?;
+                        ShellCmd::Confirm(if what == "accept" {
+                            Confirm::PracticeAccept(id)
+                        } else {
+                            Confirm::PracticeDecline(id)
+                        })
+                    }
                     _ => return Err(CONFIRM_USAGE.into()),
                 },
                 (Some("close"), _) => ShellCmd::Dismiss,
@@ -5305,8 +5373,9 @@ mod tests {
         // wall.friction.resolve + wall.practice.{edit,propose,answer} +
         // wall.agent.{new,form} + wall.kit
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
-        // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail} + call + help.
-        assert_eq!(cmds.len(), 127);
+        // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
+        // .practice.propose} + call + help.
+        assert_eq!(cmds.len(), 129);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()
