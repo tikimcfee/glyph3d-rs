@@ -216,8 +216,9 @@ pub fn gallery(page: &str) -> Shell {
             },
             Block::Text {
                 title: Some("Last said".to_owned()),
-                body: "Both commits are in. Recording progress on t118, then reporting to its lead."
-                    .to_owned(),
+                body:
+                    "Both commits are in. Recording progress on t118, then reporting to its lead."
+                        .to_owned(),
                 mono: false,
             },
         ],
