@@ -5,6 +5,7 @@ edition = "2021"
 description = "The terminal wall's egui layer: the egui host (WallUi, the debug HUD, the composite pass) and its panels; no shell, no engine."
 
 [dependencies]
+agent-wire = { workspace = true }
 wall-render = { path = "../wall-render" }
 wall-core = { path = "../wall-core" }
 glyph-config = { path = "../glyph-config" }

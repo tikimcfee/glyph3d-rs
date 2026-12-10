@@ -8,6 +8,7 @@
 //! redaction (`redactRelaySecrets` / `redactCommandArgs` / `isSecretCommand` from
 //! `packages/glyph3d-core/src/services/orchestration/WebSocketBridge.js`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -256,134 +257,196 @@ fn is_word_boundary_prev(prev: Option<char>) -> bool {
     }
 }
 
-fn redact_token_key_values(input: &str, hash_mode: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        if hash_mode {
-            let Some(h_pos) = rest.find('#') else {
-                out.push_str(rest);
-                break;
-            };
-            out.push_str(&rest[..h_pos]);
-            rest = &rest[h_pos..];
-            // Scan inside this non-whitespace fragment up to whitespace.
-            let frag_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let frag = &rest[..frag_end];
-            out.push_str(&redact_fragment_tokens(frag));
-            rest = &rest[frag_end..];
-        } else {
-            let Some(d_pos) = rest.find(['?', '&', ';']) else {
-                out.push_str(rest);
-                break;
-            };
-            out.push_str(&rest[..=d_pos]);
-            rest = &rest[d_pos + 1..];
-            if rest.len() >= 6 && rest.as_bytes()[..6].eq_ignore_ascii_case(b"token=") {
-                out.push_str(&rest[..6]);
-                rest = &rest[6..];
-                let val_end = rest
+fn chain_cow<'a>(input: Cow<'a, str>, pass: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+    match input {
+        Cow::Borrowed(s) => match pass(s) {
+            Cow::Borrowed(_) => Cow::Borrowed(s),
+            Cow::Owned(owned) => Cow::Owned(owned),
+        },
+        Cow::Owned(s) => match pass(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(owned) => Cow::Owned(owned),
+        },
+    }
+}
+
+fn redact_token_key_values(input: &str, hash_mode: bool) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    if hash_mode {
+        while let Some(rel_hash) = input[pos..].find('#') {
+            let frag_start = pos + rel_hash;
+            let frag_end = input[frag_start..]
+                .find(char::is_whitespace)
+                .map_or(input.len(), |off| frag_start + off);
+            redact_fragment_into(input, frag_start, frag_end, &mut out, &mut copied);
+            pos = frag_end;
+        }
+    } else {
+        let bytes = input.as_bytes();
+        while let Some(rel) = bytes[pos..]
+            .iter()
+            .position(|&b| matches!(b, b'?' | b'&' | b';'))
+        {
+            let key_start = pos + rel + 1;
+            if key_start + 6 <= bytes.len()
+                && bytes[key_start..key_start + 6].eq_ignore_ascii_case(b"token=")
+            {
+                let key_end = key_start + 6;
+                let tail = &input[key_end..];
+                let val_end = tail
                     .find(|c: char| {
                         c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\'' | ')' | ']' | '}')
                     })
-                    .unwrap_or(rest.len());
+                    .unwrap_or(tail.len());
                 if val_end > 0 {
-                    out.push_str("[REDACTED]");
-                    rest = &rest[val_end..];
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[copied..key_end]);
+                    buf.push_str("[REDACTED]");
+                    pos = key_end + val_end;
+                    copied = pos;
+                    continue;
                 }
-            }
-        }
-    }
-    out
-}
-
-fn redact_fragment_tokens(frag: &str) -> String {
-    let mut out = String::with_capacity(frag.len());
-    let mut i = 0;
-    let bytes = frag.as_bytes();
-    while i < bytes.len() {
-        let prev = frag[..i].chars().next_back();
-        if is_word_boundary_prev(prev)
-            && i + 6 <= bytes.len()
-            && bytes[i..i + 6].eq_ignore_ascii_case(b"token=")
-        {
-            out.push_str(&frag[i..i + 6]);
-            i += 6;
-            let tail = &frag[i..];
-            let val_end = tail
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\'' | ')' | ']' | '}')
-                })
-                .unwrap_or(tail.len());
-            out.push_str("[REDACTED]");
-            i += val_end;
-        } else {
-            let ch = frag[i..].chars().next().expect("i < bytes.len()");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-fn redact_g3d_subproto(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let needle = b"g3d-token.";
-    while i < input.len() {
-        let prev = input[..i].chars().next_back();
-        if is_word_boundary_prev(prev) && input.as_bytes()[i..].starts_with(needle) {
-            out.push_str("g3d-token.[REDACTED]");
-            i += needle.len();
-            if input[i..].starts_with("[REDACTED]") {
-                i += "[REDACTED]".len();
+                pos = key_end;
             } else {
-                while i < input.len() {
-                    let b = input.as_bytes()[i];
-                    let ok = b.is_ascii_alphanumeric()
-                        || matches!(
-                            b,
-                            b'!' | b'#'
-                                | b'$'
-                                | b'%'
-                                | b'&'
-                                | b'\''
-                                | b'*'
-                                | b'+'
-                                | b'.'
-                                | b'^'
-                                | b'_'
-                                | b'`'
-                                | b'|'
-                                | b'~'
-                                | b'-'
-                        );
-                    if ok {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
+                pos = key_start;
             }
-        } else {
-            let ch = input[i..].chars().next().expect("i < input.len()");
-            out.push(ch);
-            i += ch.len_utf8();
         }
     }
-    out
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[copied..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
-fn redact_bearer(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        let prev = input[..i].chars().next_back();
-        if is_word_boundary_prev(prev)
-            && input.len() >= i + 6
-            && input.as_bytes()[i..i + 6].eq_ignore_ascii_case(b"bearer")
+fn redact_fragment_into(
+    input: &str,
+    frag_start: usize,
+    frag_end: usize,
+    out: &mut Option<String>,
+    copied: &mut usize,
+) {
+    let frag = &input[frag_start..frag_end];
+    let bytes = frag.as_bytes();
+    debug_assert_eq!(bytes.first(), Some(&b'#'));
+    if bytes.len() < 7 {
+        return;
+    }
+    let mut search = 1usize;
+    while let Some(rel) = bytes[search..].iter().position(|&b| b == b'=') {
+        let eq = search + rel;
+        if eq >= search + 5 {
+            let start = eq - 5;
+            if bytes[start..=eq].eq_ignore_ascii_case(b"token=")
+                && is_word_boundary_prev(frag[..start].chars().next_back())
+            {
+                let key_end = eq + 1;
+                let tail = &frag[key_end..];
+                let val_end = tail
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '&' | ';' | '"' | '\'' | ')' | ']' | '}')
+                    })
+                    .unwrap_or(tail.len());
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[*copied..frag_start + key_end]);
+                buf.push_str("[REDACTED]");
+                search = key_end + val_end;
+                *copied = frag_start + search;
+                continue;
+            }
+        }
+        search = eq + 1;
+    }
+}
+
+fn redact_g3d_subproto(input: &str) -> Cow<'_, str> {
+    const NEEDLE: &str = "g3d-token.";
+    const REDACTED: &str = "[REDACTED]";
+    let Some(first) = input.find(NEEDLE) else {
+        return Cow::Borrowed(input);
+    };
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut search = first;
+    while let Some(rel) = input[search..].find(NEEDLE) {
+        let start = search + rel;
+        let prev = input[..start].chars().next_back();
+        if !is_word_boundary_prev(prev) {
+            search = start + NEEDLE.len();
+            continue;
+        }
+        let after = start + NEEDLE.len();
+        if input[after..].starts_with(REDACTED) {
+            search = after + REDACTED.len();
+            continue;
+        }
+        let mut end = after;
+        while end < bytes.len() {
+            let b = bytes[end];
+            let ok = b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                        | b'-'
+                );
+            if ok {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[copied..after]);
+        buf.push_str(REDACTED);
+        copied = end;
+        search = end;
+    }
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[copied..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+fn redact_bearer(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 8 {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut search = 0usize;
+    while search + 8 <= bytes.len() {
+        let Some(rel) = bytes[search..bytes.len() - 7]
+            .iter()
+            .position(|&b| b == b'b' || b == b'B')
+        else {
+            break;
+        };
+        let start = search + rel;
+        if bytes[start..start + 6].eq_ignore_ascii_case(b"bearer")
+            && is_word_boundary_prev(input[..start].chars().next_back())
         {
-            let after = &input[i + 6..];
+            let after = &input[start + 6..];
             let ws_len: usize = after
                 .chars()
                 .take_while(|c| c.is_whitespace())
@@ -400,27 +463,43 @@ fn redact_bearer(input: &str) -> String {
                     .map(char::len_utf8)
                     .sum();
                 if tok_len > 0 {
-                    out.push_str(&input[i..i + 6 + ws_len]);
-                    out.push_str("[REDACTED]");
-                    i += 6 + ws_len + tok_len;
+                    let prefix_end = start + 6 + ws_len;
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[copied..prefix_end]);
+                    buf.push_str("[REDACTED]");
+                    copied = prefix_end + tok_len;
+                    search = copied;
                     continue;
                 }
             }
+            search = start + 6;
+        } else {
+            search = start + 1;
         }
-        let ch = input[i..].chars().next().expect("i < input.len()");
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    out
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[copied..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+/// Scrub `#token=...` fragments, `?token=...` query leaks, `g3d-token.<tok>` subprotocols,
+/// and `Bearer <tok>` tokens from log/error text (`redactRelaySecrets` in `WebSocketBridge.js`),
+/// borrowing `text` without allocating when no secret pattern is present.
+pub fn redact_relay_secrets_cow(text: &str) -> Cow<'_, str> {
+    let s = redact_token_key_values(text, true);
+    let s = chain_cow(s, |s| redact_token_key_values(s, false));
+    let s = chain_cow(s, redact_g3d_subproto);
+    chain_cow(s, redact_bearer)
 }
 
 /// Scrub `#token=...` fragments, `?token=...` query leaks, `g3d-token.<tok>` subprotocols,
 /// and `Bearer <tok>` tokens from log/error text (`redactRelaySecrets` in `WebSocketBridge.js`).
 pub fn redact_relay_secrets(text: &str) -> String {
-    let s = redact_token_key_values(text, true);
-    let s = redact_token_key_values(&s, false);
-    let s = redact_g3d_subproto(&s);
-    redact_bearer(&s)
+    redact_relay_secrets_cow(text).into_owned()
 }
 
 /// Tokenize a command line on any Unicode whitespace (`char::is_whitespace`), supporting `"..."`
@@ -534,7 +613,7 @@ fn is_secret_tokens(raw_text: &str, tokens: &[String], depth: usize) -> bool {
     if depth > 3 {
         return false;
     }
-    if redact_relay_secrets(raw_text) != raw_text {
+    if matches!(redact_relay_secrets_cow(raw_text), Cow::Owned(_)) {
         return true;
     }
     let Some(t0_raw) = tokens.first() else {
@@ -1422,14 +1501,14 @@ impl<C> CommandRouter<C> {
             LooseResolution::Miss { typed, matches } if !matches.is_empty() => CommandReply {
                 text: format!(
                     "ERR: ambiguous command '{}'. Matches: {}",
-                    redact_relay_secrets(&typed),
+                    redact_relay_secrets_cow(&typed),
                     matches.join(", ")
                 ),
                 data: Some(json!({ "matches": matches })),
             },
             LooseResolution::Miss { .. } => CommandReply::err(format!(
                 "unknown command '{}'. Try 'help'.",
-                redact_relay_secrets(&name)
+                redact_relay_secrets_cow(&name)
             )),
         }
     }
@@ -1524,7 +1603,7 @@ impl<C> CommandRouter<C> {
             None => {
                 return CommandReply::err(format!(
                     "unknown command '{}'. Try 'help'.",
-                    redact_relay_secrets(name)
+                    redact_relay_secrets_cow(name)
                 ))
             }
         };
@@ -1565,7 +1644,10 @@ impl<C> CommandRouter<C> {
                 reply
             }
             Err(raw_err) => {
-                let safe_err = redact_relay_secrets(&raw_err);
+                let safe_err = match redact_relay_secrets_cow(&raw_err) {
+                    Cow::Borrowed(_) => raw_err,
+                    Cow::Owned(redacted) => redacted,
+                };
                 self.traces.push(DispatchTrace {
                     command: name.to_string(),
                     args: safe_args,
@@ -2498,6 +2580,148 @@ mod tests {
             let decoded = decode_call_invocation(b64).expect("valid call payload");
             let exp: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(decoded, exp);
+        }
+    }
+
+    #[test]
+    fn redact_relay_secrets_cow_borrows_clean_and_near_miss_inputs() {
+        let clean_inputs = [
+            "",
+            "grid.list",
+            "plain status message with numbers 12345",
+            "Unicode café 🚀 日本語",
+            "my_token=abc",
+            "#my_token=abc",
+            "#atoken=abc",
+            "#1token=abc",
+            "#other=1",
+            "#",
+            "?other=1&my_token=abc;foo=bar",
+            "?token=",
+            "?token=&foo=1",
+            "?token= bar",
+            "g3d-token",
+            "xg3d-token.secret",
+            "_g3d-token.secret",
+            "G3D-TOKEN.secret",
+            "g3d-token.[REDACTED]",
+            "g3d-token.[REDACTED] trailing",
+            "bearer",
+            "bearer ",
+            "bearer   ",
+            "bearer \"quoted\"",
+            "mybearer secret",
+            "_bearer secret",
+            "http://localhost:8180/?relay=8180#view=1",
+        ];
+
+        for input in clean_inputs {
+            let cow = redact_relay_secrets_cow(input);
+            assert!(
+                matches!(cow, Cow::Borrowed(b) if std::ptr::eq(b, input)),
+                "expected Cow::Borrowed for {input:?}, got {cow:?}"
+            );
+            assert_eq!(redact_relay_secrets(input), input);
+        }
+
+        // Already-redacted `g3d-token.[REDACTED]` must not trigger `is_secret_command`.
+        assert!(!is_secret_command("echo g3d-token.[REDACTED]"));
+        assert!(!is_secret_command("echo bearer"));
+        assert!(!is_secret_command("echo my_token=abc"));
+    }
+
+    #[test]
+    fn redact_relay_secrets_parity_across_all_secret_forms() {
+        let cases = [
+            // Hash fragment tokens (including case-insensitive, empty value, Unicode, delimiters).
+            ("#token=abc", "#token=[REDACTED]"),
+            ("#TOKEN=abc", "#TOKEN=[REDACTED]"),
+            ("#Token=abc", "#Token=[REDACTED]"),
+            ("#token=", "#token=[REDACTED]"),
+            ("#token=&x=1", "#token=[REDACTED]&x=1"),
+            (
+                "http://localhost:8180/#view=1&token=SECRET;x=1",
+                "http://localhost:8180/#view=1&token=[REDACTED]];x=1",
+            ),
+            (
+                "#a=1#token=s1 #other=2 #Token=s2",
+                "#a=1#token=[REDACTED] #other=2 #Token=[REDACTED]",
+            ),
+            ("#cafétoken=s1&x=2", "#cafétoken=[REDACTED]&x=2"),
+            ("#token=café🚀&x=2", "#token=[REDACTED]&x=2"),
+            ("#token=a)rest", "#token=[REDACTED])rest"),
+            // Query / param delimiter tokens.
+            ("?token=abc", "?token=[REDACTED]"),
+            ("?TOKEN=abc&x=1", "?TOKEN=[REDACTED]&x=1"),
+            ("&Token=abc;y=2", "&Token=[REDACTED];y=2"),
+            (";token=abc\"end", ";token=[REDACTED]\"end"),
+            ("?token=&token=abc", "?token=&token=[REDACTED]"),
+            ("?a=1&token=café&b=2", "?a=1&token=[REDACTED]&b=2"),
+            // g3d-token. subprotocol tokens.
+            ("g3d-token.abc123", "g3d-token.[REDACTED]"),
+            (
+                "g3d-token.a!#$%&'*+.^_`|~-z next",
+                "g3d-token.[REDACTED] next",
+            ),
+            ("g3d-token.", "g3d-token.[REDACTED]"),
+            ("g3d-token. foo", "g3d-token.[REDACTED] foo"),
+            (
+                "g3d-token.[REDACTED] and g3d-token.SECRET",
+                "g3d-token.[REDACTED] and g3d-token.[REDACTED]",
+            ),
+            (
+                "g3d-token.SECRET and g3d-token.[REDACTED]",
+                "g3d-token.[REDACTED] and g3d-token.[REDACTED]",
+            ),
+            ("🚀g3d-token.SECRET🚀", "🚀g3d-token.[REDACTED]🚀"),
+            (
+                "xg3d-token.nope g3d-token.YES",
+                "xg3d-token.nope g3d-token.[REDACTED]",
+            ),
+            // Bearer tokens (case-insensitive, Unicode whitespace/tokens, word boundaries).
+            ("Bearer SECRET", "Bearer [REDACTED]"),
+            ("bearer   SECRET, next", "bearer   [REDACTED], next"),
+            ("BEARER\tSECRET;done", "BEARER\t[REDACTED];done"),
+            ("Bearer\u{00A0}SECRET", "Bearer\u{00A0}[REDACTED]"),
+            ("bEaReR café🚀)", "bEaReR [REDACTED])"),
+            ("🚀Bearer SECRET", "🚀Bearer [REDACTED]"),
+            (
+                "bearer \"bearer SECRET\"",
+                "bearer \"bearer [REDACTED]\"",
+            ),
+            ("mybearer skip Bearer REAL", "mybearer skip Bearer [REDACTED]"),
+            ("bearer bearer next", "bearer [REDACTED] next"),
+            // Combined multi-pass inputs.
+            (
+                "http://host/?token=Q1 http://host/#token=H1 g3d-token.G1 Bearer B1",
+                "http://host/?token=[REDACTED] http://host/#token=[REDACTED] g3d-token.[REDACTED] Bearer [REDACTED]",
+            ),
+            (
+                "http://host/?token=Q1#token=H1 g3d-token.G1 Bearer B1",
+                "http://host/?token=[REDACTED]] g3d-token.[REDACTED] Bearer [REDACTED]",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let cow = redact_relay_secrets_cow(input);
+            assert!(
+                matches!(cow, Cow::Owned(_)),
+                "expected Cow::Owned for secret input {input:?}"
+            );
+            assert_eq!(
+                cow.as_ref(),
+                expected,
+                "redact_relay_secrets_cow({input:?})"
+            );
+            assert_eq!(
+                redact_relay_secrets(input),
+                expected,
+                "redact_relay_secrets({input:?})"
+            );
+            assert!(
+                is_secret_command(&format!("echo {input}")),
+                "expected is_secret_command to flag {input:?}"
+            );
         }
     }
 }
