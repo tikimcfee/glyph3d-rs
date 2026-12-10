@@ -1453,6 +1453,7 @@ fn block_view(
                 });
         }
         Block::Field(field) => field_block(ui, theme, field, state, out),
+        Block::Editor(editor) => editor_block(ui, theme, editor, state, out),
     }
 }
 
@@ -1504,6 +1505,42 @@ fn field_block(
         .inner;
     if resp.changed() {
         emit(out, &field.intent.with(text.clone()));
+    }
+}
+
+/// A file's text to edit: monospace, as tall as its lines (the page scrolls), wrapping at
+/// the page's width; Tab indents.
+fn editor_block(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    editor: &ui_kit::EditorBlock,
+    state: &mut KitState,
+    out: &mut Vec<String>,
+) {
+    if let Some(title) = &editor.title {
+        block_title(ui, theme, title);
+    }
+    let text = field_text(state, &editor.id, &editor.value);
+    let resp = egui::Frame::new()
+        .fill(c(theme.surface.raised))
+        .stroke(egui::Stroke::new(1.0, c(theme.border.subtle)))
+        .corner_radius(theme.radius.md)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .id(egui::Id::new(("kit_editor", &editor.id)))
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .font(mono(theme.font.mono))
+                    .text_color(c(theme.text.primary))
+                    .desired_rows(8)
+                    .desired_width(ui.available_width()),
+            )
+        })
+        .inner;
+    if resp.changed() {
+        emit(out, &editor.intent.with(text.clone()));
     }
 }
 

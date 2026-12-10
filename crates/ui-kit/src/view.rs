@@ -287,6 +287,19 @@ pub enum Block {
     /// A text a person types (an answer, a note). The view holds its value; each edit runs
     /// `intent` with the text appended, as a search field does.
     Field(FieldBlock),
+    /// A file a person edits: monospace, as many lines as it has (Tab indents), wrapping at
+    /// the page's width like every text. The view holds its value; each edit runs `intent`
+    /// with the whole text appended.
+    Editor(EditorBlock),
+}
+
+/// A file's text being edited in a detail page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EditorBlock {
+    pub id: String,
+    pub title: Option<String>,
+    pub value: String,
+    pub intent: Intent,
 }
 
 /// A text field in a detail page or dialog.
