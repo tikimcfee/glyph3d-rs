@@ -1509,6 +1509,10 @@ mod tests {
         );
         let ids: Vec<&str> = page.actions.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, ["release", "cancel"], "what the fallback offers allow");
+        assert!(
+            page.actions.iter().all(|a| !a.primary),
+            "no step forward to fill"
+        );
         let cancel = page.actions.iter().find(|a| a.id == "cancel").unwrap();
         assert_eq!(
             cancel.intent,

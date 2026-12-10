@@ -360,12 +360,16 @@ pub(super) fn task_detail(input: &ShellInput<'_>, id: &str) -> Option<Detail> {
         "Cancel",
         verb(["wall.view.confirm", "cancel", id]),
     );
-    if let Some(first) = actions.first_mut() {
+    // The step forward (claim, review, done) is the filled one; releasing and cancelling
+    // never are.
+    if let Some(first) = actions
+        .first_mut()
+        .filter(|a| matches!(a.id.as_str(), "claim" | "review" | "done"))
+    {
         first.primary = true;
     }
     if let Some(cancel) = actions.iter_mut().find(|a| a.id == "cancel") {
         cancel.tone = Tone::Error;
-        cancel.primary = false;
     }
     Some(Detail {
         back: Some(verb(["wall.view.back"])),
