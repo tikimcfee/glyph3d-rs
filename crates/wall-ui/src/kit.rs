@@ -1078,13 +1078,22 @@ fn row_view(ui: &mut egui::Ui, theme: &Theme, row: &Row, out: &mut Vec<String>) 
         .badge
         .as_ref()
         .map_or(0.0, |b| badge_width(&p, theme, b) + theme.space.sm);
-    let meta = row
-        .meta
-        .as_ref()
-        .map(|m| p.layout_no_wrap(clean_line(m), sans(theme.font.small), c(theme.text.muted)));
+    // The badge and meta take at most two fifths of the row, the meta cut to fit, so the title
+    // always has the most of it.
+    let room = w - theme.space.lg - indent - lead - theme.space.sm;
+    let meta_room = (room * 0.4 - badge_w - theme.space.sm).max(MIN_WRAP_W);
+    let meta = row.meta.as_ref().map(|m| {
+        line_galley(
+            &p,
+            m,
+            sans(theme.font.small),
+            c(theme.text.muted),
+            meta_room,
+        )
+        .0
+    });
     let meta_w = meta.as_ref().map_or(0.0, |g| g.size().x + theme.space.sm);
-    let text_w =
-        (w - theme.space.lg - indent - lead - theme.space.sm - badge_w - meta_w).max(MIN_WRAP_W);
+    let text_w = (room - badge_w - meta_w).max(MIN_WRAP_W);
     let title_font = if row.mono_title {
         mono(theme.font.mono)
     } else {
@@ -1960,6 +1969,65 @@ mod tests {
             }
             assert!(seen >= 3, "the long texts were drawn ({seen})");
         }
+    }
+
+    /// A long meta beside a badge is cut, and the title keeps most of the row.
+    #[test]
+    fn a_long_meta_is_cut_and_leaves_the_title_its_room() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = configured_theme();
+        let list = ListView {
+            sections: vec![Section {
+                id: "s".into(),
+                title: "Section".into(),
+                rows: vec![Row {
+                    id: "r".into(),
+                    title: "Practice approval wording".into(),
+                    meta: Some("2026-12-10T21:49:00Z on a host with a long name".into()),
+                    badge: Some(Badge::new("unpublished", Tone::Warn)),
+                    ..Row::default()
+                }],
+                ..Section::default()
+            }],
+            ..ListView::default()
+        };
+        let shell = panel_shell(300, PanelBody::List(list));
+        let mut state = KitState::default();
+        let raw = |t: f64| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(t),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let _ = crate::ui::headless_pass(&ctx, raw(0.0), |ui| {
+            show(ui.ctx(), &theme, &shell, &mut state, &mut out)
+        });
+        let full = crate::ui::headless_pass(&ctx, raw(0.1), |ui| {
+            show(ui.ctx(), &theme, &shell, &mut state, &mut out)
+        });
+        let shown = texts(&full);
+        let (title_rect, _, title_rows, _) = shown
+            .iter()
+            .find(|(_, t, _, _)| t.starts_with("Practice"))
+            .expect("the title");
+        let (_, _, _, meta_cut) = shown
+            .iter()
+            .find(|(_, t, _, _)| t.starts_with("2026"))
+            .expect("the meta");
+        assert!(*meta_cut, "the meta is cut to its share");
+        assert!(
+            *title_rows <= 2,
+            "the title wraps at most once ({title_rows} rows)"
+        );
+        assert!(
+            title_rect.width() > 120.0,
+            "the title keeps its room ({} px)",
+            title_rect.width()
+        );
     }
 
     /// A drag on the panel's edge sends its new width; a double click puts the theme's back.
