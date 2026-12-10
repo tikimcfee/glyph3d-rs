@@ -2617,41 +2617,35 @@ fn release_clear_hold_on_safety_timeout(
     }
 }
 
-fn clear_opens_frame(bytes: &[u8], in_frame: bool, uses_sync: &mut bool, awaiting: &mut bool) {
+fn clear_opens_frame(bytes: &[u8], mut in_frame: bool, uses_sync: &mut bool, awaiting: &mut bool) {
     const BEGIN: &[u8] = b"\x1b[?2026h";
     const END: &[u8] = b"\x1b[?2026l";
     const CLEAR: &[u8] = b"\x1b[2J";
-    let find_all = |needle: &[u8]| -> Vec<usize> {
-        bytes
-            .windows(needle.len())
-            .enumerate()
-            .filter_map(|(i, w)| (w == needle).then_some(i))
-            .collect()
-    };
-    let (begins, ends, clears) = (find_all(BEGIN), find_all(END), find_all(CLEAR));
-    let mut events: Vec<(usize, u8)> = begins
-        .iter()
-        .map(|&i| (i, b'b'))
-        .chain(ends.iter().map(|&i| (i, b'e')))
-        .chain(clears.iter().map(|&i| (i, b'c')))
-        .collect();
-    events.sort_unstable();
-    let mut in_frame = in_frame;
     if in_frame {
         *uses_sync = true;
     }
-    for (_, kind) in events {
-        match kind {
-            b'b' => {
-                *uses_sync = true;
-                in_frame = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) else {
+            break;
+        };
+        let pos = i + rel;
+        let tail = &bytes[pos..];
+        if tail.starts_with(BEGIN) {
+            *uses_sync = true;
+            in_frame = true;
+            i = pos + BEGIN.len();
+        } else if tail.starts_with(END) {
+            in_frame = false;
+            *awaiting = false;
+            i = pos + END.len();
+        } else if tail.starts_with(CLEAR) {
+            if *uses_sync && !in_frame {
+                *awaiting = true;
             }
-            b'e' => {
-                in_frame = false;
-                *awaiting = false;
-            }
-            _ if *uses_sync && !in_frame => *awaiting = true,
-            _ => {}
+            i = pos + CLEAR.len();
+        } else {
+            i = pos + 1;
         }
     }
 }
@@ -3815,5 +3809,125 @@ mod tests {
         assert!(woke.load(Ordering::Acquire));
         let slot = shared.published.lock().unwrap();
         assert_eq!(slot.screen.row(0)[0].content, u32::from('h'));
+    }
+
+    fn clear_opens_frame_reference(
+        bytes: &[u8],
+        in_frame: bool,
+        uses_sync: &mut bool,
+        awaiting: &mut bool,
+    ) {
+        const BEGIN: &[u8] = b"\x1b[?2026h";
+        const END: &[u8] = b"\x1b[?2026l";
+        const CLEAR: &[u8] = b"\x1b[2J";
+        let find_all = |needle: &[u8]| -> Vec<usize> {
+            bytes
+                .windows(needle.len())
+                .enumerate()
+                .filter_map(|(i, w)| (w == needle).then_some(i))
+                .collect()
+        };
+        let (begins, ends, clears) = (find_all(BEGIN), find_all(END), find_all(CLEAR));
+        let mut events: Vec<(usize, u8)> = begins
+            .iter()
+            .map(|&i| (i, b'b'))
+            .chain(ends.iter().map(|&i| (i, b'e')))
+            .chain(clears.iter().map(|&i| (i, b'c')))
+            .collect();
+        events.sort_unstable();
+        let mut in_frame = in_frame;
+        if in_frame {
+            *uses_sync = true;
+        }
+        for (_, kind) in events {
+            match kind {
+                b'b' => {
+                    *uses_sync = true;
+                    in_frame = true;
+                }
+                b'e' => {
+                    in_frame = false;
+                    *awaiting = false;
+                }
+                _ if *uses_sync && !in_frame => *awaiting = true,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn clear_opens_frame_matches_multi_scan_reference() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"y\ny\ny\ny\nplain ascii without any escapes",
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b[2",
+            b"\x1b[?2026",
+            b"\x1b[2J",
+            b"\x1b\x1b[2J",
+            b"\x1b[31mred\x1b[0m\x1b[?2026h\x1b[2Jbody\x1b[?2026l\x1b[2J",
+            b"\x1b[2J\x1b[?2026h\x1b[2J\x1b[?2026l",
+            b"\x1b[?2026l\x1b[2J\x1b[?2026h\x1b[?2026l",
+            b"\x1b[?2026h\x1b[?2026h\x1b[2J\x1b[?2026l\x1b[2J\x1b[?2026h",
+            b"tail\x1b[?2026hpartial\x1b[?2026",
+        ];
+        for &bytes in cases {
+            for in_frame in [false, true] {
+                for init_uses in [false, true] {
+                    for init_await in [false, true] {
+                        let (mut u1, mut a1) = (init_uses, init_await);
+                        let (mut u2, mut a2) = (init_uses, init_await);
+                        clear_opens_frame(bytes, in_frame, &mut u1, &mut a1);
+                        clear_opens_frame_reference(bytes, in_frame, &mut u2, &mut a2);
+                        assert_eq!(
+                            (u1, a1),
+                            (u2, a2),
+                            "mismatch for bytes={bytes:?} in_frame={in_frame} init=({init_uses},{init_await})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for clear_opens_frame single-pass scan"]
+    fn bench_b1_clear_opens_frame() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let plain: Vec<u8> = b"y\n".repeat(32_768); // 64 KiB plain flood chunk
+        let sgr: Vec<u8> = b"\x1b[38;5;196mhello world 0123456789\x1b[0m\n".repeat(2_048); // ~70 KiB SGR chunk
+        let iters = 4_000usize;
+
+        for (name, chunk) in [("plain_64k", &plain), ("sgr_70k", &sgr)] {
+            let t0 = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..iters {
+                let (mut u, mut a) = (false, false);
+                clear_opens_frame_reference(black_box(chunk), false, &mut u, &mut a);
+                acc += usize::from(u) + usize::from(a);
+            }
+            let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let (mut u, mut a) = (false, false);
+                clear_opens_frame(black_box(chunk), false, &mut u, &mut a);
+                acc += usize::from(u) + usize::from(a);
+            }
+            let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            black_box(acc);
+
+            let total_mb = (chunk.len() * iters) as f64 / (1024.0 * 1024.0);
+            println!(
+                "bench_b1_clear_opens_frame [{name}] bytes={} iters={iters}: old={old_ms:.2} ms ({:.1} MiB/s) new={new_ms:.2} ms ({:.1} MiB/s) speedup={:.2}x",
+                chunk.len(),
+                total_mb / (old_ms / 1000.0),
+                total_mb / (new_ms / 1000.0),
+                old_ms / new_ms.max(1e-9),
+            );
+        }
     }
 }
