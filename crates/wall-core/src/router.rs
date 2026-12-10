@@ -363,6 +363,27 @@ fn redact_fragment_into(
     }
 }
 
+fn is_g3d_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+                | b'-'
+        )
+}
+
 fn redact_g3d_subproto(input: &str) -> Cow<'_, str> {
     const NEEDLE: &str = "g3d-token.";
     const REDACTED: &str = "[REDACTED]";
@@ -381,36 +402,22 @@ fn redact_g3d_subproto(input: &str) -> Cow<'_, str> {
             continue;
         }
         let after = start + NEEDLE.len();
-        if input[after..].starts_with(REDACTED) {
-            search = after + REDACTED.len();
-            continue;
-        }
-        let mut end = after;
-        while end < bytes.len() {
-            let b = bytes[end];
-            let ok = b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                        | b'-'
-                );
-            if ok {
-                end += 1;
-            } else {
-                break;
+        let mut end = if input[after..].starts_with(REDACTED) {
+            let after_redacted = after + REDACTED.len();
+            if !bytes
+                .get(after_redacted)
+                .copied()
+                .is_some_and(is_g3d_token_byte)
+            {
+                search = after_redacted;
+                continue;
             }
+            after_redacted
+        } else {
+            after
+        };
+        while end < bytes.len() && is_g3d_token_byte(bytes[end]) {
+            end += 1;
         }
         let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
         buf.push_str(&input[copied..after]);
@@ -2605,6 +2612,7 @@ mod tests {
             "_g3d-token.secret",
             "G3D-TOKEN.secret",
             "g3d-token.[REDACTED]",
+            "g3d-token.[REDACTED] next",
             "g3d-token.[REDACTED] trailing",
             "bearer",
             "bearer ",
@@ -2626,6 +2634,7 @@ mod tests {
 
         // Already-redacted `g3d-token.[REDACTED]` must not trigger `is_secret_command`.
         assert!(!is_secret_command("echo g3d-token.[REDACTED]"));
+        assert!(!is_secret_command("echo g3d-token.[REDACTED] next"));
         assert!(!is_secret_command("echo bearer"));
         assert!(!is_secret_command("echo my_token=abc"));
     }
@@ -2672,6 +2681,18 @@ mod tests {
             (
                 "g3d-token.SECRET and g3d-token.[REDACTED]",
                 "g3d-token.[REDACTED] and g3d-token.[REDACTED]",
+            ),
+            (
+                "g3d-token.[REDACTED]SECRET_KEY_123",
+                "g3d-token.[REDACTED]",
+            ),
+            (
+                "g3d-token.[REDACTED].SECRET_KEY_123",
+                "g3d-token.[REDACTED]",
+            ),
+            (
+                "g3d-token.[REDACTED].SECRET_KEY_123 next",
+                "g3d-token.[REDACTED] next",
             ),
             ("🚀g3d-token.SECRET🚀", "🚀g3d-token.[REDACTED]🚀"),
             (
