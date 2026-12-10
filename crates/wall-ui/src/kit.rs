@@ -33,6 +33,8 @@ pub fn configured_theme() -> Theme {
 pub struct KitState {
     /// A text field's text and the view's value it last saw (the view wins when it changes).
     fields: BTreeMap<String, (String, String)>,
+    /// The fields drawn on this pass: the others' buffers go when it ends.
+    drawn_fields: std::collections::BTreeSet<String>,
     /// The status item whose click menu is open.
     open_menu: Option<String>,
     /// The side panel's edge while it is dragged: the width it had and where the pointer
@@ -172,6 +174,12 @@ pub fn show(
         egui::pos2(screen.max.x, screen.max.y - status_h),
     );
     activity_bar(ctx, theme, &shell.activity, body, out);
+    // A drag of the panel's edge lives only while egui has the grip dragged (or lets it go
+    // this pass): one cut short (the panel closed under it) leaves nothing behind.
+    let grip = egui::Id::new(GRIP_ID);
+    if ctx.dragged_id() != Some(grip) && ctx.drag_stopped_id() != Some(grip) {
+        state.panel_drag = None;
+    }
     if let Some(panel) = &shell.panel {
         side_panel(ctx, theme, panel, body.min.x + bar_w, body, state, out);
     }
@@ -180,6 +188,9 @@ pub fn show(
     if let Some(modal) = &shell.modal {
         modal_dialog(ctx, theme, modal, screen, state, out);
     }
+    // A field's buffer lives while its field is drawn (a page closed lets its text go).
+    let drawn = std::mem::take(&mut state.drawn_fields);
+    state.fields.retain(|id, _| drawn.contains(id));
 }
 
 /// An area that is exactly `rect`: it takes the pointer there and nowhere else. Left to egui,
@@ -196,6 +207,8 @@ fn fixed_area(id: egui::Id, order: egui::Order, rect: egui::Rect) -> egui::Area 
 
 /// What a dragged panel leaves of the canvas, at the least.
 const CANVAS_KEPT: f32 = 160.0;
+/// The egui id of the panel's resize grip.
+const GRIP_ID: &str = "kit_panel_resize";
 /// The width of the strip along the panel's edge that takes a resize drag.
 const GRIP_W: f32 = 8.0;
 
@@ -404,8 +417,10 @@ fn status_bar(
         }
         ui.allocate_rect(rect, egui::Sense::hover());
     });
-    if let Some((item, anchor)) = menu_anchor {
-        status_menu(ctx, theme, item, anchor, state, out);
+    match menu_anchor {
+        Some((item, anchor)) => status_menu(ctx, theme, item, anchor, state, out),
+        // Its item went (a mode switch, say): the menu is forgotten, not reopened later.
+        None => state.open_menu = None,
     }
 }
 
@@ -704,11 +719,7 @@ fn resize_grip(
 ) {
     // Inside the panel's own area, where egui gives it the pointer (as `panels::resize`).
     let hit = egui::Rect::from_min_max(egui::pos2(rect.max.x - GRIP_W, rect.min.y), rect.max);
-    let resp = ui.interact(
-        hit,
-        egui::Id::new("kit_panel_resize"),
-        egui::Sense::click_and_drag(),
-    );
+    let resp = ui.interact(hit, egui::Id::new(GRIP_ID), egui::Sense::click_and_drag());
     if resp.drag_started_by(egui::PointerButton::Primary) {
         let from = ui
             .input(|i| {
@@ -823,7 +834,14 @@ fn button(
     };
     let galley = ui.painter().layout_no_wrap(label, font, c(ink));
     let size = egui::vec2(galley.size().x + theme.space.md * 2.0, 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    // Keyed by its action, not its place: a page that changes between press and release
+    // never turns the press into another button's click.
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let resp = ui.interact(
+        rect,
+        ui.id().with(("kit_button", &action.id)),
+        egui::Sense::click(),
+    );
     let (fill, stroke) = if action.primary {
         let f = if resp.hovered() {
             fill_tone.with_alpha(0xe6)
@@ -1161,7 +1179,10 @@ fn row_view(ui: &mut egui::Ui, theme: &Theme, row: &Row, out: &mut Vec<String>) 
     } else {
         egui::Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), sense);
+    // Keyed by the row, not its place: a list that reorders between press and release never
+    // opens another row.
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+    let resp = ui.interact(rect, ui.id().with(("kit_row", &row.id)), sense);
     let hovered = ui.rect_contains_pointer(rect);
     let fill = if row.selected {
         Some(theme.surface.selected)
@@ -1482,6 +1503,7 @@ fn block_view(
 
 /// A field's text: the person's while they type, the view's whenever the view's changes.
 fn field_text<'a>(state: &'a mut KitState, id: &str, value: &str) -> &'a mut String {
+    state.drawn_fields.insert(id.to_owned());
     let (text, seen) = state
         .fields
         .entry(id.to_owned())
@@ -2055,6 +2077,45 @@ mod tests {
             );
         }
         assert!(!ui_at(away), "the canvas has the pointer again");
+    }
+
+    /// A drag of the panel's edge cut short by the panel closing leaves nothing behind: when
+    /// it opens again it keeps its width, whatever the pointer does.
+    #[test]
+    fn a_panel_closed_mid_drag_reopens_at_its_width() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = configured_theme();
+        let open = panel_shell(300, PanelBody::List(ListView::default()));
+        let closed = Shell::default();
+        let mut state = KitState::default();
+        let edge = egui::pos2(theme.size.activity_bar + 300.0 - 3.0, 400.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for t in [0.0, 0.05, 0.1] {
+            let moved = vec![egui::Event::PointerMoved(edge)];
+            let _ = pass(&ctx, t, moved, &open, &mut state);
+        }
+        let _ = pass(&ctx, 0.3, vec![button(edge, true)], &open, &mut state);
+        let far = edge + egui::vec2(80.0, 0.0);
+        let _ = pass(
+            &ctx,
+            0.35,
+            vec![egui::Event::PointerMoved(far)],
+            &open,
+            &mut state,
+        );
+        assert!(state.panel_drag.is_some(), "the drag began");
+        // The panel goes while the button is down; the button comes up over the canvas.
+        let _ = pass(&ctx, 0.4, Vec::new(), &closed, &mut state);
+        let _ = pass(&ctx, 0.45, vec![button(far, false)], &closed, &mut state);
+        let verbs = pass(&ctx, 0.5, Vec::new(), &open, &mut state);
+        assert!(state.panel_drag.is_none(), "no drag is left behind");
+        assert!(verbs.is_empty(), "and no width is sent: {verbs:?}");
     }
 
     /// A long meta beside a badge is cut, and the title keeps most of the row.

@@ -692,4 +692,36 @@ mod tests {
             .expect("its yes");
         assert_eq!(yes.intent.0, ["wall.friction.resolve", "14", "--", "done"]);
     }
+
+    /// A dialog asked for by a typed verb gets its page's checks: another host's session, a
+    /// record with no note, a gone record and an answer with no text offer Cancel alone.
+    #[test]
+    fn a_typed_confirm_with_nothing_to_send_offers_only_cancel() {
+        let data = FleetPanelData {
+            sessions: vec![session("laptop", false, "s3", "ended", false)],
+            friction: vec![FleetFrictionHost {
+                host: "hub".into(),
+                local: true,
+                reachable: true,
+                entries: vec![record(15, "open", 1, &[])],
+                ..FleetFrictionHost::default()
+            }],
+            ..FleetPanelData::default()
+        };
+        let (bus, groups) = (BusSnapshot::default(), HashMap::new());
+        for what in [
+            Confirm::Untrack("laptop/claude:s3".into()),
+            Confirm::Resolve("hub/15".into()),
+            Confirm::Resolve("hub/99".into()),
+            Confirm::Answer("hub-d1".into()),
+        ] {
+            let mut state = ShellState::default();
+            state.apply(ShellCmd::Confirm(what.clone()));
+            let modal = shell(&input(&state, &bus, &data, &groups))
+                .modal
+                .expect("a dialog");
+            let ids: Vec<&str> = modal.actions.iter().map(|a| a.id.as_str()).collect();
+            assert_eq!(ids, ["cancel"], "{what:?}");
+        }
+    }
 }

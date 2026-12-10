@@ -1151,7 +1151,11 @@ fn confirm_dialog(input: &ShellInput<'_>, what: &Confirm) -> ui_kit::Modal {
                 vec![
                     text(crate::fleet::DECIDE_ANSWER_PERSON_NOTE.to_owned(), false),
                     text(
-                        crate::fleet::decide_answer_preview(decision, &draft.option, &draft.text),
+                        crate::fleet::decide_answer_preview(
+                            decision,
+                            &draft.option,
+                            draft.text.trim(),
+                        ),
                         true,
                     ),
                 ],
@@ -1229,11 +1233,35 @@ fn confirm_dialog(input: &ShellInput<'_>, what: &Confirm) -> ui_kit::Modal {
             )
         }
     };
+    // A dialog asked for by a typed verb gets the checks its page's button has: with nothing
+    // to send, it says why and offers Cancel alone.
+    let refusal = match what {
+        Confirm::Answer(decision) => input
+            .state
+            .answer
+            .of(decision)
+            .text
+            .trim()
+            .is_empty()
+            .then_some("There is no answer written for it."),
+        Confirm::Untrack(item) => (!ops::session(input, item)
+            .is_some_and(|s| s.local && !s.untracked && !s.session_id.is_empty()))
+        .then_some("This host has no tracked session by that name."),
+        Confirm::Resolve(item) => (!ops::friction(input, item).is_some_and(|(h, r)| {
+            h.local && r.is_open() && !input.state.note.of(item).trim().is_empty()
+        }))
+        .then_some("There is no open record here by that name with a note written for it."),
+        _ => None,
+    };
+    let (blocks, actions) = match refusal {
+        Some(why) => (vec![text(why.to_owned(), false)], vec![cancel]),
+        None => (blocks, vec![cancel, yes.primary()]),
+    };
     ui_kit::Modal {
         id,
         title,
         blocks,
-        actions: vec![cancel, yes.primary()],
+        actions,
         dismiss: verb(["wall.view.confirm", "close"]),
     }
 }
