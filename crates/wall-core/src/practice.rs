@@ -210,3 +210,244 @@ pub struct PracticeAgentStatus {
     /// The bus's `practice_stale`.
     pub stale: bool,
 }
+
+// ── What both layouts do with it ────────────────────────────────────────────
+//
+// The old Practice tab (`wall-ui`'s `panels/docked/fleet/practice.rs`) and the shell's
+// Practice view (`views/practice.rs`) share these: what an edit in progress is and where it
+// stands, the verbs that save, propose and answer, and the lists' filters and order.
+
+/// An edit in progress: the text being written against the file as it stood at `base_blob`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PracticeDraft {
+    pub path: String,
+    pub base_blob: String,
+    pub text: String,
+    pub why: String,
+    /// The proposal this edit accepts (0: none).
+    pub proposal: i64,
+}
+
+/// Where a draft stands against the file the bus now serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftState {
+    /// The file is still at the draft's base.
+    Current,
+    /// The store now holds exactly the draft's text: it was saved.
+    Saved,
+    /// The file changed under the draft (someone else's commit).
+    Moved,
+    /// The file is gone from the store.
+    Gone,
+}
+
+/// Where `draft` stands against what `practice` serves.
+pub fn draft_state(practice: &FleetPractice, draft: &PracticeDraft) -> DraftState {
+    match practice.item(&draft.path) {
+        None => DraftState::Gone,
+        Some(item) if item.blob == draft.base_blob => DraftState::Current,
+        Some(item) if item.content == draft.text => DraftState::Saved,
+        Some(_) => DraftState::Moved,
+    }
+}
+
+/// Whether a draft holds changes (text its file doesn't have), so it must not be replaced.
+pub fn draft_has_changes(practice: &FleetPractice, draft: &PracticeDraft) -> bool {
+    practice
+        .item(&draft.path)
+        .is_none_or(|item| item.content != draft.text)
+}
+
+/// Lines in `new` that `old` lacks, and the reverse (counted as multisets: a size, not a diff).
+pub fn line_changes(old: &str, new: &str) -> (usize, usize) {
+    let mut counts: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    for l in old.lines() {
+        *counts.entry(l).or_default() -= 1;
+    }
+    for l in new.lines() {
+        *counts.entry(l).or_default() += 1;
+    }
+    let added = counts
+        .values()
+        .filter(|&&c| c > 0)
+        .map(|&c| c as usize)
+        .sum();
+    let removed = counts
+        .values()
+        .filter(|&&c| c < 0)
+        .map(|&c| (-c) as usize)
+        .sum();
+    (added, removed)
+}
+
+/// The `wall.practice.edit` argv that saves `draft` (its content after `--`, every byte kept).
+pub fn edit_argv(draft: &PracticeDraft) -> Vec<String> {
+    let mut argv = vec![
+        "wall.practice.edit".to_owned(),
+        draft.path.clone(),
+        "--base".to_owned(),
+        draft.base_blob.clone(),
+        "--why".to_owned(),
+        draft.why.trim().to_owned(),
+    ];
+    if draft.proposal > 0 {
+        argv.push("--proposal".to_owned());
+        argv.push(draft.proposal.to_string());
+    }
+    argv.push("--".to_owned());
+    argv.push(draft.text.clone());
+    argv
+}
+
+/// The `wall.practice.answer` argv that answers proposal `id` (`accept`, `decline`,
+/// `comment` or `withdraw`) with `note`.
+pub fn answer_argv(id: i64, action: &str, note: &str) -> Vec<String> {
+    vec![
+        "wall.practice.answer".to_owned(),
+        id.to_string(),
+        action.to_owned(),
+        "--".to_owned(),
+        note.trim().to_owned(),
+    ]
+}
+
+/// The `wall.practice.propose` argv that proposes `what` for `path` (against `base_blob`
+/// when it is known).
+pub fn propose_argv(path: &str, base_blob: &str, what: &str, why: &str) -> Vec<String> {
+    let mut argv = vec![
+        "wall.practice.propose".to_owned(),
+        path.to_owned(),
+        "--why".to_owned(),
+        why.trim().to_owned(),
+    ];
+    if !base_blob.is_empty() {
+        argv.push("--base".to_owned());
+        argv.push(base_blob.to_owned());
+    }
+    argv.push("--".to_owned());
+    argv.push(what.trim().to_owned());
+    argv
+}
+
+/// Why editing is off on a wall that may not edit.
+pub const EDIT_TAKES_STORE_HOST: &str = "editing takes a person on the store host";
+
+/// What a save or an accept on a boundary file adds to its confirm.
+pub const BOUNDARY_NOTE: &str = "This file holds a security or approval boundary: a change \
+     that loosens it against the baseline needs a person's yes.";
+
+/// Why "Edit to accept" is off for `proposal`, if it is: `draft` is the edit in progress.
+pub fn edit_to_accept_blocked(
+    practice: &FleetPractice,
+    draft: Option<&PracticeDraft>,
+    proposal: &PracticeProposal,
+) -> Option<String> {
+    if !practice.editable {
+        return Some(EDIT_TAKES_STORE_HOST.to_owned());
+    }
+    if practice.item(&proposal.path).is_none() {
+        return Some(format!("{} is not in the store", proposal.path));
+    }
+    match draft {
+        Some(d)
+            if draft_has_changes(practice, d)
+                && (d.path != proposal.path || d.proposal != proposal.id) =>
+        {
+            Some(format!("finish or discard your edit of {} first", d.path))
+        }
+        _ => None,
+    }
+}
+
+/// Whether any of `fields` contains `needle` (already lowercased; empty matches all).
+pub fn matches(needle: &str, fields: &[&str]) -> bool {
+    needle.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(needle))
+}
+
+/// The kinds of store file, in the order the lists group them.
+pub const KIND_ORDER: [&str; 6] = ["rule", "overlay", "skill", "role", "hook", "doc"];
+
+/// Where `kind` sorts among [`KIND_ORDER`] (an unknown kind last).
+pub fn kind_rank(kind: &str) -> usize {
+    KIND_ORDER
+        .iter()
+        .position(|k| *k == kind)
+        .unwrap_or(KIND_ORDER.len())
+}
+
+/// A kind's heading in the lists.
+pub fn kind_heading(kind: &str) -> &'static str {
+    match kind {
+        "rule" => "Rules",
+        "overlay" => "Repo and place overlays",
+        "skill" => "Skills",
+        "role" => "Roles",
+        "hook" => "Hooks",
+        _ => "Store docs",
+    }
+}
+
+/// The files `filter` matches (path, title or summary), by kind, each kind in the store's
+/// INDEX order.
+pub fn filter_files<'a>(practice: &'a FleetPractice, filter: &str) -> Vec<&'a PracticeItem> {
+    let needle = filter.trim().to_lowercase();
+    let mut items: Vec<&PracticeItem> = practice
+        .items
+        .iter()
+        .filter(|i| matches(&needle, &[&i.path, &i.title, &i.summary]))
+        .collect();
+    items.sort_by_key(|i| kind_rank(&i.kind));
+    items
+}
+
+/// The proposals `filter` matches (path, what, why or who), the open first, then the rest in
+/// the bus's order: their indices in `practice.proposals`.
+pub fn filter_proposals(practice: &FleetPractice, filter: &str) -> Vec<usize> {
+    let needle = filter.trim().to_lowercase();
+    let mut order: Vec<usize> = (0..practice.proposals.len())
+        .filter(|&i| {
+            let pr = &practice.proposals[i];
+            matches(&needle, &[&pr.path, &pr.what, &pr.why, &pr.proposed_by])
+        })
+        .collect();
+    order.sort_by_key(|&i| !practice.proposals[i].is_open());
+    order
+}
+
+/// The changelog entries `filter` matches (heading or body), newest first: their indices in
+/// `practice.changelog` (which keeps them newest last).
+pub fn filter_changelog(practice: &FleetPractice, filter: &str) -> Vec<usize> {
+    let needle = filter.trim().to_lowercase();
+    (0..practice.changelog.len())
+        .rev()
+        .filter(|&i| {
+            let e = &practice.changelog[i];
+            matches(&needle, &[&e.heading, &e.body])
+        })
+        .collect()
+}
+
+/// A size in bytes as a person reads it (`812 B`, `2.1 KB`).
+pub fn kb(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+/// A commit's short id.
+pub fn short(sha: &str) -> &str {
+    sha.get(..8).unwrap_or(sha)
+}
+
+/// A file's size and what it adds to an always-on set (`2.1 KB always-on`).
+pub fn size_text(item: &PracticeItem) -> String {
+    if item.rendered_bytes == 0 {
+        kb(item.bytes)
+    } else if item.rendered_bytes == item.bytes {
+        format!("{} always-on", kb(item.bytes))
+    } else {
+        format!("{} · {} always-on", kb(item.bytes), kb(item.rendered_bytes))
+    }
+}

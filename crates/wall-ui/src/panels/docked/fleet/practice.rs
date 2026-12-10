@@ -8,7 +8,12 @@
 use std::collections::BTreeSet;
 
 use wall_core::fleet::FleetTab;
-use wall_core::practice::{FleetPractice, PracticeChangelogEntry, PracticeItem, PracticeProposal};
+pub(crate) use wall_core::practice::{draft_state, line_changes, DraftState, PracticeDraft};
+use wall_core::practice::{
+    edit_to_accept_blocked as edit_blocked_by, filter_changelog, filter_files, filter_proposals,
+    kb, kind_heading, short, FleetPractice, PracticeChangelogEntry, PracticeItem, PracticeProposal,
+    BOUNDARY_NOTE, EDIT_TAKES_STORE_HOST,
+};
 use wall_core::router::encode_call_invocation;
 
 use crate::panels::card::Card;
@@ -51,17 +56,6 @@ impl PracticeSection {
     }
 }
 
-/// An edit in progress: the text being written against the file as it stood at `base_blob`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PracticeDraft {
-    pub path: String,
-    pub base_blob: String,
-    pub text: String,
-    pub why: String,
-    /// The proposal this edit accepts (0: none).
-    pub proposal: i64,
-}
-
 /// View-only Practice tab state (never written to disk; a draft is lost with the wall).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PracticeUiState {
@@ -94,71 +88,19 @@ pub(crate) fn practice_propose_why_input_id() -> egui::Id {
 
 /// The verb that saves `draft` (argv-encoded: its content keeps every byte).
 pub(crate) fn edit_verb(draft: &PracticeDraft) -> String {
-    let mut argv = vec![
-        "wall.practice.edit".to_string(),
-        draft.path.clone(),
-        "--base".to_string(),
-        draft.base_blob.clone(),
-        "--why".to_string(),
-        draft.why.trim().to_string(),
-    ];
-    if draft.proposal > 0 {
-        argv.push("--proposal".to_string());
-        argv.push(draft.proposal.to_string());
-    }
-    argv.push("--".to_string());
-    argv.push(draft.text.clone());
-    encode_call_invocation(&argv)
+    encode_call_invocation(&wall_core::practice::edit_argv(draft))
 }
 
 /// The verb that answers proposal `id`.
 pub(crate) fn answer_verb(id: i64, action: &str, note: &str) -> String {
-    encode_call_invocation(&[
-        "wall.practice.answer".to_string(),
-        id.to_string(),
-        action.to_string(),
-        "--".to_string(),
-        note.trim().to_string(),
-    ])
+    encode_call_invocation(&wall_core::practice::answer_argv(id, action, note))
 }
 
 /// The verb that proposes a change to `path`.
 pub(crate) fn propose_verb(path: &str, base_blob: &str, what: &str, why: &str) -> String {
-    let mut argv = vec![
-        "wall.practice.propose".to_string(),
-        path.to_string(),
-        "--why".to_string(),
-        why.trim().to_string(),
-    ];
-    if !base_blob.is_empty() {
-        argv.push("--base".to_string());
-        argv.push(base_blob.to_string());
-    }
-    argv.push("--".to_string());
-    argv.push(what.trim().to_string());
-    encode_call_invocation(&argv)
-}
-
-/// Where a draft stands against the file the bus now serves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DraftState {
-    /// The file is still at the draft's base.
-    Current,
-    /// The store now holds exactly the draft's text: it was saved.
-    Saved,
-    /// The file changed under the draft (someone else's commit).
-    Moved,
-    /// The file is gone from the store.
-    Gone,
-}
-
-pub(crate) fn draft_state(practice: &FleetPractice, draft: &PracticeDraft) -> DraftState {
-    match practice.item(&draft.path) {
-        None => DraftState::Gone,
-        Some(item) if item.blob == draft.base_blob => DraftState::Current,
-        Some(item) if item.content == draft.text => DraftState::Saved,
-        Some(_) => DraftState::Moved,
-    }
+    encode_call_invocation(&wall_core::practice::propose_argv(
+        path, base_blob, what, why,
+    ))
 }
 
 /// Whether the confirm for `key` still applies to what the bus serves.
@@ -183,65 +125,6 @@ pub(crate) fn practice_confirm_valid(
             .is_ok_and(|id| p.proposals.iter().any(|pr| pr.id == id && pr.is_open()));
     }
     false
-}
-
-/// Lines in `new` that `old` lacks, and the reverse (counted as multisets: a size, not a diff).
-pub(crate) fn line_changes(old: &str, new: &str) -> (usize, usize) {
-    let mut counts: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
-    for l in old.lines() {
-        *counts.entry(l).or_default() -= 1;
-    }
-    for l in new.lines() {
-        *counts.entry(l).or_default() += 1;
-    }
-    let added = counts
-        .values()
-        .filter(|&&c| c > 0)
-        .map(|&c| c as usize)
-        .sum();
-    let removed = counts
-        .values()
-        .filter(|&&c| c < 0)
-        .map(|&c| (-c) as usize)
-        .sum();
-    (added, removed)
-}
-
-/// Whether any of `fields` contains `needle` (already lowercased; empty matches all).
-fn matches(needle: &str, fields: &[&str]) -> bool {
-    needle.is_empty() || fields.iter().any(|f| f.to_lowercase().contains(needle))
-}
-
-fn kb(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    }
-}
-
-fn short(sha: &str) -> &str {
-    sha.get(..8).unwrap_or(sha)
-}
-
-fn kind_heading(kind: &str) -> &'static str {
-    match kind {
-        "rule" => "Rules",
-        "overlay" => "Repo and place overlays",
-        "skill" => "Skills",
-        "role" => "Roles",
-        "hook" => "Hooks",
-        _ => "Store docs",
-    }
-}
-
-const KIND_ORDER: [&str; 6] = ["rule", "overlay", "skill", "role", "hook", "doc"];
-
-fn kind_rank(kind: &str) -> usize {
-    KIND_ORDER
-        .iter()
-        .position(|k| *k == kind)
-        .unwrap_or(KIND_ORDER.len())
 }
 
 fn label(ui: &mut egui::Ui, text: impl Into<String>, size: f32, color: egui::Color32) {
@@ -404,11 +287,6 @@ fn draft_banner(ui: &mut egui::Ui, ps: &mut PracticeUiState, p: &FleetPractice, 
     });
 }
 
-/// Whether a draft holds changes (text its file doesn't have), so it must not be replaced.
-fn draft_has_changes(p: &FleetPractice, d: &PracticeDraft) -> bool {
-    p.item(&d.path).is_none_or(|item| item.content != d.text)
-}
-
 fn summary_line(ui: &mut egui::Ui, p: &FleetPractice) {
     let mut line = WrapText::new()
         .mono(clean_line(&p.store_id), 10.5, DESC_TEXT)
@@ -475,13 +353,7 @@ fn file_card(p: &FleetPractice, item: &PracticeItem) -> Card {
     for scope in &item.scopes {
         header = header.pill(clean_line(scope), 10.0, BLUE_ACCENT, FIELD_BG);
     }
-    let size = if item.rendered_bytes == 0 {
-        kb(item.bytes)
-    } else if item.rendered_bytes == item.bytes {
-        format!("{} always-on", kb(item.bytes))
-    } else {
-        format!("{} · {} always-on", kb(item.bytes), kb(item.rendered_bytes))
-    };
+    let size = wall_core::practice::size_text(item);
     header = header.mono(format!("{size}  "), 10.0, MUTED);
     if item.boundary {
         header = header.pill("boundary", 10.0, ERR_RED, RED_BG);
@@ -530,13 +402,8 @@ fn files_section(
     let open_item = ps.open_path.as_deref().and_then(|path| p.item(path));
     let Some(item) = open_item else {
         ps.open_path = None;
-        let mut items: Vec<&PracticeItem> = p
-            .items
-            .iter()
-            .filter(|i| matches(needle, &[&i.path, &i.title, &i.summary]))
-            .collect();
-        // Group by kind; within a kind keep the store's INDEX order.
-        items.sort_by_key(|i| kind_rank(&i.kind));
+        // Grouped by kind; within a kind in the store's INDEX order.
+        let items = filter_files(p, needle);
         let mut open = None;
         egui::ScrollArea::vertical()
             .id_salt("wall_fleet_practice_files")
@@ -744,10 +611,8 @@ pub(crate) fn save_confirm(
         clean_line(draft.why.trim()),
     );
     if item.boundary {
-        body.push_str(
-            ". This file holds a security or approval boundary: a change that loosens it \
-             against the baseline needs a person's yes.",
-        );
+        body.push_str(". ");
+        body.push_str(BOUNDARY_NOTE);
     }
     PendingConfirm {
         tab: FleetTab::Practice,
@@ -863,13 +728,8 @@ fn changelog_section(ui: &mut egui::Ui, p: &FleetPractice, w: f32, needle: &str)
         return;
     }
     // Newest first (the store keeps them newest last).
-    for (i, e) in p
-        .changelog
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, e)| matches(needle, &[&e.heading, &e.body]))
-    {
+    for i in filter_changelog(p, needle) {
+        let e = &p.changelog[i];
         ui.push_id(("practice_changelog", i), |ui| {
             changelog_card(e).show(ui, w)
         });
@@ -904,21 +764,7 @@ fn edit_to_accept_blocked(
     ps: &PracticeUiState,
     pr: &PracticeProposal,
 ) -> Option<String> {
-    if !p.editable {
-        return Some("editing takes a person on the store host".to_string());
-    }
-    if p.item(&pr.path).is_none() {
-        return Some(format!("{} is not in the store", clean_line(&pr.path)));
-    }
-    match ps.draft.as_ref() {
-        Some(d) if draft_has_changes(p, d) && (d.path != pr.path || d.proposal != pr.id) => {
-            Some(format!(
-                "finish or discard your edit of {} first",
-                clean_line(&d.path)
-            ))
-        }
-        _ => None,
-    }
+    edit_blocked_by(p, ps.draft.as_ref(), pr).map(|why| clean_line(&why))
 }
 
 pub(crate) fn proposal_card(
@@ -1001,11 +847,7 @@ pub(crate) fn proposal_card(
                 edit_blocked.unwrap_or_default(),
             )
         } else {
-            card.action_tip(
-                "Accept",
-                editable,
-                "editing takes a person on the store host",
-            )
+            card.action_tip("Accept", editable, EDIT_TAKES_STORE_HOST)
         };
         card = card.action_enabled("Decline", true).action_tip(
             "Comment",
@@ -1062,14 +904,7 @@ fn proposals_section(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Open first, then the rest in the bus's order.
-            let mut order: Vec<usize> = (0..p.proposals.len())
-                .filter(|&i| {
-                    let pr = &p.proposals[i];
-                    matches(needle, &[&pr.path, &pr.what, &pr.why, &pr.proposed_by])
-                })
-                .collect();
-            order.sort_by_key(|&i| !p.proposals[i].is_open());
-            for i in order {
+            for i in filter_proposals(p, needle) {
                 let pr = &p.proposals[i];
                 let resp = ui
                     .push_id(("practice_proposal", pr.id), |ui| {
