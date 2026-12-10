@@ -14,6 +14,8 @@
 
 use std::sync::Arc;
 
+use agent_wire::text::is_unsafe_display_char;
+
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 
 /// The narrowest a wrapping box is laid out at. A zero, negative or NaN width would put a
@@ -23,6 +25,48 @@ pub(crate) const MIN_WRAP_W: f32 = 24.0;
 /// Horizontal padding inside a pill: a no-break space, the one space egui never breaks a
 /// line at, so a line cannot end on a pill's padding.
 const PILL_PAD: char = '\u{A0}';
+
+/// Upper bound on detail text bodies so an enormous note or task body never stalls layout.
+pub(crate) const MAX_DETAIL_CHARS: usize = 8192;
+
+fn clean_with_mode(raw: &str, flatten_breaks: bool) -> String {
+    let sanitized = super::keycaps_for_fonts(raw);
+    let mut out = String::with_capacity(sanitized.len().min(MAX_DETAIL_CHARS));
+    let mut count = 0usize;
+    let mut truncated = false;
+    for c in sanitized.chars() {
+        if is_unsafe_display_char(c) {
+            continue;
+        }
+        if count >= MAX_DETAIL_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(if flatten_breaks && matches!(c, '\n' | '\t') {
+            ' '
+        } else {
+            c
+        });
+        count += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+/// Sanitize untrusted multiline text for display: strips control/bidi characters and caps
+/// total length. Keycaps (`⇧⌥⌃⌘`) stay when the wall's fonts loaded (they draw them; the
+/// `panels::text` tests), and are spelled out when they did not (`keycaps_for_fonts`).
+pub(crate) fn clean_text(raw: &str) -> String {
+    clean_with_mode(raw, false)
+}
+
+/// Sanitize an untrusted string for a wrapping row: [`clean_text`] (capped at
+/// [`MAX_DETAIL_CHARS`]) with line breaks and tabs as spaces, so a row reads as one paragraph.
+pub(crate) fn clean_line(raw: &str) -> String {
+    clean_with_mode(raw, true)
+}
 
 /// Which face a span is set in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,6 +788,45 @@ fn first_row_in_view(height: impl Fn(usize) -> f32, len: usize, gap: f32, y: f32
 
 #[cfg(test)]
 mod tests {
+    use super::{clean_line, clean_text, MAX_DETAIL_CHARS};
+
+    #[test]
+    fn clean_text_and_clean_line_strip_unsafe_display_chars() {
+        let dirty = "ok\u{034F}cgj\u{E0041}tag\u{200B}zwsp\u{202E}rlo\x1b[31m•é";
+        assert_eq!(clean_text(dirty), "okcgjtagzwsprlo[31m•é");
+        assert_eq!(clean_line(dirty), "okcgjtagzwsprlo[31m•é");
+    }
+
+    #[test]
+    fn clean_line_drops_cr_and_flattens_newline_and_tab_to_space() {
+        let input = "a\r\nb\tc\rd";
+        assert_eq!(clean_text(input), "a\nb\tcd");
+        assert_eq!(clean_line(input), "a b cd");
+    }
+
+    #[test]
+    fn clean_text_and_clean_line_truncate_at_max_detail_chars() {
+        let exact = "x".repeat(MAX_DETAIL_CHARS);
+        assert_eq!(clean_text(&exact), exact);
+        assert_eq!(clean_line(&exact), exact);
+
+        // Trailing unsafe chars after the limit do not trigger truncation.
+        let exact_plus_unsafe = format!("{exact}\r\u{034F}\u{200B}\u{202E}\u{E0041}");
+        assert_eq!(clean_text(&exact_plus_unsafe), exact);
+        assert_eq!(clean_line(&exact_plus_unsafe), exact);
+
+        // One extra safe char triggers ellipsis after MAX_DETAIL_CHARS chars.
+        let over = format!("{exact}y");
+        let expected_over = format!("{exact}…");
+        assert_eq!(clean_text(&over), expected_over);
+        assert_eq!(clean_line(&over), expected_over);
+
+        // Single-pass clean_line drops `\r`, flattens `\n`/`\t` to `' '`, and counts toward limit.
+        let prefix = "a".repeat(MAX_DETAIL_CHARS - 2);
+        let line_over = format!("{prefix}\r\n\tb");
+        assert_eq!(clean_line(&line_over), format!("{prefix}  …"));
+    }
+
     use super::*;
 
     fn ctx() -> egui::Context {

@@ -2545,6 +2545,12 @@ impl WallModel {
     }
 
     /// Set the command palette's size (`wall.palette size`).
+    /// Change what the shell shows (`wall.view*`).
+    pub fn update_shell(&mut self, change: impl FnOnce(&mut crate::views::ShellState)) {
+        self.store.update_shell(change);
+        self.notify_changed();
+    }
+
     pub fn set_palette_size(&mut self, size: crate::dock::PanelSize) {
         self.store.set_palette_size(size);
         self.notify_changed();

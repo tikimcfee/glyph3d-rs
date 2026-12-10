@@ -3200,21 +3200,42 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         },
     );
 
-    const CONFIRM_USAGE: &str =
-        "usage: wall.view.confirm cleanup <name[@host]> | cancel <task> | answer <decision> | close";
+    const CONFIRM_USAGE: &str = "usage: wall.view.confirm cleanup <name[@host]> | cancel <task> \
+         | answer <decision> | untrack <host>/<session> | resolve <host>/<number> | prune <days> \
+         | close";
     reg(
         router,
         "wall.view",
-        "[open|toggle] wall|agents|tasks|decisions | close",
-        "Open a view of the shell's side panel (the activity bar's), toggle it, or close the panel",
+        "[open|toggle] <view> | close | width <px>|default",
+        "Open a view of the shell's side panel (the activity bar's: wall, agents, tasks, \
+         decisions, sessions, friction, practice, history, data, usage), toggle it, close the \
+         panel, or set its width",
         |args, wall| {
-            use crate::views::{ShellCmd, ShellView};
+            use crate::views::{ShellCmd, ShellView, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH};
             let view = |w: Option<&String>| {
-                w.and_then(|w| ShellView::parse(w))
-                    .ok_or_else(|| "name a view: wall, agents, tasks or decisions".to_owned())
+                w.and_then(|w| ShellView::parse(w)).ok_or_else(|| {
+                    let names: Vec<&str> = ShellView::ALL.iter().map(|v| v.as_str()).collect();
+                    format!("name a view: {}", names.join(", "))
+                })
             };
             let cmd = match args.first().map(String::as_str) {
                 Some("close") => ShellCmd::Close,
+                Some("width") => match args.get(1).map(String::as_str) {
+                    Some("default") => ShellCmd::Width(None),
+                    Some(px) => {
+                        let w = px
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|w| w.is_finite())
+                            .ok_or_else(|| format!("width takes px or default, not '{px}'"))?;
+                        let (lo, hi) = (f64::from(PANEL_MIN_WIDTH), f64::from(PANEL_MAX_WIDTH));
+                        if !(lo..=hi).contains(&w) {
+                            return Err(format!("the panel is {lo}..={hi} px wide, not {w}"));
+                        }
+                        ShellCmd::Width(Some(w.round() as u32))
+                    }
+                    None => return Err("width takes px or default".to_owned()),
+                },
                 Some("open") => ShellCmd::Open(view(args.get(1))?),
                 Some("toggle") => ShellCmd::Toggle(view(args.get(1))?),
                 _ => ShellCmd::Open(view(args.first())?),
@@ -3239,18 +3260,48 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         },
     );
 
-    for (name, view, what) in [
-        ("wall.view.task", crate::views::ShellView::Tasks, "a task"),
+    for (name, view, what, usage) in [
+        (
+            "wall.view.task",
+            crate::views::ShellView::Tasks,
+            "a task",
+            "<id>",
+        ),
         (
             "wall.view.decision",
             crate::views::ShellView::Decisions,
             "a decision",
+            "<id>",
+        ),
+        (
+            "wall.view.session",
+            crate::views::ShellView::Sessions,
+            "a session",
+            "<host>/<harness>:<id>",
+        ),
+        (
+            "wall.view.friction",
+            crate::views::ShellView::Friction,
+            "a friction record",
+            "<host>/<number>",
+        ),
+        (
+            "wall.view.data",
+            crate::views::ShellView::Data,
+            "the Data view's page",
+            "keep",
+        ),
+        (
+            "wall.view.practice",
+            crate::views::ShellView::Practice,
+            "a practice file or proposal",
+            "<item>",
         ),
     ] {
         reg(
             router,
             name,
-            "<id>",
+            usage,
             &format!("Open {what}'s detail page in the shell's side panel"),
             move |args, wall| {
                 let id = args
@@ -3306,6 +3357,23 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.view.note",
+        "<item> [text…]",
+        "Draft a person's note for an item in the shell (a friction record's resolution)",
+        |args, wall| {
+            let item = args
+                .first()
+                .filter(|s| !s.is_empty())
+                .ok_or("usage: wall.view.note <item> [text…]")?
+                .clone();
+            let text = args[1..].join(" ");
+            let data = wall.shell_cmd(crate::views::ShellCmd::Note { item, text })?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
         "wall.view.back",
         "",
         "Back from a detail page to its list",
@@ -3350,8 +3418,8 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.view.confirm",
-        "cleanup <name[@host]> | cancel <task> | answer <decision> | close",
-        "Ask a person to confirm cleaning up an agent, cancelling a task or staging an answer (a dialog), or close the dialog",
+        "cleanup <name[@host]> | cancel <task> | answer <decision> | untrack <host>/<session> | resolve <host>/<number> | prune <days> | close",
+        "Ask a person to confirm cleaning up an agent, cancelling a task, staging an answer, untracking a session or resolving linked friction (a dialog), or close the dialog",
         |args, wall| {
             use crate::views::{Confirm, ShellCmd};
             let cmd = match (args.first().map(String::as_str), args.get(1)) {
@@ -3359,6 +3427,15 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     "cleanup" => ShellCmd::Confirm(Confirm::Cleanup(target.clone())),
                     "cancel" => ShellCmd::Confirm(Confirm::Cancel(target.clone())),
                     "answer" => ShellCmd::Confirm(Confirm::Answer(target.clone())),
+                    "untrack" => ShellCmd::Confirm(Confirm::Untrack(target.clone())),
+                    "resolve" => ShellCmd::Confirm(Confirm::Resolve(target.clone())),
+                    "prune" => ShellCmd::Confirm(Confirm::Prune(
+                        target
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|d| *d > 0)
+                            .ok_or("prune takes the days, a whole number above zero")?,
+                    )),
                     _ => return Err(CONFIRM_USAGE.into()),
                 },
                 (Some("close"), _) => ShellCmd::Dismiss,
@@ -5227,9 +5304,9 @@ mod tests {
         // + wall.task.{claim,update,done} + wall.decision.answer +
         // wall.friction.resolve + wall.practice.{edit,propose,answer} +
         // wall.agent.{new,form} + wall.kit
-        // + wall.view{,.agent,.task,.decision,.list,.answer,.back,.sort,.fold,.filter,
-        // .confirm,.rail} + call + help.
-        assert_eq!(cmds.len(), 122);
+        // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
+        // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail} + call + help.
+        assert_eq!(cmds.len(), 127);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

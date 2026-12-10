@@ -1087,11 +1087,11 @@ impl WallAgents {
         //    flag changed. While the window is hidden (`!self.visible`), pixel-only demand drops
         //    to false/`None` and only `bus_requested` keeps the feed alive. `tasks`/`decisions`
         //    slices are wanted ONLY while visible, the agent feed runs, AND something shows work
-        //    (docked Tasks/Decisions tab, topbar badge, or a team chip on screen). Non-work Fleet
-        //    tabs (`sessions`, `friction`, `history`, `data`, `usage`) request their backing slice
-        //    ONLY while visible and that tab is open.
-        let fleet_panel = wall.fleet_panel().clone();
-        let fleet_panel_open = fleet_panel.open;
+        //    (the shell's Tasks/Decisions view or the docked tab, the topbar badge, or a team chip
+        //    on screen). Non-work tabs (`sessions`, `friction`, `history`, `data`, `usage`)
+        //    request their backing slice ONLY while visible and that tab shows
+        //    (`Wall::fleet_tab_shown`: the shell's view, else the docked panel's tab).
+        let fleet_panel_open = wall.fleet_panel().open;
         let want_fleet = if self.visible {
             any_open_view
                 || self.any_agent_terminal(wall)
@@ -1109,12 +1109,13 @@ impl WallAgents {
             self.bus_requested
         };
         let want_sessions = self.visible && any_open_view;
-        let shows_work = (fleet_panel_open && fleet_panel.tab.shows_work())
+        let tab_shown = wall.fleet_tab_shown();
+        let shows_work = tab_shown.is_some_and(FleetTab::shows_work)
             || self.topbar_badge_shown
             || wall.has_team_chips();
         let want_work = self.visible && want_fleet && shows_work;
-        let wanted_tab_slice = if self.visible && fleet_panel_open {
-            fleet_tab_slice(fleet_panel.tab)
+        let wanted_tab_slice = if self.visible {
+            tab_shown.and_then(fleet_tab_slice)
         } else {
             None
         };

@@ -817,6 +817,88 @@ impl FleetPanelData {
     }
 }
 
+/// One line of the Friction list: a host's header, its error, or one of its records
+/// (indices into [`FleetPanelData::friction`] and the host's entries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrictionDisplayItem {
+    HostHeader(usize),
+    HostError(usize),
+    Entry(usize, usize),
+}
+
+/// The sessions whose id, host, agent, project, title or harness has `filter` in it (any
+/// case), in the order read.
+pub fn filter_sessions(sessions: &[FleetSessionRow], filter: &str) -> Vec<usize> {
+    let needle = filter.trim().to_ascii_lowercase();
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            needle.is_empty()
+                || s.session_id.to_ascii_lowercase().contains(&needle)
+                || s.host.to_ascii_lowercase().contains(&needle)
+                || s.agent.to_ascii_lowercase().contains(&needle)
+                || s.project.to_ascii_lowercase().contains(&needle)
+                || s.title.to_ascii_lowercase().contains(&needle)
+                || s.harness.to_ascii_lowercase().contains(&needle)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// The friction list: each host's header, its error, then its records with `filter` in their
+/// summary, kind or number: the open first, the most voted first, then by number.
+pub fn filter_sort_friction(
+    friction: &[FleetFrictionHost],
+    filter: &str,
+) -> Vec<FrictionDisplayItem> {
+    let needle = filter.trim().to_ascii_lowercase();
+    let mut items = Vec::new();
+    for (hi, host) in friction.iter().enumerate() {
+        items.push(FrictionDisplayItem::HostHeader(hi));
+        if !host.error.is_empty() {
+            items.push(FrictionDisplayItem::HostError(hi));
+        }
+        let mut entries: Vec<usize> = host
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                needle.is_empty()
+                    || r.summary.to_ascii_lowercase().contains(&needle)
+                    || r.kind.to_ascii_lowercase().contains(&needle)
+                    || r.id.to_string().contains(&needle)
+            })
+            .map(|(ei, _)| ei)
+            .collect();
+        entries.sort_by_key(|&ei| {
+            let r = &host.entries[ei];
+            (u8::from(!r.is_open()), std::cmp::Reverse(r.votes), r.id)
+        });
+        for ei in entries {
+            items.push(FrictionDisplayItem::Entry(hi, ei));
+        }
+    }
+    items
+}
+
+/// The commands whose command line, host, agent or error has `filter` in it (any case).
+pub fn filter_history(history: &[FleetHistoryRow], filter: &str) -> Vec<usize> {
+    let needle = filter.trim().to_ascii_lowercase();
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| {
+            needle.is_empty()
+                || h.command_line.to_ascii_lowercase().contains(&needle)
+                || h.host.to_ascii_lowercase().contains(&needle)
+                || h.agent.to_ascii_lowercase().contains(&needle)
+                || h.error.to_ascii_lowercase().contains(&needle)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

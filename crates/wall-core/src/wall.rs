@@ -1003,8 +1003,6 @@ struct WallCore {
     agent_last_dirs: std::collections::BTreeMap<String, String>,
     /// The UI kit's gallery page while it shows (`wall.kit`).
     kit_gallery: Option<String>,
-    /// What the shell shows (`wall.view*`).
-    shell: crate::views::ShellState,
     close_hold: Option<CloseHold>,
     palette_open: bool,
     field_focus: FieldFocus,
@@ -1887,7 +1885,6 @@ impl WallCore {
             refused_agent_form: None,
             agent_last_dirs: std::collections::BTreeMap::new(),
             kit_gallery: None,
-            shell: crate::views::ShellState::default(),
             close_hold: None,
             palette_open: false,
             field_focus: FieldFocus::None,
@@ -6797,11 +6794,12 @@ impl WallApi for WallCore {
     }
 
     fn shell_cmd(&mut self, cmd: crate::views::ShellCmd) -> Result<Value, String> {
-        self.shell.apply(cmd);
-        self.model.notify_changed();
+        self.model.update_shell(|s| s.apply(cmd));
+        let shell = self.model.store().shell();
         Ok(json!({
-            "view": self.shell.view.map(crate::views::ShellView::as_str),
-            "detail": self.shell.detail,
+            "view": shell.view.map(crate::views::ShellView::as_str),
+            "detail": shell.detail,
+            "width": shell.width,
         }))
     }
 
@@ -10577,7 +10575,23 @@ impl Wall {
 
     /// What the shell shows (`wall.view*`).
     pub fn shell_state(&self) -> &crate::views::ShellState {
-        &self.router.context.shell
+        self.router.context.model.store().shell()
+    }
+
+    /// The fleet tab whose data shows: the shell's open view's while the `uiShell` setting is
+    /// on and it shows one, else the Fleet panel's while it is open. The agents feed reads
+    /// that tab's slice.
+    pub fn fleet_tab_shown(&self) -> Option<crate::fleet::FleetTab> {
+        let ctx = &self.router.context;
+        let from_shell = ctx
+            .model
+            .config()
+            .ui_shell
+            .then(|| ctx.model.store().shell().view)
+            .flatten()
+            .and_then(crate::views::ShellView::fleet_tab);
+        let panel = &ctx.fleet_panel;
+        from_shell.or_else(|| panel.open.then_some(panel.tab))
     }
 
     /// The task or decision whose detail page is showing (the shell's, else the Fleet
@@ -10586,7 +10600,7 @@ impl Wall {
         use crate::fleet::FleetTab;
         use crate::views::ShellView;
         let ctx = &self.router.context;
-        let shell = &ctx.shell;
+        let shell = ctx.model.store().shell();
         let from_shell = ctx
             .model
             .config()
@@ -10643,7 +10657,7 @@ impl Wall {
         let known = self.fleet_work().filter(|w| w.known);
         let store = ctx.model.store();
         let input = crate::views::ShellInput {
-            state: &ctx.shell,
+            state: store.shell(),
             bus: &bus,
             terminals: &terminals,
             groups: &groups,
@@ -10655,7 +10669,6 @@ impl Wall {
             open_decisions: known.map(|w| w.open_decisions().len()),
             work: known,
             work_data: self.fleet_data(),
-            fleet_tab: ctx.fleet_panel.open.then_some(ctx.fleet_panel.tab),
             settings_open: store.settings_panel().open,
             help_open: store.help_panel().open,
         };

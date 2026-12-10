@@ -603,6 +603,12 @@ struct StoreDocumentRef<'a> {
     teamed: &'a BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     clips: &'a BTreeMap<String, crate::clips::Clip>,
+    #[serde(skip_serializing_if = "is_default_shell")]
+    shell: &'a crate::views::ShellState,
+}
+
+fn is_default_shell(shell: &&crate::views::ShellState) -> bool {
+    **shell == crate::views::ShellState::default()
 }
 
 /// Durable wall state scoped by name and persisted atomically through [`Storage`].
@@ -635,6 +641,10 @@ pub struct WallStore {
     clips: BTreeMap<String, crate::clips::Clip>,
     /// Stored clips that could not be read, and why: left out at load.
     rejected_clips: Vec<(String, String)>,
+    /// What the shell shows (`wall.view*`), as far as it is kept ([`ShellState::kept`]).
+    ///
+    /// [`ShellState::kept`]: crate::views::ShellState::kept
+    shell: crate::views::ShellState,
 }
 
 impl WallStore {
@@ -725,6 +735,15 @@ impl WallStore {
             .map(|size| size.within(&PALETTE_LIMITS))
             .unwrap_or_default();
 
+        // One the store cannot read starts the shell as new; nothing else rides on it.
+        let shell: crate::views::ShellState = field("shell")
+            .and_then(|v| serde_json::from_value::<crate::views::ShellState>(v.clone()).ok())
+            .map(|mut s| {
+                s.apply(crate::views::ShellCmd::Width(s.width));
+                s
+            })
+            .unwrap_or_default();
+
         let teamed: BTreeSet<String> = field("teamed")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
             .map(|v| v.into_iter().filter(|id| !id.is_empty()).collect())
@@ -775,6 +794,7 @@ impl WallStore {
             teamed,
             clips,
             rejected_clips,
+            shell,
         };
         let _ = store.migrate_legacy_remote_shorthand_ids();
         store
@@ -826,6 +846,7 @@ impl WallStore {
             palette: &self.palette,
             teamed: &self.teamed,
             clips: &self.clips,
+            shell: &self.shell,
         };
         let mut bytes =
             serde_json::to_vec_pretty(&doc).expect("WallStore document always serializes");
@@ -1495,6 +1516,20 @@ impl WallStore {
     /// docked form).
     pub fn palette_size(&self) -> PanelSize {
         self.palette
+    }
+
+    /// What the shell shows (`wall.view*`).
+    pub fn shell(&self) -> &crate::views::ShellState {
+        &self.shell
+    }
+
+    /// Change what the shell shows; saved when what is kept changed.
+    pub fn update_shell(&mut self, change: impl FnOnce(&mut crate::views::ShellState)) {
+        let before = self.shell.kept();
+        change(&mut self.shell);
+        if self.shell.kept() != before {
+            self.persist();
+        }
     }
 
     /// Set the command palette's size (`wall.palette size`).

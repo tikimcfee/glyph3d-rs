@@ -188,6 +188,7 @@ pub fn gallery(page: &str) -> Shell {
                 tone: Tone::Warn,
                 title: "Wants to run Bash".to_owned(),
                 body: Some("cargo nextest run -p wall-core -p wall-ui".to_owned()),
+                mono: true,
                 actions: vec![
                     Action::new("approve", "Approve", kit("detail"))
                         .tone(Tone::Ok)
@@ -290,6 +291,8 @@ pub fn gallery(page: &str) -> Shell {
                 PanelBody::List(list)
             },
             wide,
+            width: None,
+            resize: None,
         }),
         status,
         toasts: vec![Toast {

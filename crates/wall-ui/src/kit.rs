@@ -4,6 +4,7 @@
 //! (a field's text while typed, an open status menu): what is shown comes from the view.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ui_kit::{
     Action, ActivityBar, ActivityItem, Badge, Block, Detail, Fact, Icon, Intent, ListView, Modal,
@@ -11,6 +12,7 @@ use ui_kit::{
 };
 
 use crate::panels::layer;
+use crate::panels::text::{clean_line, clean_text, MIN_WRAP_W};
 
 /// The theme the kit draws in: `[wall.theme]` from the settings, else the compiled defaults'
 /// (an override that doesn't parse is reported, not drawn).
@@ -33,6 +35,9 @@ pub struct KitState {
     fields: BTreeMap<String, (String, String)>,
     /// The status item whose click menu is open.
     open_menu: Option<String>,
+    /// The side panel's edge while it is dragged: the width it had and where the pointer
+    /// went down.
+    panel_drag: Option<(f32, f32)>,
 }
 
 fn c(rgba: Rgba) -> egui::Color32 {
@@ -102,6 +107,55 @@ fn emit(out: &mut Vec<String>, intent: &Intent) {
     }
 }
 
+/// `text` laid out to wrap at `width` (at words; a token wider than the line breaks inside
+/// it), cleaned of what a display must not draw (`clean_text`): the kit's one way to lay out
+/// a view's text, which comes from other agents and hosts.
+fn wrap_galley(
+    p: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    width: f32,
+) -> Arc<egui::Galley> {
+    p.layout_job(egui::text::LayoutJob::simple(
+        clean_text(text),
+        font,
+        color,
+        width.max(MIN_WRAP_W),
+    ))
+}
+
+/// `text` on one line cut with `…` to `width`, and whether it was cut.
+fn line_galley(
+    p: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    width: f32,
+) -> (Arc<egui::Galley>, bool) {
+    crate::panels::text::elide_galley(p, &clean_line(text), font, color, width.max(MIN_WRAP_W))
+}
+
+/// The height of one line in `font`.
+fn line_height(p: &egui::Painter, font: egui::FontId) -> f32 {
+    p.layout_no_wrap("Ag".to_owned(), font, egui::Color32::WHITE)
+        .size()
+        .y
+}
+
+/// `text` wrapped to the width left in `ui`, its box as tall as its lines.
+fn wrapped(
+    ui: &mut egui::Ui,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+) -> egui::Response {
+    let galley = wrap_galley(ui.painter(), text, font, color, ui.available_width());
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
+    resp
+}
+
 /// Draw `shell` over the canvas; the verb lines it asks for go to `out`.
 pub fn show(
     ctx: &egui::Context,
@@ -127,6 +181,11 @@ pub fn show(
         modal_dialog(ctx, theme, modal, screen, state, out);
     }
 }
+
+/// What a dragged panel leaves of the canvas, at the least.
+const CANVAS_KEPT: f32 = 160.0;
+/// The width of the strip along the panel's edge that takes a resize drag.
+const GRIP_W: f32 = 8.0;
 
 /// The activity bar's width: icons only, or icons and names.
 fn rail_width(theme: &Theme, bar: &ActivityBar) -> f32 {
@@ -510,11 +569,25 @@ fn side_panel(
     state: &mut KitState,
     out: &mut Vec<String>,
 ) {
-    let w = if panel.wide {
-        theme.size.detail
-    } else {
-        theme.size.panel
-    };
+    // A person's width, else the theme's; never so wide the canvas goes.
+    let min_w = ui_kit::PANEL_MIN_WIDTH as f32;
+    let max_w = (ui_kit::PANEL_MAX_WIDTH as f32)
+        .min(body.max.x - x - CANVAS_KEPT)
+        .max(min_w);
+    let set_w = panel.width.map_or(
+        if panel.wide {
+            theme.size.detail
+        } else {
+            theme.size.panel
+        },
+        |w| w as f32,
+    );
+    let pointer_x = ctx.input(|i| i.pointer.interact_pos()).map(|p| p.x);
+    let dragged_w = state
+        .panel_drag
+        .zip(pointer_x)
+        .map(|((start_w, from_x), now_x)| start_w + now_x - from_x);
+    let w = dragged_w.unwrap_or(set_w).clamp(min_w, max_w);
     let rect = egui::Rect::from_min_size(egui::pos2(x, body.min.y), egui::vec2(w, body.height()));
     egui::Area::new(egui::Id::new("kit_side_panel"))
         .order(layer::CHROME)
@@ -539,13 +612,30 @@ fn side_panel(
             }
             let header_h = 36.0;
             let header = egui::Rect::from_min_size(rect.min, egui::vec2(w, header_h));
-            ui.painter().text(
-                egui::pos2(header.min.x + theme.space.lg, header.center().y),
-                egui::Align2::LEFT_CENTER,
-                panel.title.to_uppercase(),
+            let actions_w = 26.0 * panel.actions.len() as f32;
+            // The panel's name is its header's one line: cut, it shows whole on hover.
+            let (title, cut) = line_galley(
+                ui.painter(),
+                &panel.title.to_uppercase(),
                 medium(theme.font.small),
                 c(theme.text.secondary),
+                w - theme.space.lg - theme.space.sm - actions_w,
             );
+            let title_pos = egui::pos2(
+                header.min.x + theme.space.lg,
+                header.center().y - title.size().y / 2.0,
+            );
+            let title_rect = egui::Rect::from_min_size(title_pos, title.size());
+            ui.painter()
+                .galley(title_pos, title, c(theme.text.secondary));
+            if cut {
+                ui.interact(
+                    title_rect,
+                    egui::Id::new("kit_panel_title"),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(clean_line(&panel.title));
+            }
             let mut ax = header.max.x - theme.space.sm;
             for action in panel.actions.iter().rev() {
                 let r = egui::Rect::from_center_size(
@@ -570,7 +660,70 @@ fn side_panel(
                     }
                 });
             ui.allocate_rect(rect, egui::Sense::hover());
+            if let Some(resize) = &panel.resize {
+                resize_grip(
+                    ui,
+                    theme,
+                    rect,
+                    set_w.clamp(min_w, max_w),
+                    resize,
+                    state,
+                    out,
+                );
+            } else {
+                state.panel_drag = None;
+            }
         });
+}
+
+/// The panel's right edge takes a drag: the panel follows the pointer, and on release the
+/// width goes to the view's `resize` intent (a double click: `default`). Registered after the
+/// panel's contents, so it takes the pointer over a scroll bar under it.
+fn resize_grip(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    rect: egui::Rect,
+    set_w: f32,
+    resize: &Intent,
+    state: &mut KitState,
+    out: &mut Vec<String>,
+) {
+    let hit = egui::Rect::from_min_max(
+        egui::pos2(rect.max.x - GRIP_W / 2.0, rect.min.y),
+        egui::pos2(rect.max.x + GRIP_W / 2.0, rect.max.y),
+    );
+    let resp = ui.interact(
+        hit,
+        egui::Id::new("kit_panel_resize"),
+        egui::Sense::click_and_drag(),
+    );
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        let from = ui
+            .input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
+            })
+            .map_or(rect.max.x, |p| p.x);
+        state.panel_drag = Some((set_w, from));
+    }
+    if resp.drag_stopped() && state.panel_drag.take().is_some() {
+        let px = rect.width().round() as u32;
+        if px != set_w.round() as u32 {
+            emit(out, &resize.with(px.to_string()));
+        }
+    }
+    if crate::panels::resize::grip_double_clicked(&resp) {
+        state.panel_drag = None;
+        emit(out, &resize.with("default"));
+    }
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        ui.painter().line_segment(
+            [rect.right_top(), rect.right_bottom()],
+            egui::Stroke::new(2.0, c(theme.accent)),
+        );
+    }
 }
 
 fn icon_button(
@@ -831,11 +984,7 @@ fn empty_note(ui: &mut egui::Ui, theme: &Theme, text: &str) {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(16, 10))
         .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .font(sans(theme.font.body))
-                    .color(c(theme.text.muted)),
-            );
+            wrapped(ui, text, sans(theme.font.body), c(theme.text.muted));
         });
 }
 
@@ -862,22 +1011,35 @@ fn section_view(ui: &mut egui::Ui, theme: &Theme, section: &Section, out: &mut V
         );
         x += 16.0;
     }
-    p.text(
-        egui::pos2(x, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        section.title.to_uppercase(),
-        medium(theme.font.small - 0.5),
-        c(theme.text.secondary),
-    );
+    let mut right = rect.max.x - theme.space.lg;
     if let Some(count) = section.count {
-        p.text(
-            egui::pos2(rect.max.x - theme.space.lg, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            count.to_string(),
-            sans(theme.font.small),
+        let g = p.layout_no_wrap(count.to_string(), sans(theme.font.small), c(theme.text.muted));
+        right -= g.size().x;
+        p.galley(
+            egui::pos2(right, rect.center().y - g.size().y / 2.0),
+            g,
             c(theme.text.muted),
         );
+        right -= theme.space.sm;
     }
+    // A section's header is one line, its fold the whole row: cut, it shows whole on hover.
+    let (title, cut) = line_galley(
+        p,
+        &section.title.to_uppercase(),
+        medium(theme.font.small - 0.5),
+        c(theme.text.secondary),
+        right - x,
+    );
+    p.galley(
+        egui::pos2(x, rect.center().y - title.size().y / 2.0),
+        title,
+        c(theme.text.secondary),
+    );
+    let resp = if cut {
+        resp.on_hover_text(clean_line(&section.title))
+    } else {
+        resp
+    };
     if resp.clicked() {
         if let Some(toggle) = &section.toggle {
             emit(out, toggle);
@@ -899,11 +1061,76 @@ fn section_view(ui: &mut egui::Ui, theme: &Theme, section: &Section, out: &mut V
 
 fn row_view(ui: &mut egui::Ui, theme: &Theme, row: &Row, out: &mut Vec<String>) {
     let w = ui.available_width();
-    let h = if row.subtitle.is_some() {
+    let p = ui.painter().clone();
+    let indent = f32::from(row.depth) * theme.space.md;
+    let lead = if row.dot.is_some() {
+        16.0
+    } else if row.icon.is_some() {
+        20.0
+    } else {
+        0.0
+    };
+    // The right edge holds the badge and the meta; the text wraps in what is left of the
+    // row, so it doesn't move when the row's actions show over them.
+    let badge_w = row
+        .badge
+        .as_ref()
+        .map_or(0.0, |b| badge_width(&p, theme, b) + theme.space.sm);
+    let meta = row
+        .meta
+        .as_ref()
+        .map(|m| p.layout_no_wrap(clean_line(m), sans(theme.font.small), c(theme.text.muted)));
+    let meta_w = meta.as_ref().map_or(0.0, |g| g.size().x + theme.space.sm);
+    let text_w =
+        (w - theme.space.lg - indent - lead - theme.space.sm - badge_w - meta_w).max(MIN_WRAP_W);
+    let title_font = if row.mono_title {
+        mono(theme.font.mono)
+    } else {
+        sans(theme.font.body)
+    };
+    let sub_font = sans(theme.font.small);
+    let (title, title_cut) = if row.one_line {
+        line_galley(
+            &p,
+            &row.title,
+            title_font.clone(),
+            c(theme.text.primary),
+            text_w,
+        )
+    } else {
+        (
+            wrap_galley(
+                &p,
+                &row.title,
+                title_font.clone(),
+                c(theme.text.primary),
+                text_w,
+            ),
+            false,
+        )
+    };
+    let (sub, sub_cut) = match &row.subtitle {
+        None => (None, false),
+        Some(s) if row.one_line => {
+            let (g, cut) = line_galley(&p, s, sub_font, c(theme.text.muted), text_w);
+            (Some(g), cut)
+        }
+        Some(s) => (
+            Some(wrap_galley(&p, s, sub_font, c(theme.text.muted), text_w)),
+            false,
+        ),
+    };
+    let line_h = line_height(&p, title_font);
+    let sub_gap = 2.0;
+    let meter_h = if row.meter.is_some() { 10.0 } else { 0.0 };
+    let content_h = title.size().y + sub.as_ref().map_or(0.0, |g| sub_gap + g.size().y) + meter_h;
+    let min_h = if row.subtitle.is_some() {
         theme.size.row_two_line
     } else {
         theme.size.row
     };
+    let pad = ((theme.size.row - line_h) / 2.0).max(4.0);
+    let h = (content_h + pad * 2.0).max(min_h);
     let sense = if row.open.is_some() {
         egui::Sense::click()
     } else {
@@ -911,25 +1138,27 @@ fn row_view(ui: &mut egui::Ui, theme: &Theme, row: &Row, out: &mut Vec<String>) 
     };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), sense);
     let hovered = ui.rect_contains_pointer(rect);
-    let p = ui.painter().clone();
+    let fill = if row.selected {
+        Some(theme.surface.selected)
+    } else if hovered {
+        Some(theme.surface.raised)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        p.rect_filled(rect, 0.0, c(fill));
+    }
     if row.selected {
-        p.rect_filled(rect, 0.0, c(theme.surface.selected));
         p.rect_filled(
             egui::Rect::from_min_size(rect.min, egui::vec2(2.0, h)),
             0.0,
             c(theme.accent),
         );
-    } else if hovered {
-        p.rect_filled(rect, 0.0, c(theme.surface.raised));
     }
-    let indent = f32::from(row.depth) * theme.space.md;
     let left = rect.min.x + theme.space.lg + indent;
-    let title_y = if row.subtitle.is_some() {
-        rect.min.y + 13.0
-    } else {
-        rect.center().y
-    };
-    let mut tx = left;
+    let top = rect.min.y + (h - content_h) / 2.0;
+    // Marks, badge and meta sit on the title's first line.
+    let title_y = top + line_h / 2.0;
     if let Some(dot) = row.dot {
         // Idle reads as a ring, so only state that matters is a filled dot.
         let center = egui::pos2(left + 4.0, title_y);
@@ -938,7 +1167,6 @@ fn row_view(ui: &mut egui::Ui, theme: &Theme, row: &Row, out: &mut Vec<String>) 
         } else {
             p.circle_filled(center, 4.0, c(theme.tone(dot)));
         }
-        tx += 16.0;
     } else if let Some(icon) = row.icon {
         p.text(
             egui::pos2(left + 6.0, title_y),
@@ -947,67 +1175,71 @@ fn row_view(ui: &mut egui::Ui, theme: &Theme, row: &Row, out: &mut Vec<String>) 
             icon_font(14.0),
             c(theme.text.secondary),
         );
-        tx += 20.0;
     }
-    // The right edge: actions while hovered or selected, else the badge and meta.
-    let show_actions = (hovered || row.selected) && !row.actions.is_empty();
+    let tx = left + lead;
+    let title_rect = egui::Rect::from_min_size(egui::pos2(tx, top), title.size());
+    p.galley(title_rect.min, title, c(theme.text.primary));
+    let mut y = title_rect.max.y;
+    if let Some(sub) = sub {
+        p.galley(
+            egui::pos2(tx, y + sub_gap),
+            sub.clone(),
+            c(theme.text.muted),
+        );
+        y += sub_gap + sub.size().y;
+    }
+    if let Some(meter) = row.meter {
+        let track = egui::Rect::from_min_max(
+            egui::pos2(tx, y + 4.0),
+            egui::pos2(rect.max.x - theme.space.lg, y + 8.0),
+        );
+        p.rect_filled(track, 2.0, c(theme.surface.raised));
+        let share = (meter.permille.min(1000) as f32) / 1000.0;
+        let mut fill = track;
+        fill.max.x = track.min.x + track.width() * share;
+        p.rect_filled(fill, 2.0, c(theme.tone(meter.tone)));
+    }
     let mut right = rect.max.x - theme.space.sm;
-    if show_actions {
+    if let Some(badge) = &row.badge {
+        right = badge_pill(&p, theme, badge, right, title_y) - theme.space.sm;
+    }
+    if let Some(meta) = meta {
+        let gw = meta.size().x;
+        p.galley(
+            egui::pos2(right - gw, title_y - meta.size().y / 2.0),
+            meta,
+            c(theme.text.muted),
+        );
+    }
+    // Actions while hovered or selected, over the badge and meta (on the row's own fill).
+    if (hovered || row.selected) && !row.actions.is_empty() {
+        let n = row.actions.len() as f32;
+        let mut right = rect.max.x - theme.space.sm;
+        let cover = egui::Rect::from_min_max(
+            egui::pos2(right - 26.0 * n - theme.space.xs, rect.min.y),
+            rect.max,
+        );
+        p.rect_filled(cover, 0.0, c(fill.unwrap_or(theme.surface.panel)));
         for action in row.actions.iter().rev() {
             let r = egui::Rect::from_center_size(
-                egui::pos2(right - 12.0, rect.center().y),
+                egui::pos2(right - 12.0, title_y),
                 egui::vec2(24.0, 24.0),
             );
             icon_button(ui, theme, action, r, out);
             right -= 26.0;
         }
-    } else {
-        if let Some(badge) = &row.badge {
-            right = badge_pill(&p, theme, badge, right, title_y) - theme.space.sm;
-        }
-        if let Some(meta) = &row.meta {
-            let g = p.layout_no_wrap(meta.clone(), sans(theme.font.small), c(theme.text.muted));
-            let gw = g.size().x;
-            p.galley(
-                egui::pos2(right - gw, title_y - g.size().y / 2.0),
-                g,
-                c(theme.text.muted),
-            );
-            right -= gw + theme.space.sm;
-        }
     }
-    let max_text = (right - tx).max(24.0);
-    let title_font = if row.mono_title {
-        mono(theme.font.mono)
+    let resp = if title_cut || sub_cut {
+        let whole = [Some(row.title.as_str()), row.subtitle.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(clean_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        resp.on_hover_text(whole)
     } else {
-        sans(theme.font.body)
+        resp
     };
-    let (title, _) = crate::panels::text::elide_galley(
-        &p,
-        &row.title,
-        title_font,
-        c(theme.text.primary),
-        max_text,
-    );
-    p.galley(
-        egui::pos2(tx, title_y - title.size().y / 2.0),
-        title,
-        c(theme.text.primary),
-    );
-    if let Some(sub) = &row.subtitle {
-        let (g, _) = crate::panels::text::elide_galley(
-            &p,
-            sub,
-            sans(theme.font.small),
-            c(theme.text.muted),
-            max_text,
-        );
-        p.galley(
-            egui::pos2(tx, rect.min.y + 29.0 - g.size().y / 2.0),
-            g,
-            c(theme.text.muted),
-        );
-    }
     if resp.clicked() {
         if let Some(open) = &row.open {
             emit(out, open);
@@ -1015,14 +1247,28 @@ fn row_view(ui: &mut egui::Ui, theme: &Theme, row: &Row, out: &mut Vec<String>) 
     }
 }
 
-/// Draw `badge` ending at `right`, centred on `y`; returns its left edge.
+/// The width [`badge_pill`] draws `badge` at.
+fn badge_width(p: &egui::Painter, theme: &Theme, badge: &Badge) -> f32 {
+    p.layout_no_wrap(
+        clean_line(&badge.text),
+        medium(theme.font.small - 1.0),
+        egui::Color32::WHITE,
+    )
+    .size()
+    .x + 12.0
+}
+
 fn badge_pill(p: &egui::Painter, theme: &Theme, badge: &Badge, right: f32, y: f32) -> f32 {
     let ink = if badge.tone == Tone::Neutral {
         theme.text.secondary
     } else {
         theme.tone(badge.tone)
     };
-    let g = p.layout_no_wrap(badge.text.clone(), medium(theme.font.small - 1.0), c(ink));
+    let g = p.layout_no_wrap(
+        clean_line(&badge.text),
+        medium(theme.font.small - 1.0),
+        c(ink),
+    );
     let w = g.size().x + 12.0;
     let r = egui::Rect::from_min_size(egui::pos2(right - w, y - 9.0), egui::vec2(w, 18.0));
     p.rect_filled(r, 9.0, c(ink.with_alpha(0x26)));
@@ -1063,31 +1309,9 @@ fn detail_view(
                     emit(out, back);
                 }
             }
-            ui.horizontal(|ui| {
-                if let Some(dot) = detail.dot {
-                    let (r, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(r.center(), 5.0, c(theme.tone(dot)));
-                }
-                ui.label(
-                    egui::RichText::new(&detail.title)
-                        .font(medium(theme.font.title))
-                        .color(c(theme.text.primary)),
-                );
-                if let Some(badge) = &detail.badge {
-                    let (r, _) =
-                        ui.allocate_exact_size(egui::vec2(80.0, 20.0), egui::Sense::hover());
-                    let g_w = badge_pill(ui.painter(), theme, badge, r.min.x + 80.0, r.center().y);
-                    let _ = g_w;
-                }
-            });
+            detail_title(ui, theme, detail);
             if let Some(sub) = &detail.subtitle {
-                ui.label(
-                    egui::RichText::new(sub)
-                        .font(sans(theme.font.small))
-                        .color(c(theme.text.muted)),
-                );
+                wrapped(ui, sub, sans(theme.font.small), c(theme.text.muted));
             }
             if !detail.actions.is_empty() {
                 ui.add_space(theme.space.xs);
@@ -1104,6 +1328,53 @@ fn detail_view(
         });
 }
 
+/// A detail page's dot, title (wrapped) and badge (after the title's last line).
+fn detail_title(ui: &mut egui::Ui, theme: &Theme, detail: &Detail) {
+    let w = ui.available_width();
+    let p = ui.painter().clone();
+    let font = medium(theme.font.title);
+    let dot_w = if detail.dot.is_some() { 18.0 } else { 0.0 };
+    let badge_w = detail
+        .badge
+        .as_ref()
+        .map_or(0.0, |b| badge_width(&p, theme, b) + theme.space.md);
+    let title = wrap_galley(
+        &p,
+        &detail.title,
+        font.clone(),
+        c(theme.text.primary),
+        w - dot_w - badge_w,
+    );
+    let line_h = line_height(&p, font);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(w, title.size().y.max(line_h)),
+        egui::Sense::hover(),
+    );
+    if let Some(dot) = detail.dot {
+        p.circle_filled(
+            egui::pos2(rect.min.x + 5.0, rect.min.y + line_h / 2.0),
+            5.0,
+            c(theme.tone(dot)),
+        );
+    }
+    let title_w = title.size().x;
+    let last_y = rect.min.y + title.size().y - line_h / 2.0;
+    p.galley(
+        egui::pos2(rect.min.x + dot_w, rect.min.y),
+        title,
+        c(theme.text.primary),
+    );
+    if let Some(badge) = &detail.badge {
+        badge_pill(
+            &p,
+            theme,
+            badge,
+            rect.min.x + dot_w + title_w + badge_w,
+            last_y,
+        );
+    }
+}
+
 fn block_view(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -1117,6 +1388,7 @@ fn block_view(
             tone,
             title,
             body,
+            mono: body_mono,
             actions,
         } => {
             let ink = theme.tone(*tone);
@@ -1128,20 +1400,17 @@ fn block_view(
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                ui.label(
-                    egui::RichText::new(title)
-                        .font(medium(theme.font.body))
-                        .color(c(ink)),
-                );
+                wrapped(ui, title, medium(theme.font.body), c(ink));
                 if let Some(body) = body {
-                    ui.label(
-                        egui::RichText::new(body)
-                            .font(mono(theme.font.mono))
-                            .color(c(theme.text.primary)),
-                    );
+                    let font = if *body_mono {
+                        mono(theme.font.mono)
+                    } else {
+                        sans(theme.font.body)
+                    };
+                    wrapped(ui, body, font, c(theme.text.primary));
                 }
                 if !actions.is_empty() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for action in actions {
                             let _ = button(ui, theme, action, out);
                         }
@@ -1162,21 +1431,13 @@ fn block_view(
             } else {
                 sans(theme.font.body)
             };
-            ui.label(
-                egui::RichText::new(body)
-                    .font(font)
-                    .color(c(theme.text.secondary)),
-            );
+            wrapped(ui, body, font, c(theme.text.secondary));
         }
         Block::Rows { title, rows, empty } => {
             block_title(ui, theme, title);
             if rows.is_empty() {
                 if let Some(empty) = empty {
-                    ui.label(
-                        egui::RichText::new(empty)
-                            .font(sans(theme.font.body))
-                            .color(c(theme.text.muted)),
-                    );
+                    wrapped(ui, empty, sans(theme.font.body), c(theme.text.muted));
                 }
             }
             egui::Frame::new()
@@ -1245,51 +1506,87 @@ fn field_block(
 }
 
 fn block_title(ui: &mut egui::Ui, theme: &Theme, title: &str) {
-    ui.label(
-        egui::RichText::new(title.to_uppercase())
-            .font(medium(theme.font.small - 0.5))
-            .color(c(theme.text.muted)),
+    wrapped(
+        ui,
+        &title.to_uppercase(),
+        medium(theme.font.small - 0.5),
+        c(theme.text.muted),
     );
 }
 
+/// Labels in a column as wide as the widest (up to two fifths of the width), each value
+/// wrapped in what is left beside it.
 fn facts_grid(ui: &mut egui::Ui, theme: &Theme, facts: &[Fact], out: &mut Vec<String>) {
-    egui::Grid::new(ui.next_auto_id())
-        .num_columns(2)
-        .spacing(egui::vec2(theme.space.lg, theme.space.sm))
-        .show(ui, |ui| {
-            for fact in facts {
-                ui.label(
-                    egui::RichText::new(&fact.label)
-                        .font(sans(theme.font.small))
-                        .color(c(theme.text.muted)),
+    let w = ui.available_width();
+    let p = ui.painter().clone();
+    let label_font = sans(theme.font.small);
+    let gap = theme.space.lg;
+    let label_w = facts
+        .iter()
+        .map(|f| {
+            p.layout_no_wrap(
+                clean_line(&f.label),
+                label_font.clone(),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x
+        })
+        .fold(0.0_f32, f32::max)
+        .min(w * 0.4);
+    let value_w = (w - label_w - gap).max(MIN_WRAP_W);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = theme.space.sm;
+        for (i, fact) in facts.iter().enumerate() {
+            let font = if fact.mono {
+                mono(theme.font.mono)
+            } else {
+                sans(theme.font.body)
+            };
+            let ink = if fact.link.is_some() {
+                theme.accent
+            } else {
+                fact.tone.map_or(theme.text.primary, |t| theme.tone(t))
+            };
+            let label = wrap_galley(
+                &p,
+                &fact.label,
+                label_font.clone(),
+                c(theme.text.muted),
+                label_w,
+            );
+            let value_line = line_height(&p, font.clone());
+            let label_line = line_height(&p, label_font.clone());
+            let value = wrap_galley(&p, &fact.value, font, c(ink), value_w);
+            // The label sits on the value's first line.
+            let label_dy = ((value_line - label_line) / 2.0).max(0.0);
+            let h = value.size().y.max(label.size().y + label_dy);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+            p.galley(
+                egui::pos2(rect.min.x, rect.min.y + label_dy),
+                label,
+                c(theme.text.muted),
+            );
+            let value_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + label_w + gap, rect.min.y),
+                value.size(),
+            );
+            p.galley(value_rect.min, value, c(ink));
+            if let Some(link) = &fact.link {
+                let resp = ui.interact(
+                    value_rect,
+                    ui.id().with(("kit_fact_link", i)),
+                    egui::Sense::click(),
                 );
-                let font = if fact.mono {
-                    mono(theme.font.mono)
-                } else {
-                    sans(theme.font.body)
-                };
-                let ink = fact.tone.map_or(theme.text.primary, |t| theme.tone(t));
-                let text =
-                    egui::RichText::new(&fact.value)
-                        .font(font)
-                        .color(c(if fact.link.is_some() {
-                            theme.accent
-                        } else {
-                            ink
-                        }));
-                let resp = ui.add(egui::Label::new(text).sense(if fact.link.is_some() {
-                    egui::Sense::click()
-                } else {
-                    egui::Sense::hover()
-                }));
-                if let Some(link) = &fact.link {
-                    if resp.clicked() {
-                        emit(out, link);
-                    }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                ui.end_row();
+                if resp.clicked() {
+                    emit(out, link);
+                }
             }
-        });
+        }
+    });
 }
 
 fn toasts(
@@ -1328,21 +1625,18 @@ fn toasts(
                             let (r, _) =
                                 ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 4.0, c(ink));
-                            ui.label(
-                                egui::RichText::new(&toast.title)
-                                    .font(medium(theme.font.body))
-                                    .color(c(theme.text.primary)),
+                            wrapped(
+                                ui,
+                                &toast.title,
+                                medium(theme.font.body),
+                                c(theme.text.primary),
                             );
                         });
                         if let Some(body) = &toast.body {
-                            ui.label(
-                                egui::RichText::new(body)
-                                    .font(sans(theme.font.small))
-                                    .color(c(theme.text.secondary)),
-                            );
+                            wrapped(ui, body, sans(theme.font.small), c(theme.text.secondary));
                         }
                         if !toast.actions.is_empty() {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 for action in &toast.actions {
                                     let _ = button(ui, theme, action, out);
                                 }
@@ -1390,10 +1684,11 @@ fn modal_dialog(
                 .show(ui, |ui| {
                     ui.set_width(width - 40.0);
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-                    ui.label(
-                        egui::RichText::new(&modal.title)
-                            .font(medium(theme.font.title))
-                            .color(c(theme.text.primary)),
+                    wrapped(
+                        ui,
+                        &modal.title,
+                        medium(theme.font.title),
+                        c(theme.text.primary),
                     );
                     for block in &modal.blocks {
                         block_view(ui, theme, block, state, out);

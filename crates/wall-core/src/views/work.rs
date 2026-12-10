@@ -193,6 +193,7 @@ pub(super) fn task_detail(input: &ShellInput<'_>, id: &str) -> Option<Detail> {
             tone: Tone::Warn,
             title: "Blocked".to_owned(),
             body: (!task.blocked_reason.is_empty()).then(|| task.blocked_reason.clone()),
+            mono: false,
             actions,
         });
     }
@@ -478,6 +479,7 @@ pub(super) fn decision_detail(input: &ShellInput<'_>, id: &str) -> Option<Detail
             tone: Tone::Info,
             title: "Recommended".to_owned(),
             body: Some(rec.to_owned()),
+            mono: false,
             actions: Vec::new(),
         });
     }
@@ -573,6 +575,7 @@ pub(super) fn decision_detail(input: &ShellInput<'_>, id: &str) -> Option<Detail
             tone: Tone::Ok,
             title: "Answered".to_owned(),
             body: (!d.answer_verbatim.is_empty()).then(|| d.answer_verbatim.clone()),
+            mono: false,
             actions: Vec::new(),
         });
         if !facts.is_empty() {

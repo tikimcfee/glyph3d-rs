@@ -19,6 +19,9 @@ use ui_kit::{
 use crate::fleet::{FleetPanelData, FleetTab, FleetWork};
 use crate::sidebar::{bus_hosts, resolve_agent_on_wall, AgentStatus, BusAgent, BusSnapshot};
 
+mod ops;
+mod practice;
+mod usage;
 mod work;
 
 /// A view the activity bar opens in the side panel.
@@ -34,17 +37,40 @@ pub enum ShellView {
     Tasks,
     /// The decisions asked of a person.
     Decisions,
+    /// The agents' sessions, by host.
+    Sessions,
+    /// The friction agents filed about their tools.
+    Friction,
+    /// The practice store: its files, proposals and changes.
+    Practice,
+    /// The commands agents ran.
+    History,
+    /// What the fleet keeps on disk.
+    Data,
+    /// The harnesses' quotas and spend.
+    Usage,
 }
 
 impl ShellView {
+    /// Every view, in the activity bar's order.
+    pub const ALL: [Self; 10] = [
+        Self::Wall,
+        Self::Agents,
+        Self::Tasks,
+        Self::Decisions,
+        Self::Sessions,
+        Self::Friction,
+        Self::Practice,
+        Self::History,
+        Self::Data,
+        Self::Usage,
+    ];
+
     pub fn parse(word: &str) -> Option<Self> {
-        match word {
-            "wall" | "terminals" => Some(Self::Wall),
-            "agents" => Some(Self::Agents),
-            "tasks" => Some(Self::Tasks),
-            "decisions" => Some(Self::Decisions),
-            _ => None,
+        if word == "terminals" {
+            return Some(Self::Wall);
         }
+        Self::ALL.into_iter().find(|v| v.as_str() == word)
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -53,6 +79,12 @@ impl ShellView {
             Self::Agents => "agents",
             Self::Tasks => "tasks",
             Self::Decisions => "decisions",
+            Self::Sessions => "sessions",
+            Self::Friction => "friction",
+            Self::Practice => "practice",
+            Self::History => "history",
+            Self::Data => "data",
+            Self::Usage => "usage",
         }
     }
 
@@ -63,6 +95,42 @@ impl ShellView {
             Self::Agents => "Agents",
             Self::Tasks => "Tasks",
             Self::Decisions => "Decisions",
+            Self::Sessions => "Sessions",
+            Self::Friction => "Friction",
+            Self::Practice => "Practice",
+            Self::History => "History",
+            Self::Data => "Data",
+            Self::Usage => "Usage",
+        }
+    }
+
+    const fn icon(self) -> Icon {
+        match self {
+            Self::Wall => Icon::Wall,
+            Self::Agents => Icon::Agents,
+            Self::Tasks => Icon::Tasks,
+            Self::Decisions => Icon::Decisions,
+            Self::Sessions => Icon::Sessions,
+            Self::Friction => Icon::Friction,
+            Self::Practice => Icon::Practice,
+            Self::History => Icon::History,
+            Self::Data => Icon::Data,
+            Self::Usage => Icon::Usage,
+        }
+    }
+
+    /// The fleet tab whose data the view shows, which the agents feed reads while it is open.
+    pub const fn fleet_tab(self) -> Option<FleetTab> {
+        match self {
+            Self::Wall | Self::Agents => None,
+            Self::Tasks => Some(FleetTab::Tasks),
+            Self::Decisions => Some(FleetTab::Decisions),
+            Self::Sessions => Some(FleetTab::Sessions),
+            Self::Friction => Some(FleetTab::Friction),
+            Self::Practice => Some(FleetTab::Practice),
+            Self::History => Some(FleetTab::History),
+            Self::Data => Some(FleetTab::Data),
+            Self::Usage => Some(FleetTab::Usage),
         }
     }
 
@@ -71,6 +139,8 @@ impl ShellView {
         matches!(self, Self::Wall | Self::Agents)
     }
 }
+
+pub use ui_kit::{PANEL_MAX_WIDTH, PANEL_MIN_WIDTH};
 
 /// What a dialog asks a person to confirm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +152,34 @@ pub enum Confirm {
     Cancel(String),
     /// Staging the drafted answer to a decision in a terminal.
     Answer(String),
+    /// Untracking a session (`<host>/<harness>:<id>`, as its detail page is named).
+    Untrack(String),
+    /// Resolving a friction record linked across hosts (`<host>/<number>`), with the note.
+    Resolve(String),
+    /// Pruning this host's agent data older than so many days, as the dry run showed.
+    Prune(u32),
+}
+
+/// A note a person writes for one item (a friction record's resolution), kept by the wall
+/// while they write it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoteDraft {
+    /// The item, as its detail page is named.
+    pub item: String,
+    /// Verbatim, as typed.
+    pub text: String,
+}
+
+impl NoteDraft {
+    /// The note's text when it is for `item`, else empty.
+    pub fn of(&self, item: &str) -> &str {
+        if self.item == item {
+            &self.text
+        } else {
+            ""
+        }
+    }
 }
 
 /// A person's answer to a decision, while they write it: kept by the wall, so it survives
@@ -123,8 +221,11 @@ pub enum AgentSort {
 
 /// What the shell shows: the open view, the item whose detail page is open, the sort, the
 /// folded sections, the filter, a dialog, and a decision's answer as it is written.
+///
+/// The wall's store keeps it (`shell`), so the panel opens as it was left. What a person is
+/// in the middle of (the filter, a dialog, a draft) is not kept: it would come back stale.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ShellState {
     pub view: Option<ShellView>,
     /// The item whose detail page is open in the view: an agent (its `name` or `name@host`)
@@ -132,14 +233,35 @@ pub struct ShellState {
     pub detail: Option<String>,
     pub sort: AgentSort,
     pub folded: BTreeSet<String>,
+    #[serde(skip)]
     pub filter: String,
     /// What waits on a person's yes (a dialog).
+    #[serde(skip)]
     pub confirm: Option<Confirm>,
     /// The activity bar shows each view's name beside its icon.
     pub rail_wide: bool,
     /// Tasks and Decisions list the closed and answered too.
     pub show_closed: bool,
+    #[serde(skip)]
     pub answer: AnswerDraft,
+    #[serde(skip)]
+    pub note: NoteDraft,
+    /// The side panel's width in px, as a person dragged it; `None`: the theme's.
+    pub width: Option<u32>,
+}
+
+impl ShellState {
+    /// The state with what is not kept left out (the store compares it to save only a change
+    /// to what it keeps).
+    pub fn kept(&self) -> Self {
+        Self {
+            filter: String::new(),
+            confirm: None,
+            answer: AnswerDraft::default(),
+            note: NoteDraft::default(),
+            ..self.clone()
+        }
+    }
 }
 
 /// A change to what the shell shows (the `wall.view*` verbs).
@@ -173,11 +295,19 @@ pub enum ShellCmd {
         decision: String,
         text: String,
     },
+    /// The note for an item, as typed.
+    Note {
+        item: String,
+        text: String,
+    },
     /// Close the dialog.
     Dismiss,
     /// Widen the activity bar to icons and names (`Some(true)`), narrow it to icons
     /// (`Some(false)`), or toggle it.
     Rail(Option<bool>),
+    /// The side panel's width in px (within [`PANEL_MIN_WIDTH`]..=[`PANEL_MAX_WIDTH`]), or
+    /// the theme's (`None`).
+    Width(Option<u32>),
 }
 
 impl ShellState {
@@ -225,6 +355,9 @@ impl ShellState {
             ShellCmd::Confirm(what) => self.confirm = Some(what),
             ShellCmd::Dismiss => self.confirm = None,
             ShellCmd::Rail(wide) => self.rail_wide = wide.unwrap_or(!self.rail_wide),
+            ShellCmd::Width(width) => {
+                self.width = width.map(|w| w.clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH));
+            }
             ShellCmd::AnswerOption { decision, key } => {
                 let mut draft = self.answer.of(&decision);
                 draft.option = if draft.option == key {
@@ -234,6 +367,7 @@ impl ShellState {
                 };
                 self.answer = draft;
             }
+            ShellCmd::Note { item, text } => self.note = NoteDraft { item, text },
             ShellCmd::AnswerText { decision, text } => {
                 let mut draft = self.answer.of(&decision);
                 draft.text = text;
@@ -272,8 +406,6 @@ pub struct ShellInput<'a> {
     pub work: Option<&'a FleetWork>,
     /// Their details (bodies, notes, offers, options), as far as read.
     pub work_data: &'a FleetPanelData,
-    /// The Fleet panel's tab while it is open.
-    pub fleet_tab: Option<FleetTab>,
     pub settings_open: bool,
     pub help_open: bool,
 }
@@ -551,6 +683,7 @@ pub fn agent_detail(input: &ShellInput<'_>, target: &str) -> Option<Detail> {
                 format!("Wants to run {}", agent.tool)
             },
             body: (!agent.detail.is_empty()).then(|| agent.detail.clone()),
+            mono: true,
             actions: approve_deny(agent)
                 .into_iter()
                 .map(|a| if a.id == "approve" { a.primary() } else { a })
@@ -585,6 +718,7 @@ pub fn agent_detail(input: &ShellInput<'_>, target: &str) -> Option<Detail> {
                 "Ended".to_owned()
             },
             body: (!agent.end_reason.is_empty()).then(|| agent.end_reason.clone()),
+            mono: false,
             actions,
         });
     }
@@ -787,18 +921,6 @@ fn activity_bar(input: &ShellInput<'_>) -> ActivityBar {
         active: state.view == Some(view),
         intent: verb(["wall.view", "toggle", view.as_str()]),
     };
-    let fleet_item = |tab: FleetTab, icon: Icon, label: &str, badge: Option<Badge>| ActivityItem {
-        id: tab.as_str().to_owned(),
-        icon,
-        label: label.to_owned(),
-        badge,
-        active: input.fleet_tab == Some(tab),
-        intent: if input.fleet_tab == Some(tab) {
-            verb(["wall.fleet", "close"])
-        } else {
-            verb(["wall.fleet.open", tab.as_str()])
-        },
-    };
     let (on_needs, off_needs, off) = wall_and_fleet_counts(input);
     // Off the wall: how many there are, amber when one of them needs a person.
     let agents_badge = if off_needs > 0 {
@@ -809,7 +931,7 @@ fn activity_bar(input: &ShellInput<'_>) -> ActivityBar {
     ActivityBar {
         wide: state.rail_wide,
         toggle: Some(verb(["wall.view.rail", "toggle"])),
-        top: vec![
+        top: [
             view_item(
                 ShellView::Wall,
                 Icon::Wall,
@@ -829,11 +951,26 @@ fn activity_bar(input: &ShellInput<'_>) -> ActivityBar {
                 "Decisions",
                 count_badge(input.open_decisions, Tone::Warn),
             ),
-            fleet_item(FleetTab::Sessions, Icon::Sessions, "Sessions", None),
-            fleet_item(FleetTab::Friction, Icon::Friction, "Friction", None),
-            fleet_item(FleetTab::Practice, Icon::Practice, "Practice", None),
-            fleet_item(FleetTab::Usage, Icon::Usage, "Usage", None),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            [
+                ShellView::Sessions,
+                ShellView::Friction,
+                ShellView::Practice,
+                ShellView::History,
+                ShellView::Data,
+                ShellView::Usage,
+            ]
+            .into_iter()
+            // Practice shows only where the bus serves the store.
+            .filter(|v| {
+                v.fleet_tab()
+                    .is_none_or(|t| !input.work_data.unavailable_tabs.contains(&t))
+            })
+            .map(|v| view_item(v, v.icon(), v.title(), None)),
+        )
+        .collect(),
         bottom: vec![
             ActivityItem {
                 id: "settings".to_owned(),
@@ -1007,6 +1144,72 @@ fn confirm_dialog(input: &ShellInput<'_>, what: &Confirm) -> ui_kit::Modal {
                     .tone(Tone::Warn),
             )
         }
+        Confirm::Untrack(id) => {
+            let running = ops::session(input, id).is_some_and(|s| s.state == "running");
+            let key = id.split_once('/').map_or(id.as_str(), |(_, k)| k);
+            (
+                format!("untrack:{id}"),
+                format!("Untrack {key}?"),
+                vec![text(ops::untrack_note(running).to_owned(), false)],
+                Action::new("untrack", "Untrack", ops::untrack_intent(key, running))
+                    .tone(if running { Tone::Error } else { Tone::Warn }),
+            )
+        }
+        Confirm::Prune(days) => {
+            let preview = input
+                .work_data
+                .prune_preview
+                .as_ref()
+                .filter(|p| p.days == *days);
+            let dialog = |body: String, yes: Option<Action>| ui_kit::Modal {
+                id: format!("prune:{days}"),
+                title: format!("Prune data older than {days} days?"),
+                blocks: vec![text(body, true)],
+                actions: [Some(cancel.clone()), yes.map(Action::primary)]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                dismiss: verb(["wall.view.confirm", "close"]),
+            };
+            // The feed drops a dry run too old to trust: with none, there is nothing to confirm.
+            return match preview {
+                Some(p) => dialog(
+                    p.body.clone(),
+                    Some(
+                        Action::new(
+                            "prune",
+                            "Prune",
+                            verb(["wall.fleet.prune", &days.to_string()]),
+                        )
+                        .tone(Tone::Error),
+                    ),
+                ),
+                None => dialog(
+                    "The dry run is gone (they last two minutes): run it again.".to_owned(),
+                    None,
+                ),
+            };
+        }
+        Confirm::Resolve(id) => {
+            let note = input.state.note.of(id).trim().to_owned();
+            let (links, number) = ops::friction(input, id).map_or_else(
+                || (String::new(), id.clone()),
+                |(_, r)| (r.links.join(", "), r.id.to_string()),
+            );
+            (
+                format!("resolve:{id}"),
+                format!("Resolve #{number}?"),
+                vec![
+                    text(
+                        format!("It is linked across hosts ({links}); this resolves it here only."),
+                        false,
+                    ),
+                    text(note.clone(), false),
+                ],
+                Action::new("resolve", "Resolve", ops::resolve_intent(&number, &note))
+                    .tone(Tone::Ok),
+            )
+        }
     };
     ui_kit::Modal {
         id,
@@ -1026,6 +1229,11 @@ pub fn shell(input: &ShellInput<'_>) -> Shell {
             ShellView::Wall | ShellView::Agents => agent_detail(input, id),
             ShellView::Tasks => work::task_detail(input, id),
             ShellView::Decisions => work::decision_detail(input, id),
+            ShellView::Sessions => ops::session_detail(input, id),
+            ShellView::Friction => ops::friction_detail(input, id),
+            ShellView::Practice => practice::practice_detail(input, id),
+            ShellView::Data => usage::data_detail(input, id),
+            ShellView::History | ShellView::Usage => None,
         });
         let (body, wide) = match detail {
             Some(d) => (PanelBody::Detail(d), true),
@@ -1035,6 +1243,12 @@ pub fn shell(input: &ShellInput<'_>) -> Shell {
                     ShellView::Agents => agents_list(input),
                     ShellView::Tasks => work::tasks_list(input),
                     ShellView::Decisions => work::decisions_list(input),
+                    ShellView::Sessions => ops::sessions_list(input),
+                    ShellView::Friction => ops::friction_list(input),
+                    ShellView::Practice => practice::practice_list(input),
+                    ShellView::History => ops::history_list(input),
+                    ShellView::Data => usage::data_list(input),
+                    ShellView::Usage => usage::usage_list(input),
                 }),
                 false,
             ),
@@ -1045,6 +1259,8 @@ pub fn shell(input: &ShellInput<'_>) -> Shell {
             actions: vec![close.clone()],
             body,
             wide,
+            width: state.width,
+            resize: Some(verb(["wall.view", "width"])),
         }
     });
     let modal = state
@@ -1112,7 +1328,6 @@ mod tests {
             open_decisions: None,
             work: None,
             work_data: &NO_WORK_DATA,
-            fleet_tab: None,
             settings_open: false,
             help_open: false,
         }

@@ -134,7 +134,8 @@ impl Action {
 }
 
 /// One line of a list: what it is (title), what it's doing (subtitle), and one dot for its
-/// state. Its actions show while it is hovered or selected; a click runs `open`.
+/// state. Its actions show while it is hovered or selected; a click runs `open`. Its title
+/// and subtitle wrap, and the row grows to hold them, unless it is `one_line`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Row {
     pub id: String,
@@ -152,6 +153,31 @@ pub struct Row {
     pub selected: bool,
     /// Indent level, for nested rows.
     pub depth: u8,
+    /// One line each for the title and the subtitle, cut with `…` (the whole text shows on
+    /// hover): for a list whose rows are its layout, where a wrapped row would read worse.
+    pub one_line: bool,
+    /// A fill bar under the text (a quota's use).
+    pub meter: Option<Meter>,
+}
+
+/// How full something is, as a bar in a tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Meter {
+    /// Per mille: 0 empty, 1000 full; over 1000 is over its limit (drawn full).
+    pub permille: u32,
+    pub tone: Tone,
+}
+
+impl Meter {
+    /// A meter `share` full (`1.0` is full), clamped at zero.
+    pub fn of(share: f32, tone: Tone) -> Self {
+        let permille = if share.is_finite() {
+            (share.max(0.0) * 1000.0).round().min(u32::MAX as f32) as u32
+        } else {
+            0
+        };
+        Self { permille, tone }
+    }
 }
 
 /// One option of a segmented toggle (a sort order, a filter).
@@ -242,6 +268,8 @@ pub enum Block {
         tone: Tone,
         title: String,
         body: Option<String>,
+        /// The body is output or an id (monospace), not prose.
+        mono: bool,
         actions: Vec<Action>,
     },
     /// Prose, or monospace output.
@@ -293,6 +321,11 @@ pub enum PanelBody {
     Detail(Detail),
 }
 
+/// The narrowest a person can drag the side panel, in px.
+pub const PANEL_MIN_WIDTH: u32 = 240;
+/// The widest, in px (a backend keeps some of the canvas besides).
+pub const PANEL_MAX_WIDTH: u32 = 1600;
+
 /// The side panel: the open view's title, its actions, and a list or a detail page.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Panel {
@@ -302,6 +335,12 @@ pub struct Panel {
     pub body: PanelBody,
     /// Drawn at the detail width (a detail page needs the room).
     pub wide: bool,
+    /// The width in px a person dragged it to; `None`: the theme's (the detail width when
+    /// `wide`).
+    pub width: Option<u32>,
+    /// What its edge's drag sends, with the new width in px appended (`default` on a double
+    /// click); `None`: it doesn't resize.
+    pub resize: Option<Intent>,
 }
 
 /// One view in the activity bar.
