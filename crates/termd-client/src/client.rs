@@ -92,15 +92,33 @@ pub fn subscribe_raw(id: impl Into<String>, role: Role) -> Subscribe {
     }
 }
 
-/// Extension constructor on [`Subscribe`] for raw-mode subscriptions.
+/// Constructs a protocol 1.11 `Mode::Cells` [`Subscribe`] request (feature `cells`): the daemon
+/// pushes binary `CELLS` frames ([`Event::Cells`]) instead of `OUTPUT`/`REPAINT`.
+///
+/// `history_rows` stays unset (the daemon ignores it for `cells`; scrollback is pulled with
+/// `Op::View`) and `flow` keeps the daemon's role-based default.
+pub fn subscribe_cells(id: impl Into<String>, role: Role) -> Subscribe {
+    Subscribe {
+        mode: Mode::Cells,
+        ..subscribe_raw(id, role)
+    }
+}
+
+/// Extension constructors on [`Subscribe`] for raw- and cells-mode subscriptions.
 pub trait SubscribeExt {
     /// Builds a `Mode::Raw` [`Subscribe`] request with all optional fields unset.
     fn raw(id: impl Into<String>, role: Role) -> Subscribe;
+    /// Builds a `Mode::Cells` [`Subscribe`] request with all optional fields unset.
+    fn cells(id: impl Into<String>, role: Role) -> Subscribe;
 }
 
 impl SubscribeExt for Subscribe {
     fn raw(id: impl Into<String>, role: Role) -> Subscribe {
         subscribe_raw(id, role)
+    }
+
+    fn cells(id: impl Into<String>, role: Role) -> Subscribe {
+        subscribe_cells(id, role)
     }
 }
 
@@ -272,6 +290,10 @@ pub enum Event {
         seq: u64,
         bytes: Vec<u8>,
     },
+    /// (1.11, feature `cells`) One undecoded `CELLS` (`0x86`) payload for a `mode: "cells"`
+    /// subscription. Decoding stays off the reader thread ([`crate::cells::decode_cells`]), so
+    /// the reader stays lock-free and inbox byte budgets weigh the real wire size.
+    Cells { handle: u32, payload: Vec<u8> },
     /// Full VT screen redraw up to `seq` (`view` is true when showing scrollback).
     Repaint {
         handle: u32,
@@ -320,8 +342,9 @@ pub enum Event {
         handle: u32,
         writer: Option<WriterInfo>,
     },
-    /// Lossy subscriber fell behind by `dropped` bytes and is resyncing at `seq` (the client
-    /// also requests a fresh repaint automatically).
+    /// Lossy subscriber fell behind by `dropped` bytes and is resyncing at `seq` (for `raw`
+    /// handles the client also requests a fresh repaint automatically; a 1.11 daemon follows
+    /// `lagged` on a `cells` handle with its own `EVENT state` + `CELLS (FULL)`, so none is sent).
     Lagged { handle: u32, dropped: u64, seq: u64 },
     /// Terminal's program exited at output position `seq`.
     Exit {
@@ -2450,6 +2473,7 @@ fn reconnect_and_restore(
     let supports_viewport = welcome.has_feature("viewport");
     let supports_state_table = welcome.has_feature("state_table");
     let supports_suspend = welcome.has_feature("suspend");
+    let supports_cells = welcome.has_feature("cells");
 
     let mut burst = Vec::with_capacity(subs_snapshot.len() * 192 + 128);
     let mut suspend_req: Option<u64> = None;
@@ -2473,7 +2497,17 @@ fn reconnect_and_restore(
         suspend_req = Some(req);
     }
     let mut pending_subs: HashMap<u64, TrackedSub> = HashMap::with_capacity(subs_snapshot.len());
-    for tracked in subs_snapshot {
+    for mut tracked in subs_snapshot {
+        if tracked.mode == Mode::Cells && !supports_cells {
+            // Reconnected to a pre-1.11 daemon (downgrade): `mode: "cells"` would be refused,
+            // so resubscribe raw. The session sees `REPAINT`/`OUTPUT` again and falls back to
+            // its own VT; the tracked mode stays raw for every later reconnect.
+            eprintln!(
+                "termd-client: daemon {:?} lacks feature \"cells\"; resubscribing `{}` in raw mode",
+                welcome.proto, tracked.id
+            );
+            tracked.mode = Mode::Raw;
+        }
         let want_role = if tracked.role == Role::Watch {
             Role::Watch
         } else if tracked.state_events {
@@ -2488,7 +2522,8 @@ fn reconnect_and_restore(
             id: tracked.id.clone(),
             mode: tracked.mode,
             role: want_role,
-            history_rows: (tracked.history_rows > 0).then_some(tracked.history_rows),
+            history_rows: (tracked.mode != Mode::Cells && tracked.history_rows > 0)
+                .then_some(tracked.history_rows),
             flow: tracked.flow,
             cols: None,
             rows: None,
@@ -2813,6 +2848,14 @@ fn route_frame(
             }
             true
         }
+        ty::CELLS => push_event(
+            events_tx,
+            wake,
+            Event::Cells {
+                handle: frame.stream,
+                payload: frame.payload,
+            },
+        ),
         ty::EVENT => route_json_event(shared, frame.stream, &frame.payload, events_tx, wake),
         _ => true,
     }
@@ -2931,7 +2974,19 @@ fn route_json_event(
                     seq,
                 },
             );
-            send_fire_and_forget_repaint(shared, handle);
+            // A 1.11 daemon resyncs a lagged `cells` subscriber itself (`EVENT lagged` ->
+            // `EVENT state` -> `CELLS (FULL)`); an extra `Op::Repaint` would only send a second
+            // FULL frame.
+            let is_cells = shared
+                .subs
+                .lock()
+                .expect("subs mutex poisoned")
+                .by_handle
+                .get(&handle)
+                .is_some_and(|t| t.mode == Mode::Cells);
+            if !is_cells {
+                send_fire_and_forget_repaint(shared, handle);
+            }
             alive
         }
         WireEvent::Exit {
@@ -3175,6 +3230,238 @@ mod tests {
         );
         repaint_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        drop(client);
+        server.join().unwrap();
+    }
+
+    fn cells_welcome(instance: &str, generation: u64) -> Welcome {
+        let mut w = mock_welcome(instance, generation, 16 << 20);
+        w.features.push("cells".into());
+        w
+    }
+
+    fn sample_cells_frame(seq: u64, frame_id: u64, flags: u32) -> crate::cells::CellsFrame {
+        use crate::cells::{CellsFrame, CellsHeader, WireCell, WireRow, WireStyle};
+        CellsFrame {
+            header: CellsHeader {
+                seq,
+                frame_id,
+                cols: 4,
+                rows: 2,
+                flags,
+                cursor_col: 1,
+                cursor_row: 0,
+                cursor_flags: CellsHeader::pack_cursor_flags(
+                    true,
+                    false,
+                    false,
+                    crate::cells::WireCursorShape::Block,
+                    false,
+                ),
+                format_ver: crate::cells::CELLS_FORMAT_VER,
+                dirty_row_count: 1,
+            },
+            scroll: None,
+            colors: None,
+            styles: vec![WireStyle::DEFAULT],
+            rows: vec![WireRow {
+                row_y: 0,
+                flags: 0,
+                cells: vec![WireCell {
+                    content: u32::from('A'),
+                    style_idx: 0,
+                    width: 1,
+                }],
+            }],
+            clusters: Vec::new(),
+            hyperlinks: None,
+        }
+    }
+
+    fn reply_subscribe(stream: &mut UnixStream, req: &serde_json::Value, handle: u32) {
+        stream
+            .write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": req["req"], "ok": true, "handle": handle, "role": "attach",
+                    "seq": 0, "cols": 4, "rows": 2
+                }),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn subscribe_cells_builds_a_cells_request_without_history_or_flow() {
+        let sub = <Subscribe as SubscribeExt>::cells("t1", Role::Attach);
+        assert_eq!(sub.mode, Mode::Cells);
+        assert_eq!(sub.history_rows, None);
+        assert_eq!(sub.flow, None);
+        assert_eq!(
+            sub,
+            Subscribe {
+                mode: Mode::Cells,
+                ..subscribe_raw("t1", Role::Attach)
+            }
+        );
+        let json = serde_json::to_value(Op::Subscribe(sub)).unwrap();
+        assert_eq!(json["mode"], "cells");
+        assert!(json.get("history_rows").is_none(), "{json}");
+    }
+
+    #[test]
+    fn cells_frames_route_undecoded_and_lagged_cells_handle_sends_no_repaint() {
+        let scratch = ScratchDir::new("cellsroute");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let full = sample_cells_frame(10, 1, crate::cells::cells_flags::FULL);
+        let wire_full = crate::cells::encode_cells(7, &full).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _hello = read_raw_frame(&mut stream, &mut dec).unwrap();
+            stream
+                .write_all(&frame::encode_json(ty::WELCOME, 0, &cells_welcome("i", 1)))
+                .unwrap();
+            let sub = read_raw_frame(&mut stream, &mut dec).unwrap();
+            let sub_val: serde_json::Value = serde_json::from_slice(&sub.payload).unwrap();
+            assert_eq!(sub_val["op"], "subscribe");
+            assert_eq!(sub_val["mode"], "cells");
+            reply_subscribe(&mut stream, &sub_val, 7);
+            stream.write_all(&wire_full).unwrap();
+            let lagged = serde_json::json!({"ev": "lagged", "dropped": 4096, "seq": 8192});
+            stream
+                .write_all(&frame::encode_json(ty::EVENT, 7, &lagged))
+                .unwrap();
+            // A trailing event: once the client has it, the reader finished `lagged`.
+            stream
+                .write_all(&frame::encode_json(
+                    ty::EVENT,
+                    7,
+                    &serde_json::json!({"ev": "bell"}),
+                ))
+                .unwrap();
+            // The very next request must be the client's ping, not an `Op::Repaint`.
+            let next = read_raw_frame(&mut stream, &mut dec).unwrap();
+            let next_val: serde_json::Value = serde_json::from_slice(&next.payload).unwrap();
+            assert_eq!(next_val["op"], "ping", "unexpected request {next_val}");
+            stream
+                .write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({"req": next_val["req"], "ok": true}),
+                ))
+                .unwrap();
+            let _ = read_raw_frame(&mut stream, &mut dec);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let sub = client
+            .subscribe_with(&subscribe_cells("t1", Role::Attach))
+            .unwrap();
+        assert_eq!(sub.handle, 7);
+        let recv = || {
+            client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+        };
+        let Event::Cells { handle, payload } = recv() else {
+            panic!("expected Event::Cells first");
+        };
+        assert_eq!(handle, 7);
+        assert_eq!(payload, wire_full_payload(&full));
+        assert_eq!(crate::cells::decode_cells(&payload).unwrap(), full);
+        assert_eq!(
+            recv(),
+            Event::Lagged {
+                handle: 7,
+                dropped: 4096,
+                seq: 8192
+            }
+        );
+        assert_eq!(recv(), Event::Bell { handle: 7 });
+        client.ping().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    fn wire_full_payload(frame: &crate::cells::CellsFrame) -> Vec<u8> {
+        crate::cells::encode_cells_payload(frame).unwrap()
+    }
+
+    #[test]
+    fn reconnect_to_a_daemon_without_cells_downgrades_the_handle_to_raw_for_good() {
+        let scratch = ScratchDir::new("cellsdown");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (drop_s1_tx, drop_s1_rx) = mpsc::channel::<()>();
+        let (repaint_tx, repaint_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec1 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(ty::WELCOME, 0, &cells_welcome("i", 1)))
+                .unwrap();
+            let sub = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let sub_val: serde_json::Value = serde_json::from_slice(&sub.payload).unwrap();
+            assert_eq!(sub_val["mode"], "cells");
+            reply_subscribe(&mut s1, &sub_val, 3);
+            drop_s1_rx.recv().unwrap();
+            drop(s1);
+
+            // A pre-1.11 daemon: no "cells" feature.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let mut old = mock_welcome("i", 2, 16 << 20);
+            old.proto = [1, 10];
+            s2.write_all(&frame::encode_json(ty::WELCOME, 0, &old))
+                .unwrap();
+            let resub = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let resub_val: serde_json::Value = serde_json::from_slice(&resub.payload).unwrap();
+            assert_eq!(resub_val["op"], "subscribe");
+            assert_eq!(
+                resub_val["mode"], "raw",
+                "downgraded resubscribe: {resub_val}"
+            );
+            assert!(resub_val.get("history_rows").is_none(), "{resub_val}");
+            reply_subscribe(&mut s2, &resub_val, 3);
+            // Raw lag on the downgraded handle: the legacy auto-repaint is back.
+            let lagged = serde_json::json!({"ev": "lagged", "dropped": 1, "seq": 2});
+            s2.write_all(&frame::encode_json(ty::EVENT, 3, &lagged))
+                .unwrap();
+            let repaint = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let repaint_val: serde_json::Value = serde_json::from_slice(&repaint.payload).unwrap();
+            assert_eq!(repaint_val["op"], "repaint");
+            assert_eq!(repaint_val["handle"], 3);
+            repaint_tx.send(()).unwrap();
+            let _ = read_raw_frame(&mut s2, &mut dec2);
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let sub = client
+            .subscribe_with(&subscribe_cells("t1", Role::Attach))
+            .unwrap();
+        assert_eq!(sub.handle, 3);
+        drop_s1_tx.send(()).unwrap();
+        let mut saw_lagged = false;
+        while !saw_lagged {
+            match client
+                .events()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+            {
+                Event::Lagged { handle: 3, .. } => saw_lagged = true,
+                Event::Reconnecting { .. } | Event::Reconnected { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        {
+            let table = client.shared.subs.lock().unwrap();
+            assert_eq!(table.by_handle.get(&3).map(|t| t.mode), Some(Mode::Raw));
+        }
+        repaint_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         drop(client);
         server.join().unwrap();
     }

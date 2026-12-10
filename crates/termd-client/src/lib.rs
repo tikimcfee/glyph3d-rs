@@ -1,4 +1,8 @@
-//! Non-blocking client for `g3d-termd` wire protocol 1.10 (`out/WALL-PLAN-2026-11-26.md`).
+//! Non-blocking client for `g3d-termd` wire protocol 1.11 (`out/WALL-PLAN-2026-11-26.md`).
+//!
+//! Protocol 1.11 adds `subscribe.mode = "cells"` (feature `cells`): the daemon pushes binary
+//! `CELLS` (`0x86`) frames, surfaced undecoded as [`Event::Cells`] and decoded by callers with
+//! [`cells::decode_cells`] off the reader thread.
 //!
 //! All wire types and framing come directly from `g3d-wire` (`g3d-termd`); this crate owns only
 //! transport (`Target::{Namespace, NamespaceIn, Socket, BusStream}`), the framing reader thread,
@@ -7,6 +11,7 @@
 mod client;
 pub mod paths;
 
+pub use g3d_wire::cells;
 pub use g3d_wire::frame;
 pub use g3d_wire::msg;
 
@@ -37,19 +42,20 @@ pub mod code {
 }
 
 pub use client::{
-    namespace_left, subscribe_raw, BusDialError, ConnectOptions, Error, Event, SubscribeExt,
-    TakeOptions, Termd, TermdHandle, View, WelcomeExt, DEFAULT_REQUEST_TIMEOUT, NAMESPACE_LEFT,
+    namespace_left, subscribe_cells, subscribe_raw, BusDialError, ConnectOptions, Error, Event,
+    SubscribeExt, TakeOptions, Termd, TermdHandle, View, WelcomeExt, DEFAULT_REQUEST_TIMEOUT,
+    NAMESPACE_LEFT,
 };
 pub use g3d_wire::msg::{
     exit_reason, Capture, CaptureFormat, CaptureGridReply, CaptureReply, Colors, Create,
     CreateReply, EndedInfo, EnvQuery, EnvReply, EnvSource, EnvVar, ExitStatus, Flow, GridAttr,
     GridColor, GridCursor, GridRow, GridRun, HandleOnly, Hello, HolderInfo, IfExists, Key,
-    KeyAction, Kill, ListReply, Mode, Modes, Mouse, MouseAction, MouseButton, Op, OptionAsAlt,
-    OwnerInfo, Paste, Release, ReleaseReply, RepaintOp, Request, Resize, Role, Size, StateEvent,
-    StateReason, StateYou, StatusFollow, StatusFollowReply, Subscribe, SubscribeReply,
-    SubscriberCounts, Suspend, SyncReply, Take, TakeReply, TermInfo, Upgrade, UpgradeReply,
-    ViewReply, Viewport, Welcome, WireError, WriterInfo, WrittenReply, DAEMON_FEATURES, FEATURES,
-    PROTO,
+    KeyAction, Kill, ListReply, Mode, Modes, Mouse, MouseAction, MouseButton, MouseFormat,
+    MouseTracking, Op, OptionAsAlt, OwnerInfo, Paste, Release, ReleaseReply, RepaintOp, Request,
+    Resize, Role, Size, StateEvent, StateReason, StateYou, StatusFollow, StatusFollowReply,
+    Subscribe, SubscribeReply, SubscriberCounts, Suspend, SyncReply, Take, TakeReply, TermInfo,
+    Upgrade, UpgradeReply, ViewReply, Viewport, Welcome, WireError, WriterInfo, WrittenReply,
+    DAEMON_FEATURES, FEATURES, PROTO,
 };
 pub use paths::{find_termd, validate_name, Target, MAX_SOCKET_PATH_BYTES};
 
