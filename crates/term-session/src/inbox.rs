@@ -45,6 +45,9 @@ pub(crate) enum WorkerControl {
     /// Scrollback max rows reported by `status_follow`, routed to the worker so
     /// `session_worker_loop` remains the sole writer of `PublishedMeta.scrollback`.
     StatusScrollback { max: u64 },
+    /// An async `Op::Repaint` request failed (timeout or refusal), routed back to the worker so
+    /// `CellsState` clears `awaiting_resync` and can retry instead of latching frozen.
+    RepaintFailed,
 }
 
 struct QueueState {

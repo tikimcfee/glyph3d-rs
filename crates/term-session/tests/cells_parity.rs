@@ -299,11 +299,19 @@ fn wait_both_bytes(
         cells.pump();
         let rs = raw.stats();
         let cs = cells.stats();
-        rs.published_bytes >= raw_target
+        let done = rs.published_bytes >= raw_target
             && rs.published_bytes >= rs.bytes_parsed
             && cs.published_bytes >= cells_target
             && cs.published_bytes >= cs.bytes_parsed
-            && cs.cells_frames > 0
+            && cs.cells_frames > 0;
+        if done {
+            // `publish_snapshot` stores `has_news` (Release) before `published_bytes` (Release),
+            // so pumping once more after observing `published_bytes >= target` guarantees
+            // `front_screen` reflects that exact publish without a check-then-pump race.
+            raw.pump();
+            cells.pump();
+        }
+        done
     });
     assert!(
         ok,
@@ -445,15 +453,23 @@ fn cells_vs_raw_parity_rich_vt_features_theme_scroll_view_and_resize() {
         "Phase 3 (live Theme + bold_is_bright) diffs: {d3:?}"
     );
 
-    // Phase 4: Reset OSC 104/110/111/112 + DECSCNM off + overwrite linked row 3 to clear link.
-    let p4 = "\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07\x1b[?5l\x1b[4;1H\x1b[2Kcleared-link";
+    // Phase 4: Reset OSC 104/110/111/112 + DECSCNM off + overwrite linked row 3 to clear link
+    //          + hidden cursor position parity (`?25l` + CUP preserves real viewport (col, row)).
+    let p4 = "\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07\x1b[?5l\x1b[4;1H\x1b[2Kcleared-link\x1b[?25l\x1b[4;9H";
     write_and_sync(&mut fifo_fd, &mut raw, &mut cells, p4.as_bytes());
     let d4 = diff_screens_strict(raw.screen(), cells.screen(), true, true);
     assert!(
         d4.is_empty(),
-        "Phase 4 (color resets + link clear) diffs: {d4:?}"
+        "Phase 4 (color resets + link clear + hidden cursor pos) diffs: {d4:?}"
+    );
+    assert!(!cells.screen().cursor.visible);
+    assert_eq!(
+        (cells.screen().cursor.col, cells.screen().cursor.row),
+        (8, 3)
     );
     assert_eq!(cells.link_at(0, 3), None);
+    // Re-show cursor for subsequent phases.
+    write_and_sync(&mut fifo_fd, &mut raw, &mut cells, b"\x1b[?25h");
 
     // Phase 5: Primary scroll (HAS_SCROLL delta) + in-place edit before scroll + DECSTBM scroll region.
     let mut p5 = String::from("\x1b[10;1H");
@@ -580,12 +596,22 @@ fn cells_vs_raw_parity_all_10_wall_replay_recordings() {
         let bytes = fs::read(path).expect("read recording");
         let done_file = daemon.dir.join(format!("rep-{idx}.done"));
         let ready_file = daemon.dir.join(format!("rep-{idx}.ready"));
-        let go_file = daemon.dir.join(format!("rep-{idx}.go"));
+        let go_fifo = daemon.dir.join(format!("rep-{idx}.fifo"));
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&go_fifo)
+            .status()
+            .expect("mkfifo")
+            .success());
+        let mut go_fd = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&go_fifo)
+            .expect("open replay fifo");
         let id = format!("rep-{idx}");
         let script = format!(
-            "stty raw -echo; touch '{}'; while [ ! -f '{}' ]; do :; done; cat '{}'; touch '{}'; exec sleep 60",
+            "stty raw -echo; touch '{}'; read -r _ < '{}'; cat '{}'; touch '{}'; exec sleep 60",
             ready_file.display(),
-            go_file.display(),
+            go_fifo.display(),
             path.display(),
             done_file.display(),
         );
@@ -615,7 +641,7 @@ fn cells_vs_raw_parity_all_10_wall_replay_recordings() {
 
         let r0 = raw.stats().published_bytes;
         let c0 = cells.stats().published_bytes;
-        fs::write(&go_file, b"go").unwrap();
+        go_fd.write_all(b"go\n").unwrap();
         wait_both_bytes(
             &gate,
             &mut raw,

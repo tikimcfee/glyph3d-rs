@@ -34,6 +34,9 @@ use termd_client::cells::{
 const CLUSTER_LIMIT: usize = 65_536;
 /// Interned clusters below this count are never compacted.
 const CLUSTER_COMPACT_MIN: usize = 4096;
+/// Maximum total grid cells accepted by the viewer mirror (2 Mi cells, matching the 16 MiB
+/// wire frame ceiling at 8 B/cell; bounds untrusted 52-byte `4096x4096` FULL allocation bombs).
+const MAX_VIEWER_CELLS: usize = 2 * 1024 * 1024;
 
 /// One grid cell as the daemon described it, before theme resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,10 +215,13 @@ fn base_palette(theme: &Theme) -> [u32; 256] {
 pub(crate) enum CellsStep {
     /// The frame was applied to the mirror and the screen.
     Applied(Applied),
-    /// Dropped: a delta while a resync is pending, or a second bad frame before the `FULL`.
+    /// Dropped: a delta while a resync or lag recovery is pending.
     Dropped,
-    /// Out of order or malformed: the caller sends exactly one `Op::Repaint`.
+    /// Out of order or malformed: the caller sends one `Op::Repaint`.
     RequestRepaint,
+    /// Persistent decode or ceiling failure (second+ consecutive error): caller surfaces a
+    /// visible error state without issuing a repaint storm.
+    DecodeFailed(String),
 }
 
 /// Summary of an applied frame.
@@ -243,6 +249,12 @@ pub(crate) struct CellsState {
     pub(crate) last_cells_seq: Option<u64>,
     pub(crate) sync_active: bool,
     pub(crate) awaiting_resync: bool,
+    /// Set on `Event::Lagged`: daemon guarantees `EVENT state` -> `CELLS (FULL)` without any
+    /// client `Op::Repaint`, so stray pre-resync deltas drop quietly and the `FULL` is a
+    /// lifecycle resync boundary.
+    lag_resync_pending: bool,
+    /// Consecutive decode/ceiling failures since the last successfully applied frame.
+    consecutive_decode_failures: u32,
     theme: Theme,
     resolver: Resolver,
     /// Interned cluster text → `CLUSTER_BASE + index` into [`Screen::clusters`].
@@ -250,6 +262,15 @@ pub(crate) struct CellsState {
     /// `screen.clusters.len()` as this mirror last left it; any other length means someone else
     /// (`glyph-vt`, a disconnect clear) rewrote the list and the interning map is stale.
     clusters_len: usize,
+    /// True once any cluster-bearing cell has been overwritten or scrolled off since the last
+    /// compaction scan, so dead clusters can be reclaimed even without new clusters arriving.
+    clusters_dropped: bool,
+    cluster_limit: usize,
+    cluster_compact_min: usize,
+    /// Interned hyperlink URI → index into [`Screen::hyperlinks`] (`O(1)` delta lookup).
+    hyperlink_ids: HashMap<String, u32>,
+    /// `screen.hyperlinks.len()` as this mirror last left it.
+    hyperlinks_len: usize,
     row_scratch: Vec<Cell>,
 }
 
@@ -267,9 +288,16 @@ impl CellsState {
             last_cells_seq: None,
             sync_active: false,
             awaiting_resync: false,
+            lag_resync_pending: false,
+            consecutive_decode_failures: 0,
             theme: theme.clone(),
             cluster_ids: HashMap::new(),
             clusters_len: 0,
+            clusters_dropped: false,
+            cluster_limit: CLUSTER_LIMIT,
+            cluster_compact_min: CLUSTER_COMPACT_MIN,
+            hyperlink_ids: HashMap::new(),
+            hyperlinks_len: 0,
             row_scratch: Vec::new(),
         }
     }
@@ -287,20 +315,62 @@ impl CellsState {
         self.last_cells_seq = None;
         self.sync_active = false;
         self.awaiting_resync = false;
+        self.lag_resync_pending = false;
+        self.consecutive_decode_failures = 0;
         self.cluster_ids.clear();
         self.clusters_len = 0;
+        self.clusters_dropped = false;
+        self.hyperlink_ids.clear();
+        self.hyperlinks_len = 0;
     }
 
-    /// Decodes one payload. A malformed payload logs loudly and yields
-    /// [`CellsStep::RequestRepaint`] once (then [`CellsStep::Dropped`] until a `FULL`).
+    /// Marks the stream as awaiting the daemon's post-lag `CELLS (FULL)` resync frame.
+    /// Does not request an `Op::Repaint` because `g3d-termd` already queues `EVENT state`
+    /// followed by `CELLS (FULL)` after `EVENT lagged`.
+    pub(crate) fn on_lagged(&mut self) {
+        self.last_frame_id = None;
+        self.lag_resync_pending = true;
+    }
+
+    /// Clears `awaiting_resync` when the requested `Op::Repaint` failed (e.g. timeout or
+    /// refusal), so the next out-of-order delta can retry instead of latching frozen forever.
+    pub(crate) fn on_repaint_failed(&mut self) {
+        self.awaiting_resync = false;
+    }
+
+    /// Decodes one payload and enforces the viewer cell-count ceiling. The first failure logs
+    /// loudly and yields [`CellsStep::RequestRepaint`]; persistent consecutive failures return
+    /// [`CellsStep::DecodeFailed`] so the caller surfaces a visible error without a repaint storm.
     pub(crate) fn decode(&mut self, id: &str, payload: &[u8]) -> Result<CellsFrame, CellsStep> {
-        decode_cells(payload).map_err(|err| {
+        let err_msg = match decode_cells(payload) {
+            Ok(frame) => {
+                let total_cells = usize::from(frame.header.cols) * usize::from(frame.header.rows);
+                if total_cells <= MAX_VIEWER_CELLS {
+                    return Ok(frame);
+                }
+                format!(
+                    "CELLS grid {}x{} ({total_cells} cells) exceeds viewer limit ({MAX_VIEWER_CELLS})",
+                    frame.header.cols, frame.header.rows
+                )
+            }
+            Err(err) => err.to_string(),
+        };
+        self.consecutive_decode_failures = self.consecutive_decode_failures.saturating_add(1);
+        if self.consecutive_decode_failures == 1 {
             loud(&format!(
-                "terminal {id}: malformed CELLS frame ({} B): {err}; resyncing with a repaint",
+                "terminal {id}: malformed CELLS frame ({} B): {err_msg}; resyncing with a repaint",
                 payload.len()
             ));
-            self.request_resync()
-        })
+            return Err(self.request_resync());
+        }
+        if self.consecutive_decode_failures == 2 {
+            loud(&format!(
+                "terminal {id}: persistent CELLS decode failure ({} B): {err_msg}",
+                payload.len()
+            ));
+        }
+        self.awaiting_resync = true;
+        Err(CellsStep::DecodeFailed(err_msg))
     }
 
     fn request_resync(&mut self) -> CellsStep {
@@ -316,7 +386,7 @@ impl CellsState {
     pub(crate) fn apply(&mut self, id: &str, frame: CellsFrame, screen: &mut Screen) -> CellsStep {
         let h = frame.header;
         if !h.is_full() {
-            if self.awaiting_resync {
+            if self.awaiting_resync || self.lag_resync_pending {
                 return CellsStep::Dropped;
             }
             let expected = self.last_frame_id.map(|f| f.wrapping_add(1));
@@ -332,6 +402,8 @@ impl CellsState {
             }
         }
         self.awaiting_resync = false;
+        self.lag_resync_pending = false;
+        self.consecutive_decode_failures = 0;
         self.last_frame_id = Some(h.frame_id);
         self.sync_active = h.is_sync_active();
         let gen0 = screen.generation;
@@ -359,8 +431,8 @@ impl CellsState {
         if meta_changed && screen.generation == gen0 {
             screen.generation += 1;
         }
-        self.maybe_compact_clusters(screen);
         self.clusters_len = screen.clusters.len();
+        self.hyperlinks_len = screen.hyperlinks.len();
         CellsStep::Applied(Applied {
             full: h.is_full(),
             view: h.is_view(),
@@ -446,9 +518,29 @@ impl CellsState {
         let h = &frame.header;
         let (cols, rows) = (h.cols, h.rows);
         let resized = screen.cols != cols || screen.rows != rows;
+        let clear_clusters = resized
+            || screen.clusters.len() > self.cluster_compact_min
+            || screen.clusters.len().saturating_add(frame.clusters.len()) > self.cluster_limit;
         if resized {
             screen.resize(cols, rows);
+        }
+        if clear_clusters {
+            if !resized && !screen.clusters.is_empty() {
+                // Invalidate cluster-bearing cells in `screen.cells` before clearing the cluster
+                // table so `diff_row_span` never treats a newly interned cluster at the same
+                // index as unchanged.
+                for cell in &mut screen.cells {
+                    if cell.content >= CLUSTER_BASE {
+                        cell.content = u32::MAX;
+                    }
+                }
+            }
             screen.clusters.clear();
+            self.cluster_ids.clear();
+            self.clusters_len = 0;
+            self.clusters_dropped = false;
+        } else if !screen.clusters.is_empty() {
+            self.clusters_dropped = true;
         }
         self.adopt_clusters(screen);
         self.cols = cols;
@@ -492,7 +584,11 @@ impl CellsState {
             screen.hyperlinks = uris;
             screen.link_spans = spans;
             screen.generation += 1;
+            self.rebuild_hyperlink_ids(screen);
+        } else {
+            self.adopt_hyperlinks(screen);
         }
+        self.maybe_compact_clusters(screen, (!resized).then_some(&mut rewritten[..]));
 
         ScreenFillDelta {
             resized,
@@ -509,11 +605,15 @@ impl CellsState {
         let h = &frame.header;
         let (cols, rows) = (self.cols, self.rows);
         self.adopt_clusters(screen);
+        self.adopt_hyperlinks(screen);
         let mut rewritten = vec![(0u16, 0u16); usize::from(rows)];
         let mut scrolled_top = 0u32;
         let mut within_margins = false;
         if let Some(s) = frame.scroll {
             self.apply_scroll(s, screen);
+            if !screen.clusters.is_empty() {
+                self.clusters_dropped = true;
+            }
             if s.top == 0 && s.bottom == rows && s.delta < 0 {
                 scrolled_top = u32::from(s.delta.unsigned_abs());
             } else {
@@ -524,6 +624,14 @@ impl CellsState {
             }
         }
         let recolor = self.set_colors(frame.colors.as_ref(), false, h.is_reverse_video());
+
+        // Compact on demand before interning new delta clusters so reaching `cluster_limit`
+        // after earlier clusters scrolled off or cleared never wedges future interning.
+        if !frame.clusters.is_empty()
+            && screen.clusters.len().saturating_add(frame.clusters.len()) > self.cluster_limit
+        {
+            self.compact_clusters(screen, Some(&mut rewritten[..]), true);
+        }
 
         let mut cluster_map = vec![None; frame.clusters.len()];
         for row in &frame.rows {
@@ -564,11 +672,13 @@ impl CellsState {
                 let slot = &mut remap[usize::from(sp.uri_idx)];
                 if *slot == u32::MAX {
                     let uri = &links.uris[usize::from(sp.uri_idx)];
-                    *slot = match screen.hyperlinks.iter().position(|u| u == uri) {
-                        Some(i) => i as u32,
+                    *slot = match self.hyperlink_ids.get(uri.as_str()) {
+                        Some(&id) => id,
                         None => {
+                            let id = screen.hyperlinks.len() as u32;
                             screen.hyperlinks.push(uri.clone());
-                            (screen.hyperlinks.len() - 1) as u32
+                            self.hyperlink_ids.insert(uri.clone(), id);
+                            id
                         }
                     };
                 }
@@ -584,11 +694,13 @@ impl CellsState {
         }
         if screen.hyperlinks.len() > 2 * screen.link_spans.len().max(16) {
             gc_hyperlinks(screen);
+            self.rebuild_hyperlink_ids(screen);
             links_changed = true;
         }
         if links_changed {
             screen.generation += 1;
         }
+        self.maybe_compact_clusters(screen, Some(&mut rewritten[..]));
 
         ScreenFillDelta {
             resized: false,
@@ -674,6 +786,9 @@ impl CellsState {
                     }
                 }
             };
+            if self.cells[base + x].content >= CLUSTER_BASE {
+                self.clusters_dropped = true;
+            }
             self.cells[base + x] = sc;
         }
     }
@@ -689,7 +804,7 @@ impl CellsState {
         if let Some(&id) = self.cluster_ids.get(text) {
             return id;
         }
-        if screen.clusters.len() >= CLUSTER_LIMIT {
+        if screen.clusters.len() >= self.cluster_limit {
             return first;
         }
         let id = CLUSTER_BASE + screen.clusters.len() as u32;
@@ -715,11 +830,48 @@ impl CellsState {
         self.clusters_len = screen.clusters.len();
     }
 
+    fn adopt_hyperlinks(&mut self, screen: &Screen) {
+        if screen.hyperlinks.len() == self.hyperlinks_len
+            && self.hyperlink_ids.len() <= self.hyperlinks_len
+        {
+            return;
+        }
+        self.rebuild_hyperlink_ids(screen);
+    }
+
+    fn rebuild_hyperlink_ids(&mut self, screen: &Screen) {
+        self.hyperlink_ids.clear();
+        for (i, uri) in screen.hyperlinks.iter().enumerate() {
+            self.hyperlink_ids.entry(uri.clone()).or_insert(i as u32);
+        }
+        self.hyperlinks_len = screen.hyperlinks.len();
+    }
+
     /// Compacts `screen.clusters` once it is large and mostly unreferenced, remapping the mirror
     /// and the screen and stamping every remapped row.
-    fn maybe_compact_clusters(&mut self, screen: &mut Screen) {
+    fn maybe_compact_clusters(
+        &mut self,
+        screen: &mut Screen,
+        rewritten: Option<&mut [(u16, u16)]>,
+    ) {
         let n = screen.clusters.len();
-        if n <= CLUSTER_COMPACT_MIN || n == self.clusters_len {
+        if n <= self.cluster_compact_min
+            || (n == self.clusters_len && !self.clusters_dropped && n < self.cluster_limit)
+        {
+            return;
+        }
+        self.compact_clusters(screen, rewritten, false);
+    }
+
+    fn compact_clusters(
+        &mut self,
+        screen: &mut Screen,
+        mut rewritten: Option<&mut [(u16, u16)]>,
+        force: bool,
+    ) {
+        let n = screen.clusters.len();
+        self.clusters_dropped = false;
+        if n == 0 {
             return;
         }
         let mut remap = vec![u32::MAX; n];
@@ -733,7 +885,7 @@ impl CellsState {
                 }
             }
         }
-        if n <= 2 * live {
+        if live == n || (!force && n <= 2 * live) {
             return;
         }
         let mut next = Vec::with_capacity(live);
@@ -749,25 +901,42 @@ impl CellsState {
             self.cluster_ids
                 .insert(text.clone(), CLUSTER_BASE + i as u32);
         }
+        self.clusters_len = screen.clusters.len();
         let cols = usize::from(self.cols);
         for r in 0..self.rows {
             let range = usize::from(r) * cols..(usize::from(r) + 1) * cols;
-            let mut touched = false;
-            for (sc, cell) in self.cells[range.clone()]
+            let mut min_x: Option<usize> = None;
+            let mut max_x: usize = 0;
+            for (x, (sc, cell)) in self.cells[range.clone()]
                 .iter_mut()
                 .zip(screen.cells[range].iter_mut())
+                .enumerate()
             {
                 if sc.content >= CLUSTER_BASE {
-                    let mapped = remap[(sc.content - CLUSTER_BASE) as usize];
-                    if cell.content == sc.content {
-                        cell.content = mapped;
+                    let idx = (sc.content - CLUSTER_BASE) as usize;
+                    if idx < n {
+                        let mapped = remap[idx];
+                        if cell.content == sc.content {
+                            cell.content = mapped;
+                        }
+                        sc.content = mapped;
+                        if min_x.is_none() {
+                            min_x = Some(x);
+                        }
+                        max_x = x;
                     }
-                    sc.content = mapped;
-                    touched = true;
                 }
             }
-            if touched {
+            if let Some(lo) = min_x {
                 screen.touch_row(r);
+                if let Some(rw) = rewritten.as_deref_mut() {
+                    let mut hi = max_x + 1;
+                    if hi < cols && self.cells[usize::from(r) * cols + max_x].width == 2 {
+                        hi += 1;
+                    }
+                    let slot = &mut rw[usize::from(r)];
+                    *slot = union_span(*slot, (lo as u16, hi as u16));
+                }
             }
         }
     }
@@ -1635,11 +1804,14 @@ mod tests {
             feed(&mut state, &mut screen, &bad),
             CellsStep::RequestRepaint
         );
-        assert_eq!(
+        assert!(matches!(
             feed(&mut state, &mut screen, b"garbage"),
-            CellsStep::Dropped
-        );
-        assert_eq!(feed(&mut state, &mut screen, &[]), CellsStep::Dropped);
+            CellsStep::DecodeFailed(_)
+        ));
+        assert!(matches!(
+            feed(&mut state, &mut screen, &[]),
+            CellsStep::DecodeFailed(_)
+        ));
         assert_eq!(crate::screen_text::row_text(&screen, 0), "ok");
         applied(
             &mut state,
@@ -1733,5 +1905,362 @@ mod tests {
             feed(&mut state, &mut screen, &Fb::delta(4, 1, 2).payload()),
             CellsStep::RequestRepaint
         );
+    }
+
+    #[test]
+    fn cluster_compaction_never_wedges_at_limit_via_delta_or_same_size_full() {
+        // Test with a small limit (8) so both delta-clear and same-size-FULL paths hit the
+        // exact limit while >50% live, then clear, then intern brand-new graphemes cleanly.
+        let mut state = CellsState::new(&Theme::default());
+        state.cluster_limit = 8;
+        state.cluster_compact_min = 4;
+        let mut screen = Screen::new(8, 2);
+
+        // Fill all 8 slots on row 0 (live == 8 == limit; n <= 2*live so post-apply skips compact).
+        let mut fb = Fb::full(8, 2);
+        let style_idx = fb.style(plain());
+        let mut row0_cells = Vec::new();
+        for i in 0..8u32 {
+            let c = format!("e\u{0301}{}", char::from_u32('a' as u32 + i).unwrap());
+            let cid = fb.cluster(&c);
+            row0_cells.push(WireCell {
+                content: cid,
+                style_idx,
+                width: 1,
+            });
+        }
+        fb.f.rows.push(WireRow {
+            row_y: 0,
+            flags: 0,
+            cells: row0_cells,
+        });
+        applied(&mut state, &mut screen, fb);
+        assert_eq!(screen.clusters.len(), 8);
+
+        // Path 1: clear row 0 via a delta (live becomes 0), then arrive with a brand-new cluster
+        // in another delta: compaction MUST run on demand and intern the full grapheme!
+        let mut clear_delta = Fb::delta(8, 2, 2);
+        clear_delta.f.rows.push(WireRow {
+            row_y: 0,
+            flags: 0,
+            cells: vec![],
+        });
+        applied(&mut state, &mut screen, clear_delta);
+        assert_eq!(
+            screen.clusters.len(),
+            0,
+            "dead clusters reclaimed after delta clear"
+        );
+
+        let mut new_delta = Fb::delta(8, 2, 3);
+        let si = new_delta.style(plain());
+        let cid = new_delta.cluster("👨‍👩‍👧‍👦");
+        new_delta.f.rows.push(WireRow {
+            row_y: 0,
+            flags: 0,
+            cells: vec![
+                WireCell {
+                    content: cid,
+                    style_idx: si,
+                    width: 2,
+                },
+                WireCell {
+                    content: 0,
+                    style_idx: si,
+                    width: 0,
+                },
+            ],
+        });
+        applied(&mut state, &mut screen, new_delta);
+        assert_eq!(screen.content_str(&screen.row(0)[0]), "👨‍👩‍👧‍👦");
+
+        // Path 2: refill to limit again, then overwrite via same-size FULL with a DIFFERENT
+        // cluster landing at index 0: must not wedge AND must mark cell (0,0) rewritten (no alias!).
+        let mut refill = Fb::full(8, 2);
+        let si2 = refill.style(plain());
+        let mut cells2 = Vec::new();
+        for i in 0..8u32 {
+            let c = format!("a\u{0308}{}", char::from_u32('A' as u32 + i).unwrap());
+            let cid = refill.cluster(&c);
+            cells2.push(WireCell {
+                content: cid,
+                style_idx: si2,
+                width: 1,
+            });
+        }
+        refill.f.rows.push(WireRow {
+            row_y: 0,
+            flags: 0,
+            cells: cells2,
+        });
+        applied(&mut state, &mut screen, refill);
+        assert_eq!(screen.clusters.len(), 8);
+
+        let mut same_size_full = Fb::full(8, 2);
+        let si3 = same_size_full.style(plain());
+        let cid3 = same_size_full.cluster("o\u{0302}!");
+        same_size_full.f.rows.push(WireRow {
+            row_y: 0,
+            flags: 0,
+            cells: vec![WireCell {
+                content: cid3,
+                style_idx: si3,
+                width: 1,
+            }],
+        });
+        let ap = applied(&mut state, &mut screen, same_size_full);
+        assert!(
+            ap.changed,
+            "same-size FULL with different cluster at idx 0 must mark changed"
+        );
+        assert_eq!(screen.content_str(&screen.row(0)[0]), "o\u{0302}!");
+        assert_eq!(screen.clusters.len(), 1);
+        assert!(
+            !ap.fill.rewritten_cols.is_empty() && ap.fill.rewritten_cols[0].0 == 0,
+            "rewritten_cols must include column 0 when cluster index 0 changed: {:?}",
+            ap.fill.rewritten_cols
+        );
+    }
+
+    #[test]
+    fn repaint_failure_unlocks_resync_and_persistent_decode_failure_surfaces_error() {
+        let mut state = CellsState::new(&Theme::default());
+        let mut screen = Screen::new(4, 2);
+        applied(
+            &mut state,
+            &mut screen,
+            Fb::full(4, 2).text(0, "ok", plain()),
+        );
+
+        // Gap requests repaint once, then drops further deltas.
+        assert_eq!(
+            feed(&mut state, &mut screen, &Fb::delta(4, 2, 5).payload()),
+            CellsStep::RequestRepaint
+        );
+        assert_eq!(
+            feed(&mut state, &mut screen, &Fb::delta(4, 2, 6).payload()),
+            CellsStep::Dropped
+        );
+        // If Op::Repaint fails, on_repaint_failed() unlocks retry on the next delta.
+        state.on_repaint_failed();
+        assert_eq!(
+            feed(&mut state, &mut screen, &Fb::delta(4, 2, 7).payload()),
+            CellsStep::RequestRepaint
+        );
+
+        // Two consecutive malformed payloads surface DecodeFailed (no storm, visible error).
+        state.on_repaint_failed();
+        assert_eq!(
+            feed(&mut state, &mut screen, &[0u8; 4]),
+            CellsStep::RequestRepaint
+        );
+        assert!(matches!(
+            feed(&mut state, &mut screen, &[0u8; 4]),
+            CellsStep::DecodeFailed(_)
+        ));
+        // Valid FULL recovers cleanly.
+        assert!(matches!(
+            feed(
+                &mut state,
+                &mut screen,
+                &Fb::full(4, 2).text(0, "back", plain()).payload()
+            ),
+            CellsStep::Applied(_)
+        ));
+        assert_eq!(state.consecutive_decode_failures, 0);
+
+        // Oversized 4096x4096 FULL (52 B) is refused before allocating 16.7M cells.
+        let huge = Fb::full(4096, 4096).payload();
+        assert_eq!(
+            feed(&mut state, &mut screen, &huge),
+            CellsStep::RequestRepaint
+        );
+        assert!(matches!(
+            feed(&mut state, &mut screen, &huge),
+            CellsStep::DecodeFailed(ref msg) if msg.contains("viewer limit")
+        ));
+    }
+
+    #[test]
+    fn on_lagged_drops_stray_deltas_without_repaint_and_marks_resync_full() {
+        let mut state = CellsState::new(&Theme::default());
+        let mut screen = Screen::new(4, 2);
+        applied(
+            &mut state,
+            &mut screen,
+            Fb::full(4, 2).text(0, "old", plain()),
+        );
+        state.on_lagged();
+        assert_eq!(state.last_frame_id, None);
+        // Stray delta before daemon's post-lag FULL drops without requesting a duplicate repaint.
+        assert_eq!(
+            feed(&mut state, &mut screen, &Fb::delta(4, 2, 2).payload()),
+            CellsStep::Dropped
+        );
+        // Daemon's resync FULL applies and restores delta tracking.
+        assert!(matches!(
+            feed(
+                &mut state,
+                &mut screen,
+                &Fb::full(4, 2).text(0, "new", plain()).payload()
+            ),
+            CellsStep::Applied(Applied { full: true, .. })
+        ));
+        assert!(matches!(
+            feed(
+                &mut state,
+                &mut screen,
+                &Fb::delta(4, 2, 2).text(1, "d2", plain()).payload()
+            ),
+            CellsStep::Applied(Applied { full: false, .. })
+        ));
+    }
+
+    #[test]
+    fn hyperlink_deltas_use_o1_index_and_stay_consistent_across_gc() {
+        let mut state = CellsState::new(&Theme::default());
+        let mut screen = Screen::new(80, 4);
+        applied(&mut state, &mut screen, Fb::full(80, 4));
+        // Add 200 distinct URIs across deltas and verify reuse + GC stays exact.
+        for step in 0..200u64 {
+            let mut fb = Fb::delta(80, 4, step + 2).text(0, "link", plain());
+            let uri = format!("https://example.org/item/{step}");
+            fb.f.header.flags |= cells_flags::HAS_HYPERLINKS;
+            fb.f.hyperlinks = Some(WireHyperlinks {
+                uris: vec![uri.clone()],
+                spans: vec![WireLinkSpan {
+                    row: 0,
+                    start_col: 0,
+                    end_col: 4,
+                    uri_idx: 0,
+                }],
+            });
+            applied(&mut state, &mut screen, fb);
+            assert_eq!(screen.hyperlink_at(0, 0), Some(uri.as_str()));
+        }
+        assert!(
+            screen.hyperlinks.len() <= 34,
+            "gc_hyperlinks must keep table bounded, got {}",
+            screen.hyperlinks.len()
+        );
+    }
+
+    #[test]
+    fn arbitrary_decoded_frames_never_panic_in_apply() {
+        // Fuzz CellsState::apply across varied dimensions, scrolls, styles, clusters, and links.
+        let mut state = CellsState::new(&Theme::default());
+        let mut screen = Screen::new(16, 6);
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut fid = 0u64;
+        let mut cur_cols = 16u16;
+        let mut cur_rows = 6u16;
+        for step in 0..250u64 {
+            let is_full = step == 0 || (next() % 5 == 0);
+            if is_full {
+                cur_cols = 4 + (next() % 20) as u16;
+                cur_rows = 2 + (next() % 10) as u16;
+                fid = 1;
+            } else {
+                fid += 1;
+            }
+            let mut fb = if is_full {
+                Fb::full(cur_cols, cur_rows)
+            } else {
+                Fb::delta(cur_cols, cur_rows, fid)
+            };
+            if !is_full && cur_rows >= 2 && next() % 2 == 0 {
+                let top = (next() % u64::from(cur_rows - 1)) as u16;
+                let bot = top + 2 + (next() % u64::from(cur_rows - top - 1)) as u16;
+                let span = bot - top;
+                let mag = 1 + (next() % u64::from(span - 1)) as i16;
+                let delta = if next() & 1 == 0 { -mag } else { mag };
+                fb = fb.scroll(top, bot, delta);
+            }
+            let st_idx = fb.style(plain());
+            let mut links = Vec::new();
+            let mut uris = Vec::new();
+            for y in 0..cur_rows {
+                if next() % 2 == 0 {
+                    continue;
+                }
+                let mut cells = Vec::new();
+                let mut x = 0u16;
+                while x < cur_cols {
+                    match next() % 4 {
+                        0 => {
+                            cells.push(WireCell {
+                                content: 'a' as u32 + (next() % 26) as u32,
+                                style_idx: st_idx,
+                                width: 1,
+                            });
+                            x += 1;
+                        }
+                        1 if x + 2 <= cur_cols => {
+                            let cid = fb.cluster(if next() & 1 == 0 {
+                                "👨‍👩‍👧‍👦"
+                            } else {
+                                "e\u{0301}"
+                            });
+                            cells.push(WireCell {
+                                content: cid,
+                                style_idx: st_idx,
+                                width: 2,
+                            });
+                            cells.push(WireCell {
+                                content: 0,
+                                style_idx: st_idx,
+                                width: 0,
+                            });
+                            x += 2;
+                        }
+                        _ => {
+                            cells.push(WireCell {
+                                content: 0,
+                                style_idx: st_idx,
+                                width: 1,
+                            });
+                            x += 1;
+                        }
+                    }
+                }
+                fb.f.rows.push(WireRow {
+                    row_y: y,
+                    flags: 0,
+                    cells,
+                });
+                if next() % 3 == 0 {
+                    let uid = uris.len() as u16;
+                    uris.push(format!("https://ex/{step}/{y}"));
+                    links.push(WireLinkSpan {
+                        row: y,
+                        start_col: 0,
+                        end_col: 1,
+                        uri_idx: uid,
+                    });
+                }
+            }
+            if !links.is_empty() {
+                fb.f.header.flags |= cells_flags::HAS_HYPERLINKS;
+                fb.f.hyperlinks = Some(WireHyperlinks { uris, spans: links });
+            }
+            let payload = fb.payload();
+            let step_res = feed(&mut state, &mut screen, &payload);
+            assert!(matches!(step_res, CellsStep::Applied(_)));
+            // Every cluster/hyperlink index stored in `screen` must be in bounds.
+            for cell in &screen.cells {
+                if cell.content >= CLUSTER_BASE {
+                    assert!(((cell.content - CLUSTER_BASE) as usize) < screen.clusters.len());
+                }
+            }
+            for sp in &screen.link_spans {
+                assert!((sp.link_id as usize) < screen.hyperlinks.len());
+            }
+        }
     }
 }

@@ -368,6 +368,7 @@ pub(crate) enum AsyncCmd {
         handle: u32,
         id: String,
         shared: Arc<SessionShared>,
+        inbox: Option<Arc<SessionInbox>>,
     },
     Take {
         handle: u32,
@@ -1084,6 +1085,7 @@ impl TerminalSession {
         if meta_changed {
             self.meta = guard.meta.clone();
             self.seen_meta_gen = guard.meta.meta_gen;
+            self.front_screen.modes = self.meta.modes;
             if self.meta.osc_title.is_empty() {
                 if self.display_title != self.id {
                     self.display_title.clone_from(&self.id);
@@ -1342,6 +1344,7 @@ impl TerminalSession {
             handle: self.handle,
             id: self.id.clone(),
             shared: Arc::clone(&self.shared),
+            inbox: None,
         });
     }
 
@@ -1420,6 +1423,28 @@ impl TerminalSession {
 
 pub(crate) fn daemon_repaints_after_grow(proto: [u32; 2]) -> bool {
     proto[0] > 1 || (proto[0] == 1 && proto[1] >= 6)
+}
+
+pub(crate) fn daemon_speaks_1_11(proto: [u32; 2]) -> bool {
+    proto[0] > 1 || (proto[0] == 1 && proto[1] >= 11)
+}
+
+/// Merges authoritative `g3d-termd` `EVENT state` `WireModes` onto a `term_cells::Modes`
+/// baseline, taking the daemon's protocol version into account.
+///
+/// On protocol 1.11 (`proto_1_11 == true`), `EVENT state` `WireModes` is authoritative for every
+/// mode field including `kitty_keyboard` (`None` means `0`) and exact mouse tracking/format, while
+/// preserving only `base.synchronized_output` (which travels on `CELLS.flags.SYNC_ACTIVE` or VT).
+/// On protocol 1.10 (`proto_1_11 == false`), delegates to [`merge_wire_modes`], keeping locally
+/// parsed `kitty_keyboard` and fine mouse specifics when absent on the wire.
+pub fn merge_wire_modes_for_proto(base: Modes, wire: WireModes, proto_1_11: bool) -> Modes {
+    if proto_1_11 {
+        let mut m = wire_modes_to_cell_modes(wire);
+        m.synchronized_output = base.synchronized_output;
+        m
+    } else {
+        merge_wire_modes(base, wire)
+    }
 }
 
 /// Merges authoritative `g3d-termd` `EVENT state` `WireModes` onto a `term_cells::Modes`
@@ -1756,6 +1781,9 @@ fn session_worker_loop(
                         coalescer.mark_dirty();
                     }
                 }
+                WorkerControl::RepaintFailed => {
+                    cells_state.on_repaint_failed();
+                }
             }
         }
 
@@ -2051,14 +2079,23 @@ fn session_worker_loop(
                         let frame = match cells_state.decode(&session_id, &payload) {
                             Ok(frame) => frame,
                             Err(step) => {
-                                if step == CellsStep::RequestRepaint {
-                                    if let Some(hub) = hub_weak.upgrade() {
-                                        hub.send_async(AsyncCmd::Repaint {
-                                            handle,
-                                            id: session_id.clone(),
-                                            shared: Arc::clone(&shared),
-                                        });
+                                match step {
+                                    CellsStep::RequestRepaint => {
+                                        if let Some(hub) = hub_weak.upgrade() {
+                                            hub.send_async(AsyncCmd::Repaint {
+                                                handle,
+                                                id: session_id.clone(),
+                                                shared: Arc::clone(&shared),
+                                                inbox: Some(Arc::clone(&inbox)),
+                                            });
+                                        }
                                     }
+                                    CellsStep::DecodeFailed(msg) => {
+                                        last_error = Some(("cells_decode".to_owned(), msg));
+                                        meta_dirty = true;
+                                        coalescer.mark_immediate();
+                                    }
+                                    CellsStep::Dropped | CellsStep::Applied(_) => {}
                                 }
                                 continue;
                             }
@@ -2086,15 +2123,14 @@ fn session_worker_loop(
                             && (cells_state.last_frame_id.is_none() || cells_state.awaiting_resync);
                         // DECSET 2026 Option A: a non-sync frame that empties a non-empty
                         // screen opens a held frame, as a clear outside a sync frame does for
-                        // `raw`.
+                        // `raw`. Single-burst `?2026h...redraw...?2026l` frames arrive with
+                        // `SYNC_ACTIVE = 0` and visible text, releasing the hold immediately.
                         let prev_sync = cells_state.sync_active;
                         let next_sync = frame.header.is_sync_active();
                         let watch_clear = uses_sync_frames && !prev_sync && !next_sync;
-                        let prev_weight = if watch_clear {
-                            screen_text::text_weight(&working_screen)
-                        } else {
-                            0
-                        };
+                        let prev_has_text = watch_clear
+                            && !clear_awaits_frame
+                            && screen_text::has_visible_text(&working_screen);
                         let applied =
                             match cells_state.apply(&session_id, frame, &mut working_screen) {
                                 CellsStep::Applied(applied) => applied,
@@ -2105,11 +2141,25 @@ fn session_worker_loop(
                                             handle,
                                             id: session_id.clone(),
                                             shared: Arc::clone(&shared),
+                                            inbox: Some(Arc::clone(&inbox)),
                                         });
                                     }
                                     continue;
                                 }
+                                CellsStep::DecodeFailed(msg) => {
+                                    last_error = Some(("cells_decode".to_owned(), msg));
+                                    meta_dirty = true;
+                                    coalescer.mark_immediate();
+                                    continue;
+                                }
                             };
+                        if last_error
+                            .as_ref()
+                            .is_some_and(|(code, _)| code == "cells_decode")
+                        {
+                            last_error = None;
+                            meta_dirty = true;
+                        }
                         match cells_state.last_cells_seq {
                             None => {
                                 parsed_this_batch += payload.len() as u64;
@@ -2135,18 +2185,21 @@ fn session_worker_loop(
                                 || applied.view
                                 || viewing_scrollback
                                 || applied.fill.resized);
-                        if next_sync {
-                            uses_sync_frames = true;
-                            clear_awaits_frame = false;
-                        } else if prev_sync {
-                            clear_awaits_frame = false;
-                        } else if watch_clear
+                        let need_next_text = !next_sync
+                            && !prev_sync
                             && !lifecycle
-                            && prev_weight > 0
-                            && screen_text::text_weight(&working_screen) == 0
-                        {
-                            clear_awaits_frame = true;
-                        }
+                            && (clear_awaits_frame || (watch_clear && prev_has_text));
+                        let next_has_text =
+                            need_next_text && screen_text::has_visible_text(&working_screen);
+                        step_cells_clear_hold(
+                            prev_sync,
+                            next_sync,
+                            lifecycle,
+                            prev_has_text,
+                            next_has_text,
+                            &mut uses_sync_frames,
+                            &mut clear_awaits_frame,
+                        );
                         if lifecycle {
                             if let Some((instance, generation)) = pending_live.take() {
                                 shared.pending_live.store(false, Ordering::Release);
@@ -2216,6 +2269,7 @@ fn session_worker_loop(
                                         handle,
                                         id: session_id.clone(),
                                         shared: Arc::clone(&shared),
+                                        inbox: None,
                                     });
                                 }
                             } else {
@@ -2315,6 +2369,9 @@ fn session_worker_loop(
                     }
                     Event::Lagged { .. } => {
                         crate::trace::note(&session_id, || "lagged".to_string());
+                        if cells_active {
+                            cells_state.on_lagged();
+                        }
                     }
                     Event::Exit {
                         code, signal, seq, ..
@@ -2373,6 +2430,7 @@ fn session_worker_loop(
                                     &mut cleared_for_delta,
                                     &mut cells_state,
                                     &mut cells_fill,
+                                    &mut cells_changed,
                                 );
                             } else {
                                 let dismissible =
@@ -2399,6 +2457,7 @@ fn session_worker_loop(
                                         &mut cleared_for_delta,
                                         &mut cells_state,
                                         &mut cells_fill,
+                                        &mut cells_changed,
                                     );
                                 }
                             }
@@ -2438,6 +2497,7 @@ fn session_worker_loop(
                                 &mut cleared_for_delta,
                                 &mut cells_state,
                                 &mut cells_fill,
+                                &mut cells_changed,
                             );
                             meta_dirty = true;
                             coalescer.mark_immediate();
@@ -2549,6 +2609,7 @@ fn session_worker_loop(
                             &mut cleared_for_delta,
                             &mut cells_state,
                             &mut cells_fill,
+                            &mut cells_changed,
                         );
                         meta_dirty = true;
                         coalescer.mark_immediate();
@@ -2704,6 +2765,7 @@ fn session_worker_loop(
                             handle,
                             id: session_id.clone(),
                             shared: Arc::clone(&shared),
+                            inbox: None,
                         });
                     }
                 }
@@ -2754,6 +2816,11 @@ fn session_worker_loop(
             return;
         }
 
+        let daemon_proto_1_11 = cells_active
+            || hub_weak
+                .upgrade()
+                .is_some_and(|h| daemon_speaks_1_11(h.termd_handle().welcome().proto));
+
         match decision {
             PublishDecision::PublishNow => {
                 publish_snapshot(
@@ -2761,6 +2828,7 @@ fn session_worker_loop(
                     &mut working_screen,
                     &mut fill_scratch,
                     cells_active.then_some((&mut cells_fill, &mut cells_changed, sync_active)),
+                    daemon_proto_1_11,
                     &shared,
                     state_events_active,
                     &mut seen_cursor,
@@ -2818,6 +2886,7 @@ fn session_worker_loop(
                                 &mut cells_changed,
                                 sync_active,
                             )),
+                            daemon_proto_1_11,
                             &shared,
                             state_events_active,
                             &mut seen_cursor,
@@ -2887,9 +2956,11 @@ fn clear_session_on_leave_live(
     cleared_for_delta: &mut bool,
     cells_state: &mut CellsState,
     cells_fill: &mut PendingFillDelta,
+    cells_changed: &mut bool,
 ) {
     cells_state.reset();
     cells_fill.take();
+    *cells_changed = false;
     {
         let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
         let cols = vt.cols().max(1);
@@ -2914,6 +2985,40 @@ fn release_clear_hold_on_safety_timeout(
         *clear_awaits_frame = false;
         if !sync_active {
             *uses_sync_frames = false;
+        }
+    }
+}
+
+/// Updates DECSET 2026 Option A clear-hold state for one applied `CELLS` frame.
+///
+/// - Any frame with `SYNC_ACTIVE = 1` latches `uses_sync_frames` and releases a pending clear hold.
+/// - Any closing edge (`prev_sync && !next_sync`) releases a pending clear hold.
+/// - On a non-lifecycle frame outside `SYNC_ACTIVE`:
+///   - if a clear hold is active and the screen now has visible text (e.g. a single-burst
+///     `?2026h<redraw>?2026l` whose `SYNC_ACTIVE` already returned to 0), release immediately;
+///   - otherwise, if a sync-capable TUI just cleared a non-empty screen to empty, hold presentation
+///     until the redraw arrives (or the safety timeout fires).
+fn step_cells_clear_hold(
+    prev_sync: bool,
+    next_sync: bool,
+    lifecycle: bool,
+    prev_has_text: bool,
+    next_has_text: bool,
+    uses_sync_frames: &mut bool,
+    clear_awaits_frame: &mut bool,
+) {
+    if next_sync {
+        *uses_sync_frames = true;
+        *clear_awaits_frame = false;
+    } else if prev_sync {
+        *clear_awaits_frame = false;
+    } else if !lifecycle {
+        if *clear_awaits_frame {
+            if next_has_text {
+                *clear_awaits_frame = false;
+            }
+        } else if *uses_sync_frames && prev_has_text && !next_has_text {
+            *clear_awaits_frame = true;
         }
     }
 }
@@ -2986,6 +3091,7 @@ fn publish_snapshot(
     working_screen: &mut Screen,
     fill_scratch: &mut PendingFillDelta,
     cells: Option<(&mut PendingFillDelta, &mut bool, bool)>,
+    daemon_proto_1_11: bool,
     shared: &Arc<SessionShared>,
     state_events_active: bool,
     seen_cursor: &mut Option<StateCursor>,
@@ -3023,6 +3129,7 @@ fn publish_snapshot(
     fill_scratch.has_fill = false;
     let parsed_snapshot = shared.bytes_parsed.load(Ordering::Relaxed);
     let publish_screen = visible || screen_cleared;
+    let cells_sync_active = cells.as_ref().map(|(_, _, s)| *s);
     let (mut screen_changed, cursor_color) = if !publish_screen {
         (false, None)
     } else if let (false, Some((cells_fill, cells_changed, sync_active))) = (screen_cleared, cells)
@@ -3186,10 +3293,26 @@ fn publish_snapshot(
     } else {
         slot.meta.modes
     };
-    let next_modes = match state_modes {
-        Some(wire) => merge_wire_modes(base_modes, wire),
-        None => base_modes,
+    let next_modes = if let Some(sync_active) = cells_sync_active {
+        match state_modes {
+            Some(wire) => cells_screen_modes(Some(wire), sync_active),
+            None => Modes {
+                synchronized_output: sync_active,
+                ..base_modes
+            },
+        }
+    } else {
+        match state_modes {
+            Some(wire) => merge_wire_modes_for_proto(base_modes, wire, daemon_proto_1_11),
+            None => base_modes,
+        }
     };
+    if cells_sync_active.is_some() && !publish_screen {
+        working_screen.modes = next_modes;
+    }
+    if daemon_proto_1_11 && slot.screen.modes != next_modes {
+        slot.screen.modes = next_modes;
+    }
     if slot.meta.modes != next_modes {
         slot.meta.modes = next_modes;
         metadata_updated = true;
@@ -3565,9 +3688,17 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
                 }
                 Err(e) => log::debug!("terminal {id}: view did not move: {e}"),
             },
-            AsyncCmd::Repaint { handle, id, shared } => {
+            AsyncCmd::Repaint {
+                handle,
+                id,
+                shared,
+                inbox,
+            } => {
                 shared.repaints_sent.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = termd.repaint(handle) {
+                    if let Some(inbox) = inbox {
+                        inbox.push_control(WorkerControl::RepaintFailed);
+                    }
                     if !matches!(e, Error::Disconnected { .. }) && !id.is_empty() {
                         log::debug!("terminal {id}: repaint was refused: {e}");
                     }
@@ -3863,6 +3994,63 @@ mod tests {
             wire_modes_to_cell_modes(wire(true, false)).kitty_keyboard,
             0
         );
+        // 1.11 authoritative merge clears kitty_keyboard when None, while 1.10 keeps local 3.
+        let cleared_1_11 = merge_wire_modes_for_proto(base, wire(false, false), true);
+        assert_eq!(cleared_1_11.kitty_keyboard, 0);
+        assert!(cleared_1_11.synchronized_output);
+        let kept_1_10 = merge_wire_modes_for_proto(base, wire(false, false), false);
+        assert_eq!(kept_1_10.kitty_keyboard, 3);
+    }
+
+    #[test]
+    fn cells_clear_hold_releases_immediately_on_single_burst_redraw() {
+        let mut uses_sync = false;
+        let mut clear_hold = false;
+        // 1. TUI previously used SYNC_ACTIVE, latching `uses_sync`.
+        step_cells_clear_hold(
+            false,
+            true,
+            false,
+            true,
+            true,
+            &mut uses_sync,
+            &mut clear_hold,
+        );
+        assert!(uses_sync && !clear_hold);
+        step_cells_clear_hold(
+            true,
+            false,
+            false,
+            true,
+            true,
+            &mut uses_sync,
+            &mut clear_hold,
+        );
+        assert!(uses_sync && !clear_hold);
+        // 2. Burst 1: `\x1b[2J` empties the screen outside SYNC_ACTIVE -> hold opens.
+        step_cells_clear_hold(
+            false,
+            false,
+            false,
+            true,
+            false,
+            &mut uses_sync,
+            &mut clear_hold,
+        );
+        assert!(clear_hold);
+        // 3. Burst 2: single-burst `\x1b[?2026h<redraw>\x1b[?2026l` arrives with SYNC_ACTIVE = 0
+        //    and visible text -> hold MUST release immediately (not stall for 1s safety timeout).
+        step_cells_clear_hold(
+            false,
+            false,
+            false,
+            false,
+            true,
+            &mut uses_sync,
+            &mut clear_hold,
+        );
+        assert!(!clear_hold);
+        assert!(uses_sync, "sync capability must remain latched");
     }
 
     #[test]
@@ -3946,6 +4134,7 @@ mod tests {
                 handle: 1,
                 id: "t1".into(),
                 shared: Arc::clone(&s1),
+                inbox: None,
             });
         }
         q.push(AsyncCmd::Resize {
@@ -4111,6 +4300,7 @@ mod tests {
             &mut screen,
             &mut fill_scratch,
             None,
+            false,
             &shared,
             true,
             &mut seen_cursor,
@@ -4183,6 +4373,7 @@ mod tests {
             &mut screen,
             &mut fill_scratch,
             None,
+            false,
             &shared,
             true,
             &mut seen_cursor,
@@ -4232,6 +4423,7 @@ mod tests {
             &mut screen,
             &mut fill_scratch,
             None,
+            false,
             &shared,
             true,
             &mut seen_cursor,

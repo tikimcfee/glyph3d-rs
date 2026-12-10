@@ -548,7 +548,7 @@ fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
 }
 
 #[test]
-fn sync_active_frames_report_synchronized_output_until_the_frame_closes() {
+fn sync_active_holds_display_and_single_burst_redraw_releases_clear_hold() {
     let scratch = ScratchDir::new("sync");
     let mock = Mock::start(scratch.socket(), vec![welcome([1, 11], true, "i", 1)], 8, 2);
     let wake = Arc::new(WakeSignal::default());
@@ -565,15 +565,163 @@ fn sync_active_frames_report_synchronized_output_until_the_frame_closes() {
         session.pump();
         session.row_text(0) == "a"
     }));
+
+    // 1. SYNC_ACTIVE frame holds publication (must NOT show "mid" past the 16 ms coalesce window).
     send_cells(
         &w,
         &cells_frame(20, 2, cells_flags::SYNC_ACTIVE, (8, 2), &[(0, "mid")], st),
     );
+    let deadline = Instant::now() + WAIT;
+    while session.stats().cells_frames < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "worker never processed SYNC_ACTIVE frame"
+        );
+        std::thread::yield_now();
+    }
+    // Wait 60 ms (> 16 ms coalesce interval, << 1000 ms sync timeout) on the wake condvar:
+    // if SYNC_ACTIVE were ignored, "mid" would wake and publish inside 16 ms.
+    let g = wake.seq.lock().unwrap();
+    let _ = wake.cv.wait_timeout(g, Duration::from_millis(60)).unwrap();
+    session.pump();
+    assert_eq!(
+        session.row_text(0),
+        "a",
+        "SYNC_ACTIVE frame must hold display instead of publishing mid-frame"
+    );
+
+    // 2. Closing frame (SYNC_ACTIVE = 0) publishes immediately and clears synchronized_output.
     send_cells(&w, &cells_frame(30, 3, 0, (8, 2), &[(0, "done")], st));
     assert!(wake.wait_until(|| {
         session.pump();
         session.row_text(0) == "done" && !session.screen().modes.synchronized_output
     }));
+
+    // 3. After `uses_sync_frames` is latched, a non-sync blank clear opens `clear_awaits_frame`
+    //    and holds the blank screen; a subsequent single-burst non-sync redraw releases the hold
+    //    immediately (well under the 1.0 s safety timeout).
+    send_cells(&w, &cells_frame(40, 4, 0, (8, 2), &[(0, "")], st));
+    let deadline = Instant::now() + WAIT;
+    while session.stats().cells_frames < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "worker never processed blank clear frame"
+        );
+        std::thread::yield_now();
+    }
+    let g = wake.seq.lock().unwrap();
+    let _ = wake.cv.wait_timeout(g, Duration::from_millis(60)).unwrap();
+    session.pump();
+    assert_eq!(
+        session.row_text(0),
+        "done",
+        "blank frame after SYNC_ACTIVE TUI must be held by clear_awaits_frame"
+    );
+
+    let t0 = Instant::now();
+    send_cells(&w, &cells_frame(50, 5, 0, (8, 2), &[(0, "redrawn")], st));
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "redrawn"
+    }));
+    assert!(
+        t0.elapsed() < Duration::from_millis(350),
+        "single-burst redraw must release clear_awaits_frame immediately, took {:?}",
+        t0.elapsed()
+    );
+
+    drop(session);
+    let _ = hub.stop();
+    w.lock().unwrap().shutdown(Shutdown::Both).ok();
+}
+
+#[test]
+fn hidden_cursor_position_hidden_panel_kitty_clear_and_lag_resync_work_end_to_end() {
+    let scratch = ScratchDir::new("hidden-kitty-lag");
+    let mock = Mock::start(
+        scratch.socket(),
+        vec![welcome([1, 11], true, "i", 1)],
+        12,
+        4,
+    );
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
+    let w = mock.writer();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
+    let _ = mock.next_op("subscribe");
+
+    let mut kitty_on = plain_modes();
+    kitty_on["kitty_keyboard"] = serde_json::json!(5);
+    send_state(&w, 1, 12, 4, kitty_on);
+
+    // 1. Hidden cursor on live CELLS frame preserves viewport (col, row).
+    let st = WireStyle::DEFAULT;
+    let mut frame = cells_frame(10, 1, cells_flags::FULL, (12, 4), &[(0, "hello")], st);
+    frame.header.cursor_col = 7;
+    frame.header.cursor_row = 2;
+    frame.header.cursor_flags =
+        CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false);
+    send_cells(&w, &frame);
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "hello" && session.modes().kitty_keyboard == 5
+    }));
+    assert!(!session.screen().cursor.visible);
+    assert_eq!(
+        (session.screen().cursor.col, session.screen().cursor.row),
+        (7, 2)
+    );
+
+    // 2. While hidden (`publish_screen == false`), 1.11 `EVENT state` omitting `kitty_keyboard`
+    //    must clear `kitty_keyboard` from 5 back to 0 on both `session.modes()` and `screen().modes`.
+    session.set_visible(false);
+    let _ = mock.next_op("suspend");
+    send_state(&w, 2, 12, 4, plain_modes());
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.modes().kitty_keyboard == 0
+    }));
+    assert_eq!(session.screen().modes.kitty_keyboard, 0);
+
+    // Restore visibility and feed unsuspend state + FULL.
+    session.set_visible(true);
+    let _ = mock.next_op("suspend");
+    send_state(&w, 3, 12, 4, plain_modes());
+    send_cells(
+        &w,
+        &cells_frame(20, 1, cells_flags::FULL, (12, 4), &[(0, "visible")], st),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "visible"
+    }));
+
+    // 3. `Event::Lagged` drops any stray delta without sending `Op::Repaint` and marks the
+    //    daemon's post-lag `CELLS (FULL)` as a lifecycle resync boundary.
+    send(
+        &w,
+        &frame::encode_json(
+            ty::EVENT,
+            1,
+            &serde_json::json!({"ev": "lagged", "dropped": 100, "seq": 50}),
+        ),
+    );
+    send_cells(&w, &cells_frame(40, 2, 0, (12, 4), &[(0, "stray")], st));
+    send_state(&w, 4, 12, 4, plain_modes());
+    send_cells(
+        &w,
+        &cells_frame(50, 1, cells_flags::FULL, (12, 4), &[(0, "after-lag")], st),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "after-lag"
+    }));
+    assert_eq!(
+        repaints_before_marker(&mock, &session, 12, 4),
+        0,
+        "Event::Lagged + stray delta must NOT issue a duplicate Op::Repaint"
+    );
+
     drop(session);
     let _ = hub.stop();
     w.lock().unwrap().shutdown(Shutdown::Both).ok();

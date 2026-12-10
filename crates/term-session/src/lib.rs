@@ -29,8 +29,8 @@ pub use hub::{
     DaemonEvent, DaemonState, HubOptions, SessionHub, SessionSeed, SpawnOptions, SubscribeMode,
 };
 pub use session::{
-    merge_wire_modes, CachedLease, ExitInfo, ScreenFillDelta, ScrollbackState, SessionStats,
-    StateCursor, TakeRefusal, TerminalSession,
+    merge_wire_modes, merge_wire_modes_for_proto, CachedLease, ExitInfo, ScreenFillDelta,
+    ScrollbackState, SessionStats, StateCursor, TakeRefusal, TerminalSession,
 };
 pub use sessions::{wall_id_for_extra, News, RemoteAttachOutcome, Sessions, NAMESPACE};
 pub use term_cells::{Modes, MouseTracking, Screen};

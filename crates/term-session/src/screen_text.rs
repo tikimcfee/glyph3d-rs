@@ -103,6 +103,33 @@ pub(crate) fn row_text(screen: &Screen, row: u16) -> String {
     out
 }
 
+/// Fast zero-allocation check for whether any visible cell carries a non-whitespace character
+/// (replaces allocating a full-screen string in `text_weight` for clear-hold checks).
+pub(crate) fn has_visible_text(screen: &Screen) -> bool {
+    if screen.cols == 0 || screen.rows == 0 {
+        return false;
+    }
+    for cell in &screen.cells {
+        if cell.width == 0 || cell.content == 0 {
+            continue;
+        }
+        if cell.content < term_cells::CLUSTER_BASE {
+            if let Some(ch) = char::from_u32(cell.content) {
+                if !ch.is_whitespace() {
+                    return true;
+                }
+            }
+        } else if screen
+            .content_str(cell)
+            .chars()
+            .any(|ch| !ch.is_whitespace())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Non-whitespace characters on the whole screen (`vt_text_weight`'s measure).
 pub(crate) fn text_weight(screen: &Screen) -> usize {
     if screen.cols == 0 || screen.rows == 0 {
@@ -206,5 +233,12 @@ mod tests {
         assert_eq!(block_text(&empty, 0, 0, 3, 3), "");
         assert_eq!(row_text(&empty, 0), "");
         assert_eq!(text_weight(&empty), 0);
+        assert!(!has_visible_text(&empty));
+        let mut s = Screen::new(4, 2);
+        assert!(!has_visible_text(&s));
+        s.row_mut(0)[0].content = ' ' as u32;
+        assert!(!has_visible_text(&s));
+        s.row_mut(1)[3].content = 'z' as u32;
+        assert!(has_visible_text(&s));
     }
 }
