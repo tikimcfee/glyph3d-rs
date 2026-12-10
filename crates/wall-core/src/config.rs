@@ -343,6 +343,7 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "gridMajorColor",
     "snap",
     "menuHint",
+    "uiShell",
     "menuSizes",
     "fontFamily",
     "fontSize",
@@ -473,6 +474,9 @@ pub struct WallConfig {
     pub snap: bool,
     /// Whether the right-click menu shows the second-right-click native-menu hint.
     pub menu_hint: bool,
+    /// Draw the UI kit's shell (an activity bar, a side panel of lists and details, a status
+    /// bar) in place of the top bar and the sidebar.
+    pub ui_shell: bool,
     /// Space-separated `COLSxROWS` size presets offered in a terminal's right-click menu.
     pub menu_sizes: String,
     /// Active font family drawn across terminals (bundled id or system family name).
@@ -551,6 +555,7 @@ impl Default for WallConfig {
             grid_major_color: "#181c26".to_string(),
             snap: true,
             menu_hint: true,
+            ui_shell: false,
             menu_sizes: "80x24 120x36 160x48".to_string(),
             font_family: FONT_FAMILY_DEFAULT.to_string(),
             font_size: FONT_SIZE_DEFAULT,
@@ -647,6 +652,7 @@ impl WallConfig {
             "gridMajorColor" => KnobValue::Text(self.grid_major_color.clone()),
             "snap" => KnobValue::Bool(self.snap),
             "menuHint" => KnobValue::Bool(self.menu_hint),
+            "uiShell" => KnobValue::Bool(self.ui_shell),
             "menuSizes" => KnobValue::Text(self.menu_sizes.clone()),
             "fontFamily" => KnobValue::Text(self.font_family.clone()),
             "fontSize" => KnobValue::Number(self.font_size),
@@ -776,6 +782,7 @@ impl WallConfig {
             "gridMajorColor" => self.grid_major_color = text(checked).to_string(),
             "snap" => self.snap = flag(checked),
             "menuHint" => self.menu_hint = flag(checked),
+            "uiShell" => self.ui_shell = flag(checked),
             "menuSizes" => self.menu_sizes = text(checked).to_string(),
             "fontFamily" => self.font_family = text(checked).to_string(),
             "fontSize" => self.font_size = num(checked),
@@ -838,8 +845,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 63);
-        assert_eq!(KNOBS.len(), 63);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 64);
+        assert_eq!(KNOBS.len(), 64);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

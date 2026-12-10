@@ -362,7 +362,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart
-    included), `graph` (who is related to whom: spawn edges from the fleet,
+    included), `views` (the shell as `ui-kit` views while `uiShell` is on:
+    the activity bar, the Agents and Terminals lists with the "needs you"
+    sort, an agent's detail page, the status bar, a clean-up's confirm
+    dialog; `wall.view*`, 2026-12-09), `graph` (who is related to whom: spawn edges from the fleet,
     message edges from the fleet feed's message lines, every host's, links
     drawn with `wall.graph.link`;
     `wall.graph`, 2026-11-28; a live message is an event that travels its

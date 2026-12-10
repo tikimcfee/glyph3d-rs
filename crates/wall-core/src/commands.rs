@@ -975,6 +975,11 @@ pub trait WallApi {
     }
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
 
+    /// Change what the shell shows (`wall.view*`).
+    fn shell_cmd(&mut self, _cmd: crate::views::ShellCmd) -> Result<Value, String> {
+        Err("this wall draws no shell".into())
+    }
+
     /// Show the UI kit's gallery at `page` (`None`: hide it) (`wall.kit`).
     fn set_kit_gallery(&mut self, _page: Option<String>) -> Result<Value, String> {
         Err("this wall draws no UI kit".into())
@@ -3197,6 +3202,116 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.view",
+        "[open|toggle] agents|terminals | close",
+        "Open a view of the shell's side panel (the activity bar's), toggle it, or close the panel",
+        |args, wall| {
+            use crate::views::{ShellCmd, ShellView};
+            let view = |w: Option<&String>| {
+                w.and_then(|w| ShellView::parse(w))
+                    .ok_or_else(|| "name a view: agents or terminals".to_owned())
+            };
+            let cmd = match args.first().map(String::as_str) {
+                Some("close") => ShellCmd::Close,
+                Some("open") => ShellCmd::Open(view(args.get(1))?),
+                Some("toggle") => ShellCmd::Toggle(view(args.get(1))?),
+                _ => ShellCmd::Open(view(args.first())?),
+            };
+            let data = wall.shell_cmd(cmd)?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.agent",
+        "<name[@host]>",
+        "Open an agent's detail page in the shell's side panel",
+        |args, wall| {
+            let target = args
+                .first()
+                .filter(|s| !s.is_empty())
+                .ok_or("name an agent")?;
+            let data = wall.shell_cmd(crate::views::ShellCmd::Agent(target.clone()))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.back",
+        "",
+        "Back from a detail page to its list",
+        |_args, wall| {
+            let data = wall.shell_cmd(crate::views::ShellCmd::Back)?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.sort",
+        "attention|order",
+        "Order the Agents view: what needs you first, or by host and name",
+        |args, wall| {
+            use crate::views::AgentSort;
+            let sort = match args.first().map(String::as_str) {
+                Some("attention") => AgentSort::Attention,
+                Some("order") => AgentSort::Order,
+                _ => return Err("sort by attention or order".into()),
+            };
+            let data = wall.shell_cmd(crate::views::ShellCmd::Sort(sort))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.fold",
+        "<section>",
+        "Fold or unfold a section of the shell's list",
+        |args, wall| {
+            let id = args
+                .first()
+                .filter(|s| !s.is_empty())
+                .ok_or("name a section")?;
+            let data = wall.shell_cmd(crate::views::ShellCmd::Fold(id.clone()))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.confirm",
+        "cleanup <name[@host]> | close",
+        "Ask a person to confirm cleaning up an agent (a dialog), or close the dialog",
+        |args, wall| {
+            use crate::views::ShellCmd;
+            let cmd = match (args.first().map(String::as_str), args.get(1)) {
+                (Some("cleanup"), Some(target)) if !target.is_empty() => {
+                    ShellCmd::ConfirmCleanup(target.clone())
+                }
+                (Some("close"), _) => ShellCmd::Dismiss,
+                _ => return Err("usage: wall.view.confirm cleanup <name[@host]> | close".into()),
+            };
+            let data = wall.shell_cmd(cmd)?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.filter",
+        "[text…]",
+        "Filter the shell's list (no text: show everything)",
+        |args, wall| {
+            let data = wall.shell_cmd(crate::views::ShellCmd::Filter(args.join(" ")))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
         "wall.kit",
         "[list|detail|modal|close]",
         "Show the UI kit's gallery over the canvas (every primitive, with sample data), or close it",
@@ -5024,8 +5139,9 @@ mod tests {
         // prune,untrack,track} + wall.agent.{approve,deny,resume,revive,cleanup}
         // + wall.task.{claim,update,done} + wall.decision.answer +
         // wall.friction.resolve + wall.practice.{edit,propose,answer} +
-        // wall.agent.{new,form} + wall.kit + call + help.
-        assert_eq!(cmds.len(), 110);
+        // wall.agent.{new,form} + wall.kit
+        // + wall.view{,.agent,.back,.sort,.fold,.filter,.confirm} + call + help.
+        assert_eq!(cmds.len(), 117);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

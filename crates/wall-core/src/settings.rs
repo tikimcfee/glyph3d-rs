@@ -1118,6 +1118,16 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
             description: "Show the quiet line at the foot of the right-click menu saying a second right-click opens the browser's own menu.",
         },
     ),
+    (
+        "uiShell",
+        KnobDef {
+            section: "status",
+            label: "New layout",
+            summary: "An activity bar, a side panel of lists and details, and a status bar.",
+            kind: KnobKind::Bool,
+            description: "Draw the new layout in place of the top bar and the sidebar: the views (Agents, Terminals, the fleet's) in a rail at the left, each opening in a panel over the canvas; a row opens its detail; the status bar along the bottom holds the mode, termd and the bus. Being built: views not moved yet open in the old panels. wall.config uiShell true|false.",
+        },
+    ),
 ];
 
 /// Look up a knob's [`KnobDef`] by its camelCase key name.
@@ -2120,7 +2130,10 @@ mod tests {
                     "clipTieEvery",
                 ],
             ),
-            ("status", &["noticeMs", "errorsShown", "menuHint"]),
+            (
+                "status",
+                &["noticeMs", "errorsShown", "menuHint", "uiShell"],
+            ),
         ];
         let mut seen: Vec<&str> = Vec::new();
         for (id, keys) in expected {
@@ -2135,7 +2148,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 63);
+        assert_eq!(all.len(), 64);
     }
 
     #[test]
@@ -2163,7 +2176,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 60);
+        assert_eq!(v.matched, 61);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -2176,7 +2189,7 @@ mod tests {
                 ("selection", 6),
                 ("input", 3),
                 ("agent", 12),
-                ("status", 2),
+                ("status", 3),
             ]
         );
         let starts: Vec<bool> = v.rows.iter().map(|r| r.starts_section).collect();

@@ -1102,6 +1102,8 @@ impl WallAgents {
                 || wall.menu().is_some()
                 // An agent a person started is announced by the feed (its `spawned`).
                 || wall.expects_agents()
+                // The shell's activity bar counts the agents that need a person.
+                || wall.config().ui_shell
                 || self.bus_requested
         } else {
             self.bus_requested

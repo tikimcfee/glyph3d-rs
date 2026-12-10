@@ -56,4 +56,5 @@ pub mod status;
 pub mod store;
 pub mod team_chips;
 pub mod teams;
+pub mod views;
 pub mod wall;

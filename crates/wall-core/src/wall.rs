@@ -1003,6 +1003,8 @@ struct WallCore {
     agent_last_dirs: std::collections::BTreeMap<String, String>,
     /// The UI kit's gallery page while it shows (`wall.kit`).
     kit_gallery: Option<String>,
+    /// What the shell shows (`wall.view*`).
+    shell: crate::views::ShellState,
     close_hold: Option<CloseHold>,
     palette_open: bool,
     field_focus: FieldFocus,
@@ -1885,6 +1887,7 @@ impl WallCore {
             refused_agent_form: None,
             agent_last_dirs: std::collections::BTreeMap::new(),
             kit_gallery: None,
+            shell: crate::views::ShellState::default(),
             close_hold: None,
             palette_open: false,
             field_focus: FieldFocus::None,
@@ -6793,6 +6796,15 @@ impl WallApi for WallCore {
         self.model.store().attached_to(target)
     }
 
+    fn shell_cmd(&mut self, cmd: crate::views::ShellCmd) -> Result<Value, String> {
+        self.shell.apply(cmd);
+        self.model.notify_changed();
+        Ok(json!({
+            "view": self.shell.view.map(crate::views::ShellView::as_str),
+            "agent": self.shell.agent,
+        }))
+    }
+
     fn set_kit_gallery(&mut self, page: Option<String>) -> Result<Value, String> {
         self.kit_gallery.clone_from(&page);
         self.model.notify_changed();
@@ -10561,6 +10573,62 @@ impl Wall {
     /// The UI kit's gallery page while it shows (`wall.kit`).
     pub fn kit_gallery(&self) -> Option<&str> {
         self.router.context.kit_gallery.as_deref()
+    }
+
+    /// What the shell shows (`wall.view*`).
+    pub fn shell_state(&self) -> &crate::views::ShellState {
+        &self.router.context.shell
+    }
+
+    /// The shell, built from the wall's state, while the `uiShell` setting is on.
+    pub fn shell(&self) -> Option<ui_kit::Shell> {
+        let ctx = &self.router.context;
+        if !ctx.model.config().ui_shell {
+            return None;
+        }
+        let bus = self.sidebar_bus_snapshot();
+        let snap = self.snapshot();
+        let terminals: Vec<crate::views::ShellTerminal> = snap
+            .terminals
+            .iter()
+            .map(|t| crate::views::ShellTerminal {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                group: t.group.clone(),
+                hidden: t.hidden,
+                attached: t.attached.clone(),
+            })
+            .collect();
+        let groups: std::collections::HashMap<String, String> = snap
+            .groups
+            .iter()
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect();
+        let chip = crate::status::chip_look(&ctx.termd);
+        let termd_tone = match chip.tone {
+            crate::status::StatusTone::Ok => ui_kit::Tone::Ok,
+            crate::status::StatusTone::Muted => ui_kit::Tone::Idle,
+            crate::status::StatusTone::Amber => ui_kit::Tone::Warn,
+            crate::status::StatusTone::Red => ui_kit::Tone::Error,
+        };
+        let known = self.fleet_work().filter(|w| w.known);
+        let store = ctx.model.store();
+        let input = crate::views::ShellInput {
+            state: &ctx.shell,
+            bus: &bus,
+            terminals: &terminals,
+            groups: &groups,
+            focused: snap.focused_id.as_deref(),
+            termd: (termd_tone, chip.text),
+            mode: ctx.run_mode.button(),
+            restart: ctx.run_mode.restart_button(),
+            open_tasks: known.map(|w| w.open_tasks().len()),
+            open_decisions: known.map(|w| w.open_decisions().len()),
+            fleet_tab: ctx.fleet_panel.open.then_some(ctx.fleet_panel.tab),
+            settings_open: store.settings_panel().open,
+            help_open: store.help_panel().open,
+        };
+        Some(crate::views::shell(&input))
     }
 
     pub fn notice(&self) -> Option<&str> {

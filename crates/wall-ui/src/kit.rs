@@ -1254,7 +1254,12 @@ fn modal_dialog(
                     ui.add_space(theme.space.sm);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         for action in modal.actions.iter().rev() {
-                            let _ = button(ui, theme, action, out);
+                            // A dialog's button answers it: the dialog closes too.
+                            if button(ui, theme, action, out).clicked()
+                                && action.intent != modal.dismiss
+                            {
+                                emit(out, &modal.dismiss);
+                            }
                         }
                     });
                 });

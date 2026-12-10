@@ -164,8 +164,8 @@ The full map, with each crate's history and contracts, is
     index, `FontAtlas`. No wgpu, no window.
   - `wall-core`: the wall's pure model and rules (`Wall`, groups, splits,
     `CommandRouter` with the `wall.*` and `terminal.*` verbs, `WallConfig`,
-    graph, bundling, clips, teams, the store). `term-cells` and serde only: no
-    window, GPU or socket.
+    graph, bundling, clips, teams, the store, and `views`: the shell as UI-kit
+    views). `term-cells`, `ui-kit` and serde only: no window, GPU or socket.
   - `wall-control`: the control socket and `wallctl`. No window, GPU, emulator
     or `termd-client`.
   - `wall-history`: the wall's in-memory layout history (undo, redo). Depends

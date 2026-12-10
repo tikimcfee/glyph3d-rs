@@ -462,30 +462,41 @@ impl Panels {
             Some(work) if work.known => (Some(work.open_decisions().len()), work.stale),
             _ => (None, false),
         };
-        let topbar_out = topbar::show(
-            ctx,
-            &mut self.topbar,
-            &topbar::TopbarInput {
-                wall_name,
-                platform,
-                fullscreen,
-                inset: dock.inset,
-                termd_chip_width,
-                notice_width: 0.0,
-                palette_open: described.palette_open || self.palette.open,
-                sidebar_open: described.panels.sidebar.open,
-                fleet_open: described.panels.fleet_panel.open,
-                open_decisions,
-                decisions_stale,
-                status_open: described.panels.status_window.open,
-                settings_open: described.panels.settings_panel.open,
-                help_open: described.panels.help_panel.open,
-                palette_verb: topbar::DEFAULT_PALETTE_VERB,
-                mode_button: mode_button.as_ref(),
-                restart_button: restart_button.as_ref(),
-            },
-            &mut out,
-        );
+        // The shell (`uiShell`) takes the top bar's place, and the sidebar's.
+        let shell_on = wall.config().ui_shell;
+        let shell = if shell_on && !fullscreen {
+            wall.shell()
+        } else {
+            None
+        };
+        let topbar_out = if shell_on {
+            topbar::TopbarOutput::default()
+        } else {
+            topbar::show(
+                ctx,
+                &mut self.topbar,
+                &topbar::TopbarInput {
+                    wall_name,
+                    platform,
+                    fullscreen,
+                    inset: dock.inset,
+                    termd_chip_width,
+                    notice_width: 0.0,
+                    palette_open: described.palette_open || self.palette.open,
+                    sidebar_open: described.panels.sidebar.open,
+                    fleet_open: described.panels.fleet_panel.open,
+                    open_decisions,
+                    decisions_stale,
+                    status_open: described.panels.status_window.open,
+                    settings_open: described.panels.settings_panel.open,
+                    help_open: described.panels.help_panel.open,
+                    palette_verb: topbar::DEFAULT_PALETTE_VERB,
+                    mode_button: mode_button.as_ref(),
+                    restart_button: restart_button.as_ref(),
+                },
+                &mut out,
+            )
+        };
         let chip_pos = topbar_out
             .termd_chip_rect
             .map(|r| egui::pos2(r.min.x, r.min.y + ((r.height() - 22.0) * 0.5).max(0.0)));
@@ -510,9 +521,9 @@ impl Panels {
             || described.panels.status_window.open;
         let snapshot = needs_snapshot.then(|| wall.snapshot());
 
-        // 1. Sidebar (`wall.sidebar`).
-        self.sidebar.open = described.panels.sidebar.open;
-        if described.panels.sidebar.open {
+        // 1. Sidebar (`wall.sidebar`); the shell's Agents and Terminals views replace it.
+        self.sidebar.open = described.panels.sidebar.open && !shell_on;
+        if self.sidebar.open {
             let sb = &described.panels.sidebar;
             self.sidebar.side = sb.side;
             self.sidebar.size = sb.size;
@@ -752,6 +763,13 @@ impl Panels {
             self.palette.open && ctx.memory(|m| m.has_focus(egui::Id::new(PALETTE_INPUT_ID)));
         self.settings_search_had_focus =
             settings_open && ctx.memory(|m| m.has_focus(egui::Id::new(SETTINGS_SEARCH_ID)));
+
+        if let Some(shell) = &shell {
+            let theme = self
+                .kit_theme
+                .get_or_insert_with(crate::kit::configured_theme);
+            crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out);
+        }
 
         // The UI kit's gallery (`wall.kit`): every primitive over the canvas, to look at.
         if let Some(page) = wall.kit_gallery() {
