@@ -194,6 +194,10 @@ fn live_proposal<'a>(
         })
 }
 
+/// What a proposal that may loosen a boundary says, on its page and in its accept dialog.
+const LOOSENS_NOTE: &str = "It touches a security or approval boundary: a change that loosens \
+     it against the baseline needs a person's yes.";
+
 /// A proposal's page name.
 fn proposal_item(pr: &PracticeProposal) -> String {
     format!("proposal:{}", pr.id)
@@ -450,7 +454,6 @@ pub(super) fn practice_list(input: &ShellInput<'_>) -> ListView {
                 dot: Some(proposal_tone(pr)),
                 title: pr.what.clone(),
                 subtitle: Some(joined(&[&id, &pr.path, &pr.proposed_by])),
-                meta: (!pr.created_at.is_empty()).then(|| pr.created_at.clone()),
                 badge: if pr.loosens_boundary_candidate && pr.is_open() {
                     Some(Badge::new("loosens a boundary?", Tone::Error))
                 } else if pr.is_open() {
@@ -836,7 +839,7 @@ fn proposal_page(
         blocks.push(Block::Callout {
             tone: Tone::Error,
             title: "It may loosen a boundary".to_owned(),
-            body: Some(BOUNDARY_NOTE.to_owned()),
+            body: Some(LOOSENS_NOTE.to_owned()),
             mono: false,
             actions: Vec::new(),
         });
@@ -1246,10 +1249,9 @@ pub(super) fn answer_dialog(input: &ShellInput<'_>, id: i64, accept: bool) -> Mo
             pr.path,
             p.store_host,
             if pr.loosens_boundary_candidate {
-                ". It touches a security or approval boundary: a change that loosens it \
-                 against the baseline needs a person's yes."
+                format!(". {LOOSENS_NOTE}")
             } else {
-                "."
+                ".".to_owned()
             }
         ),
         false,
