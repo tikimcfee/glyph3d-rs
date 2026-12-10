@@ -622,6 +622,60 @@ fn border_drag_resizes_in_whole_cells_and_requests_resize() {
 }
 
 #[test]
+fn an_open_context_menu_holds_wheel_and_pinch_and_stays_open() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    let r1 = h.wall.terminal_rect(&t1).expect("t1 rect");
+    let empty = h.screen_pt(Point::new(r1.min_x - 30.0, r1.max_y + 20.0));
+    let scroll = |h: &mut Harness| {
+        h.now_ms += 200.0;
+        let time_ms = h.now_ms;
+        h.wall.wheel(&WheelEvent {
+            x: empty.x,
+            y: empty.y,
+            delta_x: 120.0,
+            delta_y: 80.0,
+            delta_mode: DeltaMode::Pixel,
+            mods: MODS_NONE,
+            time_ms,
+        });
+        h.pump();
+    };
+
+    // A two-finger right-click on a trackpad comes with scroll and magnify events: the
+    // menu it opens keeps them, and the view stays where it was.
+    assert_eq!(
+        h.wall.context_menu(empty.x, empty.y, MODS_NONE).verdict,
+        Verdict::Ours
+    );
+    let pose = h.wall.camera().pose();
+    scroll(&mut h);
+    h.wall.pinch(empty.x, empty.y, 1.5);
+    h.pump();
+    assert!(
+        h.wall.menu().is_some(),
+        "the menu stays open through wheel and pinch"
+    );
+    assert_eq!(
+        h.wall.camera().pose(),
+        pose,
+        "an open menu keeps the view still"
+    );
+
+    // Closed, the same wheel pans again.
+    h.run_ok("wall.menu close");
+    h.now_ms += 400.0;
+    scroll(&mut h);
+    assert_ne!(
+        h.wall.camera().pose(),
+        pose,
+        "with the menu closed the wheel pans"
+    );
+}
+
+#[test]
 fn wheel_pans_zooms_with_zoom_key_and_scrolls_focused_terminal() {
     let mut h = Harness::new();
     let t1 = h.spawn();
@@ -5472,9 +5526,13 @@ fn context_menu_hits_map_labels_and_fullscreen_padding_and_pinch_respects_fullsc
             part: TerminalPart::Body,
         })
     );
-    // Pinch still closes an open menu even while ignored for zoom.
+    // An open menu holds the pinch: it stays open (a trackpad right-click brings gestures).
     h.wall.pinch(700.0, 450.0, 2.0);
-    assert!(h.wall.menu().is_none());
+    assert!(
+        h.wall.menu().is_some(),
+        "a pinch leaves the open menu alone"
+    );
+    h.run_ok("wall.menu close");
     h.run_ok("wall.fullscreen off");
     h.pump();
     h.settle();

@@ -8837,9 +8837,15 @@ impl Wall {
 
     /// Handle a mouse wheel or trackpad scroll event (pans, zooms with a zoom key,
     /// or scrolls the focused terminal).
+    ///
+    /// While the context menu is open the wheel does nothing, and the menu stays: a
+    /// two-finger right-click on a trackpad comes with scroll and magnify events of its
+    /// own, so a menu that closed on them closed as it opened (see [`Self::menu_holds_gestures`]).
     pub fn wheel(&mut self, event: &WheelEvent) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
-        self.router.context.model.close_menu();
+        if self.menu_holds_gestures() {
+            return;
+        }
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -8854,8 +8860,7 @@ impl Wall {
     /// Handle a trackpad pinch gesture zooming by `factor` about logical screen
     /// point `(screen_x, screen_y)`. Ignored while fullscreen is active.
     pub fn pinch(&mut self, screen_x: f64, screen_y: f64, factor: f64) {
-        self.router.context.model.close_menu();
-        if self.router.context.fullscreen.active() {
+        if self.menu_holds_gestures() || self.router.context.fullscreen.active() {
             return;
         }
         self.router
@@ -8864,6 +8869,13 @@ impl Wall {
             .camera_mut()
             .zoom_at(Point::new(screen_x, screen_y), factor);
         self.router.context.model.notify_view_changed();
+    }
+
+    /// Whether an open context menu takes the trackpad's and wheel's gestures (scroll,
+    /// pinch, smart zoom) for itself: they neither move the view nor close the menu, as
+    /// with a native menu. A press outside it, `Escape` or a picked row closes it.
+    pub fn menu_holds_gestures(&self) -> bool {
+        self.router.context.model.menu().is_some()
     }
 
     /// Evaluate and act on a right-click / context-menu request at logical screen
