@@ -215,6 +215,10 @@ W="$(wait_settled)"
 ctl app.type $'printf "BOOT_%s\\n" READY\n' >/dev/null
 wait_for_text t1 "BOOT_READY" 60 || true
 
+# This smoke drives the top bar and the sidebar, which the new layout (`uiShell`, on by
+# default) replaces: run it on the old layout.
+ctl wall.config uiShell false >/dev/null
+
 # ── 1. Topbar: + terminal, fit all, find ─────────────────────────────────────
 W="$(wait_settled)"
 read -r SPAWN_X SPAWN_Y < <(rect_center "topbar " "spawn" "$W")

@@ -94,10 +94,16 @@ impl Rig {
             },
             wakes.callback(),
         );
+        let mut wall = Wall::in_memory(RulesOptions::default());
+        // These tests hold the feed's on/off rules for the old layout; the new one (on by
+        // default) keeps the feed on for its activity bar, which `shell_keeps_the_feed_on`
+        // holds.
+        wall.run("wall.config uiShell false");
+        assert!(!wall.config().ui_shell);
         Self {
             bus,
             agents,
-            wall: Wall::in_memory(RulesOptions::default()),
+            wall,
             wakes,
         }
     }

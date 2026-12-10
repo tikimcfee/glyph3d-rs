@@ -1125,7 +1125,7 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
             label: "New layout",
             summary: "An activity bar, a side panel of lists and details, and a status bar.",
             kind: KnobKind::Bool,
-            description: "Draw the new layout in place of the top bar and the sidebar: the views (Agents, Terminals, the fleet's) in a rail at the left, each opening in a panel over the canvas; a row opens its detail; the status bar along the bottom holds the mode, termd and the bus. Being built: views not moved yet open in the old panels. wall.config uiShell true|false.",
+            description: "Draw the new layout in place of the top bar and the sidebar: the views (Agents, Terminals, the fleet's) in a rail at the left, each opening in a panel over the canvas; a row opens its detail; the status bar along the bottom holds the mode, termd and the bus. On by default; off brings back the top bar and the sidebar. Views not moved yet open in the old panels. wall.config uiShell true|false.",
         },
     ),
 ];

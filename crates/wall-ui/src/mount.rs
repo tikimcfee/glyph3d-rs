@@ -1477,6 +1477,14 @@ mod tests {
         wall
     }
 
+    /// [`test_wall`] on the old layout (top bar and sidebar), for the tests that drive them.
+    fn old_layout_wall() -> Wall {
+        let mut wall = test_wall();
+        let _ = wall.run("wall.config uiShell false");
+        let _ = wall.drain_effects();
+        wall
+    }
+
     fn run_pass_at(
         ctx: &egui::Context,
         time: f64,
@@ -1764,7 +1772,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         configure_wall_context(&ctx, &glyph_config::settings().wall);
-        let mut wall = test_wall();
+        let mut wall = old_layout_wall();
         wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("zsh"));
         wall.terminal_appeared(TerminalAppeared::new("gx-coder", 100, 30).with_title("coder"));
         let mut panels = Panels::new();
@@ -2035,7 +2043,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         configure_wall_context(&ctx, &glyph_config::settings().wall);
-        let mut wall = test_wall();
+        let mut wall = old_layout_wall();
         let mut panels = Panels::new();
         let mut now = 1.0;
         let mut pass = |events: Vec<egui::Event>, panels: &mut Panels, wall: &mut Wall| {
@@ -2365,7 +2373,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         configure_wall_context(&ctx, &glyph_config::settings().wall);
-        let mut wall = test_wall();
+        let mut wall = old_layout_wall();
         wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("logs"));
         wall.set_bus_snapshot(
             Some(AgentsSnapshot {

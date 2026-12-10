@@ -555,7 +555,7 @@ impl Default for WallConfig {
             grid_major_color: "#181c26".to_string(),
             snap: true,
             menu_hint: true,
-            ui_shell: false,
+            ui_shell: true,
             menu_sizes: "80x24 120x36 160x48".to_string(),
             font_family: FONT_FAMILY_DEFAULT.to_string(),
             font_size: FONT_SIZE_DEFAULT,

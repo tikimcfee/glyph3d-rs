@@ -109,6 +109,28 @@ fn agent_terminals_of_any_host_keep_the_feed_on() {
     }
 }
 
+/// The new layout's activity bar counts the agents that need a person, so while it is on the
+/// feed stays on with nothing else open; turned off, the wall goes idle again.
+#[test]
+fn shell_keeps_the_feed_on() {
+    let view = view_of(
+        "laptop-2",
+        vec![host_view("laptop-2", vec![agent_row("helper", "idle")])],
+    );
+    let mut rig = Rig::new("laptop-2", view, HostFilter::All);
+    rig.wait_up();
+    rig.pump();
+    assert!(rig.agents.is_idle());
+
+    rig.wall.run("wall.config uiShell true");
+    rig.wait_fleet();
+    rig.bus.wait_subscribers(1);
+
+    rig.wall.run("wall.config uiShell false");
+    rig.wait_idle();
+    rig.bus.wait_subscribers(0);
+}
+
 /// Nothing showing the fleet: no request, no subscription. Something showing it: one
 /// subscription and a read. Closing it again: unsubscribed (`events_unsubscribe`, the
 /// connection kept) and idle; opening it again subscribes and reads again.
