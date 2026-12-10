@@ -604,11 +604,239 @@ impl ApplicationHandler<Wake> for App {
         {
             self.redraw();
         }
+        let served = Instant::now();
         self.serve_control();
+        let ms = served.elapsed().as_secs_f64() * 1000.0;
+        if ms > SLOW_EVENT_MS {
+            log::warn!("wall input: control requests held the thread {ms:.0} ms");
+        }
         self.pump(true);
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // A person's click or drag that seems not to land: say which event held the thread.
+        let kind = match &event {
+            WindowEvent::MouseInput { .. } => "mouse button",
+            WindowEvent::CursorMoved { .. } => "pointer move",
+            WindowEvent::KeyboardInput { .. } => "key",
+            WindowEvent::MouseWheel { .. } => "wheel",
+            WindowEvent::RedrawRequested => "redraw",
+            _ => "window",
+        };
+        let started = Instant::now();
+        self.window_event_timed(event_loop, id, event);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if ms > SLOW_EVENT_MS {
+            log::warn!("wall input: a {kind} event took {ms:.0} ms to handle");
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(g) = &self.gfx {
+            self.win.record_window_state(&g.window);
+        }
+        self.win.flush_save_now();
+        fn timed(what: &str, step: impl FnOnce()) {
+            let started = Instant::now();
+            step();
+            let took = started.elapsed();
+            if took > std::time::Duration::from_millis(500) {
+                log::warn!("wall exit: {what} took {:.1} s", took.as_secs_f64());
+            }
+        }
+        // The published focus needs no clear: the bus clears it when this wall's
+        // control.sock connection closes, and never over a successor's newer focus.
+        // The control socket goes first: a wall taking the
+        // namespace over waits for it, and gave up once (2026-12-03, 30 s)
+        // while the steps below were still running. Each later step that is
+        // slow says so.
+        self.control = None;
+        // The egui layer, the surface and the window go while the event
+        // loop's display connection is still alive (see `Gfx`).
+        timed("clearing the GPU probes", || self.perf.clear_gpu());
+        timed("stopping OS event listeners", || self.os_events = None);
+        timed("stopping config watcher", || self.config_watcher = None);
+        timed("stopping the agent feeds", || self.agents = None);
+        timed("dropping the window and renderer", || self.gfx = None);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        const COVERED_TICK: std::time::Duration = std::time::Duration::from_millis(32);
+        self.poll_pending_termd();
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_ready_pipelines())
+        {
+            self.redraw();
+        }
+        if self
+            .gfx
+            .as_mut()
+            .is_some_and(|g| g.renderer.poll_shaders(&self.ctx.device))
+        {
+            self.redraw();
+        }
+        let served = Instant::now();
+        self.serve_control();
+        let ms = served.elapsed().as_secs_f64() * 1000.0;
+        if ms > SLOW_EVENT_MS {
+            log::warn!("wall input: control requests held the thread {ms:.0} ms");
+        }
+        self.flush_dropped_files();
+        self.win.flush_save_if_due();
+        if self.quit || self.perf.should_exit_on_wake(false) {
+            event_loop.exit();
+            return;
+        }
+        // Something is still moving (an eased camera, a glide), a counted run
+        // is advancing, or an offscreen shot is pending: ask for a redraw, and
+        // when covered tick at a low rate (~31 Hz) instead of spinning.
+        if self.pending_shot.is_some() {
+            self.draw(false);
+        }
+        if self.exit_after.is_some_and(|n| self.frames >= n) {
+            event_loop.exit();
+            return;
+        }
+        if self.win.is_minimized_or_zero() && self.exit_after.is_none() && !self.perf.is_enabled() {
+            self.blink_repaint_at = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let counted = self.exit_after.is_some();
+        if counted || self.animating {
+            if self.occluded && !self.perf.is_enabled() {
+                if self.last_tick.elapsed() >= COVERED_TICK {
+                    self.draw(false);
+                    if self.exit_after.is_some_and(|n| self.frames >= n) {
+                        event_loop.exit();
+                        return;
+                    }
+                    self.redraw();
+                }
+                if self.exit_after.is_some() || self.animating {
+                    let wait = COVERED_TICK.saturating_sub(self.last_tick.elapsed());
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
+                    return;
+                }
+            } else {
+                self.redraw();
+                if self.animating || counted {
+                    let (perf_exit, cf) = self.perf.control_flow(self.frames, self.animating, None);
+                    if perf_exit {
+                        event_loop.exit();
+                    } else {
+                        event_loop.set_control_flow(cf);
+                    }
+                    return;
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut next_repaint: Option<Instant> = None;
+        if let Some(deadline) = self.camera_gesture_until {
+            if now >= deadline {
+                self.camera_gesture_until = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        #[cfg(feature = "egui-ui")]
+        if let Some(deadline) = self.ui_repaint_at {
+            let redraw_armed = self
+                .wakes
+                .redraw_armed
+                .load(std::sync::atomic::Ordering::SeqCst);
+            match plan_ui_repaint(
+                now,
+                deadline,
+                self.last_tick,
+                self.occluded,
+                self.perf.is_enabled(),
+                redraw_armed,
+                COVERED_TICK,
+            ) {
+                UiRepaintAction::WaitUntil(at) => {
+                    next_repaint = Some(next_repaint.map_or(at, |d| d.min(at)));
+                }
+                UiRepaintAction::RequestRedraw {
+                    request,
+                    fallback_wake,
+                } => {
+                    if request {
+                        self.redraw();
+                    }
+                    next_repaint =
+                        Some(next_repaint.map_or(fallback_wake, |d| d.min(fallback_wake)));
+                }
+                UiRepaintAction::DrawOffscreen => {
+                    self.draw(false);
+                    if let Some(next_deadline) = self.ui_repaint_at {
+                        let wake = if self.occluded && !self.perf.is_enabled() {
+                            next_deadline.max(self.last_tick + COVERED_TICK)
+                        } else {
+                            next_deadline
+                        };
+                        next_repaint = Some(next_repaint.map_or(wake, |d| d.min(wake)));
+                    }
+                    if self.animating && self.occluded && !self.perf.is_enabled() {
+                        let wake = self.last_tick + COVERED_TICK;
+                        next_repaint = Some(next_repaint.map_or(wake, |d| d.min(wake)));
+                    }
+                }
+            }
+        }
+        if let Some(deadline) = self.key_echo_at {
+            if now >= deadline {
+                self.key_echo_at = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        if let Some(deadline) = self.blink_repaint_at {
+            if now >= deadline {
+                self.blink_repaint_at = None;
+                self.redraw();
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        if let Some(deadline) = self.termd_tick_at {
+            if now >= deadline {
+                self.termd_tick_at = None;
+                self.redraw();
+                if self.last_tick.elapsed() >= std::time::Duration::from_millis(180) {
+                    self.draw(false);
+                }
+            } else {
+                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
+            }
+        }
+        let (perf_exit, cf) = self
+            .perf
+            .control_flow(self.frames, self.animating, next_repaint);
+        if perf_exit {
+            event_loop.exit();
+        } else {
+            event_loop.set_control_flow(cf);
+        }
+    }
+}
+
+/// An event that takes longer than this to handle is logged (a person feels it as a click or a
+/// drag that doesn't land).
+const SLOW_EVENT_MS: f64 = 50.0;
+
+impl App {
+    fn window_event_timed(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _id: WindowId,
+        event: WindowEvent,
+    ) {
         if let WindowEvent::CursorMoved { position, .. } = &event {
             let sf = self.scale_factor();
             self.cursor = Point::new(position.x / sf, position.y / sf);
@@ -679,6 +907,40 @@ impl ApplicationHandler<Wake> for App {
                 pointer_target(ui.is_active(), ui.context(), self.cursor, self.buttons)
                     == PointerTarget::Ui
             });
+        // A press with no panel under it that still goes to egui: egui's pointer state is stale
+        // (a drag it thinks still runs, a hover it last saw). Said, so a lost click can be found.
+        #[cfg(feature = "egui-ui")]
+        if pointer_over_ui
+            && matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                }
+            )
+        {
+            if let Some(ctx) = self
+                .gfx
+                .as_ref()
+                .and_then(|g| g.ui.as_ref())
+                .map(|ui| ui.context())
+            {
+                let p = egui::pos2(self.cursor.x as f32, self.cursor.y as f32);
+                let layer = ctx.layer_id_at(p);
+                if layer.is_none_or(|l| l.order == egui::Order::Background) {
+                    log::warn!(
+                        "wall input: a press at {:.0},{:.0} with no panel under it went to the UI \
+                         (egui using the pointer: {}, wants it: {}, over egui: {}, its pointer at {:?})",
+                        p.x,
+                        p.y,
+                        ctx.egui_is_using_pointer(),
+                        ctx.egui_wants_pointer_input(),
+                        ctx.is_pointer_over_egui(),
+                        ctx.pointer_latest_pos(),
+                    );
+                }
+            }
+        }
         #[cfg(feature = "egui-ui")]
         let egui_dragging = self
             .gfx
@@ -862,195 +1124,6 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(g) = &self.gfx {
-            self.win.record_window_state(&g.window);
-        }
-        self.win.flush_save_now();
-        fn timed(what: &str, step: impl FnOnce()) {
-            let started = Instant::now();
-            step();
-            let took = started.elapsed();
-            if took > std::time::Duration::from_millis(500) {
-                log::warn!("wall exit: {what} took {:.1} s", took.as_secs_f64());
-            }
-        }
-        // The published focus needs no clear: the bus clears it when this wall's
-        // control.sock connection closes, and never over a successor's newer focus.
-        // The control socket goes first: a wall taking the
-        // namespace over waits for it, and gave up once (2026-12-03, 30 s)
-        // while the steps below were still running. Each later step that is
-        // slow says so.
-        self.control = None;
-        // The egui layer, the surface and the window go while the event
-        // loop's display connection is still alive (see `Gfx`).
-        timed("clearing the GPU probes", || self.perf.clear_gpu());
-        timed("stopping OS event listeners", || self.os_events = None);
-        timed("stopping config watcher", || self.config_watcher = None);
-        timed("stopping the agent feeds", || self.agents = None);
-        timed("dropping the window and renderer", || self.gfx = None);
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        const COVERED_TICK: std::time::Duration = std::time::Duration::from_millis(32);
-        self.poll_pending_termd();
-        if self
-            .gfx
-            .as_mut()
-            .is_some_and(|g| g.renderer.poll_ready_pipelines())
-        {
-            self.redraw();
-        }
-        if self
-            .gfx
-            .as_mut()
-            .is_some_and(|g| g.renderer.poll_shaders(&self.ctx.device))
-        {
-            self.redraw();
-        }
-        self.serve_control();
-        self.flush_dropped_files();
-        self.win.flush_save_if_due();
-        if self.quit || self.perf.should_exit_on_wake(false) {
-            event_loop.exit();
-            return;
-        }
-        // Something is still moving (an eased camera, a glide), a counted run
-        // is advancing, or an offscreen shot is pending: ask for a redraw, and
-        // when covered tick at a low rate (~31 Hz) instead of spinning.
-        if self.pending_shot.is_some() {
-            self.draw(false);
-        }
-        if self.exit_after.is_some_and(|n| self.frames >= n) {
-            event_loop.exit();
-            return;
-        }
-        if self.win.is_minimized_or_zero() && self.exit_after.is_none() && !self.perf.is_enabled() {
-            self.blink_repaint_at = None;
-            event_loop.set_control_flow(ControlFlow::Wait);
-            return;
-        }
-        let counted = self.exit_after.is_some();
-        if counted || self.animating {
-            if self.occluded && !self.perf.is_enabled() {
-                if self.last_tick.elapsed() >= COVERED_TICK {
-                    self.draw(false);
-                    if self.exit_after.is_some_and(|n| self.frames >= n) {
-                        event_loop.exit();
-                        return;
-                    }
-                    self.redraw();
-                }
-                if self.exit_after.is_some() || self.animating {
-                    let wait = COVERED_TICK.saturating_sub(self.last_tick.elapsed());
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
-                    return;
-                }
-            } else {
-                self.redraw();
-                if self.animating || counted {
-                    let (perf_exit, cf) = self.perf.control_flow(self.frames, self.animating, None);
-                    if perf_exit {
-                        event_loop.exit();
-                    } else {
-                        event_loop.set_control_flow(cf);
-                    }
-                    return;
-                }
-            }
-        }
-        let now = Instant::now();
-        let mut next_repaint: Option<Instant> = None;
-        if let Some(deadline) = self.camera_gesture_until {
-            if now >= deadline {
-                self.camera_gesture_until = None;
-                self.redraw();
-            } else {
-                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
-            }
-        }
-        #[cfg(feature = "egui-ui")]
-        if let Some(deadline) = self.ui_repaint_at {
-            let redraw_armed = self
-                .wakes
-                .redraw_armed
-                .load(std::sync::atomic::Ordering::SeqCst);
-            match plan_ui_repaint(
-                now,
-                deadline,
-                self.last_tick,
-                self.occluded,
-                self.perf.is_enabled(),
-                redraw_armed,
-                COVERED_TICK,
-            ) {
-                UiRepaintAction::WaitUntil(at) => {
-                    next_repaint = Some(next_repaint.map_or(at, |d| d.min(at)));
-                }
-                UiRepaintAction::RequestRedraw {
-                    request,
-                    fallback_wake,
-                } => {
-                    if request {
-                        self.redraw();
-                    }
-                    next_repaint =
-                        Some(next_repaint.map_or(fallback_wake, |d| d.min(fallback_wake)));
-                }
-                UiRepaintAction::DrawOffscreen => {
-                    self.draw(false);
-                    if let Some(next_deadline) = self.ui_repaint_at {
-                        let wake = if self.occluded && !self.perf.is_enabled() {
-                            next_deadline.max(self.last_tick + COVERED_TICK)
-                        } else {
-                            next_deadline
-                        };
-                        next_repaint = Some(next_repaint.map_or(wake, |d| d.min(wake)));
-                    }
-                    if self.animating && self.occluded && !self.perf.is_enabled() {
-                        let wake = self.last_tick + COVERED_TICK;
-                        next_repaint = Some(next_repaint.map_or(wake, |d| d.min(wake)));
-                    }
-                }
-            }
-        }
-        if let Some(deadline) = self.key_echo_at {
-            if now >= deadline {
-                self.key_echo_at = None;
-                self.redraw();
-            } else {
-                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
-            }
-        }
-        if let Some(deadline) = self.blink_repaint_at {
-            if now >= deadline {
-                self.blink_repaint_at = None;
-                self.redraw();
-            } else {
-                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
-            }
-        }
-        if let Some(deadline) = self.termd_tick_at {
-            if now >= deadline {
-                self.termd_tick_at = None;
-                self.redraw();
-                if self.last_tick.elapsed() >= std::time::Duration::from_millis(180) {
-                    self.draw(false);
-                }
-            } else {
-                next_repaint = Some(next_repaint.map_or(deadline, |d| d.min(deadline)));
-            }
-        }
-        let (perf_exit, cf) = self
-            .perf
-            .control_flow(self.frames, self.animating, next_repaint);
-        if perf_exit {
-            event_loop.exit();
-        } else {
-            event_loop.set_control_flow(cf);
         }
     }
 }
