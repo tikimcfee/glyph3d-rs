@@ -688,10 +688,8 @@ fn resize_grip(
     state: &mut KitState,
     out: &mut Vec<String>,
 ) {
-    let hit = egui::Rect::from_min_max(
-        egui::pos2(rect.max.x - GRIP_W / 2.0, rect.min.y),
-        egui::pos2(rect.max.x + GRIP_W / 2.0, rect.max.y),
-    );
+    // Inside the panel's own area, where egui gives it the pointer (as `panels::resize`).
+    let hit = egui::Rect::from_min_max(egui::pos2(rect.max.x - GRIP_W, rect.min.y), rect.max);
     let resp = ui.interact(
         hit,
         egui::Id::new("kit_panel_resize"),
@@ -1013,7 +1011,11 @@ fn section_view(ui: &mut egui::Ui, theme: &Theme, section: &Section, out: &mut V
     }
     let mut right = rect.max.x - theme.space.lg;
     if let Some(count) = section.count {
-        let g = p.layout_no_wrap(count.to_string(), sans(theme.font.small), c(theme.text.muted));
+        let g = p.layout_no_wrap(
+            count.to_string(),
+            sans(theme.font.small),
+            c(theme.text.muted),
+        );
         right -= g.size().x;
         p.galley(
             egui::pos2(right, rect.center().y - g.size().y / 2.0),
@@ -1806,5 +1808,176 @@ mod tests {
             "an entry runs its intent"
         );
         assert!(state.open_menu.is_none(), "and the menu closes");
+    }
+
+    /// Every text shape a pass draws: where it is and its text.
+    fn texts(full: &egui::FullOutput) -> Vec<(egui::Rect, String, usize, bool)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String, usize, bool)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                    t.galley.job.text.clone(),
+                    t.galley.rows.len(),
+                    t.galley.elided,
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &full.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn panel_shell(width: u32, body: PanelBody) -> Shell {
+        Shell {
+            panel: Some(Panel {
+                id: "test".into(),
+                title: "Test".into(),
+                actions: Vec::new(),
+                body,
+                wide: false,
+                width: Some(width),
+                resize: Some(Intent::verb(["wall.view", "width"])),
+            }),
+            ..Shell::default()
+        }
+    }
+
+    /// Text wraps inside the panel and its box grows (a row, a fact, a page's title), unless a
+    /// row says one line is its layout: then it is cut with `…`. Nothing runs past the edge.
+    #[test]
+    fn text_wraps_inside_the_panel_unless_a_row_is_one_line() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = configured_theme();
+        let long = "wraps ".repeat(30);
+        let row = |id: &str, one_line: bool| Row {
+            id: id.into(),
+            title: format!("{id} {long}"),
+            subtitle: Some(format!("{id}-sub {long}")),
+            meta: Some("2d".into()),
+            one_line,
+            ..Row::default()
+        };
+        let list = ListView {
+            sections: vec![Section {
+                id: "s".into(),
+                title: "Section".into(),
+                rows: vec![row("wrapped", false), row("cut", true)],
+                ..Section::default()
+            }],
+            ..ListView::default()
+        };
+        let detail = Detail {
+            title: format!("title {long}"),
+            blocks: vec![
+                Block::Facts(vec![Fact::new("Path", format!("fact {long}"))]),
+                Block::Callout {
+                    tone: Tone::Warn,
+                    title: "Callout".into(),
+                    body: Some(format!("body{}", "-x".repeat(200))),
+                    mono: true,
+                    actions: Vec::new(),
+                },
+            ],
+            ..Detail::default()
+        };
+        let right = theme.size.activity_bar + 300.0;
+        let mut state = KitState::default();
+        for body in [PanelBody::List(list), PanelBody::Detail(detail)] {
+            let shell = panel_shell(300, body);
+            let _ = pass(&ctx, 0.0, Vec::new(), &shell, &mut state);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                time: Some(0.1),
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let full = crate::ui::headless_pass(&ctx, raw, |ui| {
+                show(ui.ctx(), &theme, &shell, &mut state, &mut out)
+            });
+            let shown = texts(&full);
+            let mut seen = 0;
+            for (rect, text, rows, elided) in &shown {
+                if !text.contains("wraps") && !text.contains("-x-x") {
+                    continue;
+                }
+                seen += 1;
+                assert!(
+                    rect.max.x <= right + 0.5,
+                    "{text:.20}… runs past the panel's edge ({} > {right})",
+                    rect.max.x
+                );
+                if text.starts_with("cut") {
+                    assert_eq!(*rows, 1, "a one-line row stays one line");
+                    assert!(*elided, "and is cut: {text:.30}");
+                } else {
+                    assert!(*rows > 1, "{text:.20}… wraps ({rows} rows)");
+                }
+            }
+            assert!(seen >= 3, "the long texts were drawn ({seen})");
+        }
+    }
+
+    /// A drag on the panel's edge sends its new width; a double click puts the theme's back.
+    #[test]
+    fn the_panels_edge_drags_to_a_width_and_a_double_click_resets_it() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = configured_theme();
+        let shell = panel_shell(300, PanelBody::List(ListView::default()));
+        let mut state = KitState::default();
+        let edge = egui::pos2(theme.size.activity_bar + 300.0 - 3.0, 400.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // egui hands an area the pointer once it has been laid out (its first passes size it).
+        let mut verbs = Vec::new();
+        for t in [0.0, 0.05, 0.1] {
+            let moved = vec![egui::Event::PointerMoved(edge)];
+            verbs.extend(pass(&ctx, t, moved, &shell, &mut state));
+        }
+        verbs.extend(pass(
+            &ctx,
+            0.3,
+            vec![button(edge, true)],
+            &shell,
+            &mut state,
+        ));
+        for (i, dx) in [10.0, 40.0, 80.0, 120.0].into_iter().enumerate() {
+            let at = edge + egui::vec2(dx, 0.0);
+            verbs.extend(pass(
+                &ctx,
+                0.35 + i as f64 * 0.05,
+                vec![egui::Event::PointerMoved(at)],
+                &shell,
+                &mut state,
+            ));
+        }
+        let end = edge + egui::vec2(120.0, 0.0);
+        verbs.extend(pass(
+            &ctx,
+            0.5,
+            vec![button(end, false)],
+            &shell,
+            &mut state,
+        ));
+        assert_eq!(verbs, ["wall.view width 420"]);
+        assert!(state.panel_drag.is_none(), "the drag ended");
+
+        let mut verbs = Vec::new();
+        for t in [2.0, 2.1] {
+            verbs.extend(click(&ctx, t, edge, &shell, &mut state));
+        }
+        assert_eq!(verbs, ["wall.view width default"]);
     }
 }

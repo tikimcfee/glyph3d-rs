@@ -2388,6 +2388,57 @@ mod tests {
         assert!(WallStore::open(&dir.0, "rs-wall").config().is_empty());
     }
 
+    /// The shell opens as it was left (its view, page, folds, rail and width), and what a person
+    /// was mid-way through (the filter, a dialog, a draft) is not kept; a width out of range
+    /// in the file reads within it, and a shell the store can't read starts as new.
+    #[test]
+    fn the_shell_keeps_its_view_and_width_and_not_what_was_mid_way() {
+        use crate::views::{Confirm, ShellCmd, ShellView, PANEL_MAX_WIDTH};
+
+        let dir = ScratchDir::new("shell");
+        let mut s = WallStore::open(&dir.0, "8102");
+        assert_eq!(*s.shell(), crate::views::ShellState::default());
+        s.update_shell(|sh| {
+            sh.apply(ShellCmd::Item(ShellView::Friction, "hub/14".into()));
+            sh.apply(ShellCmd::Width(Some(512)));
+            sh.apply(ShellCmd::Rail(Some(true)));
+            sh.apply(ShellCmd::Fold("friction:hub".into()));
+            sh.apply(ShellCmd::Filter("wait".into()));
+            sh.apply(ShellCmd::Note {
+                item: "hub/14".into(),
+                text: "fixed".into(),
+            });
+            sh.apply(ShellCmd::Confirm(Confirm::Resolve("hub/14".into())));
+        });
+        let back = WallStore::open(&dir.0, "8102");
+        let shell = back.shell();
+        assert_eq!(shell.view, Some(ShellView::Friction));
+        assert_eq!(shell.detail.as_deref(), Some("hub/14"));
+        assert_eq!(shell.width, Some(512));
+        assert!(shell.rail_wide);
+        assert!(shell.folded.contains("friction:hub"));
+        assert_eq!(shell.filter, "");
+        assert_eq!(shell.note.text, "");
+        assert_eq!(shell.confirm, None);
+
+        // A width written by hand past the limit reads as the limit; an unreadable shell as new.
+        let path = back.path().expect("a disk store").to_path_buf();
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        doc["shell"]["width"] = serde_json::json!(90_000);
+        fs::write(&path, doc.to_string()).unwrap();
+        assert_eq!(
+            WallStore::open(&dir.0, "8102").shell().width,
+            Some(PANEL_MAX_WIDTH)
+        );
+        doc["shell"] = serde_json::json!("sideways");
+        fs::write(&path, doc.to_string()).unwrap();
+        assert_eq!(
+            *WallStore::open(&dir.0, "8102").shell(),
+            crate::views::ShellState::default()
+        );
+    }
+
     #[test]
     fn panel_sizes_round_trip_per_panel_and_a_bad_one_reads_as_the_default() {
         use crate::dock::DOCK_WIDTHS;

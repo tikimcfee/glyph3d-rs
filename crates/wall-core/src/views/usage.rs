@@ -415,3 +415,173 @@ pub(super) fn data_detail(input: &ShellInput<'_>, page: &str) -> Option<Detail> 
         ..Detail::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use ui_kit::{Block, Tone};
+
+    use super::super::{shell, Confirm, ShellCmd, ShellInput, ShellState};
+    use super::{data_detail, usage_list, KEEP_PAGE, PRUNE_DAYS};
+    use crate::fleet::{FleetPanelData, FleetPrunePreview, FleetUsageLevel, FleetUsageLine};
+    use crate::sidebar::BusSnapshot;
+
+    fn input<'a>(
+        state: &'a ShellState,
+        bus: &'a BusSnapshot,
+        data: &'a FleetPanelData,
+        groups: &'a HashMap<String, String>,
+    ) -> ShellInput<'a> {
+        ShellInput {
+            state,
+            bus,
+            terminals: &[],
+            groups,
+            focused: None,
+            termd: (Tone::Ok, "termd".into()),
+            mode: None,
+            restart: None,
+            open_tasks: None,
+            open_decisions: None,
+            work: None,
+            work_data: data,
+            settings_open: false,
+            help_open: false,
+        }
+    }
+
+    fn host(name: &str, note: &str) -> FleetUsageLine {
+        FleetUsageLine::Host {
+            name: name.into(),
+            note: note.into(),
+            warn: false,
+            reachable: true,
+        }
+    }
+
+    fn limit(label: &str, share: f32, level: FleetUsageLevel) -> FleetUsageLine {
+        FleetUsageLine::Limit {
+            label: label.into(),
+            value: format!("{}%", (share * 100.0).round()),
+            share,
+            level,
+            resets: String::new(),
+            resets_in: String::new(),
+        }
+    }
+
+    #[test]
+    fn usage_heads_each_hosts_sources_and_its_meters_take_the_limits_tone() {
+        let data = FleetPanelData {
+            usage: vec![
+                host("hub", ""),
+                FleetUsageLine::Heading {
+                    title: "claude".into(),
+                    summary: "max".into(),
+                },
+                limit("session", 0.42, FleetUsageLevel::Ok),
+                limit("week", 1.04, FleetUsageLevel::Over),
+                host("laptop", ""),
+                FleetUsageLine::Heading {
+                    title: "glm".into(),
+                    summary: String::new(),
+                },
+                limit("5h", 0.1, FleetUsageLevel::Ok),
+            ],
+            ..FleetPanelData::default()
+        };
+        let (bus, groups) = (BusSnapshot::default(), HashMap::new());
+        let mut state = ShellState::default();
+        let list = usage_list(&input(&state, &bus, &data, &groups));
+        let titles: Vec<&str> = list.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["hub", "claude · max", "laptop", "glm"]);
+        let meters: Vec<_> = list.sections[1]
+            .rows
+            .iter()
+            .map(|r| r.meter.map(|m| (m.permille, m.tone)))
+            .collect();
+        assert_eq!(meters, [Some((420, Tone::Ok)), Some((1040, Tone::Error))]);
+
+        // Filtered, a host keeps its header only while something of its own matches.
+        state.apply(ShellCmd::Filter("week".into()));
+        let list = usage_list(&input(&state, &bus, &data, &groups));
+        let shown: Vec<(&str, usize)> = list
+            .sections
+            .iter()
+            .map(|s| (s.title.as_str(), s.rows.len()))
+            .collect();
+        assert_eq!(shown, [("hub", 0), ("claude · max", 1)]);
+    }
+
+    #[test]
+    fn pruning_offers_a_dry_run_and_asks_only_while_its_preview_holds() {
+        let (bus, groups) = (BusSnapshot::default(), HashMap::new());
+        let mut data = FleetPanelData::default();
+        let mut state = ShellState::default();
+        let page = |state: &ShellState, data: &FleetPanelData| {
+            data_detail(&input(state, &bus, data, &groups), KEEP_PAGE).expect("the page")
+        };
+        let intents = |d: &ui_kit::Detail| -> Vec<Vec<String>> {
+            d.actions.iter().map(|a| a.intent.0.clone()).collect()
+        };
+
+        // No days (or not a whole number above zero): Back up alone.
+        for days in ["", "0", "-3", "1.5", "soon"] {
+            state.apply(ShellCmd::Note {
+                item: PRUNE_DAYS.into(),
+                text: days.into(),
+            });
+            assert_eq!(
+                intents(&page(&state, &data)),
+                [vec!["wall.fleet.backup"]],
+                "{days:?}"
+            );
+        }
+        state.apply(ShellCmd::Note {
+            item: PRUNE_DAYS.into(),
+            text: " 30 ".into(),
+        });
+        assert_eq!(
+            intents(&page(&state, &data))[1],
+            ["wall.fleet.prune", "30", "--dry-run", "--preview"]
+        );
+
+        // Without a dry run the dialog has nothing to confirm.
+        state.apply(ShellCmd::Confirm(Confirm::Prune(30)));
+        let modal = shell(&input(&state, &bus, &data, &groups))
+            .modal
+            .expect("a dialog");
+        assert_eq!(modal.actions.len(), 1, "Cancel alone");
+
+        // With one, the page offers Prune… and the dialog prunes those days.
+        data.prune_preview = Some(FleetPrunePreview {
+            days: 30,
+            title: "Prune 31 logs".into(),
+            body: "31 logs, 100 MB".into(),
+            created_at_ms: 0.0,
+        });
+        let callout_actions: Vec<Vec<String>> = page(&state, &data)
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Callout { actions, .. } => Some(actions.iter().map(|a| a.intent.0.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(callout_actions, [vec!["wall.view.confirm", "prune", "30"]]);
+        let modal = shell(&input(&state, &bus, &data, &groups))
+            .modal
+            .expect("a dialog");
+        let yes = modal.actions.last().expect("its yes");
+        assert_eq!(yes.intent.0, ["wall.fleet.prune", "30"]);
+
+        // A dry run of other days doesn't confirm these.
+        state.apply(ShellCmd::Confirm(Confirm::Prune(7)));
+        let modal = shell(&input(&state, &bus, &data, &groups))
+            .modal
+            .expect("a dialog");
+        assert_eq!(modal.actions.len(), 1);
+    }
+}

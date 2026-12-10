@@ -1869,6 +1869,43 @@ mod tests {
         assert!(!page.blocks.iter().any(|b| matches!(b, Block::Field(_))));
     }
 
+    /// `wall.view width` takes px within the panel's limits, or `default`; the reply says
+    /// the width, and the shell's panel carries it with what its edge sends.
+    #[test]
+    fn the_panel_width_verb_keeps_to_its_limits() {
+        use crate::model::MemoryStorage;
+        use crate::store::WallStore;
+        use crate::wall::{Wall, WallOptions};
+
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(MemoryStorage::new()), "views-width"),
+            WallOptions::default(),
+        );
+        let ok = |wall: &mut Wall, line: &str| wall.run(line).text.starts_with("OK");
+        assert!(ok(&mut wall, "wall.view open tasks"));
+        assert!(ok(&mut wall, "wall.view width 512"));
+        assert_eq!(wall.shell_state().width, Some(512));
+        let panel = wall.shell().and_then(|s| s.panel).expect("the panel");
+        assert_eq!(panel.width, Some(512));
+        assert_eq!(
+            panel.resize.map(|i| i.0),
+            Some(vec!["wall.view".to_owned(), "width".to_owned()])
+        );
+        for bad in ["100", "99999", "wide", "NaN", ""] {
+            assert!(
+                !ok(&mut wall, &format!("wall.view width {bad}")),
+                "width {bad:?} is refused"
+            );
+        }
+        assert_eq!(
+            wall.shell_state().width,
+            Some(512),
+            "a refusal changes nothing"
+        );
+        assert!(ok(&mut wall, "wall.view width default"));
+        assert_eq!(wall.shell_state().width, None);
+    }
+
     #[test]
     fn model_names_read_short() {
         assert_eq!(short_model("claude-opus-5-5"), "opus 5.5");

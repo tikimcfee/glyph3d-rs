@@ -463,3 +463,233 @@ pub(super) fn history_list(input: &ShellInput<'_>) -> ListView {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use ui_kit::{Block, PanelBody, Tone};
+
+    use super::super::{shell, Confirm, ShellCmd, ShellInput, ShellState, ShellView};
+    use super::{friction_detail, friction_list, session_detail, sessions_list};
+    use crate::fleet::{FleetFrictionHost, FleetFrictionRow, FleetPanelData, FleetSessionRow};
+    use crate::sidebar::BusSnapshot;
+
+    fn input<'a>(
+        state: &'a ShellState,
+        bus: &'a BusSnapshot,
+        data: &'a FleetPanelData,
+        groups: &'a HashMap<String, String>,
+    ) -> ShellInput<'a> {
+        ShellInput {
+            state,
+            bus,
+            terminals: &[],
+            groups,
+            focused: None,
+            termd: (Tone::Ok, "termd".into()),
+            mode: None,
+            restart: None,
+            open_tasks: None,
+            open_decisions: None,
+            work: None,
+            work_data: data,
+            settings_open: false,
+            help_open: false,
+        }
+    }
+
+    fn session(host: &str, local: bool, id: &str, state: &str, untracked: bool) -> FleetSessionRow {
+        FleetSessionRow {
+            host: host.into(),
+            local,
+            session_id: id.into(),
+            harness: "claude".into(),
+            state: state.into(),
+            title: format!("session {id}"),
+            untracked,
+            ..FleetSessionRow::default()
+        }
+    }
+
+    fn record(id: i64, status: &str, votes: i64, links: &[&str]) -> FleetFrictionRow {
+        FleetFrictionRow {
+            id,
+            kind: "bug".into(),
+            status: status.into(),
+            summary: format!("record {id}"),
+            votes,
+            links: links.iter().map(|l| (*l).to_owned()).collect(),
+            ..FleetFrictionRow::default()
+        }
+    }
+
+    fn sections(list: &ui_kit::ListView) -> Vec<(String, Vec<String>)> {
+        list.sections
+            .iter()
+            .map(|s| {
+                (
+                    s.title.clone(),
+                    s.rows.iter().map(|r| r.title.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn action_intents(d: &ui_kit::Detail) -> Vec<Vec<String>> {
+        d.actions.iter().map(|a| a.intent.0.clone()).collect()
+    }
+
+    #[test]
+    fn sessions_list_by_host_and_a_page_tracks_or_asks_before_untracking() {
+        let data = FleetPanelData {
+            sessions: vec![
+                session("hub", true, "s1", "ended", true),
+                session("laptop", false, "s3", "ended", false),
+                session("hub", true, "s2", "running", false),
+            ],
+            ..FleetPanelData::default()
+        };
+        let (bus, groups) = (BusSnapshot::default(), HashMap::new());
+        let mut state = ShellState::default();
+        let inp = input(&state, &bus, &data, &groups);
+        let list = sessions_list(&inp);
+        assert_eq!(
+            sections(&list),
+            [
+                ("hub".into(), vec!["session s1".into(), "session s2".into()]),
+                ("laptop".into(), vec!["session s3".into()]),
+            ]
+        );
+        assert_eq!(
+            list.sections[0].rows[0]
+                .badge
+                .as_ref()
+                .map(|b| b.text.as_str()),
+            Some("untracked")
+        );
+
+        // This host's untracked session tracks; its tracked one asks first; another host's
+        // offers nothing.
+        let s1 = session_detail(&inp, "hub/claude:s1").expect("s1's page");
+        assert_eq!(action_intents(&s1), [vec!["wall.fleet.track", "claude:s1"]]);
+        assert!(s1.actions[0].primary);
+        let s2 = session_detail(&inp, "hub/claude:s2").expect("s2's page");
+        assert_eq!(
+            action_intents(&s2),
+            [vec!["wall.view.confirm", "untrack", "hub/claude:s2"]]
+        );
+        let s3 = session_detail(&inp, "laptop/claude:s3").expect("s3's page");
+        assert!(s3.actions.is_empty());
+
+        // The dialog untracks a running session by force, in the error tone.
+        state.apply(ShellCmd::Confirm(Confirm::Untrack("hub/claude:s2".into())));
+        let modal = shell(&input(&state, &bus, &data, &groups))
+            .modal
+            .expect("a dialog");
+        let yes = modal.actions.last().expect("its yes");
+        assert_eq!(yes.intent.0, ["wall.fleet.untrack", "--force", "claude:s2"]);
+        assert_eq!(yes.tone, Tone::Error);
+    }
+
+    #[test]
+    fn friction_lists_the_open_first_and_resolves_with_the_note_as_written() {
+        let data = FleetPanelData {
+            friction: vec![
+                FleetFrictionHost {
+                    host: "hub".into(),
+                    local: true,
+                    reachable: true,
+                    entries: vec![
+                        record(9, "resolved", 5, &[]),
+                        record(15, "open", 1, &[]),
+                        record(14, "open", 4, &["laptop#3"]),
+                    ],
+                    ..FleetFrictionHost::default()
+                },
+                FleetFrictionHost {
+                    host: "laptop".into(),
+                    error: "laptop is unreachable".into(),
+                    entries: vec![record(3, "open", 2, &[])],
+                    ..FleetFrictionHost::default()
+                },
+            ],
+            ..FleetPanelData::default()
+        };
+        let (bus, groups) = (BusSnapshot::default(), HashMap::new());
+        let mut state = ShellState::default();
+        let list = friction_list(&input(&state, &bus, &data, &groups));
+        assert_eq!(
+            sections(&list),
+            [
+                ("hub".into(), vec!["record 14".into(), "record 15".into()]),
+                (
+                    "laptop".into(),
+                    vec!["laptop is unreachable".into(), "record 3".into()]
+                ),
+            ]
+        );
+        state.apply(ShellCmd::ShowClosed(true));
+        let all = friction_list(&input(&state, &bus, &data, &groups));
+        assert_eq!(all.sections[0].rows.len(), 3, "the resolved show under All");
+
+        // No note, no Resolve; another host's record has no note field at all.
+        let page = |state: &ShellState, item: &str| {
+            friction_detail(&input(state, &bus, &data, &groups), item).expect("its page")
+        };
+        let p15 = page(&state, "hub/15");
+        assert!(p15.actions.is_empty());
+        assert!(p15.blocks.iter().any(|b| matches!(b, Block::Field(_))));
+        assert!(!page(&state, "laptop/3")
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Field(_))));
+
+        // With a note, Resolve sends it after `--`, as written.
+        state.apply(ShellCmd::Note {
+            item: "hub/15".into(),
+            text: "fixed: \"quoted\" -- and all".into(),
+        });
+        let p15 = page(&state, "hub/15");
+        let resolve = &p15.actions[0].intent.0;
+        assert_eq!(
+            resolve,
+            &[
+                "wall.friction.resolve",
+                "15",
+                "--",
+                "fixed: \"quoted\" -- and all"
+            ]
+        );
+        assert_eq!(
+            crate::router::format_palette_verb_line(resolve),
+            "wall.friction.resolve 15 -- fixed: \"quoted\" -- and all"
+        );
+        // A note for one record is not another's.
+        assert!(page(&state, "hub/14").actions.is_empty());
+
+        // A linked record asks first, and the dialog resolves with the note.
+        state.apply(ShellCmd::Note {
+            item: "hub/14".into(),
+            text: "done".into(),
+        });
+        assert_eq!(
+            action_intents(&page(&state, "hub/14")),
+            [vec!["wall.view.confirm", "resolve", "hub/14"]]
+        );
+        state.apply(ShellCmd::Item(ShellView::Friction, "hub/14".into()));
+        state.apply(ShellCmd::Confirm(Confirm::Resolve("hub/14".into())));
+        let shell = shell(&input(&state, &bus, &data, &groups));
+        assert!(matches!(
+            shell.panel.as_ref().map(|p| &p.body),
+            Some(PanelBody::Detail(_))
+        ));
+        let yes = shell
+            .modal
+            .expect("a dialog")
+            .actions
+            .pop()
+            .expect("its yes");
+        assert_eq!(yes.intent.0, ["wall.friction.resolve", "14", "--", "done"]);
+    }
+}
