@@ -12925,7 +12925,7 @@ fn a_new_agent_started_from_the_canvas_menu_lands_where_it_was_asked_for() {
     h.run_ok("wall.agent.form set model sonnet");
     h.run_ok("wall.agent.form set dir /src/app");
     h.run_ok("wall.agent.form set message read the brief");
-    let started = h.wall.run("wall.agent.form start");
+    let started = h.wall.as_person().run("wall.agent.form start");
     assert!(!started.is_err(), "{}", started.text);
     assert!(h.wall.menu().is_none(), "starting closes the menu");
     let asked = spawn_requests(&mut h);
@@ -12955,6 +12955,10 @@ fn a_new_agent_started_from_the_canvas_menu_lands_where_it_was_asked_for() {
     assert!(
         (body.min_x - world.x).abs() < 40.0,
         "lands at the spot: {body:?} vs {world:?}"
+    );
+    assert!(
+        body.max_y <= world.y + 1.0 && body.max_y > world.y - 80.0,
+        "its body under its bar at the spot: {body:?} vs {world:?}"
     );
     assert_eq!(h.wall.focused_id(), Some("gx-rev"));
 
@@ -12995,7 +12999,7 @@ fn a_new_agent_beside_another_hosts_agent_starts_on_that_host_in_its_folder() {
         (form.host.as_str(), form.dir.as_str(), form.effective_name()),
         ("laptop", "/src/lead", "claude-4")
     );
-    let started = h.wall.run("wall.agent.form start");
+    let started = h.wall.as_person().run("wall.agent.form start");
     assert!(!started.is_err(), "{}", started.text);
     let req = spawn_requests(&mut h).pop().expect("asked");
     assert_eq!(req.host, "laptop");
@@ -13012,13 +13016,20 @@ fn a_new_agent_beside_another_hosts_agent_starts_on_that_host_in_its_folder() {
         body.min_x > r.max_x,
         "to the lead's right: {body:?} vs {r:?}"
     );
+    assert!(
+        (body.max_y - r.max_y).abs() < 1.0,
+        "level with the lead's top: {body:?} vs {r:?}"
+    );
     assert_eq!(h.wall.focused_id(), Some(id), "asked for, so focused");
 }
 
 #[test]
 fn a_refused_new_agent_lands_nowhere_and_says_why() {
     let mut h = agent_starting_wall();
-    let r = h.wall.run("wall.agent.new rev harness=claude at=10,20");
+    let r = h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20");
     assert!(r.text.starts_with("OK"), "{}", r.text);
     assert_eq!(spawn_requests(&mut h).len(), 1);
     h.wall.agent_spawn_failed("rev", "", "rev already exists");
@@ -13035,16 +13046,19 @@ fn a_refused_new_agent_lands_nowhere_and_says_why() {
     assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
 
     // What the wall can tell is wrong never reaches the bus.
-    assert!(!h
-        .wall
-        .run("wall.agent.new 'bad name' harness=claude")
-        .text
-        .starts_with("OK"));
-    assert!(!h.wall.run("wall.agent.new rev2").text.starts_with("OK"));
+    let refused = |h: &mut Harness, line: &str| h.wall.as_person().run(line).text;
+    assert!(refused(&mut h, "wall.agent.new \"bad name\" harness=claude").contains("can't name"));
+    assert!(refused(&mut h, "wall.agent.new rev2").contains("harness"));
     assert!(
-        !h.wall.run("wall.agent.new rev").text.starts_with("OK"),
+        refused(&mut h, "wall.agent.new rev harness=claude").contains("already on the wall"),
         "rev is on the wall"
     );
+    // From the control socket (no person behind it), the wall starts nothing.
+    assert!(h
+        .wall
+        .run("wall.agent.new rev4 harness=claude")
+        .text
+        .contains("as the person"));
     assert!(spawn_requests(&mut h).is_empty());
 
     // A form can't open over a bus that serves no roster, and its rows aren't offered.
@@ -13056,4 +13070,135 @@ fn a_refused_new_agent_lands_nowhere_and_says_why() {
         .run("wall.agent.form open 0 0")
         .text
         .starts_with("OK"));
+}
+
+#[test]
+fn a_second_start_of_a_name_waits_and_a_refused_start_gives_its_form_back() {
+    let mut h = agent_starting_wall();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    let started = h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20");
+    assert!(!started.is_err(), "{}", started.text);
+    let again = h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=30,40");
+    assert!(again.text.contains("already starting"), "{}", again.text);
+    assert_eq!(spawn_requests(&mut h).len(), 1, "one start a name");
+    assert!(h.wall.expects_agents());
+
+    // The form's start, refused by the bus: the next form opened shows it again, with why.
+    h.wall.agent_spawn_failed("rev", "", "gone");
+    assert!(!h.wall.expects_agents());
+    h.wall.context_menu(30.0, 30.0, MODS_NONE);
+    h.run_ok("wall.agent.form open 0 0");
+    h.run_ok("wall.agent.form set name rev2");
+    h.run_ok("wall.agent.form set dir /src/app");
+    let started = h.wall.as_person().run("wall.agent.form start");
+    assert!(!started.is_err(), "{}", started.text);
+    let _ = spawn_requests(&mut h);
+    h.wall.agent_spawn_failed("rev2", "", "rev2 already exists");
+    h.wall.context_menu(60.0, 60.0, MODS_NONE);
+    h.run_ok("wall.agent.form open 5 5");
+    let form = h
+        .wall
+        .menu()
+        .and_then(|m| m.agent_form.clone())
+        .expect("the form");
+    assert_eq!(
+        (form.name.as_str(), form.dir.as_str()),
+        ("rev2", "/src/app")
+    );
+    assert_eq!(form.error.as_deref(), Some("rev2 already exists"));
+
+    // A relative folder is refused before the menu closes.
+    h.run_ok("wall.agent.form set dir src/app");
+    assert!(h.wall.as_person().run("wall.agent.form start").is_err());
+    assert!(h.wall.menu().is_some(), "the form stays, with why");
+    h.run_ok("wall.menu close");
+
+    // Focus moved away after the start: the agent lands, and focus stays where it went.
+    h.run_ok(&format!("wall.focus {t1}"));
+    assert!(!h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev3 harness=claude at=500,20")
+        .is_err());
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-rev3", 100, 30));
+    h.pump();
+    assert!(h.wall.terminal_rect("gx-rev3").is_some());
+    assert_eq!(
+        h.wall.focused_id(),
+        Some(t2.as_str()),
+        "a person who moved on keeps their focus"
+    );
+}
+
+#[test]
+fn an_expected_agent_is_dropped_when_the_bus_goes_down_or_says_it_failed() {
+    let mut h = agent_starting_wall();
+    assert!(!h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20")
+        .is_err());
+    assert!(h.wall.expects_agents());
+    let _ = h.wall.cancel_pending_spawn_for("gx-rev");
+    assert!(
+        !h.wall.expects_agents(),
+        "a failed spawn or a clean-up ends it"
+    );
+
+    assert!(!h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20")
+        .is_err());
+    // Merely unconfirmed (a feed starting again) is not down: it still waits.
+    h.wall.set_bus_stale(Some(wall_core::sidebar::BusStale {
+        since_ms: 1,
+        clock: "12:00".into(),
+    }));
+    assert!(h.wall.expects_agents());
+    h.wall.drop_expected_agents();
+    assert!(
+        !h.wall.expects_agents(),
+        "a feed that is down announces nothing"
+    );
+    // Arriving later on its own, it lands as any adopted terminal: unfocused.
+    let t1 = h.spawn();
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-rev", 100, 30));
+    h.pump();
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
+}
+
+#[test]
+fn an_open_form_follows_a_new_roster() {
+    use std::collections::BTreeMap;
+    let mut h = agent_starting_wall();
+    h.wall.context_menu(30.0, 30.0, MODS_NONE);
+    h.run_ok("wall.agent.form open 0 0");
+    let suggested = |h: &Harness| {
+        h.wall
+            .menu()
+            .and_then(|m| m.agent_form.clone())
+            .unwrap()
+            .suggested
+    };
+    assert_eq!(suggested(&h), "claude-1");
+    let mut data = h.wall.fleet_data().clone();
+    if let Some(roster) = data.roster.as_mut() {
+        roster[0].suggested_names = BTreeMap::from([("claude".to_owned(), "claude-2".to_owned())]);
+    }
+    h.wall.set_fleet_data(data);
+    assert_eq!(suggested(&h), "claude-2", "claude-1 was taken meanwhile");
 }

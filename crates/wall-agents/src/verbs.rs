@@ -36,6 +36,35 @@ use super::worker::{ControlReplyGuard, WorkerCmd};
 use super::WallAgents;
 
 impl WallAgents {
+    /// `wall.agent.form open beside <id>` with the terminal's working directory appended, when
+    /// termd knows it and the line names none: the form starts a new agent in that folder. The
+    /// wall knows an agent's folder from the bus; a shell's only this host knows.
+    fn with_terminal_folder<'l>(&self, line: &'l str) -> std::borrow::Cow<'l, str> {
+        let Ok(tokens) = tokenize_whitespace_line(line) else {
+            return line.into();
+        };
+        match tokens.as_slice() {
+            [verb, open, beside, id]
+                if verb == "wall.agent.form" && open == "open" && beside == "beside" =>
+            {
+                match self
+                    .live_meta
+                    .get(id)
+                    .map(|m| m.pwd.trim())
+                    .filter(|p| !p.is_empty())
+                {
+                    Some(pwd) => {
+                        let mut parts = tokens.clone();
+                        parts.push(pwd.to_owned());
+                        wall_core::router::format_verb_line(&parts).into()
+                    }
+                    None => line.into(),
+                }
+            }
+            _ => line.into(),
+        }
+    }
+
     /// Ask the bus to start the agent a person asked for on the wall (`wall.agent.new`,
     /// [`wall_core::model::WallEffect::SpawnAgent`]). Its terminal arrives as every new
     /// agent's does; a refusal reaches [`Wall::agent_spawn_failed`].
@@ -81,6 +110,8 @@ impl WallAgents {
     /// Non-blocking for UI callers: validated fleet actions run on a background thread and report
     /// their final outcome via `wall.notify` and `wall.fleet_data().last_action_output`.
     pub fn run_verb(&mut self, wall: &mut Wall, line: &str) -> CommandReply {
+        let folder_line = self.with_terminal_folder(line);
+        let line: &str = &folder_line;
         let mut no_reply = None;
         if let FleetVerbDispatch::Immediate(reply) =
             self.try_run_fleet_action_verb(wall, line, &mut no_reply)
@@ -107,6 +138,8 @@ impl WallAgents {
         line: &str,
         screens: &dyn ScreenLookup,
     ) -> CommandReply {
+        let folder_line = self.with_terminal_folder(line);
+        let line: &str = &folder_line;
         let mut no_reply = None;
         if let FleetVerbDispatch::Immediate(reply) =
             self.try_run_fleet_action_verb(wall, line, &mut no_reply)

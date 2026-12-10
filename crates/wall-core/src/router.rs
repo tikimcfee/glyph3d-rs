@@ -1261,6 +1261,7 @@ pub fn is_dd_tail_verb(canonical: &str) -> bool {
     matches!(
         canonical,
         "wall.decision.answer"
+            | "wall.agent.new"
             | "wall.practice.edit"
             | "wall.practice.propose"
             | "wall.practice.answer"
@@ -1274,6 +1275,7 @@ fn match_verbatim_note_head<S: AsRef<str>>(words: &[S]) -> Option<(&'static str,
         "wall.practice.edit" => Some(("wall.practice.edit", 1)),
         "wall.practice.propose" => Some(("wall.practice.propose", 1)),
         "wall.practice.answer" => Some(("wall.practice.answer", 1)),
+        "wall.agent.new" => Some(("wall.agent.new", 1)),
         "wall" => match (
             words.get(1).map(AsRef::as_ref),
             words.get(2).map(AsRef::as_ref),

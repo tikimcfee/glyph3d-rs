@@ -160,18 +160,39 @@ pub fn show(
         .iter()
         .copied()
         .find(|it| ctx.memory(|m| m.has_focus(editors::field_id(it.id()))));
-    if let Some(MenuItem::Field { submit, .. }) = focused_field {
+    if fields.is_empty() {
+        state.fields.clear();
+    }
+    // Read once a frame from the raw events: egui's focus pass takes a focused field's Escape
+    // before this runs. Applied after the rows draw, so this frame's last keystroke reaches
+    // the form before Enter starts it.
+    let mut field_submit: Option<Vec<String>> = None;
+    let mut field_escape = false;
+    let field_active = focused_field.is_some() || state.field_had_focus;
+    let frame_nr = ctx.cumulative_frame_nr();
+    if field_active && !fields.is_empty() && state.last_field_key_frame != Some(frame_nr) {
+        state.last_field_key_frame = Some(frame_nr);
         let (enter, escape) = ctx.input_mut(|i| {
-            (
-                take_key_press(i, egui::Key::Enter),
-                take_key_press(i, egui::Key::Escape),
-            )
+            let keys = (
+                has_raw_key_press(i, egui::Key::Enter),
+                has_raw_key_press(i, egui::Key::Escape),
+            );
+            let _ = take_key_press(i, egui::Key::Enter);
+            let _ = take_key_press(i, egui::Key::Escape);
+            keys
         });
-        if escape {
-            emit_close(out);
-        } else if enter {
-            emit_verb(out, submit, false);
+        field_escape = escape;
+        if enter {
+            field_submit = focused_field
+                .or(fields.first().copied())
+                .and_then(|it| match it {
+                    MenuItem::Field { submit, .. } => Some(submit.clone()),
+                    _ => None,
+                });
         }
+    }
+    if field_active && !fields.is_empty() {
+        // The menu's own arrow and Enter keys stay with the field.
     } else if state.renaming.is_some() || state.sizing.is_some() {
         let frame_nr = ctx.cumulative_frame_nr();
         if state.last_inline_key_frame != Some(frame_nr) {
@@ -387,6 +408,15 @@ pub fn show(
             }
         });
     });
+
+    state.field_had_focus = fields
+        .iter()
+        .any(|it| ctx.memory(|m| m.has_focus(editors::field_id(it.id()))));
+    if field_escape {
+        emit_close(out);
+    } else if let Some(submit) = field_submit {
+        emit_verb(out, &submit, false);
+    }
 
     let rect = area_resp.response.rect;
     let measured = rect.size();

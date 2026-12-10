@@ -62,6 +62,11 @@ pub struct ContextMenuState {
     /// Whether the menu showed a text field last frame (the first field takes focus when
     /// fields appear, as the new-agent form opens).
     pub(super) had_fields: bool,
+    /// Whether a field had focus at the end of the last frame (an Escape that egui's focus
+    /// pass took is still the field's).
+    pub(super) field_had_focus: bool,
+    /// The frame whose raw Enter and Escape the fields last read.
+    pub(super) last_field_key_frame: Option<u64>,
     /// Last rendered item row rectangles keyed by menu item id (`split-right`, `close`, `spawn`, etc.).
     pub item_rects: std::collections::BTreeMap<String, egui::Rect>,
     /// Last rendered option chips of the menu's choice rows, keyed `<item>.<option>`

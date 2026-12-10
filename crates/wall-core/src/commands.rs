@@ -3130,7 +3130,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.agent.new",
         "<name> harness=<h> [host=H] [model=M] [effort=E] [dir=D] [task=T] [at=X,Y | beside=ID] [-- message…]",
-        "Start an agent through the bus and land its terminal at a world point or beside a terminal",
+        "Start an agent through the bus and land its terminal at a world point or beside a terminal (from wallctl too: it starts as the person at this wall)",
         |args, wall| {
             let request = crate::new_agent::NewAgentRequest::parse(args)?;
             let name = request.name.clone();

@@ -447,6 +447,10 @@ impl App {
     pub(super) fn pinch(&mut self, delta: f64, phase: TouchPhase) {
         let factor = pinch_zoom_factor(delta, phase);
         if let Some(wall) = &mut self.wall {
+            // An open menu holds the gesture: nothing moves, nothing to redraw.
+            if wall.menu_holds_gestures() {
+                return;
+            }
             if wall.fullscreen().active() {
                 self.apply_effects();
                 self.redraw();
@@ -510,6 +514,9 @@ impl App {
         let Some((dx, dy, mode)) = convert_scroll_delta(delta, phase, sf, mods, zoom_keys) else {
             return;
         };
+        if self.wall.as_ref().is_some_and(|w| w.menu_holds_gestures()) {
+            return;
+        }
         let ev = WheelEvent {
             x: self.cursor.x,
             y: self.cursor.y,

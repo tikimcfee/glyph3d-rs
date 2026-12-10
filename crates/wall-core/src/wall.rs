@@ -830,6 +830,18 @@ struct PendingSpawn {
     take_focus: bool,
 }
 
+/// An agent a person started from the wall, waiting for its terminal ([`WallCore::agent_new`]).
+#[derive(Clone, Debug)]
+struct ExpectedAgent {
+    /// The terminal id its host gives it.
+    id: String,
+    pending: PendingSpawn,
+    /// What had focus when it was asked for: it takes focus on arrival only if that still has.
+    focused_when_asked: Option<String>,
+    /// The form it was started from, given back to the person if the bus refuses it.
+    form: Option<crate::new_agent::AgentForm>,
+}
+
 #[derive(Clone, Debug)]
 struct CloseHold {
     terminal_id: String,
@@ -984,7 +996,9 @@ struct WallCore {
     /// Agents a person started from the wall (`wall.agent.new`), by the terminal id their
     /// host gives them, with where each lands: taken when it arrives, dropped when the bus
     /// refuses the spawn ([`Wall::agent_spawn_failed`]).
-    expected_agents: Vec<(String, PendingSpawn)>,
+    expected_agents: Vec<ExpectedAgent>,
+    /// A started form the bus refused, with why: the next form opened shows it again.
+    refused_agent_form: Option<crate::new_agent::AgentForm>,
     /// The folder last used for a new agent, per host.
     agent_last_dirs: std::collections::BTreeMap<String, String>,
     close_hold: Option<CloseHold>,
@@ -1866,6 +1880,7 @@ impl WallCore {
             next_spawn_request: 1,
             pending_named_spawns: VecDeque::new(),
             expected_agents: Vec::new(),
+            refused_agent_form: None,
             agent_last_dirs: std::collections::BTreeMap::new(),
             close_hold: None,
             palette_open: false,
@@ -2189,7 +2204,12 @@ impl WallCore {
             let (name, host) = match agent.as_deref().map(|a| a.split_once('@')) {
                 Some(Some((name, host))) => (Some(name.to_owned()), host.to_owned()),
                 Some(None) => (agent.clone(), own_host.clone()),
-                None => (None, own_host.clone()),
+                // A plain shell: on its own host (another's, for `<host>/<ns>/<terminal>`).
+                None => (
+                    None,
+                    crate::conn::remote_terminal_host(id)
+                        .map_or_else(|| own_host.clone(), str::to_owned),
+                ),
             };
             let agent_dir = name.and_then(|name| {
                 self.bus.as_ref()?.agents.iter().find_map(|a| {
@@ -2199,7 +2219,7 @@ impl WallCore {
                         .flatten()
                 })
             });
-            seed.terminal_host = (host != own_host).then_some(host);
+            seed.terminal_host = (!host.eq_ignore_ascii_case(&own_host)).then_some(host);
             seed.terminal_dir = dir.filter(|d| !d.is_empty()).or(agent_dir);
         }
         seed
@@ -2565,9 +2585,15 @@ impl WallCore {
         self.pending_spawns.remove(pos).map(|(_, pending)| pending)
     }
 
+    /// Take the expected agent `id` as its terminal arrives: placed where it was asked for, and
+    /// focused only if focus hasn't moved since (a start's arrival can be seconds later).
     fn take_expected_agent(&mut self, id: &str) -> Option<PendingSpawn> {
-        let pos = self.expected_agents.iter().position(|(k, _)| k == id)?;
-        Some(self.expected_agents.remove(pos).1)
+        let pos = self.expected_agents.iter().position(|e| e.id == id)?;
+        let expected = self.expected_agents.remove(pos);
+        let mut pending = expected.pending;
+        pending.take_focus =
+            pending.take_focus && self.model.focused_id() == expected.focused_when_asked.as_deref();
+        Some(pending)
     }
 
     fn focus(&mut self, id: Option<&str>, frame: bool) -> bool {
@@ -6604,7 +6630,15 @@ impl WallApi for WallCore {
             return Err("the form opens in the menu: open one first (wall.menu)".into());
         }
         let seed = self.agent_form_seed(&place, dir);
-        let form = crate::new_agent::AgentForm::new(place, &seed, &roster);
+        // A start the bus refused comes back, with why, wherever the next form opens.
+        let form = match self.refused_agent_form.take() {
+            Some(mut refused) => {
+                refused.place = place;
+                refused.refresh(&roster);
+                refused
+            }
+            None => crate::new_agent::AgentForm::new(place, &seed, &roster),
+        };
         let data = json!({
             "host": form.host,
             "harness": form.harness,
@@ -6651,10 +6685,15 @@ impl WallApi for WallCore {
             .request(&own_host)
             .and_then(|request| self.agent_new(request));
         match &started {
-            Ok(_) => {
+            Ok(data) => {
                 if !form.dir.is_empty() {
                     self.agent_last_dirs
                         .insert(form.host.clone(), form.dir.clone());
+                }
+                // Kept with the start, so a refusal can give it back.
+                let id = data["id"].as_str().unwrap_or_default();
+                if let Some(e) = self.expected_agents.iter_mut().find(|e| e.id == id) {
+                    e.form = Some(form.clone());
                 }
                 self.model.close_menu();
             }
@@ -6669,6 +6708,15 @@ impl WallApi for WallCore {
     }
 
     fn agent_new(&mut self, request: crate::new_agent::NewAgentRequest) -> Result<Value, String> {
+        // rmuxai starts an agent for a person only. The wall's own menus and palette are the
+        // person at it; a line from its control socket may be any process on the host (an
+        // agent), whose start the wall won't vouch for: that one runs `agent spawn` itself.
+        if !self.person_input {
+            return Err(
+                "wall.agent.new starts an agent as the person at this wall: from its menus or palette (an agent runs `agent spawn`)"
+                    .into(),
+            );
+        }
         request.check()?;
         let own_host = self.own_host();
         let host = if request.host.is_empty() {
@@ -6681,21 +6729,29 @@ impl WallApi for WallCore {
         if self.model.terminal(&id).is_some() {
             return Err(format!("{} is already on the wall", request.name));
         }
-        let zoom = self.model.camera().zoom();
+        // One start a name: a second would take the first one's landing, and a refusal of
+        // either would cancel it.
+        if self.expected_agents.iter().any(|e| e.id == id) {
+            return Err(format!("{} is already starting", request.name));
+        }
+        // In fullscreen the camera is fullscreen's; where things land is the canvas's.
+        let zoom = self
+            .fullscreen
+            .state()
+            .map_or_else(|| self.model.camera().zoom(), |s| s.camera.zoom);
         let window_top_left = match &request.place {
             crate::new_agent::AgentPlace::At(p) => Some(*p),
             crate::new_agent::AgentPlace::Beside(of) => {
                 let r = self
-                    .window_rect_at_zoom(of, zoom)
+                    .canvas_window_rect(of, zoom)
                     .ok_or_else(|| format!("no terminal '{of}' to start beside"))?;
                 Some(Point::new(r.max_x + crate::layout::FLOW_GAP, r.max_y))
             }
             crate::new_agent::AgentPlace::Anywhere => None,
         };
-        self.expected_agents.retain(|(k, _)| k != &id);
-        self.expected_agents.push((
-            id.clone(),
-            PendingSpawn {
+        self.expected_agents.push(ExpectedAgent {
+            id: id.clone(),
+            pending: PendingSpawn {
                 window_top_left,
                 zoom_when_asked: zoom,
                 split: None,
@@ -6703,7 +6759,9 @@ impl WallApi for WallCore {
                 open_agent_view: false,
                 take_focus: true,
             },
-        ));
+            focused_when_asked: self.model.focused_id().map(str::to_owned),
+            form: None,
+        });
         self.model.push_effect(WallEffect::SpawnAgent {
             request: request.clone(),
         });
@@ -9641,6 +9699,8 @@ impl Wall {
     /// `true` when a person had asked for it; `false` for a fleet attach
     /// ([`Wall::auto_attach_terminal`]) or nothing pending.
     pub fn cancel_pending_spawn_for(&mut self, id: &str) -> bool {
+        // A cleaned-up or failed agent a person started never lands.
+        self.router.context.expected_agents.retain(|e| e.id != id);
         let named = &mut self.router.context.pending_named_spawns;
         let asked = named.iter().any(|(k, p)| k == id && p.take_focus);
         named.retain(|(k, _)| k != id);
@@ -9650,6 +9710,12 @@ impl Wall {
     /// Re-key a named pending attach's placement/agent-view metadata onto `fallback_id` when a
     /// remote attach falls back to a local shell wrapper terminal.
     pub fn rekey_pending_spawn(&mut self, id: &str, fallback_id: &str) {
+        // An agent a person started lands as its fallback does.
+        for e in &mut self.router.context.expected_agents {
+            if e.id == id {
+                fallback_id.clone_into(&mut e.id);
+            }
+        }
         if let Some(pos) = self
             .router
             .context
@@ -10221,7 +10287,22 @@ impl Wall {
         if self.router.context.fleet_data == data {
             return false;
         }
+        let roster_changed = self.router.context.fleet_data.roster != data.roster;
         self.router.context.fleet_data = data;
+        // An open new-agent form follows the rosters: a suggestion the bus took, a model a
+        // host dropped.
+        if roster_changed {
+            let roster = self
+                .router
+                .context
+                .fleet_data
+                .roster
+                .clone()
+                .unwrap_or_default();
+            if let Some(form) = self.router.context.model.menu_agent_form_mut() {
+                form.refresh(&roster);
+            }
+        }
         self.router.context.fleet_data_gen = self.router.context.fleet_data_gen.wrapping_add(1);
         self.router.context.model.notify_changed();
         true
@@ -10389,7 +10470,12 @@ impl Wall {
 
     /// Whether the bus starts agents for this wall: it serves a roster (`wall.agent.new`).
     pub fn starts_agents(&self) -> bool {
-        self.router.context.fleet_data.roster.is_some()
+        self.router
+            .context
+            .fleet_data
+            .roster
+            .as_ref()
+            .is_some_and(|r| !r.is_empty())
     }
 
     /// The open menu's new-agent form as menu rows, when it shows one.
@@ -10398,6 +10484,18 @@ impl Wall {
         let form = ctx.model.menu()?.agent_form.as_ref()?;
         let roster = ctx.fleet_data.roster.as_deref().unwrap_or_default();
         Some(form.menu_items(roster, &ctx.own_host()))
+    }
+
+    /// Forget every agent a person started that hasn't arrived: the bus went down, so no
+    /// start in flight will be answered or its agent announced.
+    pub fn drop_expected_agents(&mut self) {
+        self.router.context.expected_agents.clear();
+    }
+
+    /// Whether an agent a person started is still on its way: the fleet feed stays on to
+    /// announce it, whatever else shows the fleet.
+    pub fn expects_agents(&self) -> bool {
+        !self.router.context.expected_agents.is_empty()
     }
 
     /// The bus refused to start agent `name` on `host` (`""`: this wall's): it lands nowhere,
@@ -10411,7 +10509,13 @@ impl Wall {
             host
         };
         if let Some(id) = crate::new_agent::agent_terminal_id(name, on, &own_host) {
-            let _ = ctx.take_expected_agent(&id);
+            if let Some(pos) = ctx.expected_agents.iter().position(|e| e.id == id) {
+                let expected = ctx.expected_agents.remove(pos);
+                if let Some(mut form) = expected.form {
+                    form.error = Some(error.to_owned());
+                    ctx.refused_agent_form = Some(form);
+                }
+            }
         }
         let now = ctx.now_ms;
         ctx.model.notify(format!("new agent {name}: {error}"), now);

@@ -161,6 +161,9 @@ impl NewAgentRequest {
 
     /// The checks the wall can make before it asks (rmuxai makes the rest and says why).
     pub fn check(&self) -> Result<(), String> {
+        if self.name == "send" {
+            return Err("'send' is reserved: pick another name".into());
+        }
         if !crate::conn::is_valid_remote_agent_name(&self.name) {
             return Err(format!(
                 "'{}' can't name an agent: letters, digits, - and _, starting with a letter or digit",
@@ -170,8 +173,30 @@ impl NewAgentRequest {
         if self.harness.is_empty() {
             return Err("pick a harness (harness=claude, agy, …)".into());
         }
-        if !self.host.is_empty() && !crate::conn::is_valid_bus_host(&self.host) {
+        if !self.host.is_empty()
+            && (!crate::conn::is_valid_bus_host(&self.host)
+                || matches!(self.host.as_str(), "all" | "tasks"))
+        {
             return Err(format!("'{}' isn't a host name", self.host));
+        }
+        if !self.task.is_empty() && !is_task_id(&self.task) {
+            return Err(format!(
+                "a task id reads <host>-t<n> (hub-t12), not '{}'",
+                self.task
+            ));
+        }
+        if self.dir.contains('\0') || self.message.contains('\0') {
+            return Err("a folder or message can't hold a NUL".into());
+        }
+        if !(self.dir.is_empty()
+            || self.dir.starts_with('/')
+            || self.dir == "~"
+            || self.dir.starts_with("~/"))
+        {
+            return Err(format!(
+                "a folder is a whole path (/… or ~/…), not '{}'",
+                self.dir
+            ));
         }
         if self.harness == "shell" && !self.message.is_empty() {
             return Err("a shell takes no first message".into());
@@ -213,10 +238,20 @@ impl NewAgentRequest {
     }
 }
 
+/// Whether `id` reads as rmuxai's task ids do: `<host>-t<n>`, `n` a positive number.
+fn is_task_id(id: &str) -> bool {
+    id.rsplit_once("-t").is_some_and(|(prefix, n)| {
+        !prefix.is_empty()
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && n.parse::<u64>().is_ok_and(|v| v > 0)
+    })
+}
+
 /// The terminal id an agent named `name` on `host` gets on this wall: `gx-<name>` for one on
 /// the wall's own host (`own_host`, or `host` empty), `<host>/agents/agent-<name>` otherwise.
 pub fn agent_terminal_id(name: &str, host: &str, own_host: &str) -> Option<String> {
-    if host.is_empty() || host == own_host {
+    if host.is_empty() || host.eq_ignore_ascii_case(own_host) {
         Some(crate::sidebar::agent_screen_id(name))
     } else {
         crate::conn::remote_agent_terminal_id(host, name)
@@ -303,10 +338,20 @@ impl AgentForm {
     /// A form at `place` with its defaults: the seed's host and folder, the host's first
     /// available harness, its default model and its suggested name.
     pub fn new(place: AgentPlace, seed: &FormSeed, roster: &[RosterHost]) -> Self {
-        let host = seed
+        let wanted = seed
             .terminal_host
             .clone()
             .unwrap_or_else(|| seed.own_host.clone());
+        // A host the rosters don't list (the bus hasn't named this one yet) can start nothing:
+        // the first reachable one can.
+        let host = if roster.iter().any(|h| h.host.eq_ignore_ascii_case(&wanted)) {
+            wanted
+        } else {
+            roster
+                .iter()
+                .find(|h| h.reachable)
+                .map_or(wanted, |h| h.host.clone())
+        };
         let mut form = Self {
             place,
             host,
@@ -320,12 +365,7 @@ impl AgentForm {
             message: String::new(),
             error: None,
         };
-        form.dir = seed
-            .terminal_dir
-            .clone()
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| form.default_dir(seed));
-        form.dir_typed = seed.terminal_dir.as_deref().is_some_and(|d| !d.is_empty());
+        form.dir = form.default_dir(seed);
         form.take_recommendation(roster);
         form
     }
@@ -356,6 +396,13 @@ impl AgentForm {
     }
 
     fn default_dir(&self, seed: &FormSeed) -> String {
+        // The right-clicked terminal's folder is a folder on its own host only.
+        let terminal_host = seed.terminal_host.as_deref().unwrap_or(&seed.own_host);
+        if let Some(dir) = seed.terminal_dir.as_deref().filter(|d| !d.is_empty()) {
+            if self.host.eq_ignore_ascii_case(terminal_host) {
+                return dir.to_owned();
+            }
+        }
         if !seed.configured_dir.is_empty() {
             return seed.configured_dir.clone();
         }
@@ -363,7 +410,9 @@ impl AgentForm {
     }
 
     fn roster_host<'r>(&self, roster: &'r [RosterHost]) -> Option<&'r RosterHost> {
-        roster.iter().find(|h| h.host == self.host)
+        roster
+            .iter()
+            .find(|h| h.host.eq_ignore_ascii_case(&self.host))
     }
 
     fn follow_suggestion(&mut self, roster: &[RosterHost]) {
@@ -383,6 +432,19 @@ impl AgentForm {
         }
     }
 
+    /// Follow a new roster: the suggestion, and a model or harness the host no longer offers.
+    pub fn refresh(&mut self, roster: &[RosterHost]) {
+        let runs_harness = self
+            .roster_host(roster)
+            .is_some_and(|h| h.harnesses.contains(&self.harness));
+        if runs_harness {
+            self.drop_unoffered_model(roster);
+            self.follow_suggestion(roster);
+        } else {
+            self.take_recommendation(roster);
+        }
+    }
+
     /// Set `field` to `value` (`wall.agent.form set`). A harness or host change drops a model
     /// the new pairing doesn't offer, and moves a suggested name and default folder along.
     pub fn set(
@@ -396,7 +458,7 @@ impl AgentForm {
         match field {
             FormField::Name => self.name = value.trim().to_owned(),
             FormField::Host => {
-                if !roster.iter().any(|h| h.host == value) {
+                if !roster.iter().any(|h| h.host.eq_ignore_ascii_case(value)) {
                     return Err(format!("no roster for host '{value}'"));
                 }
                 value.clone_into(&mut self.host);
@@ -453,10 +515,14 @@ impl AgentForm {
     pub fn models<'r>(&self, roster: &'r [RosterHost]) -> Vec<&'r RosterModel> {
         self.roster_host(roster)
             .map(|h| {
+                // One entry a model: an available one where the roster has it at more than
+                // one effort.
                 let mut seen: Vec<&RosterModel> = Vec::new();
                 for m in h.models.iter().filter(|m| m.harness == self.harness) {
-                    if !seen.iter().any(|s| s.model == m.model) {
-                        seen.push(m);
+                    match seen.iter_mut().find(|s| s.model == m.model) {
+                        Some(kept) if !kept.available && m.available => *kept = m,
+                        Some(_) => {}
+                        None => seen.push(m),
                     }
                 }
                 seen
@@ -468,7 +534,7 @@ impl AgentForm {
     pub fn request(&self, own_host: &str) -> Result<NewAgentRequest, String> {
         let req = NewAgentRequest {
             name: self.effective_name().to_owned(),
-            host: if self.host == own_host {
+            host: if self.host.eq_ignore_ascii_case(own_host) {
                 String::new()
             } else {
                 self.host.clone()
@@ -580,26 +646,37 @@ impl AgentForm {
                     )
                 }),
         );
-        items.push(MenuItem::Choice {
-            id: "model".to_owned(),
-            label: "model".to_owned(),
-            detail: None,
-            options: models,
-            edit: None,
-        });
+        // A shell runs no model and takes no first message: no rows for them.
+        let shell = self.harness == "shell";
+        if !shell {
+            items.push(MenuItem::Choice {
+                id: "model".to_owned(),
+                label: "model".to_owned(),
+                detail: None,
+                options: models,
+                edit: None,
+            });
+        }
         let name_hint = if self.suggested.is_empty() {
             "a name"
         } else {
             &self.suggested
         };
         items.push(field(FormField::Name, "name", &self.name, name_hint));
-        items.push(field(FormField::Dir, "folder", &self.dir, "~ (home)"));
+        items.push(field(
+            FormField::Dir,
+            "folder",
+            &self.dir,
+            "~ (home), or /… ~/…",
+        ));
         items.push(field(FormField::Task, "task", &self.task, "none"));
-        items.push(field(FormField::Message, "message", &self.message, "none"));
+        if !shell {
+            items.push(field(FormField::Message, "message", &self.message, "none"));
+        }
         items.push(MenuItem::Sep {
             id: "s-start".to_owned(),
         });
-        let at = if self.host == own_host || self.host.is_empty() {
+        let at = if self.host.is_empty() || self.host.eq_ignore_ascii_case(own_host) {
             String::new()
         } else {
             format!("@{}", self.host)
@@ -764,7 +841,7 @@ mod tests {
             model: "sonnet".into(),
             effort: String::new(),
             dir: "/src/my app".into(),
-            task: "t1".into(),
+            task: "hub-t1".into(),
             message: "read the brief".into(),
             place: AgentPlace::At(Point::new(-12.5, 40.0)),
         };
@@ -793,6 +870,23 @@ mod tests {
         assert!(parse("name harness=claude at=1").is_err());
         assert!(parse("name harness=claude colour=red").is_err());
         assert!(parse("name harness=claude host=bad.host").is_err());
+        // rmuxai's own rules, checked here too, so a form stays open to say why.
+        assert!(parse("send harness=claude")
+            .unwrap_err()
+            .contains("reserved"));
+        assert!(parse("name harness=claude host=all").is_err());
+        assert!(parse("name harness=claude task=t1")
+            .unwrap_err()
+            .contains("<host>-t<n>"));
+        assert!(parse("name harness=claude task=hub-t0").is_err());
+        assert!(parse("name harness=claude task=my-host-t42").is_ok());
+        assert!(parse("name harness=claude dir=src/app")
+            .unwrap_err()
+            .contains("whole path"));
+        assert!(parse("name harness=claude dir=~/src").is_ok());
+        assert!(parse("name harness=shell -- hello")
+            .unwrap_err()
+            .contains("no first message"));
     }
 
     #[test]
@@ -832,6 +926,51 @@ mod tests {
     }
 
     #[test]
+    fn a_terminals_folder_belongs_to_its_host_and_a_shell_asks_for_no_model() {
+        let r = roster();
+        let mut s = seed();
+        s.terminal_dir = Some("/repo".into());
+        let mut f = AgentForm::new(AgentPlace::Beside("t1".into()), &s, &r);
+        assert_eq!(f.dir, "/repo");
+        f.set(FormField::Host, "laptop", &s, &r).unwrap();
+        assert_eq!(
+            f.dir, "/src/app",
+            "the hub terminal's folder isn't laptop's"
+        );
+        f.set(FormField::Host, "HUB", &s, &r).unwrap();
+        assert_eq!(f.dir, "/repo", "back on its host (named in any case)");
+
+        f.set(FormField::Harness, "shell", &s, &r).unwrap();
+        let items = f.menu_items(&r, "hub");
+        assert!(!items
+            .iter()
+            .any(|i| i.id() == "model" || i.id() == "message"));
+    }
+
+    #[test]
+    fn a_model_the_roster_lists_twice_is_offered_when_either_entry_is_available() {
+        let mut r = roster();
+        r[0].models.insert(
+            0,
+            RosterModel {
+                harness: "claude".into(),
+                model: "sonnet".into(),
+                effort: "high".into(),
+                available: false,
+                unavailable: "over its limit".into(),
+            },
+        );
+        let f = AgentForm::new(AgentPlace::Anywhere, &seed(), &r);
+        let sonnet: Vec<_> = f
+            .models(&r)
+            .into_iter()
+            .filter(|m| m.model == "sonnet")
+            .collect();
+        assert_eq!(sonnet.len(), 1);
+        assert!(sonnet[0].available);
+    }
+
+    #[test]
     fn an_agent_lands_under_the_id_its_host_gives_its_terminal() {
         assert_eq!(
             agent_terminal_id("rev", "", "hub").as_deref(),
@@ -840,6 +979,11 @@ mod tests {
         assert_eq!(
             agent_terminal_id("rev", "hub", "hub").as_deref(),
             Some("gx-rev")
+        );
+        assert_eq!(
+            agent_terminal_id("rev", "HUB", "hub").as_deref(),
+            Some("gx-rev"),
+            "host names compare as rmuxai compares them"
         );
         assert_eq!(
             agent_terminal_id("rev", "laptop", "hub").as_deref(),

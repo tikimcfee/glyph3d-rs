@@ -92,7 +92,11 @@ fn an_open_menu_reads_the_rosters_and_a_start_asks_the_bus_to_spawn() {
 fn a_refused_spawn_reaches_the_wall_and_an_older_bus_is_never_asked_for_rosters() {
     let mut rig = roster_rig(true);
     rig.bus.set_reply("spawn", Err("rev already exists".into()));
-    assert!(!rig.wall.run("wall.agent.new rev harness=claude").is_err());
+    assert!(!rig
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude")
+        .is_err());
     // The wall's effect goes to the agents host, as the app routes it.
     for effect in rig.wall.drain_effects() {
         if let wall_core::model::WallEffect::SpawnAgent { request } = effect {
@@ -126,4 +130,86 @@ fn a_refused_spawn_reaches_the_wall_and_an_older_bus_is_never_asked_for_rosters(
             .as_array()
             .is_some_and(|a| a.iter().any(|s| s == "roster"))
     }));
+}
+
+/// The worker's demand for the fleet feed, as the window last set it.
+fn wants_fleet(rig: &mut Rig) -> bool {
+    rig.pump();
+    rig.agents.control.0.lock().unwrap().want_fleet
+}
+
+#[test]
+fn the_feed_stays_on_for_a_started_agent_after_the_menu_closes_and_its_start_reads_as_words() {
+    let mut rig = roster_rig(true);
+    rig.bus.set_reply(
+        "spawn",
+        Ok(serde_json::json!({ "name": "rev", "host": "hub", "status": "idle" })),
+    );
+    let _ = rig
+        .wall
+        .context_menu(30.0, 30.0, wall_core::input::Mods::default());
+    rig.pump_until("the rosters", |r| r.wall.starts_agents());
+    assert!(wants_fleet(&mut rig), "the open menu wants it");
+    assert!(!rig.wall.run("wall.menu close").is_err());
+    assert!(
+        !wants_fleet(&mut rig),
+        "nothing on this wall shows the fleet now"
+    );
+
+    // A person starts an agent: until it arrives, the feed stays on to announce it.
+    let started = rig
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude");
+    assert!(!started.is_err(), "{}", started.text);
+    assert!(wants_fleet(&mut rig), "an expected agent wants the feed");
+    assert!(
+        rig.wall.expects_agents(),
+        "a feed starting again doesn't drop it"
+    );
+    for effect in rig.wall.drain_effects() {
+        if let wall_core::model::WallEffect::SpawnAgent { request } = effect {
+            rig.agents.spawn_agent(&mut rig.wall, request);
+        }
+    }
+    rig.pump_until("the start, in words", |r| {
+        r.wall
+            .notice()
+            .is_some_and(|n| n.contains("new agent rev: started on hub (idle)"))
+    });
+
+    // It arrives: nothing waits any more, and the feed may go.
+    rig.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-rev", 100, 30));
+    assert!(!rig.wall.expects_agents());
+}
+
+#[test]
+fn a_shells_folder_comes_with_new_agent_in_this_folder() {
+    let mut rig = roster_rig(true);
+    let _ = rig
+        .wall
+        .context_menu(30.0, 30.0, wall_core::input::Mods::default());
+    rig.pump_until("the rosters", |r| r.wall.starts_agents());
+    assert!(!rig.wall.run("wall.menu close").is_err());
+    rig.wall
+        .terminal_appeared(TerminalAppeared::new("t1", 100, 30));
+    rig.agents.set_live_terminal_meta(
+        "t1",
+        crate::LiveTerminalMeta {
+            pwd: "/src/shell-here".into(),
+            ..crate::LiveTerminalMeta::default()
+        },
+    );
+    assert!(!rig.wall.run("wall.menu terminal t1").is_err());
+    let opened = rig
+        .agents
+        .run_verb(&mut rig.wall, "wall.agent.form open beside t1");
+    assert!(!opened.is_err(), "{}", opened.text);
+    let form = rig
+        .wall
+        .menu()
+        .and_then(|m| m.agent_form.clone())
+        .expect("form");
+    assert_eq!(form.dir, "/src/shell-here", "the shell's working directory");
 }

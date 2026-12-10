@@ -2603,18 +2603,47 @@ mod tests {
             ("x", "claude-1")
         );
 
-        // Enter starts it: the bus is asked, and the menu closes.
-        let enter = vec![egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: Some(egui::Key::Enter),
+        // The last keystroke and Enter in one frame: the keystroke reaches the form first,
+        // then Enter starts it (as the person at the wall, as the app runs panel verbs).
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
             pressed: true,
             repeat: false,
             modifiers: egui::Modifiers::NONE,
-        }];
-        let (started, _) = run_pass_at(&ctx, 1.35, enter, &mut panels, &mut wall);
-        assert!(
-            started.iter().any(|v| v == "wall.agent.form start"),
-            "{started:?}"
+        };
+        let raw = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut person_pass = |time: f64, events: Vec<egui::Event>, wall: &mut Wall| {
+            let described = wall.frame();
+            let mut verbs = Vec::new();
+            let _ = crate::ui::headless_pass(&ctx, raw(time, events), |ui| {
+                verbs = panels.show(ui.ctx(), wall, &described);
+            });
+            for v in &verbs {
+                let _ = wall.as_person().run(v.as_str());
+            }
+            verbs
+        };
+        let started = person_pass(
+            1.35,
+            vec![egui::Event::Text("y".to_owned()), key(egui::Key::Enter)],
+            &mut wall,
+        );
+        assert_eq!(
+            started,
+            vec![
+                "wall.agent.form set name xy".to_owned(),
+                "wall.agent.form start".to_owned()
+            ],
+            "the keystroke, then the start"
         );
         assert!(wall.menu().is_none());
         let asked: Vec<_> = wall
@@ -2628,7 +2657,22 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(
             (asked[0].name.as_str(), asked[0].harness.as_str()),
-            ("x", "claude")
+            ("xy", "claude")
         );
+
+        // Escape in a focused field closes the menu (egui's focus pass takes it first).
+        assert!(!wall.run("wall.menu canvas 300 300").is_err());
+        let opened = wall.as_person().run("wall.agent.form open 0 0");
+        assert!(
+            !opened.is_err(),
+            "{} (menu {:?})",
+            opened.text,
+            wall.menu().map(|m| &m.target)
+        );
+        let _ = person_pass(2.0, Vec::new(), &mut wall);
+        let _ = person_pass(2.05, Vec::new(), &mut wall);
+        let closed = person_pass(2.1, vec![key(egui::Key::Escape)], &mut wall);
+        assert_eq!(closed, vec!["wall.menu close".to_owned()]);
+        assert!(wall.menu().is_none());
     }
 }

@@ -909,6 +909,8 @@ impl WorkerState {
 
     fn bus_down(&mut self, reason: String) {
         let was_up = self.hello.take().is_some();
+        // The rosters were that bus's: a bus that comes back may not serve them (an older one).
+        self.loaded_slices.remove(&Slice::Roster);
         if !self.active_want_fleet {
             return;
         }
