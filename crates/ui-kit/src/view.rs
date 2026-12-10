@@ -46,6 +46,8 @@ pub enum Tone {
 /// The icons the shell uses. Each backend draws them its own way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Icon {
+    /// What is on the wall.
+    Wall,
     Agents,
     Terminals,
     Tasks,
@@ -303,6 +305,10 @@ pub struct ActivityItem {
 pub struct ActivityBar {
     pub top: Vec<ActivityItem>,
     pub bottom: Vec<ActivityItem>,
+    /// Each view's name beside its icon (`false`: icons only).
+    pub wide: bool,
+    /// What widens or narrows it; `None`: it doesn't.
+    pub toggle: Option<Intent>,
 }
 
 /// One entry of a click menu.

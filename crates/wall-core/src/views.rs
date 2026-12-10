@@ -23,23 +23,26 @@ use crate::sidebar::{bus_hosts, resolve_agent_on_wall, AgentStatus, BusAgent, Bu
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellView {
+    /// What is on the wall, by group: an agent's terminal as its agent, a shell as a shell.
+    #[serde(alias = "terminals")]
+    Wall,
+    /// The fleet's agents that are not on the wall, to attach.
     Agents,
-    Terminals,
 }
 
 impl ShellView {
     pub fn parse(word: &str) -> Option<Self> {
         match word {
+            "wall" | "terminals" => Some(Self::Wall),
             "agents" => Some(Self::Agents),
-            "terminals" => Some(Self::Terminals),
             _ => None,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Wall => "wall",
             Self::Agents => "agents",
-            Self::Terminals => "terminals",
         }
     }
 }
@@ -68,6 +71,8 @@ pub struct ShellState {
     pub filter: String,
     /// The agent whose clean-up waits on a person's yes (a dialog).
     pub confirm_cleanup: Option<String>,
+    /// The activity bar shows each view's name beside its icon.
+    pub rail_wide: bool,
 }
 
 /// A change to what the shell shows (the `wall.view*` verbs).
@@ -89,6 +94,9 @@ pub enum ShellCmd {
     ConfirmCleanup(String),
     /// Close the dialog.
     Dismiss,
+    /// Widen the activity bar to icons and names (`Some(true)`), narrow it to icons
+    /// (`Some(false)`), or toggle it.
+    Rail(Option<bool>),
 }
 
 impl ShellState {
@@ -113,8 +121,10 @@ impl ShellState {
                     self.apply(ShellCmd::Open(view));
                 }
             }
+            // The detail page opens in the view it was asked from (the Wall's agents and the
+            // Agents' alike), in the Wall's when no view is open.
             ShellCmd::Agent(target) => {
-                self.view = Some(ShellView::Agents);
+                self.view = Some(self.view.unwrap_or(ShellView::Wall));
                 self.agent = Some(target);
             }
             ShellCmd::Back => self.agent = None,
@@ -127,6 +137,7 @@ impl ShellState {
             ShellCmd::Filter(text) => self.filter = text,
             ShellCmd::ConfirmCleanup(target) => self.confirm_cleanup = Some(target),
             ShellCmd::Dismiss => self.confirm_cleanup = None,
+            ShellCmd::Rail(wide) => self.rail_wide = wide.unwrap_or(!self.rail_wide),
         }
     }
 }
@@ -322,10 +333,19 @@ fn section(state: &ShellState, id: &str, title: &str, rows: Vec<Row>) -> Section
     }
 }
 
-/// The Agents view: the "needs you" section first (when sorted so), then one section a host.
+/// The Agents view: the fleet's agents that no terminal on the wall shows, to attach. The
+/// "needs you" section first (when sorted so), then one section a host.
 pub fn agents_list(input: &ShellInput<'_>) -> ListView {
     let state = input.state;
-    let hosts = agents_on_wall(input.bus, input.terminals);
+    let hosts: Vec<HostAgents> = agents_on_wall(input.bus, input.terminals)
+        .into_iter()
+        .map(|(host, agents)| {
+            (
+                host,
+                agents.into_iter().filter(|(_, on)| on.is_none()).collect(),
+            )
+        })
+        .collect();
     let mut sections = Vec::new();
     if state.sort == AgentSort::Attention {
         let rows: Vec<Row> = hosts
@@ -361,6 +381,8 @@ pub fn agents_list(input: &ShellInput<'_>) -> ListView {
         } else {
             input.bus.reason.clone()
         })
+    } else if state.filter.trim().is_empty() {
+        Some("Every agent is on the wall".to_owned())
     } else {
         Some("No agents match".to_owned())
     };
@@ -372,25 +394,29 @@ pub fn agents_list(input: &ShellInput<'_>) -> ListView {
                 placeholder: "Filter agents".to_owned(),
                 intent: verb(["wall.view.filter"]),
             }),
-            segments: vec![
-                Choice {
-                    id: "attention".to_owned(),
-                    label: "Needs you first".to_owned(),
-                    on: state.sort == AgentSort::Attention,
-                    intent: verb(["wall.view.sort", "attention"]),
-                },
-                Choice {
-                    id: "order".to_owned(),
-                    label: "In order".to_owned(),
-                    on: state.sort == AgentSort::Order,
-                    intent: verb(["wall.view.sort", "order"]),
-                },
-            ],
+            segments: sort_choices(state),
             actions: Vec::new(),
         },
         sections,
         empty,
     }
+}
+
+fn sort_choices(state: &ShellState) -> Vec<Choice> {
+    vec![
+        Choice {
+            id: "attention".to_owned(),
+            label: "Needs you first".to_owned(),
+            on: state.sort == AgentSort::Attention,
+            intent: verb(["wall.view.sort", "attention"]),
+        },
+        Choice {
+            id: "order".to_owned(),
+            label: "In order".to_owned(),
+            on: state.sort == AgentSort::Order,
+            intent: verb(["wall.view.sort", "order"]),
+        },
+    ]
 }
 
 /// An agent's detail page, or `None` when the bus no longer lists it.
@@ -520,68 +546,95 @@ pub fn agent_detail(input: &ShellInput<'_>, target: &str) -> Option<Detail> {
     })
 }
 
-/// The Terminals view: one section a group, then the terminals in none.
-pub fn terminals_list(input: &ShellInput<'_>) -> ListView {
+/// The Wall view: what is on the wall, one section a group (then what's in none). A terminal
+/// that shows an agent is the agent's row (its state, what it's doing, approve and deny); a
+/// shell is a shell. Sorted by attention, what needs a person comes first in its own section.
+pub fn wall_list(input: &ShellInput<'_>) -> ListView {
     let state = input.state;
     let f = state.filter.trim().to_lowercase();
+    let agent_of: HashMap<String, BusAgent> = agents_on_wall(input.bus, input.terminals)
+        .into_iter()
+        .flat_map(|(_, agents)| agents)
+        .filter_map(|(a, on)| on.map(|id| (id, a)))
+        .collect();
+    let mut needs = Vec::new();
     let mut by_group: Vec<(String, Vec<Row>)> = Vec::new();
     for t in input.terminals {
-        if !f.is_empty() && !t.name.to_lowercase().contains(&f) && !t.id.to_lowercase().contains(&f)
-        {
+        let agent = agent_of.get(&t.id);
+        let shown = f.is_empty()
+            || t.name.to_lowercase().contains(&f)
+            || t.id.to_lowercase().contains(&f)
+            || agent.is_some_and(|a| matches_filter(a, &f));
+        if !shown {
+            continue;
+        }
+        let mut row = match agent {
+            Some(a) => agent_row(a, Some(&t.id)),
+            None => Row {
+                id: t.id.clone(),
+                icon: Some(Icon::Terminals),
+                title: t.name.clone(),
+                subtitle: t.attached.clone(),
+                actions: vec![if t.hidden {
+                    Action::new("show", "Show", verb(["wall.show", &t.id])).icon(Icon::Reveal)
+                } else {
+                    Action::new("hide", "Hide", verb(["wall.hide", &t.id])).icon(Icon::Close)
+                }],
+                open: Some(verb(["wall.reveal", &t.id])),
+                ..Row::default()
+            },
+        };
+        row.selected = input.focused == Some(t.id.as_str());
+        if t.hidden {
+            row.meta = Some("hidden".to_owned());
+        }
+        if state.sort == AgentSort::Attention && agent.is_some_and(|a| needs_you(a.status)) {
+            needs.push(row);
             continue;
         }
         let key = t.group.clone().unwrap_or_default();
-        let row = Row {
-            id: t.id.clone(),
-            icon: Some(Icon::Terminals),
-            title: t.name.clone(),
-            subtitle: t
-                .attached
-                .clone()
-                .or_else(|| t.hidden.then(|| "hidden".to_owned())),
-            selected: input.focused == Some(t.id.as_str()),
-            actions: vec![if t.hidden {
-                Action::new("show", "Show", verb(["wall.show", &t.id])).icon(Icon::Reveal)
-            } else {
-                Action::new("hide", "Hide", verb(["wall.hide", &t.id])).icon(Icon::Close)
-            }],
-            open: Some(verb(["wall.reveal", &t.id])),
-            ..Row::default()
-        };
         match by_group.iter_mut().find(|(k, _)| *k == key) {
             Some((_, rows)) => rows.push(row),
             None => by_group.push((key, vec![row])),
         }
     }
     by_group.sort_by_key(|(k, _)| k.is_empty());
-    let sections = by_group
-        .into_iter()
-        .map(|(key, rows)| {
-            let title = if key.is_empty() {
-                "No group".to_owned()
-            } else {
-                input
-                    .groups
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| key.clone())
-            };
-            section(state, &format!("group:{key}"), &title, rows)
-        })
-        .collect();
+    let mut sections = Vec::new();
+    if !needs.is_empty() {
+        sections.push(section(state, "needs-you", "Needs you", needs));
+    }
+    sections.extend(by_group.into_iter().map(|(key, rows)| {
+        let title = if key.is_empty() {
+            "No group".to_owned()
+        } else {
+            input
+                .groups
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| key.clone())
+        };
+        section(state, &format!("group:{key}"), &title, rows)
+    }));
     ListView {
         toolbar: Toolbar {
             search: Some(SearchField {
-                id: "terminals-filter".to_owned(),
+                id: "wall-filter".to_owned(),
                 value: state.filter.clone(),
-                placeholder: "Filter terminals".to_owned(),
+                placeholder: "Filter the wall".to_owned(),
                 intent: verb(["wall.view.filter"]),
             }),
-            segments: Vec::new(),
+            segments: sort_choices(state),
             actions: vec![Action::new("new", "New terminal", verb(["wall.spawn"])).icon(Icon::Add)],
         },
         sections,
-        empty: Some("No terminals".to_owned()),
+        empty: Some(
+            if f.is_empty() {
+                "Nothing on the wall yet"
+            } else {
+                "Nothing matches"
+            }
+            .to_owned(),
+        ),
     }
 }
 
@@ -591,6 +644,28 @@ fn needs_you_count(bus: &BusSnapshot) -> usize {
         .flat_map(|h| h.agents.iter())
         .filter(|a| needs_you(a.status))
         .count()
+}
+
+/// The agents that need a person, on the wall and off it; and how many are off it.
+fn wall_and_fleet_counts(input: &ShellInput<'_>) -> (usize, usize, usize) {
+    let mut on_needs = 0;
+    let mut off_needs = 0;
+    let mut off = 0;
+    for (a, on) in agents_on_wall(input.bus, input.terminals)
+        .into_iter()
+        .flat_map(|(_, agents)| agents)
+    {
+        match (on.is_some(), needs_you(a.status)) {
+            (true, true) => on_needs += 1,
+            (false, true) => {
+                off_needs += 1;
+                off += 1;
+            }
+            (false, false) => off += 1,
+            (true, false) => {}
+        }
+    }
+    (on_needs, off_needs, off)
 }
 
 fn activity_bar(input: &ShellInput<'_>) -> ActivityBar {
@@ -619,15 +694,24 @@ fn activity_bar(input: &ShellInput<'_>) -> ActivityBar {
             verb(["wall.fleet.open", tab.as_str()])
         },
     };
+    let (on_needs, off_needs, off) = wall_and_fleet_counts(input);
+    // Off the wall: how many there are, amber when one of them needs a person.
+    let agents_badge = if off_needs > 0 {
+        count_badge(Some(off_needs), Tone::Warn)
+    } else {
+        count_badge(Some(off), Tone::Neutral)
+    };
     ActivityBar {
+        wide: state.rail_wide,
+        toggle: Some(verb(["wall.view.rail", "toggle"])),
         top: vec![
             view_item(
-                ShellView::Agents,
-                Icon::Agents,
-                "Agents",
-                count_badge(Some(needs_you_count(input.bus)), Tone::Warn),
+                ShellView::Wall,
+                Icon::Wall,
+                "Wall",
+                count_badge(Some(on_needs), Tone::Warn),
             ),
-            view_item(ShellView::Terminals, Icon::Terminals, "Terminals", None),
+            view_item(ShellView::Agents, Icon::Agents, "Agents", agents_badge),
             fleet_item(
                 FleetTab::Tasks,
                 Icon::Tasks,
@@ -740,6 +824,7 @@ fn status_bar(input: &ShellInput<'_>) -> StatusBar {
         ..StatusItem::default()
     });
     let mut right = Vec::new();
+    // Most that need a person are on the wall: the Wall view, what needs you first.
     let waiting = needs_you_count(input.bus);
     if waiting > 0 {
         right.push(StatusItem {
@@ -747,7 +832,7 @@ fn status_bar(input: &ShellInput<'_>) -> StatusBar {
             icon: Some(Icon::Bell),
             dot: Some(Tone::Warn),
             text: format!("{waiting} needs you"),
-            intent: Some(verb(["wall.view", "open", "agents"])),
+            intent: Some(verb(["wall.view", "open", "wall"])),
             ..StatusItem::default()
         });
     }
@@ -775,16 +860,15 @@ pub fn shell(input: &ShellInput<'_>) -> Shell {
     let state = input.state;
     let close = Action::new("close", "Close", verb(["wall.view", "close"])).icon(Icon::Close);
     let panel = state.view.map(|view| {
-        let detail = match view {
-            ShellView::Agents => state.agent.as_deref().and_then(|t| agent_detail(input, t)),
-            ShellView::Terminals => None,
+        let detail = state.agent.as_deref().and_then(|t| agent_detail(input, t));
+        let title = match view {
+            ShellView::Wall => "Wall",
+            ShellView::Agents => "Agents",
         };
-        let (title, body, wide) = match (view, detail) {
-            (ShellView::Agents, Some(d)) => ("Agents", PanelBody::Detail(d), true),
-            (ShellView::Agents, None) => ("Agents", PanelBody::List(agents_list(input)), false),
-            (ShellView::Terminals, _) => {
-                ("Terminals", PanelBody::List(terminals_list(input)), false)
-            }
+        let (body, wide) = match (view, detail) {
+            (_, Some(d)) => (PanelBody::Detail(d), true),
+            (ShellView::Wall, None) => (PanelBody::List(wall_list(input)), false),
+            (ShellView::Agents, None) => (PanelBody::List(agents_list(input)), false),
         };
         Panel {
             id: view.as_str().to_owned(),
@@ -973,14 +1057,115 @@ mod tests {
         let shell = shell(&input(&state, &bus, &terminals, &groups));
         let panel = shell.panel.unwrap();
         assert!(panel.wide && matches!(panel.body, PanelBody::Detail(_)));
+        // ui waits and is off the wall: the Agents view's badge says so, amber.
+        let agents = &shell.activity.top[1];
+        assert_eq!(agents.id, "agents");
         assert_eq!(
-            shell.activity.top[0]
-                .badge
-                .as_ref()
-                .map(|b| b.text.as_str()),
-            Some("1")
+            agents.badge.as_ref().map(|b| (b.text.as_str(), b.tone)),
+            Some(("1", Tone::Warn))
+        );
+        assert!(
+            shell.activity.top[0].badge.is_none(),
+            "nothing on the wall needs you"
         );
         assert!(shell.status.right.iter().any(|i| i.text == "1 needs you"));
+    }
+
+    #[test]
+    fn the_wall_lists_its_terminals_by_group_with_agents_as_agents_and_agents_lists_the_rest() {
+        let bus = bus();
+        let groups = HashMap::from([("g-1".to_owned(), "leads".to_owned())]);
+        let terminals = [
+            ShellTerminal {
+                id: "gx-lead".into(),
+                name: "lead".into(),
+                group: Some("g-1".into()),
+                ..ShellTerminal::default()
+            },
+            ShellTerminal {
+                id: "gx-ui".into(),
+                name: "ui".into(),
+                group: Some("g-1".into()),
+                ..ShellTerminal::default()
+            },
+            ShellTerminal {
+                id: "t1".into(),
+                name: "zsh".into(),
+                ..ShellTerminal::default()
+            },
+        ];
+        let mut state = ShellState::default();
+        let wall = wall_list(&input(&state, &bus, &terminals, &groups));
+        assert_eq!(
+            titles(&wall),
+            [
+                ("Needs you".to_owned(), vec!["ui".to_owned()]),
+                ("leads".to_owned(), vec!["lead".to_owned()]),
+                ("No group".to_owned(), vec!["zsh".to_owned()]),
+            ]
+        );
+        let lead = &wall.sections[1].rows[0];
+        assert_eq!(
+            lead.dot,
+            Some(Tone::Info),
+            "an agent's terminal is its agent's row"
+        );
+        assert_eq!(
+            lead.open,
+            Some(Intent::verb(["wall.view.agent", "lead@hub"]))
+        );
+        let zsh = &wall.sections[2].rows[0];
+        assert_eq!(
+            (zsh.dot, zsh.icon),
+            (None, Some(Icon::Terminals)),
+            "a shell is a shell"
+        );
+        assert_eq!(zsh.open, Some(Intent::verb(["wall.reveal", "t1"])));
+
+        state.sort = AgentSort::Order;
+        let wall = wall_list(&input(&state, &bus, &terminals, &groups));
+        assert_eq!(
+            wall.sections[0].title, "leads",
+            "in order: ui stays in its group"
+        );
+
+        // The Agents view: only the fleet's agents no terminal shows.
+        let agents = agents_list(&input(&state, &bus, &terminals, &groups));
+        let listed: Vec<String> = agents
+            .sections
+            .iter()
+            .flat_map(|s| s.rows.iter().map(|r| r.title.clone()))
+            .collect();
+        assert_eq!(listed, ["dream", "m2"]);
+        assert_eq!(
+            agents.sections[0].rows[0].actions.last().unwrap().id,
+            "attach"
+        );
+    }
+
+    #[test]
+    fn the_rail_widens_and_narrows_and_a_detail_opens_in_the_view_it_was_asked_from() {
+        let mut state = ShellState::default();
+        assert!(!state.rail_wide);
+        state.apply(ShellCmd::Rail(None));
+        assert!(state.rail_wide);
+        state.apply(ShellCmd::Rail(Some(false)));
+        assert!(!state.rail_wide);
+
+        state.apply(ShellCmd::Agent("lead@hub".into()));
+        assert_eq!(
+            state.view,
+            Some(ShellView::Wall),
+            "no view open: the Wall's"
+        );
+        state.apply(ShellCmd::Open(ShellView::Agents));
+        state.apply(ShellCmd::Agent("m2@laptop".into()));
+        assert_eq!(state.view, Some(ShellView::Agents));
+        assert_eq!(
+            ShellView::parse("terminals"),
+            Some(ShellView::Wall),
+            "the old name still works"
+        );
     }
 
     #[test]

@@ -363,8 +363,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart
     included), `views` (the shell as `ui-kit` views while `uiShell` is on:
-    the activity bar, the Agents and Terminals lists with the "needs you"
-    sort, an agent's detail page, the status bar, a clean-up's confirm
+    the activity bar (icons, or icons and names: `wall.view.rail`), the
+    Wall list (the wall by group, an agent's terminal as its agent's row)
+    and the Agents list (the fleet's agents not on the wall), the "needs
+    you" sort, an agent's detail page, the status bar, a clean-up's confirm
     dialog; `wall.view*`, 2026-12-09), `graph` (who is related to whom: spawn edges from the fleet,
     message edges from the fleet feed's message lines, every host's, links
     drawn with `wall.graph.link`;

@@ -63,6 +63,7 @@ fn icon_font(size: f32) -> egui::FontId {
 /// The codicon (VS Code's icon font, in the bundled Meslo Nerd Font) an icon is drawn as.
 const fn glyph(icon: Icon) -> char {
     match icon {
+        Icon::Wall => '\u{eacd}',
         Icon::Agents => '\u{eb08}',
         Icon::Terminals => '\u{ea85}',
         Icon::Tasks => '\u{eb67}',
@@ -92,6 +93,7 @@ const fn glyph(icon: Icon) -> char {
 
 const CHEVRON_DOWN: char = '\u{eab4}';
 const CHEVRON_RIGHT: char = '\u{eab6}';
+const CHEVRON_LEFT: char = '\u{eab5}';
 
 fn emit(out: &mut Vec<String>, intent: &Intent) {
     if !intent.0.is_empty() {
@@ -109,7 +111,7 @@ pub fn show(
 ) {
     let screen = ctx.content_rect();
     let status_h = theme.size.status_bar;
-    let bar_w = theme.size.activity_bar;
+    let bar_w = rail_width(theme, &shell.activity);
     let body = egui::Rect::from_min_max(
         screen.min,
         egui::pos2(screen.max.x, screen.max.y - status_h),
@@ -125,6 +127,15 @@ pub fn show(
     }
 }
 
+/// The activity bar's width: icons only, or icons and names.
+fn rail_width(theme: &Theme, bar: &ActivityBar) -> f32 {
+    if bar.wide {
+        theme.size.activity_bar_wide
+    } else {
+        theme.size.activity_bar
+    }
+}
+
 fn activity_bar(
     ctx: &egui::Context,
     theme: &Theme,
@@ -132,7 +143,7 @@ fn activity_bar(
     body: egui::Rect,
     out: &mut Vec<String>,
 ) {
-    let w = theme.size.activity_bar;
+    let w = rail_width(theme, bar);
     let rect = egui::Rect::from_min_size(body.min, egui::vec2(w, body.height()));
     egui::Area::new(egui::Id::new("kit_activity_bar"))
         .order(layer::CHROME)
@@ -143,43 +154,105 @@ fn activity_bar(
                 [rect.right_top(), rect.right_bottom()],
                 egui::Stroke::new(1.0, c(theme.border.subtle)),
             );
-            let item_h = w;
+            let item_h = theme.size.activity_bar;
             let mut y = rect.min.y + theme.space.xs;
             for item in &bar.top {
                 let r = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, item_h));
-                activity_item(ui, theme, item, r, out);
+                activity_item(ui, theme, item, r, bar.wide, out);
                 y += item_h;
             }
-            let mut y = rect.max.y - theme.space.xs - item_h * bar.bottom.len() as f32;
+            let toggle_h = if bar.toggle.is_some() {
+                item_h * 0.75
+            } else {
+                0.0
+            };
+            let mut y = rect.max.y - theme.space.xs - toggle_h - item_h * bar.bottom.len() as f32;
             for item in &bar.bottom {
                 let r = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, item_h));
-                activity_item(ui, theme, item, r, out);
+                activity_item(ui, theme, item, r, bar.wide, out);
                 y += item_h;
+            }
+            if let Some(toggle) = &bar.toggle {
+                let r =
+                    egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, toggle_h));
+                let tip = if bar.wide { "Icons only" } else { "Show names" };
+                let resp = ui
+                    .interact(
+                        r,
+                        egui::Id::new("kit_activity_toggle"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text(tip);
+                if resp.hovered() {
+                    ui.painter().rect_filled(
+                        r.shrink(4.0),
+                        theme.radius.sm,
+                        c(theme.surface.raised),
+                    );
+                }
+                let chev = if bar.wide {
+                    CHEVRON_LEFT
+                } else {
+                    CHEVRON_RIGHT
+                };
+                let ink = if resp.hovered() {
+                    theme.text.primary
+                } else {
+                    theme.text.muted
+                };
+                let at = if bar.wide {
+                    egui::pos2(r.max.x - item_h / 2.0, r.center().y)
+                } else {
+                    r.center()
+                };
+                ui.painter().text(
+                    at,
+                    egui::Align2::CENTER_CENTER,
+                    chev,
+                    icon_font(12.0),
+                    c(ink),
+                );
+                if resp.clicked() {
+                    emit(out, toggle);
+                }
             }
             ui.allocate_rect(rect, egui::Sense::hover());
         });
 }
 
+/// One view on the rail: its icon in a square at the left; when the rail is wide, its name
+/// beside it and its badge at the right end (narrow, the badge sits on the icon's corner).
 fn activity_item(
     ui: &mut egui::Ui,
     theme: &Theme,
     item: &ActivityItem,
     rect: egui::Rect,
+    wide: bool,
     out: &mut Vec<String>,
 ) {
-    let resp = ui
-        .interact(
-            rect,
-            egui::Id::new(("kit_activity", &item.id)),
-            egui::Sense::click(),
-        )
-        .on_hover_text(&item.label);
+    let mut resp = ui.interact(
+        rect,
+        egui::Id::new(("kit_activity", &item.id)),
+        egui::Sense::click(),
+    );
+    if !wide {
+        resp = resp.on_hover_text(&item.label);
+    }
     let p = ui.painter();
-    let ink = if item.active || resp.hovered() {
+    let hovered = resp.hovered();
+    let ink = if item.active || hovered {
         theme.text.primary
     } else {
         theme.text.muted
     };
+    if wide && (item.active || hovered) {
+        let fill = if item.active {
+            theme.surface.selected
+        } else {
+            theme.surface.raised
+        };
+        p.rect_filled(rect.shrink2(egui::vec2(4.0, 3.0)), theme.radius.md, c(fill));
+    }
     if item.active {
         p.rect_filled(
             egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
@@ -187,15 +260,25 @@ fn activity_item(
             c(theme.accent),
         );
     }
+    let square = theme.size.activity_bar;
+    let icon_at = egui::pos2(rect.min.x + square / 2.0, rect.center().y);
     p.text(
-        rect.center(),
+        icon_at,
         egui::Align2::CENTER_CENTER,
         glyph(item.icon),
         icon_font(20.0),
         c(ink),
     );
+    if wide {
+        p.text(
+            egui::pos2(rect.min.x + square - 2.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &item.label,
+            sans(theme.font.body),
+            c(ink),
+        );
+    }
     if let Some(badge) = &item.badge {
-        let center = rect.center() + egui::vec2(8.0, 8.0);
         let fill = if badge.tone == Tone::Neutral {
             theme.border.strong
         } else {
@@ -203,6 +286,11 @@ fn activity_item(
         };
         let galley = p.layout_no_wrap(badge.text.clone(), medium(9.5), c(theme.text.on_accent));
         let w = (galley.size().x + 8.0).max(15.0);
+        let center = if wide {
+            egui::pos2(rect.max.x - theme.space.md - w / 2.0, rect.center().y)
+        } else {
+            icon_at + egui::vec2(8.0, 8.0)
+        };
         let pill = egui::Rect::from_center_size(center, egui::vec2(w, 15.0));
         p.rect_filled(pill, 7.5, c(fill));
         p.galley(

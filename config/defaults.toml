@@ -506,6 +506,7 @@ mono = 12.5                        # paths, ids, code (Cousine)
 row = 28.0
 row_two_line = 42.0
 activity_bar = 44.0
+activity_bar_wide = 164.0
 status_bar = 24.0
 panel = 300.0
 detail = 440.0

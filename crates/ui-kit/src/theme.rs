@@ -126,8 +126,10 @@ pub struct Sizes {
     pub row: f32,
     /// A row with a subtitle.
     pub row_two_line: f32,
-    /// The activity bar's width.
+    /// The activity bar's width, icons only.
     pub activity_bar: f32,
+    /// Its width with each view's name beside its icon.
+    pub activity_bar_wide: f32,
     /// The status bar's height.
     pub status_bar: f32,
     /// A side panel's width showing a list.

@@ -3203,13 +3203,13 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.view",
-        "[open|toggle] agents|terminals | close",
+        "[open|toggle] wall|agents | close",
         "Open a view of the shell's side panel (the activity bar's), toggle it, or close the panel",
         |args, wall| {
             use crate::views::{ShellCmd, ShellView};
             let view = |w: Option<&String>| {
                 w.and_then(|w| ShellView::parse(w))
-                    .ok_or_else(|| "name a view: agents or terminals".to_owned())
+                    .ok_or_else(|| "name a view: wall or agents".to_owned())
             };
             let cmd = match args.first().map(String::as_str) {
                 Some("close") => ShellCmd::Close,
@@ -3295,6 +3295,23 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 _ => return Err("usage: wall.view.confirm cleanup <name[@host]> | close".into()),
             };
             let data = wall.shell_cmd(cmd)?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.rail",
+        "[toggle|wide|narrow]",
+        "Show each view's name beside its icon in the activity bar (wide), icons only (narrow), or toggle",
+        |args, wall| {
+            let wide = match args.first().map(String::as_str) {
+                None | Some("toggle") => None,
+                Some("wide") => Some(true),
+                Some("narrow") => Some(false),
+                Some(other) => return Err(format!("wall.view.rail takes toggle, wide or narrow, not '{other}'")),
+            };
+            let data = wall.shell_cmd(crate::views::ShellCmd::Rail(wide))?;
             Ok(CommandReply::ok("view", Some(data)))
         },
     );
@@ -5140,8 +5157,8 @@ mod tests {
         // + wall.task.{claim,update,done} + wall.decision.answer +
         // wall.friction.resolve + wall.practice.{edit,propose,answer} +
         // wall.agent.{new,form} + wall.kit
-        // + wall.view{,.agent,.back,.sort,.fold,.filter,.confirm} + call + help.
-        assert_eq!(cmds.len(), 117);
+        // + wall.view{,.agent,.back,.sort,.fold,.filter,.confirm,.rail} + call + help.
+        assert_eq!(cmds.len(), 118);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

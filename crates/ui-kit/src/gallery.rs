@@ -51,6 +51,8 @@ pub fn gallery(page: &str) -> Shell {
         ("practice", Icon::Practice, "Practice", None),
     ];
     let activity = ActivityBar {
+        wide: page == "detail",
+        toggle: Some(kit(page)),
         top: views
             .into_iter()
             .map(|(id, icon, label, badge)| ActivityItem {
