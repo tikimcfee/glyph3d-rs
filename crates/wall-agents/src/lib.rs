@@ -753,7 +753,21 @@ impl WallAgents {
                 WorkerEvent::SessionsError(err) => {
                     self.views.set_unavailable(Some(err));
                 }
-                WorkerEvent::ActionFinished { label, result } => {
+                WorkerEvent::ActionFinished {
+                    label,
+                    result,
+                    spawn_of,
+                } => {
+                    if let (Err(err), Some((name, host))) = (&result, &spawn_of) {
+                        // It lands nowhere; the wall says why.
+                        wall.agent_spawn_failed(name, host, err.trim());
+                        wall.set_fleet_action_output(Some(format!(
+                            "{label} failed: {}",
+                            err.trim()
+                        )));
+                        wall_mutated = true;
+                        continue;
+                    }
                     let said = match result {
                         Ok(out) => {
                             let first =
@@ -1065,6 +1079,8 @@ impl WallAgents {
                 || wall.store().sidebar().open
                 || wall.palette_open()
                 || fleet_panel_open
+                // An open menu reads the agents and the rosters (its new agent).
+                || wall.menu().is_some()
                 || self.bus_requested
         } else {
             self.bus_requested

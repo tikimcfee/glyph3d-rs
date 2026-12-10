@@ -37,14 +37,39 @@ use super::WallAgents;
 
 impl WallAgents {
     /// Ask the bus to start the agent a person asked for on the wall (`wall.agent.new`,
-    /// [`wall_core::model::WallEffect::SpawnAgent`]). The bus has no spawn op yet: the wall
-    /// says so, and the agent lands nowhere.
+    /// [`wall_core::model::WallEffect::SpawnAgent`]). Its terminal arrives as every new
+    /// agent's does; a refusal reaches [`Wall::agent_spawn_failed`].
     pub fn spawn_agent(&mut self, wall: &mut Wall, request: wall_core::new_agent::NewAgentRequest) {
-        wall.agent_spawn_failed(
-            &request.name,
-            &request.host,
-            "this bus starts no agents yet (it has no spawn op)",
-        );
+        let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+        let wire = agent_wire::SpawnRequest {
+            name: request.name.clone(),
+            host: opt(&request.host),
+            backend: request.harness.clone(),
+            model: opt(&request.model),
+            effort: opt(&request.effort),
+            cwd: opt(&request.dir),
+            task_id: opt(&request.task),
+            message: opt(&request.message),
+        };
+        let label = format!("new agent {}", request.name);
+        let built = match agent_manager_core::manager_spawn(&wire) {
+            ManagerOffer::Ready(cmd) => {
+                BuiltFleetAction::from_command(label, &cmd, vec![Slice::Agents])
+            }
+            ManagerOffer::Off(why) => Err(why),
+        };
+        match built {
+            Ok(mut built) => {
+                built.spawn_of = Some((request.name, request.host));
+                let (lock, cvar) = &*self.control;
+                let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                ctrl.commands.push_back(WorkerCmd::RunBuilt {
+                    built: Box::new(built),
+                });
+                cvar.notify_one();
+            }
+            Err(why) => wall.agent_spawn_failed(&request.name, &request.host, &why),
+        }
     }
 
     /// Execute a verb line, handling fleet action verbs (`wall.agent.{approve,deny,resume,revive,cleanup}`,
@@ -787,6 +812,9 @@ pub(crate) struct BuiltFleetAction {
     /// Set ONLY for UI-initiated `--dry-run --preview` (never for plain CLI `--dry-run`).
     pub(crate) prune_preview_days: Option<u32>,
     clears_prune_preview: bool,
+    /// The agent (name, host; `""` for this one) a spawn asks for: a refusal reaches
+    /// [`Wall::agent_spawn_failed`], which drops where it would have landed.
+    pub(crate) spawn_of: Option<(String, String)>,
 }
 
 impl BuiltFleetAction {
@@ -797,6 +825,7 @@ impl BuiltFleetAction {
             refresh_slices,
             prune_preview_days: None,
             clears_prune_preview: false,
+            spawn_of: None,
         }
     }
 

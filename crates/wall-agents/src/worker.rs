@@ -129,6 +129,10 @@ pub(crate) enum WorkerCmd {
         built: Option<Box<BuiltFleetAction>>,
         reply: Option<ControlReplyGuard>,
     },
+    /// Run an action the window built from a typed request (a spawn), with no verb behind it.
+    RunBuilt {
+        built: Box<BuiltFleetAction>,
+    },
     /// Fetch full detail (`task show` / `decide show`) for an item selected in the Fleet panel.
     ReadItemDetail {
         kind: ItemKind,
@@ -172,6 +176,8 @@ pub(crate) enum WorkerEvent {
     ActionFinished {
         label: String,
         result: Result<String, String>,
+        /// The agent a spawn asked for (name, host).
+        spawn_of: Option<(String, String)>,
     },
     /// A UI-initiated `wall.fleet.prune <days> --dry-run --preview` finished: its output is quoted
     /// in the Fleet panel's confirmation dialog before real deletion.
@@ -274,6 +280,7 @@ pub(crate) enum Pending {
         prune_preview_days: Option<u32>,
         view: Option<Box<View>>,
         reply: Option<ControlReplyGuard>,
+        spawn_of: Option<(String, String)>,
     },
 }
 
@@ -561,6 +568,7 @@ impl WorkerState {
                 prune_preview_days,
                 view,
                 reply,
+                spawn_of,
             } => {
                 let words = result.map(|raw| action_words(&raw));
                 if let Some(guard) = reply {
@@ -576,6 +584,7 @@ impl WorkerState {
                     None => WorkerEvent::ActionFinished {
                         label,
                         result: words,
+                        spawn_of,
                     },
                 });
                 // A refused practice write (`conflict:`, `dirty:`, `branch:`, `check:`) most
@@ -607,6 +616,7 @@ impl WorkerState {
                     prune_preview_days: built.prune_preview_days,
                     view,
                     reply,
+                    spawn_of: built.spawn_of,
                 },
             ),
             Err(err) => {
@@ -623,6 +633,7 @@ impl WorkerState {
                     None => WorkerEvent::ActionFinished {
                         label: built.label,
                         result: Err(err),
+                        spawn_of: built.spawn_of,
                     },
                 });
             }
@@ -668,6 +679,7 @@ impl WorkerState {
             None => WorkerEvent::ActionFinished {
                 label: parsed.human_label(),
                 result: Err(err),
+                spawn_of: None,
             },
         });
     }
@@ -782,6 +794,7 @@ impl WorkerState {
                 let _ = parsed;
                 self.run_action(*built, None, reply);
             }
+            WorkerCmd::RunBuilt { built } => self.run_action(*built, None, None),
             WorkerCmd::RunAction {
                 parsed,
                 built: None,
