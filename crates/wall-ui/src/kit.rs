@@ -182,6 +182,18 @@ pub fn show(
     }
 }
 
+/// An area that is exactly `rect`: it takes the pointer there and nowhere else. Left to egui,
+/// an area starts at its default size (600 x 400) and is pushed back on screen, so one along
+/// the bottom edge grew to the window's bottom 400 px and took the clicks over the canvas
+/// there (2026-12-10).
+fn fixed_area(id: egui::Id, order: egui::Order, rect: egui::Rect) -> egui::Area {
+    egui::Area::new(id)
+        .order(order)
+        .fixed_pos(rect.min)
+        .default_size(rect.size())
+        .constrain(false)
+}
+
 /// What a dragged panel leaves of the canvas, at the least.
 const CANVAS_KEPT: f32 = 160.0;
 /// The width of the strip along the panel's edge that takes a resize drag.
@@ -205,79 +217,72 @@ fn activity_bar(
 ) {
     let w = rail_width(theme, bar);
     let rect = egui::Rect::from_min_size(body.min, egui::vec2(w, body.height()));
-    egui::Area::new(egui::Id::new("kit_activity_bar"))
-        .order(layer::CHROME)
-        .fixed_pos(rect.min)
-        .show(ctx, |ui| {
-            ui.painter().rect_filled(rect, 0.0, c(theme.surface.bar));
-            ui.painter().line_segment(
-                [rect.right_top(), rect.right_bottom()],
-                egui::Stroke::new(1.0, c(theme.border.subtle)),
-            );
-            let item_h = theme.size.activity_bar;
-            let mut y = rect.min.y + theme.space.xs;
-            for item in &bar.top {
-                let r = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, item_h));
-                activity_item(ui, theme, item, r, bar.wide, out);
-                y += item_h;
+    fixed_area(egui::Id::new("kit_activity_bar"), layer::CHROME, rect).show(ctx, |ui| {
+        ui.painter().rect_filled(rect, 0.0, c(theme.surface.bar));
+        ui.painter().line_segment(
+            [rect.right_top(), rect.right_bottom()],
+            egui::Stroke::new(1.0, c(theme.border.subtle)),
+        );
+        let item_h = theme.size.activity_bar;
+        let mut y = rect.min.y + theme.space.xs;
+        for item in &bar.top {
+            let r = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, item_h));
+            activity_item(ui, theme, item, r, bar.wide, out);
+            y += item_h;
+        }
+        let toggle_h = if bar.toggle.is_some() {
+            item_h * 0.75
+        } else {
+            0.0
+        };
+        let mut y = rect.max.y - theme.space.xs - toggle_h - item_h * bar.bottom.len() as f32;
+        for item in &bar.bottom {
+            let r = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, item_h));
+            activity_item(ui, theme, item, r, bar.wide, out);
+            y += item_h;
+        }
+        if let Some(toggle) = &bar.toggle {
+            let r = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, toggle_h));
+            let tip = if bar.wide { "Icons only" } else { "Show names" };
+            let resp = ui
+                .interact(
+                    r,
+                    egui::Id::new("kit_activity_toggle"),
+                    egui::Sense::click(),
+                )
+                .on_hover_text(tip);
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(r.shrink(4.0), theme.radius.sm, c(theme.surface.raised));
             }
-            let toggle_h = if bar.toggle.is_some() {
-                item_h * 0.75
+            let chev = if bar.wide {
+                CHEVRON_LEFT
             } else {
-                0.0
+                CHEVRON_RIGHT
             };
-            let mut y = rect.max.y - theme.space.xs - toggle_h - item_h * bar.bottom.len() as f32;
-            for item in &bar.bottom {
-                let r = egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, item_h));
-                activity_item(ui, theme, item, r, bar.wide, out);
-                y += item_h;
+            let ink = if resp.hovered() {
+                theme.text.primary
+            } else {
+                theme.text.muted
+            };
+            let at = if bar.wide {
+                egui::pos2(r.max.x - item_h / 2.0, r.center().y)
+            } else {
+                r.center()
+            };
+            ui.painter().text(
+                at,
+                egui::Align2::CENTER_CENTER,
+                chev,
+                icon_font(12.0),
+                c(ink),
+            );
+            if resp.clicked() {
+                emit(out, toggle);
             }
-            if let Some(toggle) = &bar.toggle {
-                let r =
-                    egui::Rect::from_min_size(egui::pos2(rect.min.x, y), egui::vec2(w, toggle_h));
-                let tip = if bar.wide { "Icons only" } else { "Show names" };
-                let resp = ui
-                    .interact(
-                        r,
-                        egui::Id::new("kit_activity_toggle"),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_text(tip);
-                if resp.hovered() {
-                    ui.painter().rect_filled(
-                        r.shrink(4.0),
-                        theme.radius.sm,
-                        c(theme.surface.raised),
-                    );
-                }
-                let chev = if bar.wide {
-                    CHEVRON_LEFT
-                } else {
-                    CHEVRON_RIGHT
-                };
-                let ink = if resp.hovered() {
-                    theme.text.primary
-                } else {
-                    theme.text.muted
-                };
-                let at = if bar.wide {
-                    egui::pos2(r.max.x - item_h / 2.0, r.center().y)
-                } else {
-                    r.center()
-                };
-                ui.painter().text(
-                    at,
-                    egui::Align2::CENTER_CENTER,
-                    chev,
-                    icon_font(12.0),
-                    c(ink),
-                );
-                if resp.clicked() {
-                    emit(out, toggle);
-                }
-            }
-            ui.allocate_rect(rect, egui::Sense::hover());
-        });
+        }
+        ui.allocate_rect(rect, egui::Sense::hover());
+    });
 }
 
 /// One view on the rail: its icon in a square at the left; when the rail is wide, its name
@@ -375,33 +380,30 @@ fn status_bar(
     let h = theme.size.status_bar;
     let rect = egui::Rect::from_min_max(egui::pos2(screen.min.x, screen.max.y - h), screen.max);
     let mut menu_anchor: Option<(&StatusItem, egui::Rect)> = None;
-    egui::Area::new(egui::Id::new("kit_status_bar"))
-        .order(layer::CHROME)
-        .fixed_pos(rect.min)
-        .show(ctx, |ui| {
-            ui.painter().rect_filled(rect, 0.0, c(theme.surface.bar));
-            ui.painter().line_segment(
-                [rect.left_top(), rect.right_top()],
-                egui::Stroke::new(1.0, c(theme.border.subtle)),
-            );
-            let mut x = rect.min.x + theme.space.sm;
-            for item in &bar.left {
-                let r = status_item(ui, theme, item, x, rect, false, state, out);
-                if state.open_menu.as_deref() == Some(item.id.as_str()) {
-                    menu_anchor = Some((item, r));
-                }
-                x = r.max.x;
+    fixed_area(egui::Id::new("kit_status_bar"), layer::CHROME, rect).show(ctx, |ui| {
+        ui.painter().rect_filled(rect, 0.0, c(theme.surface.bar));
+        ui.painter().line_segment(
+            [rect.left_top(), rect.right_top()],
+            egui::Stroke::new(1.0, c(theme.border.subtle)),
+        );
+        let mut x = rect.min.x + theme.space.sm;
+        for item in &bar.left {
+            let r = status_item(ui, theme, item, x, rect, false, state, out);
+            if state.open_menu.as_deref() == Some(item.id.as_str()) {
+                menu_anchor = Some((item, r));
             }
-            let mut x = rect.max.x - theme.space.sm;
-            for item in bar.right.iter().rev() {
-                let r = status_item(ui, theme, item, x, rect, true, state, out);
-                if state.open_menu.as_deref() == Some(item.id.as_str()) {
-                    menu_anchor = Some((item, r));
-                }
-                x = r.min.x;
+            x = r.max.x;
+        }
+        let mut x = rect.max.x - theme.space.sm;
+        for item in bar.right.iter().rev() {
+            let r = status_item(ui, theme, item, x, rect, true, state, out);
+            if state.open_menu.as_deref() == Some(item.id.as_str()) {
+                menu_anchor = Some((item, r));
             }
-            ui.allocate_rect(rect, egui::Sense::hover());
-        });
+            x = r.min.x;
+        }
+        ui.allocate_rect(rect, egui::Sense::hover());
+    });
     if let Some((item, anchor)) = menu_anchor {
         status_menu(ctx, theme, item, anchor, state, out);
     }
@@ -493,67 +495,82 @@ fn status_menu(
     let row_h = 40.0;
     let h = row_h * item.menu.len() as f32 + theme.space.xs * 2.0;
     let pos = egui::pos2(anchor.min.x, anchor.min.y - h - theme.space.xs);
-    let area = egui::Area::new(egui::Id::new(("kit_status_menu", &item.id)))
-        .order(layer::POPUP)
-        .fixed_pos(pos)
-        .show(ctx, |ui| {
-            let rect = egui::Rect::from_min_size(pos, egui::vec2(width, h));
-            ui.painter().rect(
-                rect,
-                theme.radius.md,
-                c(theme.surface.raised),
-                egui::Stroke::new(1.0, c(theme.border.strong)),
-                egui::StrokeKind::Inside,
+    let menu_rect = egui::Rect::from_min_size(pos, egui::vec2(width, h));
+    // Under the open menu, the whole window: a press anywhere else closes the menu and goes no
+    // further (the canvas's presses never reach egui, so without it they wouldn't close it).
+    let screen = ctx.content_rect();
+    fixed_area(
+        egui::Id::new("kit_status_menu_outside"),
+        layer::POPUP,
+        screen,
+    )
+    .show(ctx, |ui| ui.allocate_rect(screen, egui::Sense::click()));
+    let area = fixed_area(
+        egui::Id::new(("kit_status_menu", &item.id)),
+        layer::POPUP,
+        menu_rect,
+    )
+    .show(ctx, |ui| {
+        let rect = egui::Rect::from_min_size(pos, egui::vec2(width, h));
+        ui.painter().rect(
+            rect,
+            theme.radius.md,
+            c(theme.surface.raised),
+            egui::Stroke::new(1.0, c(theme.border.strong)),
+            egui::StrokeKind::Inside,
+        );
+        let mut y = rect.min.y + theme.space.xs;
+        for (i, entry) in item.menu.iter().enumerate() {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + theme.space.xs, y),
+                egui::vec2(width - theme.space.xs * 2.0, row_h),
             );
-            let mut y = rect.min.y + theme.space.xs;
-            for (i, entry) in item.menu.iter().enumerate() {
-                let r = egui::Rect::from_min_size(
-                    egui::pos2(rect.min.x + theme.space.xs, y),
-                    egui::vec2(width - theme.space.xs * 2.0, row_h),
-                );
-                let resp = ui.interact(
-                    r,
-                    egui::Id::new(("kit_status_menu_row", &item.id, i)),
-                    egui::Sense::click(),
-                );
-                if resp.hovered() {
-                    ui.painter()
-                        .rect_filled(r, theme.radius.sm, c(theme.surface.selected));
-                }
-                let ink = if entry.tone == Tone::Neutral {
-                    theme.text.primary
-                } else {
-                    theme.tone(entry.tone)
-                };
-                ui.painter().text(
-                    egui::pos2(r.min.x + theme.space.sm, r.min.y + 12.0),
-                    egui::Align2::LEFT_CENTER,
-                    &entry.label,
-                    sans(theme.font.body),
-                    c(ink),
-                );
-                if let Some(detail) = &entry.detail {
-                    ui.painter().text(
-                        egui::pos2(r.min.x + theme.space.sm, r.min.y + 28.0),
-                        egui::Align2::LEFT_CENTER,
-                        detail,
-                        sans(theme.font.small),
-                        c(theme.text.muted),
-                    );
-                }
-                if resp.clicked() {
-                    emit(out, &entry.intent);
-                    state.open_menu = None;
-                }
-                y += row_h;
+            let resp = ui.interact(
+                r,
+                egui::Id::new(("kit_status_menu_row", &item.id, i)),
+                egui::Sense::click(),
+            );
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(r, theme.radius.sm, c(theme.surface.selected));
             }
-            ui.allocate_rect(rect, egui::Sense::hover());
-        });
+            let ink = if entry.tone == Tone::Neutral {
+                theme.text.primary
+            } else {
+                theme.tone(entry.tone)
+            };
+            ui.painter().text(
+                egui::pos2(r.min.x + theme.space.sm, r.min.y + 12.0),
+                egui::Align2::LEFT_CENTER,
+                &entry.label,
+                sans(theme.font.body),
+                c(ink),
+            );
+            if let Some(detail) = &entry.detail {
+                ui.painter().text(
+                    egui::pos2(r.min.x + theme.space.sm, r.min.y + 28.0),
+                    egui::Align2::LEFT_CENTER,
+                    detail,
+                    sans(theme.font.small),
+                    c(theme.text.muted),
+                );
+            }
+            if resp.clicked() {
+                emit(out, &entry.intent);
+                state.open_menu = None;
+            }
+            y += row_h;
+        }
+        ui.allocate_rect(rect, egui::Sense::hover());
+    });
+    ctx.move_to_top(area.response.layer_id);
+    // A press on its own status item closes it too (the item is under the catcher).
+    let _ = anchor;
     let pressed_outside = ctx.input(|i| {
         i.pointer.any_pressed()
             && i.pointer
                 .interact_pos()
-                .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+                .is_some_and(|p| !area.response.rect.contains(p))
     });
     if pressed_outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.open_menu = None;
@@ -589,91 +606,88 @@ fn side_panel(
         .map(|((start_w, from_x), now_x)| start_w + now_x - from_x);
     let w = dragged_w.unwrap_or(set_w).clamp(min_w, max_w);
     let rect = egui::Rect::from_min_size(egui::pos2(x, body.min.y), egui::vec2(w, body.height()));
-    egui::Area::new(egui::Id::new("kit_side_panel"))
-        .order(layer::CHROME)
-        .fixed_pos(rect.min)
-        .show(ctx, |ui| {
-            ui.painter().rect_filled(rect, 0.0, c(theme.surface.panel));
+    fixed_area(egui::Id::new("kit_side_panel"), layer::CHROME, rect).show(ctx, |ui| {
+        ui.painter().rect_filled(rect, 0.0, c(theme.surface.panel));
+        ui.painter().line_segment(
+            [rect.right_top(), rect.right_bottom()],
+            egui::Stroke::new(1.0, c(theme.border.subtle)),
+        );
+        // A shadow on the canvas side: the panel floats over the canvas.
+        for i in 0..6 {
+            let alpha = 40 - i * 6;
+            let fi = i as f32;
             ui.painter().line_segment(
-                [rect.right_top(), rect.right_bottom()],
-                egui::Stroke::new(1.0, c(theme.border.subtle)),
+                [
+                    egui::pos2(rect.max.x + fi + 1.0, rect.min.y),
+                    egui::pos2(rect.max.x + fi + 1.0, rect.max.y),
+                ],
+                egui::Stroke::new(1.0, egui::Color32::from_black_alpha(alpha as u8)),
             );
-            // A shadow on the canvas side: the panel floats over the canvas.
-            for i in 0..6 {
-                let alpha = 40 - i * 6;
-                let fi = i as f32;
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(rect.max.x + fi + 1.0, rect.min.y),
-                        egui::pos2(rect.max.x + fi + 1.0, rect.max.y),
-                    ],
-                    egui::Stroke::new(1.0, egui::Color32::from_black_alpha(alpha as u8)),
-                );
-            }
-            let header_h = 36.0;
-            let header = egui::Rect::from_min_size(rect.min, egui::vec2(w, header_h));
-            let actions_w = 26.0 * panel.actions.len() as f32;
-            // The panel's name is its header's one line: cut, it shows whole on hover.
-            let (title, cut) = line_galley(
-                ui.painter(),
-                &panel.title.to_uppercase(),
-                medium(theme.font.small),
-                c(theme.text.secondary),
-                w - theme.space.lg - theme.space.sm - actions_w,
+        }
+        let header_h = 36.0;
+        let header = egui::Rect::from_min_size(rect.min, egui::vec2(w, header_h));
+        let actions_w = 26.0 * panel.actions.len() as f32;
+        // The panel's name is its header's one line: cut, it shows whole on hover.
+        let (title, cut) = line_galley(
+            ui.painter(),
+            &panel.title.to_uppercase(),
+            medium(theme.font.small),
+            c(theme.text.secondary),
+            w - theme.space.lg - theme.space.sm - actions_w,
+        );
+        let title_pos = egui::pos2(
+            header.min.x + theme.space.lg,
+            header.center().y - title.size().y / 2.0,
+        );
+        let title_rect = egui::Rect::from_min_size(title_pos, title.size());
+        ui.painter()
+            .galley(title_pos, title, c(theme.text.secondary));
+        if cut {
+            ui.interact(
+                title_rect,
+                egui::Id::new("kit_panel_title"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(clean_line(&panel.title));
+        }
+        let mut ax = header.max.x - theme.space.sm;
+        for action in panel.actions.iter().rev() {
+            let r = egui::Rect::from_center_size(
+                egui::pos2(ax - 12.0, header.center().y),
+                egui::vec2(24.0, 24.0),
             );
-            let title_pos = egui::pos2(
-                header.min.x + theme.space.lg,
-                header.center().y - title.size().y / 2.0,
+            icon_button(ui, theme, action, r, out);
+            ax -= 26.0;
+        }
+        let content = egui::Rect::from_min_max(egui::pos2(rect.min.x, header.max.y), rect.max);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
+        child.set_clip_rect(content);
+        egui::ScrollArea::vertical()
+            .id_salt(("kit_panel_scroll", &panel.id, panel.wide))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                ui.set_width(w);
+                match &panel.body {
+                    PanelBody::List(list) => list_view(ui, theme, list, state, out),
+                    PanelBody::Detail(detail) => detail_view(ui, theme, detail, state, out),
+                }
+            });
+        ui.allocate_rect(rect, egui::Sense::hover());
+        if let Some(resize) = &panel.resize {
+            resize_grip(
+                ui,
+                theme,
+                rect,
+                set_w.clamp(min_w, max_w),
+                resize,
+                state,
+                out,
             );
-            let title_rect = egui::Rect::from_min_size(title_pos, title.size());
-            ui.painter()
-                .galley(title_pos, title, c(theme.text.secondary));
-            if cut {
-                ui.interact(
-                    title_rect,
-                    egui::Id::new("kit_panel_title"),
-                    egui::Sense::hover(),
-                )
-                .on_hover_text(clean_line(&panel.title));
-            }
-            let mut ax = header.max.x - theme.space.sm;
-            for action in panel.actions.iter().rev() {
-                let r = egui::Rect::from_center_size(
-                    egui::pos2(ax - 12.0, header.center().y),
-                    egui::vec2(24.0, 24.0),
-                );
-                icon_button(ui, theme, action, r, out);
-                ax -= 26.0;
-            }
-            let content = egui::Rect::from_min_max(egui::pos2(rect.min.x, header.max.y), rect.max);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
-            child.set_clip_rect(content);
-            egui::ScrollArea::vertical()
-                .id_salt(("kit_panel_scroll", &panel.id, panel.wide))
-                .auto_shrink([false, false])
-                .show(&mut child, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                    ui.set_width(w);
-                    match &panel.body {
-                        PanelBody::List(list) => list_view(ui, theme, list, state, out),
-                        PanelBody::Detail(detail) => detail_view(ui, theme, detail, state, out),
-                    }
-                });
-            ui.allocate_rect(rect, egui::Sense::hover());
-            if let Some(resize) = &panel.resize {
-                resize_grip(
-                    ui,
-                    theme,
-                    rect,
-                    set_w.clamp(min_w, max_w),
-                    resize,
-                    state,
-                    out,
-                );
-            } else {
-                state.panel_drag = None;
-            }
-        });
+        } else {
+            state.panel_drag = None;
+        }
+    });
 }
 
 /// The panel's right edge takes a drag: the panel follows the pointer, and on release the
@@ -1969,6 +1983,78 @@ mod tests {
             }
             assert!(seen >= 3, "the long texts were drawn ({seen})");
         }
+    }
+
+    /// The kit's areas take the pointer only where they draw: above the status bar, beside the
+    /// rail and the panel, and around an open menu, the canvas has it (an egui area sized by
+    /// default and kept on screen took the bottom 400 px of the window, 2026-12-10).
+    #[test]
+    fn the_kit_takes_the_pointer_only_where_it_draws() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = configured_theme();
+        let (w, h) = (1400.0_f32, 900.0_f32);
+        let mut shell = ui_kit::gallery("list");
+        let mut state = KitState::default();
+        for t in 0..4 {
+            let _ = pass(&ctx, f64::from(t) * 0.05, Vec::new(), &shell, &mut state);
+        }
+        // As `pointer_target` reads it: the canvas is no layer or the background's.
+        let ui_at = |p: egui::Pos2| {
+            ctx.layer_id_at(p)
+                .is_some_and(|l| l.order != egui::Order::Background)
+        };
+        let bar_w = rail_width(&theme, &shell.activity);
+        let panel_right = bar_w + theme.size.panel;
+        let canvas = |y: f32| egui::pos2((panel_right + w) / 2.0, y);
+        for y in [h / 2.0, h - 300.0, h - theme.size.status_bar - 2.0] {
+            assert!(
+                !ui_at(canvas(y)),
+                "the canvas at y={y}: {:?}",
+                ctx.layer_id_at(canvas(y))
+            );
+        }
+        assert!(
+            ctx.layer_id_at(egui::pos2(w / 2.0, h - 4.0)).is_some(),
+            "the status bar"
+        );
+        assert!(
+            ctx.layer_id_at(egui::pos2(bar_w / 2.0, h / 2.0)).is_some(),
+            "the rail"
+        );
+
+        // An open status menu closes on a press anywhere else, the canvas too, and then the
+        // canvas has the pointer again.
+        shell.panel = None;
+        shell.toasts.clear();
+        state.open_menu = shell
+            .status
+            .left
+            .iter()
+            .find(|i| !i.menu.is_empty())
+            .map(|i| i.id.clone());
+        assert!(
+            state.open_menu.is_some(),
+            "the gallery has a status item with a menu"
+        );
+        for t in 4..8 {
+            let _ = pass(&ctx, f64::from(t) * 0.05, Vec::new(), &shell, &mut state);
+        }
+        let away = egui::pos2(w / 2.0, h / 2.0);
+        assert!(ui_at(away), "an open menu catches a press away from it");
+        let ran = click(&ctx, 1.0, away, &shell, &mut state);
+        assert!(ran.is_empty(), "the press runs nothing: {ran:?}");
+        assert!(state.open_menu.is_none(), "and closes the menu");
+        for t in 0..3 {
+            let _ = pass(
+                &ctx,
+                2.0 + f64::from(t) * 0.05,
+                Vec::new(),
+                &shell,
+                &mut state,
+            );
+        }
+        assert!(!ui_at(away), "the canvas has the pointer again");
     }
 
     /// A long meta beside a badge is cut, and the title keeps most of the row.
