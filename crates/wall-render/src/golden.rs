@@ -34,7 +34,6 @@ use super::camera::WallCamera;
 #[cfg(feature = "wgpu")]
 use super::cell::{CellLinkHover, CellSelection};
 #[cfg(feature = "wgpu")]
-use super::chrome::ChromeFonts;
 #[cfg(feature = "wgpu")]
 use super::describe::{describe_frame_chrome_with_options, TerminalScrollback};
 #[cfg(feature = "wgpu")]
@@ -719,9 +718,7 @@ pub fn render_wall_golden_offscreen(
     let mut labels: Vec<Label<'static>> = Vec::new();
     let mut pill_hits = Vec::new();
     let paper = {
-        let metrics = renderer.metrics();
-        let family = renderer.font_family();
-        let mut fonts = ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        let mut fonts = renderer.chrome_fonts();
         describe_frame_chrome_with_options(
             &described,
             &camera,

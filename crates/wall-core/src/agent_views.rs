@@ -45,6 +45,8 @@
 //!   [`AgentViews::drain_effects`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -1186,6 +1188,62 @@ struct ShoveMemory {
     shoves: Vec<ShovedUnit>,
 }
 
+struct CachedDescriptor {
+    rev: u64,
+    alt_screen: bool,
+    descriptor: Arc<AgentViewDescriptor>,
+}
+
+/// Interior cache for [`AgentViews::describe_arc`], cleared on every state mutation and
+/// validated against `(describe_rev, alt_screen)` on read.
+#[derive(Default)]
+struct DescribeCache {
+    entries: Mutex<HashMap<String, CachedDescriptor>>,
+}
+
+impl Clone for DescribeCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for DescribeCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DescribeCache").finish_non_exhaustive()
+    }
+}
+
+impl DescribeCache {
+    fn clear_mut(&mut self) {
+        self.entries
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn get(&self, id: &str, rev: u64, alt_screen: bool) -> Option<Arc<AgentViewDescriptor>> {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(id)?;
+        if entry.rev == rev && entry.alt_screen == alt_screen {
+            Some(Arc::clone(&entry.descriptor))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&self, id: &str, rev: u64, alt_screen: bool, descriptor: Arc<AgentViewDescriptor>) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            id.to_string(),
+            CachedDescriptor {
+                rev,
+                alt_screen,
+                descriptor,
+            },
+        );
+    }
+}
+
 // ── Coordinator (`AgentViews`) ───────────────────────────────────────────────
 
 /// Stateful coordinator for all per-terminal Agent Views on the wall (`WallAgentViews`).
@@ -1200,6 +1258,8 @@ pub struct AgentViews {
     shoves: HashMap<String, ShoveMemory>,
     effects: Vec<AgentViewsEffect>,
     generation: u64,
+    describe_rev: u64,
+    describe_cache: DescribeCache,
 }
 
 impl Default for AgentViews {
@@ -1221,6 +1281,8 @@ impl AgentViews {
             shoves: HashMap::new(),
             effects: Vec::new(),
             generation: 0,
+            describe_rev: 0,
+            describe_cache: DescribeCache::default(),
         }
     }
 
@@ -1251,8 +1313,14 @@ impl AgentViews {
         self.effects.push(effect);
     }
 
+    fn invalidate_describe_cache(&mut self) {
+        self.describe_rev = self.describe_rev.wrapping_add(1);
+        self.describe_cache.clear_mut();
+    }
+
     fn bump_and_redraw(&mut self) {
         self.generation += 1;
+        self.invalidate_describe_cache();
         self.effects.push(AgentViewsEffect::Redraw);
     }
 
@@ -1295,6 +1363,7 @@ impl AgentViews {
         }
         self.streams.clear();
         self.feed_ready = false;
+        self.invalidate_describe_cache();
         for session_id in unfollow_ids {
             self.emit_effect(AgentViewsEffect::UnfollowSession { session_id });
         }
@@ -1315,6 +1384,7 @@ impl AgentViews {
             entry.session_binding = SessionBinding::from_store_str(&saved.session);
             entry.filters = normalize_filters(saved.filters.as_ref());
         }
+        self.invalidate_describe_cache();
     }
 
     fn persist_entry(&self, store: Option<&mut WallStore>, id: &str) {
@@ -1364,6 +1434,7 @@ impl AgentViews {
         if changed {
             self.gc_streams(host);
             self.generation += 1;
+            self.invalidate_describe_cache();
         }
     }
 
@@ -1384,6 +1455,7 @@ impl AgentViews {
         self.views.remove(id);
         self.term_sync.remove(id);
         self.shoves.remove(id);
+        self.invalidate_describe_cache();
     }
 
     // ── Queries & geometry ───────────────────────────────────────────────────
@@ -2087,6 +2159,8 @@ impl AgentViews {
         }
         if self.views.values().any(|v| v.open) {
             self.bump_and_redraw();
+        } else {
+            self.invalidate_describe_cache();
         }
     }
 
@@ -2471,13 +2545,38 @@ impl AgentViews {
 
     // ── Snapshot descriptors & 60fps screen placement ────────────────────────
 
-    /// Build the UI view descriptor for terminal `id`, or `None` when closed or
-    /// unmounted (`WallAgentViews.describe`).
-    pub fn describe(&self, host: &dyn AgentViewsHost, id: &str) -> Option<AgentViewDescriptor> {
+    /// Build or fetch a cached shared UI view descriptor for terminal `id`, or `None` when
+    /// closed or unmounted (`WallAgentViews.describe`).
+    ///
+    /// Cache entries are invalidated on every state mutation and also keyed by the host's
+    /// live `alt_screen` state; `v.open` and `host.terminal(id).is_some()` are always checked
+    /// before returning a cached [`Arc`].
+    pub fn describe_arc(
+        &self,
+        host: &dyn AgentViewsHost,
+        id: &str,
+    ) -> Option<Arc<AgentViewDescriptor>> {
         let v = self.views.get(id)?;
         if !v.open || host.terminal(id).is_none() {
             return None;
         }
+        let alt_screen = self.is_alt_screen(host, id);
+        if let Some(cached) = self.describe_cache.get(id, self.describe_rev, alt_screen) {
+            return Some(cached);
+        }
+        let descriptor = Arc::new(self.build_descriptor(id, v, alt_screen));
+        self.describe_cache
+            .insert(id, self.describe_rev, alt_screen, Arc::clone(&descriptor));
+        Some(descriptor)
+    }
+
+    /// Build the UI view descriptor for terminal `id`, or `None` when closed or
+    /// unmounted (`WallAgentViews.describe`).
+    pub fn describe(&self, host: &dyn AgentViewsHost, id: &str) -> Option<AgentViewDescriptor> {
+        self.describe_arc(host, id).map(|arc| (*arc).clone())
+    }
+
+    fn build_descriptor(&self, id: &str, v: &ViewEntry, alt_screen: bool) -> AgentViewDescriptor {
         let active_session = v
             .resolved_session_id
             .as_deref()
@@ -2553,7 +2652,7 @@ impl AgentViews {
             .and_then(|st| st.error.clone())
             .or_else(|| self.unavailable_reason.clone());
 
-        Some(AgentViewDescriptor {
+        AgentViewDescriptor {
             id: id.to_string(),
             open: true,
             side: v.side,
@@ -2578,9 +2677,9 @@ impl AgentViews {
             following: stream.is_some_and(|st| st.following),
             error,
             view_offset: self.view_offset_of(id),
-            alt_screen: self.is_alt_screen(host, id),
+            alt_screen,
             rows,
-        })
+        }
     }
 
     /// Build [`AgentViewDescriptor`] snapshots for every open Agent View in `order`
@@ -5278,5 +5377,424 @@ mod tests {
             "{effects:?}"
         );
         assert!(rows(&views, &canvas).is_empty());
+    }
+
+    #[test]
+    #[ignore = "baseline microbench for Bet B1; run in --release with -- --ignored --nocapture"]
+    fn bench_b1_agent_views_describe() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        use crate::agent_view::{FileSnapshot, TurnInfo};
+
+        fn build_frames(n: usize) -> Vec<AgentStreamFrame> {
+            let mut frames = Vec::with_capacity(n);
+            for i in 0..n {
+                let id = format!("ev-{i:05}");
+                let at = (i as i64 + 1) * 512;
+                let turn_idx = (i / 8) as i64 + 1;
+                let base = EventRecord {
+                    id: id.clone(),
+                    at,
+                    ts: Some("2026-11-14T22:00:00Z".to_string()),
+                    turn: Some(TurnInfo {
+                        id: format!("turn-{turn_idx}"),
+                        index: turn_idx,
+                        derived: false,
+                    }),
+                    ..EventRecord::default()
+                };
+                let rec = match i % 8 {
+                    0 => EventRecord {
+                        event_kind: "prompt".to_string(),
+                        action: "prompt".to_string(),
+                        tag: Some("you".to_string()),
+                        origin: Some("human".to_string()),
+                        result: format!(
+                            "Investigate frame latency spike during pan/zoom pass #{i} across active canvas terminals."
+                        ),
+                        ..base
+                    },
+                    1 => EventRecord {
+                        event_kind: "think".to_string(),
+                        action: "think".to_string(),
+                        result: format!(
+                            "Step {i}: Checking view descriptor allocation profile.\n\
+                             Comparing per-frame describe() cost against cached row summaries.\n\
+                             Inspecting stream entry folding and filter evaluation order."
+                        ),
+                        ..base
+                    },
+                    2 => EventRecord {
+                        event_kind: "tool".to_string(),
+                        action: "read".to_string(),
+                        name: Some("Read".to_string()),
+                        target: format!("crates/wall-core/src/module_{}.rs", i % 16),
+                        meta: Some(serde_json::json!({ "range": [1, 120] })),
+                        file: Some(FileSnapshot {
+                            text: "pub fn describe(&self, id: &str) -> Option<Descriptor> {\n    // synthetic file body line\n    None\n}\n"
+                                .repeat(6),
+                            start: 1,
+                            total: Some(480),
+                        }),
+                        status: Some("ok".to_string()),
+                        ..base
+                    },
+                    3 => EventRecord {
+                        event_kind: "tool".to_string(),
+                        action: "edit".to_string(),
+                        name: Some("Edit".to_string()),
+                        target: format!("crates/wall-render/src/part_{}.rs", i % 12),
+                        detail: "adjust layout padding and header clip bounds".to_string(),
+                        meta: Some(serde_json::json!({ "added": 18, "removed": 7 })),
+                        status: Some("ok".to_string()),
+                        ..base
+                    },
+                    4 => EventRecord {
+                        event_kind: "tool".to_string(),
+                        action: "bash".to_string(),
+                        name: Some("Bash".to_string()),
+                        target: format!("cargo test -p wall-core --lib case_{i}"),
+                        result: "running 42 tests\ntest result: ok. 42 passed; 0 failed".to_string(),
+                        status: Some("ok".to_string()),
+                        ..base
+                    },
+                    5 => EventRecord {
+                        event_kind: "tool".to_string(),
+                        action: "grep".to_string(),
+                        name: Some("Grep".to_string()),
+                        target: "AgentViewDescriptor".to_string(),
+                        detail: "crates/wall-core/src".to_string(),
+                        status: Some("ok".to_string()),
+                        ..base
+                    },
+                    6 => EventRecord {
+                        event_kind: "tool".to_string(),
+                        action: "bash".to_string(),
+                        name: Some("Bash".to_string()),
+                        target: "cargo clippy --all-targets -- -D warnings".to_string(),
+                        result: format!(
+                            "error[E0425]: sample diagnostic line #{i}\n  --> crates/wall-core/src/lib.rs:42:9"
+                        ),
+                        status: Some("error".to_string()),
+                        ..base
+                    },
+                    _ => EventRecord {
+                        event_kind: "say".to_string(),
+                        action: "say".to_string(),
+                        final_reply: true,
+                        result: format!(
+                            "Completed pass #{i}: verified descriptor row summaries and expanded detail formatting.\n\
+                             All checks green with deterministic counts."
+                        ),
+                        ..base
+                    },
+                };
+                frames.push(AgentStreamFrame::Event(AgentEventFrame {
+                    id,
+                    op: AgentEventOp::Add,
+                    at,
+                    line: Some((i + 1) as u64),
+                    seq: Some(0),
+                    record: rec,
+                    protocol_terminal_line: None,
+                    is_noise_tool: false,
+                    slim: false,
+                }));
+            }
+            frames
+        }
+
+        for (n, iters) in [(1_000usize, 200usize), (5_000usize, 100usize)] {
+            let (canvas, mut views) = opened_view();
+            let frames = build_frames(n);
+            views.apply_read_page(
+                &canvas,
+                "sess-1",
+                SessionReadPage {
+                    frames,
+                    transcript_size: (n as u64 + 1) * 512,
+                    until: None,
+                    cursors: PageCursors::default(),
+                },
+            );
+            let _ = views.drain_effects();
+
+            // Expand ~5% of events evenly across all 8 synthetic event kinds.
+            let mut expanded = 0usize;
+            for i in (0..n).step_by(19) {
+                let eid = format!("ev-{i:05}");
+                views.toggle_event(&canvas, "t1", &eid, "on").unwrap();
+                expanded += 1;
+            }
+            let _ = views.drain_effects();
+
+            // Warmup & sanity check before timing.
+            let warm = views
+                .describe_arc(&canvas, "t1")
+                .expect("open view descriptor");
+            assert_eq!(warm.rows.len(), n);
+            assert_eq!(warm.expanded_count, expanded);
+
+            // 1. Steady-state cached `describe_arc` hot path (used by `wall-ui` on pan/zoom frames).
+            let mut hit_samples_ns = Vec::with_capacity(iters);
+            let hit_start = Instant::now();
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let desc = views.describe_arc(black_box(&canvas), black_box("t1"));
+                let elapsed = t0.elapsed().as_nanos();
+                assert!(Arc::ptr_eq(
+                    desc.as_ref().expect("cached descriptor"),
+                    &warm
+                ));
+                black_box(desc);
+                hit_samples_ns.push(elapsed);
+            }
+            let hit_total_ms = hit_start.elapsed().as_secs_f64() * 1e3;
+
+            hit_samples_ns.sort_unstable();
+            let hit_p50_us = hit_samples_ns[iters / 2] as f64 / 1e3;
+            let hit_p95_us = hit_samples_ns[((iters - 1) * 95) / 100] as f64 / 1e3;
+            let hit_mean_us = (hit_samples_ns.iter().sum::<u128>() as f64 / iters as f64) / 1e3;
+            println!(
+                "bench_b1_agent_views_describe [hit describe_arc] N={n} iters={iters} expanded={expanded}: \
+                 p50={hit_p50_us:.3} us p95={hit_p95_us:.3} us mean={hit_mean_us:.3} us total={hit_total_ms:.3} ms"
+            );
+
+            // 2. Cache-miss rebuild path after mutation invalidation.
+            let miss_iters = if n <= 1_000 { 20usize } else { 10usize };
+            let mut miss_samples_ns = Vec::with_capacity(miss_iters);
+            let miss_start = Instant::now();
+            for _ in 0..miss_iters {
+                views
+                    .toggle_event(&canvas, "t1", "ev-00001", "toggle")
+                    .unwrap();
+                let t0 = Instant::now();
+                let desc = views.describe_arc(black_box(&canvas), black_box("t1"));
+                let elapsed = t0.elapsed().as_nanos();
+                assert!(!Arc::ptr_eq(
+                    desc.as_ref().expect("rebuilt descriptor"),
+                    &warm
+                ));
+                black_box(desc);
+                miss_samples_ns.push(elapsed);
+            }
+            let miss_total_ms = miss_start.elapsed().as_secs_f64() * 1e3;
+
+            miss_samples_ns.sort_unstable();
+            let miss_p50_us = miss_samples_ns[miss_iters / 2] as f64 / 1e3;
+            let miss_p95_us = miss_samples_ns[((miss_iters - 1) * 95) / 100] as f64 / 1e3;
+            let miss_mean_us =
+                (miss_samples_ns.iter().sum::<u128>() as f64 / miss_iters as f64) / 1e3;
+            println!(
+                "bench_b1_agent_views_describe [miss rebuild] N={n} iters={miss_iters} expanded={expanded}: \
+                 p50={miss_p50_us:.1} us p95={miss_p95_us:.1} us mean={miss_mean_us:.1} us total={miss_total_ms:.2} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn describe_arc_caches_hits_and_invalidates_on_every_mutation() {
+        fn assert_traits<T: Send + Sync + Clone + fmt::Debug>() {}
+        assert_traits::<AgentViews>();
+
+        let (mut canvas, mut views) = opened_view();
+        views.apply_read_page(
+            &canvas,
+            "sess-1",
+            page(
+                vec![
+                    say("add", "ev-1", 100, 0, "first line of reply"),
+                    say("add", "ev-2", 200, 0, "second line of reply"),
+                ],
+                None,
+                PageCursors::default(),
+            ),
+        );
+        let _ = views.drain_effects();
+
+        // Repeated calls without mutation share the exact same Arc allocation.
+        let d0 = views.describe_arc(&canvas, "t1").expect("open view");
+        let d1 = views.describe_arc(&canvas, "t1").expect("cached hit");
+        assert!(Arc::ptr_eq(&d0, &d1));
+        assert_eq!(views.describe(&canvas, "t1").as_ref(), Some(d0.as_ref()));
+
+        // Clone gets a clean independent cache.
+        let cloned = views.clone();
+        let d_clone = cloned.describe_arc(&canvas, "t1").expect("cloned view");
+        assert!(!Arc::ptr_eq(&d0, &d_clone));
+        assert_eq!(*d0, *d_clone);
+
+        // 1. Filter change invalidates.
+        views
+            .set_filter(&canvas, None, "t1", "only", &["prompt"])
+            .unwrap();
+        let d_filt = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d0, &d_filt));
+        assert_eq!(d_filt.visible_count, 0);
+        views
+            .set_filter(&canvas, None, "t1", "reset", &[] as &[&str])
+            .unwrap();
+        let d_reset = views.describe_arc(&canvas, "t1").unwrap();
+        assert_eq!(d_reset.visible_count, 2);
+
+        // 2. Single-row expand/collapse & full-body toggle invalidate.
+        views.toggle_event(&canvas, "t1", "ev-1", "on").unwrap();
+        let d_exp = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_reset, &d_exp));
+        assert_eq!(d_exp.expanded_count, 1);
+        assert!(d_exp.rows[0].expanded);
+        assert!(d_exp.rows[0].detail.is_some());
+
+        views.show_full_body(&canvas, "t1", "ev-1").unwrap();
+        let d_full = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_exp, &d_full));
+
+        views
+            .set_bulk_expanded(&canvas, "t1", false, &["all"])
+            .unwrap();
+        let d_collapsed = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_full, &d_collapsed));
+        assert_eq!(d_collapsed.expanded_count, 0);
+
+        // 3. Jump to event & back to live invalidate.
+        views.jump(&canvas, "t1", "ev-2").unwrap();
+        let d_jump = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_collapsed, &d_jump));
+        assert!(d_jump.rows[1].jumped);
+
+        views.jump(&canvas, "t1", "live").unwrap();
+        let d_live = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_jump, &d_live));
+        assert!(!d_live.rows[1].jumped);
+
+        // 4. Stick-bottom & live stream add/update/ended/error invalidate.
+        views.set_stick_bottom(&canvas, "t1", false).unwrap();
+        let d_unstick = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_live, &d_unstick));
+        assert!(!d_unstick.stick_bottom);
+
+        views.apply_live_frames(&canvas, "sess-1", &[say("add", "ev-3", 300, 0, "live")]);
+        let d_added = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_unstick, &d_added));
+        assert_eq!(d_added.total_count, 3);
+        assert_eq!(d_added.unread_count, 1);
+
+        views.apply_live_frames(
+            &canvas,
+            "sess-1",
+            &[say("update", "ev-3", 350, 0, "live updated")],
+        );
+        let d_upd = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_added, &d_upd));
+        assert!(d_upd.rows[2].summary.summary.contains("live updated"));
+
+        views.scroll_to_tail(&canvas, "t1").unwrap();
+        let d_tail = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_upd, &d_tail));
+        assert_eq!(d_tail.unread_count, 0);
+
+        views.apply_stream_ended("sess-1");
+        let d_ended = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_tail, &d_ended));
+        assert!(!d_ended.following);
+
+        views.apply_follow_error("sess-1", "lost stream");
+        let d_err = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_ended, &d_err));
+        assert_eq!(d_err.error.as_deref(), Some("lost stream"));
+
+        // 5. Session metadata change invalidates.
+        views.apply_session_list(
+            &canvas,
+            vec![AgentSession {
+                session_id: "sess-1".to_string(),
+                harness: "claude".to_string(),
+                cwd: Some("/srv/wall".to_string()),
+                status: "idle".to_string(),
+                mtime: "2026-11-14T22:35:00Z".to_string(),
+                ..AgentSession::default()
+            }],
+            false,
+        );
+        let d_sess = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_err, &d_sess));
+        assert_eq!(
+            d_sess.session.as_ref().map(|s| s.status.as_str()),
+            Some("idle")
+        );
+
+        // 6. Session clear (`apply_session_changed`) & `sync_termd_status` invalidate.
+        views.apply_session_changed("sess-1");
+        let d_cleared = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_sess, &d_cleared));
+        assert_eq!(d_cleared.total_count, 0);
+        assert!(d_cleared.loading);
+
+        views.sync_termd_status(
+            &canvas,
+            &[TermdTerminalStatus {
+                id: "t1".to_string(),
+                cwd: "/srv".to_string(),
+                pwd: "/srv/wall".to_string(),
+                scrollback_rows: 100,
+                view: 12,
+                alt: false,
+                title: String::new(),
+            }],
+        );
+        let d_view_off = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_cleared, &d_view_off));
+        assert_eq!(d_view_off.view_offset, 12);
+
+        // 7. Host-side `alt_screen` toggle invalidates without touching `AgentViews`.
+        assert!(!d_view_off.alt_screen);
+        canvas.terminals.get_mut("t1").unwrap().alt_screen = true;
+        let d_alt = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_view_off, &d_alt));
+        assert!(d_alt.alt_screen);
+        canvas.terminals.get_mut("t1").unwrap().alt_screen = false;
+        let d_primary = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!d_primary.alt_screen);
+
+        // 8. `stop()` invalidates stream state even without bumping redraw.
+        views.stop();
+        let d_stopped = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_primary, &d_stopped));
+        assert!(!d_stopped.loading);
+
+        // 9. Host terminal unmount returns None immediately even with warm cache.
+        let saved_term = canvas.terminals.remove("t1").unwrap();
+        assert!(views.describe_arc(&canvas, "t1").is_none());
+        canvas.terminals.insert("t1".to_string(), saved_term);
+        assert!(views.describe_arc(&canvas, "t1").is_some());
+
+        // 10. Closing the view returns None immediately.
+        views.set_open(&canvas, None, "t1", "close", None).unwrap();
+        assert!(views.describe_arc(&canvas, "t1").is_none());
+
+        // 11. `sync_open_from_store` / `forget_terminal` invalidate.
+        let mut store = WallStore::with_storage(Box::new(MemoryStorage::new()), "cache-sync");
+        views
+            .set_open(&canvas, Some(&mut store), "t1", "open", Some("left"))
+            .unwrap();
+        let d_left = views.describe_arc(&canvas, "t1").unwrap();
+        assert_eq!(d_left.side, AgentSide::Left);
+        store.set_agent_view(
+            "t1",
+            Some(AgentViewState {
+                open: true,
+                side: AgentSide::Bottom,
+                session: "auto".to_string(),
+                filters: None,
+            }),
+        );
+        views.sync_open_from_store(&store, AgentSide::Right);
+        let d_bottom = views.describe_arc(&canvas, "t1").unwrap();
+        assert!(!Arc::ptr_eq(&d_left, &d_bottom));
+        assert_eq!(d_bottom.side, AgentSide::Bottom);
+
+        views.forget_terminal("t1");
+        assert!(views.describe_arc(&canvas, "t1").is_none());
     }
 }

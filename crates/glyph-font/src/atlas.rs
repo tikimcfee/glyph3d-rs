@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
@@ -32,6 +33,15 @@ use crate::sprites::{encode_sprite, is_sprite_codepoint, SpriteMetrics};
 /// Vertical gap between a base glyph's ink and a mark placed above or below it, in ems
 /// (matches `MARK_GAP = 1 / 16` in `FontChain.js` and HarfBuzz's fallback mark positioning).
 const MARK_GAP_EM: f64 = 1.0 / 16.0;
+
+/// Process-wide monotonic counter for [`FontAtlas::routing_epoch`], advancing on every
+/// atlas load and emoji-source swap so external shaping caches invalidate automatically.
+static NEXT_ROUTING_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_routing_epoch() -> u64 {
+    NEXT_ROUTING_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Dense atlas slot id. Slot `0` ([`BLANK_SLOT`]) is reserved for the blank/missing cell.
 pub type Slot = u32;
@@ -295,8 +305,11 @@ pub struct FontAtlas {
     lookup_cache: HashMap<(usize, u8, u32), Slot>,
     /// Direct-indexed ASCII LUT per `(family_idx * 4 + face_idx)` (`u32::MAX` = uncached).
     ascii_cache: Vec<[Slot; 128]>,
-    /// `(family_idx, face_bits, cluster_text) -> Slot` fast cache for multi-codepoint clusters.
-    cluster_cache: HashMap<(usize, u8, String), Slot>,
+    /// `(family_idx, face_bits) -> (cluster_text -> Slot)` fast cache for multi-codepoint
+    /// clusters; two-level map enables zero-allocation `&str` lookups on cache hits.
+    cluster_cache: HashMap<(usize, u8), HashMap<String, Slot>>,
+    /// Monotonic token incremented on every atlas construction and [`Self::set_emoji_source`].
+    routing_epoch: u64,
     /// Per-slot provenance tables.
     slot_sources: HashMap<Slot, (usize, u16)>,
     sprite_sources: HashMap<Slot, (usize, u32)>,
@@ -462,6 +475,7 @@ impl FontAtlas {
             lookup_cache: HashMap::new(),
             ascii_cache,
             cluster_cache: HashMap::new(),
+            routing_epoch: next_routing_epoch(),
             slot_sources: HashMap::new(),
             sprite_sources: HashMap::new(),
             bitmap_sources: HashMap::new(),
@@ -486,6 +500,17 @@ impl FontAtlas {
             table.fill(u32::MAX);
         }
         self.cluster_cache.clear();
+        self.routing_epoch = next_routing_epoch();
+    }
+
+    /// Monotonic routing token unique to this atlas instance and its current emoji source.
+    ///
+    /// Already-allocated glyph slots are append-only and stable for a given `(FamilyId, Face)`
+    /// while `routing_epoch` is unchanged; external text-shaping caches validate against this
+    /// token to invalidate automatically across font reloads and emoji-source swaps.
+    #[inline]
+    pub const fn routing_epoch(&self) -> u64 {
+        self.routing_epoch
     }
 
     /// Look up a family handle by its string id (e.g. `"cousine"`, `"monaspace-neon"`, `"monaspace-argon"`).
@@ -735,13 +760,20 @@ impl FontAtlas {
             }
         }
 
-        let cache_key = (fam_idx, face as u8, text.to_owned());
-        if let Some(&slot) = self.cluster_cache.get(&cache_key) {
+        let face_key = (fam_idx, face as u8);
+        if let Some(&slot) = self
+            .cluster_cache
+            .get(&face_key)
+            .and_then(|map| map.get(text))
+        {
             return slot;
         }
 
         let slot = self.resolve_cluster_uncached(family, face, text);
-        self.cluster_cache.insert(cache_key, slot);
+        self.cluster_cache
+            .entry(face_key)
+            .or_default()
+            .insert(text.to_owned(), slot);
         slot
     }
 
@@ -1411,4 +1443,158 @@ fn parse_and_vary<'a>(
         }
     }
     Ok(face)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+    use std::path::Path;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    #[ignore = "baseline microbench for Bet B1; run in --release with -- --ignored --nocapture"]
+    fn bench_b1_cluster_cache_hits() {
+        const BATCHES: usize = 200;
+        const LOOKUPS_PER_BATCH: usize = 1_000;
+        const TOTAL_LOOKUPS: usize = BATCHES * LOOKUPS_PER_BATCH;
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let emoji =
+            crate::EmojiSheetIndex::load(&workspace_root.join("assets/atlas/emoji-sheet.bin"))
+                .expect("load emoji-sheet.bin");
+        let mut atlas = FontAtlas::load(&specs)
+            .expect("load default font chain")
+            .with_emoji_source(emoji);
+        let family = atlas
+            .family_id(crate::MONASPACE_NEON_FAMILY)
+            .unwrap_or_else(|| atlas.default_family());
+
+        let clusters: [&str; 32] = [
+            "e\u{0301}",
+            "a\u{0308}",
+            "o\u{0302}",
+            "u\u{0300}",
+            "n\u{0303}",
+            "c\u{0327}",
+            "A\u{030A}",
+            "s\u{030C}",
+            "x\u{0301}",
+            "q\u{0308}\u{0304}",
+            "a\u{0301}\u{0323}",
+            "o\u{0304}\u{0301}",
+            "i\u{0308}",
+            "z\u{0307}",
+            "g\u{0306}",
+            "u\u{030B}",
+            "\u{1F469}\u{200D}\u{1F4BB}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{2705}\u{FE0F}",
+            "\u{26A0}\u{FE0F}",
+            "\u{2764}\u{FE0F}",
+            "\u{2764}\u{FE0E}",
+            "\u{2728}\u{FE0F}",
+            "\u{1F44D}\u{1F3FD}",
+            "\u{1F44B}\u{1F3FC}",
+            "\u{1F1FA}\u{1F1F8}",
+            "\u{1F1EF}\u{1F1F5}",
+            "1\u{FE0F}\u{20E3}",
+            "2\u{FE0F}\u{20E3}",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "\u{2699}\u{FE0F}",
+            "\u{270F}\u{FE0F}",
+        ];
+        for &c in &clusters {
+            assert!(c.chars().count() >= 2, "cluster {c:?} must be multi-scalar");
+            let slot = atlas.cluster(family, Face::Regular, c);
+            black_box(slot);
+        }
+        let cached_count =
+            |a: &FontAtlas| -> usize { a.cluster_cache.values().map(HashMap::len).sum() };
+        assert_eq!(cached_count(&atlas), clusters.len());
+
+        let mut batch_ns = Vec::with_capacity(BATCHES);
+        let mut slot_acc = 0u32;
+        let total_start = Instant::now();
+        for batch in 0..BATCHES {
+            let t0 = Instant::now();
+            let base = batch * LOOKUPS_PER_BATCH;
+            for j in 0..LOOKUPS_PER_BATCH {
+                let cluster = black_box(clusters[(base + j) & 31]);
+                let slot = atlas.cluster(family, Face::Regular, cluster);
+                slot_acc = slot_acc.wrapping_add(slot);
+            }
+            batch_ns.push(t0.elapsed().as_nanos());
+        }
+        let total_ms = total_start.elapsed().as_secs_f64() * 1e3;
+        black_box(slot_acc);
+        assert_eq!(
+            cached_count(&atlas),
+            clusters.len(),
+            "all timed lookups must hit cluster_cache"
+        );
+
+        batch_ns.sort_unstable();
+        let p50_ns = batch_ns[BATCHES / 2] as f64 / LOOKUPS_PER_BATCH as f64;
+        let p95_ns = batch_ns[((BATCHES - 1) * 95) / 100] as f64 / LOOKUPS_PER_BATCH as f64;
+        let mean_ns = batch_ns.iter().sum::<u128>() as f64 / TOTAL_LOOKUPS as f64;
+        println!(
+            "bench_b1_cluster_cache_hits clusters={} lookups={TOTAL_LOOKUPS}: \
+             p50={p50_ns:.1} ns/lookup p95={p95_ns:.1} ns/lookup mean={mean_ns:.1} ns/lookup \
+             total={total_ms:.2} ms",
+            clusters.len(),
+        );
+    }
+
+    #[test]
+    fn cluster_cache_hits_preserve_slots_and_invalidate_on_emoji_source_change() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates/")
+            .parent()
+            .expect("workspace root");
+        let specs = crate::default_font_chain(&workspace_root.join("assets/fonts"));
+        let mut atlas = FontAtlas::load(&specs).expect("load default font chain");
+        let epoch_initial = atlas.routing_epoch();
+
+        let other = FontAtlas::load(&specs).expect("load second atlas");
+        assert_ne!(
+            other.routing_epoch(),
+            epoch_initial,
+            "freshly loaded atlases must carry distinct routing epochs"
+        );
+
+        let family = atlas
+            .family_id(crate::MONASPACE_NEON_FAMILY)
+            .unwrap_or_else(|| atlas.default_family());
+        let reg_e = atlas.cluster(family, Face::Regular, "e\u{0301}");
+        let bold_e = atlas.cluster(family, Face::Bold, "e\u{0301}");
+        assert_ne!(reg_e, BLANK_SLOT);
+        assert_eq!(atlas.cluster(family, Face::Regular, "e\u{0301}"), reg_e);
+        assert_eq!(atlas.cluster(family, Face::Bold, "e\u{0301}"), bold_e);
+        assert_eq!(atlas.cluster_cache.len(), 2);
+
+        let emoji =
+            crate::EmojiSheetIndex::load(&workspace_root.join("assets/atlas/emoji-sheet.bin"))
+                .expect("load emoji-sheet.bin");
+        let heart_before = atlas.cluster(family, Face::Regular, "\u{2764}\u{FE0F}");
+        atlas.set_emoji_source(Some(Arc::new(emoji)));
+        assert_ne!(atlas.routing_epoch(), epoch_initial);
+        assert!(atlas.cluster_cache.is_empty());
+
+        let heart_after = atlas.cluster(family, Face::Regular, "\u{2764}\u{FE0F}");
+        assert_ne!(heart_after, BLANK_SLOT);
+        assert_ne!(heart_after, heart_before);
+        assert!(atlas.is_bitmap_slot(heart_after));
+        assert_eq!(
+            atlas.cluster(family, Face::Regular, "\u{2764}\u{FE0F}"),
+            heart_after
+        );
+    }
 }

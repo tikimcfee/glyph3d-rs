@@ -1,6 +1,7 @@
 //! Agent View panel input/state types, colour/style helpers, and shared micro-widgets.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wall_core::agent_views::{
     AgentViewDescriptor, AgentViews, AgentViewsHost, ScreenPlacement, VisibleScreenPlacement,
@@ -19,8 +20,8 @@ use super::logic::{
 /// One open Agent View card to draw this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentViewCardInput {
-    /// Snapshot descriptor from [`AgentViews::describe`].
-    pub view: AgentViewDescriptor,
+    /// Snapshot descriptor from [`AgentViews::describe_arc`].
+    pub view: Arc<AgentViewDescriptor>,
     /// Per-frame screen placement from [`AgentViews::screen_placement_of`].
     pub placement: VisibleScreenPlacement,
     /// Optional screen rectangle of the attached terminal window (body + title bar, in the same
@@ -69,7 +70,7 @@ impl AgentViewPanelInput {
             else {
                 continue;
             };
-            let Some(view) = views.describe(host, id) else {
+            let Some(view) = views.describe_arc(host, id) else {
                 continue;
             };
             let terminal_screen_rect = host.terminal(id).map(|term| {

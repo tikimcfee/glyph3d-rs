@@ -15,7 +15,9 @@ use term_cells::Screen;
 
 use super::cell::{CellGpu, CellLinkHover, CellSelection};
 use super::glyphs::GlyphSource;
-use super::labels::{Label, LabelGlyphGpu, LabelHeight};
+use super::labels::{
+    measure_label_width_cached, Label, LabelGlyphGpu, LabelHeight, LabelShapeCache,
+};
 use super::metrics::CellMetrics;
 use super::paper::PaperStyle;
 use super::shapes::{Shape, ShapeGpu};
@@ -158,6 +160,7 @@ pub struct WallRenderer {
     pack_scratch: Vec<CellGpu>,
     shape_scratch: Vec<ShapeGpu>,
     label_scratch: Vec<LabelGlyphGpu>,
+    label_cache: LabelShapeCache,
     draw_runs: Vec<DrawRun>,
     last_culled_terminals: usize,
     last_far_lod_terminals: usize,
@@ -266,6 +269,7 @@ impl WallRenderer {
         }
         self.metrics = self.glyphs.cell_metrics();
         self.glyphs.apply_line_metrics(&mut self.style);
+        self.label_cache.clear();
         self.shared_bg = make_shared_bg(
             device,
             &self.shared_bgl,
@@ -279,10 +283,30 @@ impl WallRenderer {
         Ok(true)
     }
 
+    /// Borrow the renderer's active metrics, font atlas, family, and cross-frame label
+    /// shaping cache for chrome layout builders.
+    pub fn chrome_fonts(&mut self) -> crate::chrome::ChromeFonts<'_> {
+        let metrics = self.metrics;
+        let family = self.glyphs.family();
+        crate::chrome::ChromeFonts::with_cache(
+            metrics,
+            self.glyphs.atlas_mut(),
+            family,
+            &mut self.label_cache,
+        )
+    }
+
     /// Measure the unclipped world width of `text` drawn at `height` under `zoom`.
     pub fn measure_label_width(&mut self, text: &str, height: LabelHeight, zoom: f32) -> f32 {
-        self.glyphs
-            .measure_label_width(text, height.resolve_world(zoom))
+        let family = self.glyphs.family();
+        measure_label_width_cached(
+            self.metrics,
+            self.glyphs.atlas_mut(),
+            &mut self.label_cache,
+            family,
+            text,
+            height.resolve_world(zoom),
+        )
     }
 
     pub fn style(&self) -> &WallStyle {

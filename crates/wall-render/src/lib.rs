@@ -37,7 +37,11 @@ pub use glyphs::{GlyphSource, GlyphSyncStats, SparseEmojiLayout};
 #[cfg(feature = "wgpu")]
 pub use golden::render_wall_golden_offscreen;
 pub use golden::WallGoldenScene;
-pub use labels::{measure_label_width, pack_label_glyphs, Label, LabelGlyphGpu, LabelHeight};
+pub use labels::{
+    measure_label_width, measure_label_width_cached, pack_label_glyphs, pack_label_glyphs_cached,
+    CachedLabelShape, Label, LabelGlyphGpu, LabelHeight, LabelShapeCache,
+    DEFAULT_LABEL_CACHE_CAPACITY,
+};
 pub use metrics::{snap_cell_dimension, CellMetrics, WorldRect};
 pub use paper::PaperStyle;
 #[cfg(feature = "wgpu")]

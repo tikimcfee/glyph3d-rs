@@ -333,12 +333,7 @@ impl App {
         }
         let paper = {
             let metrics = g.renderer.metrics();
-            let family = g.renderer.font_family();
-            let mut fonts = wall_render::chrome::ChromeFonts::new(
-                metrics,
-                g.renderer.glyphs_mut().atlas_mut(),
-                family,
-            );
+            let mut fonts = g.renderer.chrome_fonts();
             let hovered_conn = self
                 .hovered_conn_action
                 .as_ref()

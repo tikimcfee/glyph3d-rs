@@ -458,6 +458,7 @@ impl WallRenderer {
             pack_scratch: Vec::new(),
             shape_scratch: Vec::new(),
             label_scratch: Vec::new(),
+            label_cache: super::LabelShapeCache::default(),
             draw_runs: Vec::new(),
             last_culled_terminals: 0,
             last_far_lod_terminals: 0,

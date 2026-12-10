@@ -266,7 +266,7 @@ pub(super) fn render_header(
     unread_count: usize,
     out: &mut Vec<String>,
 ) {
-    let view = &card.view;
+    let view = card.view.as_ref();
     let s = m.s;
     let bg = if focused {
         rgb_hex(0x16402c)
@@ -938,7 +938,7 @@ mod tests {
             view.side = side;
             AgentViewPanelInput {
                 cards: vec![AgentViewCardInput {
-                    view,
+                    view: std::sync::Arc::new(view),
                     placement: placement_at(400, 100, 448, 272, 1.0, true),
                     terminal_screen_rect: None,
                 }],
@@ -1098,7 +1098,7 @@ mod tests {
         let vp = egui::vec2(1000.0, 700.0);
         let input = AgentViewPanelInput {
             cards: vec![AgentViewCardInput {
-                view: sample_descriptor("t1"),
+                view: std::sync::Arc::new(sample_descriptor("t1")),
                 placement: placement_at(610, 200, 240, 220, 1.0, true),
                 terminal_screen_rect: Some(term_rect),
             }],
@@ -1160,7 +1160,7 @@ mod tests {
         view.side = AgentSide::Right;
         let input = AgentViewPanelInput {
             cards: vec![AgentViewCardInput {
-                view,
+                view: std::sync::Arc::new(view),
                 placement: placement_at(400, 100, 448, 272, 1.0, true),
                 terminal_screen_rect: None,
             }],

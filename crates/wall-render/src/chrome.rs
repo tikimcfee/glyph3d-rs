@@ -20,7 +20,9 @@ use wall_core::labels::{
 use wall_core::sidebar::AgentStatus;
 
 use super::camera::WallCamera;
-use super::labels::{measure_label_width, Label, LabelHeight};
+use super::labels::{
+    measure_label_width, measure_label_width_cached, Label, LabelHeight, LabelShapeCache,
+};
 use super::metrics::{CellMetrics, WorldRect};
 use super::paper::PaperStyle;
 use super::shapes::{
@@ -293,12 +295,13 @@ impl Default for ChromeView {
     }
 }
 
-/// Font metrics, mutable [`FontAtlas`], and active [`FamilyId`] bundled for
-/// chrome builders that measure or emit text [`Label`]s.
+/// Font metrics, mutable [`FontAtlas`], active [`FamilyId`], and optional cross-frame
+/// [`LabelShapeCache`] bundled for chrome builders that measure or emit text [`Label`]s.
 pub struct ChromeFonts<'a> {
     pub metrics: CellMetrics,
     pub atlas: &'a mut FontAtlas,
     pub family: FamilyId,
+    pub cache: Option<&'a mut LabelShapeCache>,
 }
 
 impl<'a> ChromeFonts<'a> {
@@ -307,6 +310,38 @@ impl<'a> ChromeFonts<'a> {
             metrics,
             atlas,
             family,
+            cache: None,
+        }
+    }
+
+    pub fn with_cache(
+        metrics: CellMetrics,
+        atlas: &'a mut FontAtlas,
+        family: FamilyId,
+        cache: &'a mut LabelShapeCache,
+    ) -> Self {
+        Self {
+            metrics,
+            atlas,
+            family,
+            cache: Some(cache),
+        }
+    }
+
+    /// Measure the unclipped world width of `text` drawn at `height_world`, hitting the
+    /// cross-frame [`LabelShapeCache`] when attached.
+    #[inline]
+    pub fn measure_width(&mut self, text: &str, height_world: f32) -> f32 {
+        match self.cache.as_deref_mut() {
+            Some(cache) => measure_label_width_cached(
+                self.metrics,
+                self.atlas,
+                cache,
+                self.family,
+                text,
+                height_world,
+            ),
+            None => measure_label_width(self.metrics, self.atlas, self.family, text, height_world),
         }
     }
 }
@@ -557,13 +592,7 @@ pub fn push_title_bar(
         let pill_text_h = bar_h * 0.50;
         let pill_h = bar_h * 0.72;
         let pill_pad_x = bar_h * 0.30;
-        let text_w = measure_label_width(
-            fonts.metrics,
-            fonts.atlas,
-            fonts.family,
-            pill_text,
-            pill_text_h,
-        );
+        let text_w = fonts.measure_width(pill_text, pill_text_h);
         let pill_w = text_w + 2.0 * pill_pad_x;
         let avail_for_pill = (strip.width() - reserve - 2.0 * inset).max(0.0);
         if desc.name_visible && pill_w > 0.0 && pill_w <= avail_for_pill {
@@ -606,13 +635,7 @@ pub fn push_title_bar(
 
     let room = (strip.width() - 2.0 * inset - reserve - conn_pill_reserve).max(0.0);
     let natural_h = bar_h * style.title_text_fraction;
-    let full_w = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        &full_title,
-        natural_h,
-    );
+    let full_w = fonts.measure_width(&full_title, natural_h);
     let text_h = if room <= 0.0 {
         0.0
     } else if full_w > room && full_w > 1e-6 {
@@ -643,10 +666,9 @@ pub fn push_title_bar(
         if let Some(st) = desc.agent_status {
             let suffix = format!(" · {}", st.word());
             let base_name = full_title.strip_suffix(&suffix).unwrap_or(desc.title);
-            let w_name =
-                measure_label_width(fonts.metrics, fonts.atlas, fonts.family, base_name, text_h);
+            let w_name = fonts.measure_width(base_name, text_h);
             let sep = " · ";
-            let w_sep = measure_label_width(fonts.metrics, fonts.atlas, fonts.family, sep, text_h);
+            let w_sep = fonts.measure_width(sep, text_h);
             if !base_name.is_empty() {
                 labels.push(
                     Label::new(
@@ -834,13 +856,7 @@ pub fn push_group_frame(
             .map_or(header_rect.max.x, |r| r.min(header_rect.max.x));
         let room = (right - header_rect.min.x - 2.0 * inset).max(0.0);
         let natural_h = bar_h * style.title_text_fraction;
-        let full_w = measure_label_width(
-            fonts.metrics,
-            fonts.atlas,
-            fonts.family,
-            desc.name,
-            natural_h,
-        );
+        let full_w = fonts.measure_width(desc.name, natural_h);
         let text_h = if room <= 0.0 {
             0.0
         } else if full_w > room && full_w > 1e-6 {
@@ -974,8 +990,7 @@ pub fn push_team_chips(
             // screen (readable even when the chip is a bare pill).
             let h = view.css_to_world(20.0);
             let text_h = view.css_to_world(12.0);
-            let w = measure_label_width(fonts.metrics, fonts.atlas, fonts.family, c.full, text_h)
-                + h * 0.8;
+            let w = fonts.measure_width(c.full, text_h) + h * 0.8;
             let min = Vec2::new(c.rect.min.x, c.rect.max.y + h * 0.25);
             let tip = WorldRect::new(min, min + Vec2::new(w, h));
             shapes.push(Shape::Rect(RectShape {
@@ -1377,13 +1392,7 @@ pub fn measure_map_label_css(
     style: &ChromeStyle,
     text: &str,
 ) -> (f64, f64) {
-    let text_w_css = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        text,
-        style.map_label_font_px,
-    );
+    let text_w_css = fonts.measure_width(text, style.map_label_font_px);
     let w = (f64::from(text_w_css).ceil()) + 2.0 * f64::from(style.map_label_pad_x_px) + 2.0;
     (w, f64::from(style.map_label_height_px))
 }
@@ -1444,13 +1453,7 @@ pub fn push_map_label(
             pill_min,
             leader_to,
         } => {
-            let text_w_world = measure_label_width(
-                fonts.metrics,
-                fonts.atlas,
-                fonts.family,
-                desc.text,
-                text_h_world,
-            );
+            let text_w_world = fonts.measure_width(desc.text, text_h_world);
             let pill_w = text_w_world + 2.0 * pad_x_world;
             let pill_h = view.css_to_world(style.map_label_height_px);
             let pill = WorldRect::new(pill_min, pill_min + Vec2::new(pill_w, pill_h));
@@ -1528,13 +1531,7 @@ pub fn push_map_label(
     }));
 
     if !desc.text.is_empty() && pill_rect.width() > 0.0 && pill_rect.height() > 0.0 {
-        let text_w_world = measure_label_width(
-            fonts.metrics,
-            fonts.atlas,
-            fonts.family,
-            desc.text,
-            text_h_world,
-        );
+        let text_w_world = fonts.measure_width(desc.text, text_h_world);
         let text_x =
             (pill_rect.center().x - 0.5 * text_w_world).max(pill_rect.min.x + pad_x_world * 0.5);
         let text_top_y = pill_rect.center().y + 0.5 * text_h_world;
@@ -1644,13 +1641,7 @@ pub fn push_notice(
     let pad_y_px = view.phys_px(style.notice_pad_y_px);
 
     // Measure text in physical pixels (`height_world = natural_font_px` gives width in physical px!).
-    let natural_text_w_px = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        desc.text,
-        natural_font_px,
-    );
+    let natural_text_w_px = fonts.measure_width(desc.text, natural_font_px);
     let max_text_w_px = (max_pill_w - 2.0 * pad_x_px).max(16.0);
     // Shrink font slightly if the notice exceeds 80% of viewport width so the whole message stays readable.
     let font_px = if natural_text_w_px > max_text_w_px && natural_text_w_px > 1e-4 {
@@ -1658,9 +1649,7 @@ pub fn push_notice(
     } else {
         natural_font_px
     };
-    let text_w_px =
-        measure_label_width(fonts.metrics, fonts.atlas, fonts.family, desc.text, font_px)
-            .min(max_text_w_px);
+    let text_w_px = fonts.measure_width(desc.text, font_px).min(max_text_w_px);
     let pill_w_px = (text_w_px + 2.0 * pad_x_px).min(max_pill_w);
     let pill_h_px = natural_font_px + 2.0 * pad_y_px;
 
@@ -1847,13 +1836,7 @@ pub fn push_scrollback_indicator(
     let text_h_world = font_phys / zoom;
     let pad_x = view.css_to_world(5.0);
     let pill_h = view.css_to_world(16.0);
-    let text_w = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        &badge_text,
-        text_h_world,
-    );
+    let text_w = fonts.measure_width(&badge_text, text_h_world);
     let max_pill_w = (desc.body_rect.width() - view.css_to_world(16.0)).max(0.0);
     let pill_w = (text_w + 2.0 * pad_x).min(max_pill_w);
     if pill_w <= 2.0 * pad_x {
@@ -2003,31 +1986,18 @@ pub fn push_conn_overlay(
     let btn_h = view.css_to_world(22.0);
     let btn_pad_x = view.css_to_world(12.0);
 
-    let head_w_nat = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        &desc.overlay.heading,
-        head_natural,
-    );
+    let head_w_nat = fonts.measure_width(&desc.overlay.heading, head_natural);
     let detail_w_nat = if desc.overlay.detail.is_empty() {
         0.0
     } else {
-        measure_label_width(
-            fonts.metrics,
-            fonts.atlas,
-            fonts.family,
-            &desc.overlay.detail,
-            detail_natural,
-        )
+        fonts.measure_width(&desc.overlay.detail, detail_natural)
     };
     let btn_label = desc.overlay.action.map(|a| match a {
         PanelOverlayAction::Retry => "Retry",
         PanelOverlayAction::Dismiss => "Dismiss",
     });
     let btn_w = btn_label.map_or(0.0, |lbl| {
-        measure_label_width(fonts.metrics, fonts.atlas, fonts.family, lbl, btn_text_h)
-            + 2.0 * btn_pad_x
+        fonts.measure_width(lbl, btn_text_h) + 2.0 * btn_pad_x
     });
 
     let desired_inner_w = head_w_nat
@@ -2081,13 +2051,7 @@ pub fn push_conn_overlay(
     }));
 
     let mut cursor_y = center.y + 0.5 * content_h;
-    let head_w = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        &desc.overlay.heading,
-        head_h,
-    );
+    let head_w = fonts.measure_width(&desc.overlay.heading, head_h);
     labels.push(
         Label::new(
             desc.overlay.heading.clone(),
@@ -2102,13 +2066,7 @@ pub fn push_conn_overlay(
 
     if show_detail {
         cursor_y -= gap_y;
-        let det_w = measure_label_width(
-            fonts.metrics,
-            fonts.atlas,
-            fonts.family,
-            &desc.overlay.detail,
-            detail_h,
-        );
+        let det_w = fonts.measure_width(&desc.overlay.detail, detail_h);
         labels.push(
             Label::new(
                 desc.overlay.detail.clone(),
@@ -2141,7 +2099,7 @@ pub fn push_conn_overlay(
             corner_radius_px: view.phys_px(4.0),
             corners: Corners::ALL,
         }));
-        let lbl_w = measure_label_width(fonts.metrics, fonts.atlas, fonts.family, lbl, btn_text_h);
+        let lbl_w = fonts.measure_width(lbl, btn_text_h);
         labels.push(
             Label::new(
                 lbl.to_string(),
@@ -2222,34 +2180,10 @@ pub fn push_resize_confirm_card(
     let confirm_lbl = "Take & resize";
     let cancel_lbl = "Cancel";
 
-    let head_w_nat = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        &desc.confirm.prompt,
-        head_natural,
-    );
-    let detail_w_nat = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        &detail,
-        detail_natural,
-    );
-    let confirm_lbl_w = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        confirm_lbl,
-        btn_text_h,
-    );
-    let cancel_lbl_w = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        cancel_lbl,
-        btn_text_h,
-    );
+    let head_w_nat = fonts.measure_width(&desc.confirm.prompt, head_natural);
+    let detail_w_nat = fonts.measure_width(&detail, detail_natural);
+    let confirm_lbl_w = fonts.measure_width(confirm_lbl, btn_text_h);
+    let cancel_lbl_w = fonts.measure_width(cancel_lbl, btn_text_h);
     let confirm_btn_w = confirm_lbl_w + 2.0 * btn_pad_x;
     let cancel_btn_w = cancel_lbl_w + 2.0 * btn_pad_x;
     let buttons_w = confirm_btn_w + btn_gap + cancel_btn_w;
@@ -2299,13 +2233,7 @@ pub fn push_resize_confirm_card(
     }));
 
     let mut cursor_y = center.y + 0.5 * content_h;
-    let head_w = measure_label_width(
-        fonts.metrics,
-        fonts.atlas,
-        fonts.family,
-        &desc.confirm.prompt,
-        head_h,
-    );
+    let head_w = fonts.measure_width(&desc.confirm.prompt, head_h);
     labels.push(
         Label::new(
             desc.confirm.prompt.clone(),
@@ -2320,8 +2248,7 @@ pub fn push_resize_confirm_card(
 
     if show_detail {
         cursor_y -= gap_y;
-        let det_w =
-            measure_label_width(fonts.metrics, fonts.atlas, fonts.family, &detail, detail_h);
+        let det_w = fonts.measure_width(&detail, detail_h);
         labels.push(
             Label::new(
                 detail,
@@ -2453,8 +2380,7 @@ pub fn push_ime_preedit(
     let cw = desc.cell_size.x;
     let ch = desc.cell_size.y;
     let pad_x = (cw * 0.15).min(ch * 0.25);
-    let measured_w =
-        measure_label_width(fonts.metrics, fonts.atlas, fonts.family, desc.text, ch).max(cw);
+    let measured_w = fonts.measure_width(desc.text, ch).max(cw);
     let max_box_w = desc.body_rect.width().max(cw);
     let box_w = (measured_w + 2.0 * pad_x).min(max_box_w);
 

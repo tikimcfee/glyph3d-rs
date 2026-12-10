@@ -571,17 +571,17 @@ mod tests {
         let input = AgentViewPanelInput {
             cards: vec![
                 AgentViewCardInput {
-                    view: filtered_empty,
+                    view: std::sync::Arc::new(filtered_empty),
                     placement: placement_at(20, 20, 260, 220, 1.0, true),
                     terminal_screen_rect: None,
                 },
                 AgentViewCardInput {
-                    view: no_sess,
+                    view: std::sync::Arc::new(no_sess),
                     placement: placement_at(300, 20, 260, 220, 1.0, false),
                     terminal_screen_rect: None,
                 },
                 AgentViewCardInput {
-                    view: unavailable,
+                    view: std::sync::Arc::new(unavailable),
                     placement: placement_at(580, 20, 260, 220, 1.0, false),
                     terminal_screen_rect: None,
                 },
@@ -619,7 +619,7 @@ mod tests {
         let long_id = view.rows[0].summary.id.clone();
         let input = AgentViewPanelInput {
             cards: vec![AgentViewCardInput {
-                view,
+                view: std::sync::Arc::new(view),
                 placement: placement_at(20, 20, 320, 420, 1.0, true),
                 terminal_screen_rect: None,
             }],

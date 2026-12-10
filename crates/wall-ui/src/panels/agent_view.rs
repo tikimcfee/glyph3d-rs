@@ -101,7 +101,7 @@ pub fn show(
 
     for idx in order_indices {
         let card = &input.cards[idx];
-        let view = &card.view;
+        let view = card.view.as_ref();
         let (outer_rect, scale, badge_mode) =
             placement_in_points(&card.placement, input.units, ppp);
 
@@ -267,7 +267,7 @@ fn render_full_card(
     pointer_pressed_pos: Option<egui::Pos2>,
     out: &mut Vec<String>,
 ) {
-    let view = &card.view;
+    let view = card.view.as_ref();
     let focused = card.placement.focused;
     let m = CardMetrics::for_scale(scale, card.placement.hairline_px);
     apply_scaled_card_style(ui, m);
@@ -1047,7 +1047,7 @@ mod tests {
 
         let fs_input = AgentViewPanelInput {
             cards: vec![AgentViewCardInput {
-                view: sample_descriptor("t1"),
+                view: std::sync::Arc::new(sample_descriptor("t1")),
                 placement: placement_at(40, 40, 260, 360, 1.0, true),
                 terminal_screen_rect: None,
             }],
@@ -1069,7 +1069,7 @@ mod tests {
         ] {
             let input = AgentViewPanelInput {
                 cards: vec![AgentViewCardInput {
-                    view: sample_descriptor("t1"),
+                    view: std::sync::Arc::new(sample_descriptor("t1")),
                     placement: placement_at(20, 20, w, h, scale, true),
                     terminal_screen_rect: None,
                 }],
@@ -1088,7 +1088,7 @@ mod tests {
 
         let card_input = AgentViewPanelInput {
             cards: vec![AgentViewCardInput {
-                view: sample_descriptor("t1"),
+                view: std::sync::Arc::new(sample_descriptor("t1")),
                 placement: placement_at(40, 40, 320, 560, 1.0, false),
                 terminal_screen_rect: None,
             }],
@@ -1311,7 +1311,7 @@ mod tests {
         // Far-zoom badge click -> `wall.reveal t1`
         let badge_input = AgentViewPanelInput {
             cards: vec![AgentViewCardInput {
-                view: sample_descriptor("t1"),
+                view: std::sync::Arc::new(sample_descriptor("t1")),
                 placement: placement_at(40, 40, 84, 26, 0.35, true),
                 terminal_screen_rect: None,
             }],
@@ -1352,7 +1352,7 @@ mod tests {
         let vp = egui::vec2(1280.0, 900.0);
         let input = AgentViewPanelInput {
             cards: vec![AgentViewCardInput {
-                view: sample_descriptor("t1"),
+                view: std::sync::Arc::new(sample_descriptor("t1")),
                 placement: placement_at(400, 100, 448, 272, 1.0, true),
                 terminal_screen_rect: None,
             }],
@@ -1466,22 +1466,22 @@ mod tests {
         let panel_input = AgentViewPanelInput {
             cards: vec![
                 AgentViewCardInput {
-                    view: sample_descriptor("t-main"),
+                    view: std::sync::Arc::new(sample_descriptor("t-main")),
                     placement: placement_at(510, 28, 360, 760, 1.0, true),
                     terminal_screen_rect: None,
                 },
                 AgentViewCardInput {
-                    view: sample_descriptor("t-small"),
+                    view: std::sync::Arc::new(sample_descriptor("t-small")),
                     placement: placement_at(890, 28, 250, 440, 0.70, false),
                     terminal_screen_rect: None,
                 },
                 AgentViewCardInput {
-                    view: sample_descriptor("t-badge"),
+                    view: std::sync::Arc::new(sample_descriptor("t-badge")),
                     placement: placement_at(1160, 28, 112, 28, 0.35, false),
                     terminal_screen_rect: None,
                 },
                 AgentViewCardInput {
-                    view: no_sess,
+                    view: std::sync::Arc::new(no_sess),
                     placement: placement_at(890, 490, 382, 200, 1.0, false),
                     terminal_screen_rect: None,
                 },

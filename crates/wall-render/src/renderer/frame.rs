@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 
 use crate::camera::WallCamera;
-use crate::labels::{pack_label_glyphs, LabelGlyphGpu};
+use crate::labels::{pack_label_glyphs_cached, LabelGlyphGpu};
 use crate::metrics::sanitize_scale;
 use crate::paper::build_paper_uniform;
 use crate::shapes::{expand_shape, ShapeFrameUniform, ShapeGpu};
@@ -195,10 +195,13 @@ impl WallRenderer {
             pending.push((terminals[i].z, 1, Pending::Terminal { idx: i, far_lod }));
         }
         let label_family = self.glyphs.family();
+        let atlas = self.glyphs.atlas_mut();
+        let label_cache = &mut self.label_cache;
         for label in frame.labels {
-            pack_label_glyphs(
+            pack_label_glyphs_cached(
                 self.metrics,
-                self.glyphs.atlas_mut(),
+                atlas,
+                label_cache,
                 label_family,
                 label,
                 camera.zoom,

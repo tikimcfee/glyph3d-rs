@@ -282,20 +282,16 @@ pub fn render_chrome_pattern_offscreen(
         .collect();
 
     let pad = renderer.style().panel_padding;
-    let metrics = renderer.metrics();
     let vp = (glyph_gpu::OFFSCREEN_WIDTH, glyph_gpu::OFFSCREEN_HEIGHT);
-    let family = renderer.font_family();
 
     let probe_cam = WallCamera::new(Vec2::ZERO, 20.0);
     let probe = {
-        let mut fonts =
-            crate::chrome::ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        let mut fonts = renderer.chrome_fonts();
         crate::chrome::build_chrome_pattern_scene(&mut fonts, pad, probe_cam, vp, 1.0, &placed)
     };
     let mut camera = WallCamera::frame_rect(probe.chrome_bounds, vp, 1.06);
     let fitted = {
-        let mut fonts =
-            crate::chrome::ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        let mut fonts = renderer.chrome_fonts();
         crate::chrome::build_chrome_pattern_scene(&mut fonts, pad, camera, vp, 1.0, &placed)
     };
     camera = WallCamera::frame_rect(fitted.chrome_bounds, vp, 1.06);
@@ -304,8 +300,7 @@ pub fn render_chrome_pattern_offscreen(
             (camera.zoom * zoom_multiplier).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
     }
     let chrome = {
-        let mut fonts =
-            crate::chrome::ChromeFonts::new(metrics, renderer.glyphs_mut().atlas_mut(), family);
+        let mut fonts = renderer.chrome_fonts();
         crate::chrome::build_chrome_pattern_scene(&mut fonts, pad, camera, vp, 1.0, &placed)
     };
     let frame = WallFrame {
