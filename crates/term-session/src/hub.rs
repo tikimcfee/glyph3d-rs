@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use termd_client::{
-    subscribe_raw, Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Role, Subscribe,
-    Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
+    subscribe_raw, Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Mode, Role,
+    Subscribe, Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
 };
 use wall_core::conn::PanelConnState;
 
@@ -90,6 +90,20 @@ pub enum DaemonEvent {
     UpgradeFailed { message: String },
 }
 
+/// Which `subscribe.mode` a [`SessionHub`] asks for on the terminals it shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubscribeMode {
+    /// `cells` (protocol 1.11 `CELLS` frames, no local VT parse) when the daemon advertises
+    /// feature `cells`; otherwise `raw`, logged loudly once per hub.
+    #[default]
+    Auto,
+    /// Always `raw`: `g3d-termd` sends PTY bytes and the session parses them with `glyph-vt`
+    /// (differential parity tests and pre-1.11 behavior).
+    Raw,
+    /// Always `cells`; a daemon without the feature refuses the subscribe.
+    Cells,
+}
+
 /// Configuration for [`SessionHub::open_with`].
 #[derive(Clone, Debug)]
 pub struct HubOptions {
@@ -97,6 +111,7 @@ pub struct HubOptions {
     pub connect: ConnectOptions,
     pub theme: Theme,
     pub coalesce: CoalescePolicy,
+    pub subscribe_mode: SubscribeMode,
 }
 
 impl Default for HubOptions {
@@ -106,6 +121,7 @@ impl Default for HubOptions {
             connect: ConnectOptions::default(),
             theme: Theme::default(),
             coalesce: CoalescePolicy::default(),
+            subscribe_mode: SubscribeMode::default(),
         }
     }
 }
@@ -311,6 +327,8 @@ pub(crate) struct HubInner {
     status_wake_all: AtomicBool,
     theme: Mutex<Theme>,
     options: HubOptions,
+    /// The `SubscribeMode::Auto` fallback to `raw` was already logged for this hub.
+    cells_fallback_logged: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -343,6 +361,40 @@ impl Drop for HubInner {
 }
 
 impl HubInner {
+    /// The one cells-vs-raw negotiation for every subscribe this hub sends
+    /// ([`SessionHub::spawn`] and every attach path through `prepare_subscribe`).
+    ///
+    /// A `raw` request becomes `cells` under [`SubscribeMode::Cells`], or under
+    /// [`SubscribeMode::Auto`] when the daemon advertises feature `cells`; `history_rows` is
+    /// dropped from a `cells` request (the daemon ignores it; scrollback comes from `Op::View`).
+    pub(crate) fn negotiate_mode(&self, req: &mut Subscribe, welcome: &Welcome) {
+        if req.mode == Mode::Raw {
+            let cells = match self.options.subscribe_mode {
+                SubscribeMode::Raw => false,
+                SubscribeMode::Cells => true,
+                SubscribeMode::Auto => {
+                    let supported = welcome.has_feature("cells");
+                    if !supported && !self.cells_fallback_logged.swap(true, Ordering::Relaxed) {
+                        let msg = format!(
+                            "g3d-termd {:?} ({}) lacks feature \"cells\" (protocol 1.11); \
+                             subscribing raw and parsing VT locally",
+                            welcome.proto, welcome.daemon
+                        );
+                        log::warn!("{msg}");
+                        eprintln!("term-session: {msg}");
+                    }
+                    supported
+                }
+            };
+            if cells {
+                req.mode = Mode::Cells;
+            }
+        }
+        if req.mode == Mode::Cells {
+            req.history_rows = None;
+        }
+    }
+
     pub(crate) fn termd_handle(&self) -> TermdHandle {
         self.termd_handle.clone()
     }
@@ -473,6 +525,7 @@ impl SessionHub {
             status_wake_all: AtomicBool::new(false),
             theme: Mutex::new(options.theme.clone()),
             options,
+            cells_fallback_logged: AtomicBool::new(false),
             wake,
         });
 
@@ -589,7 +642,8 @@ impl SessionHub {
         let pending = self.inner.begin_subscribe_n(1);
         let sub = self.inner.termd_handle().subscribe_with(&effective)?;
         let state_events = effective.state_events.unwrap_or(false);
-        self.start_subscribed_session(&effective.id, sub, seed, state_events, pending)
+        let cells = effective.mode == Mode::Cells;
+        self.start_subscribed_session(&effective.id, sub, seed, state_events, cells, pending)
     }
 
     /// Pipelines `N` subscriptions in ONE socket write burst (`1 RTT` total), returning each
@@ -638,6 +692,7 @@ impl SessionHub {
                         sub,
                         seed.clone(),
                         state_events,
+                        req.mode == Mode::Cells,
                         inbox,
                     ));
                 }
@@ -664,6 +719,7 @@ impl SessionHub {
     fn prepare_subscribe(&self, opts: &Subscribe, seed: &SessionSeed) -> Subscribe {
         let welcome = self.inner.termd_handle().welcome();
         let mut effective = opts.clone();
+        self.inner.negotiate_mode(&mut effective, &welcome);
         if effective.state_events.is_none() && welcome.has_feature("state_table") {
             effective.state_events = Some(true);
         }
@@ -682,13 +738,14 @@ impl SessionHub {
         sub: Subscription,
         seed: SessionSeed,
         state_events: bool,
+        cells: bool,
         pending: PendingSubscribeGuard<'_>,
     ) -> Result<TerminalSession, Error> {
         let inbox = Arc::new(SessionInbox::new(
             self.inner.options.coalesce.inbox_max_bytes,
         ));
         pending.finish(sub.handle, Arc::clone(&inbox));
-        self.spawn_session_with_inbox(id, sub, seed, state_events, inbox)
+        self.spawn_session_with_inbox(id, sub, seed, state_events, cells, inbox)
     }
 
     fn spawn_session_with_inbox(
@@ -697,6 +754,7 @@ impl SessionHub {
         sub: Subscription,
         seed: SessionSeed,
         state_events: bool,
+        cells: bool,
         inbox: Arc<SessionInbox>,
     ) -> Result<TerminalSession, Error> {
         let welcome = self.inner.termd_handle().welcome();
@@ -737,6 +795,7 @@ impl SessionHub {
             seed.window_suspended,
             seed.dismissible_on_close,
             state_events,
+            cells,
             self.inner.current_theme(),
             self.inner.options.coalesce,
             inbox,
@@ -769,10 +828,12 @@ impl SessionHub {
         };
         let welcome = self.inner.termd_handle().welcome();
         let state_events = welcome.has_feature("state_table");
-        let sub_req = Subscribe {
+        let mut sub_req = Subscribe {
             state_events: state_events.then_some(true),
             ..subscribe_raw(&opts.id, Role::Own)
         };
+        self.inner.negotiate_mode(&mut sub_req, &welcome);
+        let cells = sub_req.mode == Mode::Cells;
         let pending = self.inner.begin_subscribe_n(1);
         let (created, sub) = self
             .inner
@@ -784,6 +845,7 @@ impl SessionHub {
             sub,
             SessionSeed::default(),
             state_events,
+            cells,
             pending,
         )
     }
@@ -955,6 +1017,7 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
     let handle = match &ev {
         Event::State { handle, .. }
         | Event::Output { handle, .. }
+        | Event::Cells { handle, .. }
         | Event::Repaint { handle, .. }
         | Event::Size { handle, .. }
         | Event::Title { handle, .. }

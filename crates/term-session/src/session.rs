@@ -1,10 +1,18 @@
 //! Per-terminal session: single-writer `TerminalView` driven by `g3d-termd` 1.10 `EVENT state`,
-//! dedicated `Vt` worker thread, double-buffered `Screen` swap, `Op::Suspend` visibility gating,
+//! dedicated worker thread, double-buffered `Screen` swap, `Op::Suspend` visibility gating,
 //! separate `Reply -> Notice/TakeRefusal` channel, and sole ownership-recovery controller.
+//!
+//! The worker fills `working_screen` one of two ways: a `raw` subscription feeds `OUTPUT` /
+//! `REPAINT` bytes through a local `glyph_vt::Vt`; a protocol 1.11 `cells` subscription applies
+//! `CELLS` frames through the semantic mirror in `crate::cells` (no local VT parse), taking modes
+//! and title from `EVENT state` and DECSET 2026 from `SYNC_ACTIVE`. Selection text and links are
+//! read from the published `Screen` in both cases (`crate::screen_text`).
 
+use crate::cells::{CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
 use crate::hub::HubInner;
 use crate::inbox::{SessionInbox, WorkerControl};
+use crate::screen_text;
 use glyph_vt::{Theme, Vt};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -113,13 +121,18 @@ pub struct TakeRefusal {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStats {
     pub bytes_parsed: u64,
-    /// Total raw `OUTPUT` + `REPAINT` VT payload bytes already reflected in the latest published
-    /// [`Screen`] snapshot (lags [`Self::bytes_parsed`] while output is held by the coalescer).
+    /// Total raw `OUTPUT` + `REPAINT` VT payload bytes (for `cells` sessions: the first frame's
+    /// size, then the PTY `seq` advance of each live frame) already reflected in the latest
+    /// published [`Screen`] snapshot (lags [`Self::bytes_parsed`] while the coalescer holds).
     pub published_bytes: u64,
     pub publishes: u64,
     pub resizes_sent: u64,
     pub repaints_sent: u64,
     pub vt_errors: u64,
+    /// Protocol 1.11 `CELLS` frames received (cells subscriptions only).
+    pub cells_frames: u64,
+    /// Total `CELLS` payload bytes received.
+    pub cells_wire_bytes: u64,
 }
 
 /// Accumulated per-fill delta across all [`Vt::fill`] runs between two window
@@ -291,6 +304,8 @@ pub(crate) struct SessionShared {
     resizes_sent: AtomicU64,
     repaints_sent: AtomicU64,
     vt_errors: AtomicU64,
+    cells_frames: AtomicU64,
+    cells_wire_bytes: AtomicU64,
     resize_asked: AtomicBool,
     pending_live: AtomicBool,
     dismissible_on_close: AtomicBool,
@@ -545,6 +560,7 @@ impl TerminalSession {
         window_suspended: bool,
         dismissible_on_close: bool,
         state_events: bool,
+        cells_mode: bool,
         theme: Theme,
         policy: CoalescePolicy,
         inbox: Arc<SessionInbox>,
@@ -603,6 +619,8 @@ impl TerminalSession {
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
             vt_errors: AtomicU64::new(0),
+            cells_frames: AtomicU64::new(0),
+            cells_wire_bytes: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             dismissible_on_close: AtomicBool::new(dismissible_on_close),
@@ -637,6 +655,7 @@ impl TerminalSession {
                     panel_visible,
                     window_suspended,
                     state_events,
+                    cells_mode,
                     theme,
                     policy,
                     worker_vt,
@@ -1040,6 +1059,8 @@ impl TerminalSession {
             resizes_sent: self.shared.resizes_sent.load(Ordering::Relaxed),
             repaints_sent: self.shared.repaints_sent.load(Ordering::Relaxed),
             vt_errors: self.shared.vt_errors.load(Ordering::Relaxed),
+            cells_frames: self.shared.cells_frames.load(Ordering::Relaxed),
+            cells_wire_bytes: self.shared.cells_wire_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -1109,30 +1130,25 @@ impl TerminalSession {
         std::mem::take(&mut self.last_take_refusals)
     }
 
+    /// Stream text of the displayed screen between two cell boundaries (`Vt::text` rules;
+    /// read from the last [`Self::pump`]ed screen, for `raw` and `cells` sessions alike).
     pub fn text(&self, col0: u16, row0: u16, col1: u16, row1: u16) -> String {
-        self.vt
-            .lock()
-            .expect("vt mutex poisoned")
-            .text(col0, row0, col1, row1)
+        screen_text::text(&self.front_screen, col0, row0, col1, row1)
     }
 
+    /// Rectangular selection text of the displayed screen (`Vt::block_text` rules).
     pub fn block_text(&self, col0: u16, row0: u16, col1: u16, row1: u16) -> String {
-        self.vt
-            .lock()
-            .expect("vt mutex poisoned")
-            .block_text(col0, row0, col1, row1)
+        screen_text::block_text(&self.front_screen, col0, row0, col1, row1)
     }
 
+    /// One displayed row, trailing whitespace trimmed (`Vt::row_text` rules).
     pub fn row_text(&self, row: u16) -> String {
-        self.vt.lock().expect("vt mutex poisoned").row_text(row)
+        screen_text::row_text(&self.front_screen, row)
     }
 
+    /// The `OSC 8` hyperlink URI under a displayed cell (a wide tail resolves its head).
     pub fn link_at(&self, col: u16, row: u16) -> Option<String> {
-        self.vt
-            .lock()
-            .expect("vt mutex poisoned")
-            .hyperlink(col, row)
-            .map(str::to_owned)
+        self.front_screen.hyperlink_at(col, row).map(str::to_owned)
     }
 
     // ── Synchronous RPCs (replies NEVER mutate `TerminalView`) ───────────────
@@ -1406,30 +1422,79 @@ pub(crate) fn daemon_repaints_after_grow(proto: [u32; 2]) -> bool {
     proto[0] > 1 || (proto[0] == 1 && proto[1] >= 6)
 }
 
-/// Merges authoritative `g3d-termd` 1.10 `EVENT state` `WireModes` onto a `term_cells::Modes`
-/// baseline (preserving local VT-parsed `kitty_keyboard`, `synchronized_output`, and specific
-/// `MouseTracking` / `MouseFormat` variants when mouse reporting is active).
+/// Merges authoritative `g3d-termd` `EVENT state` `WireModes` onto a `term_cells::Modes`
+/// baseline.
+///
+/// A 1.11 daemon names the exact pointer-tracking level, coordinate format and Kitty keyboard
+/// flags (`mouse_tracking`, `mouse_format`, `kitty_keyboard`), and those win. Against a 1.10
+/// daemon (fields absent) the baseline's locally parsed `kitty_keyboard` and specific
+/// `MouseTracking` / `MouseFormat` variants are kept while mouse reporting is active.
 pub fn merge_wire_modes(base: Modes, wire: WireModes) -> Modes {
-    merge_state_modes(base, wire_modes_to_cell_modes(wire))
+    let mut merged = merge_state_modes(base, wire_modes_to_cell_modes(wire));
+    if wire.mouse {
+        if let Some(tracking) = wire.mouse_tracking {
+            merged.mouse = mouse_tracking_from_wire(tracking);
+            merged.mouse_format = wire.mouse_format.map_or(
+                if wire.mouse_sgr {
+                    MouseFormat::Sgr
+                } else {
+                    MouseFormat::X10
+                },
+                mouse_format_from_wire,
+            );
+        } else if let Some(format) = wire.mouse_format {
+            merged.mouse_format = mouse_format_from_wire(format);
+        }
+    }
+    if let Some(kitty) = wire.kitty_keyboard {
+        merged.kitty_keyboard = kitty;
+    }
+    merged
 }
 
+fn mouse_tracking_from_wire(t: termd_client::MouseTracking) -> MouseTracking {
+    match t {
+        termd_client::MouseTracking::X10 => MouseTracking::X10,
+        termd_client::MouseTracking::Button => MouseTracking::Button,
+        termd_client::MouseTracking::Any => MouseTracking::Any,
+        termd_client::MouseTracking::Normal | termd_client::MouseTracking::Unknown => {
+            MouseTracking::Normal
+        }
+    }
+}
+
+fn mouse_format_from_wire(f: termd_client::MouseFormat) -> MouseFormat {
+    match f {
+        termd_client::MouseFormat::Utf8 => MouseFormat::Utf8,
+        termd_client::MouseFormat::Sgr => MouseFormat::Sgr,
+        termd_client::MouseFormat::Urxvt => MouseFormat::Urxvt,
+        termd_client::MouseFormat::SgrPixels => MouseFormat::SgrPixels,
+        termd_client::MouseFormat::Unknown => MouseFormat::X10,
+    }
+}
+
+/// The modes `EVENT state` alone describes (1.11 exact fields when present, 1.10 coarse flags
+/// otherwise). `synchronized_output` is never on the wire state; it comes from `SYNC_ACTIVE`.
 fn wire_modes_to_cell_modes(m: WireModes) -> Modes {
+    let mouse = if !m.mouse {
+        MouseTracking::Off
+    } else {
+        m.mouse_tracking
+            .map_or(MouseTracking::Normal, mouse_tracking_from_wire)
+    };
+    let mouse_format = match m.mouse_format {
+        Some(f) if m.mouse => mouse_format_from_wire(f),
+        _ if m.mouse_sgr => MouseFormat::Sgr,
+        _ => MouseFormat::X10,
+    };
     Modes {
         alt_screen: m.alt,
-        mouse: if m.mouse {
-            MouseTracking::Normal
-        } else {
-            MouseTracking::Off
-        },
-        mouse_format: if m.mouse_sgr {
-            MouseFormat::Sgr
-        } else {
-            MouseFormat::X10
-        },
+        mouse,
+        mouse_format,
         bracketed_paste: m.bracketed_paste,
         app_cursor: m.app_cursor,
         focus_events: m.focus,
-        kitty_keyboard: 0,
+        kitty_keyboard: m.kitty_keyboard.unwrap_or(0),
         synchronized_output: false,
     }
 }
@@ -1462,13 +1527,51 @@ fn merge_state_modes(base: Modes, wire: Modes) -> Modes {
 }
 
 fn cell_modes_to_wire_modes(m: Modes, mouse_sgr: bool) -> WireModes {
+    let mouse_on = m.mouse != MouseTracking::Off;
     WireModes {
         alt: m.alt_screen,
-        mouse: m.mouse != MouseTracking::Off,
+        mouse: mouse_on,
         mouse_sgr: mouse_sgr || m.mouse_format == MouseFormat::Sgr,
         bracketed_paste: m.bracketed_paste,
         app_cursor: m.app_cursor,
         focus: m.focus_events,
+        mouse_tracking: match m.mouse {
+            MouseTracking::Off => None,
+            MouseTracking::X10 => Some(termd_client::MouseTracking::X10),
+            MouseTracking::Normal => Some(termd_client::MouseTracking::Normal),
+            MouseTracking::Button => Some(termd_client::MouseTracking::Button),
+            MouseTracking::Any => Some(termd_client::MouseTracking::Any),
+        },
+        mouse_format: match m.mouse_format {
+            _ if !mouse_on => None,
+            MouseFormat::X10 => None,
+            MouseFormat::Utf8 => Some(termd_client::MouseFormat::Utf8),
+            MouseFormat::Sgr => Some(termd_client::MouseFormat::Sgr),
+            MouseFormat::Urxvt => Some(termd_client::MouseFormat::Urxvt),
+            MouseFormat::SgrPixels => Some(termd_client::MouseFormat::SgrPixels),
+        },
+        kitty_keyboard: (m.kitty_keyboard != 0).then_some(m.kitty_keyboard),
+    }
+}
+
+/// A cells session's `Screen::modes`: everything from `EVENT state`, DECSET 2026 from the last
+/// `CELLS` frame's `SYNC_ACTIVE`.
+fn cells_screen_modes(state_modes: Option<WireModes>, sync_active: bool) -> Modes {
+    Modes {
+        synchronized_output: sync_active,
+        ..state_modes
+            .map(wire_modes_to_cell_modes)
+            .unwrap_or_default()
+    }
+}
+
+/// Non-whitespace text on the session's current grid: the local `Vt` for `raw` sessions (it runs
+/// ahead of `working_screen` until the next publish), `working_screen` for `cells` sessions.
+fn current_text_weight(cells_active: bool, working_screen: &Screen, vt_mutex: &Mutex<Vt>) -> usize {
+    if cells_active {
+        screen_text::text_weight(working_screen)
+    } else {
+        vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"))
     }
 }
 
@@ -1490,6 +1593,7 @@ fn session_worker_loop(
     mut panel_visible: bool,
     mut window_suspended: bool,
     state_events_active: bool,
+    cells_mode: bool,
     mut theme: Theme,
     policy: CoalescePolicy,
     vt_mutex: Arc<Mutex<Vt>>,
@@ -1510,6 +1614,13 @@ fn session_worker_loop(
     let mut batch: Vec<Event> = Vec::with_capacity(32);
     let mut controls: Vec<WorkerControl> = Vec::with_capacity(8);
     let mut fill_scratch = PendingFillDelta::default();
+    // Protocol 1.11 `CELLS`: the semantic mirror, its fill deltas since the last publish, and
+    // whether the screen changed since then. `cells_active` holds while the subscription is in
+    // `mode: "cells"` (a `REPAINT`/`OUTPUT` after a downgrade reconnect turns it off).
+    let mut cells_active = cells_mode;
+    let mut cells_state = CellsState::new(&theme);
+    let mut cells_fill = PendingFillDelta::default();
+    let mut cells_changed = false;
 
     let mut seen_cursor: Option<StateCursor> = None;
     let mut latest_state_event: Option<StateEvent> = None;
@@ -1519,7 +1630,7 @@ fn session_worker_loop(
     let mut prev_vt_title = String::new();
     let mut pwd: Option<String> = None;
     let mut mouse_sgr = false;
-    let mut state_modes: Option<Modes> = None;
+    let mut state_modes: Option<WireModes> = None;
     let mut viewing_scrollback = false;
     let mut scrollback_offset: u64 = 0;
     let mut scrollback_max: u64 = 0;
@@ -1656,6 +1767,11 @@ fn session_worker_loop(
                 let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                 vt.set_theme(&theme);
             }
+            // Cells sessions re-resolve from the semantic mirror at 0 RTT.
+            if let Some(delta) = cells_state.re_resolve_theme(&theme, &mut working_screen) {
+                cells_fill.merge(&delta, working_screen.cols, working_screen.rows);
+                cells_changed = true;
+            }
             if effective_visible {
                 coalescer.mark_immediate();
             }
@@ -1666,7 +1782,7 @@ fn session_worker_loop(
         if shared.resize_asked.swap(false, Ordering::AcqRel) {
             crate::trace::note(&session_id, || "ask resize".to_string());
             coalescer.note_resize(Instant::now());
-            text_at_resize = vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"));
+            text_at_resize = current_text_weight(cells_active, &working_screen, &vt_mutex);
             output_since_resize_ask = false;
         }
 
@@ -1719,8 +1835,10 @@ fn session_worker_loop(
                                 view_offset_zeroed = true;
                                 coalescer.note_resize(Instant::now());
                                 if !output_since_resize_ask {
-                                    text_at_resize = vt_text_weight(
-                                        &vt_mutex.lock().expect("vt mutex poisoned"),
+                                    text_at_resize = current_text_weight(
+                                        cells_active,
+                                        &working_screen,
+                                        &vt_mutex,
                                     );
                                 }
                             }
@@ -1729,7 +1847,7 @@ fn session_worker_loop(
                         osc_title.clone_from(&state.title);
                         pwd = (!state.pwd.is_empty()).then(|| state.pwd.clone());
                         mouse_sgr = state.modes.mouse_sgr;
-                        state_modes = Some(wire_modes_to_cell_modes(state.modes));
+                        state_modes = Some(state.modes);
                         current_role = state.you.role;
                         current_owner = state.owner.clone();
                         current_writer = state.last_writer.clone();
@@ -1831,6 +1949,12 @@ fn session_worker_loop(
                         if !conn_state.is_live() {
                             continue;
                         }
+                        if cells_active {
+                            // Raw bytes on a cells session: the handle was resubscribed raw.
+                            cells_active = false;
+                            cells_state.reset();
+                            cells_fill.take();
+                        }
                         crate::trace::note(&session_id, || crate::trace::describe_output(&bytes));
                         parsed_this_batch += bytes.len() as u64;
                         let in_frame_before = vt_mutex
@@ -1866,6 +1990,12 @@ fn session_worker_loop(
                         crate::trace::note(&session_id, || {
                             format!("repaint {cols}x{rows} view={view} {}B", bytes.len())
                         });
+                        if cells_active {
+                            // A downgrade reconnect resubscribed this handle raw.
+                            cells_active = false;
+                            cells_state.reset();
+                            cells_fill.take();
+                        }
                         parsed_this_batch += bytes.len() as u64;
                         {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
@@ -1905,6 +2035,152 @@ fn session_worker_loop(
                         }
                         coalescer.mark_immediate();
                     }
+                    Event::Cells { payload, .. } => {
+                        let may_paint = pending_live.is_some() || conn_state.is_live();
+                        if !may_paint {
+                            continue;
+                        }
+                        shared.cells_frames.fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .cells_wire_bytes
+                            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        if !cells_active {
+                            cells_active = true;
+                            cells_state.reset();
+                        }
+                        let frame = match cells_state.decode(&session_id, &payload) {
+                            Ok(frame) => frame,
+                            Err(step) => {
+                                if step == CellsStep::RequestRepaint {
+                                    if let Some(hub) = hub_weak.upgrade() {
+                                        hub.send_async(AsyncCmd::Repaint {
+                                            handle,
+                                            id: session_id.clone(),
+                                            shared: Arc::clone(&shared),
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        let full = frame.header.is_full();
+                        if !full && !conn_state.is_live() {
+                            continue;
+                        }
+                        crate::trace::note(&session_id, || {
+                            format!(
+                                "cells {}x{} full={full} view={} rows={} {}B",
+                                frame.header.cols,
+                                frame.header.rows,
+                                frame.header.is_view(),
+                                frame.rows.len(),
+                                payload.len()
+                            )
+                        });
+                        // A FULL is a lifecycle boundary (published at once, like a `REPAINT`)
+                        // when it ends a reconnect, a resync or the first subscribe, enters,
+                        // moves or leaves scrollback, or changes the size. A daemon also sends
+                        // FULL mid-stream (its grid went fully dirty): that coalesces like a
+                        // delta.
+                        let resync_full = full
+                            && (cells_state.last_frame_id.is_none() || cells_state.awaiting_resync);
+                        // DECSET 2026 Option A: a non-sync frame that empties a non-empty
+                        // screen opens a held frame, as a clear outside a sync frame does for
+                        // `raw`.
+                        let prev_sync = cells_state.sync_active;
+                        let next_sync = frame.header.is_sync_active();
+                        let watch_clear = uses_sync_frames && !prev_sync && !next_sync;
+                        let prev_weight = if watch_clear {
+                            screen_text::text_weight(&working_screen)
+                        } else {
+                            0
+                        };
+                        let applied =
+                            match cells_state.apply(&session_id, frame, &mut working_screen) {
+                                CellsStep::Applied(applied) => applied,
+                                CellsStep::Dropped => continue,
+                                CellsStep::RequestRepaint => {
+                                    if let Some(hub) = hub_weak.upgrade() {
+                                        hub.send_async(AsyncCmd::Repaint {
+                                            handle,
+                                            id: session_id.clone(),
+                                            shared: Arc::clone(&shared),
+                                        });
+                                    }
+                                    continue;
+                                }
+                            };
+                        match cells_state.last_cells_seq {
+                            None => {
+                                parsed_this_batch += payload.len() as u64;
+                                cells_state.last_cells_seq = Some(applied.seq);
+                            }
+                            Some(prev) if !applied.view => {
+                                parsed_this_batch += applied.seq.saturating_sub(prev);
+                                cells_state.last_cells_seq = Some(applied.seq);
+                            }
+                            Some(_) => {}
+                        }
+                        if applied.changed || applied.fill.resized {
+                            cells_fill.merge(
+                                &applied.fill,
+                                working_screen.cols,
+                                working_screen.rows,
+                            );
+                            cells_changed = true;
+                        }
+                        let lifecycle = full
+                            && (resync_full
+                                || pending_live.is_some()
+                                || applied.view
+                                || viewing_scrollback
+                                || applied.fill.resized);
+                        if next_sync {
+                            uses_sync_frames = true;
+                            clear_awaits_frame = false;
+                        } else if prev_sync {
+                            clear_awaits_frame = false;
+                        } else if watch_clear
+                            && !lifecycle
+                            && prev_weight > 0
+                            && screen_text::text_weight(&working_screen) == 0
+                        {
+                            clear_awaits_frame = true;
+                        }
+                        if lifecycle {
+                            if let Some((instance, generation)) = pending_live.take() {
+                                shared.pending_live.store(false, Ordering::Release);
+                                conn_state = PanelConnState::Live {
+                                    instance,
+                                    generation,
+                                };
+                                meta_dirty = true;
+                            }
+                            if !next_sync {
+                                clear_awaits_frame = false;
+                            }
+                            screen_cleared = false;
+                            cleared_for_delta = false;
+                            if viewing_scrollback != applied.view {
+                                viewing_scrollback = applied.view;
+                                meta_dirty = true;
+                            }
+                            if !applied.view {
+                                view_offset_zeroed = true;
+                                meta_dirty = true;
+                                grow_repaint_due = None;
+                            }
+                            if !state_events_active {
+                                synth_dirty = true;
+                            }
+                            coalescer.mark_immediate();
+                        } else {
+                            if effective_visible {
+                                coalescer.note_output(Instant::now());
+                            }
+                            output_since_resize_ask = true;
+                        }
+                    }
                     Event::Size { cols, rows, .. } => {
                         if state_events_active {
                             continue;
@@ -1925,7 +2201,7 @@ fn session_worker_loop(
                         coalescer.note_resize(Instant::now());
                         if !output_since_resize_ask {
                             text_at_resize =
-                                vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"));
+                                current_text_weight(cells_active, &working_screen, &vt_mutex);
                         }
                         let daemon_repaints = hub_weak.upgrade().is_some_and(|hub| {
                             daemon_repaints_after_grow(hub.termd_handle().welcome().proto)
@@ -1971,14 +2247,17 @@ fn session_worker_loop(
                         if state_events_active {
                             continue;
                         }
-                        let next_modes = wire_modes_to_cell_modes(WireModes {
+                        let next_modes = WireModes {
                             alt,
                             mouse,
                             mouse_sgr: sgr,
                             bracketed_paste,
                             app_cursor,
                             focus,
-                        });
+                            mouse_tracking: None,
+                            mouse_format: None,
+                            kitty_keyboard: None,
+                        };
                         if mouse_sgr != sgr || state_modes != Some(next_modes) {
                             mouse_sgr = sgr;
                             state_modes = Some(next_modes);
@@ -2092,6 +2371,8 @@ fn session_worker_loop(
                                     &mut view_offset_zeroed,
                                     &mut screen_cleared,
                                     &mut cleared_for_delta,
+                                    &mut cells_state,
+                                    &mut cells_fill,
                                 );
                             } else {
                                 let dismissible =
@@ -2116,6 +2397,8 @@ fn session_worker_loop(
                                         &mut view_offset_zeroed,
                                         &mut screen_cleared,
                                         &mut cleared_for_delta,
+                                        &mut cells_state,
+                                        &mut cells_fill,
                                     );
                                 }
                             }
@@ -2153,6 +2436,8 @@ fn session_worker_loop(
                                 &mut view_offset_zeroed,
                                 &mut screen_cleared,
                                 &mut cleared_for_delta,
+                                &mut cells_state,
+                                &mut cells_fill,
                             );
                             meta_dirty = true;
                             coalescer.mark_immediate();
@@ -2262,6 +2547,8 @@ fn session_worker_loop(
                             &mut view_offset_zeroed,
                             &mut screen_cleared,
                             &mut cleared_for_delta,
+                            &mut cells_state,
+                            &mut cells_fill,
                         );
                         meta_dirty = true;
                         coalescer.mark_immediate();
@@ -2423,9 +2710,13 @@ fn session_worker_loop(
             }
         }
 
-        let sync_active = {
-            let vt = vt_mutex.lock().expect("vt mutex poisoned");
-            vt.synchronized_output()
+        let sync_active = if cells_active {
+            cells_state.sync_active
+        } else {
+            vt_mutex
+                .lock()
+                .expect("vt mutex poisoned")
+                .synchronized_output()
         };
 
         let now = Instant::now();
@@ -2442,7 +2733,7 @@ fn session_worker_loop(
                     && !closed
                     && exit_info.is_none()
                     && conn_state.is_live()
-                    && vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned")) * 5
+                    && current_text_weight(cells_active, &working_screen, &vt_mutex) * 5
                         < text_at_resize * 2 =>
             {
                 PublishDecision::WaitUntil(until.min(now + policy.interval))
@@ -2469,6 +2760,7 @@ fn session_worker_loop(
                     &vt_mutex,
                     &mut working_screen,
                     &mut fill_scratch,
+                    cells_active.then_some((&mut cells_fill, &mut cells_changed, sync_active)),
                     &shared,
                     state_events_active,
                     &mut seen_cursor,
@@ -2521,6 +2813,11 @@ fn session_worker_loop(
                             &vt_mutex,
                             &mut working_screen,
                             &mut fill_scratch,
+                            cells_active.then_some((
+                                &mut cells_fill,
+                                &mut cells_changed,
+                                sync_active,
+                            )),
                             &shared,
                             state_events_active,
                             &mut seen_cursor,
@@ -2576,7 +2873,7 @@ fn session_worker_loop(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "clears worker-local VT and screen state in place when leaving Live"
+    reason = "clears worker-local VT, CELLS mirror and screen state in place when leaving Live"
 )]
 fn clear_session_on_leave_live(
     vt_mutex: &Arc<Mutex<Vt>>,
@@ -2588,7 +2885,11 @@ fn clear_session_on_leave_live(
     view_offset_zeroed: &mut bool,
     screen_cleared: &mut bool,
     cleared_for_delta: &mut bool,
+    cells_state: &mut CellsState,
+    cells_fill: &mut PendingFillDelta,
 ) {
+    cells_state.reset();
+    cells_fill.take();
     {
         let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
         let cols = vt.cols().max(1);
@@ -2684,6 +2985,7 @@ fn publish_snapshot(
     vt_mutex: &Arc<Mutex<Vt>>,
     working_screen: &mut Screen,
     fill_scratch: &mut PendingFillDelta,
+    cells: Option<(&mut PendingFillDelta, &mut bool, bool)>,
     shared: &Arc<SessionShared>,
     state_events_active: bool,
     seen_cursor: &mut Option<StateCursor>,
@@ -2695,7 +2997,7 @@ fn publish_snapshot(
     prev_vt_title: &mut String,
     pwd: &Option<String>,
     mouse_sgr: bool,
-    state_modes: Option<Modes>,
+    state_modes: Option<WireModes>,
     viewing_scrollback: bool,
     scrollback_offset: u64,
     scrollback_max: u64,
@@ -2723,6 +3025,31 @@ fn publish_snapshot(
     let publish_screen = visible || screen_cleared;
     let (mut screen_changed, cursor_color) = if !publish_screen {
         (false, None)
+    } else if let (false, Some((cells_fill, cells_changed, sync_active))) = (screen_cleared, cells)
+    {
+        // Cells session: the worker already applied every frame to `working_screen`; only the
+        // modes and title (from `EVENT state` and `SYNC_ACTIVE`) are written here. No `Vt`.
+        let mut changed = std::mem::take(cells_changed);
+        let next_modes = cells_screen_modes(state_modes, sync_active);
+        let mut meta_changed = false;
+        if working_screen.modes != next_modes {
+            working_screen.modes = next_modes;
+            meta_changed = true;
+        }
+        if working_screen.title != *osc_title {
+            working_screen.title.clone_from(osc_title);
+            meta_changed = true;
+        }
+        if meta_changed {
+            working_screen.generation += 1;
+            changed = true;
+        }
+        *vt_errors_since_publish = 0;
+        if let Some(delta) = cells_fill.take() {
+            fill_scratch.has_fill = true;
+            fill_scratch.delta = delta;
+        }
+        (changed, Some(working_screen.cursor_color))
     } else if !screen_cleared {
         let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
         let changed = vt.fill(working_screen);
@@ -2776,7 +3103,9 @@ fn publish_snapshot(
     // monotonic `StateEvent` from VT/event state so `Sessions::pump` has one uniform `News::State`
     // surface without maintaining legacy diff fields.
     if !state_events_active && (*synth_dirty || (publish_screen && screen_changed)) {
-        let effective_modes = state_modes.unwrap_or(working_screen.modes);
+        let effective_modes = state_modes
+            .map(wire_modes_to_cell_modes)
+            .unwrap_or(working_screen.modes);
         let (inst, gen) = match conn_state {
             PanelConnState::Live {
                 instance,
@@ -2858,7 +3187,7 @@ fn publish_snapshot(
         slot.meta.modes
     };
     let next_modes = match state_modes {
-        Some(wire) => merge_state_modes(base_modes, wire),
+        Some(wire) => merge_wire_modes(base_modes, wire),
         None => base_modes,
     };
     if slot.meta.modes != next_modes {
@@ -3444,6 +3773,8 @@ mod tests {
             resizes_sent: AtomicU64::new(0),
             repaints_sent: AtomicU64::new(0),
             vt_errors: AtomicU64::new(0),
+            cells_frames: AtomicU64::new(0),
+            cells_wire_bytes: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
             dismissible_on_close: AtomicBool::new(false),
@@ -3452,6 +3783,134 @@ mod tests {
             awaiting_unsuspend_state: AtomicBool::new(false),
             suppress_publish: AtomicBool::new(false),
         })
+    }
+
+    fn wire(mouse: bool, sgr: bool) -> WireModes {
+        WireModes {
+            alt: true,
+            mouse,
+            mouse_sgr: sgr,
+            bracketed_paste: true,
+            app_cursor: false,
+            focus: true,
+            mouse_tracking: None,
+            mouse_format: None,
+            kitty_keyboard: None,
+        }
+    }
+
+    #[test]
+    fn protocol_1_11_modes_name_the_exact_mouse_level_format_and_kitty_flags() {
+        let base = Modes {
+            mouse: MouseTracking::Normal,
+            mouse_format: MouseFormat::Urxvt,
+            kitty_keyboard: 3,
+            ..Modes::default()
+        };
+        let exact = WireModes {
+            mouse_tracking: Some(termd_client::MouseTracking::Any),
+            mouse_format: Some(termd_client::MouseFormat::SgrPixels),
+            kitty_keyboard: Some(9),
+            ..wire(true, false)
+        };
+        let m = merge_wire_modes(base, exact);
+        assert_eq!(m.mouse, MouseTracking::Any);
+        assert_eq!(m.mouse_format, MouseFormat::SgrPixels);
+        assert_eq!(m.kitty_keyboard, 9);
+        assert!(m.alt_screen && m.bracketed_paste && m.focus_events && !m.app_cursor);
+        // 1.11 with tracking but no format: the classic encoding (or SGR by the coarse flag).
+        let x10 = WireModes {
+            mouse_tracking: Some(termd_client::MouseTracking::Button),
+            ..wire(true, false)
+        };
+        assert_eq!(merge_wire_modes(base, x10).mouse_format, MouseFormat::X10);
+        assert_eq!(merge_wire_modes(base, x10).mouse, MouseTracking::Button);
+        let sgr = WireModes {
+            mouse_tracking: Some(termd_client::MouseTracking::Button),
+            ..wire(true, true)
+        };
+        assert_eq!(merge_wire_modes(base, sgr).mouse_format, MouseFormat::Sgr);
+        assert_eq!(wire_modes_to_cell_modes(exact).mouse, MouseTracking::Any);
+        assert_eq!(wire_modes_to_cell_modes(exact).kitty_keyboard, 9);
+        assert_eq!(
+            wire_modes_to_cell_modes(exact).mouse_format,
+            MouseFormat::SgrPixels
+        );
+    }
+
+    #[test]
+    fn protocol_1_10_modes_keep_the_locally_parsed_specifics() {
+        let base = Modes {
+            mouse: MouseTracking::Button,
+            mouse_format: MouseFormat::Urxvt,
+            kitty_keyboard: 3,
+            synchronized_output: true,
+            ..Modes::default()
+        };
+        let m = merge_wire_modes(base, wire(true, false));
+        assert_eq!(m.mouse, MouseTracking::Button);
+        assert_eq!(m.mouse_format, MouseFormat::Urxvt);
+        assert_eq!(m.kitty_keyboard, 3);
+        assert!(m.synchronized_output);
+        let off = merge_wire_modes(base, wire(false, false));
+        assert_eq!(off.mouse, MouseTracking::Off);
+        assert_eq!(off.mouse_format, MouseFormat::X10);
+        assert_eq!(
+            wire_modes_to_cell_modes(wire(true, false)).mouse,
+            MouseTracking::Normal
+        );
+        assert_eq!(
+            wire_modes_to_cell_modes(wire(true, false)).kitty_keyboard,
+            0
+        );
+    }
+
+    #[test]
+    fn cell_modes_round_trip_through_1_11_wire_modes_and_cells_screen_modes() {
+        for mouse in [
+            MouseTracking::Off,
+            MouseTracking::X10,
+            MouseTracking::Normal,
+            MouseTracking::Button,
+            MouseTracking::Any,
+        ] {
+            for mouse_format in [
+                MouseFormat::X10,
+                MouseFormat::Utf8,
+                MouseFormat::Sgr,
+                MouseFormat::Urxvt,
+                MouseFormat::SgrPixels,
+            ] {
+                let m = Modes {
+                    alt_screen: true,
+                    mouse,
+                    mouse_format: if mouse == MouseTracking::Off {
+                        MouseFormat::X10
+                    } else {
+                        mouse_format
+                    },
+                    bracketed_paste: true,
+                    app_cursor: true,
+                    focus_events: false,
+                    kitty_keyboard: 5,
+                    synchronized_output: false,
+                };
+                let w = cell_modes_to_wire_modes(m, false);
+                assert_eq!(wire_modes_to_cell_modes(w), m, "{m:?} via {w:?}");
+                let synced = cells_screen_modes(Some(w), true);
+                assert_eq!(
+                    synced,
+                    Modes {
+                        synchronized_output: true,
+                        ..m
+                    }
+                );
+            }
+        }
+        // 1.10-shaped JSON (no 1.11 fields) still decodes, and default 1.11 modes stay 1.10 JSON.
+        let json = serde_json::to_value(cell_modes_to_wire_modes(Modes::default(), false)).unwrap();
+        assert!(json.get("mouse_tracking").is_none() && json.get("kitty_keyboard").is_none());
+        assert_eq!(cells_screen_modes(None, false), Modes::default());
     }
 
     #[test]
@@ -3651,6 +4110,7 @@ mod tests {
             &vt,
             &mut screen,
             &mut fill_scratch,
+            None,
             &shared,
             true,
             &mut seen_cursor,
@@ -3722,6 +4182,7 @@ mod tests {
             &vt,
             &mut screen,
             &mut fill_scratch,
+            None,
             &shared,
             true,
             &mut seen_cursor,
@@ -3770,6 +4231,7 @@ mod tests {
             &vt,
             &mut screen,
             &mut fill_scratch,
+            None,
             &shared,
             true,
             &mut seen_cursor,

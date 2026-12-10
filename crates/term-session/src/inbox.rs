@@ -234,6 +234,7 @@ impl SessionInbox {
 fn event_byte_weight(event: &Event) -> usize {
     match event {
         Event::Output { bytes, .. } | Event::Repaint { bytes, .. } => bytes.len().max(64),
+        Event::Cells { payload, .. } => payload.len().max(64),
         Event::Title { title, .. } => 64 + title.len(),
         Event::Pwd { pwd, .. } => 64 + pwd.len(),
         Event::State { .. } => 256,

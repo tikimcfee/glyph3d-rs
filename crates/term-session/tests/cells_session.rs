@@ -1,0 +1,708 @@
+//! Protocol 1.11 `CELLS` sessions against a scripted mock `g3d-termd`: `cells` negotiation and
+//! the `raw` fallback, `FULL` / delta / `HAS_SCROLL` / `VIEW` unpacking into the published
+//! `Screen`, 1.11 `EVENT state` modes, 0-RTT theme switches, `frame_id` gap and malformed-frame
+//! resync (exactly one `Op::Repaint`), `bytes_parsed` from `seq`, and the downgrade to `raw`
+//! when a reconnect lands on a pre-1.11 daemon.
+//!
+//! No sleeps: every wait is on the hub's wake signal or a channel. Sockets live in short
+//! private `/tmp/g3d-cs-*` directories removed on drop.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use term_cells::{rgb, MouseFormat, MouseTracking};
+use term_session::{
+    HubOptions, PanelConnState, Role, SessionHub, SpawnOptions, SubscribeMode, Target,
+    TerminalSession, Theme, Welcome,
+};
+use termd_client::cells::{
+    cells_flags, encode_cells, CellsFrame, CellsHeader, ColorSpec, ScrollShift, WireCell,
+    WireCursorShape, WireRow, WireStyle, CELLS_FORMAT_VER,
+};
+use termd_client::frame::{self, ty, FrameDecoder, RepaintHead};
+
+const WAIT: Duration = Duration::from_secs(10);
+static NEXT_TAG: AtomicUsize = AtomicUsize::new(1);
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        let idx = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/g3d-cs-{tag}-{}-{idx}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("termd.sock")
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Default)]
+struct WakeSignal {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl WakeSignal {
+    fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let sig = Arc::clone(self);
+        Arc::new(move || {
+            *sig.seq.lock().unwrap() += 1;
+            sig.cv.notify_all();
+        })
+    }
+
+    /// Waits on wake notifications (no polling sleeps) until `pred` holds.
+    fn wait_until(&self, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = *self.seq.lock().unwrap();
+        loop {
+            if pred() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return pred();
+            }
+            let g = self.seq.lock().unwrap();
+            if *g == seen {
+                let (g, _) = self.cv.wait_timeout(g, deadline - now).unwrap();
+                seen = *g;
+            } else {
+                seen = *g;
+            }
+        }
+    }
+}
+
+fn welcome(proto: [u32; 2], cells: bool, instance: &str, generation: u64) -> Welcome {
+    let mut features: Vec<String> = [
+        "raw",
+        "view",
+        "status",
+        "key",
+        "paste",
+        "mouse",
+        "take_if_vacant",
+        "release",
+        "transient_take",
+        "lease_recall",
+        "viewport",
+        "sync",
+        "owner_meta",
+        "writer_meta",
+        "state_table",
+        "suspend",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    if cells {
+        features.push("cells".into());
+    }
+    Welcome {
+        proto,
+        daemon: "g3d-termd/mock".into(),
+        engine: "mock".into(),
+        ns: Some("mock".into()),
+        pid: Some(std::process::id()),
+        features,
+        max_frame: 16 << 20,
+        instance: Some(instance.into()),
+        generation: Some(generation),
+        holder: None,
+        conn: Some(7),
+    }
+}
+
+/// One scripted daemon: accepts one connection per entry of `welcomes`, replies to every
+/// request (subscribe → handle 1 at `cols`×`rows`), and forwards each request to the test.
+struct Mock {
+    writers: mpsc::Receiver<Arc<Mutex<UnixStream>>>,
+    reqs: mpsc::Receiver<serde_json::Value>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start(sock: PathBuf, welcomes: Vec<Welcome>, cols: u16, rows: u16) -> Self {
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (w_tx, writers) = mpsc::channel();
+        let (r_tx, reqs) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for w in welcomes {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut dec = FrameDecoder::default();
+                if read_frame(&mut s, &mut dec).is_none() {
+                    return;
+                }
+                s.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                    .unwrap();
+                let writer = Arc::new(Mutex::new(s.try_clone().unwrap()));
+                let _ = w_tx.send(Arc::clone(&writer));
+                while let Some(f) = read_frame(&mut s, &mut dec) {
+                    if f.ty != ty::REQUEST {
+                        continue;
+                    }
+                    let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+                    let req = v["req"].clone();
+                    let mut body = match v["op"].as_str() {
+                        Some("subscribe") => serde_json::json!({
+                            "handle": 1, "role": "attach", "seq": 0, "cols": cols, "rows": rows,
+                            "generation": 1, "created_at": 5
+                        }),
+                        Some("create") => serde_json::json!({
+                            "id": v["id"], "handle": 1, "pid": 1, "created": true, "cols": cols,
+                            "rows": rows, "argv": ["sh"], "login": false, "cwd": "/"
+                        }),
+                        Some("status_follow") => serde_json::json!({"interval_ms": 500}),
+                        Some("sync") => serde_json::json!({"seq": 0}),
+                        _ => serde_json::json!({}),
+                    };
+                    body["req"] = req;
+                    body["ok"] = serde_json::json!(true);
+                    let _ =
+                        writer
+                            .lock()
+                            .unwrap()
+                            .write_all(&frame::encode_json(ty::REPLY, 0, &body));
+                    let _ = r_tx.send(v);
+                }
+            }
+        });
+        Self {
+            writers,
+            reqs,
+            server: Some(server),
+        }
+    }
+
+    fn writer(&self) -> Arc<Mutex<UnixStream>> {
+        self.writers.recv_timeout(WAIT).expect("mock connection")
+    }
+
+    /// The next forwarded request with op `op`, returning the ops seen before it.
+    fn next_op(&self, op: &str) -> (serde_json::Value, Vec<String>) {
+        let mut before = Vec::new();
+        loop {
+            let v = self.reqs.recv_timeout(WAIT).unwrap_or_else(|_| {
+                panic!("no `{op}` request (saw {before:?})");
+            });
+            if v["op"] == op {
+                return (v, before);
+            }
+            before.push(v["op"].as_str().unwrap_or("?").to_owned());
+        }
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        if let Some(s) = self.server.take() {
+            let _ = s.join();
+        }
+    }
+}
+
+fn read_frame(sock: &mut UnixStream, dec: &mut FrameDecoder) -> Option<frame::Frame> {
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(f) = dec.next_frame().ok()? {
+            return Some(f);
+        }
+        match sock.read(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => dec.feed(&buf[..n]),
+        }
+    }
+}
+
+fn send(w: &Arc<Mutex<UnixStream>>, bytes: &[u8]) {
+    w.lock().unwrap().write_all(bytes).unwrap();
+}
+
+fn send_state(
+    w: &Arc<Mutex<UnixStream>>,
+    ver: u64,
+    cols: u16,
+    rows: u16,
+    modes: serde_json::Value,
+) {
+    let ev = serde_json::json!({
+        "ev": "state", "ver": ver, "generation": 1, "created_at": 5, "cols": cols, "rows": rows,
+        "modes": modes, "title": "cells-title", "pwd": "/tmp", "owner": null,
+        "last_writer": null,
+        "you": {"conn": 7, "role": "attach", "transient": false, "lease": null,
+                "suspended": false}
+    });
+    send(w, &frame::encode_json(ty::EVENT, 1, &ev));
+}
+
+fn plain_modes() -> serde_json::Value {
+    serde_json::json!({"alt": false, "mouse": false, "mouse_sgr": false,
+                       "bracketed_paste": false, "app_cursor": false, "focus": false})
+}
+
+/// A `CELLS` frame whose rows are plain text in `style`.
+fn cells_frame(
+    seq: u64,
+    frame_id: u64,
+    flags: u32,
+    (cols, rows): (u16, u16),
+    text_rows: &[(u16, &str)],
+    style: WireStyle,
+) -> CellsFrame {
+    let view = flags & cells_flags::VIEW != 0;
+    CellsFrame {
+        header: CellsHeader {
+            seq,
+            frame_id,
+            cols,
+            rows,
+            flags,
+            cursor_col: 0,
+            cursor_row: 0,
+            cursor_flags: CellsHeader::pack_cursor_flags(
+                !view,
+                false,
+                false,
+                WireCursorShape::Bar,
+                false,
+            ),
+            format_ver: CELLS_FORMAT_VER,
+            dirty_row_count: text_rows.len() as u16,
+        },
+        scroll: None,
+        colors: None,
+        styles: vec![style],
+        rows: text_rows
+            .iter()
+            .map(|&(row_y, text)| WireRow {
+                row_y,
+                flags: 0,
+                cells: text
+                    .chars()
+                    .map(|c| WireCell {
+                        content: u32::from(c),
+                        style_idx: 0,
+                        width: 1,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        clusters: Vec::new(),
+        hyperlinks: None,
+    }
+}
+
+fn send_cells(w: &Arc<Mutex<UnixStream>>, frame: &CellsFrame) -> usize {
+    let bytes = encode_cells(1, frame).unwrap();
+    send(w, &bytes);
+    bytes.len() - frame::HEADER_LEN
+}
+
+fn open_hub(sock: &Path, mode: SubscribeMode, wake: &Arc<WakeSignal>) -> SessionHub {
+    SessionHub::connect_with(
+        &Target::socket(sock.to_path_buf()),
+        HubOptions {
+            client_name: "cells-test".into(),
+            subscribe_mode: mode,
+            ..HubOptions::default()
+        },
+        wake.waker(),
+    )
+    .expect("connect to mock")
+}
+
+fn rows_text(s: &TerminalSession) -> Vec<String> {
+    (0..s.screen().rows).map(|r| s.row_text(r)).collect()
+}
+
+/// Asks the hub's async worker for a viewport (a FIFO marker behind any repaint it already
+/// queued) and returns how many `repaint` requests the daemon saw before it.
+fn repaints_before_marker(mock: &Mock, session: &TerminalSession, cols: u16, rows: u16) -> usize {
+    session.send_viewport(cols, rows);
+    let (_, before) = mock.next_op("viewport");
+    before.iter().filter(|op| *op == "repaint").count()
+}
+
+#[test]
+fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
+    let scratch = ScratchDir::new("main");
+    let mock = Mock::start(
+        scratch.socket(),
+        vec![welcome([1, 11], true, "i", 1)],
+        10,
+        3,
+    );
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
+    let w = mock.writer();
+    let mut session = hub
+        .attach_with_role("t1", Role::Attach, None, 50)
+        .expect("attach");
+    let (sub, _) = mock.next_op("subscribe");
+    assert_eq!(sub["mode"], "cells", "{sub}");
+    assert!(
+        sub.get("history_rows").is_none(),
+        "cells drops history_rows: {sub}"
+    );
+    assert_eq!(sub["state_events"], true);
+
+    // EVENT state (1.11 modes) strictly ahead of CELLS (FULL).
+    send_state(
+        &w,
+        1,
+        10,
+        3,
+        serde_json::json!({"alt": true, "mouse": true, "mouse_sgr": true,
+            "bracketed_paste": true, "app_cursor": false, "focus": false,
+            "mouse_tracking": "button", "mouse_format": "sgr", "kitty_keyboard": 5}),
+    );
+    let red = WireStyle {
+        fg: ColorSpec::Palette(1),
+        ..WireStyle::DEFAULT
+    };
+    let full_len = send_cells(
+        &w,
+        &cells_frame(
+            100,
+            1,
+            cells_flags::FULL,
+            (10, 3),
+            &[(0, "hello"), (1, "world")],
+            red,
+        ),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        rows_text(&session) == ["hello", "world", ""]
+    }));
+    let screen = session.screen();
+    assert_eq!(screen.modes.mouse, MouseTracking::Button);
+    assert_eq!(screen.modes.mouse_format, MouseFormat::Sgr);
+    assert_eq!(screen.modes.kitty_keyboard, 5);
+    assert!(screen.modes.alt_screen && screen.modes.bracketed_paste);
+    assert_eq!(session.modes().mouse, MouseTracking::Button);
+    assert_eq!(session.modes().kitty_keyboard, 5);
+    assert_eq!(screen.title, "cells-title");
+    assert_eq!(session.title(), "cells-title");
+    assert_eq!(screen.row(0)[0].fg, Theme::default().palette[1]);
+    assert!(screen.cursor.visible);
+    assert_eq!(screen.cursor.shape, term_cells::CursorShape::Bar);
+    assert!(session.is_live());
+    let stats = session.stats();
+    assert_eq!(stats.cells_frames, 1);
+    assert_eq!(stats.cells_wire_bytes, full_len as u64);
+    assert_eq!(stats.bytes_parsed, full_len as u64);
+    assert!(session.take_fill_delta().is_some());
+
+    // Delta: scroll the whole screen up one row, then write the new bottom row.
+    let mut delta = cells_frame(
+        130,
+        2,
+        cells_flags::HAS_SCROLL,
+        (10, 3),
+        &[(2, "again")],
+        red,
+    );
+    delta.scroll = Some(ScrollShift {
+        top: 0,
+        bottom: 3,
+        delta: -1,
+    });
+    send_cells(&w, &delta);
+    assert!(wake.wait_until(|| {
+        session.pump();
+        rows_text(&session) == ["world", "", "again"]
+    }));
+    assert_eq!(session.text(0, 0, 10, 2), "world\n\nagain");
+    assert_eq!(session.block_text(1, 0, 3, 2), "or\n\nga");
+    assert_eq!(session.stats().bytes_parsed, full_len as u64 + 30);
+    let fill = session
+        .take_fill_delta()
+        .expect("a fill delta for the scroll");
+    assert_eq!(fill.scrolled_top, 1);
+    assert!(!fill.within_margins && !fill.resized);
+
+    // A local theme switch re-resolves at 0 RTT: no repaint, no frame.
+    let mut theme = Theme::default();
+    theme.palette[1] = rgb(1, 2, 3);
+    theme.fg = rgb(9, 8, 7);
+    session.set_theme(theme);
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.screen().row(0)[0].fg == rgb(1, 2, 3) && session.screen().default_fg == rgb(9, 8, 7)
+    }));
+    assert_eq!(repaints_before_marker(&mock, &session, 10, 3), 0);
+
+    // A frame_id gap: one repaint, later deltas dropped (also no second repaint), FULL resyncs.
+    send_cells(&w, &cells_frame(140, 5, 0, (10, 3), &[(0, "gap")], red));
+    let (repaint, _) = mock.next_op("repaint");
+    assert_eq!(repaint["handle"], 1);
+    send_cells(&w, &cells_frame(150, 6, 0, (10, 3), &[(0, "gap2")], red));
+    send_cells(
+        &w,
+        &cells_frame(160, 1, cells_flags::FULL, (10, 3), &[(0, "fresh")], red),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        rows_text(&session) == ["fresh", "", ""]
+    }));
+    assert_eq!(repaints_before_marker(&mock, &session, 10, 3), 0);
+    send_cells(&w, &cells_frame(165, 2, 0, (10, 3), &[(1, "next")], red));
+    assert!(wake.wait_until(|| {
+        session.pump();
+        rows_text(&session) == ["fresh", "next", ""]
+    }));
+
+    // A malformed CELLS payload never crashes the worker: one repaint, the screen stays.
+    send(&w, &frame::encode(ty::CELLS, 1, b"not a cells frame"));
+    let _ = mock.next_op("repaint");
+    send(&w, &frame::encode(ty::CELLS, 1, b"still not"));
+    assert_eq!(repaints_before_marker(&mock, &session, 10, 3), 0);
+    session.pump();
+    assert_eq!(rows_text(&session), ["fresh", "next", ""]);
+
+    // Lagged on a cells handle: the daemon resyncs with EVENT state + FULL; nobody repaints.
+    let lagged = serde_json::json!({"ev": "lagged", "dropped": 100, "seq": 170});
+    send(&w, &frame::encode_json(ty::EVENT, 1, &lagged));
+    send_state(&w, 2, 10, 3, plain_modes());
+    send_cells(
+        &w,
+        &cells_frame(180, 1, cells_flags::FULL, (10, 3), &[(0, "resynced")], red),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        rows_text(&session) == ["resynced", "", ""]
+            && session.screen().modes.mouse == MouseTracking::Off
+    }));
+    assert_eq!(repaints_before_marker(&mock, &session, 10, 3), 0);
+
+    // Scrollback VIEW: hidden cursor, `viewing`, and no seq progress.
+    let parsed = session.stats().bytes_parsed;
+    send_cells(
+        &w,
+        &cells_frame(
+            180,
+            1,
+            cells_flags::FULL | cells_flags::VIEW,
+            (10, 3),
+            &[(0, "history")],
+            WireStyle::DEFAULT,
+        ),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "history" && session.scrollback().viewing
+    }));
+    assert!(!session.screen().cursor.visible);
+    assert_eq!(session.stats().bytes_parsed, parsed);
+    send_cells(
+        &w,
+        &cells_frame(190, 1, cells_flags::FULL, (10, 3), &[(0, "live")], red),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "live" && !session.scrollback().viewing
+    }));
+    assert_eq!(session.stats().bytes_parsed, parsed + 10);
+
+    // A resize arrives as EVENT state, then a FULL at the new size.
+    send_state(&w, 3, 12, 4, plain_modes());
+    send_cells(
+        &w,
+        &cells_frame(195, 1, cells_flags::FULL, (12, 4), &[(3, "grown")], red),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        (session.screen().cols, session.screen().rows) == (12, 4) && session.row_text(3) == "grown"
+    }));
+    assert_eq!(session.stats().repaints_sent, 2);
+
+    drop(session);
+    let _ = hub.stop();
+    w.lock().unwrap().shutdown(Shutdown::Both).ok();
+}
+
+#[test]
+fn sync_active_frames_report_synchronized_output_until_the_frame_closes() {
+    let scratch = ScratchDir::new("sync");
+    let mock = Mock::start(scratch.socket(), vec![welcome([1, 11], true, "i", 1)], 8, 2);
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
+    let w = mock.writer();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
+    send_state(&w, 1, 8, 2, plain_modes());
+    let st = WireStyle::DEFAULT;
+    send_cells(
+        &w,
+        &cells_frame(10, 1, cells_flags::FULL, (8, 2), &[(0, "a")], st),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "a"
+    }));
+    send_cells(
+        &w,
+        &cells_frame(20, 2, cells_flags::SYNC_ACTIVE, (8, 2), &[(0, "mid")], st),
+    );
+    send_cells(&w, &cells_frame(30, 3, 0, (8, 2), &[(0, "done")], st));
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "done" && !session.screen().modes.synchronized_output
+    }));
+    drop(session);
+    let _ = hub.stop();
+    w.lock().unwrap().shutdown(Shutdown::Both).ok();
+}
+
+#[test]
+fn auto_falls_back_to_raw_on_a_1_10_daemon_and_raw_mode_never_asks_for_cells() {
+    // A 1.10 daemon: Auto subscribes raw and keeps `history_rows`.
+    let scratch = ScratchDir::new("fallback");
+    let mock = Mock::start(
+        scratch.socket(),
+        vec![welcome([1, 10], false, "i", 1)],
+        8,
+        2,
+    );
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
+    let w = mock.writer();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 50).unwrap();
+    let (sub, _) = mock.next_op("subscribe");
+    assert_eq!(sub["mode"], "raw");
+    assert_eq!(sub["history_rows"], 50);
+    send_state(&w, 1, 8, 2, plain_modes());
+    send(
+        &w,
+        &frame::encode_repaint(
+            1,
+            RepaintHead {
+                seq: 4,
+                cols: 8,
+                rows: 2,
+                flags: 0,
+            },
+            b"rawtext",
+        ),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "rawtext"
+    }));
+    assert_eq!(session.stats().cells_frames, 0);
+    drop(session);
+    let _ = hub.stop();
+    w.lock().unwrap().shutdown(Shutdown::Both).ok();
+    drop(mock);
+
+    // A 1.11 daemon with SubscribeMode::Raw stays raw; SubscribeMode::Cells on spawn asks cells.
+    for (mode, want) in [(SubscribeMode::Raw, "raw"), (SubscribeMode::Cells, "cells")] {
+        let scratch = ScratchDir::new("modes");
+        let mock = Mock::start(scratch.socket(), vec![welcome([1, 11], true, "i", 1)], 8, 2);
+        let hub = open_hub(&scratch.socket(), mode, &wake);
+        let w = mock.writer();
+        let session = hub.spawn(&SpawnOptions::shell("t9", 8, 2)).expect("spawn");
+        let (sub, before) = mock.next_op("subscribe");
+        assert!(before.contains(&"create".to_owned()), "{before:?}");
+        assert_eq!(sub["mode"], want, "{mode:?}: {sub}");
+        drop(session);
+        let _ = hub.stop();
+        w.lock().unwrap().shutdown(Shutdown::Both).ok();
+    }
+}
+
+#[test]
+fn a_reconnect_to_a_pre_1_11_daemon_falls_back_to_the_local_vt() {
+    let scratch = ScratchDir::new("down");
+    let mock = Mock::start(
+        scratch.socket(),
+        vec![
+            welcome([1, 11], true, "inst", 1),
+            welcome([1, 10], false, "inst", 2),
+        ],
+        8,
+        2,
+    );
+    let wake = Arc::new(WakeSignal::default());
+    let hub = open_hub(&scratch.socket(), SubscribeMode::Auto, &wake);
+    let w1 = mock.writer();
+    let mut session = hub.attach_with_role("t1", Role::Attach, None, 0).unwrap();
+    let (sub, _) = mock.next_op("subscribe");
+    assert_eq!(sub["mode"], "cells");
+    send_state(&w1, 1, 8, 2, plain_modes());
+    send_cells(
+        &w1,
+        &cells_frame(
+            10,
+            1,
+            cells_flags::FULL,
+            (8, 2),
+            &[(0, "before")],
+            WireStyle::DEFAULT,
+        ),
+    );
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "before"
+    }));
+
+    // The daemon goes away; the reconnect lands on a 1.10 daemon.
+    w1.lock().unwrap().shutdown(Shutdown::Both).unwrap();
+    let w2 = mock.writer();
+    let (resub, _) = mock.next_op("subscribe");
+    assert_eq!(resub["mode"], "raw", "{resub}");
+    send_state(&w2, 1, 8, 2, plain_modes());
+    send(
+        &w2,
+        &frame::encode_repaint(
+            1,
+            RepaintHead {
+                seq: 20,
+                cols: 8,
+                rows: 2,
+                flags: 0,
+            },
+            b"after",
+        ),
+    );
+    // The REPAINT alone must switch the session back to its own VT.
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "after"
+            && matches!(session.conn_state(), PanelConnState::Live { .. })
+    }));
+    send(&w2, &frame::encode_output(1, 25, b"!"));
+    assert!(wake.wait_until(|| {
+        session.pump();
+        session.row_text(0) == "after!"
+            && matches!(session.conn_state(), PanelConnState::Live { .. })
+    }));
+    drop(session);
+    let _ = hub.stop();
+    w2.lock().unwrap().shutdown(Shutdown::Both).ok();
+}
