@@ -226,6 +226,9 @@ for line in sys.stdin:
 
 # Start scratch wall window in namespace `probe` from `$D` so no repo-local launch_config
 # overrides PATH discovery of the stub `agent`.
+# This smoke clicks the empty paper at the top-left corner, where the new layout (`uiShell`,
+# on by default) draws its rail. Start the wall on the old layout (its store, in `$D`).
+printf '{"config":{"uiShell":false}}' >"$D/wall-$NS.json"
 (cd "$D" && "$BIN" --wall --wall-ns "$NS") >"$SHOT_DIR/wall.log" 2>&1 &
 WALL_PID=$!
 

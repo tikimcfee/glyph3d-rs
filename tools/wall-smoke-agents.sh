@@ -562,6 +562,10 @@ print(m.group(1) if m else "-1")
 
 # Start scratch wall window from `$D` so no repo-local launch_config overrides `PATH` discovery.
 # `--wall-extra-ns agents=probe2` exercises passive extra-namespace watching (`probe2` starts later in #12).
+# This smoke drives the sidebar and holds an idle wall to zero bus traffic; the new layout
+# (`uiShell`, on by default) replaces the sidebar and keeps the feed on for its activity bar.
+# Start the wall on the old layout (its store, in `$D`).
+printf '{"config":{"uiShell":false}}' >"$D/wall-$NS.json"
 (cd "$D" && "$BIN" --wall --wall-ns "$NS" --wall-extra-ns "agents=$EXTRA_NS") >"$SHOT_DIR/wall.log" 2>&1 &
 WALL_PID=$!
 
