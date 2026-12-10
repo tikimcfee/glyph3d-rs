@@ -274,7 +274,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     any backend (egui now; Makepad or gpui later) can draw it: `Theme` (the
     tokens, read from `[wall.theme]` in `config/defaults.toml`), the view
     primitives (`ListView` → `Section` → `Row`, `Detail` and its `Block`s,
-    `ActivityBar`, `StatusBar`, `Toast`, `Modal`, together a `Shell`), and
+    `ActivityBar`, `StatusBar`, `Toast`, `Modal`, together a `Shell`; a
+    `Block::Field` is a text a person types, its value held by the view), and
     `gallery()` (sample views, `wall.kit`). Every click is an `Intent`, a wall
     verb line, so a backend only draws and reports. serde only: no backend, no
     wall types. Its egui backend is `crates/wall-ui`'s `kit` (codicons from the
@@ -362,12 +363,14 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart
-    included), `views` (the shell as `ui-kit` views while `uiShell` is on:
-    the activity bar (icons, or icons and names: `wall.view.rail`), the
-    Wall list (the wall by group, an agent's terminal as its agent's row)
-    and the Agents list (the fleet's agents not on the wall), the "needs
-    you" sort, an agent's detail page, the status bar, a clean-up's confirm
-    dialog; `wall.view*`, 2026-12-09), `graph` (who is related to whom: spawn edges from the fleet,
+    included), `views` (the shell as `ui-kit` views while `uiShell` is on, the
+    default: the activity bar (icons, or icons and names: `wall.view.rail`),
+    the Wall list (the wall by group, an agent's terminal as its agent's
+    row), the Agents list (the fleet's agents not on the wall), the "needs
+    you" sort, an agent's detail page; `views/work.rs`: the Tasks list (by
+    state) and Decisions list, a task's page acting on its offers, a
+    decision's page drafting a person's answer (`wall.view.answer`) and
+    staging it; the status bar, confirm dialogs; `wall.view*`, 2026-12-09), `graph` (who is related to whom: spawn edges from the fleet,
     message edges from the fleet feed's message lines, every host's, links
     drawn with `wall.graph.link`;
     `wall.graph`, 2026-11-28; a live message is an event that travels its

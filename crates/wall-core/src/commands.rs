@@ -3200,16 +3200,18 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         },
     );
 
+    const CONFIRM_USAGE: &str =
+        "usage: wall.view.confirm cleanup <name[@host]> | cancel <task> | answer <decision> | close";
     reg(
         router,
         "wall.view",
-        "[open|toggle] wall|agents | close",
+        "[open|toggle] wall|agents|tasks|decisions | close",
         "Open a view of the shell's side panel (the activity bar's), toggle it, or close the panel",
         |args, wall| {
             use crate::views::{ShellCmd, ShellView};
             let view = |w: Option<&String>| {
                 w.and_then(|w| ShellView::parse(w))
-                    .ok_or_else(|| "name a view: wall or agents".to_owned())
+                    .ok_or_else(|| "name a view: wall, agents, tasks or decisions".to_owned())
             };
             let cmd = match args.first().map(String::as_str) {
                 Some("close") => ShellCmd::Close,
@@ -3233,6 +3235,71 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 .filter(|s| !s.is_empty())
                 .ok_or("name an agent")?;
             let data = wall.shell_cmd(crate::views::ShellCmd::Agent(target.clone()))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    for (name, view, what) in [
+        ("wall.view.task", crate::views::ShellView::Tasks, "a task"),
+        (
+            "wall.view.decision",
+            crate::views::ShellView::Decisions,
+            "a decision",
+        ),
+    ] {
+        reg(
+            router,
+            name,
+            "<id>",
+            &format!("Open {what}'s detail page in the shell's side panel"),
+            move |args, wall| {
+                let id = args
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("name {what}"))?;
+                let data = wall.shell_cmd(crate::views::ShellCmd::Item(view, id.clone()))?;
+                Ok(CommandReply::ok("view", Some(data)))
+            },
+        );
+    }
+
+    reg(
+        router,
+        "wall.view.list",
+        "open|all",
+        "List only the open tasks and decisions, or the closed and answered too",
+        |args, wall| {
+            let all = match args.first().map(String::as_str) {
+                Some("open") => false,
+                Some("all") => true,
+                _ => return Err("usage: wall.view.list open|all".into()),
+            };
+            let data = wall.shell_cmd(crate::views::ShellCmd::ShowClosed(all))?;
+            Ok(CommandReply::ok("view", Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.view.answer",
+        "option <decision> <key> | text <decision> [text…]",
+        "Draft a person's answer to a decision: choose (or unchoose) an option, or set its words",
+        |args, wall| {
+            use crate::views::ShellCmd;
+            let usage = "usage: wall.view.answer option <decision> <key> | text <decision> [text…]";
+            let decision = args.get(1).filter(|s| !s.is_empty()).ok_or(usage)?.clone();
+            let cmd = match args.first().map(String::as_str) {
+                Some("option") => ShellCmd::AnswerOption {
+                    decision,
+                    key: args.get(2).filter(|s| !s.is_empty()).ok_or(usage)?.clone(),
+                },
+                Some("text") => ShellCmd::AnswerText {
+                    decision,
+                    text: args[2..].join(" "),
+                },
+                _ => return Err(usage.into()),
+            };
+            let data = wall.shell_cmd(cmd)?;
             Ok(CommandReply::ok("view", Some(data)))
         },
     );
@@ -3283,16 +3350,19 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.view.confirm",
-        "cleanup <name[@host]> | close",
-        "Ask a person to confirm cleaning up an agent (a dialog), or close the dialog",
+        "cleanup <name[@host]> | cancel <task> | answer <decision> | close",
+        "Ask a person to confirm cleaning up an agent, cancelling a task or staging an answer (a dialog), or close the dialog",
         |args, wall| {
-            use crate::views::ShellCmd;
+            use crate::views::{Confirm, ShellCmd};
             let cmd = match (args.first().map(String::as_str), args.get(1)) {
-                (Some("cleanup"), Some(target)) if !target.is_empty() => {
-                    ShellCmd::ConfirmCleanup(target.clone())
-                }
+                (Some(what), Some(target)) if !target.is_empty() => match what {
+                    "cleanup" => ShellCmd::Confirm(Confirm::Cleanup(target.clone())),
+                    "cancel" => ShellCmd::Confirm(Confirm::Cancel(target.clone())),
+                    "answer" => ShellCmd::Confirm(Confirm::Answer(target.clone())),
+                    _ => return Err(CONFIRM_USAGE.into()),
+                },
                 (Some("close"), _) => ShellCmd::Dismiss,
-                _ => return Err("usage: wall.view.confirm cleanup <name[@host]> | close".into()),
+                _ => return Err(CONFIRM_USAGE.into()),
             };
             let data = wall.shell_cmd(cmd)?;
             Ok(CommandReply::ok("view", Some(data)))
@@ -5157,8 +5227,9 @@ mod tests {
         // + wall.task.{claim,update,done} + wall.decision.answer +
         // wall.friction.resolve + wall.practice.{edit,propose,answer} +
         // wall.agent.{new,form} + wall.kit
-        // + wall.view{,.agent,.back,.sort,.fold,.filter,.confirm,.rail} + call + help.
-        assert_eq!(cmds.len(), 118);
+        // + wall.view{,.agent,.task,.decision,.list,.answer,.back,.sort,.fold,.filter,
+        // .confirm,.rail} + call + help.
+        assert_eq!(cmds.len(), 122);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

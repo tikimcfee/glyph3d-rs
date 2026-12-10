@@ -178,6 +178,133 @@ impl FleetWork {
     }
 }
 
+// ── Ordering and filtering tasks and decisions (both layouts list them so) ──
+
+/// Inline note shown when confirming a terminal-staged decision answer (`TASKS.md §5`).
+pub const DECIDE_ANSWER_PERSON_NOTE: &str =
+    "Decision answers require direct person proof in a clean terminal. Confirming stages the exact `agent decide answer` command in a display terminal for you to inspect and press Enter.";
+
+/// Quote a single argument for fleet verb lines (`wall_core::router::tokenize_whitespace_line`) and
+/// human-readable CLI previews (the Decisions views); keeps its own contract (distinct from
+/// `wall_core::router::quote_verb_token`) because it lossily flattens `\n`/`\r` to spaces and
+/// quotes single quotes for single-line preview display.
+pub fn quote_verb_arg(raw: &str) -> String {
+    if !raw.is_empty()
+        && !raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The `agent decide answer` command staging an answer runs, as a person reads it before
+/// confirming (`option` empty: none chosen).
+pub fn decide_answer_preview(id: &str, option: &str, text: &str) -> String {
+    use crate::router::quote_verb_token;
+    if option.is_empty() {
+        format!(
+            "agent decide answer -- {} {}",
+            quote_verb_token(id),
+            quote_verb_arg(text)
+        )
+    } else {
+        format!(
+            "agent decide answer --option={} -- {} {}",
+            quote_verb_token(option),
+            quote_verb_token(id),
+            quote_verb_arg(text)
+        )
+    }
+}
+
+/// How a task's state ranks in a list: blocked first, then in progress, review, green, open.
+pub fn task_state_rank(state: &str) -> u8 {
+    match state {
+        "blocked" => 0,
+        "in_progress" => 1,
+        "review" => 2,
+        "green" => 3,
+        "open" => 4,
+        _ => 5,
+    }
+}
+
+/// The tasks to list (open ones unless `show_closed`) matching `filter`, as indices into
+/// `tasks`: by state rank, then priority, then id.
+pub fn filter_sort_tasks(tasks: &[FleetTask], filter: &str, show_closed: bool) -> Vec<usize> {
+    let needle = filter.trim().to_ascii_lowercase();
+    let mut indices: Vec<usize> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| show_closed || t.is_open())
+        .filter(|(_, t)| {
+            needle.is_empty()
+                || t.id.to_ascii_lowercase().contains(&needle)
+                || t.title.to_ascii_lowercase().contains(&needle)
+                || t.owner.to_ascii_lowercase().contains(&needle)
+                || t.state.to_ascii_lowercase().contains(&needle)
+                || t.source.to_ascii_lowercase().contains(&needle)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    indices.sort_by(|&ai, &bi| {
+        let a = &tasks[ai];
+        let b = &tasks[bi];
+        task_state_rank(&a.state)
+            .cmp(&task_state_rank(&b.state))
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    indices
+}
+
+/// The decisions to list (open ones unless `show_answered`) matching `filter`, as indices
+/// into `decisions`: open first, blocking first, then by id.
+pub fn filter_sort_decisions(
+    decisions: &[FleetDecision],
+    filter: &str,
+    show_answered: bool,
+) -> Vec<usize> {
+    let needle = filter.trim().to_ascii_lowercase();
+    let mut indices: Vec<usize> = decisions
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| show_answered || d.is_open())
+        .filter(|(_, d)| {
+            needle.is_empty()
+                || d.id.to_ascii_lowercase().contains(&needle)
+                || d.question.to_ascii_lowercase().contains(&needle)
+                || d.item_id.to_ascii_lowercase().contains(&needle)
+                || d.kind.to_ascii_lowercase().contains(&needle)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    indices.sort_by(|&ai, &bi| {
+        let a = &decisions[ai];
+        let b = &decisions[bi];
+        let a_open = u8::from(!a.is_open());
+        let b_open = u8::from(!b.is_open());
+        a_open
+            .cmp(&b_open)
+            .then_with(|| b.blocking.cmp(&a.blocking))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    indices
+}
+
 // ── Offers & rich per-tab Fleet panel data (plain data, zero rmuxai types) ──
 
 /// Whether an action offered for an agent, task, or decision is ready to run or disabled with why.

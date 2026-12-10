@@ -97,7 +97,8 @@ const CHEVRON_LEFT: char = '\u{eab5}';
 
 fn emit(out: &mut Vec<String>, intent: &Intent) {
     if !intent.0.is_empty() {
-        out.push(crate::panels::format_verb_line(&intent.0));
+        // A verbatim tail (an answer after `--`) goes as typed, unquoted.
+        out.push(wall_core::router::format_palette_verb_line(&intent.0));
     }
 }
 
@@ -123,7 +124,7 @@ pub fn show(
     status_bar(ctx, theme, &shell.status, screen, state, out);
     toasts(ctx, theme, &shell.toasts, body, out);
     if let Some(modal) = &shell.modal {
-        modal_dialog(ctx, theme, modal, screen, out);
+        modal_dialog(ctx, theme, modal, screen, state, out);
     }
 }
 
@@ -565,7 +566,7 @@ fn side_panel(
                     ui.set_width(w);
                     match &panel.body {
                         PanelBody::List(list) => list_view(ui, theme, list, state, out),
-                        PanelBody::Detail(detail) => detail_view(ui, theme, detail, out),
+                        PanelBody::Detail(detail) => detail_view(ui, theme, detail, state, out),
                     }
                 });
             ui.allocate_rect(rect, egui::Sense::hover());
@@ -695,14 +696,7 @@ fn search_field(
     state: &mut KitState,
     out: &mut Vec<String>,
 ) {
-    let (text, seen) = state
-        .fields
-        .entry(field.id.clone())
-        .or_insert_with(|| (field.value.clone(), field.value.clone()));
-    if *seen != field.value {
-        field.value.clone_into(text);
-        field.value.clone_into(seen);
-    }
+    let text = field_text(state, &field.id, &field.value);
     egui::Frame::new()
         .fill(c(theme.surface.raised))
         .stroke(egui::Stroke::new(1.0, c(theme.border.subtle)))
@@ -1036,7 +1030,13 @@ fn badge_pill(p: &egui::Painter, theme: &Theme, badge: &Badge, right: f32, y: f3
     r.min.x
 }
 
-fn detail_view(ui: &mut egui::Ui, theme: &Theme, detail: &Detail, out: &mut Vec<String>) {
+fn detail_view(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    detail: &Detail,
+    state: &mut KitState,
+    out: &mut Vec<String>,
+) {
     egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 16,
@@ -1099,12 +1099,18 @@ fn detail_view(ui: &mut egui::Ui, theme: &Theme, detail: &Detail, out: &mut Vec<
             }
             for block in &detail.blocks {
                 ui.add_space(theme.space.sm);
-                block_view(ui, theme, block, out);
+                block_view(ui, theme, block, state, out);
             }
         });
 }
 
-fn block_view(ui: &mut egui::Ui, theme: &Theme, block: &Block, out: &mut Vec<String>) {
+fn block_view(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    block: &Block,
+    state: &mut KitState,
+    out: &mut Vec<String>,
+) {
     match block {
         Block::Facts(facts) => facts_grid(ui, theme, facts, out),
         Block::Callout {
@@ -1183,6 +1189,58 @@ fn block_view(ui: &mut egui::Ui, theme: &Theme, block: &Block, out: &mut Vec<Str
                     }
                 });
         }
+        Block::Field(field) => field_block(ui, theme, field, state, out),
+    }
+}
+
+/// A field's text: the person's while they type, the view's whenever the view's changes.
+fn field_text<'a>(state: &'a mut KitState, id: &str, value: &str) -> &'a mut String {
+    let (text, seen) = state
+        .fields
+        .entry(id.to_owned())
+        .or_insert_with(|| (value.to_owned(), value.to_owned()));
+    if seen != value {
+        value.clone_into(text);
+        value.clone_into(seen);
+    }
+    text
+}
+
+fn field_block(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    field: &ui_kit::FieldBlock,
+    state: &mut KitState,
+    out: &mut Vec<String>,
+) {
+    if let Some(title) = &field.title {
+        block_title(ui, theme, title);
+    }
+    let text = field_text(state, &field.id, &field.value);
+    let hint = egui::RichText::new(&field.placeholder).color(c(theme.text.muted));
+    let edit = if field.multiline {
+        egui::TextEdit::multiline(text).desired_rows(3)
+    } else {
+        egui::TextEdit::singleline(text)
+    };
+    let resp = egui::Frame::new()
+        .fill(c(theme.surface.raised))
+        .stroke(egui::Stroke::new(1.0, c(theme.border.subtle)))
+        .corner_radius(theme.radius.md)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.add(
+                edit.id(egui::Id::new(("kit_field", &field.id)))
+                    .frame(egui::Frame::NONE)
+                    .hint_text(hint)
+                    .font(sans(theme.font.body))
+                    .text_color(c(theme.text.primary))
+                    .desired_width(ui.available_width()),
+            )
+        })
+        .inner;
+    if resp.changed() {
+        emit(out, &field.intent.with(text.clone()));
     }
 }
 
@@ -1301,6 +1359,7 @@ fn modal_dialog(
     theme: &Theme,
     modal: &Modal,
     screen: egui::Rect,
+    state: &mut KitState,
     out: &mut Vec<String>,
 ) {
     let scrim = egui::Area::new(egui::Id::new("kit_modal_scrim"))
@@ -1337,7 +1396,7 @@ fn modal_dialog(
                             .color(c(theme.text.primary)),
                     );
                     for block in &modal.blocks {
-                        block_view(ui, theme, block, out);
+                        block_view(ui, theme, block, state, out);
                     }
                     ui.add_space(theme.space.sm);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

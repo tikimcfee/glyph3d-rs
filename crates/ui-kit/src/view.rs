@@ -256,6 +256,21 @@ pub enum Block {
         rows: Vec<Row>,
         empty: Option<String>,
     },
+    /// A text a person types (an answer, a note). The view holds its value; each edit runs
+    /// `intent` with the text appended, as a search field does.
+    Field(FieldBlock),
+}
+
+/// A text field in a detail page or dialog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FieldBlock {
+    pub id: String,
+    pub title: Option<String>,
+    pub value: String,
+    pub placeholder: String,
+    /// Several lines (Enter starts a new one).
+    pub multiline: bool,
+    pub intent: Intent,
 }
 
 /// One thing, in full: a header, its actions, then blocks.

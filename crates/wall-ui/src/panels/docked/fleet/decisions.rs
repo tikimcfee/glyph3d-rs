@@ -313,20 +313,7 @@ fn answer_bar(
                     text
                 )
             };
-            let cli_preview = if opt.is_empty() {
-                format!(
-                    "agent decide answer -- {} {}",
-                    quote_verb_token(&dec.id),
-                    quote_verb_arg(&text)
-                )
-            } else {
-                format!(
-                    "agent decide answer --option={} -- {} {}",
-                    quote_verb_token(opt),
-                    quote_verb_token(&dec.id),
-                    quote_verb_arg(&text)
-                )
-            };
+            let cli_preview = wall_core::fleet::decide_answer_preview(&dec.id, opt, &text);
             state.pending_confirm = Some(PendingConfirm {
                 tab: FleetTab::Decisions,
                 item_key: ConfirmItemKey::Decision(dec.id.clone()),

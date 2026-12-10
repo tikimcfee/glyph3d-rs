@@ -1119,18 +1119,20 @@ impl WallAgents {
             None
         };
 
-        // When visible and a task or decision is selected inside the open Fleet panel, request its
-        // full detail (`task show` / `decide show`) once so refs, notes, and decision notes populate.
-        let next_selected = if self.visible && fleet_panel_open {
-            match (fleet_panel.tab, fleet_panel.selected.as_deref()) {
-                (FleetTab::Tasks, Some(id)) if !id.is_empty() => {
-                    Some((ItemKind::Task, id.to_string()))
-                }
-                (FleetTab::Decisions, Some(id)) if !id.is_empty() => {
-                    Some((ItemKind::Decision, id.to_string()))
-                }
-                _ => None,
-            }
+        // When visible and a task's or decision's detail shows (the shell's page, or the Fleet
+        // panel's selection), request its full record (`task show` / `decide show`) once so
+        // refs, notes, and decision notes populate.
+        let next_selected = if self.visible {
+            wall.work_item_shown()
+                .filter(|(_, id)| !id.is_empty())
+                .map(|(tab, id)| {
+                    let kind = if tab == FleetTab::Tasks {
+                        ItemKind::Task
+                    } else {
+                        ItemKind::Decision
+                    };
+                    (kind, id.to_string())
+                })
         } else {
             None
         };

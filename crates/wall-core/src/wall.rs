@@ -6801,7 +6801,7 @@ impl WallApi for WallCore {
         self.model.notify_changed();
         Ok(json!({
             "view": self.shell.view.map(crate::views::ShellView::as_str),
-            "agent": self.shell.agent,
+            "detail": self.shell.detail,
         }))
     }
 
@@ -10580,6 +10580,35 @@ impl Wall {
         &self.router.context.shell
     }
 
+    /// The task or decision whose detail page is showing (the shell's, else the Fleet
+    /// panel's selection), so its full record is read (`task show`, `decide show`).
+    pub fn work_item_shown(&self) -> Option<(crate::fleet::FleetTab, &str)> {
+        use crate::fleet::FleetTab;
+        use crate::views::ShellView;
+        let ctx = &self.router.context;
+        let shell = &ctx.shell;
+        let from_shell = ctx
+            .model
+            .config()
+            .ui_shell
+            .then_some(())
+            .and(shell.detail.as_deref())
+            .and_then(|id| match shell.view {
+                Some(ShellView::Tasks) => Some((FleetTab::Tasks, id)),
+                Some(ShellView::Decisions) => Some((FleetTab::Decisions, id)),
+                _ => None,
+            });
+        let panel = &ctx.fleet_panel;
+        from_shell.or_else(|| {
+            panel
+                .open
+                .then_some(())
+                .and(panel.selected.as_deref())
+                .filter(|_| panel.tab.shows_work())
+                .map(|id| (panel.tab, id))
+        })
+    }
+
     /// The shell, built from the wall's state, while the `uiShell` setting is on.
     pub fn shell(&self) -> Option<ui_kit::Shell> {
         let ctx = &self.router.context;
@@ -10624,6 +10653,8 @@ impl Wall {
             restart: ctx.run_mode.restart_button(),
             open_tasks: known.map(|w| w.open_tasks().len()),
             open_decisions: known.map(|w| w.open_decisions().len()),
+            work: known,
+            work_data: self.fleet_data(),
             fleet_tab: ctx.fleet_panel.open.then_some(ctx.fleet_panel.tab),
             settings_open: store.settings_panel().open,
             help_open: store.help_panel().open,
