@@ -204,7 +204,7 @@ fn a_shells_folder_comes_with_new_agent_in_this_folder() {
     assert!(!rig.wall.run("wall.menu terminal t1").is_err());
     let opened = rig
         .agents
-        .run_verb(&mut rig.wall, "wall.agent.form open beside t1");
+        .run_verb(&mut rig.wall.as_person(), "wall.agent.form open beside t1");
     assert!(!opened.is_err(), "{}", opened.text);
     let form = rig
         .wall

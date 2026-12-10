@@ -175,7 +175,9 @@ impl NewAgentRequest {
         }
         if !self.host.is_empty()
             && (!crate::conn::is_valid_bus_host(&self.host)
-                || matches!(self.host.as_str(), "all" | "tasks"))
+                || ["all", "tasks"]
+                    .iter()
+                    .any(|r| self.host.eq_ignore_ascii_case(r)))
         {
             return Err(format!("'{}' isn't a host name", self.host));
         }
@@ -241,7 +243,8 @@ impl NewAgentRequest {
 /// Whether `id` reads as rmuxai's task ids do: `<host>-t<n>`, `n` a positive number.
 fn is_task_id(id: &str) -> bool {
     id.rsplit_once("-t").is_some_and(|(prefix, n)| {
-        !prefix.is_empty()
+        crate::conn::is_valid_bus_host(prefix)
+            && !n.starts_with('0')
             && !n.is_empty()
             && n.bytes().all(|b| b.is_ascii_digit())
             && n.parse::<u64>().is_ok_and(|v| v > 0)
@@ -332,6 +335,10 @@ pub struct AgentForm {
     pub message: String,
     /// Why the last start was refused, until the form changes.
     pub error: Option<String>,
+    /// The host and folder of the terminal it was opened beside: the folder is offered on
+    /// that host, as many times as the host is picked again.
+    pub terminal_host: Option<String>,
+    pub terminal_dir: Option<String>,
 }
 
 impl AgentForm {
@@ -364,6 +371,8 @@ impl AgentForm {
             task: String::new(),
             message: String::new(),
             error: None,
+            terminal_host: seed.terminal_host.clone(),
+            terminal_dir: seed.terminal_dir.clone(),
         };
         form.dir = form.default_dir(seed);
         form.take_recommendation(roster);
@@ -458,10 +467,12 @@ impl AgentForm {
         match field {
             FormField::Name => self.name = value.trim().to_owned(),
             FormField::Host => {
-                if !roster.iter().any(|h| h.host.eq_ignore_ascii_case(value)) {
+                let Some(listed) = roster.iter().find(|h| h.host.eq_ignore_ascii_case(value))
+                else {
                     return Err(format!("no roster for host '{value}'"));
-                }
-                value.clone_into(&mut self.host);
+                };
+                // The roster's spelling: what the bus and the terminal ids use.
+                listed.host.clone_into(&mut self.host);
                 if !self.dir_typed {
                     self.dir = self.default_dir(seed);
                 }
@@ -544,7 +555,12 @@ impl AgentForm {
             effort: String::new(),
             dir: self.dir.clone(),
             task: self.task.clone(),
-            message: self.message.clone(),
+            // A shell takes no first message: one typed for another harness stays in the draft.
+            message: if self.harness == "shell" {
+                String::new()
+            } else {
+                self.message.clone()
+            },
             place: self.place.clone(),
         };
         req.check()?;
@@ -591,13 +607,13 @@ impl AgentForm {
                 detail: None,
                 options: roster
                     .iter()
-                    .filter(|h| h.reachable || h.host == self.host)
+                    .filter(|h| h.reachable || h.host.eq_ignore_ascii_case(&self.host))
                     .map(|h| {
                         chip(
                             FormField::Host,
                             &h.host,
                             h.host.clone(),
-                            h.host == self.host,
+                            h.host.eq_ignore_ascii_case(&self.host),
                         )
                     })
                     .collect(),

@@ -255,6 +255,13 @@ impl Harness {
         self.pump();
     }
 
+    /// [`Self::run_ok`] as the person at the wall (its menus and palette).
+    fn person_ok(&mut self, cmd: &str) {
+        let reply = self.wall.as_person().run(cmd);
+        assert!(!reply.is_err(), "{cmd:?} failed: {}", reply.text);
+        self.pump();
+    }
+
     /// Spawn one terminal via `wall.spawn`, settle its camera animation, and return its id.
     fn spawn(&mut self) -> String {
         let before = self.next_id;
@@ -12883,7 +12890,7 @@ fn agent_starting_wall() -> Harness {
     };
     h.wall.set_fleet_data(wall_core::fleet::FleetPanelData {
         roster: Some(vec![
-            host("hub", &["claude", "agy"], "claude-1"),
+            host("hub", &["claude", "agy", "shell"], "claude-1"),
             host("laptop", &["claude"], "claude-4"),
         ]),
         ..Default::default()
@@ -12918,13 +12925,13 @@ fn a_new_agent_started_from_the_canvas_menu_lands_where_it_was_asked_for() {
     let world = h.wall.menu().expect("menu").world;
 
     // The canvas menu offers it; picking it turns the menu into the form.
-    h.run_ok(&format!("wall.agent.form open {} {}", world.x, world.y));
+    h.person_ok(&format!("wall.agent.form open {} {}", world.x, world.y));
     let rows = h.wall.agent_form_items().expect("the form's rows");
     assert!(rows.iter().any(|r| r.id() == "start"));
-    h.run_ok("wall.agent.form set name rev");
-    h.run_ok("wall.agent.form set model sonnet");
-    h.run_ok("wall.agent.form set dir /src/app");
-    h.run_ok("wall.agent.form set message read the brief");
+    h.person_ok("wall.agent.form set name rev");
+    h.person_ok("wall.agent.form set model sonnet");
+    h.person_ok("wall.agent.form set dir /src/app");
+    h.person_ok("wall.agent.form set message read the brief");
     let started = h.wall.as_person().run("wall.agent.form start");
     assert!(!started.is_err(), "{}", started.text);
     assert!(h.wall.menu().is_none(), "starting closes the menu");
@@ -12965,7 +12972,7 @@ fn a_new_agent_started_from_the_canvas_menu_lands_where_it_was_asked_for() {
     // The next form on hub suggests from the roster, and starts in the folder last used.
     let spot2 = h.screen_pt(Point::new(r1.min_x, r1.min_y - 500.0));
     h.wall.context_menu(spot2.x, spot2.y, MODS_NONE);
-    h.run_ok("wall.agent.form open 0 0");
+    h.person_ok("wall.agent.form open 0 0");
     let menu = h.wall.menu().expect("menu");
     let form = menu.agent_form.as_ref().expect("form");
     assert_eq!(
@@ -12989,7 +12996,7 @@ fn a_new_agent_beside_another_hosts_agent_starts_on_that_host_in_its_folder() {
         (r.min_y + r.max_y) / 2.0,
     ));
     h.wall.context_menu(c.x, c.y, MODS_NONE);
-    h.run_ok(&format!("wall.agent.form open beside {lead}"));
+    h.person_ok(&format!("wall.agent.form open beside {lead}"));
     let form = h
         .wall
         .menu()
@@ -13095,15 +13102,15 @@ fn a_second_start_of_a_name_waits_and_a_refused_start_gives_its_form_back() {
     h.wall.agent_spawn_failed("rev", "", "gone");
     assert!(!h.wall.expects_agents());
     h.wall.context_menu(30.0, 30.0, MODS_NONE);
-    h.run_ok("wall.agent.form open 0 0");
-    h.run_ok("wall.agent.form set name rev2");
-    h.run_ok("wall.agent.form set dir /src/app");
+    h.person_ok("wall.agent.form open 0 0");
+    h.person_ok("wall.agent.form set name rev2");
+    h.person_ok("wall.agent.form set dir /src/app");
     let started = h.wall.as_person().run("wall.agent.form start");
     assert!(!started.is_err(), "{}", started.text);
     let _ = spawn_requests(&mut h);
     h.wall.agent_spawn_failed("rev2", "", "rev2 already exists");
     h.wall.context_menu(60.0, 60.0, MODS_NONE);
-    h.run_ok("wall.agent.form open 5 5");
+    h.person_ok("wall.agent.form open 5 5");
     let form = h
         .wall
         .menu()
@@ -13116,7 +13123,7 @@ fn a_second_start_of_a_name_waits_and_a_refused_start_gives_its_form_back() {
     assert_eq!(form.error.as_deref(), Some("rev2 already exists"));
 
     // A relative folder is refused before the menu closes.
-    h.run_ok("wall.agent.form set dir src/app");
+    h.person_ok("wall.agent.form set dir src/app");
     assert!(h.wall.as_person().run("wall.agent.form start").is_err());
     assert!(h.wall.menu().is_some(), "the form stays, with why");
     h.run_ok("wall.menu close");
@@ -13130,6 +13137,8 @@ fn a_second_start_of_a_name_waits_and_a_refused_start_gives_its_form_back() {
         .is_err());
     let t2 = h.spawn();
     h.run_ok(&format!("wall.focus {t2}"));
+    h.settle();
+    let pose = h.wall.camera().pose();
     h.wall
         .terminal_appeared(TerminalAppeared::adopted("gx-rev3", 100, 30));
     h.pump();
@@ -13139,6 +13148,8 @@ fn a_second_start_of_a_name_waits_and_a_refused_start_gives_its_form_back() {
         Some(t2.as_str()),
         "a person who moved on keeps their focus"
     );
+    h.settle();
+    assert_eq!(h.wall.camera().pose(), pose, "and their view");
 }
 
 #[test]
@@ -13186,7 +13197,7 @@ fn an_open_form_follows_a_new_roster() {
     use std::collections::BTreeMap;
     let mut h = agent_starting_wall();
     h.wall.context_menu(30.0, 30.0, MODS_NONE);
-    h.run_ok("wall.agent.form open 0 0");
+    h.person_ok("wall.agent.form open 0 0");
     let suggested = |h: &Harness| {
         h.wall
             .menu()
@@ -13201,4 +13212,66 @@ fn an_open_form_follows_a_new_roster() {
     }
     h.wall.set_fleet_data(data);
     assert_eq!(suggested(&h), "claude-2", "claude-1 was taken meanwhile");
+}
+
+#[test]
+fn the_form_keeps_a_shells_folder_drops_a_shells_message_and_is_the_persons_alone() {
+    let mut h = agent_starting_wall();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    h.run_ok(&format!("wall.menu terminal {t1}"));
+    // The form is the person's: a line from the control socket neither opens nor edits it.
+    assert!(h
+        .wall
+        .run(format!("wall.agent.form open beside {t1} /x"))
+        .is_err());
+    h.person_ok(&format!("wall.agent.form open beside {t1} /src/shell"));
+    assert!(h
+        .wall
+        .run("wall.agent.form set message from a script")
+        .is_err());
+    let dir = |h: &Harness| {
+        h.wall
+            .menu()
+            .and_then(|m| m.agent_form.clone())
+            .unwrap()
+            .dir
+    };
+    assert_eq!(dir(&h), "/src/shell");
+    h.person_ok("wall.agent.form set host laptop");
+    assert_ne!(dir(&h), "/src/shell", "the shell's folder is this host's");
+    h.person_ok("wall.agent.form set host hub");
+    assert_eq!(
+        dir(&h),
+        "/src/shell",
+        "back on its host, the shell's folder again"
+    );
+
+    // A message typed for claude stays in the draft, but a shell starts without it.
+    h.person_ok("wall.agent.form set message read the brief");
+    h.person_ok("wall.agent.form set harness shell");
+    h.person_ok("wall.agent.form set name sh1");
+    let started = h.wall.as_person().run("wall.agent.form start");
+    assert!(!started.is_err(), "{}", started.text);
+    let asked = spawn_requests(&mut h).pop().expect("asked");
+    assert_eq!(
+        (asked.harness.as_str(), asked.message.as_str()),
+        ("shell", "")
+    );
+
+    // The bus goes down before it lands: the person reads why, and gets the form back.
+    h.wall.drop_expected_agents();
+    assert!(h
+        .wall
+        .notice()
+        .is_some_and(|n| n.contains("the bus went down")));
+    h.person_ok("wall.menu canvas 300 300");
+    h.person_ok("wall.agent.form open 0 0");
+    let form = h.wall.menu().and_then(|m| m.agent_form.clone()).unwrap();
+    assert_eq!(form.name, "sh1");
+    assert!(form
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("went down")));
 }

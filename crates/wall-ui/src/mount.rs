@@ -2513,6 +2513,35 @@ mod tests {
         assert!(wall.menu().is_none());
     }
 
+    /// [`run_pass_at`], its verbs run as the person at the wall (as the app runs panel verbs).
+    fn run_pass_as_person(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        panels: &mut Panels,
+        wall: &mut Wall,
+    ) -> (Vec<String>, usize) {
+        let described = wall.frame();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut verbs = Vec::new();
+        let out = crate::ui::headless_pass(ctx, raw, |ui| {
+            verbs = panels.show(ui.ctx(), wall, &described);
+        });
+        for v in &verbs {
+            let reply = wall.as_person().run(v.as_str());
+            panels.record_verb_reply(v, &reply.text);
+        }
+        (verbs, out.shapes.len())
+    }
+
     #[test]
     fn the_new_agent_form_opens_from_the_canvas_menu_takes_typing_and_starts_on_enter() {
         use std::collections::BTreeMap;
@@ -2549,8 +2578,8 @@ mod tests {
 
         // Right-click the canvas: it offers a new agent.
         let _ = wall.context_menu(20.0, 20.0, Mods::default());
-        let _ = run_pass_at(&ctx, 1.0, Vec::new(), &mut panels, &mut wall);
-        let _ = run_pass_at(&ctx, 1.05, Vec::new(), &mut panels, &mut wall);
+        let _ = run_pass_as_person(&ctx, 1.0, Vec::new(), &mut panels, &mut wall);
+        let _ = run_pass_as_person(&ctx, 1.05, Vec::new(), &mut panels, &mut wall);
         let row = *panels
             .context_menu
             .item_rects
@@ -2564,15 +2593,15 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }]
         };
-        let _ = run_pass_at(
+        let _ = run_pass_as_person(
             &ctx,
             1.1,
             vec![egui::Event::PointerMoved(row.center())],
             &mut panels,
             &mut wall,
         );
-        let _ = run_pass_at(&ctx, 1.15, press(true), &mut panels, &mut wall);
-        let (verbs, _) = run_pass_at(&ctx, 1.2, press(false), &mut panels, &mut wall);
+        let _ = run_pass_as_person(&ctx, 1.15, press(true), &mut panels, &mut wall);
+        let (verbs, _) = run_pass_as_person(&ctx, 1.2, press(false), &mut panels, &mut wall);
         assert!(
             verbs.iter().any(|v| v.starts_with("wall.agent.form open")),
             "{verbs:?}"
@@ -2584,8 +2613,8 @@ mod tests {
         assert!(wall.agent_form_items().is_some());
 
         // The name field takes focus as the form opens, and typing reaches the form.
-        let _ = run_pass_at(&ctx, 1.25, Vec::new(), &mut panels, &mut wall);
-        let (typed, _) = run_pass_at(
+        let _ = run_pass_as_person(&ctx, 1.25, Vec::new(), &mut panels, &mut wall);
+        let (typed, _) = run_pass_as_person(
             &ctx,
             1.3,
             vec![egui::Event::Text("x".to_owned())],

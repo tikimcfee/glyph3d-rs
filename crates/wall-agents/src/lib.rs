@@ -707,6 +707,10 @@ impl WallAgents {
                     }
                 }
             } else if !reason.is_empty() && reason != self.last_bus_reason {
+                // The bus is unavailable: no start in flight will be announced.
+                if wall.expects_agents() {
+                    wall.drop_expected_agents();
+                }
                 if let Some(prev) = &self.last_fleet {
                     let mut stale_work = self.last_work.clone();
                     if stale_work.known {
@@ -1389,7 +1393,11 @@ fn spawn_started_words(name: &str, reply: &str) -> String {
             } else {
                 format!(" on {}", r.host)
             };
-            let status = r.status.map(|s| format!(" ({s})")).unwrap_or_default();
+            let status = r
+                .status
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
             format!("new agent {name}: started{on}{status}")
         }
         Err(_) => format!("new agent {name}: started"),
