@@ -10,6 +10,90 @@ use super::state::{
     TEXT_COLOR,
 };
 
+/// The egui id of an always-open text field row.
+pub(super) fn field_id(item_id: &str) -> egui::Id {
+    egui::Id::new(("wall_menu_field", item_id))
+}
+
+/// An always-open labelled text field ([`wall_core::menu::MenuItem::Field`]): each edit
+/// dispatches `verb` with the text appended (the menu stays open).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a field row draws its item's label, value, placeholder and verb, with the menu state and output sink"
+)]
+pub(super) fn draw_field_row(
+    ui: &mut egui::Ui,
+    state: &mut ContextMenuState,
+    item_id: &str,
+    label: &str,
+    value: &str,
+    placeholder: &str,
+    verb: &[String],
+    out: &mut Vec<String>,
+) {
+    let id = field_id(item_id);
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let (text, seen) = state
+        .fields
+        .entry(item_id.to_owned())
+        .or_insert_with(|| (value.to_owned(), value.to_owned()));
+    if seen != value {
+        // The wall changed it (its own edit coming back, or a new suggestion): show the wall's.
+        value.clone_into(text);
+        value.clone_into(seen);
+    }
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 26,
+            right: 10,
+            top: 2,
+            bottom: 2,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(MENU_MIN_WIDTH - 36.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (label_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(52.0, 18.0), egui::Sense::hover());
+                ui.painter().text(
+                    label_rect.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(12.0),
+                    DETAIL_COLOR,
+                );
+                egui::Frame::new()
+                    .fill(FIELD_BG)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if focused {
+                            FIELD_FOCUS_BORDER
+                        } else {
+                            BORDER_COLOR
+                        },
+                    ))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(text)
+                                .id(id)
+                                .frame(egui::Frame::NONE)
+                                .hint_text(placeholder)
+                                .font(egui::FontId::monospace(12.5))
+                                .text_color(CHIP_ON_TEXT)
+                                .desired_width(ui.available_width().max(180.0)),
+                        );
+                        if resp.changed() {
+                            let mut full = verb.to_vec();
+                            full.push(text.clone());
+                            emit_verb(out, &full, true);
+                        }
+                    });
+            });
+        });
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "inline rename row needs state, target item metadata, intercepted key flags, and output sink"

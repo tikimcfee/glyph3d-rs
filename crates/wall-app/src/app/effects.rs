@@ -66,6 +66,20 @@ impl App {
                 open_external_url(&url);
                 return;
             }
+            WallEffect::SpawnAgent { request } => {
+                // The bus starts it; its terminal arrives as every new agent's does.
+                if let Some(wall) = &mut self.wall {
+                    match &mut self.agents {
+                        Some(agents) => agents.spawn_agent(wall, request),
+                        None => wall.agent_spawn_failed(
+                            &request.name,
+                            &request.host,
+                            "the wall runs without the agent bus",
+                        ),
+                    }
+                }
+                return;
+            }
             WallEffect::SwitchMode { to, tree } => {
                 let ns = self.persistent_ns.clone().unwrap_or_default();
                 let started = crate::run_mode::start_switch(to, &tree, &ns);

@@ -55,6 +55,13 @@ pub struct ContextMenuState {
     pub(super) last_rect: Option<egui::Rect>,
     pub(super) last_pointer_pos: Option<egui::Pos2>,
     pub(super) closed_empty: bool,
+    /// What each always-open text field ([`MenuItem::Field`]) holds, and the item's value it
+    /// last saw: a value the wall changed (a new suggested name) replaces what the field holds,
+    /// focused or not.
+    pub(super) fields: std::collections::BTreeMap<String, (String, String)>,
+    /// Whether the menu showed a text field last frame (the first field takes focus when
+    /// fields appear, as the new-agent form opens).
+    pub(super) had_fields: bool,
     /// Last rendered item row rectangles keyed by menu item id (`split-right`, `close`, `spawn`, etc.).
     pub item_rects: std::collections::BTreeMap<String, egui::Rect>,
     /// Last rendered option chips of the menu's choice rows, keyed `<item>.<option>`

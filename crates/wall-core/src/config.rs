@@ -304,6 +304,7 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "focusPublish",
     "focusForBot",
     "agentTeams",
+    "agentDir",
     "edgeBundling",
     "messageHistory",
     "clipSpacing",
@@ -390,6 +391,9 @@ pub struct WallConfig {
     /// Gather each agent and the agents it spawned into a group, nested for
     /// sub-teams (`wall.agents.teams`, 2026-12-04). Off until turned on.
     pub agent_teams: bool,
+    /// The folder a new agent started from the canvas begins in (`""`: the one last used,
+    /// else home).
+    pub agent_dir: String,
     /// How strongly the graph's edges bundle through the group frames between
     /// their ends (Holten's beta: `0` straight, `1` through every frame).
     pub edge_bundling: f64,
@@ -508,6 +512,7 @@ impl Default for WallConfig {
             focus_publish: false,
             focus_for_bot: String::new(),
             agent_teams: true,
+            agent_dir: String::new(),
             edge_bundling: crate::bundle::STRENGTH_DEFAULT,
             message_history: false,
             clip_spacing: 6.0,
@@ -603,6 +608,7 @@ impl WallConfig {
             "focusPublish" => KnobValue::Bool(self.focus_publish),
             "focusForBot" => KnobValue::Text(self.focus_for_bot.clone()),
             "agentTeams" => KnobValue::Bool(self.agent_teams),
+            "agentDir" => KnobValue::Text(self.agent_dir.clone()),
             "edgeBundling" => KnobValue::Number(self.edge_bundling),
             "messageHistory" => KnobValue::Bool(self.message_history),
             "clipSpacing" => KnobValue::Number(self.clip_spacing),
@@ -719,6 +725,7 @@ impl WallConfig {
             "focusPublish" => self.focus_publish = flag(checked),
             "focusForBot" => self.focus_for_bot = text(checked).to_string(),
             "agentTeams" => self.agent_teams = flag(checked),
+            "agentDir" => self.agent_dir = text(checked).to_string(),
             "edgeBundling" => self.edge_bundling = num(checked),
             "messageHistory" => self.message_history = flag(checked),
             "clipSpacing" => self.clip_spacing = num(checked),
@@ -831,8 +838,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 62);
-        assert_eq!(KNOBS.len(), 62);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 63);
+        assert_eq!(KNOBS.len(), 63);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

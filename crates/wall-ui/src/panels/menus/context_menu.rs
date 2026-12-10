@@ -143,7 +143,36 @@ pub fn show(
     let mut inline_enter = false;
     let mut inline_escape = false;
     let mut inline_tab = false;
-    if state.renaming.is_some() || state.sizing.is_some() {
+    // An always-open text field with focus takes the keys a field takes (arrows move its
+    // caret); Enter dispatches its `submit`, Escape closes the menu.
+    let fields: Vec<&MenuItem> = non_sep
+        .iter()
+        .copied()
+        .filter(|it| matches!(it, MenuItem::Field { .. }))
+        .collect();
+    if !fields.is_empty() && !state.had_fields {
+        if let Some(first) = fields.first() {
+            ctx.memory_mut(|m| m.request_focus(editors::field_id(first.id())));
+        }
+    }
+    state.had_fields = !fields.is_empty();
+    let focused_field = fields
+        .iter()
+        .copied()
+        .find(|it| ctx.memory(|m| m.has_focus(editors::field_id(it.id()))));
+    if let Some(MenuItem::Field { submit, .. }) = focused_field {
+        let (enter, escape) = ctx.input_mut(|i| {
+            (
+                take_key_press(i, egui::Key::Enter),
+                take_key_press(i, egui::Key::Escape),
+            )
+        });
+        if escape {
+            emit_close(out);
+        } else if enter {
+            emit_verb(out, submit, false);
+        }
+    } else if state.renaming.is_some() || state.sizing.is_some() {
         let frame_nr = ctx.cumulative_frame_nr();
         if state.last_inline_key_frame != Some(frame_nr) {
             state.last_inline_key_frame = Some(frame_nr);
@@ -212,6 +241,26 @@ pub fn show(
             for item in &menu.items {
                 match item {
                     MenuItem::Sep { .. } => draw_separator(ui),
+                    MenuItem::Field {
+                        id,
+                        label,
+                        value,
+                        placeholder,
+                        verb,
+                        ..
+                    } => {
+                        row_cursor += 1;
+                        editors::draw_field_row(
+                            ui,
+                            state,
+                            id,
+                            label,
+                            value,
+                            placeholder,
+                            verb,
+                            out,
+                        );
+                    }
                     MenuItem::Action {
                         id,
                         label,
@@ -425,6 +474,8 @@ mod test_support {
             }],
             agents: Vec::new(),
             clip_here: None,
+            starts_agents: false,
+            agent_form: None,
         }
     }
 

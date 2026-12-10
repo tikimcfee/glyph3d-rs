@@ -36,6 +36,17 @@ use super::worker::{ControlReplyGuard, WorkerCmd};
 use super::WallAgents;
 
 impl WallAgents {
+    /// Ask the bus to start the agent a person asked for on the wall (`wall.agent.new`,
+    /// [`wall_core::model::WallEffect::SpawnAgent`]). The bus has no spawn op yet: the wall
+    /// says so, and the agent lands nowhere.
+    pub fn spawn_agent(&mut self, wall: &mut Wall, request: wall_core::new_agent::NewAgentRequest) {
+        wall.agent_spawn_failed(
+            &request.name,
+            &request.host,
+            "this bus starts no agents yet (it has no spawn op)",
+        );
+    }
+
     /// Execute a verb line, handling fleet action verbs (`wall.agent.{approve,deny,resume,revive,cleanup}`,
     /// `wall.task.{claim,update,done}`, `wall.decision.answer`, `wall.friction.resolve`,
     /// `wall.fleet.{backup,prune,untrack,track}`), stream-backed `wall.agent.*` verbs (`expand`,

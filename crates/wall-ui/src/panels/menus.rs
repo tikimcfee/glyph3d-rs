@@ -103,6 +103,8 @@ mod tests {
             }],
             agents: Vec::new(),
             clip_here: None,
+            starts_agents: false,
+            agent_form: None,
         };
         let menu_input = ContextMenuInput {
             open: Some(OpenContextMenu::from_wall(

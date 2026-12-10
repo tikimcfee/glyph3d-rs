@@ -1424,6 +1424,8 @@ fn build_menu_state(wall: &Wall, snap: &WallSnapshot, described: &WallFrame) -> 
             .collect(),
         // Filled in when the menu is an agent's row's (`Panels::show`).
         agents: Vec::new(),
+        starts_agents: wall.starts_agents(),
+        agent_form: wall.agent_form_items(),
     }
 }
 
@@ -2509,5 +2511,124 @@ mod tests {
             ]
         );
         assert!(wall.menu().is_none());
+    }
+
+    #[test]
+    fn the_new_agent_form_opens_from_the_canvas_menu_takes_typing_and_starts_on_enter() {
+        use std::collections::BTreeMap;
+        use wall_core::bus::AgentsSnapshot;
+        use wall_core::model::WallEffect;
+        use wall_core::new_agent::{RosterHost, RosterPick};
+
+        let ctx = egui::Context::default();
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let mut wall = test_wall();
+        let mut panels = Panels::new();
+        wall.set_bus_snapshot(
+            Some(AgentsSnapshot {
+                host: Some("hub".to_owned()),
+                ..AgentsSnapshot::default()
+            }),
+            "",
+        );
+        wall.set_fleet_data(wall_core::fleet::FleetPanelData {
+            roster: Some(vec![RosterHost {
+                host: "hub".to_owned(),
+                reachable: true,
+                harnesses: vec!["claude".to_owned(), "agy".to_owned()],
+                suggested_names: BTreeMap::from([("claude".to_owned(), "claude-1".to_owned())]),
+                recommended: Some(RosterPick {
+                    harness: "claude".to_owned(),
+                    model: String::new(),
+                }),
+                ..RosterHost::default()
+            }]),
+            ..Default::default()
+        });
+        let _ = wall.drain_effects();
+
+        // Right-click the canvas: it offers a new agent.
+        let _ = wall.context_menu(20.0, 20.0, Mods::default());
+        let _ = run_pass_at(&ctx, 1.0, Vec::new(), &mut panels, &mut wall);
+        let _ = run_pass_at(&ctx, 1.05, Vec::new(), &mut panels, &mut wall);
+        let row = *panels
+            .context_menu
+            .item_rects
+            .get("new-agent")
+            .expect("the canvas menu offers a new agent");
+        let press = |pressed: bool| {
+            vec![egui::Event::PointerButton {
+                pos: row.center(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let _ = run_pass_at(
+            &ctx,
+            1.1,
+            vec![egui::Event::PointerMoved(row.center())],
+            &mut panels,
+            &mut wall,
+        );
+        let _ = run_pass_at(&ctx, 1.15, press(true), &mut panels, &mut wall);
+        let (verbs, _) = run_pass_at(&ctx, 1.2, press(false), &mut panels, &mut wall);
+        assert!(
+            verbs.iter().any(|v| v.starts_with("wall.agent.form open")),
+            "{verbs:?}"
+        );
+        assert!(
+            !verbs.iter().any(|v| v == "wall.menu close"),
+            "the form opens in the menu"
+        );
+        assert!(wall.agent_form_items().is_some());
+
+        // The name field takes focus as the form opens, and typing reaches the form.
+        let _ = run_pass_at(&ctx, 1.25, Vec::new(), &mut panels, &mut wall);
+        let (typed, _) = run_pass_at(
+            &ctx,
+            1.3,
+            vec![egui::Event::Text("x".to_owned())],
+            &mut panels,
+            &mut wall,
+        );
+        // The suggestion is the field's placeholder: what's typed is the name.
+        assert_eq!(typed, vec!["wall.agent.form set name x".to_owned()]);
+        let form = wall
+            .menu()
+            .and_then(|m| m.agent_form.clone())
+            .expect("form");
+        assert_eq!(
+            (form.name.as_str(), form.suggested.as_str()),
+            ("x", "claude-1")
+        );
+
+        // Enter starts it: the bus is asked, and the menu closes.
+        let enter = vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let (started, _) = run_pass_at(&ctx, 1.35, enter, &mut panels, &mut wall);
+        assert!(
+            started.iter().any(|v| v == "wall.agent.form start"),
+            "{started:?}"
+        );
+        assert!(wall.menu().is_none());
+        let asked: Vec<_> = wall
+            .drain_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                WallEffect::SpawnAgent { request } => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            (asked[0].name.as_str(), asked[0].harness.as_str()),
+            ("x", "claude")
+        );
     }
 }

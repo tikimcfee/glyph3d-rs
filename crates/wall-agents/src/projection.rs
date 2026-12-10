@@ -814,6 +814,8 @@ pub(crate) fn project_fleet_panel_data(
         sessions,
         sessions_omitted,
         friction,
+        // No bus serves rosters yet: the menus offer no new agent.
+        roster: None,
         practice: if loaded_slices.contains(&Slice::Practice) {
             project_practice(view)
         } else {

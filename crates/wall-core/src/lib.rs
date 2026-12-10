@@ -40,6 +40,7 @@ pub mod menu;
 pub mod model;
 pub mod mouse;
 pub mod names;
+pub mod new_agent;
 pub mod palette;
 pub mod pointer;
 pub mod practice;

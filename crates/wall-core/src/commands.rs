@@ -976,6 +976,32 @@ pub trait WallApi {
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
     fn attach_agent(&mut self, target: &str) -> Result<AttachOutcome, String>;
 
+    /// Show the new-agent form in the open menu, landing the agent at `place`; `dir` is the
+    /// folder of the terminal it was opened from, when the host knows it (`wall.agent.form open`).
+    fn agent_form_open(
+        &mut self,
+        _place: crate::new_agent::AgentPlace,
+        _dir: Option<String>,
+    ) -> Result<Value, String> {
+        Err("this wall starts no agents".into())
+    }
+    /// Change a field of the open form (`wall.agent.form set`).
+    fn agent_form_set(
+        &mut self,
+        _field: crate::new_agent::FormField,
+        _value: &str,
+    ) -> Result<Value, String> {
+        Err("no new-agent form is open".into())
+    }
+    /// Start the agent the open form describes (`wall.agent.form start`).
+    fn agent_form_start(&mut self) -> Result<Value, String> {
+        Err("no new-agent form is open".into())
+    }
+    /// Ask the bus to start an agent, and expect its terminal (`wall.agent.new`).
+    fn agent_new(&mut self, _request: crate::new_agent::NewAgentRequest) -> Result<Value, String> {
+        Err("this wall starts no agents".into())
+    }
+
     /// [`Self::attach_agent`], and open the Agent View of the terminal it
     /// reveals or opens (`wall.attach <target> view`). This default opens
     /// the view of a terminal that is already there; a wall whose attach
@@ -3102,6 +3128,70 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
+        "wall.agent.new",
+        "<name> harness=<h> [host=H] [model=M] [effort=E] [dir=D] [task=T] [at=X,Y | beside=ID] [-- message…]",
+        "Start an agent through the bus and land its terminal at a world point or beside a terminal",
+        |args, wall| {
+            let request = crate::new_agent::NewAgentRequest::parse(args)?;
+            let name = request.name.clone();
+            let data = wall.agent_new(request)?;
+            Ok(CommandReply::ok(format!("starting {name}"), Some(data)))
+        },
+    );
+
+    reg(
+        router,
+        "wall.agent.form",
+        "open <x> <y> | open beside <id> [dir] | set <field> [value…] | start",
+        "The new-agent form in the open menu: open it, change a field (name, host, harness, model, dir, task, message), or start the agent",
+        |args, wall| {
+            let usage = "usage: wall.agent.form open <x> <y> | open beside <id> [dir] | set <field> [value…] | start";
+            match args.first().map(String::as_str) {
+                Some("open") => {
+                    let place = match args.get(1).map(String::as_str) {
+                        Some("beside") => {
+                            let id = args.get(2).filter(|s| !s.is_empty()).ok_or(usage)?;
+                            crate::new_agent::AgentPlace::Beside(id.clone())
+                        }
+                        Some(x) => {
+                            let y = args.get(2).ok_or(usage)?;
+                            let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) else {
+                                return Err(usage.into());
+                            };
+                            if !(x.is_finite() && y.is_finite()) {
+                                return Err(usage.into());
+                            }
+                            crate::new_agent::AgentPlace::At(Point::new(x, y))
+                        }
+                        None => return Err(usage.into()),
+                    };
+                    let dir = match place {
+                        crate::new_agent::AgentPlace::Beside(_) => args.get(3).cloned(),
+                        _ => None,
+                    };
+                    let data = wall.agent_form_open(place, dir)?;
+                    Ok(CommandReply::ok("new agent", Some(data)))
+                }
+                Some("set") => {
+                    let field = args
+                        .get(1)
+                        .and_then(|f| crate::new_agent::FormField::parse(f))
+                        .ok_or("set takes name, host, harness, model, dir, task or message")?;
+                    let value = args.get(2..).map(|rest| rest.join(" ")).unwrap_or_default();
+                    let data = wall.agent_form_set(field, &value)?;
+                    Ok(CommandReply::ok(format!("{} set", field.word()), Some(data)))
+                }
+                Some("start") => {
+                    let data = wall.agent_form_start()?;
+                    Ok(CommandReply::ok("starting", Some(data)))
+                }
+                _ => Err(usage.into()),
+            }
+        },
+    );
+
+    reg(
+        router,
         "wall.practice.edit",
         "<path> --base <blob> --why <text> [--proposal <id>] -- <content...>",
         "Save a practice store file: one commit on the store host with a CHANGELOG line (a person on the store host only)",
@@ -4909,8 +4999,9 @@ mod tests {
         // verbs + wall.fleet + wall.fleet.{open,close,tasks,decisions,backup,
         // prune,untrack,track} + wall.agent.{approve,deny,resume,revive,cleanup}
         // + wall.task.{claim,update,done} + wall.decision.answer +
-        // wall.friction.resolve + wall.practice.{edit,propose,answer} + call + help.
-        assert_eq!(cmds.len(), 107);
+        // wall.friction.resolve + wall.practice.{edit,propose,answer} +
+        // wall.agent.{new,form} + call + help.
+        assert_eq!(cmds.len(), 109);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

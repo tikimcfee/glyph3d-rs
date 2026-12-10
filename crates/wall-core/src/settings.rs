@@ -1004,6 +1004,16 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
+        "agentDir",
+        KnobDef {
+            section: "agent",
+            label: "New agent folder",
+            summary: "The folder a new agent started from the canvas begins in.",
+            kind: KnobKind::Text { parser: TextParser::Trim },
+            description: "Where an agent started with the canvas menu's new agent here… begins. Empty: the folder last used on that host, else its home. One started from a terminal's menu begins in that terminal's folder.",
+        },
+    ),
+    (
         "edgeBundling",
         KnobDef {
             section: "agent",
@@ -2103,6 +2113,7 @@ mod tests {
                     "focusPublish",
                     "focusForBot",
                     "agentTeams",
+                    "agentDir",
                     "edgeBundling",
                     "messageHistory",
                     "clipSpacing",
@@ -2124,7 +2135,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 62);
+        assert_eq!(all.len(), 63);
     }
 
     #[test]
@@ -2152,7 +2163,7 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 59);
+        assert_eq!(v.matched, 60);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
@@ -2164,7 +2175,7 @@ mod tests {
                 ("fullscreen", 3),
                 ("selection", 6),
                 ("input", 3),
-                ("agent", 11),
+                ("agent", 12),
                 ("status", 2),
             ]
         );

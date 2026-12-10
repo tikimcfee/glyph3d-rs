@@ -411,6 +411,12 @@ pub enum LandedAs {
 /// Side effect requested of the host environment (window, `termd`, renderer, OS clipboard).
 #[derive(Clone, Debug, PartialEq)]
 pub enum WallEffect {
+    /// Ask the bus to start an agent (its `spawn` op). The wall expects the agent's terminal
+    /// and places it when it arrives; the host answers a refusal with
+    /// [`crate::wall::Wall::agent_spawn_failed`].
+    SpawnAgent {
+        request: crate::new_agent::NewAgentRequest,
+    },
     /// Ask `termd` to create a new terminal session (optionally placed at `window_top_left` once it arrives).
     /// The host answers with [`crate::wall::TerminalAppeared::answering`]`(request)`, or
     /// `cancel_pending_spawn(request)` when it can't.
@@ -527,6 +533,8 @@ pub struct OpenMenu {
     pub at: Point,
     /// World point under `at` when the menu opened.
     pub world: Point,
+    /// The new-agent form, when the menu shows it instead of its rows (`wall.agent.form`).
+    pub agent_form: Option<crate::new_agent::AgentForm>,
 }
 
 /// Summary of one terminal inside [`WallSnapshot`].
@@ -2582,7 +2590,12 @@ impl WallModel {
         }
         let client = self.camera.bounds().to_client(at);
         let world = self.camera.to_world(client);
-        self.menu = Some(OpenMenu { target, at, world });
+        self.menu = Some(OpenMenu {
+            target,
+            at,
+            world,
+            agent_form: None,
+        });
         self.emit_change();
         Ok(())
     }
@@ -2596,6 +2609,21 @@ impl WallModel {
 
     pub fn menu(&self) -> Option<&OpenMenu> {
         self.menu.as_ref()
+    }
+
+    /// The open menu's new-agent form, to change it (`wall.agent.form set`).
+    pub fn menu_agent_form_mut(&mut self) -> Option<&mut crate::new_agent::AgentForm> {
+        self.menu.as_mut().and_then(|m| m.agent_form.as_mut())
+    }
+
+    /// Show `form` in the open menu instead of its rows (`None`: its rows again).
+    pub fn set_menu_agent_form(&mut self, form: Option<crate::new_agent::AgentForm>) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        menu.agent_form = form;
+        self.emit_change();
+        true
     }
 
     fn prune_menu(&mut self) {
