@@ -697,11 +697,20 @@ impl WallAgents {
                     // The feed down: the fleet above is as it last was, and the wall says
                     // since when instead of showing a frozen list as live.
                     let stale = down_since.map(bus_stale_at);
+                    if down_since.is_some() && wall.expects_agents() {
+                        // Down, not just unconfirmed: no start in flight will be announced.
+                        wall.drop_expected_agents();
+                        bus_changed = true;
+                    }
                     if wall.set_bus_stale(stale) {
                         bus_changed = true;
                     }
                 }
             } else if !reason.is_empty() && reason != self.last_bus_reason {
+                // The bus is unavailable: no start in flight will be announced.
+                if wall.expects_agents() {
+                    wall.drop_expected_agents();
+                }
                 if let Some(prev) = &self.last_fleet {
                     let mut stale_work = self.last_work.clone();
                     if stale_work.known {
@@ -753,7 +762,31 @@ impl WallAgents {
                 WorkerEvent::SessionsError(err) => {
                     self.views.set_unavailable(Some(err));
                 }
-                WorkerEvent::ActionFinished { label, result } => {
+                WorkerEvent::ActionFinished {
+                    label,
+                    result,
+                    spawn_of,
+                } => {
+                    if let Some((name, host)) = &spawn_of {
+                        match &result {
+                            // It lands nowhere; the wall says why.
+                            Err(err) => {
+                                wall.agent_spawn_failed(name, host, err.trim());
+                                wall.set_fleet_action_output(Some(format!(
+                                    "{label} failed: {}",
+                                    err.trim()
+                                )));
+                            }
+                            // The bus's SpawnResponse, in words; its terminal is on its way.
+                            Ok(out) => {
+                                let said = spawn_started_words(name, out);
+                                wall.notify(&said);
+                                wall.set_fleet_action_output(Some(said));
+                            }
+                        }
+                        wall_mutated = true;
+                        continue;
+                    }
                     let said = match result {
                         Ok(out) => {
                             let first =
@@ -1065,6 +1098,10 @@ impl WallAgents {
                 || wall.store().sidebar().open
                 || wall.palette_open()
                 || fleet_panel_open
+                // An open menu reads the agents and the rosters (its new agent).
+                || wall.menu().is_some()
+                // An agent a person started is announced by the feed (its `spawned`).
+                || wall.expects_agents()
                 || self.bus_requested
         } else {
             self.bus_requested
@@ -1343,6 +1380,27 @@ impl WallAgents {
 impl Drop for WallAgents {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// What the wall says when the bus has started an agent: `new agent rev: started on hub
+/// (idle)` from its `SpawnResponse`, or plainly `started` when the reply says less.
+fn spawn_started_words(name: &str, reply: &str) -> String {
+    match serde_json::from_str::<agent_wire::SpawnResponse>(reply) {
+        Ok(r) => {
+            let on = if r.host.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", r.host)
+            };
+            let status = r
+                .status
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            format!("new agent {name}: started{on}{status}")
+        }
+        Err(_) => format!("new agent {name}: started"),
     }
 }
 

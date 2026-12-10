@@ -171,6 +171,9 @@ pub(super) fn handle_menu_navigation_keys(
                             pick_choice_option(state, active_idx, id, chosen, edit.as_ref(), out);
                         }
                     }
+                    MenuItem::Field { id, .. } => {
+                        ctx.memory_mut(|m| m.request_focus(super::editors::field_id(id)));
+                    }
                     MenuItem::Sep { .. } => {}
                 }
             }

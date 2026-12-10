@@ -378,6 +378,13 @@ pub struct MenuState {
     pub agents: Vec<MenuAgent>,
     /// The clip under the canvas menu's point, if any.
     pub clip_here: Option<MenuClip>,
+    /// Whether the bus starts agents for the wall (it serves a roster): the menus then offer
+    /// a new agent.
+    pub starts_agents: bool,
+    /// The new-agent form's rows, when the menu shows the form ([`Wall::agent_form_items`]).
+    ///
+    /// [`Wall::agent_form_items`]: crate::wall::Wall::agent_form_items
+    pub agent_form: Option<Vec<MenuItem>>,
 }
 
 /// One option chip inside a [`MenuItem::Choice`] row.
@@ -427,6 +434,17 @@ pub enum MenuItem {
         options: Vec<ChoiceOption>,
         edit: Option<SizeEdit>,
     },
+    /// A labelled text field that is always open (the new-agent form's name, folder, …):
+    /// each edit dispatches `verb` with the field's text appended, and Enter dispatches
+    /// `submit`.
+    Field {
+        id: String,
+        label: String,
+        value: String,
+        placeholder: String,
+        verb: Vec<String>,
+        submit: Vec<String>,
+    },
     Sep {
         id: String,
     },
@@ -440,6 +458,7 @@ impl MenuItem {
             | Self::Hold { id, .. }
             | Self::Rename { id, .. }
             | Self::Choice { id, .. }
+            | Self::Field { id, .. }
             | Self::Sep { id } => id,
         }
     }
@@ -448,6 +467,13 @@ impl MenuItem {
     pub const fn is_sep(&self) -> bool {
         matches!(self, Self::Sep { .. })
     }
+}
+
+/// Whether a row's verb leaves the menu open once dispatched: the new-agent form's verbs
+/// (opening it, changing a field, starting) belong to the menu itself; the wall closes it
+/// when a start succeeds.
+pub fn keeps_menu_open(verb: &[String]) -> bool {
+    verb.first().is_some_and(|v| v == "wall.agent.form")
 }
 
 fn curly_quote(text: &str) -> String {
@@ -483,6 +509,9 @@ pub fn menu_items(
     config: &MenuConfig,
     platform: Platform,
 ) -> Vec<MenuItem> {
+    if let Some(form) = &state.agent_form {
+        return form.clone();
+    }
     match target {
         MenuTarget::Terminal {
             id,
@@ -874,6 +903,14 @@ fn terminal_items(
         verb(["wall.split", "down", id]),
         Some(chord_label(platform, &["D"], true)),
     ));
+    if state.starts_agents {
+        items.push(action(
+            "new-agent",
+            "new agent in this folder…",
+            verb(["wall.agent.form", "open", "beside", id]),
+            None,
+        ));
+    }
 
     let size_owned_elsewhere = group
         .is_some_and(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
@@ -1166,6 +1203,19 @@ fn canvas_items(world: Point, state: &MenuState) -> Vec<MenuItem> {
         ],
         None,
     ));
+    if state.starts_agents {
+        items.push(MenuItem::Action {
+            id: "new-agent".to_owned(),
+            label: "new agent here…".to_owned(),
+            verb: vec![
+                "wall.agent.form".to_owned(),
+                "open".to_owned(),
+                format_hundredths(world.x),
+                format_hundredths(world.y),
+            ],
+            detail: None,
+        });
+    }
     if any_shown {
         items.push(action("fit", "fit all", verb(["wall.fit"]), None));
         items.push(action(
@@ -1460,6 +1510,8 @@ mod tests {
                 },
             ],
             clip_here: None,
+            starts_agents: false,
+            agent_form: None,
         }
     }
 

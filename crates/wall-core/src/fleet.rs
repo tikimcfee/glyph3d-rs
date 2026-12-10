@@ -569,6 +569,10 @@ pub struct FleetPanelData {
     /// serves no store view).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub practice: Option<crate::practice::FleetPractice>,
+    /// Every host's roster, once the `roster` slice has been read (`None` when this bus
+    /// serves none: the wall then offers no new-agent form).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster: Option<Vec<crate::new_agent::RosterHost>>,
     #[serde(default)]
     pub history: Vec<FleetHistoryRow>,
     #[serde(default)]

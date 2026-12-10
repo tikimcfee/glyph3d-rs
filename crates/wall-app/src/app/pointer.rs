@@ -447,8 +447,9 @@ impl App {
     pub(super) fn pinch(&mut self, delta: f64, phase: TouchPhase) {
         let factor = pinch_zoom_factor(delta, phase);
         if let Some(wall) = &mut self.wall {
-            if (phase == TouchPhase::Started || factor.is_some()) && wall.menu().is_some() {
-                let _ = wall.run("wall.menu close");
+            // An open menu holds the gesture: nothing moves, nothing to redraw.
+            if wall.menu_holds_gestures() {
+                return;
             }
             if wall.fullscreen().active() {
                 self.apply_effects();
@@ -467,8 +468,9 @@ impl App {
 
     pub(super) fn smart_zoom(&mut self) {
         if let Some(wall) = &mut self.wall {
-            if wall.menu().is_some() {
-                let _ = wall.run("wall.menu close");
+            // A two-finger double tap is also two right-clicks: the menu they open stays.
+            if wall.menu_holds_gestures() {
+                return;
             }
             if wall.fullscreen().active() {
                 self.apply_effects();
@@ -507,18 +509,14 @@ impl App {
             .wall
             .as_ref()
             .map_or("ctrl alt meta", |w| w.config().zoom_keys.as_str());
+        // A trackpad's touch-down (`Started` with no motion) moves nothing; it used to close
+        // the menu, which a two-finger right-click sends with it (`Wall::menu_holds_gestures`).
         let Some((dx, dy, mode)) = convert_scroll_delta(delta, phase, sf, mods, zoom_keys) else {
-            if phase == TouchPhase::Started {
-                if let Some(wall) = &mut self.wall {
-                    if wall.menu().is_some() {
-                        let _ = wall.run("wall.menu close");
-                        self.apply_effects();
-                        self.redraw();
-                    }
-                }
-            }
             return;
         };
+        if self.wall.as_ref().is_some_and(|w| w.menu_holds_gestures()) {
+            return;
+        }
         let ev = WheelEvent {
             x: self.cursor.x,
             y: self.cursor.y,

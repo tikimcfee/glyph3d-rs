@@ -10,6 +10,7 @@ use super::*;
 
 mod control;
 mod feed;
+mod new_agent;
 mod practice;
 mod projection;
 mod slices;

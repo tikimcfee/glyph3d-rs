@@ -2,7 +2,7 @@
 //! (`fleet_tab_slice`), and the bookkeeping of what has loaded.
 
 use agent_manager_core::Slice;
-use agent_wire::{is_all_slices, CAP_PRACTICE};
+use agent_wire::{is_all_slices, CAP_PRACTICE, CAP_ROSTER};
 use wall_core::fleet::FleetTab;
 
 use super::worker::WorkerState;
@@ -22,6 +22,11 @@ pub(super) fn fleet_tab_slice(tab: FleetTab) -> Option<Slice> {
 impl WorkerState {
     pub(super) fn desired_slices(&self) -> Vec<Slice> {
         let mut slices = vec![Slice::Agents];
+        // The rosters, for the menus' new agent, from a bus that serves them (an older one
+        // couldn't parse the slice).
+        if self.bus_offers(CAP_ROSTER) == Some(true) {
+            slices.push(Slice::Roster);
+        }
         if self.active_want_sessions || self.active_tab_slice == Some(Slice::Sessions) {
             slices.push(Slice::Sessions);
         }

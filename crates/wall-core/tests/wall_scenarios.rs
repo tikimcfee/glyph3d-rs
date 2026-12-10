@@ -242,6 +242,7 @@ impl Harness {
                     | WallEffect::ReleaseTerminal { .. }
                     | WallEffect::SetViewport { .. }
                     | WallEffect::RefreshTerminal { .. }
+                    | WallEffect::SpawnAgent { .. }
                     | WallEffect::Redraw => {}
                 }
             }
@@ -250,6 +251,13 @@ impl Harness {
 
     fn run_ok(&mut self, cmd: &str) {
         let reply = self.wall.run(cmd);
+        assert!(!reply.is_err(), "{cmd:?} failed: {}", reply.text);
+        self.pump();
+    }
+
+    /// [`Self::run_ok`] as the person at the wall (its menus and palette).
+    fn person_ok(&mut self, cmd: &str) {
+        let reply = self.wall.as_person().run(cmd);
         assert!(!reply.is_err(), "{cmd:?} failed: {}", reply.text);
         self.pump();
     }
@@ -619,6 +627,60 @@ fn border_drag_resizes_in_whole_cells_and_requests_resize() {
     let rect_after_bottom = h.wall.terminal_rect(&t1).expect("rect after bottom");
     // Opposite (top) edge stayed anchored.
     assert!((rect_after_bottom.max_y - rect_after_right.max_y).abs() < 1e-6);
+}
+
+#[test]
+fn an_open_context_menu_holds_wheel_and_pinch_and_stays_open() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    let r1 = h.wall.terminal_rect(&t1).expect("t1 rect");
+    let empty = h.screen_pt(Point::new(r1.min_x - 30.0, r1.max_y + 20.0));
+    let scroll = |h: &mut Harness| {
+        h.now_ms += 200.0;
+        let time_ms = h.now_ms;
+        h.wall.wheel(&WheelEvent {
+            x: empty.x,
+            y: empty.y,
+            delta_x: 120.0,
+            delta_y: 80.0,
+            delta_mode: DeltaMode::Pixel,
+            mods: MODS_NONE,
+            time_ms,
+        });
+        h.pump();
+    };
+
+    // A two-finger right-click on a trackpad comes with scroll and magnify events: the
+    // menu it opens keeps them, and the view stays where it was.
+    assert_eq!(
+        h.wall.context_menu(empty.x, empty.y, MODS_NONE).verdict,
+        Verdict::Ours
+    );
+    let pose = h.wall.camera().pose();
+    scroll(&mut h);
+    h.wall.pinch(empty.x, empty.y, 1.5);
+    h.pump();
+    assert!(
+        h.wall.menu().is_some(),
+        "the menu stays open through wheel and pinch"
+    );
+    assert_eq!(
+        h.wall.camera().pose(),
+        pose,
+        "an open menu keeps the view still"
+    );
+
+    // Closed, the same wheel pans again.
+    h.run_ok("wall.menu close");
+    h.now_ms += 400.0;
+    scroll(&mut h);
+    assert_ne!(
+        h.wall.camera().pose(),
+        pose,
+        "with the menu closed the wheel pans"
+    );
 }
 
 #[test]
@@ -5472,9 +5534,13 @@ fn context_menu_hits_map_labels_and_fullscreen_padding_and_pinch_respects_fullsc
             part: TerminalPart::Body,
         })
     );
-    // Pinch still closes an open menu even while ignored for zoom.
+    // An open menu holds the pinch: it stays open (a trackpad right-click brings gestures).
     h.wall.pinch(700.0, 450.0, 2.0);
-    assert!(h.wall.menu().is_none());
+    assert!(
+        h.wall.menu().is_some(),
+        "a pinch leaves the open menu alone"
+    );
+    h.run_ok("wall.menu close");
     h.run_ok("wall.fullscreen off");
     h.pump();
     h.settle();
@@ -12783,4 +12849,429 @@ fn nested_group_header_beats_focused_outer_member_outer_edge_halo() {
         h.wall.menu().map(|m| m.target.clone()),
         Some(MenuTarget::Group { id: inner_gid })
     );
+}
+
+/// A wall on host `hub` whose bus serves a roster: claude and agy there, claude on `laptop`.
+fn agent_starting_wall() -> Harness {
+    use std::collections::BTreeMap;
+    use wall_core::new_agent::{RosterHost, RosterModel, RosterPick};
+    let mut h = Harness::new();
+    h.wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen: 1,
+            host: Some("hub".to_owned()),
+            agents: vec![AgentRecord {
+                name: "lead".to_owned(),
+                host: Some("laptop".to_owned()),
+                live: true,
+                cwd: Some("/src/lead".to_owned()),
+                ..AgentRecord::default()
+            }],
+            ..AgentsSnapshot::default()
+        }),
+        "",
+    );
+    let host = |name: &str, harnesses: &[&str], next: &str| RosterHost {
+        host: name.to_owned(),
+        reachable: true,
+        harnesses: harnesses.iter().map(|s| (*s).to_owned()).collect(),
+        models: vec![RosterModel {
+            harness: "claude".to_owned(),
+            model: "sonnet".to_owned(),
+            available: true,
+            ..RosterModel::default()
+        }],
+        suggested_names: BTreeMap::from([("claude".to_owned(), next.to_owned())]),
+        recommended: Some(RosterPick {
+            harness: "claude".to_owned(),
+            model: String::new(),
+        }),
+        ..RosterHost::default()
+    };
+    h.wall.set_fleet_data(wall_core::fleet::FleetPanelData {
+        roster: Some(vec![
+            host("hub", &["claude", "agy", "shell"], "claude-1"),
+            host("laptop", &["claude"], "claude-4"),
+        ]),
+        ..Default::default()
+    });
+    h
+}
+
+fn spawn_requests(h: &mut Harness) -> Vec<wall_core::new_agent::NewAgentRequest> {
+    h.wall
+        .drain_effects()
+        .into_iter()
+        .filter_map(|e| match e {
+            WallEffect::SpawnAgent { request } => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_agent_started_from_the_canvas_menu_lands_where_it_was_asked_for() {
+    use wall_core::new_agent::AgentPlace;
+    let mut h = agent_starting_wall();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    let r1 = h.wall.terminal_rect(&t1).expect("t1 rect");
+    let spot = h.screen_pt(Point::new(r1.max_x + 400.0, r1.max_y));
+    assert_eq!(
+        h.wall.context_menu(spot.x, spot.y, MODS_NONE).verdict,
+        Verdict::Ours
+    );
+    let world = h.wall.menu().expect("menu").world;
+
+    // The canvas menu offers it; picking it turns the menu into the form.
+    h.person_ok(&format!("wall.agent.form open {} {}", world.x, world.y));
+    let rows = h.wall.agent_form_items().expect("the form's rows");
+    assert!(rows.iter().any(|r| r.id() == "start"));
+    h.person_ok("wall.agent.form set name rev");
+    h.person_ok("wall.agent.form set model sonnet");
+    h.person_ok("wall.agent.form set dir /src/app");
+    h.person_ok("wall.agent.form set message read the brief");
+    let started = h.wall.as_person().run("wall.agent.form start");
+    assert!(!started.is_err(), "{}", started.text);
+    assert!(h.wall.menu().is_none(), "starting closes the menu");
+    let asked = spawn_requests(&mut h);
+    assert_eq!(asked.len(), 1);
+    let req = &asked[0];
+    assert_eq!(
+        (
+            req.name.as_str(),
+            req.host.as_str(),
+            req.harness.as_str(),
+            req.model.as_str()
+        ),
+        ("rev", "", "claude", "sonnet")
+    );
+    assert_eq!(
+        (req.dir.as_str(), req.message.as_str()),
+        ("/src/app", "read the brief")
+    );
+    assert!(matches!(req.place, AgentPlace::At(p) if p == world));
+
+    // Its terminal comes in adopted from the agents namespace, and still lands at the spot,
+    // focused: a person asked for it.
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-rev", 100, 30).with_title("claude"));
+    h.pump();
+    let body = h.wall.terminal_rect("gx-rev").expect("rev on the wall");
+    assert!(
+        (body.min_x - world.x).abs() < 40.0,
+        "lands at the spot: {body:?} vs {world:?}"
+    );
+    assert!(
+        body.max_y <= world.y + 1.0 && body.max_y > world.y - 80.0,
+        "its body under its bar at the spot: {body:?} vs {world:?}"
+    );
+    assert_eq!(h.wall.focused_id(), Some("gx-rev"));
+
+    // The next form on hub suggests from the roster, and starts in the folder last used.
+    let spot2 = h.screen_pt(Point::new(r1.min_x, r1.min_y - 500.0));
+    h.wall.context_menu(spot2.x, spot2.y, MODS_NONE);
+    h.person_ok("wall.agent.form open 0 0");
+    let menu = h.wall.menu().expect("menu");
+    let form = menu.agent_form.as_ref().expect("form");
+    assert_eq!(
+        (form.effective_name(), form.dir.as_str()),
+        ("claude-1", "/src/app")
+    );
+}
+
+#[test]
+fn a_new_agent_beside_another_hosts_agent_starts_on_that_host_in_its_folder() {
+    use wall_core::new_agent::AgentPlace;
+    let mut h = agent_starting_wall();
+    let lead = "laptop/agents/agent-lead";
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted(lead, 100, 30).with_title("lead"));
+    h.run_ok("wall.fit");
+    h.settle();
+    let r = h.wall.terminal_rect(lead).expect("lead rect");
+    let c = h.screen_pt(Point::new(
+        (r.min_x + r.max_x) / 2.0,
+        (r.min_y + r.max_y) / 2.0,
+    ));
+    h.wall.context_menu(c.x, c.y, MODS_NONE);
+    h.person_ok(&format!("wall.agent.form open beside {lead}"));
+    let form = h
+        .wall
+        .menu()
+        .and_then(|m| m.agent_form.clone())
+        .expect("form");
+    assert_eq!(
+        (form.host.as_str(), form.dir.as_str(), form.effective_name()),
+        ("laptop", "/src/lead", "claude-4")
+    );
+    let started = h.wall.as_person().run("wall.agent.form start");
+    assert!(!started.is_err(), "{}", started.text);
+    let req = spawn_requests(&mut h).pop().expect("asked");
+    assert_eq!(req.host, "laptop");
+    assert_eq!(req.place, AgentPlace::Beside(lead.to_owned()));
+
+    // The fleet attaches the new remote agent on its own; it still lands beside the lead.
+    let id = "laptop/agents/agent-claude-4";
+    let _ = h.wall.auto_attach_terminal(id);
+    let _ = h.wall.drain_effects();
+    h.wall.terminal_appeared(TerminalAppeared::new(id, 100, 30));
+    h.pump();
+    let body = h.wall.terminal_rect(id).expect("on the wall");
+    assert!(
+        body.min_x > r.max_x,
+        "to the lead's right: {body:?} vs {r:?}"
+    );
+    assert!(
+        (body.max_y - r.max_y).abs() < 1.0,
+        "level with the lead's top: {body:?} vs {r:?}"
+    );
+    assert_eq!(h.wall.focused_id(), Some(id), "asked for, so focused");
+}
+
+#[test]
+fn a_refused_new_agent_lands_nowhere_and_says_why() {
+    let mut h = agent_starting_wall();
+    let r = h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20");
+    assert!(r.text.starts_with("OK"), "{}", r.text);
+    assert_eq!(spawn_requests(&mut h).len(), 1);
+    h.wall.agent_spawn_failed("rev", "", "rev already exists");
+    assert!(h
+        .wall
+        .notice()
+        .is_some_and(|n| n.contains("rev already exists")));
+    // Arriving later on its own (someone else's spawn), it isn't placed or focused.
+    let t1 = h.spawn();
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-rev", 100, 30));
+    h.pump();
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
+
+    // What the wall can tell is wrong never reaches the bus.
+    let refused = |h: &mut Harness, line: &str| h.wall.as_person().run(line).text;
+    assert!(refused(&mut h, "wall.agent.new \"bad name\" harness=claude").contains("can't name"));
+    assert!(refused(&mut h, "wall.agent.new rev2").contains("harness"));
+    assert!(
+        refused(&mut h, "wall.agent.new rev harness=claude").contains("already on the wall"),
+        "rev is on the wall"
+    );
+    // From the control socket (no person behind it), the wall starts nothing.
+    assert!(h
+        .wall
+        .run("wall.agent.new rev4 harness=claude")
+        .text
+        .contains("as the person"));
+    assert!(spawn_requests(&mut h).is_empty());
+
+    // A form can't open over a bus that serves no roster, and its rows aren't offered.
+    let mut bare = Harness::new();
+    bare.wall.context_menu(10.0, 10.0, MODS_NONE);
+    assert!(!bare.wall.starts_agents());
+    assert!(!bare
+        .wall
+        .run("wall.agent.form open 0 0")
+        .text
+        .starts_with("OK"));
+}
+
+#[test]
+fn a_second_start_of_a_name_waits_and_a_refused_start_gives_its_form_back() {
+    let mut h = agent_starting_wall();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    let started = h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20");
+    assert!(!started.is_err(), "{}", started.text);
+    let again = h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=30,40");
+    assert!(again.text.contains("already starting"), "{}", again.text);
+    assert_eq!(spawn_requests(&mut h).len(), 1, "one start a name");
+    assert!(h.wall.expects_agents());
+
+    // The form's start, refused by the bus: the next form opened shows it again, with why.
+    h.wall.agent_spawn_failed("rev", "", "gone");
+    assert!(!h.wall.expects_agents());
+    h.wall.context_menu(30.0, 30.0, MODS_NONE);
+    h.person_ok("wall.agent.form open 0 0");
+    h.person_ok("wall.agent.form set name rev2");
+    h.person_ok("wall.agent.form set dir /src/app");
+    let started = h.wall.as_person().run("wall.agent.form start");
+    assert!(!started.is_err(), "{}", started.text);
+    let _ = spawn_requests(&mut h);
+    h.wall.agent_spawn_failed("rev2", "", "rev2 already exists");
+    h.wall.context_menu(60.0, 60.0, MODS_NONE);
+    h.person_ok("wall.agent.form open 5 5");
+    let form = h
+        .wall
+        .menu()
+        .and_then(|m| m.agent_form.clone())
+        .expect("the form");
+    assert_eq!(
+        (form.name.as_str(), form.dir.as_str()),
+        ("rev2", "/src/app")
+    );
+    assert_eq!(form.error.as_deref(), Some("rev2 already exists"));
+
+    // A relative folder is refused before the menu closes.
+    h.person_ok("wall.agent.form set dir src/app");
+    assert!(h.wall.as_person().run("wall.agent.form start").is_err());
+    assert!(h.wall.menu().is_some(), "the form stays, with why");
+    h.run_ok("wall.menu close");
+
+    // Focus moved away after the start: the agent lands, and focus stays where it went.
+    h.run_ok(&format!("wall.focus {t1}"));
+    assert!(!h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev3 harness=claude at=500,20")
+        .is_err());
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.settle();
+    let pose = h.wall.camera().pose();
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-rev3", 100, 30));
+    h.pump();
+    assert!(h.wall.terminal_rect("gx-rev3").is_some());
+    assert_eq!(
+        h.wall.focused_id(),
+        Some(t2.as_str()),
+        "a person who moved on keeps their focus"
+    );
+    h.settle();
+    assert_eq!(h.wall.camera().pose(), pose, "and their view");
+}
+
+#[test]
+fn an_expected_agent_is_dropped_when_the_bus_goes_down_or_says_it_failed() {
+    let mut h = agent_starting_wall();
+    assert!(!h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20")
+        .is_err());
+    assert!(h.wall.expects_agents());
+    let _ = h.wall.cancel_pending_spawn_for("gx-rev");
+    assert!(
+        !h.wall.expects_agents(),
+        "a failed spawn or a clean-up ends it"
+    );
+
+    assert!(!h
+        .wall
+        .as_person()
+        .run("wall.agent.new rev harness=claude at=10,20")
+        .is_err());
+    // Merely unconfirmed (a feed starting again) is not down: it still waits.
+    h.wall.set_bus_stale(Some(wall_core::sidebar::BusStale {
+        since_ms: 1,
+        clock: "12:00".into(),
+    }));
+    assert!(h.wall.expects_agents());
+    h.wall.drop_expected_agents();
+    assert!(
+        !h.wall.expects_agents(),
+        "a feed that is down announces nothing"
+    );
+    // Arriving later on its own, it lands as any adopted terminal: unfocused.
+    let t1 = h.spawn();
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-rev", 100, 30));
+    h.pump();
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
+}
+
+#[test]
+fn an_open_form_follows_a_new_roster() {
+    use std::collections::BTreeMap;
+    let mut h = agent_starting_wall();
+    h.wall.context_menu(30.0, 30.0, MODS_NONE);
+    h.person_ok("wall.agent.form open 0 0");
+    let suggested = |h: &Harness| {
+        h.wall
+            .menu()
+            .and_then(|m| m.agent_form.clone())
+            .unwrap()
+            .suggested
+    };
+    assert_eq!(suggested(&h), "claude-1");
+    let mut data = h.wall.fleet_data().clone();
+    if let Some(roster) = data.roster.as_mut() {
+        roster[0].suggested_names = BTreeMap::from([("claude".to_owned(), "claude-2".to_owned())]);
+    }
+    h.wall.set_fleet_data(data);
+    assert_eq!(suggested(&h), "claude-2", "claude-1 was taken meanwhile");
+}
+
+#[test]
+fn the_form_keeps_a_shells_folder_drops_a_shells_message_and_is_the_persons_alone() {
+    let mut h = agent_starting_wall();
+    let t1 = h.spawn();
+    h.run_ok("wall.fit");
+    h.settle();
+    h.run_ok(&format!("wall.menu terminal {t1}"));
+    // The form is the person's: a line from the control socket neither opens nor edits it.
+    assert!(h
+        .wall
+        .run(format!("wall.agent.form open beside {t1} /x"))
+        .is_err());
+    h.person_ok(&format!("wall.agent.form open beside {t1} /src/shell"));
+    assert!(h
+        .wall
+        .run("wall.agent.form set message from a script")
+        .is_err());
+    let dir = |h: &Harness| {
+        h.wall
+            .menu()
+            .and_then(|m| m.agent_form.clone())
+            .unwrap()
+            .dir
+    };
+    assert_eq!(dir(&h), "/src/shell");
+    h.person_ok("wall.agent.form set host laptop");
+    assert_ne!(dir(&h), "/src/shell", "the shell's folder is this host's");
+    h.person_ok("wall.agent.form set host hub");
+    assert_eq!(
+        dir(&h),
+        "/src/shell",
+        "back on its host, the shell's folder again"
+    );
+
+    // A message typed for claude stays in the draft, but a shell starts without it.
+    h.person_ok("wall.agent.form set message read the brief");
+    h.person_ok("wall.agent.form set harness shell");
+    h.person_ok("wall.agent.form set name sh1");
+    let started = h.wall.as_person().run("wall.agent.form start");
+    assert!(!started.is_err(), "{}", started.text);
+    let asked = spawn_requests(&mut h).pop().expect("asked");
+    assert_eq!(
+        (asked.harness.as_str(), asked.message.as_str()),
+        ("shell", "")
+    );
+
+    // The bus goes down before it lands: the person reads why, and gets the form back.
+    h.wall.drop_expected_agents();
+    assert!(h
+        .wall
+        .notice()
+        .is_some_and(|n| n.contains("the bus went down")));
+    h.person_ok("wall.menu canvas 300 300");
+    h.person_ok("wall.agent.form open 0 0");
+    let form = h.wall.menu().and_then(|m| m.agent_form.clone()).unwrap();
+    assert_eq!(form.name, "sh1");
+    assert!(form
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("went down")));
 }

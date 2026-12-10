@@ -308,6 +308,63 @@ pub(crate) fn project_agent_offers(view: &View) -> HashMap<(String, String), Age
 
 /// The practice store view, from the host that serves it (`HostView.practice`), with every
 /// host's practice versions beside it. `None` when no host serves one.
+/// Every host's roster from the bus's `roster` slice, as the new-agent form reads it. The
+/// suggested names come from the agents each host lists now, by rmuxai's naming rule
+/// (`suggest_agent_name`), so they follow the agents without a roster event.
+pub(crate) fn project_roster(view: &View) -> Vec<wall_core::new_agent::RosterHost> {
+    use wall_core::new_agent::{RosterHost, RosterModel, RosterPick, SpawnDefault};
+    view.hosts
+        .iter()
+        .filter_map(|h| {
+            let r = h.roster.as_ref()?;
+            let taken: Vec<&str> = h.agents.iter().map(|a| a.name.as_str()).collect();
+            Some(RosterHost {
+                host: h.host.clone(),
+                reachable: h.reachable,
+                harnesses: r.harnesses.clone(),
+                models: r
+                    .entries
+                    .iter()
+                    .map(|e| RosterModel {
+                        harness: e.harness.clone(),
+                        model: e.model.clone(),
+                        effort: e.effort.clone().unwrap_or_default(),
+                        available: e.available,
+                        unavailable: e.unavailable.clone().unwrap_or_default(),
+                    })
+                    .collect(),
+                defaults: r
+                    .defaults
+                    .iter()
+                    .map(|(harness, d)| {
+                        (
+                            harness.clone(),
+                            SpawnDefault {
+                                model: d.model.clone().unwrap_or_default(),
+                                effort: d.effort.clone().unwrap_or_default(),
+                            },
+                        )
+                    })
+                    .collect(),
+                suggested_names: r
+                    .harnesses
+                    .iter()
+                    .map(|harness| {
+                        (
+                            harness.clone(),
+                            agent_manager_core::suggest_agent_name(harness, &taken),
+                        )
+                    })
+                    .collect(),
+                recommended: r.recommended.as_ref().map(|p| RosterPick {
+                    harness: p.harness.clone(),
+                    model: p.model.clone().unwrap_or_default(),
+                }),
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn project_practice(view: &View) -> Option<FleetPractice> {
     let store = view.hosts.iter().find(|h| h.practice.is_some())?;
     let p = store.practice.as_ref()?;
@@ -814,6 +871,9 @@ pub(crate) fn project_fleet_panel_data(
         sessions,
         sessions_omitted,
         friction,
+        roster: loaded_slices
+            .contains(&Slice::Roster)
+            .then(|| project_roster(view)),
         practice: if loaded_slices.contains(&Slice::Practice) {
             project_practice(view)
         } else {

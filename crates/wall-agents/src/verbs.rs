@@ -36,6 +36,71 @@ use super::worker::{ControlReplyGuard, WorkerCmd};
 use super::WallAgents;
 
 impl WallAgents {
+    /// `wall.agent.form open beside <id>` with the terminal's working directory appended, when
+    /// termd knows it and the line names none: the form starts a new agent in that folder. The
+    /// wall knows an agent's folder from the bus; a shell's only this host knows.
+    fn with_terminal_folder<'l>(&self, line: &'l str) -> std::borrow::Cow<'l, str> {
+        let Ok(tokens) = tokenize_whitespace_line(line) else {
+            return line.into();
+        };
+        match tokens.as_slice() {
+            [verb, open, beside, id]
+                if verb == "wall.agent.form" && open == "open" && beside == "beside" =>
+            {
+                match self
+                    .live_meta
+                    .get(id)
+                    .map(|m| m.pwd.trim())
+                    .filter(|p| !p.is_empty())
+                {
+                    Some(pwd) => {
+                        let mut parts = tokens.clone();
+                        parts.push(pwd.to_owned());
+                        wall_core::router::format_verb_line(&parts).into()
+                    }
+                    None => line.into(),
+                }
+            }
+            _ => line.into(),
+        }
+    }
+
+    /// Ask the bus to start the agent a person asked for on the wall (`wall.agent.new`,
+    /// [`wall_core::model::WallEffect::SpawnAgent`]). Its terminal arrives as every new
+    /// agent's does; a refusal reaches [`Wall::agent_spawn_failed`].
+    pub fn spawn_agent(&mut self, wall: &mut Wall, request: wall_core::new_agent::NewAgentRequest) {
+        let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+        let wire = agent_wire::SpawnRequest {
+            name: request.name.clone(),
+            host: opt(&request.host),
+            backend: request.harness.clone(),
+            model: opt(&request.model),
+            effort: opt(&request.effort),
+            cwd: opt(&request.dir),
+            task_id: opt(&request.task),
+            message: opt(&request.message),
+        };
+        let label = format!("new agent {}", request.name);
+        let built = match agent_manager_core::manager_spawn(&wire) {
+            ManagerOffer::Ready(cmd) => {
+                BuiltFleetAction::from_command(label, &cmd, vec![Slice::Agents])
+            }
+            ManagerOffer::Off(why) => Err(why),
+        };
+        match built {
+            Ok(mut built) => {
+                built.spawn_of = Some((request.name, request.host));
+                let (lock, cvar) = &*self.control;
+                let mut ctrl = lock.lock().expect("agents worker control mutex poisoned");
+                ctrl.commands.push_back(WorkerCmd::RunBuilt {
+                    built: Box::new(built),
+                });
+                cvar.notify_one();
+            }
+            Err(why) => wall.agent_spawn_failed(&request.name, &request.host, &why),
+        }
+    }
+
     /// Execute a verb line, handling fleet action verbs (`wall.agent.{approve,deny,resume,revive,cleanup}`,
     /// `wall.task.{claim,update,done}`, `wall.decision.answer`, `wall.friction.resolve`,
     /// `wall.fleet.{backup,prune,untrack,track}`), stream-backed `wall.agent.*` verbs (`expand`,
@@ -45,6 +110,8 @@ impl WallAgents {
     /// Non-blocking for UI callers: validated fleet actions run on a background thread and report
     /// their final outcome via `wall.notify` and `wall.fleet_data().last_action_output`.
     pub fn run_verb(&mut self, wall: &mut Wall, line: &str) -> CommandReply {
+        let folder_line = self.with_terminal_folder(line);
+        let line: &str = &folder_line;
         let mut no_reply = None;
         if let FleetVerbDispatch::Immediate(reply) =
             self.try_run_fleet_action_verb(wall, line, &mut no_reply)
@@ -71,6 +138,8 @@ impl WallAgents {
         line: &str,
         screens: &dyn ScreenLookup,
     ) -> CommandReply {
+        let folder_line = self.with_terminal_folder(line);
+        let line: &str = &folder_line;
         let mut no_reply = None;
         if let FleetVerbDispatch::Immediate(reply) =
             self.try_run_fleet_action_verb(wall, line, &mut no_reply)
@@ -776,6 +845,9 @@ pub(crate) struct BuiltFleetAction {
     /// Set ONLY for UI-initiated `--dry-run --preview` (never for plain CLI `--dry-run`).
     pub(crate) prune_preview_days: Option<u32>,
     clears_prune_preview: bool,
+    /// The agent (name, host; `""` for this one) a spawn asks for: a refusal reaches
+    /// [`Wall::agent_spawn_failed`], which drops where it would have landed.
+    pub(crate) spawn_of: Option<(String, String)>,
 }
 
 impl BuiltFleetAction {
@@ -786,6 +858,7 @@ impl BuiltFleetAction {
             refresh_slices,
             prune_preview_days: None,
             clears_prune_preview: false,
+            spawn_of: None,
         }
     }
 

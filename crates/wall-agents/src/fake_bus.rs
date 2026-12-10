@@ -74,6 +74,8 @@ struct State {
     /// Act as a bus from before `events_unsubscribe` (not offered, refused).
     no_unsubscribe: bool,
     no_practice: bool,
+    /// Whether `hello` offers `roster` (off by default: most tests read agents alone).
+    offers_roster: bool,
     practice_read_error: Option<String>,
 }
 
@@ -332,8 +334,14 @@ impl FakeBus {
         self.inner.lock().practice_read_error = error.map(str::to_string);
     }
 
+    /// Whether `hello` offers `roster` (on: a bus that starts agents for the wall). Takes
+    /// effect at the next `hello`.
+    pub fn offer_roster(&self, offer: bool) {
+        self.inner.lock().offers_roster = offer;
+    }
+
     /// Whether `hello` offers `practice` (off: a bus from before the practice view). Takes
-    /// effect on the next connection.
+    /// effect at the next `hello`.
     pub fn offer_practice(&self, offer: bool) {
         self.inner.lock().no_practice = !offer;
     }
@@ -531,8 +539,10 @@ fn handle_request(
                     "transcript",
                     "events_unsubscribe",
                     "practice",
+                    "roster",
                 ]
                 .into_iter()
+                .filter(|c| st.offers_roster || *c != "roster")
                 .filter(|c| !(st.no_unsubscribe && *c == "events_unsubscribe"))
                 .filter(|c| !(st.no_practice && *c == "practice"))
                 .map(str::to_string)
@@ -691,8 +701,10 @@ fn view_for(st: &State, payload: &serde_json::Value) -> ManageView {
             hv.retain_slices(&host_only);
             hv.slices.clone_from(&host_only);
         } else {
-            // `practice` is opt-in: an empty `only` (every slice) leaves it out, as the bus does.
+            // `practice` and `roster` are opt-in: an empty `only` (every slice) leaves them
+            // out, as the bus does.
             hv.practice = None;
+            hv.roster = None;
         }
     }
     if !only.is_empty() {

@@ -143,7 +143,57 @@ pub fn show(
     let mut inline_enter = false;
     let mut inline_escape = false;
     let mut inline_tab = false;
-    if state.renaming.is_some() || state.sizing.is_some() {
+    // An always-open text field with focus takes the keys a field takes (arrows move its
+    // caret); Enter dispatches its `submit`, Escape closes the menu.
+    let fields: Vec<&MenuItem> = non_sep
+        .iter()
+        .copied()
+        .filter(|it| matches!(it, MenuItem::Field { .. }))
+        .collect();
+    if !fields.is_empty() && !state.had_fields {
+        if let Some(first) = fields.first() {
+            ctx.memory_mut(|m| m.request_focus(editors::field_id(first.id())));
+        }
+    }
+    state.had_fields = !fields.is_empty();
+    let focused_field = fields
+        .iter()
+        .copied()
+        .find(|it| ctx.memory(|m| m.has_focus(editors::field_id(it.id()))));
+    if fields.is_empty() {
+        state.fields.clear();
+    }
+    // Read once a frame from the raw events: egui's focus pass takes a focused field's Escape
+    // before this runs. Applied after the rows draw, so this frame's last keystroke reaches
+    // the form before Enter starts it.
+    let mut field_submit: Option<Vec<String>> = None;
+    let mut field_escape = false;
+    let field_active = focused_field.is_some() || state.field_had_focus;
+    let frame_nr = ctx.cumulative_frame_nr();
+    if field_active && !fields.is_empty() && state.last_field_key_frame != Some(frame_nr) {
+        state.last_field_key_frame = Some(frame_nr);
+        let (enter, escape) = ctx.input_mut(|i| {
+            let keys = (
+                has_raw_key_press(i, egui::Key::Enter),
+                has_raw_key_press(i, egui::Key::Escape),
+            );
+            let _ = take_key_press(i, egui::Key::Enter);
+            let _ = take_key_press(i, egui::Key::Escape);
+            keys
+        });
+        field_escape = escape;
+        if enter {
+            field_submit = focused_field
+                .or(fields.first().copied())
+                .and_then(|it| match it {
+                    MenuItem::Field { submit, .. } => Some(submit.clone()),
+                    _ => None,
+                });
+        }
+    }
+    if field_active && !fields.is_empty() {
+        // The menu's own arrow and Enter keys stay with the field.
+    } else if state.renaming.is_some() || state.sizing.is_some() {
         let frame_nr = ctx.cumulative_frame_nr();
         if state.last_inline_key_frame != Some(frame_nr) {
             state.last_inline_key_frame = Some(frame_nr);
@@ -212,6 +262,26 @@ pub fn show(
             for item in &menu.items {
                 match item {
                     MenuItem::Sep { .. } => draw_separator(ui),
+                    MenuItem::Field {
+                        id,
+                        label,
+                        value,
+                        placeholder,
+                        verb,
+                        ..
+                    } => {
+                        row_cursor += 1;
+                        editors::draw_field_row(
+                            ui,
+                            state,
+                            id,
+                            label,
+                            value,
+                            placeholder,
+                            verb,
+                            out,
+                        );
+                    }
                     MenuItem::Action {
                         id,
                         label,
@@ -339,6 +409,15 @@ pub fn show(
         });
     });
 
+    state.field_had_focus = fields
+        .iter()
+        .any(|it| ctx.memory(|m| m.has_focus(editors::field_id(it.id()))));
+    if field_escape {
+        emit_close(out);
+    } else if let Some(submit) = field_submit {
+        emit_verb(out, &submit, false);
+    }
+
     let rect = area_resp.response.rect;
     let measured = rect.size();
     if state
@@ -425,6 +504,8 @@ mod test_support {
             }],
             agents: Vec::new(),
             clip_here: None,
+            starts_agents: false,
+            agent_form: None,
         }
     }
 

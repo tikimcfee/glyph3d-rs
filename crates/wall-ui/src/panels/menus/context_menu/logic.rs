@@ -66,7 +66,11 @@ impl OpenContextMenu {
         config: &MenuConfig,
         platform: Platform,
     ) -> Self {
-        let caption = caption_of(&target, state);
+        let caption = if state.agent_form.is_some() {
+            "new agent".to_owned()
+        } else {
+            caption_of(&target, state)
+        };
         let items = menu_items(&target, state, config, platform);
         Self {
             target,
@@ -171,7 +175,7 @@ pub(super) fn emit_verb(out: &mut Vec<String>, parts: &[String], stay_open: bool
     if !parts.is_empty() {
         out.push(format_verb(parts));
     }
-    if !stay_open {
+    if !stay_open && !wall_core::menu::keeps_menu_open(parts) {
         emit_close(out);
     }
 }
