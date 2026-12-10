@@ -9,6 +9,11 @@
 //!   2. `late_session.screen()` (late subscriber's `Event::Repaint` through `TerminalSession`),
 //!
 //! against feeding the fixture bytes directly to `glyph_vt::Vt`.
+//!
+//! It runs twice as a differential test: once with `SubscribeMode::Raw` (the sessions parse VT
+//! locally with `glyph-vt`) and once with `SubscribeMode::Cells` (protocol 1.11: `g3d-termd`
+//! sends `CELLS` frames and the sessions parse nothing). The cells run needs a daemon with
+//! feature `cells` (`G3D_TERMD_BIN` can point at one) and says SKIP without it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,7 +28,10 @@ use std::time::{Duration, Instant};
 
 use glyph_vt::{Theme, Vt};
 use term_cells::Screen;
-use term_session::{ConnectOptions, HubOptions, Role, SessionHub, SpawnOptions, Target, TermInfo};
+use term_session::{
+    ConnectOptions, HubOptions, Role, SessionHub, SpawnOptions, SubscribeMode, Target, TermInfo,
+    WelcomeExt,
+};
 use termd_client::Termd;
 
 const EXPECTED_FIXTURE_COUNT: usize = 29;
@@ -340,6 +348,15 @@ fn diff_screens(expected: &Screen, actual: &Screen) -> Vec<String> {
 
 #[test]
 fn vt_conformance_29_roundtrip_through_termd_session() {
+    roundtrip_29(SubscribeMode::Raw);
+}
+
+#[test]
+fn vt_conformance_29_roundtrip_through_cells_session() {
+    roundtrip_29(SubscribeMode::Cells);
+}
+
+fn roundtrip_29(mode: SubscribeMode) {
     let paths = fixture_paths();
     assert_eq!(
         paths.len(),
@@ -353,12 +370,29 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
     fs::create_dir_all(&markers_dir).expect("create markers dir");
 
     let wake_sig = Arc::new(WakeSignal::default());
-    let hub = SessionHub::open_with(&scratch.target(), HubOptions::default(), wake_sig.waker())
-        .expect("open scratch termd");
+    let hub = SessionHub::open_with(
+        &scratch.target(),
+        HubOptions {
+            subscribe_mode: mode,
+            ..HubOptions::default()
+        },
+        wake_sig.waker(),
+    )
+    .expect("open scratch termd");
+    let cells = mode == SubscribeMode::Cells;
+    if cells && !hub.welcome().has_feature("cells") {
+        println!(
+            "SKIP cells round trip: g3d-termd {:?} lacks feature \"cells\" (protocol 1.11); \
+             set G3D_TERMD_BIN to a 1.11 g3d-termd to run it",
+            hub.welcome().proto
+        );
+        return;
+    }
     let late_hub = SessionHub::connect_with(
         &scratch.target(),
         HubOptions {
             client_name: "vt-conf-late".into(),
+            subscribe_mode: mode,
             ..HubOptions::default()
         },
         wake_sig.waker(),
@@ -486,6 +520,19 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
             late_session.stats()
         );
 
+        // The run really took the path it names.
+        for (who, st) in [
+            ("live", live_session.stats()),
+            ("late", late_session.stats()),
+        ] {
+            assert_eq!(
+                st.cells_frames > 0,
+                cells,
+                "{stem}: {who} session in {mode:?} mode received {} CELLS frames",
+                st.cells_frames
+            );
+        }
+
         let repaint_diffs = diff_screens(&direct_screen, late_session.screen());
         if repaint_diffs.is_empty() {
             repaint_exact += 1;
@@ -510,7 +557,7 @@ fn vt_conformance_29_roundtrip_through_termd_session() {
 
     let remaining: Vec<TermInfo> = hub.list().expect("list remaining");
     println!(
-        "\nvt-conf summary ({COLS}x{ROWS}): {live_exact}/{EXPECTED_FIXTURE_COUNT} live-stream exact, \
+        "\nvt-conf summary ({mode:?}, {COLS}x{ROWS}): {live_exact}/{EXPECTED_FIXTURE_COUNT} live-stream exact, \
          {repaint_exact}/{EXPECTED_FIXTURE_COUNT} late-repaint exact (remaining live terms: {})",
         remaining.len()
     );
