@@ -15476,3 +15476,219 @@ fn a_team_growing_while_maximized_joins_at_the_columns_width() {
     assert_eq!(h.wall.terminal("gx-w2").unwrap().cols, width);
     assert_eq!(elevated(&mut h).len(), 3);
 }
+
+/// Press `id`'s title bar, move it to `to` (world), read the drop hint there, and
+/// release: the hint the drag showed just before the drop. A second apart from the
+/// last press, so two drags of one bar are no double click; pressed low on the bar,
+/// clear of the top edge's grip (a column member's bar is thin).
+fn drag_bar_with_hint(h: &mut Harness, id: &str, to: Point) -> Option<Rect> {
+    h.now_ms += 1000.0;
+    let bar = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == id)
+        .expect("title bar")
+        .rect;
+    let from = h.screen_pt(Point::new(bar.centre().x, bar.min_y + bar.height() * 0.2));
+    let to = h.screen_pt(to);
+    let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    for k in 1..=3 {
+        let f = f64::from(k) / 3.0;
+        let mv = h.ptr(
+            Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f),
+            None,
+            Buttons::LEFT,
+            MODS_NONE,
+        );
+        h.wall.pointer_move(&mv, &h.screens);
+    }
+    let hint = h.frame().drop_preview.map(|d| d.rect);
+    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    h.settle();
+    hint
+}
+
+/// Rows polish (2026-12-11): the rows stand `arrangeRowGap` apart, and a live edit
+/// of it lays them out again.
+#[test]
+fn strips_rows_stand_the_row_gap_apart() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..2).map(|_| h.spawn()).collect();
+    let [t1, t2] = [&ids[0], &ids[1]].map(String::as_str);
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.run_ok("wall.strip.move down");
+    assert_eq!(rows_of(&h), [ids_of(&[t1]), ids_of(&[t2])]);
+    let between = |h: &Harness| {
+        h.wall.window_rect(t1).expect("t1").min_y - h.wall.window_rect(t2).expect("t2").max_y
+    };
+    // Measured at the reading zoom, where a title bar may be a little taller than
+    // at the camera's: the gap is the knob's to within that, and moves with it.
+    let gap = h.wall.config().arrange_row_gap;
+    let at_default = between(&h);
+    assert!((at_default - gap).abs() < 0.5, "{at_default} vs {gap}");
+    h.run_ok(&format!("wall.config arrangeRowGap {}", gap + 22.0));
+    assert!(
+        (between(&h) - at_default - 22.0).abs() < 1e-6,
+        "{}",
+        between(&h)
+    );
+}
+
+/// A free terminal dragged over a column joins it where the hint shows, between
+/// its members; dragged out again (plainly) it leaves it for the slot it is
+/// dropped in, or floats off the rows; both undo. Near a column's side it is a
+/// slot move beside the column, as between any two units.
+#[test]
+fn strips_drag_a_terminal_into_a_column_and_back_out() {
+    let mut h = strips_on();
+    h.wall.set_history(Box::<StackUndo>::default());
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4] = [&ids[0], &ids[1], &ids[2], &ids[3]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t2} {t3}"));
+    let gid = h.wall.groups().group_of(t2).expect("a column");
+    h.run_ok("wall.fit");
+    h.settle();
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t4])]);
+    let before = positions_of(&h, &[t1, t2, t3, t4]);
+
+    // Over the column, between t2 and t3: the hint is a bar between them.
+    let r2 = h.wall.window_rect(t2).expect("t2");
+    let r3 = h.wall.window_rect(t3).expect("t3");
+    let between = Point::new(r2.centre().x, (r2.min_y + r3.max_y) * 0.5);
+    let hint = drag_bar_with_hint(&mut h, t4, between).expect("a hint inside the column");
+    assert!(
+        hint.min_y >= r3.max_y - 1e-6 && hint.max_y <= r2.min_y + 1e-6,
+        "the hint sits between t2 and t3: {hint:?}"
+    );
+    assert!(hint.min_x <= r2.min_x && hint.max_x >= r2.max_x, "{hint:?}");
+    let members = |h: &Harness| h.wall.store().group(&gid).expect("column").members.clone();
+    assert_eq!(members(&h), ids_of(&[t2, t4, t3]), "joined between them");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid])]);
+    h.run_ok("wall.undo");
+    assert_eq!(members(&h), ids_of(&[t2, t3]));
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t4])]);
+    assert_eq!(positions_of(&h, &[t1, t2, t3, t4]), before);
+    let (w1, w4) = (
+        h.wall.window_rect(t1).expect("t1"),
+        h.wall.window_rect(t4).expect("t4"),
+    );
+    assert!(
+        (w4.height() - w1.height()).abs() < 1e-6,
+        "out of the column again, t4 has its own title bar back: {w4:?} vs {w1:?}"
+    );
+
+    // Above the first member: it goes first.
+    let r2 = h.wall.window_rect(t2).expect("t2");
+    let top = Point::new(r2.centre().x, r2.max_y - 1.0);
+    drag_bar_with_hint(&mut h, t4, top).expect("a hint");
+    assert_eq!(members(&h), ids_of(&[t4, t2, t3]));
+
+    // Dragged out plainly, into the gap left of the column: it leaves it there.
+    // The column, focused, moves right for it, and the camera stays: a drop by
+    // hand moves no camera.
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.settle();
+    let pose = h.wall.camera().pose();
+    let r1 = h.wall.window_rect(t1).expect("t1");
+    let col = h.wall.window_rect(t2).expect("t2");
+    let gap = Point::new((r1.max_x + col.min_x) * 0.5, r1.centre().y);
+    let hint = drag_bar_with_hint(&mut h, t4, gap).expect("a slot hint");
+    assert!(
+        h.wall.window_rect(t2).expect("t2").min_x > col.min_x,
+        "the column moved right"
+    );
+    assert_eq!(h.wall.camera().pose(), pose, "no camera moved for the drop");
+    assert!(hint.max_x <= col.min_x + 1e-6, "{hint:?}");
+    assert_eq!(h.wall.groups().group_of(t4), None, "t4 left the column");
+    assert_eq!(members(&h), ids_of(&[t2, t3]));
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, &gid])]);
+    h.run_ok("wall.undo");
+    assert_eq!(members(&h), ids_of(&[t4, t2, t3]), "undo puts it back in");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid])]);
+
+    // Near the column's side, it takes the slot beside the column, not a place in it.
+    h.run_ok(&format!("wall.group.remove {t4}"));
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t4])]);
+    let col = h.wall.window_rect(t2).expect("t2");
+    let side = Point::new(col.min_x + col.width() * 0.05, col.centre().y);
+    drag_bar_with_hint(&mut h, t4, side).expect("a slot hint");
+    assert_eq!(h.wall.groups().group_of(t4), None);
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, &gid])]);
+
+    // A member dragged off every row floats there, out of its column (a column of
+    // one is none: t2 keeps the column's slot).
+    let r1 = h.wall.window_rect(t1).expect("t1");
+    let below = Point::new(r1.centre().x, r1.min_y - 4.0 * r1.height());
+    assert!(
+        drag_bar_with_hint(&mut h, t3, below).is_none(),
+        "no hint: it floats"
+    );
+    assert_eq!(h.wall.groups().group_of(t3), None);
+    assert!(h.wall.strips_view().floating.iter().any(|u| u.id == t3));
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, t2])]);
+    let w3 = h.wall.window_rect(t3).expect("t3");
+    assert!(
+        w3.max_y < r1.min_y - 2.0 * r1.height(),
+        "t3 floats where it was dropped, not where its tile was: {w3:?}"
+    );
+}
+
+/// A tabs column takes a dragged terminal as a tab: the hint is its header.
+#[test]
+fn strips_drag_a_terminal_onto_a_tabs_column_header_joins_it_as_a_tab() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    let [t1, t2, t3] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().group_of(t1).expect("a column");
+    h.run_ok(&format!("wall.column.tabs on {gid}"));
+    h.run_ok("wall.fit");
+    h.settle();
+    let column = h.wall.strips_view().rows[0].units[0].rect;
+    let hint = drag_bar_with_hint(&mut h, t3, column.centre()).expect("the header lit");
+    assert!(
+        (hint.max_y - column.max_y).abs() < 1e-6 && hint.height() < column.height() * 0.5,
+        "the hint is the header, on top: {hint:?} of {column:?}"
+    );
+    assert_eq!(
+        h.wall.store().group(&gid).expect("column").members,
+        ids_of(&[t1, t2, t3])
+    );
+    assert_eq!(rows_of(&h), [ids_of(&[&gid])]);
+}
+
+/// Taking a member out of its column (the menu's "take out of", `wall.group.remove`)
+/// puts it right of the column, wherever focus is; "join … on the left"
+/// (`wall.strip.consume left <id>`) puts it back; both undo.
+#[test]
+fn strips_a_member_taken_out_lands_right_of_its_column_and_joins_back() {
+    let mut h = strips_on();
+    h.wall.set_history(Box::<StackUndo>::default());
+    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4, t5] = [&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t2} {t3} {t4}"));
+    let gid = h.wall.groups().group_of(t2).expect("a column");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t5])]);
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.run_ok(&format!("wall.group.remove {t4}"));
+    assert_eq!(
+        rows_of(&h),
+        [ids_of(&[t1, &gid, t4, t5])],
+        "right of its column"
+    );
+    h.run_ok("wall.undo");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t5])]);
+    assert_eq!(h.wall.groups().group_of(t4).as_deref(), Some(gid.as_str()));
+    h.run_ok(&format!("wall.group.remove {t4}"));
+    h.run_ok(&format!("wall.strip.consume left {t4}"));
+    assert_eq!(h.wall.groups().group_of(t4).as_deref(), Some(gid.as_str()));
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t5])]);
+    assert_eq!(h.wall.focused_id(), Some(t4), "the named one is focused");
+    h.run_ok("wall.undo");
+    assert_eq!(h.wall.groups().group_of(t4), None);
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t4, t5])]);
+}

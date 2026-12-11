@@ -298,6 +298,9 @@ pub struct MenuTerminal {
     /// Whether the terminal currently has a text selection (`copy` row).
     pub selected: bool,
     pub agent_view: Option<TerminalAgentView>,
+    /// The units beside this terminal on its row (strips), left and right, when it
+    /// is a unit of its own on one: what "join … on the left/right" joins.
+    pub beside: [Option<String>; 2],
 }
 
 /// Per-group snapshot fields read by [`menu_items`].
@@ -736,6 +739,30 @@ fn leave_item(id: &str, group: &MenuGroup) -> MenuItem {
     )
 }
 
+/// "join … on the left/right" for a terminal on a row of its own: into the column
+/// beside it, or a new column with the terminal beside it (`wall.strip.consume`,
+/// the counterpart of taking a member out of its column, which puts it right of it).
+fn join_items(term: &MenuTerminal, state: &MenuState, platform: Platform) -> Vec<MenuItem> {
+    let sides = [("left", "["), ("right", "]")];
+    sides
+        .iter()
+        .zip(&term.beside)
+        .filter_map(|(&(side, key), beside)| {
+            let next = beside.as_deref()?;
+            let label = match state.groups.iter().find(|g| g.id == next) {
+                Some(column) => format!("join {} on the {side}", curly_quote(&column.name)),
+                None => format!("make a column with the one on the {side}"),
+            };
+            Some(action(
+                &format!("join-{side}"),
+                label,
+                verb(["wall.strip.consume", side, &term.id]),
+                Some(chord_label(platform, &[key], false)),
+            ))
+        })
+        .collect()
+}
+
 fn close_item(id: &str) -> MenuItem {
     MenuItem::Hold {
         id: "close".to_owned(),
@@ -817,6 +844,9 @@ fn terminal_items(
             verb(["wall.strip.float", "toggle", id]),
             None,
         ));
+        if group.is_none() {
+            items.extend(join_items(term, state, platform));
+        }
     }
 
     items.push(rename_item(term));
@@ -1414,6 +1444,44 @@ mod tests {
             verb_of(&on_term, "strip-float"),
             ["wall.strip.float", "toggle", "t1"]
         );
+        // Beside nothing, there is nothing to join.
+        assert!(!non_sep_ids(&on_term).contains(&"join-left"));
+        assert!(!non_sep_ids(&on_term).contains(&"join-right"));
+        // t1 beside the column g-1 on its left and t2 on its right: join either.
+        let gid = snap.groups[0].id.clone();
+        snap.terminals[0].beside = [Some(gid.clone()), Some("t2".to_owned())];
+        let beside = menu_items(&term, &snap, &cfg, Platform::Mac);
+        assert_eq!(
+            verb_of(&beside, "join-left"),
+            ["wall.strip.consume", "left", "t1"]
+        );
+        assert_eq!(
+            verb_of(&beside, "join-right"),
+            ["wall.strip.consume", "right", "t1"]
+        );
+        let label_of = |items: &[MenuItem], want: &str| {
+            items.iter().find_map(|i| match i {
+                MenuItem::Action { id, label, .. } if id == want => Some(label.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            label_of(&beside, "join-left").as_deref(),
+            Some("join \u{201c}group 1\u{201d} on the left")
+        );
+        assert_eq!(
+            label_of(&beside, "join-right").as_deref(),
+            Some("make a column with the one on the right")
+        );
+        // A column's member is taken out instead (it lands right of its column).
+        snap.terminals[2].beside = [Some("t1".to_owned()), None];
+        let member = MenuTarget::Terminal {
+            id: "t3".to_owned(),
+            part: TerminalPart::Body,
+        };
+        let in_column = menu_items(&member, &snap, &cfg, Platform::Mac);
+        assert!(!non_sep_ids(&in_column).contains(&"join-left"));
+        assert_eq!(verb_of(&in_column, "leave"), ["wall.group.remove", "t3"]);
         let gid = snap.groups[0].id.clone();
         let group = MenuTarget::Group { id: gid.clone() };
         let on_group = menu_items(&group, &snap, &cfg, Platform::Mac);
@@ -1450,6 +1518,7 @@ mod tests {
                     group: None,
                     selected: false,
                     agent_view: None,
+                    beside: [None, None],
                 },
                 MenuTerminal {
                     id: "t2".to_owned(),
@@ -1461,6 +1530,7 @@ mod tests {
                     group: None,
                     selected: true,
                     agent_view: None,
+                    beside: [None, None],
                 },
                 MenuTerminal {
                     id: "t3".to_owned(),
@@ -1472,6 +1542,7 @@ mod tests {
                     group: Some("g-1".to_owned()),
                     selected: false,
                     agent_view: None,
+                    beside: [None, None],
                 },
                 MenuTerminal {
                     id: "t4".to_owned(),
@@ -1483,6 +1554,7 @@ mod tests {
                     group: Some("g-1".to_owned()),
                     selected: false,
                     agent_view: None,
+                    beside: [None, None],
                 },
             ],
             groups: vec![MenuGroup {

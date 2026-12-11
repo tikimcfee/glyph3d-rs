@@ -823,15 +823,23 @@ pub trait PointerHost {
         None
     }
 
-    /// The insert hint for dropping unit `id` (a terminal in no group, or a
-    /// top-level group) at `world` onto the wall's rows (`crate::strips`): a bar in
-    /// the gap it would take, or `None` (no rows, or off every row: it would float).
+    /// Whether the wall's rows (`crate::strips`) take a drag of `id` (a terminal or a
+    /// top-level group) at `world`: a unit's always while they are on; a column
+    /// member's once it is off its own column (inside it, the column reorders).
+    fn strip_takes(&self, _id: &str, _world: Point) -> bool {
+        false
+    }
+
+    /// The insert hint for dropping `id` at `world` onto the wall's rows: a bar in
+    /// the gap it would take, or between the members of the column it would join (a
+    /// tabs column's header), or `None` (the rows don't take it, or off every row: it
+    /// would float).
     fn strip_drop(&mut self, _id: &str, _world: Point) -> Option<DropPreview> {
         None
     }
 
-    /// Drop unit `id` at `world`: into the row slot under it, or off every row (it
-    /// floats). Whether the rows took it.
+    /// Drop `id` at `world`: into the column or row slot under it, or off every
+    /// row (it floats); a column member leaves its column. Whether the rows took it.
     fn strip_drop_end(&mut self, _id: &str, _world: Point) -> bool {
         false
     }
@@ -1957,7 +1965,16 @@ impl WallPointer {
                     .drag
                     .as_ref()
                     .is_some_and(|d| d.own_frame.is_some_and(|r| !r.contains(world)));
-                if host.is_tiled_member(&term_id) {
+                if host.strip_takes(&term_id, world) {
+                    let drop = if grouping {
+                        None
+                    } else {
+                        host.strip_drop(&term_id, world)
+                    };
+                    if let Some(drag) = self.drag.as_mut() {
+                        drag.drop = drop;
+                    }
+                } else if host.is_tiled_member(&term_id) {
                     let drop = if grouping && outside_own {
                         None
                     } else {
@@ -2183,6 +2200,7 @@ impl WallPointer {
                     && crate::chord::nests_group(event.mods)
                     && host.has_terminal(id)
                     && host.group_of(id).is_some()
+                    && !host.strip_takes(id, host.to_world(event.x, event.y))
                     && drag
                         .own_frame
                         .is_some_and(|r| !r.contains(host.to_world(event.x, event.y))) =>
@@ -2204,9 +2222,15 @@ impl WallPointer {
                 if !drag.moved {
                     host.focus(Some(&id), click_frames);
                 } else {
-                    self.settle_terminal(host, &id, GestureKind::Press);
-                    if host.group_of(&id).is_none() {
-                        host.strip_drop_end(&id, host.to_world(event.x, event.y));
+                    // A column member the rows take leaves its column; it isn't
+                    // dropped back into one of its tiles first.
+                    let world = host.to_world(event.x, event.y);
+                    let rows_take = host.strip_takes(&id, world);
+                    if !(rows_take && host.is_tiled_member(&id)) {
+                        self.settle_terminal(host, &id, GestureKind::Press);
+                    }
+                    if rows_take {
+                        host.strip_drop_end(&id, world);
                     }
                 }
             }

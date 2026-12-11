@@ -480,6 +480,7 @@ mod test_support {
                     group: None,
                     selected: true,
                     agent_view: None,
+                    beside: [None, None],
                 },
                 MenuTerminal {
                     id: "t2".to_owned(),
@@ -491,6 +492,7 @@ mod test_support {
                     group: Some("g1".to_owned()),
                     selected: false,
                     agent_view: None,
+                    beside: [None, None],
                 },
             ],
             groups: vec![MenuGroup {
@@ -852,6 +854,7 @@ mod tests {
             group: None,
             selected: false,
             agent_view: None,
+            beside: [None, None],
         });
         let group_names = [
             "alpha-lead +1",
@@ -1155,6 +1158,7 @@ mod tests {
             group: Some("g-long".to_owned()),
             selected: false,
             agent_view: None,
+            beside: [None, None],
         });
         wall_state.agents.push(MenuAgent {
             target: long_agent.to_owned(),

@@ -608,6 +608,19 @@ impl Groups {
         gid: &str,
         ids: &[S],
     ) -> Result<(), GroupError> {
+        self.add_at(wall, gid, ids, None)
+    }
+
+    /// Put terminals `ids` into group `gid` before its member at index `at` of
+    /// `members` (`None`, or past the end: after the last), removing them from any
+    /// other group they belonged to.
+    pub fn add_at<W: WallHost, S: AsRef<str>>(
+        &mut self,
+        wall: &mut W,
+        gid: &str,
+        ids: &[S],
+        at: Option<usize>,
+    ) -> Result<(), GroupError> {
         let group = self.get(gid)?.clone();
         let validated = self.validate_terminals(wall, ids)?;
         let more: Vec<String> = validated
@@ -616,7 +629,8 @@ impl Groups {
             .collect();
 
         let mut members = group.members.clone();
-        members.extend(more.iter().cloned());
+        let at = at.map_or(members.len(), |i| i.min(members.len()));
+        members.splice(at..at, more.iter().cloned());
         let touched = self.groups_of(&more);
         self.commit(wall, gid, Group { members, ..group }, &touched)
     }
@@ -1833,7 +1847,7 @@ impl Groups {
         }
     }
 
-    fn sync_bars<W: WallHost>(&self, wall: &mut W) {
+    pub(crate) fn sync_bars<W: WallHost>(&self, wall: &mut W) {
         for id in wall.terminal_ids() {
             if !self.tiles(&id) {
                 wall.set_bar_room(&id, None);

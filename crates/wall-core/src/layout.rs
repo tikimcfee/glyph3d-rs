@@ -582,6 +582,9 @@ pub fn edges_at(rect: Rect, x: f64, y: f64, tol: f64) -> Option<Edges> {
     })
 }
 
+/// How much of a title bar, from its top, the top edge's resize grip may take.
+pub const TOP_GRIP_OF_BAR: f64 = 0.4;
+
 /// Hit-test world point `(x, y)` against terminals in front-to-back `stack`
 /// order (topmost first), with border-grab half-width `tol` in world units.
 ///
@@ -590,13 +593,23 @@ pub fn edges_at(rect: Rect, x: f64, y: f64, tol: f64) -> Option<Edges> {
 /// even where a lower terminal's border band reaches underneath it.
 pub fn hit_test(stack: &[HitTarget], x: f64, y: f64, tol: f64) -> Option<Hit> {
     for target in stack {
-        if let Some(edges) = edges_at(target.window, x, y, tol) {
-            return Some(Hit {
-                id: target.id.clone(),
-                part: HitPart::Edge(edges),
-            });
-        }
         let win = target.window;
+        if let Some(edges) = edges_at(win, x, y, tol) {
+            // A thin title bar (a column member's) stays grabbable: the top edge's
+            // grip reaches no further down into a bar than [`TOP_GRIP_OF_BAR`] of it.
+            let bar = win.max_y - target.body.max_y;
+            let below_grip = edges.top
+                && !edges.left
+                && !edges.right
+                && y > target.body.max_y
+                && y < win.max_y - bar * TOP_GRIP_OF_BAR;
+            if !below_grip {
+                return Some(Hit {
+                    id: target.id.clone(),
+                    part: HitPart::Edge(edges),
+                });
+            }
+        }
         if x < win.min_x || x > win.max_x || y < win.min_y || y > win.max_y {
             continue;
         }
@@ -1358,6 +1371,22 @@ mod tests {
         let top_edge = hit_test(&[b.clone(), a.clone()], 40.0, 4.0, 1.0).unwrap();
         assert_eq!(top_edge.id, "a");
         assert!(top_edge.edges().unwrap().top);
+
+        // A bar about as thin as the grip (4 tall, a grip of 3, reaching down to
+        // y = 1): its top 40% is the edge, the rest of it the title, so it can
+        // still be dragged.
+        let top_of_bar = hit_test(&[b.clone(), a.clone()], 40.0, 3.0, 3.0).unwrap();
+        assert!(top_of_bar.edges().is_some_and(|e| e.top), "{top_of_bar:?}");
+        assert_eq!(
+            hit_test(&[b.clone(), a.clone()], 40.0, 1.5, 3.0),
+            Some(Hit {
+                id: "a".to_string(),
+                part: HitPart::Title
+            })
+        );
+        // Its corners still resize.
+        let corner = hit_test(&[b.clone(), a.clone()], 0.5, 1.0, 3.0).unwrap();
+        assert!(corner.edges().is_some_and(|e| e.left), "{corner:?}");
 
         assert_eq!(hit_test(&[b, a], 500.0, 500.0, 2.0), None);
     }
