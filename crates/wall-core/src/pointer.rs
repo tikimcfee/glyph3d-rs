@@ -855,6 +855,19 @@ pub trait PointerHost {
     /// Commit a split-pane rearrange drop at `world` (`WallGroups.dropPane`).
     fn drop_pane(&mut self, _id: &str, _world: Point) {}
 
+    /// The insert hint for dropping unit `id` (a terminal in no group, or a
+    /// top-level group) at `world` onto the wall's rows (`crate::strips`): a bar in
+    /// the gap it would take, or `None` (no rows, or off every row: it would float).
+    fn strip_drop(&mut self, _id: &str, _world: Point) -> Option<DropPreview> {
+        None
+    }
+
+    /// Drop unit `id` at `world`: into the row slot under it, or off every row (it
+    /// floats). Whether the rows took it.
+    fn strip_drop_end(&mut self, _id: &str, _world: Point) -> bool {
+        false
+    }
+
     /// Move a split group's divider at `path` to world coordinate `coord` (`WallGroups.dragDivider`).
     fn drag_divider(&mut self, _group_id: &str, _path: &[BranchSide], _coord: f64) {}
 
@@ -2076,8 +2089,15 @@ impl WallPointer {
                             .as_deref()
                             .filter(|_| crate::chord::nests_group(event.mods));
                         host.set_hovered_group(lit);
+                        // Not nesting: where it would go on the rows.
+                        let drop = if lit.is_some() {
+                            None
+                        } else {
+                            host.strip_drop(&group, world)
+                        };
                         if let Some(drag) = self.drag.as_mut() {
                             drag.into_group = into;
+                            drag.drop = drop;
                         }
                     }
                     return;
@@ -2181,6 +2201,15 @@ impl WallPointer {
                         None
                     } else {
                         host.tile_drop(&term_id)
+                    };
+                    if let Some(drag) = self.drag.as_mut() {
+                        drag.drop = drop;
+                    }
+                } else if host.group_of(&term_id).is_none() {
+                    let drop = if grouping {
+                        None
+                    } else {
+                        host.strip_drop(&term_id, world)
                     };
                     if let Some(drag) = self.drag.as_mut() {
                         drag.drop = drop;
@@ -2348,6 +2377,9 @@ impl WallPointer {
                     // The combo is read here, at release, whatever started the drag.
                     let nest = crate::chord::nests_group(event.mods);
                     host.drop_group(&group, drag.into_group.as_deref(), nest);
+                    if !(nest && drag.into_group.is_some()) && host.has_group(&group) {
+                        host.strip_drop_end(&group, host.to_world(event.x, event.y));
+                    }
                 } else if let Some(pane_id) = pane {
                     host.focus(Some(&pane_id), false);
                 } else if let Some(task) = host.team_chip_at(drag.start_world, &group) {
@@ -2439,6 +2471,9 @@ impl WallPointer {
                     host.focus(Some(&id), click_frames);
                 } else {
                     self.settle_terminal(host, &id, GestureKind::Press);
+                    if host.group_of(&id).is_none() {
+                        host.strip_drop_end(&id, host.to_world(event.x, event.y));
+                    }
                 }
             }
             DragPayload::Resize { id, .. } => {

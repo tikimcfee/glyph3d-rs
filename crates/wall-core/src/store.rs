@@ -605,6 +605,12 @@ struct StoreDocumentRef<'a> {
     clips: &'a BTreeMap<String, crate::clips::Clip>,
     #[serde(skip_serializing_if = "is_default_shell")]
     shell: &'a crate::views::ShellState,
+    #[serde(skip_serializing_if = "is_empty_strips")]
+    strips: &'a crate::strips::StripsState,
+}
+
+fn is_empty_strips(strips: &&crate::strips::StripsState) -> bool {
+    **strips == crate::strips::StripsState::default()
 }
 
 fn is_default_shell(shell: &&crate::views::ShellState) -> bool {
@@ -645,6 +651,8 @@ pub struct WallStore {
     ///
     /// [`ShellState::kept`]: crate::views::ShellState::kept
     shell: crate::views::ShellState,
+    /// The wall's rows and the units off them (`wall.strip.*`, 2026-12-11).
+    strips: crate::strips::StripsState,
 }
 
 impl WallStore {
@@ -749,6 +757,11 @@ impl WallStore {
             .map(|v| v.into_iter().filter(|id| !id.is_empty()).collect())
             .unwrap_or_default();
 
+        // A store that cannot be read as rows has none: every unit is placed anew.
+        let strips: crate::strips::StripsState = field("strips")
+            .and_then(|v| serde_json::from_value::<crate::strips::StripsState>(v.clone()).ok())
+            .unwrap_or_default();
+
         // Each clip on its own: one a store cannot read is left out and said
         // ([`Self::rejected_clips`]), never the whole map with it.
         let mut clips: BTreeMap<String, crate::clips::Clip> = BTreeMap::new();
@@ -795,6 +808,7 @@ impl WallStore {
             clips,
             rejected_clips,
             shell,
+            strips,
         };
         let _ = store.migrate_legacy_remote_shorthand_ids();
         store
@@ -847,6 +861,7 @@ impl WallStore {
             teamed: &self.teamed,
             clips: &self.clips,
             shell: &self.shell,
+            strips: &self.strips,
         };
         let mut bytes =
             serde_json::to_vec_pretty(&doc).expect("WallStore document always serializes");
@@ -874,6 +889,7 @@ impl WallStore {
         self.palette = PanelSize::default();
         self.teamed.clear();
         self.clips.clear();
+        self.strips = crate::strips::StripsState::default();
     }
 
     // ── terminals ────────────────────────────────────────────────────────────
@@ -1176,6 +1192,24 @@ impl WallStore {
             self.agent_views.entry(new_id.to_owned()).or_insert(view);
             changed = true;
         }
+        if self.strips.holds(old_id) {
+            // The new id keeps the old one's slot, unless it holds one of its own.
+            if self.strips.holds(new_id) {
+                self.strips.remove(old_id);
+            } else {
+                for row in &mut self.strips.rows {
+                    for s in &mut row.slots {
+                        if s == old_id {
+                            *s = new_id.to_owned();
+                        }
+                    }
+                }
+                if self.strips.floating.remove(old_id) {
+                    self.strips.floating.insert(new_id.to_owned());
+                }
+            }
+            changed = true;
+        }
         if let Some(ref mut fs) = self.fullscreen {
             if fs.id.as_deref() == Some(old_id) {
                 fs.id = Some(new_id.to_owned());
@@ -1337,6 +1371,21 @@ impl WallStore {
             self.persist();
         }
         gone
+    }
+
+    // ── strips ───────────────────────────────────────────────────────────────
+
+    /// The rows and the units off them ([`crate::strips`]).
+    pub fn strips(&self) -> &crate::strips::StripsState {
+        &self.strips
+    }
+
+    /// Write the rows (a verb's change, a reconcile, or an undo), and persist.
+    pub fn set_strips(&mut self, strips: crate::strips::StripsState) {
+        if self.strips != strips {
+            self.strips = strips;
+            self.persist();
+        }
     }
 
     // ── clips ────────────────────────────────────────────────────────────────

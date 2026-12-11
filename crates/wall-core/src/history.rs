@@ -44,6 +44,9 @@ pub struct LayoutProjection {
     /// The clips on the graph's wires (`wall.clip.*`, 2026-12-04).
     #[serde(default)]
     pub clips: BTreeMap<String, crate::clips::Clip>,
+    /// The rows and the units off them (`wall.strip.*`, 2026-12-11).
+    #[serde(default)]
+    pub strips: crate::strips::StripsState,
 }
 
 /// Who made a step: a person (and, when named, where), an agent, or the system

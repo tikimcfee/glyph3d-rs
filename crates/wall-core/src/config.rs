@@ -372,7 +372,7 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "gridMinorColor",
     "gridMajorColor",
     "snap",
-    "autoArrange",
+    "strips",
     "arrangeBy",
     "arrangeGap",
     "columnWidths",
@@ -491,9 +491,10 @@ pub struct WallConfig {
     pub background: String,
     /// Frame scheduling mode (`demand` vs `always`).
     pub render_loop: RenderLoop,
-    /// Arrange the wall again whenever what is on it changes (`wall.arrange auto`,
-    /// 2026-12-10): a terminal or group comes, goes or changes size.
-    pub auto_arrange: bool,
+    /// Lay the wall's units out in rows ([`crate::strips`], 2026-12-11): each unit
+    /// has a slot on a row, a new one goes right of the focused one, and the rows
+    /// are laid out again whenever what is on them changes (`wall.arrange auto`).
+    pub strips: bool,
     /// What `wall.arrange` gathers into sections ([`crate::arrange::ArrangeBy`]).
     pub arrange_by: crate::arrange::ArrangeBy,
     /// World gap `wall.arrange` keeps between two groups or terminals (four of it
@@ -594,7 +595,7 @@ impl Default for WallConfig {
             notice_ms: 5000.0,
             background: "#07080b".to_string(),
             render_loop: RenderLoop::Demand,
-            auto_arrange: false,
+            strips: true,
             arrange_by: crate::arrange::ArrangeBy::Host,
             arrange_gap: 12.0,
             column_widths: COLUMN_WIDTHS_DEFAULT.to_string(),
@@ -712,7 +713,7 @@ impl WallConfig {
             "gridMinorColor" => KnobValue::Text(self.grid_minor_color.clone()),
             "gridMajorColor" => KnobValue::Text(self.grid_major_color.clone()),
             "snap" => KnobValue::Bool(self.snap),
-            "autoArrange" => KnobValue::Bool(self.auto_arrange),
+            "strips" => KnobValue::Bool(self.strips),
             "arrangeBy" => KnobValue::Text(self.arrange_by.as_str().to_string()),
             "arrangeGap" => KnobValue::Number(self.arrange_gap),
             "columnWidths" => KnobValue::Text(self.column_widths.clone()),
@@ -847,7 +848,7 @@ impl WallConfig {
             "gridMinorColor" => self.grid_minor_color = text(checked).to_string(),
             "gridMajorColor" => self.grid_major_color = text(checked).to_string(),
             "snap" => self.snap = flag(checked),
-            "autoArrange" => self.auto_arrange = flag(checked),
+            "strips" => self.strips = flag(checked),
             "arrangeBy" => {
                 self.arrange_by = crate::arrange::ArrangeBy::parse(text(checked))
                     .expect("checked arrangeBy option")
@@ -919,8 +920,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 67);
-        assert_eq!(KNOBS.len(), 67);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 69);
+        assert_eq!(KNOBS.len(), 69);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

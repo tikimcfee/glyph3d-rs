@@ -121,7 +121,12 @@ impl Harness {
             },
             ..Default::default()
         };
-        Self::with_storage(SharedStorage::default(), "test", opts)
+        let mut h = Self::with_storage(SharedStorage::default(), "test", opts);
+        // The scenarios here are the free canvas's: a terminal lands where it was
+        // asked for and stays where it is dragged. The strips' own scenarios
+        // (`strips_*`) turn the rows back on.
+        h.run_ok("wall.config strips false");
+        h
     }
 
     fn with_storage(storage: SharedStorage, scope: &str, opts: WallOptions) -> Self {
@@ -13287,124 +13292,429 @@ fn window_rects(h: &Harness) -> Vec<(String, Rect)> {
         .collect()
 }
 
-/// `wall.arrange` (2026-12-10): every group and loose terminal goes to its place, in
-/// name order, none overlapping; arranging again moves nothing; `wall.go n` counts
-/// them in reading order; and with auto on a new terminal is arranged in as it comes.
-#[test]
-fn arrange_puts_each_unit_in_its_place_and_again_moves_nothing() {
+/// A harness with the rows on (`strips`, the wall's default; [`Harness::new`] turns
+/// them off for the free canvas's scenarios).
+fn strips_on() -> Harness {
     let mut h = Harness::new();
-    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
-    h.run_ok(&format!("wall.group {} {}", ids[0], ids[1]));
-    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
-    // Scatter: the group far down and right, the last terminal far up and left.
-    h.run_ok(&format!("wall.group.move {gid} 400 -300"));
-    let t5 = h.wall.terminal(&ids[4]).expect("t5").position;
-    h.run_ok("wall.fit");
-    h.settle();
-    let bar = h
-        .frame()
-        .title_bars
-        .iter()
-        .find(|b| b.terminal_id == ids[4])
-        .expect("t5 bar")
-        .rect;
-    h.drag_world(
-        rect_center(bar),
-        Point::new(rect_center(bar).x - 250.0, rect_center(bar).y + 180.0),
-        MODS_NONE,
-    );
-    assert_ne!(
-        h.wall.terminal(&ids[4]).expect("t5").position,
-        t5,
-        "the drag moved it"
-    );
+    h.run_ok("wall.config strips true");
+    h
+}
 
-    h.run_ok("wall.arrange name");
-    h.settle();
-    assert_eq!(h.wall.config().arrange_by.as_str(), "name");
-    let arranged = window_rects(&h);
-    // The group's two members are one unit; the other three stand alone. No window of
-    // one unit comes near a window of another.
-    let unit_of = |id: &str| {
-        h.wall
-            .groups()
-            .group_of(id)
-            .unwrap_or_else(|| id.to_owned())
-    };
-    for (i, (a, ra)) in arranged.iter().enumerate() {
-        for (b, rb) in &arranged[i + 1..] {
-            if unit_of(a) != unit_of(b) {
-                assert!(!rects_overlap(*ra, *rb), "{a} {ra:?} overlaps {b} {rb:?}");
-            }
+/// The rows as the strips view gives them: each row's unit ids, left to right.
+fn rows_of(h: &Harness) -> Vec<Vec<String>> {
+    h.wall
+        .strips_view()
+        .rows
+        .iter()
+        .map(|r| r.units.iter().map(|u| u.id.clone()).collect())
+        .collect()
+}
+
+fn ids_of(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Each terminal's position, by id.
+fn positions_of(h: &Harness, ids: &[&str]) -> Vec<Point> {
+    ids.iter()
+        .map(|id| h.wall.terminal(id).expect("terminal").position)
+        .collect()
+}
+
+/// A history that keeps every layout it was handed, and undoes by stepping back.
+#[derive(Default)]
+struct StackUndo {
+    stack: Vec<wall_core::history::LayoutProjection>,
+}
+
+impl wall_core::history::LayoutHistory for StackUndo {
+    fn record(
+        &mut self,
+        layout: &wall_core::history::LayoutProjection,
+        _what: &str,
+        _by: &wall_core::history::Actor,
+    ) -> bool {
+        if self.stack.last() == Some(layout) {
+            return false;
         }
+        self.stack.push(layout.clone());
+        true
     }
-    // Name order is reading order (rows top to bottom, left to right): the group
-    // ("t1 +1") first, then t3, t4, t5.
-    let rect_of =
-        |rects: &[(String, Rect)], id: &str| rects.iter().find(|(t, _)| t == id).expect("rect").1;
-    let reads_before = |a: Rect, b: Rect| {
-        a.max_y > b.max_y + 1e-6 || ((a.max_y - b.max_y).abs() < 1e-6 && a.min_x < b.min_x)
-    };
-    for pair in [&ids[0], &ids[2], &ids[3], &ids[4]].windows(2) {
+    fn undo(&mut self) -> Result<Option<wall_core::history::Undone>, String> {
+        if self.stack.len() < 2 {
+            return Ok(None);
+        }
+        self.stack.pop();
+        Ok(Some(wall_core::history::Undone {
+            layout: self.stack.last().unwrap().clone(),
+            said: "undo".into(),
+        }))
+    }
+    fn redo(&mut self) -> Result<Option<wall_core::history::Undone>, String> {
+        Ok(None)
+    }
+    fn begin(&mut self, _by: &wall_core::history::Actor) -> Result<(), String> {
+        Ok(())
+    }
+    fn end(&mut self) {}
+    fn depth(&self) -> (usize, usize) {
+        (self.stack.len().saturating_sub(1), 0)
+    }
+    fn log(&self, _n: usize, _by: Option<&str>) -> Vec<wall_core::history::HistoryEntry> {
+        Vec::new()
+    }
+}
+
+/// Strips (2026-12-11): units sit in one row per section, never wrapping, tops
+/// aligned; a new one opens right of the focused one and only what is right of it
+/// moves; arranging again, or at another zoom, moves nothing; `wall.go n` counts in
+/// row order; a terminal arriving unasked leaves the camera where it was.
+#[test]
+fn strips_place_a_new_unit_right_of_focus_and_move_only_whats_right_of_it() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4] = [&ids[0], &ids[1], &ids[2], &ids[3]].map(String::as_str);
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3, t4])]);
+    let gap = h.wall.config().arrange_gap;
+    let rects = window_rects(&h);
+    let rect = |id: &str| rects.iter().find(|(t, _)| t == id).expect("rect").1;
+    for pair in [t1, t2, t3, t4].windows(2) {
+        let (a, b) = (rect(pair[0]), rect(pair[1]));
         assert!(
-            reads_before(rect_of(&arranged, pair[0]), rect_of(&arranged, pair[1])),
-            "{} reads before {}",
+            (a.max_y - b.max_y).abs() < 1e-6,
+            "tops aligned: {a:?} {b:?}"
+        );
+        assert!(
+            b.min_x >= a.max_x + gap - 1e-6,
+            "{} then {}, a gap apart: {a:?} {b:?}",
             pair[0],
             pair[1]
         );
     }
 
-    // Arranging an arranged wall moves nothing.
-    let positions = |h: &Harness| -> Vec<Point> {
-        ids.iter()
-            .map(|id| h.wall.terminal(id).expect("terminal").position)
-            .collect()
-    };
-    let once = positions(&h);
-    h.run_ok("wall.arrange");
-    assert_eq!(positions(&h), once);
-    // A move with auto off stays, and nothing re-arranges by itself.
-    h.run_ok(&format!("wall.group.move {gid} 0 -500"));
-    assert_ne!(positions(&h), once);
-    h.run_ok("wall.arrange");
+    // A new terminal with t2 focused goes right of t2: t1 and t2 stay, t3 and t4
+    // move right by its width and a gap, and nothing moves up or down.
+    h.run_ok(&format!("wall.focus {t2}"));
+    let before = positions_of(&h, &[t1, t2, t3, t4]);
+    let t5 = h.spawn();
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, &t5, t3, t4])]);
+    let after = positions_of(&h, &[t1, t2, t3, t4]);
+    assert_eq!(
+        after[..2],
+        before[..2],
+        "left of the new one, nothing moves"
+    );
+    let w5 = h.wall.window_rect(&t5).expect("t5").width();
+    for i in 2..4 {
+        assert!(
+            (after[i].x - before[i].x - (w5 + gap)).abs() < 1e-6,
+            "right of it, a step right"
+        );
+        assert_eq!(after[i].y, before[i].y);
+    }
 
-    // ⌘2 goes to the second unit in reading order: t3, focused.
-    let reply = h.wall.run("wall.go 2");
-    assert!(!reply.is_err(), "{}", reply.text);
-    assert_eq!(h.wall.focused_id(), Some(ids[2].as_str()));
-    let reply = h.wall.run("wall.go 1");
+    // Arranging again moves nothing, at another zoom too.
+    let once = positions_of(&h, &[t1, t2, &t5, t3, t4]);
+    let reply = h.wall.run("wall.arrange");
     assert!(!reply.is_err(), "{}", reply.text);
     assert_eq!(
-        h.wall
-            .groups()
-            .group_of(h.wall.focused_id().expect("focus")),
-        Some(gid.clone()),
-        "unit 1 is the group: one of its members is focused"
+        reply.data.as_ref().and_then(|d| d["moved"].as_u64()),
+        Some(0)
     );
-    assert!(h.wall.run("wall.go 9").is_err(), "four units, no ninth");
-    assert!(h.wall.run("wall.go 0").is_err());
-
-    // Auto: a new terminal lands in its place, apart from the rest, with nothing else moving
-    // unless it has to.
-    h.run_ok("wall.arrange auto on");
-    assert!(h.wall.config().auto_arrange);
-    let t6 = h.spawn();
-    let after = window_rects(&h);
-    let r6 = after.iter().find(|(t, _)| *t == t6).expect("t6").1;
-    for (id, r) in &after {
-        if *id != t6 {
-            assert!(!rects_overlap(r6, *r), "the new terminal overlaps {id}");
-        }
-    }
+    h.settle();
+    let zoom = h.wall.camera().zoom();
+    h.run_ok("wall.go 1");
+    h.settle();
     assert!(
-        reads_before(rect_of(&after, &ids[4]), r6),
-        "t6 comes after t5 in name order"
+        (h.wall.camera().zoom() - zoom).abs() > 1e-6,
+        "framing t1 zoomed"
     );
-    // With auto on, a drag that changes nothing arranged stays; the next change puts it back.
-    h.run_ok(&format!("wall.group.move {gid} 0 -500"));
-    let moved = positions(&h);
+    h.run_ok("wall.arrange");
+    assert_eq!(positions_of(&h, &[t1, t2, &t5, t3, t4]), once);
+
+    // ⌘3 is the third unit on the row.
+    h.run_ok("wall.go 3");
+    assert_eq!(h.wall.focused_id(), Some(t5.as_str()));
+
+    // A terminal nobody asked for lands right of the focused one; the camera stays.
+    h.settle();
+    let pose = h.wall.camera().pose();
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t9", 80, 24));
+    h.pump();
+    h.settle();
+    assert_eq!(h.wall.camera().pose(), pose, "the camera stays put");
+    assert_eq!(h.wall.focused_id(), Some(t5.as_str()));
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, &t5, "t9", t3, t4])]);
+
+    // Closing one closes the gap.
+    let t3_at = h.wall.terminal(t3).expect("t3").position;
+    h.run_ok("wall.close t9");
+    h.pump();
+    assert!(h.wall.terminal(t3).expect("t3").position.x < t3_at.x);
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, &t5, t3, t4])]);
+}
+
+/// `wall.strip.focus`: left and right along the row, first and last, up and down
+/// inside a column and on to the next row; the camera pans the least it must and
+/// keeps clear of the UI on the left.
+#[test]
+fn strips_focus_walks_the_rows_and_the_camera_follows_the_least() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4, t5] = [&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]].map(String::as_str);
+    let covers = 300.0;
+    h.wall.set_ui_covers_left(covers);
+    let in_view = |h: &Harness, id: &str| {
+        let r = h.wall.window_rect(id).expect("rect");
+        let a = h.wall.camera().to_screen(Point::new(r.min_x, r.max_y));
+        let b = h.wall.camera().to_screen(Point::new(r.max_x, r.min_y));
+        let (vw, vh) = h.wall.camera().view();
+        a.x >= covers - 1e-6 && a.y >= -1e-6 && b.x <= vw + 1e-6 && b.y <= vh + 1e-6
+    };
+    h.run_ok("wall.strip.focus first");
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(t1));
+    assert!(in_view(&h, t1), "t1 is brought into view beside the panel");
+    for want in [t2, t3, t4, t5] {
+        h.run_ok("wall.strip.focus right");
+        h.settle();
+        assert_eq!(h.wall.focused_id(), Some(want));
+        assert!(in_view(&h, want), "{want} in view");
+    }
+    // At the row's end, nothing further.
+    h.run_ok("wall.strip.focus right");
+    assert_eq!(h.wall.focused_id(), Some(t5));
+    // One already in view: the camera does not move.
+    h.run_ok("wall.strip.focus left");
+    h.settle();
+    let pose = h.wall.camera().pose();
+    if in_view(&h, t5) {
+        h.run_ok("wall.strip.focus right");
+        h.settle();
+        assert_eq!(h.wall.camera().pose(), pose, "t5 was in view: no pan");
+    }
+    h.run_ok("wall.strip.focus first");
+    assert_eq!(h.wall.focused_id(), Some(t1));
+    h.run_ok("wall.strip.focus last");
+    assert_eq!(h.wall.focused_id(), Some(t5));
+
+    // A column: t1 and t2 grouped. Down goes from t1 to t2, then to the row below
+    // (t5's, moved there), and up comes back into the column.
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().group_of(t1).expect("grouped");
+    assert_eq!(rows_of(&h), [ids_of(&[&gid, t3, t4, t5])]);
+    h.run_ok(&format!("wall.focus {t5}"));
+    h.run_ok("wall.strip.move down");
+    assert_eq!(rows_of(&h), [ids_of(&[&gid, t3, t4]), ids_of(&[t5])]);
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.run_ok("wall.strip.focus down");
+    assert_eq!(h.wall.focused_id(), Some(t2), "down the column");
+    h.run_ok("wall.strip.focus down");
+    assert_eq!(h.wall.focused_id(), Some(t5), "past its end, the row below");
+    h.run_ok("wall.strip.focus up");
+    assert_eq!(
+        h.wall.focused_id(),
+        Some(t2),
+        "back up, where it was in the column"
+    );
+    h.run_ok("wall.strip.focus up");
+    assert_eq!(h.wall.focused_id(), Some(t1));
+
+    // ⌘→ and ⌘↓ are the strip verbs.
+    let mods = Mods {
+        meta: true,
+        ..MODS_NONE
+    };
+    h.key_press("ArrowRight", "ArrowRight", mods);
+    assert_eq!(h.wall.focused_id(), Some(t3));
+    h.key_press("End", "End", mods);
+    assert_eq!(h.wall.focused_id(), Some(t4));
+
+    // Strips off: the arrows are spatial again.
     h.run_ok("wall.arrange auto off");
-    assert_eq!(positions(&h), moved, "turning auto off moves nothing");
+    assert!(!h.wall.config().strips);
+    h.run_ok(&format!("wall.focus {t3}"));
+    let reply = h.wall.run("wall.strip.focus left");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert!(h.wall.run("wall.strip.focus first").is_err());
+}
+
+/// `wall.strip.move`, consume and expel, float, sort; and undo puts a move back.
+#[test]
+fn strips_move_consume_float_and_sort_and_undo_puts_a_move_back() {
+    let mut h = strips_on();
+    h.wall.set_history(Box::<StackUndo>::default());
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    let [t1, t2, t3] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
+    let at_first = positions_of(&h, &[t1, t2, t3]);
+
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.run_ok("wall.strip.move right");
+    assert_eq!(rows_of(&h), [ids_of(&[t2, t1, t3])]);
+    let moved = positions_of(&h, &[t1, t2, t3]);
+    assert!(moved[0].x > moved[1].x, "t1 now right of t2");
+    h.run_ok("wall.undo");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
+    assert_eq!(positions_of(&h, &[t1, t2, t3]), at_first);
+
+    // Down past the last row makes a row; up brings it back.
+    h.run_ok(&format!("wall.focus {t3}"));
+    h.run_ok("wall.strip.move down");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2]), ids_of(&[t3])]);
+    assert!(h.wall.terminal(t3).expect("t3").position.y < at_first[0].y);
+    assert_eq!(h.wall.strips_view().rows[1].id, "row:1");
+    // Up again, it lands in the slot over where it stands: row:1 starts at the
+    // rows' left edge, so first.
+    h.run_ok("wall.strip.move up");
+    assert_eq!(rows_of(&h), [ids_of(&[t3, t1, t2])]);
+    h.run_ok("wall.strip.move right");
+    h.run_ok("wall.strip.move right");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
+
+    // Consume: t2 joins t1's column; expel: out again, beside it.
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.run_ok("wall.strip.consume left");
+    let gid = h.wall.groups().group_of(t2).expect("t2 joined a column");
+    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(gid.as_str()));
+    assert_eq!(rows_of(&h), [ids_of(&[&gid, t3])]);
+    h.run_ok("wall.strip.consume right");
+    assert_eq!(h.wall.groups().group_of(t2), None, "t2 left the column");
+    let row = &rows_of(&h)[0];
+    let p2 = row.iter().position(|u| u == t2).expect("t2 on the row");
+    assert_eq!(row[p2 + 1], t3, "right of its old column: {row:?}");
+
+    // Float: off the rows, and it stays where it is; back on, it has a slot again.
+    h.run_ok(&format!("wall.focus {t3}"));
+    h.run_ok("wall.strip.float");
+    let view = h.wall.strips_view();
+    assert!(view.floating.iter().any(|u| u.id == t3));
+    assert!(view.rows.iter().all(|r| r.units.iter().all(|u| u.id != t3)));
+    h.run_ok("wall.strip.float off");
+    assert!(rows_of(&h)[0].iter().any(|u| u == t3));
+
+    // Sort: names in order, once.
+    h.run_ok(&format!("wall.rename {t1} zz"));
+    h.run_ok("wall.strip.sort");
+    let row = &rows_of(&h)[0];
+    // t1 is still in the column it was in (one member now), named for it.
+    let t1_unit = h
+        .wall
+        .groups()
+        .group_of(t1)
+        .unwrap_or_else(|| t1.to_owned());
+    assert_eq!(row.last(), Some(&t1_unit), "zz sorts last: {row:?}");
+    assert_eq!(row.len(), 3);
+}
+
+/// Drag a title bar along the row: an insert hint shows where it would go, the drop
+/// takes that slot; dropped off every row it floats where it was dropped.
+#[test]
+fn strips_drag_a_unit_to_a_new_slot_with_a_hint_or_off_the_rows_to_float() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4] = [&ids[0], &ids[1], &ids[2], &ids[3]].map(String::as_str);
+    h.run_ok("wall.fit");
+    h.settle();
+    let bar_of = |h: &mut Harness, id: &str| {
+        h.frame()
+            .title_bars
+            .iter()
+            .find(|b| b.terminal_id == id)
+            .expect("bar")
+            .rect
+    };
+    let r1 = h.wall.window_rect(t1).expect("t1");
+    let r2 = h.wall.window_rect(t2).expect("t2");
+    // t4's bar, dragged to the gap between t1 and t2.
+    let from = rect_center(bar_of(&mut h, t4));
+    let to = Point::new((r1.max_x + r2.min_x) * 0.5, from.y);
+    let down = h.ptr(
+        h.screen_pt(from),
+        Some(Button::Left),
+        Buttons::LEFT,
+        MODS_NONE,
+    );
+    h.wall.pointer_down(&down, &h.screens);
+    let mv = h.ptr(h.screen_pt(to), None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv, &h.screens);
+    let hint = h
+        .frame()
+        .drop_preview
+        .expect("an insert hint while dragging");
+    assert!(
+        hint.rect.min_x >= r1.max_x - 1e-6 && hint.rect.max_x <= r2.min_x + 1e-6,
+        "the hint sits between t1 and t2: {:?}",
+        hint.rect
+    );
+    let up = h.ptr(
+        h.screen_pt(to),
+        Some(Button::Left),
+        Buttons::NONE,
+        MODS_NONE,
+    );
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    assert!(h.frame().drop_preview.is_none());
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, t2, t3])]);
+    let r4 = h.wall.window_rect(t4).expect("t4");
+    assert!(
+        (r4.max_y - r1.max_y).abs() < 1e-6,
+        "laid in its slot, top aligned"
+    );
+
+    // Off every row: it floats, where it was dropped.
+    let from = rect_center(bar_of(&mut h, t3));
+    let to = Point::new(from.x, r1.min_y - 4.0 * r1.height());
+    h.drag_world(from, to, MODS_NONE);
+    let view = h.wall.strips_view();
+    assert!(view.floating.iter().any(|u| u.id == t3), "t3 floats");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, t2])]);
+    let r3 = h.wall.window_rect(t3).expect("t3");
+    assert!(
+        r3.max_y < r1.min_y,
+        "t3 stays below the rows where it was dropped"
+    );
+}
+
+/// Fullscreen lays nothing out; the rows persist in the store and come back with it.
+#[test]
+fn strips_wait_out_fullscreen_and_persist_in_the_store() {
+    let storage = SharedStorage::default();
+    let opts = || WallOptions {
+        platform: Platform::Mac,
+        geometry: CellGeometry {
+            stride: Point::new(0.6, 1.2),
+            padding: Point::new(0.4, 0.4),
+            scale_z: 1.0,
+        },
+        ..Default::default()
+    };
+    let mut h = Harness::with_storage(storage.clone(), "test", opts());
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    let [t1, t2, t3] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
+    h.run_ok(&format!("wall.focus {t3}"));
+    h.run_ok(&format!("wall.fullscreen on {t3}"));
+    let before = positions_of(&h, &[t1, t2]);
+    h.run_ok("wall.strip.move left");
+    assert_eq!(
+        positions_of(&h, &[t1, t2]),
+        before,
+        "fullscreen lays nothing out"
+    );
+    h.run_ok("wall.fullscreen off");
+    assert!(
+        h.wall.terminal(t3).expect("t3").position.x < h.wall.terminal(t2).expect("t2").position.x,
+        "out of fullscreen, the move shows"
+    );
+
+    let again = Harness::with_storage(storage, "test", opts());
+    let view = again.wall.strips_view();
+    assert!(view.rows.is_empty(), "no terminals yet: no units");
+    let rows = again.wall.store().strips().rows.clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].slots, ids_of(&[t1, t3, t2]));
 }
 
 /// The kit's rail and side panel cover the canvas's left edge: fitting (and every

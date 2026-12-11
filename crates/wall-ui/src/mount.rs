@@ -1457,6 +1457,7 @@ fn build_menu_state(wall: &Wall, snap: &WallSnapshot, described: &WallFrame) -> 
             menu_sizes: snap.config.menu_sizes.clone(),
             snap: snap.config.snap,
             grid_show: snap.config.grid_show,
+            strips: snap.config.strips,
         },
         terminals: snap
             .terminals
