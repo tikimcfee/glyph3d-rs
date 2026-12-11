@@ -117,6 +117,8 @@ wall-ui = { path = "../crates/wall-ui", optional = true }
 # The wall's shell (App, the window, scripted input, keys, sessions), under `windowed`;
 # `egui-ui` turns on its egui overlay.
 wall-app = { path = "../crates/wall-app", optional = true, default-features = false }
+# The 3D-by-default window manager & compositor display host (`--stage`), zero egui, under `windowed`.
+glyph-host = { path = "../crates/glyph-host", optional = true }
 # C27 (2026-10-10): the terminal launcher (`--launcher`, `src/launcher/`),
 # moved here from the build tool. Same versions the tool used, so the
 # lockfile resolves nothing new.
@@ -144,7 +146,7 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "wall-render/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
 # The window: `windowed/` and winit (2026-10-26). Off, there is no window
 # (the binary refuses a windowed run).
-windowed = ["wgpu", "dep:winit", "dep:objc2-foundation", "dep:wall-app"]
+windowed = ["wgpu", "dep:winit", "dep:objc2-foundation", "dep:wall-app", "dep:glyph-host"]
 # The terminal launcher (`--launcher`). Off, `--launcher` is refused; a bare
 # run opens the wall. It starts this binary's window as a child, so it needs one.
 launcher = ["windowed", "dep:ratatui", "dep:crossterm", "dep:toml_edit"]

@@ -1,0 +1,13 @@
+[package]
+name = "glyph-wm"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-data 3D-by-default window manager core: outputs, workspaces, 3D window slabs, layer surfaces, seat/focus, and pluggable layout engines."
+
+[dependencies]
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

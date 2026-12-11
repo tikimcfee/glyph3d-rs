@@ -25,6 +25,13 @@ pub enum CliCommand {
     },
     /// Render execution plan (windowed or offscreen).
     Render(RenderPlan),
+    /// Open the 3D-by-default window manager & compositor (`--stage`).
+    Stage {
+        namespace: String,
+        repo_dir: Option<PathBuf>,
+        control_socket: Option<PathBuf>,
+        initial_perspective: bool,
+    },
     /// Open the wall's window. `pattern`: show the fixed test screen
     /// instead of live terminals.
     Wall {
@@ -191,6 +198,14 @@ impl Cli {
                 .then_some(self.wall_extra_ns.as_slice()),
             &self.wall_ns,
         );
+        if self.stage {
+            return CliCommand::Stage {
+                namespace: self.wall_ns.clone(),
+                repo_dir: self.stage_repo.clone().or_else(|| self.load_repo.clone()),
+                control_socket: self.stage_socket.clone(),
+                initial_perspective: self.stage_perspective,
+            };
+        }
         if self.wall {
             return CliCommand::Wall {
                 emoji_sheet,

@@ -1,0 +1,35 @@
+[package]
+name = "glyph-compose"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-output 3D-by-default wgpu compositor: ortho/perspective camera, oriented 3D clip volumes, Slug terminals, native UI, textured slabs, and depth-isolated HUD layers."
+
+[features]
+default = ["wgpu"]
+wgpu = [
+    "dep:wgpu",
+    "dep:pollster",
+    "glyph-gpu/wgpu",
+    "glyph-engine/wgpu",
+]
+
+[dependencies]
+glyph-wm = { path = "../glyph-wm" }
+glyph-port = { path = "../glyph-port" }
+glyph-ui = { path = "../glyph-ui" }
+glyph-scene-graph = { path = "../glyph-scene-graph" }
+glyph-font = { path = "../glyph-font" }
+glyph-gpu = { path = "../glyph-gpu", default-features = false }
+glyph-engine = { path = "../glyph-engine", default-features = false }
+term-cells = { path = "../term-cells" }
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+log = "0.4"
+wgpu = { version = "30", optional = true }
+pollster = { version = "0.4", optional = true }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+
+[lints]
+workspace = true

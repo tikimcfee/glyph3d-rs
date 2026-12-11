@@ -1,0 +1,31 @@
+[package]
+name = "glyph-host"
+version = "0.1.0"
+edition = "2021"
+description = "Thin cross-platform OS display host (winit + wgpu) wiring glyph-wm, glyph-port, glyph-ui, and glyph-compose with live terminal and 3D Repo providers."
+
+[dependencies]
+glyph-wm = { path = "../glyph-wm" }
+glyph-port = { path = "../glyph-port" }
+glyph-ui = { path = "../glyph-ui" }
+glyph-compose = { path = "../glyph-compose" }
+glyph-config = { path = "../glyph-config", default-features = false }
+glyph-gpu = { path = "../glyph-gpu" }
+glyph-layout = { path = "../glyph-layout" }
+glyph-text = { path = "../glyph-text", default-features = false }
+glyph-engine = { path = "../glyph-engine" }
+glyph-font = { path = "../glyph-font" }
+term-cells = { path = "../term-cells" }
+termd-client = { path = "../termd-client" }
+term-session = { path = "../term-session" }
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+log = "0.4"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+wgpu = "30"
+winit = "0.30"
+
+[lints]
+workspace = true

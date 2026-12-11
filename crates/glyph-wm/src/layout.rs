@@ -1,0 +1,135 @@
+//! Pluggable workspace layout engine trait and shared layout types.
+
+use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::geom::{Bounds3D, ClipBox, Rect2D, Transform3D};
+use crate::ids::WindowId;
+
+/// Named workspace layout mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LayoutMode {
+    /// Clean-room niri-style scrolling strip of stacked/tabbed columns.
+    #[default]
+    Strip,
+    /// Freeform 2D/3D spatial placement.
+    Freeform,
+    /// Extension point for user/plugin layout modes.
+    Custom(String),
+}
+
+/// Cardinal navigation / move direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Horizontal side for consume/expel operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Scrolling view centering rule (clean-room niri semantics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Centering {
+    Never,
+    Always,
+    #[default]
+    OnOverflow,
+}
+
+/// Result of directional focus navigation inside a workspace layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusResult {
+    Moved(WindowId),
+    AtEdge(Direction),
+    Empty,
+}
+
+/// Inputs passed to [`LayoutEngine::layout`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutInput {
+    /// Working area inside the output (after layer-shell exclusive zones).
+    pub working_area: Rect2D,
+    /// Gap between neighboring columns and panes.
+    pub gap: f32,
+    /// Outer padding inside the workspace view.
+    pub pad: f32,
+    /// Centering policy for strip scrolling.
+    pub centering: Centering,
+}
+
+impl Default for LayoutInput {
+    fn default() -> Self {
+        Self {
+            working_area: Rect2D::new(0.0, 0.0, 1280.0, 800.0),
+            gap: 8.0,
+            pad: 8.0,
+            centering: Centering::OnOverflow,
+        }
+    }
+}
+
+/// Output placement for one window in 3D world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedWindow {
+    pub id: WindowId,
+    /// Workspace-local 2D rectangle (top-left origin, +Y down) for hit-testing/minimap.
+    pub local_rect: Rect2D,
+    /// 3D world pose of the window slab.
+    pub pose: Transform3D,
+    /// 3D extents (`depth` preserved from the window's preferred depth).
+    pub bounds: Bounds3D,
+    /// Oriented 3D clip box matching `(pose, bounds)`.
+    pub clip: ClipBox,
+    /// False for hidden inactive tabs in a tabbed column.
+    pub shown: bool,
+    /// If part of a tabbed column, `(active_tab_idx, total_tabs)`.
+    pub tab_info: Option<(usize, usize)>,
+}
+
+/// Visual drop target hint emitted during pointer drag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutHint {
+    pub local_rect: Rect2D,
+    pub label: String,
+}
+
+/// Pluggable workspace layout engine contract.
+///
+/// Implementations own the topological structure of tiled windows inside a single workspace
+/// and emit 3D world poses + local rects without knowing anything about GPUs or terminals.
+pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
+    fn mode(&self) -> LayoutMode;
+    fn insert_window(&mut self, id: WindowId, near: Option<WindowId>, activate: bool);
+    fn remove_window(&mut self, id: WindowId) -> bool;
+    fn focus_window(&mut self, id: WindowId) -> bool;
+    fn active_window(&self) -> Option<WindowId>;
+    fn focus_dir(&mut self, dir: Direction) -> FocusResult;
+    fn focus_first(&mut self) -> Option<WindowId>;
+    fn focus_last(&mut self) -> Option<WindowId>;
+    fn move_dir(&mut self, dir: Direction) -> bool;
+    fn consume_or_expel(&mut self, side: Side) -> bool;
+    fn cycle_width_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
+    fn cycle_height_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
+    fn toggle_full_width(&mut self) -> bool;
+    fn toggle_tabbed(&mut self) -> bool;
+    fn layout(
+        &self,
+        input: LayoutInput,
+        workspace_origin: Vec3,
+        depth_of: &dyn Fn(WindowId) -> f32,
+    ) -> Vec<PlacedWindow>;
+    fn view_target(&self, input: LayoutInput, current_offset: f32) -> f32;
+    fn drag_hint(&self, local_pt: Vec2, input: LayoutInput) -> Option<LayoutHint>;
+    fn drop_window(&mut self, id: WindowId, local_pt: Vec2, input: LayoutInput) -> bool;
+    fn windows(&self) -> Vec<WindowId>;
+    fn is_empty(&self) -> bool {
+        self.windows().is_empty()
+    }
+}

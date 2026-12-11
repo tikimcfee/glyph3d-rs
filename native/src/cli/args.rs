@@ -62,6 +62,18 @@ pub struct Cli {
     /// the fixed test screen instead of live ones)
     #[arg(long, help_heading = HEADING_MODES)]
     pub wall: bool,
+    /// Open the 3D-by-default window manager & compositor (`glyph-host` / `--stage`)
+    #[arg(long, help_heading = HEADING_MODES)]
+    pub stage: bool,
+    /// Repository directory to open as a live 3D `glyph-engine` Repo window inside `--stage`
+    #[arg(long, value_name = "DIR", help_heading = HEADING_MODES)]
+    pub stage_repo: Option<PathBuf>,
+    /// Optional Unix socket path for `--stage`'s ControlPort JSON server
+    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
+    pub stage_socket: Option<PathBuf>,
+    /// Start `--stage` in 3D perspective camera mode instead of orthographic WM mode
+    #[arg(long, help_heading = HEADING_MODES)]
+    pub stage_perspective: bool,
     /// Open the terminal launcher: pick the wall or a scene and its options,
     /// Enter starts the renderer on them and the menu returns when the window
     /// closes. With --launch-config, the launcher starts from that file.

@@ -1,0 +1,131 @@
+//! Generic managed window and configure/commit state.
+
+use serde::{Deserialize, Serialize};
+
+use crate::geom::{Bounds3D, ClipBox, Rect2D, Transform3D};
+use crate::ids::{ConfigureSerial, SurfaceId, WindowId};
+
+/// Size constraints declared by any surface (discrete terminal cells, continuous GUI, aspect video).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SizeConstraints {
+    pub min_width: f32,
+    pub min_height: f32,
+    pub max_width: Option<f32>,
+    pub max_height: Option<f32>,
+    /// Optional discrete width step (e.g. terminal cell width in logical px).
+    pub step_x: Option<f32>,
+    /// Optional discrete height step (e.g. terminal cell height in logical px).
+    pub step_y: Option<f32>,
+    /// Optional preferred width/height aspect ratio.
+    pub aspect_ratio: Option<f32>,
+}
+
+impl Default for SizeConstraints {
+    fn default() -> Self {
+        Self {
+            min_width: 120.0,
+            min_height: 80.0,
+            max_width: None,
+            max_height: None,
+            step_x: None,
+            step_y: None,
+            aspect_ratio: None,
+        }
+    }
+}
+
+impl SizeConstraints {
+    /// Clamp and optionally snap `(w, h)` to honor these constraints.
+    #[must_use]
+    pub fn clamp_size(self, width: f32, height: f32) -> (f32, f32) {
+        let mut w = width.max(self.min_width);
+        let mut h = height.max(self.min_height);
+        if let Some(mw) = self.max_width {
+            w = w.min(mw.max(self.min_width));
+        }
+        if let Some(mh) = self.max_height {
+            h = h.min(mh.max(self.min_height));
+        }
+        if let Some(sx) = self.step_x.filter(|&s| s > 0.0) {
+            let snapped = (w / sx).floor() * sx;
+            w = snapped.max(self.min_width);
+        }
+        if let Some(sy) = self.step_y.filter(|&s| s > 0.0) {
+            let snapped = (h / sy).floor() * sy;
+            h = snapped.max(self.min_height);
+        }
+        (w, h)
+    }
+}
+
+/// Logical state flags sent on every `Configure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowStateFlags {
+    pub focused: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub floating: bool,
+    pub urgent: bool,
+    pub resizing: bool,
+}
+
+/// Wayland-style configure transaction emitted by the WM to a surface provider.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowConfigure {
+    pub serial: ConfigureSerial,
+    pub width: f32,
+    pub height: f32,
+    pub depth: f32,
+    pub flags: WindowStateFlags,
+}
+
+/// One managed window slab in the 3D window manager.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Window {
+    pub id: WindowId,
+    pub surface: SurfaceId,
+    pub title: String,
+    pub app_id: String,
+    pub constraints: SizeConstraints,
+    pub pose: Transform3D,
+    pub bounds: Bounds3D,
+    pub clip: Option<ClipBox>,
+    pub flags: WindowStateFlags,
+    pub pending_configure: Option<WindowConfigure>,
+    pub acked_serial: ConfigureSerial,
+    pub committed_size: (f32, f32),
+    pub floating_rect: Option<Rect2D>,
+    pub opacity: f32,
+    pub takes_key_focus: bool,
+}
+
+impl Window {
+    #[must_use]
+    pub fn new(
+        id: WindowId,
+        surface: SurfaceId,
+        title: impl Into<String>,
+        app_id: impl Into<String>,
+        constraints: SizeConstraints,
+        initial_depth: f32,
+        takes_key_focus: bool,
+    ) -> Self {
+        Self {
+            id,
+            surface,
+            title: title.into(),
+            app_id: app_id.into(),
+            constraints,
+            pose: Transform3D::IDENTITY,
+            bounds: Bounds3D::volume(640.0, 480.0, initial_depth.max(0.0)),
+            clip: None,
+            flags: WindowStateFlags::default(),
+            pending_configure: None,
+            acked_serial: ConfigureSerial(0),
+            committed_size: (640.0, 480.0),
+            floating_rect: None,
+            opacity: 1.0,
+            takes_key_focus,
+        }
+    }
+}

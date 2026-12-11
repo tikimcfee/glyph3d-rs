@@ -1,0 +1,15 @@
+[package]
+name = "glyph-port"
+version = "0.1.0"
+edition = "2021"
+description = "Versioned SurfacePort and ControlPort protocol contracts decoupling surface providers from the 3D window manager and compositor."
+
+[dependencies]
+glyph-wm = { path = "../glyph-wm" }
+term-cells = { path = "../term-cells" }
+glam = { version = "0.33", features = ["debug-glam-assert"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
