@@ -336,6 +336,9 @@ else
 fi
 
 # ── 4. Title-bar drag moves and snaps ────────────────────────────────────────
+# On the free canvas: with the rows on (the default), a dragged terminal goes to
+# a slot or, off every row, floats, and the rows put it back on its slot.
+ctl wall.config strips false >/dev/null
 W="$(wait_settled)"
 read -r TB_X TB_Y WX0 WY0 < <(python3 -c '
 import sys
@@ -376,6 +379,8 @@ if [[ "${MOVE_CHECK%% *}" == "1" ]]; then
 else
     record_fail "title-bar drag & snap" "${MOVE_CHECK#* }"
 fi
+ctl wall.config strips true >/dev/null
+wait_settled >/dev/null
 
 # ── 5. Border & corner drag resizes in whole cells + termd re-wraps ──────────
 ctl wall.fit >/dev/null
@@ -641,7 +646,7 @@ else
     record_fail "double-click title bar" "${DBL_CHECK#* }"
 fi
 
-# ── 12. chord+d and chord+shift+d split ──────────────────────────────────────
+# ── 12. chord+d (below, in the column) and chord+shift+d (a column right) ────
 ctl terminal.focus t1 >/dev/null
 W_S0="$(wait_settled)"
 N_S0="$(grep -c '^terminal ' <<<"$W_S0")"
@@ -662,11 +667,34 @@ for _ in $(seq 1 60); do
 done
 W_S2="$(wait_settled)"
 N_S2="$(grep -c '^terminal ' <<<"$W_S2")"
-SPLIT_GROUP="$(grep '^group ' <<<"$W_S2" | grep 'layout=split' || true)"
-if [[ "$N_S1" -eq $((N_S0 + 1)) && "$N_S2" -eq $((N_S0 + 2)) && -n "$SPLIT_GROUP" ]]; then
-    record_pass "${CHORD}+d / ${CHORD}+shift+d split" "terminals ${N_S0}->${N_S1}->${N_S2} in split group"
+# chord+d: a new terminal below t1 in its column (a stack); chord+shift+d: a
+# new column of its own to the right (a lone terminal, in no group).
+SPLIT_CHECK="$(python3 -c '
+import sys
+before = set(sys.argv[1].split())
+blocks, cur = {}, None
+for line in sys.stdin.read().splitlines():
+    if line.startswith("  "):
+        blocks.setdefault(cur, []).append(line.split()[0])
+    else:
+        cur = line.split()[0] if line != "ungrouped" else "ungrouped"
+        blocks.setdefault(cur, [])
+        if cur != "ungrouped":
+            blocks[cur + ":desc"] = [line]
+col = next((g for g, m in blocks.items() if ":" not in g and g != "ungrouped" and "t1" in m), None)
+desc = blocks.get(f"{col}:desc", [""])[0] if col else ""
+new = [t for m in (v for k, v in blocks.items() if ":" not in k) for t in m if t not in before]
+loose = blocks.get("ungrouped", [])
+stacked = [t for t in new if col and t in blocks[col]]
+right = [t for t in new if t in loose]
+ok = bool(col) and " stack," in desc and len(stacked) == 1 and len(right) == 1
+layout = desc.split(None, 2)[-1] if desc else "-"
+print(f"{int(ok)} column={col}({layout}) below={stacked} right={right}")
+' "$(awk '/^terminal / {print $2}' <<<"$W_S0" | tr '\n' ' ')" <<<"$(ctl wall.list)")"
+if [[ "$N_S1" -eq $((N_S0 + 1)) && "$N_S2" -eq $((N_S0 + 2)) && "${SPLIT_CHECK%% *}" == "1" ]]; then
+    record_pass "${CHORD}+d / ${CHORD}+shift+d split" "terminals ${N_S0}->${N_S1}->${N_S2}; ${SPLIT_CHECK#* }"
 else
-    record_fail "${CHORD}+d / ${CHORD}+shift+d split" "terminals ${N_S0}->${N_S1}->${N_S2} split_group='${SPLIT_GROUP}'"
+    record_fail "${CHORD}+d / ${CHORD}+shift+d split" "terminals ${N_S0}->${N_S1}->${N_S2}; ${SPLIT_CHECK#* }"
 fi
 
 # ── 13. Right-click + 14. Escape ─────────────────────────────────────────────
@@ -928,9 +956,10 @@ FS_ON="$(ctl app.where | awk '/^fullscreen / {print $2}')"
 ctl app.key "${CHORD}+Enter" >/dev/null
 FS_OFF="$(ctl app.where | awk '/^fullscreen / {print $2}')"
 
-# Cycle focus (`chord+]`), step focus history back (`ctrl+comma`), open menu by key (`shift+F10`) & close (`Escape`).
+# Cycle focus to the next unit (`ctrl+shift+]`; `chord+]` joins the next column now),
+# step focus history back (`ctrl+comma`), open menu by key (`shift+F10`) & close (`Escape`).
 FOC_0="$(ctl app.where | awk '/^focused / {print $2}')"
-ctl app.key "${CHORD}+BracketRight" >/dev/null
+ctl app.key "ctrl+shift+BracketRight" >/dev/null
 FOC_1="$(ctl app.where | awk '/^focused / {print $2}')"
 ctl app.key "ctrl+comma" >/dev/null
 FOC_BACK="$(ctl app.where | awk '/^focused / {print $2}')"
@@ -1281,8 +1310,11 @@ for line in LINES:
         pad = INSET * zoom
         cw = (r - l - 2.0 * pad) / max(1, cols)
         ch = (b - t - 2.0 * pad) / max(1, rows)
-        # Slice cols 5..8 ("1111" / "2222") across rows 0..1.
-        print(f"{l + pad + 5.25 * cw:.2f} {t + pad + 0.45 * ch:.2f} {l + pad + 8.75 * cw:.2f} {t + pad + 1.55 * ch:.2f} {wx:.4f} {wy:.4f}")
+        # Slice cols 5..8 ("1111" / "2222") across rows 0..1, pressed on row 1 and
+        # dragged up: a press on row 0 col 5 is where check 23 double-clicked, and
+        # when t1 has not moved since (the rows keep it in view, so the reveal
+        # above moves nothing) it would count as the third click of that double-click.
+        print(f"{l + pad + 5.25 * cw:.2f} {t + pad + 1.55 * ch:.2f} {l + pad + 8.75 * cw:.2f} {t + pad + 0.45 * ch:.2f} {wx:.4f} {wy:.4f}")
 ' <<<"$W_BLK0")
 
 ctl app.primary clear >/dev/null
@@ -1291,8 +1323,15 @@ W_BLK1="$(ctl app.where)"
 BLK_SEL_TAG="$(awk '$1=="terminal" && $2=="t1" {for(i=3;i<=NF;i++) if($i~/^text_sel=/) print substr($i,10)}' <<<"$W_BLK1")"
 BLK_TEXT="$(ctl app.primary)"
 
-# Plain Alt/Option-drag on t1 body moves t1 rather than selecting text.
-read -r AM_X0 AM_Y0 < <(term_center t1 "$W_BLK0")
+# Plain Alt/Option-drag on t1 body moves t1 rather than selecting text: on the
+# free canvas (with the rows on, the rows put a moved terminal back on its
+# slot), and t1 alone (chord+d put it in a column, where a drag rearranges the
+# column and its header moves it).
+ctl wall.config strips false >/dev/null
+ctl wall.group.remove t1 >/dev/null 2>&1 || true
+W_AM0="$(wait_settled)"
+read -r AM_X0 AM_Y0 < <(term_center t1 "$W_AM0")
+read -r T1_WX0 T1_WY0 < <(awk '$1=="terminal" && $2=="t1" {for(i=3;i<=NF;i++) if($i~/^world=/) {split(substr($i,7),w,","); print w[1], w[2]}}' <<<"$W_AM0")
 AM_X1="$(python3 -c "print(f'{$AM_X0 + 88.0:.2f}')")"
 AM_Y1="$(python3 -c "print(f'{$AM_Y0 + 56.0:.2f}')")"
 ctl app.drag "$AM_X0" "$AM_Y0" "$AM_X1" "$AM_Y1" 12 left alt >/dev/null
@@ -1307,6 +1346,8 @@ for line in sys.stdin:
                 wx1, wy1, _, _ = map(float, tok[6:].split(","))
                 print(int(abs(wx1 - wx0) > 0.5 and abs(wy1 - wy0) > 0.5))
 ' "$T1_WX0" "$T1_WY0" <<<"$W_ALT1")"
+ctl wall.config strips true >/dev/null
+wait_settled >/dev/null
 
 # Enable DECSET ?1002h button-event mouse tracking in t1 and verify Shift+drag still selects text.
 ctl wall.reveal t1 >/dev/null

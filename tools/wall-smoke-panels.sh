@@ -748,7 +748,11 @@ for _ in $(seq 1 40); do
 done
 W_CM_SPLIT="$(wait_settled)"
 
-# Right-click empty canvas at bottom-left corner (clear of fitted panes).
+# Right-click empty canvas at bottom-left corner (clear of fitted panes). The
+# split frames its new column, which can leave the selection (t1 and t2, from
+# the ungroup above) off screen, its bar then held in this corner: clear it.
+ctl wall.select none >/dev/null
+wait_settled >/dev/null
 ctl app.click 18 960 right >/dev/null
 W_CM_CANVAS="$(ctl app.where)"
 CANVAS_MENU_OK=0
