@@ -345,7 +345,12 @@ impl WmState {
         }
 
         if let Some(focused) = self.seat.keyboard_focus {
-            if !self.windows.contains_key(&focused) {
+            let still_on_active_ws = self.windows.contains_key(&focused)
+                && self
+                    .window_workspace
+                    .get(&focused)
+                    .is_some_and(|&ws| self.is_active_workspace(ws));
+            if !still_on_active_ws {
                 let next_focus = target_out
                     .and_then(|o| self.outputs.get(&o))
                     .and_then(|o| self.workspaces.get(&o.active_workspace))
@@ -1455,7 +1460,17 @@ impl WmState {
                 let Some(win) = self.windows.get(&id).filter(|w| w.visible) else {
                     continue;
                 };
-                let Some((distance, local_pos)) = ray.intersect_slab_front(win.pose, win.bounds)
+                // Intersect against the slot-clipped extents so hit-testing agrees with `win.clip`.
+                let hit_bounds = if win.local_rect.width > 0.0 && win.local_rect.height > 0.0 {
+                    Bounds3D::volume(
+                        win.bounds.width.min(win.local_rect.width),
+                        win.bounds.height.min(win.local_rect.height),
+                        win.bounds.depth,
+                    )
+                } else {
+                    win.bounds
+                };
+                let Some((distance, local_pos)) = ray.intersect_slab_front(win.pose, hit_bounds)
                 else {
                     continue;
                 };

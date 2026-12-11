@@ -778,13 +778,15 @@ fn remove_output_migrates_workspaces_drops_layers_and_cleans_up_last_output() {
     );
     s.drain_effects();
 
-    // Closing o2 migrates w2 (with b) onto o1 and drops o2's layers.
+    // Closing o2 migrates w2 (with b) onto o1, drops o2's layers, and keeps keyboard focus
+    // on an active visible window (a on o1's active workspace, not migrated hidden b).
     s.dispatch(WmAction::RemoveOutput(o2));
     assert!(!s.outputs.contains_key(&o2));
     assert!(s.layers.values().all(|l| l.output != o2));
     assert_eq!(s.workspaces[&w2].output, o1);
     assert!(s.windows.contains_key(&a));
     assert!(s.windows.contains_key(&b));
+    assert_eq!(s.focused_window(), Some(a));
 
     // Closing the final output closes all remaining windows and emits CloseSurface.
     s.drain_effects();

@@ -197,6 +197,19 @@ The full map, with each crate's history and contracts, is
     Built under native's `windowed`, with `wall-ui` and egui only under
     `egui-ui`. No engine and no launch config: `main.rs` hands it the agent
     options' builder (`WallOptions::agent_options`).
+  - `glyph-wm`: pure-data 3D-by-default window manager (`WmState`, `StripLayout`,
+    outputs, workspaces, 3D slabs + `ClipBox`, layer surfaces, ray-hit). `glam`
+    and serde only: no GPU, window, egui, sockets, terminals or agents.
+  - `glyph-port`: versioned `SurfacePort` and JSON-lines `ControlPort` protocol
+    contracts (`glyph-wm`, `term-cells`, `glam`, serde only). No GPU/window/egui.
+  - `glyph-ui`: native zero-`egui` GPU UI toolkit (box/flex layout, deep-merge
+    theme tokens, SDF/Slug draw IR, chrome builders). No GPU, winit or egui.
+  - `glyph-compose`: multi-output 3D `wgpu` compositor (ortho/perspective camera,
+    oriented `ClipBox`, Slug cells, `expect_px` quads, depth-isolated HUD pass;
+    `wgpu` behind its `wgpu` feature). No winit, egui, termd or agents.
+  - `glyph-host`: thin cross-platform `winit` + `wgpu` display host (`--stage`,
+    `ScreenSet`, live `g3d-termd` terminal and `glyph-engine` 3D Repo providers,
+    Unix-socket `ControlServer`). Under `windowed`; zero egui.
 - `tools/`: check scripts, generators and the wall scripts (`wall-smoke*.sh`,
   `wall-relax.sh`, `wall-mode.sh`, `wall-perf.sh`, `wall-latency.sh`,
   `vt-diff.sh`, `wall-bundle.sh`, `wall-install.sh`, which is how a person gets
