@@ -2835,10 +2835,18 @@ impl WallCore {
 
     // ── units and strips (`wall.strip.*`, [`crate::strips`], 2026-12-11) ─────────
 
-    /// Every shown terminal column `gid` holds, top to bottom (a tabs
-    /// column's shown tab).
+    /// Every terminal column `gid` holds that is not hidden, in member order,
+    /// a `tabs` column's tabs it isn't showing included: the column's
+    /// membership (its slot's heirs, its row, its waiting agents), not what
+    /// it draws ([`Self::group_pane_order`]).
     fn unit_members(&self, gid: &str) -> Vec<String> {
-        self.group_pane_order(gid)
+        self.groups.group(gid).map_or_else(Vec::new, |g| {
+            g.members
+                .iter()
+                .filter(|m| self.model.is_unhidden(m))
+                .cloned()
+                .collect()
+        })
     }
 
     /// The unit terminal `id` is in: its column, or itself.
@@ -3199,7 +3207,7 @@ impl WallCore {
         let focused = self.model.focused_id().map(str::to_owned);
         let target = focused
             .filter(|f| self.unit_of(f) == id)
-            .or_else(|| self.unit_members(id).into_iter().next());
+            .or_else(|| self.group_pane_order(id).into_iter().next());
         if let Some(t) = &target {
             self.focus(Some(t), false);
         }
@@ -3482,8 +3490,8 @@ impl WallCore {
         }
     }
 
-    /// The terminal to focus in `unit`: the one focused there last, else its last
-    /// (`last`) or first.
+    /// The terminal to focus in `unit`: the one focused there last, else the
+    /// tab a `tabs` column shows, else its last (`last`) or first.
     fn unit_target(&self, unit: &WallUnit, last: bool) -> Option<String> {
         self.model
             .focus_history()
@@ -3491,6 +3499,11 @@ impl WallCore {
             .rev()
             .find(|h| unit.members.contains(h))
             .cloned()
+            .or_else(|| {
+                self.groups
+                    .shown_tab(&self.read_groups_view(), &unit.id)
+                    .filter(|_| unit.group)
+            })
             .or_else(|| {
                 if last {
                     unit.members.last().cloned()

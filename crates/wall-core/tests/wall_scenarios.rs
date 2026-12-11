@@ -13007,3 +13007,102 @@ fn fullscreen_and_maximize_keep_clear_of_the_ui_on_the_real_wall() {
         assert!(left_px(&h, id) >= 400.0 - 1.0, "{id} beside the panel");
     }
 }
+
+/// A tabs column's tabs it isn't showing are still its members: dissolving
+/// it hands its slot to every member in order (rvf-7).
+#[test]
+fn a_dissolved_tabs_column_hands_its_slot_to_every_tab_in_order() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4] = [&ids[0], &ids[1], &ids[2], &ids[3]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t1} {t2} {t3}"));
+    let gid = h.wall.groups().group_of(t1).unwrap();
+    h.run_ok(&format!("wall.column.tabs on {gid}"));
+    h.run_ok(&format!("wall.focus {t4}"));
+    h.settle();
+    assert_eq!(rows_of(&h), [ids_of(&[&gid, t4])]);
+    h.run_ok(&format!("wall.ungroup {gid}"));
+    h.settle();
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3, t4])]);
+}
+
+/// The width presets' reply counts a tabs column's members, not its shown tab.
+#[test]
+fn column_width_counts_every_tab() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    h.run_ok(&format!("wall.group {} {} {}", ids[0], ids[1], ids[2]));
+    let gid = h.wall.groups().group_of(&ids[0]).unwrap();
+    h.run_ok(&format!("wall.column.tabs on {gid}"));
+    h.run_ok(&format!("wall.focus {}", ids[0]));
+    let reply = h.wall.run("wall.column.width next").text;
+    assert!(reply.contains("3 member"), "{reply}");
+}
+
+/// An agent waiting on a tab its column isn't showing: the column wears
+/// attention on the rows, ⌘J goes to it and shows its tab (rvg-4); and the
+/// column's row is its first member's, whichever tab shows (rvg-7).
+#[test]
+fn a_waiting_agent_on_a_hidden_tab_wears_attention_and_the_column_keeps_its_row() {
+    let mut h = strips_on();
+    let agent = |name: &str, host: &str, status: &str| wall_core::bus::AgentRecord {
+        name: name.to_owned(),
+        host: Some(host.to_owned()),
+        live: true,
+        host_reachable: true,
+        status: Some(status.to_owned()),
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(
+        Some(wall_core::bus::AgentsSnapshot {
+            host: Some("local".to_owned()),
+            agents: vec![
+                agent("alpha", "local", "processing"),
+                agent("beta", "local", "waiting"),
+                agent("delta", "remote", "processing"),
+            ],
+            ..Default::default()
+        }),
+        "",
+    );
+    let (alpha, beta, delta) = ("gx-alpha", "gx-beta", "remote/agents/agent-delta");
+    for id in [alpha, beta, delta] {
+        h.screens.insert(id.to_owned(), Screen::new(80, 24));
+        h.wall.terminal_appeared(TerminalAppeared::new(id, 80, 24));
+    }
+    let shell = h.spawn();
+    h.run_ok(&format!("wall.group {alpha} {beta} {delta}"));
+    let gid = h.wall.groups().group_of(alpha).unwrap();
+    h.run_ok(&format!("wall.column.tabs on {gid}"));
+    h.run_ok(&format!("wall.focus {shell}"));
+    h.settle();
+    let row_of = |h: &Harness, id: &str| {
+        h.wall
+            .strips_view()
+            .rows
+            .iter()
+            .find(|r| r.units.iter().any(|u| u.id == id))
+            .map(|r| r.id.clone())
+    };
+    let unit = h
+        .wall
+        .strips_view()
+        .units()
+        .find(|u| u.id == gid)
+        .cloned()
+        .expect("the column on a row");
+    assert!(unit.attention, "beta waits on a hidden tab");
+    let home = row_of(&h, &gid);
+    h.run_ok("wall.attention next");
+    assert_eq!(h.wall.focused_id(), Some(beta));
+    assert!(
+        h.frame().terminals.iter().any(|t| t.id == beta),
+        "its tab shows"
+    );
+
+    // Showing the remote member's tab, a fresh arrange keeps the column on its row.
+    h.run_ok(&format!("wall.focus {delta}"));
+    h.run_ok("wall.arrange");
+    h.settle();
+    assert_eq!(row_of(&h, &gid), home);
+}
