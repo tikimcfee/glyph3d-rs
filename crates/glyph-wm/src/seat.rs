@@ -35,6 +35,18 @@ pub struct PointerHit {
     pub distance: f32,
 }
 
+impl PointerHit {
+    /// A miss.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            target: HitTarget::Empty,
+            local_pos: Vec2::ZERO,
+            distance: f32::INFINITY,
+        }
+    }
+}
+
 /// Active input seat tracking keyboard focus, pointer hover, and button capture.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seat {

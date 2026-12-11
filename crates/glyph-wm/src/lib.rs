@@ -29,7 +29,11 @@ pub use layout::{
 pub use output::Output;
 pub use seat::{ChromePart, HitTarget, PointerHit, Seat, FAR_POINTER};
 pub use state::{WindowSpec, WmState};
-pub use store::{OutputSnapshot, WindowSnapshot, WmSnapshot, WorkspaceSnapshot, STORE_VERSION};
-pub use strip::StripLayout;
+pub use store::{
+    OutputSnapshot, StoreError, WindowSnapshot, WmSnapshot, WorkspaceSnapshot, STORE_VERSION,
+};
+pub use strip::{
+    Column, ColumnWidth, Display, InsertPosition, Pane, PaneHeight, PlacedPane, StripLayout,
+};
 pub use surface::{SizeConstraints, Window, WindowConfigure, WindowStateFlags};
 pub use workspace::Workspace;

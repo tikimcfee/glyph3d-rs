@@ -1,21 +1,47 @@
 //! Top-level [`WmState`] coordinating outputs, workspaces, windows, layer surfaces, seat focus,
 //! layout passes, and the typed [`WmEffect`] outbox.
+//!
+//! World placement: an output's top-left sits at world `(position.x, -position.y)`; its
+//! workspaces stack downward as rows `workspace_y_spacing` apart (and `workspace_z_spacing`
+//! back). A workspace's strip starts at the working area's top-left and scrolls left by its
+//! `view_offset`. Floating windows sit [`FLOATING_Z_LIFT`] in front of the strip, a presented
+//! fullscreen window [`FULLSCREEN_Z_LIFT`] in front of it, at output-local rects that do not
+//! scroll.
 
 use std::collections::BTreeMap;
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use crate::actions::{CameraProjection, WmAction, WmEffect};
 use crate::geom::{Bounds3D, ClipBox, Ray3D, Rect2D, Transform3D};
 use crate::ids::{ConfigureSerial, LayerSurfaceId, OutputId, SurfaceId, WindowId, WorkspaceId};
-use crate::layer::{arrange_layers, LayerSurface, PlacedLayer};
-use crate::layout::{Centering, LayoutInput, PlacedWindow};
+use crate::layer::{
+    arrange_layers, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerZ, PlacedLayer,
+};
+use crate::layout::{Centering, Direction, FocusResult, LayoutInput, PlacedWindow};
 use crate::output::Output;
 use crate::seat::{HitTarget, PointerHit, Seat};
-use crate::store::{OutputSnapshot, WindowSnapshot, WmSnapshot, WorkspaceSnapshot, STORE_VERSION};
+use crate::store::{
+    OutputSnapshot, StoreError, WindowSnapshot, WmSnapshot, WorkspaceSnapshot, STORE_VERSION,
+};
 use crate::strip::StripLayout;
 use crate::surface::{SizeConstraints, Window, WindowConfigure};
 use crate::workspace::Workspace;
+
+/// How far in front of its strip a presented fullscreen window sits (world units).
+pub const FULLSCREEN_Z_LIFT: f32 = 4.0;
+/// How far in front of its strip the floating layer starts (world units).
+pub const FLOATING_Z_LIFT: f32 = 8.0;
+/// Spacing between stacked floating windows (front-most last).
+pub const FLOATING_Z_STEP: f32 = 1.0;
+/// Exponential easing rate (per second) of a workspace's view offset toward its target.
+pub const VIEW_EASE_RATE: f32 = 14.0;
+/// Within this distance (logical units) the view offset snaps to its target.
+pub const VIEW_SNAP: f32 = 0.5;
+/// How far `MoveDir` nudges a floating window (logical units).
+pub const FLOAT_NUDGE: f32 = 32.0;
+/// A floating window's default size, as a share of the working area at most.
+const FLOAT_MAX_SHARE: f32 = 0.8;
 
 /// Specification for opening a new managed window in [`WmState::open_window`].
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +87,8 @@ pub struct WmState {
     pub surface_window: BTreeMap<SurfaceId, WindowId>,
     pub layers: BTreeMap<LayerSurfaceId, LayerSurface>,
     pub seat: Seat,
+    /// The working area last announced per output (`WorkingAreaChanged` fires on a change).
+    working_areas: BTreeMap<OutputId, Rect2D>,
     effects: Vec<WmEffect>,
 }
 
@@ -68,6 +96,15 @@ impl Default for WmState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Which pass of [`WmState::hit_test_ray`] a window belongs to: floating first, then a
+/// presented fullscreen window, then the tiled strip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitTier {
+    Floating,
+    Fullscreen,
+    Tiled,
 }
 
 impl WmState {
@@ -89,6 +126,7 @@ impl WmState {
             surface_window: BTreeMap::new(),
             layers: BTreeMap::new(),
             seat: Seat::default(),
+            working_areas: BTreeMap::new(),
             effects: Vec::new(),
         }
     }
@@ -104,6 +142,87 @@ impl WmState {
         self.next_serial = self.next_serial.next();
         s
     }
+
+    // --- lookups ---
+
+    /// The output the seat acts on.
+    #[must_use]
+    pub fn active_output(&self) -> Option<OutputId> {
+        self.seat.active_output
+    }
+
+    /// The active workspace of the active output.
+    #[must_use]
+    pub fn active_workspace(&self) -> Option<WorkspaceId> {
+        self.seat
+            .active_output
+            .and_then(|o| self.outputs.get(&o))
+            .map(|o| o.active_workspace)
+    }
+
+    /// The workspace holding the keyboard focus, else the active one.
+    fn focus_workspace(&self) -> Option<WorkspaceId> {
+        self.seat
+            .keyboard_focus
+            .and_then(|w| self.window_workspace.get(&w).copied())
+            .or_else(|| self.active_workspace())
+    }
+
+    fn is_active_workspace(&self, ws: WorkspaceId) -> bool {
+        self.workspaces
+            .get(&ws)
+            .and_then(|w| self.outputs.get(&w.output))
+            .is_some_and(|o| o.active_workspace == ws)
+    }
+
+    fn is_floating(&self, id: WindowId) -> bool {
+        self.window_workspace
+            .get(&id)
+            .and_then(|ws| self.workspaces.get(ws))
+            .is_some_and(|ws| ws.floating.contains(&id))
+    }
+
+    /// The working area of `output`: the output less visible layer surfaces' exclusive zones.
+    #[must_use]
+    pub fn working_area(&self, output: OutputId) -> Rect2D {
+        self.layers_for_output(output).0
+    }
+
+    /// The layout input for workspaces on `output`.
+    #[must_use]
+    pub fn layout_input(&self, output: OutputId) -> LayoutInput {
+        LayoutInput {
+            working_area: self.working_area(output),
+            gap: self.gap,
+            pad: self.pad,
+            centering: self.centering,
+        }
+    }
+
+    /// The window the seat's keyboard focus is on.
+    #[must_use]
+    pub fn focused_window(&self) -> Option<WindowId> {
+        self.seat.keyboard_focus
+    }
+
+    /// Strip coordinates under screen pixel `screen_px` of `output`'s active workspace (the
+    /// space `DropWindow` and `drag_hint` take), assuming the ortho camera frames the output.
+    #[must_use]
+    pub fn screen_to_strip(
+        &self,
+        output: OutputId,
+        screen_px: Vec2,
+    ) -> Option<(WorkspaceId, Vec2)> {
+        let out = self.outputs.get(&output)?;
+        let ws = self.workspaces.get(&out.active_workspace)?;
+        let wa = self.working_area(output);
+        Some((
+            ws.id,
+            Vec2::new(screen_px.x - wa.x + ws.view_offset, screen_px.y - wa.y),
+        ))
+    }
+
+    // --- outputs, workspaces ---
 
     /// Add a display output with one initial scrolling-strip workspace.
     pub fn add_output(
@@ -121,18 +240,126 @@ impl WmState {
         if self.seat.active_output.is_none() {
             self.seat.active_output = Some(out_id);
         }
-        self.effects.push(WmEffect::Damage { output: out_id });
+        self.relayout_all();
         (out_id, ws_id)
     }
 
-    /// Register a new window bound to `spec.surface` on `spec.workspace` (or the active workspace).
+    fn new_workspace(&mut self, output: OutputId, name: String, named: bool) -> WorkspaceId {
+        let id = WorkspaceId(self.alloc_id());
+        let mut ws = Workspace::new(id, name, output, Vec3::ZERO, Box::new(StripLayout::new()));
+        ws.named = named;
+        self.workspaces.insert(id, ws);
+        id
+    }
+
+    /// A new workspace on `output`, named `name` (empty: unnamed), placed before the trailing
+    /// empty workspace. It is not switched to.
+    pub fn create_workspace(&mut self, output: OutputId, name: &str) -> Option<WorkspaceId> {
+        let list = self.outputs.get(&output)?.workspaces.clone();
+        let label = if name.is_empty() {
+            (list.len() + 1).to_string()
+        } else {
+            name.to_owned()
+        };
+        let id = self.new_workspace(output, label, !name.is_empty());
+        let at = match list.last() {
+            Some(last)
+                if self
+                    .workspaces
+                    .get(last)
+                    .is_some_and(|w| w.is_empty() && !w.named) =>
+            {
+                list.len() - 1
+            }
+            _ => list.len(),
+        };
+        if let Some(out) = self.outputs.get_mut(&output) {
+            out.workspaces.insert(at, id);
+        }
+        Some(id)
+    }
+
+    /// Keep `output`'s workspaces dynamic: unnamed, empty, inactive workspaces that are not last
+    /// go, and an empty unnamed workspace is kept at the end.
+    fn normalize_workspaces(&mut self, output: OutputId) {
+        let Some(out) = self.outputs.get(&output) else {
+            return;
+        };
+        let active = out.active_workspace;
+        let list = out.workspaces.clone();
+        let last = list.len().saturating_sub(1);
+        let mut keep = Vec::with_capacity(list.len() + 1);
+        for (i, id) in list.iter().copied().enumerate() {
+            let Some(ws) = self.workspaces.get(&id) else {
+                continue;
+            };
+            if i == last || id == active || ws.named || !ws.is_empty() {
+                keep.push(id);
+            } else {
+                self.workspaces.remove(&id);
+            }
+        }
+        let needs_trailing = keep
+            .last()
+            .and_then(|id| self.workspaces.get(id))
+            .is_none_or(|ws| ws.named || !ws.is_empty());
+        if needs_trailing {
+            let label = (keep.len() + 1).to_string();
+            keep.push(self.new_workspace(output, label, false));
+        }
+        if let Some(out) = self.outputs.get_mut(&output) {
+            out.workspaces = keep;
+        }
+    }
+
+    /// Make `ws` its output's active workspace and the seat's output, focusing what it last
+    /// focused.
+    pub fn switch_workspace(&mut self, ws: WorkspaceId) -> bool {
+        let Some(output) = self.workspaces.get(&ws).map(|w| w.output) else {
+            return false;
+        };
+        let Some(out) = self.outputs.get_mut(&output) else {
+            return false;
+        };
+        let changed = out.active_workspace != ws;
+        out.active_workspace = ws;
+        self.seat.active_output = Some(output);
+        let focus = self.workspaces.get(&ws).and_then(|w| {
+            w.layout
+                .active_window()
+                .or_else(|| w.floating.last().copied())
+        });
+        self.set_focus(focus);
+        if changed {
+            self.effects.push(WmEffect::WorkspaceChanged {
+                output,
+                workspace: ws,
+            });
+        }
+        self.normalize_workspaces(output);
+        self.relayout_all();
+        true
+    }
+
+    /// The workspace `delta` rows from `ws` on its output.
+    fn neighbour_workspace(&self, ws: WorkspaceId, up: bool) -> Option<WorkspaceId> {
+        let out = self.outputs.get(&self.workspaces.get(&ws)?.output)?;
+        let i = out.workspaces.iter().position(|&w| w == ws)?;
+        if up {
+            i.checked_sub(1)
+                .and_then(|j| out.workspaces.get(j))
+                .copied()
+        } else {
+            out.workspaces.get(i + 1).copied()
+        }
+    }
+
+    // --- windows ---
+
+    /// Register a new window bound to `spec.surface` on `spec.workspace` (or the active
+    /// workspace). It takes the keyboard focus when it asks to and its workspace is active.
     pub fn open_window(&mut self, spec: WindowSpec) -> Option<WindowId> {
-        let ws_id = spec.workspace.or_else(|| {
-            self.seat
-                .active_output
-                .and_then(|o| self.outputs.get(&o))
-                .map(|o| o.active_workspace)
-        })?;
+        let ws_id = spec.workspace.or_else(|| self.active_workspace())?;
         if !self.workspaces.contains_key(&ws_id) {
             return None;
         }
@@ -146,25 +373,17 @@ impl WmState {
             spec.initial_depth,
             spec.takes_key_focus,
         );
-        let near = self
-            .workspaces
-            .get(&ws_id)
-            .and_then(|ws| ws.layout.active_window());
         self.windows.insert(win_id, win);
         self.window_workspace.insert(win_id, ws_id);
         self.surface_window.insert(spec.surface, win_id);
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            let near = ws.layout.active_window();
             ws.layout.insert_window(win_id, near, spec.takes_key_focus);
         }
-        if spec.takes_key_focus {
-            let prev = self.seat.keyboard_focus;
-            self.seat.set_keyboard_focus(Some(win_id));
-            self.effects.push(WmEffect::FocusChanged {
-                previous: prev,
-                current: Some(win_id),
-            });
+        if spec.takes_key_focus && self.is_active_workspace(ws_id) {
+            self.set_focus(Some(win_id));
         }
-        self.relayout_all();
+        self.after_change(ws_id, true);
         Some(win_id)
     }
 
@@ -198,32 +417,497 @@ impl WmState {
         true
     }
 
+    /// Update a window's title, app id or urgency (each `None` keeps it). Whether it exists.
+    pub fn update_window_meta(
+        &mut self,
+        id: WindowId,
+        title: Option<String>,
+        app_id: Option<String>,
+        urgent: Option<bool>,
+    ) -> bool {
+        let Some(win) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        if let Some(t) = title {
+            win.title = t;
+        }
+        if let Some(a) = app_id {
+            win.app_id = a;
+        }
+        let urgency_changed = urgent.is_some_and(|u| u != win.flags.urgent);
+        if let Some(u) = urgent {
+            win.flags.urgent = u;
+        }
+        if urgency_changed {
+            self.relayout_all();
+        } else if let Some(output) = self
+            .window_workspace
+            .get(&id)
+            .and_then(|ws| self.workspaces.get(ws))
+            .map(|ws| ws.output)
+        {
+            self.effects.push(WmEffect::Damage { output });
+        }
+        true
+    }
+
+    /// Close window `id`: emit `CloseSurface`, take it out of its layout, floating layer and
+    /// fullscreen slot, and, when it had the keyboard focus, give the focus to what its layout
+    /// activates next. Whether it existed.
+    pub fn close_window(&mut self, id: WindowId) -> bool {
+        let Some(win) = self.windows.remove(&id) else {
+            return false;
+        };
+        self.surface_window.remove(&win.surface);
+        self.effects.push(WmEffect::CloseSurface {
+            window: id,
+            surface: win.surface,
+        });
+        let ws_id = self.window_workspace.remove(&id);
+        if let Some(ws_id) = ws_id {
+            self.detach_from_workspace(id, ws_id);
+        }
+        self.seat.focus_history.retain(|&w| w != id);
+        for slot in [&mut self.seat.pointer_hover, &mut self.seat.pointer_capture] {
+            if matches!(slot, Some(HitTarget::Window(w) | HitTarget::Chrome(w, _)) if *w == id) {
+                *slot = None;
+            }
+        }
+        if self.seat.keyboard_focus == Some(id) {
+            let next = ws_id
+                .filter(|ws| self.is_active_workspace(*ws))
+                .and_then(|ws| self.workspaces.get(&ws))
+                .and_then(|ws| {
+                    ws.layout
+                        .active_window()
+                        .or_else(|| ws.floating.last().copied())
+                });
+            self.set_focus(next);
+        }
+        match ws_id {
+            Some(ws) => self.after_change(ws, true),
+            None => self.relayout_all(),
+        }
+        true
+    }
+
+    /// Take `id` out of workspace `ws_id`'s layout, floating layer and fullscreen slot.
+    fn detach_from_workspace(&mut self, id: WindowId, ws_id: WorkspaceId) {
+        if self
+            .workspaces
+            .get(&ws_id)
+            .is_some_and(|ws| ws.fullscreen_window == Some(id))
+        {
+            self.exit_fullscreen(ws_id);
+        }
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            ws.layout.remove_window(id);
+            ws.floating.retain(|&w| w != id);
+        }
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.flags.floating = false;
+        }
+    }
+
+    /// Move window `id` into workspace `to`'s strip (beside its active window, and active there).
+    fn move_window_to_workspace(&mut self, id: WindowId, to: WorkspaceId) -> bool {
+        let Some(from) = self.window_workspace.get(&id).copied() else {
+            return false;
+        };
+        if from == to || !self.workspaces.contains_key(&to) {
+            return false;
+        }
+        self.detach_from_workspace(id, from);
+        if let Some(ws) = self.workspaces.get_mut(&to) {
+            let near = ws.layout.active_window();
+            ws.layout.insert_window(id, near, true);
+        }
+        self.window_workspace.insert(id, to);
+        self.update_view_target(from);
+        true
+    }
+
+    // --- focus ---
+
+    /// Point the seat's keyboard focus at `focus`, announcing a change.
+    fn set_focus(&mut self, focus: Option<WindowId>) {
+        let previous = self.seat.keyboard_focus;
+        if previous == focus {
+            return;
+        }
+        if focus.is_some() {
+            self.seat.set_keyboard_focus(focus);
+        } else {
+            self.seat.keyboard_focus = None;
+        }
+        if let Some(output) = focus
+            .and_then(|w| self.window_workspace.get(&w))
+            .and_then(|ws| self.workspaces.get(ws))
+            .map(|ws| ws.output)
+        {
+            self.seat.active_output = Some(output);
+        }
+        self.effects.push(WmEffect::FocusChanged {
+            previous,
+            current: focus,
+        });
+    }
+
+    /// The seat's focus follows `ws`'s layout's active window.
+    fn focus_layout_active(&mut self, ws: WorkspaceId) {
+        if let Some(active) = self
+            .workspaces
+            .get(&ws)
+            .and_then(|w| w.layout.active_window())
+        {
+            self.set_focus(Some(active));
+        }
+    }
+
+    /// Focus window `id` wherever it is, switching to its workspace.
+    fn focus_window_anywhere(&mut self, id: WindowId) -> bool {
+        let Some(ws_id) = self.window_workspace.get(&id).copied() else {
+            return false;
+        };
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if !ws.floating.contains(&id) {
+                ws.layout.focus_window(id);
+            }
+        }
+        if !self.is_active_workspace(ws_id) {
+            if let Some(output) = self.workspaces.get(&ws_id).map(|w| w.output) {
+                if let Some(out) = self.outputs.get_mut(&output) {
+                    out.active_workspace = ws_id;
+                }
+                self.effects.push(WmEffect::WorkspaceChanged {
+                    output,
+                    workspace: ws_id,
+                });
+            }
+        }
+        self.set_focus(Some(id));
+        self.after_change(ws_id, true);
+        true
+    }
+
+    // --- fullscreen ---
+
+    /// Leave fullscreen on `ws`, restoring the view offset saved on entering it.
+    fn exit_fullscreen(&mut self, ws_id: WorkspaceId) {
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return;
+        };
+        let Some(id) = ws.fullscreen_window.take() else {
+            return;
+        };
+        if let Some(saved) = ws.saved_view_offset.take() {
+            ws.target_view_offset = saved;
+        }
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.flags.fullscreen = false;
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let Some(id) = self.seat.keyboard_focus else {
+            return;
+        };
+        let Some(ws_id) = self.window_workspace.get(&id).copied() else {
+            return;
+        };
+        let Some(ws) = self.workspaces.get(&ws_id) else {
+            return;
+        };
+        if ws.fullscreen_window == Some(id) {
+            self.exit_fullscreen(ws_id);
+            self.after_change(ws_id, false);
+            return;
+        }
+        if ws.fullscreen_window.is_some() {
+            self.exit_fullscreen(ws_id);
+        }
+        if self.is_floating(id) {
+            self.set_floating(id, false);
+        }
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return;
+        };
+        ws.layout.isolate_window(id);
+        ws.layout.focus_window(id);
+        ws.saved_view_offset = Some(ws.target_view_offset);
+        ws.fullscreen_window = Some(id);
+        self.after_change(ws_id, true);
+    }
+
+    // --- floating ---
+
+    /// Move `id` between its workspace's strip and its floating layer.
+    fn set_floating(&mut self, id: WindowId, floating: bool) {
+        let Some(ws_id) = self.window_workspace.get(&id).copied() else {
+            return;
+        };
+        let Some(output) = self.workspaces.get(&ws_id).map(|w| w.output) else {
+            return;
+        };
+        let wa = self.working_area(output);
+        if floating {
+            if self
+                .workspaces
+                .get(&ws_id)
+                .is_some_and(|w| w.fullscreen_window == Some(id))
+            {
+                self.exit_fullscreen(ws_id);
+            }
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return;
+            };
+            if ws.floating.contains(&id) {
+                return;
+            }
+            ws.layout.remove_window(id);
+            ws.floating.push(id);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.flags.floating = true;
+                if win.floating_rect.is_none() {
+                    let w = win.bounds.width.min(wa.width * FLOAT_MAX_SHARE);
+                    let h = win.bounds.height.min(wa.height * FLOAT_MAX_SHARE);
+                    let c = wa.center();
+                    win.floating_rect = Some(Rect2D::new(c.x - w / 2.0, c.y - h / 2.0, w, h));
+                }
+            }
+        } else {
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return;
+            };
+            if !ws.floating.contains(&id) {
+                return;
+            }
+            ws.floating.retain(|&w| w != id);
+            let near = ws.layout.active_window();
+            ws.layout.insert_window(id, near, true);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.flags.floating = false;
+            }
+        }
+    }
+
+    // --- layer surfaces ---
+
+    /// Add a layer surface to `output` (visible). An `Exclusive` keyboard surface takes the
+    /// seat's layer focus.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fields of WmAction::AddLayerSurface"
+    )]
+    pub fn add_layer_surface(
+        &mut self,
+        output: OutputId,
+        surface: SurfaceId,
+        layer: LayerZ,
+        anchor: LayerAnchor,
+        size: (f32, f32),
+        margin: [f32; 4],
+        exclusive_zone: f32,
+        keyboard: KeyboardInteractivity,
+    ) -> Option<LayerSurfaceId> {
+        if !self.outputs.contains_key(&output) {
+            return None;
+        }
+        let id = LayerSurfaceId(self.alloc_id());
+        self.layers.insert(
+            id,
+            LayerSurface {
+                id,
+                surface,
+                output,
+                layer,
+                anchor,
+                size,
+                margin,
+                exclusive_zone,
+                keyboard,
+                visible: true,
+            },
+        );
+        if keyboard == KeyboardInteractivity::Exclusive {
+            self.seat.keyboard_layer = Some(id);
+        }
+        self.after_output_change(output);
+        Some(id)
+    }
+
+    /// Remove a layer surface. Whether it existed.
+    pub fn remove_layer_surface(&mut self, id: LayerSurfaceId) -> bool {
+        let Some(ls) = self.layers.remove(&id) else {
+            return false;
+        };
+        if self.seat.keyboard_layer == Some(id) {
+            self.seat.keyboard_layer = None;
+        }
+        self.after_output_change(ls.output);
+        true
+    }
+
+    fn set_layer_visible(&mut self, id: LayerSurfaceId, visible: bool) {
+        let Some(ls) = self.layers.get_mut(&id) else {
+            return;
+        };
+        if ls.visible == visible {
+            return;
+        }
+        ls.visible = visible;
+        let output = ls.output;
+        if !visible && self.seat.keyboard_layer == Some(id) {
+            self.seat.keyboard_layer = None;
+        }
+        self.after_output_change(output);
+    }
+
+    /// Re-fit `output`'s active workspace view after its working area may have changed.
+    fn after_output_change(&mut self, output: OutputId) {
+        match self.outputs.get(&output).map(|o| o.active_workspace) {
+            Some(ws) => self.after_change(ws, true),
+            None => self.relayout_all(),
+        }
+    }
+
+    // --- dispatch ---
+
     /// Execute a [`WmAction`] and emit resulting [`WmEffect`]s.
     pub fn dispatch(&mut self, action: WmAction) {
         match action {
+            WmAction::FocusDir(dir) => self.focus_dir(dir),
+            WmAction::FocusWindow(id) => {
+                self.focus_window_anywhere(id);
+            }
+            WmAction::FocusFirst | WmAction::FocusLast => {
+                let Some(ws_id) = self.active_workspace() else {
+                    return;
+                };
+                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                    if action == WmAction::FocusFirst {
+                        ws.layout.focus_first();
+                    } else {
+                        ws.layout.focus_last();
+                    }
+                }
+                self.focus_layout_active(ws_id);
+                self.after_change(ws_id, true);
+            }
+            WmAction::MoveDir(dir) => self.move_dir(dir),
+            WmAction::ConsumeOrExpel(side) => {
+                self.with_focused_layout(|ws, _| ws.layout.consume_or_expel(side));
+            }
+            WmAction::CycleWidthPreset { forward } => {
+                self.with_focused_layout(|ws, input| ws.layout.cycle_width_preset(forward, input));
+            }
+            WmAction::CycleHeightPreset { forward } => {
+                self.with_focused_layout(|ws, input| ws.layout.cycle_height_preset(forward, input));
+            }
+            WmAction::ToggleFullWidth => {
+                self.with_focused_layout(|ws, _| ws.layout.toggle_full_width());
+            }
+            WmAction::ToggleTabbed => {
+                self.with_focused_layout(|ws, _| ws.layout.toggle_tabbed());
+            }
+            WmAction::ToggleFullscreen => self.toggle_fullscreen(),
+            WmAction::ToggleFloating => {
+                let Some(id) = self.seat.keyboard_focus else {
+                    return;
+                };
+                let floating = !self.is_floating(id);
+                self.set_floating(id, floating);
+                if let Some(ws) = self.window_workspace.get(&id).copied() {
+                    self.after_change(ws, true);
+                }
+            }
+            WmAction::ToggleOverview => {
+                let Some(output) = self.seat.active_output else {
+                    return;
+                };
+                if let Some(out) = self.outputs.get_mut(&output) {
+                    out.overview = !out.overview;
+                    let overview = out.overview;
+                    self.effects
+                        .push(WmEffect::OverviewChanged { output, overview });
+                    self.effects.push(WmEffect::Damage { output });
+                }
+            }
             WmAction::ToggleProjection => {
-                self.projection = match self.projection {
+                let next = match self.projection {
                     CameraProjection::Ortho => CameraProjection::Perspective,
                     CameraProjection::Perspective => CameraProjection::Ortho,
                 };
-                if let Some(output) = self.seat.active_output {
-                    self.effects.push(WmEffect::ProjectionChanged {
-                        output,
-                        projection: self.projection,
-                    });
+                self.set_projection(next);
+            }
+            WmAction::SetProjection(p) => self.set_projection(p),
+            WmAction::SwitchWorkspace(ws) => {
+                self.switch_workspace(ws);
+            }
+            WmAction::SwitchWorkspaceIndex(i) => {
+                let target = self
+                    .seat
+                    .active_output
+                    .and_then(|o| self.outputs.get(&o))
+                    .and_then(|o| o.workspaces.get(i))
+                    .copied();
+                if let Some(ws) = target {
+                    self.switch_workspace(ws);
+                }
+            }
+            WmAction::CreateWorkspace { output, name } => {
+                if let Some(ws) = self.create_workspace(output, &name) {
+                    self.switch_workspace(ws);
+                }
+            }
+            WmAction::CloseFocused => {
+                if let Some(id) = self.seat.keyboard_focus {
+                    self.close_window(id);
+                }
+            }
+            WmAction::CloseWindow(id) => {
+                self.close_window(id);
+            }
+            WmAction::SetWorkspaceTag {
+                workspace,
+                key,
+                value,
+            } => {
+                if let Some(ws) = self.workspaces.get_mut(&workspace) {
+                    if value.is_empty() {
+                        ws.tags.remove(&key);
+                    } else {
+                        ws.tags.insert(key, value);
+                    }
+                    let output = ws.output;
                     self.effects.push(WmEffect::Damage { output });
                 }
             }
-            WmAction::SetProjection(p) => {
-                self.projection = p;
-                if let Some(output) = self.seat.active_output {
-                    self.effects.push(WmEffect::ProjectionChanged {
-                        output,
-                        projection: p,
-                    });
-                    self.effects.push(WmEffect::Damage { output });
-                }
+            WmAction::AddLayerSurface {
+                output,
+                surface,
+                layer,
+                anchor,
+                size,
+                margin,
+                exclusive_zone,
+                keyboard,
+            } => {
+                self.add_layer_surface(
+                    output,
+                    surface,
+                    layer,
+                    anchor,
+                    size,
+                    margin,
+                    exclusive_zone,
+                    keyboard,
+                );
             }
+            WmAction::RemoveLayerSurface(id) => {
+                self.remove_layer_surface(id);
+            }
+            WmAction::SetLayerVisible { id, visible } => self.set_layer_visible(id, visible),
             WmAction::ResizeOutput {
                 output,
                 logical_size,
@@ -232,13 +916,211 @@ impl WmState {
                 if let Some(out) = self.outputs.get_mut(&output) {
                     out.logical_size = logical_size;
                     out.scale_factor = scale_factor.max(0.25);
-                    self.relayout_all();
+                    self.after_output_change(output);
                 }
             }
-            _ => {
-                // Stage 0 stub: Lane A implements all remaining WmActions + workspace switching + overview + drag-drop.
+            WmAction::DropWindow {
+                window,
+                workspace,
+                local_x,
+                local_y,
+            } => self.drop_window(window, workspace, Vec2::new(local_x, local_y)),
+        }
+    }
+
+    fn set_projection(&mut self, p: CameraProjection) {
+        self.projection = p;
+        if let Some(output) = self.seat.active_output {
+            self.effects.push(WmEffect::ProjectionChanged {
+                output,
+                projection: p,
+            });
+            self.effects.push(WmEffect::Damage { output });
+        }
+    }
+
+    /// Run `edit` on the focused workspace's layout; when it changed anything, focus follows the
+    /// layout's active window and the view refits.
+    fn with_focused_layout(&mut self, edit: impl FnOnce(&mut Workspace, LayoutInput) -> bool) {
+        let Some(ws_id) = self.focus_workspace() else {
+            return;
+        };
+        let Some(output) = self.workspaces.get(&ws_id).map(|w| w.output) else {
+            return;
+        };
+        let input = self.layout_input(output);
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return;
+        };
+        if edit(ws, input) {
+            if !self
+                .seat
+                .keyboard_focus
+                .is_some_and(|f| self.is_floating(f))
+            {
+                self.focus_layout_active(ws_id);
+            }
+            self.after_change(ws_id, true);
+        }
+    }
+
+    fn focus_dir(&mut self, dir: Direction) {
+        let Some(ws_id) = self.focus_workspace() else {
+            return;
+        };
+        // From a floating window, any direction returns to the strip's active window.
+        if let Some(f) = self.seat.keyboard_focus.filter(|&f| self.is_floating(f)) {
+            let active = self
+                .workspaces
+                .get(&ws_id)
+                .and_then(|w| w.layout.active_window());
+            if let Some(active) = active.filter(|&a| a != f) {
+                self.set_focus(Some(active));
+                self.after_change(ws_id, false);
+                return;
             }
         }
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return;
+        };
+        match ws.layout.focus_dir(dir) {
+            FocusResult::Moved(id) => {
+                self.set_focus(Some(id));
+                self.after_change(ws_id, true);
+            }
+            FocusResult::AtEdge(Direction::Up | Direction::Down) | FocusResult::Empty
+                if matches!(dir, Direction::Up | Direction::Down) =>
+            {
+                if let Some(to) = self.neighbour_workspace(ws_id, dir == Direction::Up) {
+                    self.switch_workspace(to);
+                }
+            }
+            FocusResult::AtEdge(_) | FocusResult::Empty => {}
+        }
+    }
+
+    fn move_dir(&mut self, dir: Direction) {
+        let Some(id) = self.seat.keyboard_focus else {
+            return;
+        };
+        let Some(ws_id) = self.window_workspace.get(&id).copied() else {
+            return;
+        };
+        if self.is_floating(id) {
+            if let Some(rect) = self
+                .windows
+                .get_mut(&id)
+                .and_then(|w| w.floating_rect.as_mut())
+            {
+                match dir {
+                    Direction::Left => rect.x -= FLOAT_NUDGE,
+                    Direction::Right => rect.x += FLOAT_NUDGE,
+                    Direction::Up => rect.y -= FLOAT_NUDGE,
+                    Direction::Down => rect.y += FLOAT_NUDGE,
+                }
+            }
+            self.after_change(ws_id, false);
+            return;
+        }
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return;
+        };
+        ws.layout.focus_window(id);
+        if ws.layout.move_dir(dir) {
+            self.after_change(ws_id, true);
+            return;
+        }
+        if matches!(dir, Direction::Up | Direction::Down) {
+            if let Some(to) = self.neighbour_workspace(ws_id, dir == Direction::Up) {
+                if self.move_window_to_workspace(id, to) {
+                    self.switch_workspace(to);
+                    self.set_focus(Some(id));
+                    self.after_change(to, true);
+                }
+            }
+        }
+    }
+
+    fn drop_window(&mut self, id: WindowId, to: WorkspaceId, pt: Vec2) {
+        if !self.windows.contains_key(&id) {
+            return;
+        }
+        let Some(output) = self.workspaces.get(&to).map(|w| w.output) else {
+            return;
+        };
+        let from = self.window_workspace.get(&id).copied();
+        if let Some(from) = from {
+            self.detach_from_workspace(id, from);
+        }
+        let input = self.layout_input(output);
+        if let Some(ws) = self.workspaces.get_mut(&to) {
+            ws.layout.drop_window(id, pt, input);
+        }
+        self.window_workspace.insert(id, to);
+        if let Some(from) = from.filter(|&f| f != to) {
+            self.update_view_target(from);
+        }
+        if !self.is_active_workspace(to) {
+            self.switch_workspace(to);
+        }
+        self.set_focus(Some(id));
+        self.after_change(to, true);
+    }
+
+    // --- layout passes ---
+
+    /// After a change to `ws`: refit its view (`follow_view`), keep its output's workspaces
+    /// dynamic, and relayout.
+    fn after_change(&mut self, ws: WorkspaceId, follow_view: bool) {
+        if follow_view {
+            self.update_view_target(ws);
+        }
+        if let Some(output) = self.workspaces.get(&ws).map(|w| w.output) {
+            self.normalize_workspaces(output);
+        }
+        self.relayout_all();
+    }
+
+    /// Point `ws`'s target view offset at its active column by the centering rule.
+    fn update_view_target(&mut self, ws_id: WorkspaceId) {
+        let Some(output) = self.workspaces.get(&ws_id).map(|w| w.output) else {
+            return;
+        };
+        let input = self.layout_input(output);
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            ws.target_view_offset = ws.layout.view_target(input, ws.target_view_offset);
+        }
+    }
+
+    /// Ease every workspace's view offset toward its target by `dt_secs`, re-placing the windows
+    /// that scrolled (no configures: sizes are unchanged). Whether any view is still moving.
+    pub fn tick(&mut self, dt_secs: f32) -> bool {
+        let k = 1.0 - (-VIEW_EASE_RATE * dt_secs.max(0.0)).exp();
+        let mut moved = Vec::new();
+        let mut animating = false;
+        for ws in self.workspaces.values_mut() {
+            let diff = ws.target_view_offset - ws.view_offset;
+            if diff == 0.0 {
+                continue;
+            }
+            if diff.abs() <= VIEW_SNAP {
+                ws.view_offset = ws.target_view_offset;
+            } else {
+                ws.view_offset += diff * k;
+                if (ws.target_view_offset - ws.view_offset).abs() <= VIEW_SNAP {
+                    ws.view_offset = ws.target_view_offset;
+                } else {
+                    animating = true;
+                }
+            }
+            moved.push((ws.id, ws.output));
+        }
+        for (ws, output) in moved {
+            let input = self.layout_input(output);
+            self.place_workspace(ws, input, false);
+            self.effects.push(WmEffect::Damage { output });
+        }
+        animating
     }
 
     /// Compute working area and placed layer surfaces for `output`.
@@ -255,115 +1137,235 @@ impl WmState {
         arrange_layers(out.logical_size, &matching)
     }
 
-    /// Recompute layout poses, clip boxes, and pending `Configure` effects for all workspaces.
+    /// Recompute layout poses, clip boxes, and `Configure` effects (for windows whose size or
+    /// state changed) for all workspaces, announcing changed working areas.
     pub fn relayout_all(&mut self) {
         let out_ids: Vec<OutputId> = self.outputs.keys().copied().collect();
         for out_id in out_ids {
-            let (working_area, _) = self.layers_for_output(out_id);
-            let input = LayoutInput {
-                working_area,
-                gap: self.gap,
-                pad: self.pad,
-                centering: self.centering,
+            let input = self.layout_input(out_id);
+            let working_area = input.working_area;
+            if self.working_areas.get(&out_id) != Some(&working_area) {
+                let first = !self.working_areas.contains_key(&out_id);
+                self.working_areas.insert(out_id, working_area);
+                if !first {
+                    self.effects.push(WmEffect::WorkingAreaChanged {
+                        output: out_id,
+                        working_area,
+                    });
+                }
+            }
+            let Some(out) = self.outputs.get(&out_id) else {
+                continue;
             };
-            let ws_ids: Vec<WorkspaceId> = self
-                .outputs
-                .get(&out_id)
-                .map(|o| o.workspaces.clone())
-                .unwrap_or_default();
+            let (ox, oy) = out.position;
+            let ws_ids = out.workspaces.clone();
             for (row_idx, ws_id) in ws_ids.into_iter().enumerate() {
                 let row_y = -(row_idx as f32) * (working_area.height + self.workspace_y_spacing);
                 let row_z = -(row_idx as f32) * self.workspace_z_spacing;
                 if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    ws.world_origin = Vec3::new(working_area.x, -working_area.y + row_y, row_z);
+                    ws.world_origin =
+                        Vec3::new(ox + working_area.x, -oy - working_area.y + row_y, row_z);
                 }
-                let placed: Vec<PlacedWindow> = match self.workspaces.get(&ws_id) {
-                    Some(ws) => {
-                        let depths: BTreeMap<WindowId, f32> = self
-                            .windows
-                            .iter()
-                            .map(|(&id, w)| (id, w.bounds.depth))
-                            .collect();
-                        ws.layout.layout(input, ws.world_origin, &|id| {
-                            depths.get(&id).copied().unwrap_or(0.0)
-                        })
-                    }
-                    None => Vec::new(),
-                };
-                for p in placed {
-                    let serial = self.alloc_serial();
-                    if let Some(win) = self.windows.get_mut(&p.id) {
-                        let (cw, ch) = win.constraints.clamp_size(p.bounds.width, p.bounds.height);
-                        win.pose = p.pose;
-                        win.bounds = Bounds3D::volume(cw, ch, p.bounds.depth);
-                        win.clip = Some(ClipBox::from_slab(win.pose, win.bounds));
-                        win.flags.focused = self.seat.keyboard_focus == Some(p.id);
-                        let cfg = WindowConfigure {
-                            serial,
-                            width: cw,
-                            height: ch,
-                            depth: p.bounds.depth,
-                            flags: win.flags,
-                        };
-                        win.pending_configure = Some(cfg);
-                        self.effects.push(WmEffect::ConfigureWindow {
-                            window: p.id,
-                            surface: win.surface,
-                            configure: cfg,
-                        });
-                    }
-                }
+                self.place_workspace(ws_id, input, true);
             }
             self.effects.push(WmEffect::Damage { output: out_id });
         }
     }
 
-    /// Ray-hit test against all visible windows on `output`'s active workspace (or all workspaces in overview/perspective).
+    /// Where `ws`'s output's top-left sits in world space on `ws`'s row.
+    fn output_anchor(&self, ws: &Workspace, input: LayoutInput) -> Vec3 {
+        ws.world_origin + Vec3::new(-input.working_area.x, input.working_area.y, 0.0)
+    }
+
+    /// Place `ws_id`'s windows: the strip scrolled by its view offset, its floating layer, and a
+    /// presented fullscreen window; send configures for changed sizes or states when `configure`.
+    fn place_workspace(&mut self, ws_id: WorkspaceId, input: LayoutInput, configure: bool) {
+        let Some(ws) = self.workspaces.get(&ws_id) else {
+            return;
+        };
+        let Some(out_size) = self.outputs.get(&ws.output).map(|o| o.logical_size) else {
+            return;
+        };
+        let depths: BTreeMap<WindowId, f32> = self
+            .windows
+            .iter()
+            .map(|(&id, w)| (id, w.bounds.depth))
+            .collect();
+        let depth_of = |id: WindowId| depths.get(&id).copied().unwrap_or(0.0);
+        let scrolled = ws.world_origin - Vec3::new(ws.view_offset, 0.0, 0.0);
+        let mut placed = ws.layout.layout(input, scrolled, &depth_of);
+        let anchor = self.output_anchor(ws, input);
+        let presented = ws
+            .fullscreen_window
+            .filter(|&f| ws.layout.active_window() == Some(f));
+        if let Some(fs) = presented {
+            if let Some(p) = placed.iter_mut().find(|p| p.id == fs) {
+                let local_rect = Rect2D::new(0.0, 0.0, out_size.0, out_size.1);
+                p.local_rect = local_rect;
+                p.pose = Transform3D::from_translation(anchor + Vec3::Z * FULLSCREEN_Z_LIFT);
+                p.bounds = Bounds3D::volume(out_size.0, out_size.1, depth_of(fs));
+                p.clip = ClipBox::from_slab(p.pose, p.bounds);
+                p.shown = true;
+            }
+        }
+        for (i, &id) in ws.floating.iter().enumerate() {
+            let Some(rect) = self.windows.get(&id).and_then(|w| w.floating_rect) else {
+                continue;
+            };
+            let pose = Transform3D::from_translation(
+                anchor
+                    + Vec3::new(
+                        rect.x,
+                        -rect.y,
+                        FLOATING_Z_LIFT + i as f32 * FLOATING_Z_STEP,
+                    ),
+            );
+            let bounds = Bounds3D::volume(rect.width, rect.height, depth_of(id));
+            placed.push(PlacedWindow {
+                id,
+                local_rect: rect,
+                pose,
+                bounds,
+                clip: ClipBox::from_slab(pose, bounds),
+                shown: true,
+                tab_info: None,
+            });
+        }
+        let focus = self.seat.keyboard_focus;
+        for p in placed {
+            let serial_needed = {
+                let Some(win) = self.windows.get_mut(&p.id) else {
+                    continue;
+                };
+                let (cw, ch) = win.constraints.clamp_size(p.bounds.width, p.bounds.height);
+                win.pose = p.pose;
+                win.bounds = Bounds3D::volume(cw, ch, p.bounds.depth);
+                win.clip = Some(ClipBox::from_slab(win.pose, win.bounds));
+                win.visible = p.shown;
+                win.local_rect = p.local_rect;
+                win.flags.focused = focus == Some(p.id);
+                win.flags.fullscreen = presented == Some(p.id);
+                configure
+                    && win.configured.is_none_or(|c| {
+                        c.width != cw
+                            || c.height != ch
+                            || c.depth != p.bounds.depth
+                            || c.flags != win.flags
+                    })
+            };
+            if !serial_needed {
+                continue;
+            }
+            let serial = self.alloc_serial();
+            if let Some(win) = self.windows.get_mut(&p.id) {
+                let cfg = WindowConfigure {
+                    serial,
+                    width: win.bounds.width,
+                    height: win.bounds.height,
+                    depth: win.bounds.depth,
+                    flags: win.flags,
+                };
+                win.pending_configure = Some(cfg);
+                win.configured = Some(cfg);
+                self.effects.push(WmEffect::ConfigureWindow {
+                    window: p.id,
+                    surface: win.surface,
+                    configure: cfg,
+                });
+            }
+        }
+    }
+
+    // --- hit testing ---
+
+    /// The workspaces a pointer can reach on `out`: all of them in overview or perspective, else
+    /// the active one.
+    fn reachable_workspaces(&self, out: &Output) -> Vec<WorkspaceId> {
+        if out.overview || self.projection == CameraProjection::Perspective {
+            out.workspaces.clone()
+        } else {
+            vec![out.active_workspace]
+        }
+    }
+
+    /// Ray-hit test against the visible windows on `output`'s reachable workspaces: floating
+    /// windows first, then a presented fullscreen window, then the tiled strip; the nearest hit
+    /// of the first pass that hits wins.
     #[must_use]
     pub fn hit_test_ray(&self, output: OutputId, ray: Ray3D) -> PointerHit {
-        let mut best: Option<PointerHit> = None;
         let Some(out) = self.outputs.get(&output) else {
-            return PointerHit {
-                target: HitTarget::Empty,
-                local_pos: glam::Vec2::ZERO,
-                distance: f32::INFINITY,
-            };
+            return PointerHit::empty();
         };
-        let ws_iter: Vec<WorkspaceId> =
-            if out.overview || self.projection == CameraProjection::Perspective {
-                out.workspaces.clone()
-            } else {
-                vec![out.active_workspace]
-            };
-        for ws_id in ws_iter {
+        let mut tiers: [Option<PointerHit>; 3] = [None, None, None];
+        for ws_id in self.reachable_workspaces(out) {
             let Some(ws) = self.workspaces.get(&ws_id) else {
                 continue;
             };
-            for win_id in ws
-                .layout
-                .windows()
-                .into_iter()
-                .chain(ws.floating.iter().copied())
-            {
-                let Some(win) = self.windows.get(&win_id) else {
+            let presented = ws
+                .fullscreen_window
+                .filter(|&f| ws.layout.active_window() == Some(f));
+            let candidates = ws.floating.iter().map(|&id| (id, HitTier::Floating)).chain(
+                ws.layout.windows().into_iter().map(|id| {
+                    if presented == Some(id) {
+                        (id, HitTier::Fullscreen)
+                    } else {
+                        (id, HitTier::Tiled)
+                    }
+                }),
+            );
+            for (id, tier) in candidates {
+                let Some(win) = self.windows.get(&id).filter(|w| w.visible) else {
                     continue;
                 };
-                if let Some((dist, local_pos)) = ray.intersect_slab_front(win.pose, win.bounds) {
-                    if best.is_none_or(|b| dist < b.distance) {
-                        best = Some(PointerHit {
-                            target: HitTarget::Window(win_id),
-                            local_pos,
-                            distance: dist,
-                        });
-                    }
+                let Some((distance, local_pos)) = ray.intersect_slab_front(win.pose, win.bounds)
+                else {
+                    continue;
+                };
+                let slot = &mut tiers[tier as usize];
+                if slot.is_none_or(|b| distance < b.distance) {
+                    *slot = Some(PointerHit {
+                        target: HitTarget::Window(id),
+                        local_pos,
+                        distance,
+                    });
                 }
             }
         }
-        best.unwrap_or(PointerHit {
-            target: HitTarget::Empty,
-            local_pos: glam::Vec2::ZERO,
-            distance: f32::INFINITY,
-        })
+        tiers
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or_else(PointerHit::empty)
+    }
+
+    /// Full pointer pick for `output`: visible `Overlay` and `Top` layer surfaces under
+    /// `screen_px` (front-most first), then windows along `ray` ([`Self::hit_test_ray`]), then
+    /// `Bottom` and `Background` layer surfaces.
+    #[must_use]
+    pub fn hit_test_screen(&self, output: OutputId, screen_px: Vec2, ray: Ray3D) -> PointerHit {
+        let (_, placed) = self.layers_for_output(output);
+        let layer_hit = |zs: &[LayerZ]| {
+            zs.iter().find_map(|z| {
+                placed
+                    .iter()
+                    .rev()
+                    .filter(|p| p.layer == *z)
+                    .find(|p| p.rect.contains(screen_px))
+                    .map(|p| PointerHit {
+                        target: HitTarget::Layer(p.id),
+                        local_pos: screen_px - Vec2::new(p.rect.x, p.rect.y),
+                        distance: 0.0,
+                    })
+            })
+        };
+        if let Some(hit) = layer_hit(&[LayerZ::Overlay, LayerZ::Top]) {
+            return hit;
+        }
+        let hit = self.hit_test_ray(output, ray);
+        if hit.target != HitTarget::Empty {
+            return hit;
+        }
+        layer_hit(&[LayerZ::Bottom, LayerZ::Background]).unwrap_or(hit)
     }
 
     /// Drain all pending host effects since the last drain.
@@ -371,24 +1373,23 @@ impl WmState {
         std::mem::take(&mut self.effects)
     }
 
+    // --- store ---
+
     /// Build a serializable v1 snapshot of the current WM state.
     #[must_use]
     pub fn snapshot(&self) -> WmSnapshot {
         let outputs = self
             .outputs
             .values()
-            .map(|o| {
-                let (working_area, _) = self.layers_for_output(o.id);
-                OutputSnapshot {
-                    id: o.id,
-                    name: o.name.clone(),
-                    logical_size: o.logical_size,
-                    scale_factor: o.scale_factor,
-                    active_workspace: o.active_workspace,
-                    workspaces: o.workspaces.clone(),
-                    overview: o.overview,
-                    working_area,
-                }
+            .map(|o| OutputSnapshot {
+                id: o.id,
+                name: o.name.clone(),
+                logical_size: o.logical_size,
+                scale_factor: o.scale_factor,
+                active_workspace: o.active_workspace,
+                workspaces: o.workspaces.clone(),
+                overview: o.overview,
+                working_area: self.working_area(o.id),
             })
             .collect();
         let workspaces = self
@@ -404,6 +1405,8 @@ impl WmState {
                 windows: ws.layout.windows(),
                 floating: ws.floating.clone(),
                 tags: ws.tags.clone(),
+                named: ws.named,
+                layout_state: ws.layout.save_state(),
             })
             .collect();
         let windows = self
@@ -419,12 +1422,7 @@ impl WmState {
                     .unwrap_or_default(),
                 title: w.title.clone(),
                 app_id: w.app_id.clone(),
-                local_rect: Rect2D::new(
-                    w.pose.translation.x,
-                    -w.pose.translation.y,
-                    w.bounds.width,
-                    w.bounds.height,
-                ),
+                local_rect: w.local_rect,
                 depth: w.bounds.depth,
                 focused: w.flags.focused,
                 fullscreen: w.flags.fullscreen,
@@ -441,6 +1439,11 @@ impl WmState {
             windows,
         }
     }
+
+    /// The v1 snapshot as JSON.
+    pub fn save_json(&self) -> Result<String, StoreError> {
+        self.snapshot().to_json()
+    }
 }
 
 /// Helper to build a default transform + bounds for tests.
@@ -451,3 +1454,7 @@ pub fn flat_slab(x: f32, y_down: f32, z: f32, width: f32, height: f32) -> (Trans
         Bounds3D::flat(width, height),
     )
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;
