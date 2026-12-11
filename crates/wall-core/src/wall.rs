@@ -2794,14 +2794,19 @@ impl WallCore {
         self.model.config().new_terminal_cells()
     }
 
-    fn dock_edges(&self) -> UiCovers {
+    fn dock_edges_with(&self, ui_covers: UiCovers) -> UiCovers {
         let docked = dock_layout(&dock_state_from_store(self.model.store())).edges;
+        let covers = ui_covers.sanitized();
         UiCovers {
-            left: docked.left.max(self.ui_covers.left),
-            right: docked.right.max(self.ui_covers.right),
-            top: self.ui_covers.top,
-            bottom: self.ui_covers.bottom,
+            left: docked.left.max(covers.left),
+            right: docked.right.max(covers.right),
+            top: covers.top,
+            bottom: covers.bottom,
         }
+    }
+
+    fn dock_edges(&self) -> UiCovers {
+        self.dock_edges_with(self.ui_covers)
     }
 
     /// Compute the [`CameraPose`] that fits `rect` inside the viewport area left
@@ -4376,6 +4381,12 @@ impl WallCore {
     /// off the rows (every unit while strips are off), and the part of the world in
     /// view beside the UI. Built fresh on each call.
     fn strips_view(&self) -> crate::strips::StripsView {
+        self.strips_view_with_covers(self.ui_covers)
+    }
+
+    /// Like [`Self::strips_view`], projecting the visible viewport with `ui_covers`
+    /// (the live host UI covers measured on the current UI pass before `sync_after_pass`).
+    fn strips_view_with_covers(&self, ui_covers: UiCovers) -> crate::strips::StripsView {
         use crate::strips::{RowView, StripsView, UnitView};
         let cam = self.model.camera();
         let zoom = cam.zoom();
@@ -4422,7 +4433,7 @@ impl WallCore {
         let mut viewport = cam.visible_rect();
         if zoom > 0.0 {
             let (vw, vh) = cam.view();
-            let edges = self.dock_edges().clamp_to(vw, vh);
+            let edges = self.dock_edges_with(ui_covers).clamp_to(vw, vh);
             viewport.min_x = (viewport.min_x + edges.left / zoom).min(viewport.max_x);
             viewport.max_x = (viewport.max_x - edges.right / zoom).max(viewport.min_x);
             viewport.min_y = (viewport.min_y + edges.bottom / zoom).min(viewport.max_y);
@@ -10663,6 +10674,13 @@ impl Wall {
     /// the kit's minimap and the overview draw. Read-only, built on each call.
     pub fn strips_view(&self) -> crate::strips::StripsView {
         self.router.context.strips_view()
+    }
+
+    /// Like [`Self::strips_view`], using `covers` (the live host UI covers measured on
+    /// the current UI pass) so the minimap's viewport outline tracks cover changes on
+    /// the same frame with zero lag.
+    pub fn strips_view_with_covers(&self, covers: UiCovers) -> crate::strips::StripsView {
+        self.router.context.strips_view_with_covers(covers)
     }
 
     /// Whether overview mode (`wall.overview`, `⌘O`) is currently active.

@@ -780,18 +780,19 @@ impl Panels {
             self.kit_covers = crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out);
             // The minimap shows the rows: not over fullscreen or maximize.
             if wall.config().minimap && !fullscreen {
-                let strips = wall.strips_view();
+                let covered = UiCovers {
+                    left: self.kit_covers.left.max(dock.edges.left),
+                    right: self.kit_covers.right.max(dock.edges.right),
+                    top: self.kit_covers.top,
+                    bottom: self.kit_covers.bottom,
+                };
+                let strips = wall.strips_view_with_covers(covered);
                 self.minimap_shown = crate::minimap::show(
                     ctx,
                     theme,
                     &crate::minimap::MinimapInput {
                         strips: &strips,
-                        covered: UiCovers {
-                            left: self.kit_covers.left.max(dock.edges.left),
-                            right: self.kit_covers.right.max(dock.edges.right),
-                            top: self.kit_covers.top,
-                            bottom: self.kit_covers.bottom,
-                        },
+                        covered,
                         in_overview: wall.in_overview(),
                     },
                     &mut self.minimap,
@@ -819,6 +820,13 @@ impl Panels {
     /// widget self-close plus `field_focus`). Returns `true` if [`Wall`]
     /// mutated and effects should be applied.
     pub fn sync_after_pass(&mut self, wall: &mut Wall, egui_wants_keyboard: bool) -> bool {
+        // When the shell is off (`uiShell = false`), clear stale kit covers even if
+        // the host skipped `panels.show` because `any_open` returned `false`.
+        if !wall.config().ui_shell {
+            self.kit_covers = UiCovers::default();
+            self.minimap_shown = false;
+            self.minimap.clear();
+        }
         // A cover that moved under fullscreen wants frames to settle in.
         let mut mutated = wall.set_ui_covers(self.kit_covers);
         if let Some(next) = self.pending_palette_open.take() {
@@ -1771,6 +1779,152 @@ mod tests {
             .filter(|e| matches!(e, wall_core::model::WallEffect::ResizeTerminal { .. }))
             .count();
         assert_eq!(extra_resizes, 0, "no per-frame refit once settled");
+    }
+
+    /// Review #4: turning `uiShell` off while fullscreen clears `kit_covers` and
+    /// `wall.ui_covers()` inside `sync_after_pass` even if the host skips
+    /// `panels.show` because `panels.any_open` is already `false`.
+    #[test]
+    fn hiding_ui_shell_in_fullscreen_clears_kit_covers_even_when_show_is_skipped() {
+        let ctx = egui::Context::default();
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let mut wall = test_wall();
+        wall.set_viewport(1400.0, 900.0, 1.0);
+        let mut panels = Panels::new();
+        assert!(wall.run("wall.fullscreen on t1").text.starts_with("OK"));
+
+        let described = wall.frame();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = crate::ui::headless_pass(&ctx, raw, |ui| {
+            let _ = panels.show(ui.ctx(), &wall, &described);
+        });
+        assert!(panels.sync_after_pass(&mut wall, false));
+        assert!(wall.ui_covers().left > 0.0 && wall.ui_covers().bottom > 0.0);
+
+        let mut now_ms = 5_000.0;
+        for _ in 0..40 {
+            now_ms += 16.0;
+            wall.tick(0.016, now_ms);
+            for eff in wall.drain_effects() {
+                if let wall_core::model::WallEffect::ResizeTerminal { id, cols, rows, .. } = eff {
+                    wall.terminal_resized(&id, cols, rows);
+                }
+            }
+        }
+
+        // Flip `uiShell = false` while fullscreen stays active: `any_open` becomes false,
+        // so a host gating `panels.show` on `any_open` skips `panels.show`.
+        assert!(wall.run("wall.config uiShell false").text.starts_with("OK"));
+        let described_off = wall.frame();
+        assert!(!panels.any_open(&wall, &described_off));
+        assert!(
+            panels.sync_after_pass(&mut wall, false),
+            "clearing kit_covers in fullscreen must report a change so fullscreen refits"
+        );
+        assert_eq!(panels.kit_covers, UiCovers::default());
+        assert_eq!(wall.ui_covers(), UiCovers::default());
+
+        for _ in 0..40 {
+            now_ms += 16.0;
+            wall.tick(0.016, now_ms);
+            for eff in wall.drain_effects() {
+                if let wall_core::model::WallEffect::ResizeTerminal { id, cols, rows, .. } = eff {
+                    wall.terminal_resized(&id, cols, rows);
+                }
+            }
+        }
+        let fb = wall
+            .frame()
+            .fullscreen_backdrop
+            .expect("fullscreen backdrop");
+        assert!((fb.area.left - 0.0).abs() < 1e-6, "left={}", fb.area.left);
+        assert!((fb.area.top - 0.0).abs() < 1e-6, "top={}", fb.area.top);
+        assert!(
+            (fb.area.width - 1400.0).abs() < 1e-6,
+            "width={}",
+            fb.area.width
+        );
+        assert!(
+            (fb.area.height - 900.0).abs() < 1e-6,
+            "height={}",
+            fb.area.height
+        );
+    }
+
+    /// Review #7: the minimap's viewport outline uses the live covers measured on the
+    /// current pass (not the previous pass's `wall.ui_covers()`), so startup Frame 1
+    /// and opening/closing the side panel outside fullscreen show zero frame lag.
+    #[test]
+    fn minimap_viewport_outline_tracks_kit_cover_changes_on_the_same_frame() {
+        let ctx = egui::Context::default();
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let mut wall = test_wall();
+        wall.set_viewport(1400.0, 900.0, 1.0);
+        // Add extra terminals spread out so the viewport is strictly smaller than bounds.
+        for id in ["t2", "t3", "t4"] {
+            wall.terminal_appeared(wall_core::wall::TerminalAppeared::new(id, 80, 24));
+        }
+        let _ = wall.run("wall.go t1");
+        let _ = wall.tick(5.0, 5_000.0);
+        assert_eq!(wall.ui_covers(), UiCovers::default());
+
+        let mut panels = Panels::new();
+        let show_only = |ctx: &egui::Context, time: f64, panels: &mut Panels, wall: &mut Wall| {
+            let described = wall.frame();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = crate::ui::headless_pass(ctx, raw, |ui| {
+                let _ = panels.show(ui.ctx(), wall, &described);
+            });
+            panels.minimap.viewport_rect.expect("minimap viewport rect")
+        };
+
+        // Pass 1 (before sync_after_pass has ever run): wall.ui_covers() is still zero,
+        // yet the minimap must already draw the viewport shrunk for rail + status bar.
+        let vp_startup = show_only(&ctx, 1.0, &mut panels, &mut wall);
+        let _ = panels.sync_after_pass(&mut wall, false);
+        assert!(wall.ui_covers().left > 0.0 && wall.ui_covers().bottom > 0.0);
+        let vp_after_sync = show_only(&ctx, 1.05, &mut panels, &mut wall);
+        assert!(
+            (vp_startup.min - vp_after_sync.min).length() < 1e-2
+                && (vp_startup.max - vp_after_sync.max).length() < 1e-2,
+            "startup minimap viewport {vp_startup:?} lagged behind post-sync {vp_after_sync:?}"
+        );
+
+        // Open the kit's Wall side panel (300 px wider) outside fullscreen: on the very
+        // first pass with the panel open (before sync_after_pass), the viewport outline
+        // must already shrink to match the post-sync pass with zero frame lag.
+        assert!(wall.run("wall.view open wall").text.starts_with("OK"));
+        let vp_on_open = show_only(&ctx, 1.10, &mut panels, &mut wall);
+        let _ = panels.sync_after_pass(&mut wall, false);
+        assert!(
+            wall.ui_covers().left > 200.0,
+            "panel cover recorded: {:?}",
+            wall.ui_covers()
+        );
+        let vp_after_open_sync = show_only(&ctx, 1.15, &mut panels, &mut wall);
+        assert!(
+            vp_on_open.width() < vp_after_sync.width() - 1.0,
+            "opening side panel must shrink minimap viewport width immediately: {vp_on_open:?} vs {vp_after_sync:?}"
+        );
+        assert!(
+            (vp_on_open.min - vp_after_open_sync.min).length() < 1e-2
+                && (vp_on_open.max - vp_after_open_sync.max).length() < 1e-2,
+            "side-panel open minimap viewport {vp_on_open:?} lagged behind post-sync {vp_after_open_sync:?}"
+        );
     }
 
     #[test]
