@@ -395,9 +395,39 @@ fn build_actions(
         },
         RawAction {
             id: "arrange-auto".to_string(),
-            label: "arrange by itself: on or off".to_string(),
-            detail: "as terminals come, go or resize".to_string(),
+            label: "lay out in rows: on or off".to_string(),
+            detail: "strips: new terminals open right of focus".to_string(),
             effect: run_cmd(["wall.arrange", "auto", "toggle"], true),
+        },
+        RawAction {
+            id: "strip-sort".to_string(),
+            label: "sort the rows by name".to_string(),
+            detail: "once; new ones still open right of focus".to_string(),
+            effect: run_cmd(["wall.strip.sort"], true),
+        },
+        RawAction {
+            id: "strip-float".to_string(),
+            label: "float the focused terminal, or put it back on its row".to_string(),
+            detail: "off the rows, it stays where it is".to_string(),
+            effect: run_cmd(["wall.strip.float", "toggle"], true),
+        },
+        RawAction {
+            id: "attention-next".to_string(),
+            label: "next agent waiting on you".to_string(),
+            detail: chord_label(p, &["J"], false),
+            effect: run_cmd(["wall.attention", "next"], true),
+        },
+        RawAction {
+            id: "overview".to_string(),
+            label: "overview: zoom out to every row".to_string(),
+            detail: chord_label(p, &["O"], false),
+            effect: run_cmd(["wall.overview", "toggle"], true),
+        },
+        RawAction {
+            id: "column-width-next".to_string(),
+            label: "cycle column width preset".to_string(),
+            detail: chord_label(p, &["R"], false),
+            effect: run_cmd(["wall.column.width", "next"], true),
         },
         RawAction {
             id: "tie-wires".to_string(),

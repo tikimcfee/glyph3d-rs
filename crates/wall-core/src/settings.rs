@@ -108,6 +108,8 @@ pub enum TextParser {
     MenuSizes,
     /// Exactly one `COLSxROWS` pair (`100x30`), written back with a plain `x`.
     TerminalSize,
+    /// Comma-separated column width fractions in `(0, 1]` (`0.333,0.5,0.667`).
+    ColumnWidths,
     /// A bot's name as the agent bus validates it (`[A-Za-z0-9][A-Za-z0-9._-]*`,
     /// a hostname like `voicebot`), or empty for none.
     BotName,
@@ -145,6 +147,7 @@ impl TextParser {
                 let size = crate::menu::parse_size(input)?;
                 Ok(format!("{}x{}", size.cols, size.rows))
             }
+            TextParser::ColumnWidths => crate::config::parse_column_widths(input).map(|(_, s)| s),
             TextParser::BotName => {
                 let s = input.trim();
                 let mut chars = s.chars();
@@ -627,13 +630,13 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
-        "autoArrange",
+        "strips",
         KnobDef {
             section: "canvas",
-            label: "Arrange by itself",
-            summary: "Arrange the wall again whenever a terminal or group comes, goes or resizes.",
+            label: "Lay out in rows",
+            summary: "Each group and terminal gets a slot on a row; new ones open beside focus.",
             kind: KnobKind::Bool,
-            description: "Keep the wall arranged (wall.arrange): when a terminal or group comes, goes, is renamed or changes size, every group and loose terminal goes back to its place, and the camera moves with the focused terminal so what you read stays put. A terminal you drag stays where you left it until the next change. wall.arrange auto on|off.",
+            description: "Lay the wall out in rows (strips): this host's agents, each other host's, then shells, each a row of its own that never wraps. A new terminal opens right of the one you are on and moves only what is right of it. ⌘←/→ go along a row, ⌘↑/↓ within a column and to the next row; ⌘⇧ arrows move; drag a title bar or header to a new slot, or off the rows to float it. Off: the canvas is free, as before. wall.arrange auto on|off.",
         },
     ),
     (
@@ -661,6 +664,26 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
                 unit: None,
             },
             description: "World units between two groups or loose terminals wall.arrange places side by side or one above the other; sections are four gaps apart.",
+        },
+    ),
+    (
+        "columnWidths",
+        KnobDef {
+            section: "canvas",
+            label: "Column width presets",
+            summary: "Shares of the view width cycled when resizing a column (⌘R / ⌘⇧R).",
+            kind: KnobKind::Text { parser: TextParser::ColumnWidths },
+            description: "Comma-separated fractions in (0, 1], such as 0.333,0.5,0.667. Cycling resizes every member of the focused unit so it takes that share of the view at reading zoom.",
+        },
+    ),
+    (
+        "minimap",
+        KnobDef {
+            section: "canvas",
+            label: "Minimap",
+            summary: "Show a small map of every row and the viewport in the bottom-right corner.",
+            kind: KnobKind::Bool,
+            description: "Draws the rows, their units (focused lit, waiting agents dotted) and the viewport outline in the corner of the kit shell; click a unit to go there, drag the viewport outline to pan.",
         },
     ),
     (
@@ -2118,9 +2141,11 @@ mod tests {
                     "gridMinorColor",
                     "gridMajorColor",
                     "renderLoop",
-                    "autoArrange",
+                    "strips",
                     "arrangeBy",
                     "arrangeGap",
+                    "columnWidths",
+                    "minimap",
                 ],
             ),
             (
@@ -2190,7 +2215,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 67);
+        assert_eq!(all.len(), 69);
     }
 
     #[test]
@@ -2218,14 +2243,14 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 64);
+        assert_eq!(v.matched, 66);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
             vec![
                 ("terminals", 8),
                 ("text", 9),
-                ("canvas", 12),
+                ("canvas", 14),
                 ("groups", 7),
                 ("fullscreen", 3),
                 ("selection", 6),

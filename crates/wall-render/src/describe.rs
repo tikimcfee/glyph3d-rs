@@ -950,7 +950,11 @@ mod tests {
             scale_factor: 2.0,
             ..WallOptions::default()
         };
-        Wall::in_memory(opts)
+        let mut wall = Wall::in_memory(opts);
+        // These scenes place terminals on a free canvas: rows off.
+        let reply = wall.run("wall.config strips false");
+        assert!(!reply.is_err(), "{}", reply.text);
+        wall
     }
 
     #[test]

@@ -275,6 +275,7 @@ fn project_to_live(target: &LayoutProjection, live: &LayoutProjection) -> Layout
         terminals,
         groups,
         clips: target.clips.clone(),
+        strips: target.strips.clone(),
     }
 }
 

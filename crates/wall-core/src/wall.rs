@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use term_cells::{Modes, Screen};
 
 use crate::agent_view::{self, AgentViewDims};
-use crate::arrange::{self, ArrangeBy};
+use crate::arrange::ArrangeBy;
 use crate::bus::{
     agent_screen_id, attach_argv, bus_attachable, bus_hosts, find_bus_agent,
     find_departed_bus_agent, is_bus_target, local_bus_name, AgentsSnapshot,
@@ -100,6 +100,7 @@ use crate::store::{
     SettingsPanelPatch, SettingsPanelState, SidebarPatch, SidebarState, StatusWindowPatch,
     StatusWindowState, WallGroup, WallStore,
 };
+use crate::strips::StripDir;
 
 /// The column count taken for a terminal whose screen has not arrived yet
 /// (`session::NEW_COLS`). A NEW terminal's size is the `newTerminalSize` knob
@@ -882,10 +883,29 @@ const TEAM_WANT_MARGIN: f64 = 0.5;
 
 // ── WallCore: everything inside CommandRouter<WallCore> ──────────────────────
 
-/// One arranged unit as [`WallCore::keep_arranged`] compares it: its id, section, key,
-/// and its size in whole world units at [`WallCore::arrange_zoom`] (so a zoom alone
-/// arranges nothing).
-type ArrangeKey = (String, (u8, String), String, i64, i64);
+/// What the rows' layout hangs on ([`WallCore::strips_key`]): the rows, and each shown
+/// unit's id and size in whole world units at [`WallCore::arrange_zoom`].
+type StripsKey = (crate::strips::StripsState, Vec<(String, i64, i64)>);
+
+/// One unit ([`WallCore::units`]): a top-level group (a column) or a terminal in no
+/// group, its shown terminals in pane order, and its outer box.
+#[derive(Clone, Debug)]
+struct WallUnit {
+    id: String,
+    group: bool,
+    members: Vec<String>,
+    rect: Rect,
+}
+
+/// Rows stand this many unit gaps apart (`arrangeGap`).
+const ROW_GAP_GAPS: f64 = 4.0;
+
+/// How far in from the view's edges (beside the UI) [`WallCore::reveal`] keeps what it
+/// brings into view, in px.
+const REVEAL_MARGIN_PX: f64 = 24.0;
+
+/// How wide the insert hint is drawn while a unit is dragged along the rows, in px.
+const INSERT_HINT_PX: f64 = 6.0;
 
 struct WallCore {
     model: WallModel,
@@ -1039,9 +1059,15 @@ struct WallCore {
     person_input: bool,
     /// The layout last handed to `history`, so an unchanged one costs a comparison.
     history_last: Option<LayoutProjection>,
-    /// What the wall held when it was last arranged ([`WallCore::keep_arranged`]): with
-    /// `autoArrange` on, a change to it arranges the wall again.
-    arranged: Option<Vec<ArrangeKey>>,
+    /// What the rows were laid out from last ([`WallCore::keep_arranged`]): a change to
+    /// it lays them out again.
+    strips_laid: Option<StripsKey>,
+    /// A verb changed the rows: lay them out at the next [`WallCore::keep_arranged`]
+    /// even if nothing else changed (a drop into the slot a unit had).
+    strips_due: bool,
+    /// Each unit's terminals as of the last reconcile: a unit that goes hands its slot
+    /// to what holds them next ([`crate::strips::Hints::members_before`]).
+    strip_members: HashMap<String, Vec<String>>,
     /// How far from the left edge the window's UI (the kit's rail and side panel) covers
     /// the canvas, in px, as the UI last drew it ([`Wall::set_ui_covers_left`]): framing
     /// keeps clear of it as it does of docked panels.
@@ -1052,6 +1078,11 @@ struct WallCore {
     /// Terminals that entered fullscreen while carrying an unconfirmed user-initiated canvas
     /// resize, so fullscreen exit preserves passive vs user-initiated provenance (N9).
     carried_fullscreen_user_resize: HashSet<String>,
+    /// Saved camera pose while overview mode (`wall.overview`, `⌘O`) is active.
+    overview_saved_camera: Option<CameraPose>,
+    /// Pending click on a unit while overview mode is active: `(unit_id, is_group,
+    /// clicked_terminal_id, press_screen_point)`.
+    pending_overview_pick: Option<(String, bool, Option<String>, Point)>,
 }
 
 // ── Zero-cost borrow bridges implementing host traits ────────────────────────
@@ -1912,10 +1943,14 @@ impl WallCore {
             history_group: None,
             person_input: false,
             history_last: None,
-            arranged: None,
+            strips_laid: None,
+            strips_due: false,
+            strip_members: HashMap::new(),
             ui_covers_left: 0.0,
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
+            overview_saved_camera: None,
+            pending_overview_pick: None,
         }
     }
 
@@ -2313,6 +2348,38 @@ impl WallCore {
         snap.agents.get(idx)
     }
 
+    /// Live rmuxai agent status of terminal `id`, if it shows a live agent on the bus.
+    fn agent_status_of(&self, id: &str) -> Option<AgentStatus> {
+        let attached_agent = self
+            .model
+            .store()
+            .attached(id)
+            .map(str::to_owned)
+            .or_else(|| names::agent_of_terminal_id(id));
+        attached_agent
+            .as_deref()
+            .and_then(|target| self.find_bus_agent_fast(target))
+            .map(|a| {
+                if !a.host_reachable {
+                    AgentStatus::Offline
+                } else {
+                    AgentStatus::parse(a.status.as_deref().unwrap_or(""))
+                }
+            })
+    }
+
+    /// Whether terminal `id` shows a live agent waiting on a person on a fresh bus feed.
+    fn terminal_needs_attention(&self, id: &str) -> bool {
+        if self.bus_stale.is_some() {
+            return false;
+        }
+        let live = self
+            .model
+            .terminal(id)
+            .is_some_and(|e| e.conn_state.is_live());
+        live && self.agent_status_of(id) == Some(AgentStatus::Waiting)
+    }
+
     fn title_parts(&self, id: &str) -> (String, Option<String>, Option<AgentStatus>, String) {
         let name = self.model.name_of(id);
         let attached_agent = self
@@ -2669,24 +2736,10 @@ impl WallCore {
         pose
     }
 
+    /// Focus `id` and bring it into view the least way ([`Self::reveal`]): the camera
+    /// follow for focus cycling and history.
     fn focus_in_view(&mut self, id: &str) {
-        if self.fullscreen.active() {
-            self.focus(Some(id), true);
-            return;
-        }
-        let needs_frame = match self.window_rect(id) {
-            Some(win) => {
-                let sbox = self.model.camera().to_screen_box(win);
-                let (vw, vh) = self.model.camera().view();
-                let edges = self.dock_edges();
-                sbox.left < edges.left
-                    || sbox.top < 0.0
-                    || sbox.right > vw - edges.right
-                    || sbox.bottom > vh
-            }
-            None => false,
-        };
-        self.focus(Some(id), needs_frame);
+        self.focus_and_reveal(id);
     }
 
     fn frame_target(&self, id: &str) -> Option<CameraPose> {
@@ -2706,6 +2759,8 @@ impl WallCore {
         let Some(target) = self.frame_target(id) else {
             return false;
         };
+        self.overview_saved_camera = None;
+        self.pending_overview_pick = None;
         self.pending_quench_wheel = true;
         self.model.camera_mut().ease_to(target);
         self.model.notify_changed();
@@ -2754,6 +2809,8 @@ impl WallCore {
         let Some(first_box) = at else {
             return Ok(false);
         };
+        self.overview_saved_camera = None;
+        self.pending_overview_pick = None;
         self.pending_quench_wheel = true;
         let first = self.fit_target_in_dock(first_box, FIT_ALL_MARGIN, f64::INFINITY);
         let second_box = {
@@ -2770,39 +2827,62 @@ impl WallCore {
         Ok(true)
     }
 
-    // ── arranging (`wall.arrange`, [`crate::arrange`]) ──────────────────────────
+    // ── units and strips (`wall.strip.*`, [`crate::strips`], 2026-12-11) ─────────
 
-    /// What `wall.arrange` places: each top-level group with a shown member and each
-    /// shown terminal in no group, with its outer box (frame and header, or window,
-    /// title bar and Agent View) at `zoom`.
-    fn arrange_units(&self, by: ArrangeBy, zoom: f64) -> Vec<(arrange::Unit, Rect, bool)> {
+    /// Every shown terminal unit `gid` holds: its own in pane order, then each nested
+    /// group's in turn.
+    fn unit_members(&self, gid: &str) -> Vec<String> {
+        let mut out = self.group_pane_order(gid);
+        for child in self.groups.children(gid) {
+            out.extend(self.unit_members(&child));
+        }
+        out
+    }
+
+    /// The unit terminal `id` is in: its top-level group, or itself.
+    fn unit_of(&self, id: &str) -> String {
+        let mut unit = self.groups.group_of(id);
+        while let Some(parent) = unit
+            .as_deref()
+            .and_then(|g| self.groups.group(g))
+            .and_then(|g| g.parent.clone())
+        {
+            unit = Some(parent);
+        }
+        unit.unwrap_or_else(|| id.to_owned())
+    }
+
+    /// Whether `id` names a unit on the wall, shown or not: a top-level group, or a
+    /// terminal in no group.
+    fn unit_exists(&self, id: &str) -> bool {
+        match self.groups.group(id) {
+            Some(g) => g.parent.is_none(),
+            None => self.model.terminal(id).is_some() && self.groups.group_of(id).is_none(),
+        }
+    }
+
+    /// Every shown unit with its outer box (frame and header, or window, title bar
+    /// and Agent View) at `zoom`, in no set order: what [`Self::units`] orders.
+    fn unit_list(&self, zoom: f64) -> Vec<WallUnit> {
         let view = self.read_groups_view();
         let mut units = Vec::new();
         for gid in self.groups.ids() {
             if self.groups.group(&gid).is_none_or(|g| g.parent.is_some()) {
                 continue;
             }
+            let members = self.unit_members(&gid);
+            if members.is_empty() {
+                continue;
+            }
             let Ok(Some(rect)) = self.groups.box_rect(&view, &gid, zoom, None) else {
                 continue;
             };
-            let Some(first) = self.first_shown_member(&gid) else {
-                continue;
-            };
-            let name = self
-                .groups
-                .name_of(&gid, &|id| self.model.shown_name(id))
-                .unwrap_or_else(|_| gid.clone());
-            units.push((
-                arrange::Unit {
-                    id: gid.clone(),
-                    section: by.section_of(&first),
-                    key: name.to_lowercase(),
-                    w: rect.width(),
-                    h: rect.height(),
-                },
+            units.push(WallUnit {
+                id: gid,
+                group: true,
+                members,
                 rect,
-                true,
-            ));
+            });
         }
         for id in self.model.shown_order() {
             if self.groups.group_of(&id).is_some() {
@@ -2811,189 +2891,211 @@ impl WallCore {
             let Some(rect) = self.footprint_rect(&id, zoom) else {
                 continue;
             };
-            units.push((
-                arrange::Unit {
-                    section: by.section_of(&id),
-                    key: self.model.name_of(&id).to_lowercase(),
-                    w: rect.width(),
-                    h: rect.height(),
-                    id,
-                },
+            units.push(WallUnit {
+                members: vec![id.clone()],
+                id,
+                group: false,
                 rect,
-                false,
-            ));
+            });
         }
         units
     }
 
-    /// What the strips look like, for a reader (the minimap, the overview): the rows by
-    /// section in arrange order, each unit's world box at the camera's zoom, and the
-    /// part of the world in view beside the UI. Built fresh on each call.
-    fn strips_view(&self) -> crate::strips::StripsView {
-        use crate::strips::{RowView, StripsView, UnitView};
-        let cam = self.model.camera();
-        let zoom = cam.zoom();
-        let by = self.model.config().arrange_by;
-        let focused = self.model.focused_id().map(str::to_owned);
-        let units = self.arrange_units(by, zoom);
-        let plain: Vec<arrange::Unit> = units.iter().map(|(u, _, _)| u.clone()).collect();
-        let mut rows: Vec<RowView> = Vec::new();
-        for unit in arrange::order(&plain) {
-            let Some((_, rect, group)) = units.iter().find(|(u, _, _)| u.id == unit.id) else {
-                continue;
-            };
-            let (row_id, row_label) = match &unit.section {
-                (0, _) if by == ArrangeBy::Host => ("host:".to_owned(), "here".to_owned()),
-                (1, h) => (format!("host:{h}"), h.clone()),
-                (2, _) => ("shells".to_owned(), "shells".to_owned()),
-                _ => ("row:0".to_owned(), "all".to_owned()),
-            };
-            let is_focused = focused.as_deref().is_some_and(|f| {
-                f == unit.id
-                    || (*group && {
-                        let mut g = self.groups.group_of(f);
-                        let mut hit = false;
-                        while let Some(gid) = g {
-                            if gid == unit.id {
-                                hit = true;
-                                break;
-                            }
-                            g = self.groups.group(&gid).and_then(|grp| grp.parent.clone());
-                        }
-                        hit
-                    })
-            });
-            let label = if *group {
-                self.groups
-                    .name_of(&unit.id, &|id| self.model.shown_name(id))
-                    .unwrap_or_else(|_| unit.id.clone())
-            } else {
-                self.model.name_of(&unit.id)
-            };
-            let view = UnitView {
-                id: unit.id.clone(),
-                group: *group,
-                label,
-                rect: *rect,
-                focused: is_focused,
-                attention: false,
-            };
-            match rows.iter_mut().find(|r| r.id == row_id) {
-                Some(row) => row.units.push(view),
-                None => rows.push(RowView {
-                    id: row_id,
-                    label: row_label,
-                    units: vec![view],
-                }),
-            }
-        }
-        let mut viewport = cam.visible_rect();
-        if zoom > 0.0 {
-            viewport.min_x = (viewport.min_x + self.ui_covers_left / zoom).min(viewport.max_x);
-        }
-        let mut all: Vec<Rect> = units.iter().map(|(_, r, _)| *r).collect();
-        all.push(viewport);
-        let bounds = crate::layout::union_rect(&all).unwrap_or(viewport);
-        StripsView {
-            rows,
-            floating: Vec::new(),
-            viewport,
-            bounds,
-        }
-    }
-
-    /// The first shown terminal of group `gid` in pane order, or of the first of its
-    /// nested groups that has one: a team's lead.
-    fn first_shown_member(&self, gid: &str) -> Option<String> {
-        if let Some(first) = self.group_pane_order(gid).into_iter().next() {
-            return Some(first);
-        }
-        self.groups
-            .children(gid)
+    /// The wall's units, the one list of them (`⌘1`…`⌘9`, group cycling, the strips):
+    /// each top-level group with a shown terminal (nested groups ride in it) and each
+    /// shown terminal in no group, with its box at `zoom`. With strips on, in row
+    /// order (rows top to bottom, each left to right), then the ones off the rows in
+    /// reading order; with strips off, all in reading order.
+    fn units(&self, zoom: f64) -> Vec<WallUnit> {
+        let mut units = self.unit_list(zoom);
+        let items: Vec<ReadingItem> = units
             .iter()
-            .find_map(|child| self.first_shown_member(child))
-    }
-
-    /// The zoom arranging measures title bars and headers at, whatever the camera's: the
-    /// one that frames a terminal for reading (a row [`FRAME_MAX_LINE_PX`] tall), so an
-    /// arrangement does not hang on how far out the camera was when it was made.
-    fn arrange_zoom(&self) -> f64 {
-        let line = self.model.geometry().stride.y;
-        if line > 0.0 {
-            FRAME_MAX_LINE_PX / line
-        } else {
-            1.0
-        }
-    }
-
-    /// What the wall holds, as arranging sees it ([`ArrangeKey`]).
-    fn arrange_keys(&self) -> Vec<ArrangeKey> {
-        let by = self.model.config().arrange_by;
-        let mut keys: Vec<ArrangeKey> = self
-            .arrange_units(by, self.arrange_zoom())
+            .map(|u| ReadingItem::new(u.id.clone(), u.rect))
+            .collect();
+        let rank: HashMap<String, usize> = reading_order(&items)
             .into_iter()
-            .map(|(u, _, _)| {
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let strips = self.model.store().strips();
+        let on = self.model.config().strips;
+        units.sort_by_cached_key(|u| {
+            let slot = if on { strips.find(&u.id) } else { None };
+            (
+                slot.is_none(),
+                slot.unwrap_or((0, 0)),
+                rank.get(&u.id).copied().unwrap_or(usize::MAX),
+            )
+        });
+        units
+    }
+
+    /// The units as the strips see them: each with the row its section gives it.
+    fn strip_units(&self, units: &[WallUnit]) -> Vec<crate::strips::StripUnit> {
+        let by = self.model.config().arrange_by;
+        units
+            .iter()
+            .map(|u| crate::strips::StripUnit {
+                id: u.id.clone(),
+                row: crate::strips::row_for_section(by, &by.section_of(&u.members[0])),
+                members: u.members.clone(),
+                w: u.rect.width(),
+                h: u.rect.height(),
+            })
+            .collect()
+    }
+
+    /// The unit last focused that is on a row: a new unit goes right of it.
+    fn strip_anchor(&self) -> Option<String> {
+        let strips = self.model.store().strips();
+        self.model
+            .focused_id()
+            .map(str::to_owned)
+            .into_iter()
+            .chain(self.model.focus_history().iter().rev().cloned())
+            .filter(|t| self.model.terminal(t).is_some())
+            .map(|t| self.unit_of(&t))
+            .find(|u| strips.find(u).is_some())
+    }
+
+    /// Each terminal an agent spawned, with the unit of the agent that spawned it.
+    fn spawner_units(&self) -> HashMap<String, String> {
+        self.graph_view()
+            .edges
+            .iter()
+            .filter(|e| e.kind == crate::graph::EdgeKind::Spawn)
+            .filter_map(|e| {
+                let to = e.to_terminal.clone()?;
+                let from = e.from_terminal.as_deref()?;
+                Some((to, self.unit_of(from)))
+            })
+            .collect()
+    }
+
+    /// Bring the store's rows in step with the wall ([`crate::strips::reconcile`]):
+    /// gone units give up their slots (to whatever now holds their terminals), new
+    /// ones get one. Whether the rows changed.
+    fn reconcile_strips(&mut self, units: &[WallUnit]) -> bool {
+        let strip_units = self.strip_units(units);
+        let mut state = self.model.store().strips().clone();
+        let new_ones = strip_units.iter().any(|u| !state.holds(&u.id));
+        let spawners = if new_ones {
+            self.spawner_units()
+        } else {
+            HashMap::new()
+        };
+        let anchor = self.strip_anchor();
+        let changed = {
+            let exists = |id: &str| self.unit_exists(id);
+            let spawner = |u: &crate::strips::StripUnit| {
+                u.members
+                    .iter()
+                    .find_map(|m| spawners.get(m).cloned())
+                    .filter(|s| *s != u.id)
+            };
+            crate::strips::reconcile(
+                &mut state,
+                &strip_units,
+                &crate::strips::Hints {
+                    exists: &exists,
+                    anchor: anchor.as_deref(),
+                    spawner: &spawner,
+                    members_before: &self.strip_members,
+                },
+            )
+        };
+        let mut members = std::mem::take(&mut self.strip_members);
+        members.retain(|id, _| self.unit_exists(id));
+        members.extend(units.iter().map(|u| (u.id.clone(), u.members.clone())));
+        self.strip_members = members;
+        if changed {
+            self.model.store_mut().set_strips(state);
+        }
+        changed
+    }
+
+    /// The gap between two units on a row, and between two rows.
+    fn strip_gaps(&self) -> (f64, f64) {
+        let gap = self.model.config().arrange_gap;
+        (gap, gap * ROW_GAP_GAPS)
+    }
+
+    /// Where the rows sit (their origin, kept in the store once set) and their units'
+    /// boxes, laid out at the reading zoom from `units` measured at it.
+    fn strip_bands_of(&self, units: &[WallUnit]) -> Vec<crate::strips::RowBand> {
+        let state = self.model.store().strips();
+        let sizes: HashMap<String, (f64, f64)> = units
+            .iter()
+            .map(|u| (u.id.clone(), (u.rect.width(), u.rect.height())))
+            .collect();
+        let origin = match state.origin {
+            Some([x, y]) => Point::new(x, y),
+            None => {
+                let on_rows: Vec<Rect> = units
+                    .iter()
+                    .filter(|u| state.find(&u.id).is_some())
+                    .map(|u| u.rect)
+                    .collect();
+                match union_rect(&on_rows) {
+                    Some(all) => Point::new(all.min_x, all.max_y),
+                    None => return Vec::new(),
+                }
+            }
+        };
+        let (gap, row_gap) = self.strip_gaps();
+        crate::strips::layout(state, &sizes, origin, gap, row_gap)
+    }
+
+    /// The rows as they are laid out now.
+    fn strip_bands(&self) -> Vec<crate::strips::RowBand> {
+        self.strip_bands_of(&self.unit_list(self.arrange_zoom()))
+    }
+
+    /// What the rows' layout hangs on: the rows, and each shown unit's size in whole
+    /// world units at the reading zoom (so a zoom alone lays nothing out).
+    fn strips_key(&self, units: &[WallUnit]) -> StripsKey {
+        let mut sizes: Vec<(String, i64, i64)> = units
+            .iter()
+            .map(|u| {
                 (
-                    u.id,
-                    u.section,
-                    u.key,
-                    u.w.round() as i64,
-                    u.h.round() as i64,
+                    u.id.clone(),
+                    u.rect.width().round() as i64,
+                    u.rect.height().round() as i64,
                 )
             })
             .collect();
-        keys.sort();
-        keys
+        sizes.sort();
+        (self.model.store().strips().clone(), sizes)
     }
 
-    /// Arrange the wall ([`crate::arrange`]): every unit to its place, starting where
-    /// the top-left of what is there now is. With `fit`, the camera then eases to show
-    /// it all; without, it moves with the focused terminal's unit, so what a person
-    /// reads stays where it was on screen. Returns how many units moved.
-    fn arrange_wall(&mut self, fit: bool) -> usize {
-        if self.fullscreen.active() {
-            self.with_fullscreen(|fs, host| fs.exit(host));
-        }
-        let cfg = self.model.config();
-        let (by, gap) = (cfg.arrange_by, cfg.arrange_gap);
-        let units = self.arrange_units(by, self.arrange_zoom());
-        let rects: Vec<Rect> = units.iter().map(|(_, r, _)| *r).collect();
-        let Some(all) = union_rect(&rects) else {
-            self.arranged = Some(Vec::new());
-            return 0;
-        };
-        // The window's shape, not what panels leave of it: opening or closing a panel
-        // must not re-flow the wall.
-        let (vw, vh) = self.model.camera().view();
-        let spacing = arrange::Spacing {
-            gap,
-            section_gap: gap * 4.0,
-            aspect: vw.max(1.0) / vh.max(1.0),
-        };
-        let plain: Vec<arrange::Unit> = units.iter().map(|(u, _, _)| u.clone()).collect();
-        let placed = arrange::arrange(&plain, Point::new(all.min_x, all.max_y), spacing);
-        let focused_unit = self.model.focused_id().map(|id| {
-            let mut unit = self.groups.group_of(id);
-            while let Some(parent) = unit
-                .as_deref()
-                .and_then(|g| self.groups.group(g))
-                .and_then(|g| g.parent.clone())
-            {
-                unit = Some(parent);
+    /// Move every unit on a row to its spot ([`crate::strips::layout`]); `units` are
+    /// measured at the reading zoom. The first layout keeps the rows' origin where the
+    /// top-left of what is on them was. The camera moves with the focused terminal's
+    /// unit, so what a person reads stays where it was on screen. How many moved.
+    fn lay_strips(&mut self, units: &[WallUnit]) -> usize {
+        let bands = self.strip_bands_of(units);
+        if self.model.store().strips().origin.is_none() {
+            if let Some(first) = bands.first() {
+                let mut state = self.model.store().strips().clone();
+                state.origin = Some([first.rect.min_x, first.rect.max_y]);
+                self.model.store_mut().set_strips(state);
             }
-            unit.unwrap_or_else(|| id.to_owned())
-        });
+        }
+        let focused_unit = self.model.focused_id().map(|id| self.unit_of(id));
         let mut moved = 0;
         let mut focused_shift = None;
-        for spot in placed {
-            let Some((_, rect, is_group)) = units.iter().find(|(u, _, _)| u.id == spot.id) else {
+        for spot in crate::strips::spots(&bands) {
+            let Some(unit) = units.iter().find(|u| u.id == spot.id) else {
                 continue;
             };
-            let (dx, dy) = (spot.top_left.x - rect.min_x, spot.top_left.y - rect.max_y);
+            let (dx, dy) = (
+                spot.top_left.x - unit.rect.min_x,
+                spot.top_left.y - unit.rect.max_y,
+            );
             if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
                 continue;
             }
-            if *is_group {
+            if unit.group {
                 if WallApi::group_move(self, &spot.id, dx, dy).is_err() {
                     continue;
                 }
@@ -3010,48 +3112,101 @@ impl WallCore {
             }
             moved += 1;
         }
-        self.arranged = Some(self.arrange_keys());
-        if fit {
-            self.fit_all();
-        } else if let Some((dx, dy)) = focused_shift {
+        if let Some((dx, dy)) = focused_shift {
             let z = self.model.camera().zoom();
             self.model.camera_mut().pan_by(-dx * z, dy * z);
         }
-        self.model.notify_changed();
+        if moved > 0 {
+            self.model.notify_changed();
+        }
         moved
     }
 
-    /// With `autoArrange` on, arrange the wall again when what it holds changed since
-    /// it was last arranged: a unit came, went, was renamed or changed size. A move
-    /// alone changes nothing here, so a terminal a person drags stays put until then.
-    fn keep_arranged(&mut self) {
-        if !self.model.config().auto_arrange || self.fullscreen.active() {
-            return;
+    /// The zoom arranging measures title bars and headers at, whatever the camera's: the
+    /// one that frames a terminal for reading (a row [`FRAME_MAX_LINE_PX`] tall), so an
+    /// arrangement does not hang on how far out the camera was when it was made.
+    fn arrange_zoom(&self) -> f64 {
+        let line = self.model.geometry().stride.y;
+        if line > 0.0 {
+            FRAME_MAX_LINE_PX / line
+        } else {
+            1.0
         }
-        if self.arranged.as_ref() == Some(&self.arrange_keys()) {
-            return;
-        }
-        self.arrange_wall(false);
     }
 
-    /// The units in the order a person counts them (`⌘1`…`⌘9`, `wall.go`): reading order
-    /// of their boxes, top row first, left to right.
-    fn units_in_reading_order(&self) -> Vec<(String, bool)> {
-        let zoom = self.model.camera().zoom();
-        let units = self.arrange_units(ArrangeBy::Name, zoom);
-        let items: Vec<ReadingItem> = units
-            .iter()
-            .map(|(u, r, _)| ReadingItem::new(u.id.clone(), *r))
-            .collect();
-        reading_order(&items)
-            .into_iter()
-            .filter_map(|id| {
-                units
+    /// With strips on, keep the rows in step with the wall and laid out: the one place
+    /// units are placed (called at the top of [`Self::record_layout`]). A unit that
+    /// came, went or changed size, or a verb that changed the rows, lays them out
+    /// again; a move alone does not, so a unit a person drags stays until it is
+    /// dropped. Fullscreen lays nothing out.
+    fn keep_arranged(&mut self) {
+        if !self.model.config().strips || self.fullscreen.active() {
+            return;
+        }
+        let units = self.unit_list(self.arrange_zoom());
+        self.reconcile_strips(&units);
+        let due = std::mem::take(&mut self.strips_due);
+        if !due && self.strips_laid.as_ref() == Some(&self.strips_key(&units)) {
+            return;
+        }
+        self.lay_strips(&units);
+        self.strips_laid = Some(self.strips_key(&units));
+    }
+
+    /// `wall.arrange`: every unit on a row of its section goes to that row (a person's
+    /// own rows and floating units stay), the rows are laid out, and the camera shows
+    /// it all. Works with strips off too, once. How many units moved.
+    fn arrange_wall(&mut self) -> usize {
+        if self.fullscreen.active() {
+            self.with_fullscreen(|fs, host| fs.exit(host));
+        }
+        let units = self.unit_list(self.arrange_zoom());
+        self.reconcile_strips(&units);
+        let mut state = self.model.store().strips().clone();
+        for unit in self.strip_units(&units) {
+            let Some((r, _)) = state.find(&unit.id) else {
+                continue;
+            };
+            let row = state.rows[r].id.clone();
+            if row != unit.row && crate::strips::row_rank(&row).is_some() {
+                let end = state
+                    .rows
                     .iter()
-                    .find(|(u, _, _)| u.id == id)
-                    .map(|(u, _, g)| (u.id.clone(), *g))
-            })
+                    .find(|x| x.id == unit.row)
+                    .map_or(0, |x| x.slots.len());
+                state.insert(&unit.id, &unit.row, end);
+            }
+        }
+        self.model.store_mut().set_strips(state);
+        let moved = self.lay_strips(&units);
+        self.strips_laid = Some(self.strips_key(&units));
+        self.fit_all();
+        moved
+    }
+
+    /// The units in the order a person counts them (`⌘1`…`⌘9`, `wall.go`).
+    fn units_in_reading_order(&self) -> Vec<(String, bool)> {
+        self.units(self.model.camera().zoom())
+            .into_iter()
+            .map(|u| (u.id, u.group))
             .collect()
+    }
+
+    /// Focus and frame unit `id` (a group or a lone shown terminal).
+    fn focus_and_frame_unit(&mut self, id: &str, is_group: bool) -> Result<String, String> {
+        if !is_group {
+            self.focus(Some(id), true);
+            return Ok(id.to_owned());
+        }
+        let focused = self.model.focused_id().map(str::to_owned);
+        let target = focused
+            .filter(|f| self.unit_of(f) == id)
+            .or_else(|| self.unit_members(id).into_iter().next());
+        if let Some(t) = &target {
+            self.focus(Some(t), false);
+        }
+        self.frame_group(id)?;
+        Ok(id.to_owned())
     }
 
     /// Go to the `n`th unit (from 1) in reading order: focus its terminal (the one
@@ -3061,29 +3216,923 @@ impl WallCore {
         let Some((id, is_group)) = n.checked_sub(1).and_then(|i| units.get(i)).cloned() else {
             return Err(format!("no unit {n}: the wall has {}", units.len()));
         };
-        if !is_group {
-            self.focus(Some(&id), true);
-            return Ok(id);
-        }
-        let focused = self.model.focused_id().map(str::to_owned);
-        let inside = |t: &str| {
-            let mut g = self.groups.group_of(t);
-            while let Some(gid) = g {
-                if gid == id {
-                    return true;
-                }
-                g = self.groups.group(&gid).and_then(|grp| grp.parent.clone());
+        self.focus_and_frame_unit(&id, is_group)
+    }
+
+    /// Go to unit `id` (a group id or a shown terminal id): focus and frame it.
+    fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
+        if self.groups.group(id).is_some() {
+            if self.unit_members(id).is_empty() {
+                return Err(format!("no shown terminal in unit '{id}'"));
             }
-            false
-        };
-        let target = focused
-            .filter(|f| inside(f))
-            .or_else(|| self.first_shown_member(&id));
-        if let Some(t) = &target {
-            self.focus(Some(t), false);
+            return self.focus_and_frame_unit(id, true);
         }
-        self.frame_group(&id)?;
-        Ok(id)
+        if self.model.is_shown(id) {
+            return self.focus_and_frame_unit(id, false);
+        }
+        Err(format!("no unit '{id}'"))
+    }
+
+    /// Focus and frame the next (`dir >= 0`) or previous (`dir < 0`) shown terminal
+    /// whose agent is waiting on a person, in [`crate::strips::StripsView`] row order.
+    fn attention(&mut self, dir: i32) -> Option<String> {
+        let view = self.strips_view();
+        let mut order: Vec<String> = Vec::new();
+        for unit in view.units() {
+            if unit.group {
+                order.extend(self.unit_members(&unit.id));
+            } else {
+                order.push(unit.id.clone());
+            }
+        }
+        let waiting: Vec<bool> = order
+            .iter()
+            .map(|id| self.terminal_needs_attention(id))
+            .collect();
+        if !waiting.iter().any(|&w| w) {
+            return None;
+        }
+        let cur = self
+            .model
+            .focused_id()
+            .and_then(|f| order.iter().position(|id| id == f));
+        let pick = if dir >= 0 {
+            match cur {
+                Some(i) => (i + 1..order.len()).chain(0..=i).find(|&idx| waiting[idx]),
+                None => (0..order.len()).find(|&idx| waiting[idx]),
+            }
+        } else {
+            match cur {
+                Some(i) => (0..i)
+                    .rev()
+                    .chain((i..order.len()).rev())
+                    .find(|&idx| waiting[idx]),
+                None => (0..order.len()).rev().find(|&idx| waiting[idx]),
+            }
+        }?;
+        let target = order[pick].clone();
+        self.focus(Some(&target), true);
+        Some(target)
+    }
+
+    /// Move the camera immediately so the visible viewport beside the UI centers on
+    /// world `(x, y)` at the current zoom (used by the minimap's viewport drag).
+    fn pan_to(&mut self, x: f64, y: f64) -> Result<(), String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("wall.pan: coordinates must be finite numbers".into());
+        }
+        if self.fullscreen.active() {
+            return Err("cannot pan while fullscreen".into());
+        }
+        let mut pose = self.model.camera().pose();
+        let zoom = pose.zoom;
+        let ui_shift = if zoom > 0.0 {
+            0.5 * (self.ui_covers_left / zoom)
+        } else {
+            0.0
+        };
+        pose.x = x - ui_shift;
+        pose.y = y;
+        self.pending_quench_wheel = true;
+        self.model.camera_mut().set_pose(pose);
+        self.model.notify_view_changed();
+        Ok(())
+    }
+
+    /// Cycle the focused unit's (column or lone terminal's) width through the
+    /// `columnWidths` presets (fractions of the view width beside docked UI at
+    /// [`Self::arrange_zoom`]), resizing every shown member of the unit.
+    fn cycle_column_width(&mut self, step: i32) -> Result<(String, f64, usize), String> {
+        if self.fullscreen.active() {
+            return Err("cannot change column width while fullscreen".into());
+        }
+        let Some(focused) = self.model.focused_id().map(str::to_owned) else {
+            return Err("nothing focused: focus a terminal first".into());
+        };
+        let unit_id = self.unit_of(&focused);
+        let group_id = self.groups.group(&unit_id).map(|_| unit_id.clone());
+        let zoom = self.arrange_zoom().max(1e-6);
+        let (vw, _) = self.model.camera().view();
+        let edges = self.dock_edges();
+        let avail_w = (vw - edges.left - edges.right).max(1.0);
+        let view_world_w = avail_w / zoom;
+        let presets = self.model.config().column_width_presets();
+        let geom = self.model.geometry();
+        let focused_scale = self
+            .model
+            .terminal(&focused)
+            .map_or(1.0, |e| e.scale.max(1e-6));
+        let cur_w = if let Some(gid) = &group_id {
+            let gv = self.read_groups_view();
+            self.groups
+                .box_rect(&gv, gid, zoom, None)
+                .ok()
+                .flatten()
+                .map_or(0.0, |r| r.width())
+        } else {
+            self.model
+                .terminal(&focused)
+                .map_or(0.0, |e| e.body_rect(geom).width())
+        };
+        let cur_frac = cur_w / view_world_w;
+        // Half a character column (plus small slack) so integer-col rounding doesn't stall cycling.
+        let eps = (0.55 * geom.stride.x * focused_scale / view_world_w).max(0.015);
+        let target_frac = pick_width_preset(&presets, cur_frac, eps, step);
+        let target_unit_w = view_world_w * target_frac;
+
+        let Some(gid) = group_id else {
+            let Some((rows, scale)) = self.model.terminal(&focused).map(|e| (e.box_rows, e.scale))
+            else {
+                return Err(format!("no terminal '{focused}'"));
+            };
+            let cols = cols_for_world_width(target_unit_w, scale, geom);
+            self.model.push_user_resize(&focused, cols, rows);
+            self.model.notify_changed();
+            return Ok((unit_id, target_frac, 1));
+        };
+
+        let pad = self.model.config().group_pad;
+        let inner_w = (target_unit_w - 2.0 * pad).max(0.0);
+        let members = self.unit_members(&gid);
+        if let Some((origin, split_h)) = self
+            .groups
+            .group(&gid)
+            .and_then(|g| g.origin.zip(g.split.as_ref().map(|s| s.h)))
+        {
+            let rect = Rect::from_top_left(origin.x, origin.y, inner_w, split_h);
+            self.with_groups_user_resize(|g, host| g.resize_split(host, &gid, rect))
+                .map_err(|e| e.to_string())?;
+            self.model.notify_changed();
+            return Ok((unit_id, target_frac, members.len()));
+        }
+        let mut count = 0usize;
+        for tid in &members {
+            if let Some((rows, scale)) = self.model.terminal(tid).map(|e| (e.box_rows, e.scale)) {
+                let cols = cols_for_world_width(inner_w, scale, geom);
+                self.model.push_user_resize(tid, cols, rows);
+                count += 1;
+            }
+        }
+        let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+        self.model.notify_changed();
+        Ok((unit_id, target_frac, count))
+    }
+
+    /// Enter overview mode (`wall.overview on|toggle`, `⌘O`): save the current camera
+    /// pose (exiting fullscreen first if active) and ease the camera to fit every row
+    /// from [`Self::strips_view`] beside docked UI.
+    fn overview_enter(&mut self) -> Result<bool, String> {
+        if self.fullscreen.active() {
+            self.with_fullscreen(|fs, host| fs.exit(host));
+        }
+        let view = self.strips_view();
+        let mut units: Vec<(String, bool, Rect)> = view
+            .rows
+            .iter()
+            .flat_map(|r| r.units.iter())
+            .map(|u| (u.id.clone(), u.group, u.rect))
+            .collect();
+        if units.is_empty() {
+            units = view
+                .floating
+                .iter()
+                .map(|u| (u.id.clone(), u.group, u.rect))
+                .collect();
+        }
+        let first_rects: Vec<Rect> = units.iter().map(|(_, _, r)| *r).collect();
+        let Some(all) = union_rect(&first_rects) else {
+            return Err("no shown terminal for overview".into());
+        };
+        if self.overview_saved_camera.is_none() {
+            let saved = self
+                .model
+                .camera()
+                .target()
+                .unwrap_or_else(|| self.model.camera().pose());
+            self.overview_saved_camera = Some(saved);
+        }
+        self.pending_overview_pick = None;
+        self.pending_quench_wheel = true;
+        let first = self.fit_target_in_dock(all, FIT_ALL_MARGIN, f64::INFINITY);
+        let gv = self.read_groups_view();
+        let second_rects: Vec<Rect> = units
+            .iter()
+            .filter_map(|(id, is_group, _)| {
+                if *is_group {
+                    self.groups
+                        .box_rect(&gv, id, first.zoom, None)
+                        .ok()
+                        .flatten()
+                } else {
+                    self.footprint_rect(id, first.zoom)
+                }
+            })
+            .collect();
+        let target = union_rect(&second_rects)
+            .map(|r| self.fit_target_in_dock(r, FIT_ALL_MARGIN, f64::INFINITY))
+            .unwrap_or(first);
+        self.model.camera_mut().ease_to(target);
+        self.model.notify_changed();
+        Ok(true)
+    }
+
+    /// Exit overview mode; when `restore_camera` is true (`Esc` or `⌘O`), ease the
+    /// camera back to the pose saved when overview began.
+    fn overview_exit(&mut self, restore_camera: bool) -> bool {
+        self.pending_overview_pick = None;
+        let Some(saved) = self.overview_saved_camera.take() else {
+            return false;
+        };
+        if restore_camera {
+            self.pending_quench_wheel = true;
+            self.model.camera_mut().ease_to(saved);
+        }
+        self.model.notify_changed();
+        true
+    }
+
+    /// Top-level group id walking any parent chain from group `gid`.
+    fn top_group_from_gid(&self, gid: &str) -> String {
+        let mut cur = gid.to_owned();
+        while let Some(parent) = self.groups.group(&cur).and_then(|g| g.parent.clone()) {
+            cur = parent;
+        }
+        cur
+    }
+
+    /// Resolve a terminal id to `(unit_id, is_group, clicked_terminal_id)` for overview picking.
+    fn overview_unit_for_terminal(&self, tid: &str) -> (String, bool, Option<String>) {
+        let uid = self.unit_of(tid);
+        if self.groups.group(&uid).is_some() {
+            (uid, true, Some(tid.to_owned()))
+        } else {
+            (tid.to_owned(), false, None)
+        }
+    }
+
+    /// Unit under logical screen coordinates `(screen_x, screen_y)` for overview click-to-go.
+    fn overview_unit_at(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+    ) -> Option<(String, bool, Option<String>)> {
+        if let Some(tid) = self.hit_map_label(screen_x, screen_y) {
+            return Some(self.overview_unit_for_terminal(&tid));
+        }
+        let world = self.model.camera().to_world(Point::new(screen_x, screen_y));
+        match self.hit(world) {
+            Some(CanvasHit::Terminal { id, .. }) => Some(self.overview_unit_for_terminal(&id)),
+            Some(
+                CanvasHit::GroupHeader { group }
+                | CanvasHit::GroupFrame { group, .. }
+                | CanvasHit::Divider { group, .. },
+            ) => Some((self.top_group_from_gid(&group), true, None)),
+            None => self
+                .strips_view()
+                .units()
+                .find(|u| u.rect.contains(world))
+                .map(|u| (u.id.clone(), u.group, None)),
+        }
+    }
+
+    /// The terminal to focus in `unit`: the one focused there last, else its last
+    /// (`last`) or first.
+    fn unit_target(&self, unit: &WallUnit, last: bool) -> Option<String> {
+        self.model
+            .focus_history()
+            .iter()
+            .rev()
+            .find(|h| unit.members.contains(h))
+            .cloned()
+            .or_else(|| {
+                if last {
+                    unit.members.last().cloned()
+                } else {
+                    unit.members.first().cloned()
+                }
+            })
+    }
+
+    /// The shown units on each row, by row, as the camera's zoom measures them.
+    fn rows_of_units(&self) -> Vec<Vec<WallUnit>> {
+        let units = self.unit_list(self.model.camera().zoom());
+        self.model
+            .store()
+            .strips()
+            .rows
+            .iter()
+            .map(|row| {
+                row.slots
+                    .iter()
+                    .filter_map(|id| units.iter().find(|u| &u.id == id).cloned())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|row: &Vec<WallUnit>| !row.is_empty())
+            .collect()
+    }
+
+    /// Where the focused terminal's unit is among [`Self::rows_of_units`]: row, slot.
+    fn focused_slot(&self, rows: &[Vec<WallUnit>]) -> Option<(usize, usize)> {
+        let unit = self.unit_of(self.model.focused_id()?);
+        rows.iter()
+            .enumerate()
+            .find_map(|(r, row)| row.iter().position(|u| u.id == unit).map(|i| (r, i)))
+    }
+
+    /// The unit on `row` nearest `x` across: the one a step up or down lands on.
+    fn nearest_across(row: &[WallUnit], x: f64) -> usize {
+        let mut best = 0;
+        let mut best_d = f64::INFINITY;
+        for (i, u) in row.iter().enumerate() {
+            let d = if x < u.rect.min_x {
+                u.rect.min_x - x
+            } else if x > u.rect.max_x {
+                x - u.rect.max_x
+            } else {
+                0.0
+            };
+            if d < best_d {
+                best = i;
+                best_d = d;
+            }
+        }
+        best
+    }
+
+    /// `wall.strip.focus <dir>`: focus along the rows ([`StripDir`]); the camera
+    /// follows ([`Self::reveal`]). With strips off, or on a floating unit, the arrows
+    /// fall back to spatial focus (`wall.pane`). The terminal focused, if focus moved.
+    fn strip_focus(&mut self, dir: StripDir) -> Result<Option<String>, String> {
+        let rows = self.rows_of_units();
+        let at = self.focused_slot(&rows);
+        let spatial = |dir: StripDir| match dir {
+            StripDir::Left => Some(Direction::Left),
+            StripDir::Right => Some(Direction::Right),
+            StripDir::Up => Some(Direction::Up),
+            StripDir::Down => Some(Direction::Down),
+            StripDir::First | StripDir::Last => None,
+        };
+        if !self.model.config().strips || (at.is_none() && self.model.focused_id().is_some()) {
+            return match spatial(dir) {
+                Some(d) => Ok(self.focus_pane(d)),
+                None => Err(if self.model.config().strips {
+                    "the focused terminal floats: it is on no row".into()
+                } else {
+                    "strips are off (wall.arrange auto on)".into()
+                }),
+            };
+        }
+        let Some((r, i)) = at else {
+            // Nothing focused: the first unit of the first row.
+            let Some(unit) = rows.first().and_then(|row| row.first()) else {
+                return Ok(None);
+            };
+            let target = self.unit_target(unit, false);
+            if let Some(t) = &target {
+                self.focus_and_reveal(t);
+            }
+            return Ok(target);
+        };
+        let focused = self.model.focused_id().map(str::to_owned);
+        let unit = &rows[r][i];
+        let (unit, last) = match dir {
+            StripDir::Left if i > 0 => (&rows[r][i - 1], false),
+            StripDir::Right if i + 1 < rows[r].len() => (&rows[r][i + 1], false),
+            StripDir::First if i > 0 => (&rows[r][0], false),
+            StripDir::Last if i + 1 < rows[r].len() => (&rows[r][rows[r].len() - 1], false),
+            StripDir::Up | StripDir::Down => {
+                let down = dir == StripDir::Down;
+                let pos = focused
+                    .as_deref()
+                    .and_then(|f| unit.members.iter().position(|m| m == f));
+                let inside = pos.and_then(|p| {
+                    if down {
+                        unit.members.get(p + 1)
+                    } else {
+                        p.checked_sub(1).and_then(|q| unit.members.get(q))
+                    }
+                });
+                if let Some(next) = inside.cloned() {
+                    self.focus_and_reveal(&next);
+                    return Ok(Some(next));
+                }
+                let other = if down {
+                    rows.get(r + 1)
+                } else {
+                    r.checked_sub(1).and_then(|q| rows.get(q))
+                };
+                let Some(other) = other else {
+                    return Ok(None);
+                };
+                let x = unit.rect.centre().x;
+                (&other[Self::nearest_across(other, x)], !down)
+            }
+            _ => return Ok(None),
+        };
+        let target = self.unit_target(unit, last);
+        if let Some(t) = &target {
+            self.focus_and_reveal(t);
+        }
+        Ok(target)
+    }
+
+    /// Focus `id` and bring it into view the least way ([`Self::reveal_focus`]).
+    fn focus_and_reveal(&mut self, id: &str) {
+        if self.fullscreen.active() {
+            self.focus(Some(id), true);
+            return;
+        }
+        self.focus(Some(id), false);
+        self.reveal_focus(id);
+    }
+
+    /// Bring the focused terminal `id` into view: its whole unit when that fits at
+    /// this zoom, else the terminal itself ([`Self::reveal`]).
+    fn reveal_focus(&mut self, id: &str) -> bool {
+        let zoom = self.camera_goal().zoom;
+        let unit = self.unit_of(id);
+        let unit_rect = self
+            .unit_list(zoom)
+            .into_iter()
+            .find(|u| u.id == unit)
+            .map(|u| u.rect);
+        let own = self.footprint_rect(id, zoom);
+        let rect = match (unit_rect, own) {
+            (Some(u), _) if self.fits_view(u, zoom) => u,
+            (_, Some(own)) => own,
+            (Some(u), None) => u,
+            (None, None) => return false,
+        };
+        self.reveal(rect)
+    }
+
+    /// Where the camera is going: its ease target, else where it is.
+    fn camera_goal(&self) -> CameraPose {
+        let cam = self.model.camera();
+        cam.target().unwrap_or(cam.pose())
+    }
+
+    /// The part of the view framing keeps to, in screen px: beside docked panels and
+    /// the kit's UI, a margin in from each edge (left, top, right, bottom).
+    fn reveal_area(&self) -> (f64, f64, f64, f64) {
+        let (vw, vh) = self.model.camera().view();
+        let edges = self.dock_edges();
+        let m = REVEAL_MARGIN_PX;
+        (
+            edges.left + m,
+            m,
+            (vw - edges.right - m).max(edges.left + m),
+            (vh - m).max(m),
+        )
+    }
+
+    /// Whether `rect` fits [`Self::reveal_area`] at `zoom`.
+    fn fits_view(&self, rect: Rect, zoom: f64) -> bool {
+        let (l, t, r, b) = self.reveal_area();
+        rect.width() * zoom <= r - l + 1e-6 && rect.height() * zoom <= b - t + 1e-6
+    }
+
+    /// Bring `rect` into the view beside the UI, panning the least it takes; zoom out
+    /// (and centre it) only when it cannot fit at this zoom. The one camera follow for
+    /// focus (strip focus, focus cycling, history). Whether the camera moves.
+    fn reveal(&mut self, rect: Rect) -> bool {
+        if self.fullscreen.active() {
+            return false;
+        }
+        let goal = self.camera_goal();
+        let zoom = goal.zoom;
+        if zoom <= 0.0 {
+            return false;
+        }
+        let target = if self.fits_view(rect, zoom) {
+            let (vw, vh) = self.model.camera().view();
+            let (l, t, r, b) = self.reveal_area();
+            let sbox = goal.to_screen_box(rect, vw, vh);
+            let dx = if sbox.left < l {
+                sbox.left - l
+            } else if sbox.right > r {
+                sbox.right - r
+            } else {
+                0.0
+            };
+            let dy = if sbox.top < t {
+                sbox.top - t
+            } else if sbox.bottom > b {
+                sbox.bottom - b
+            } else {
+                0.0
+            };
+            if dx.abs() < 0.5 && dy.abs() < 0.5 {
+                return false;
+            }
+            CameraPose {
+                x: goal.x + dx / zoom,
+                y: goal.y - dy / zoom,
+                zoom,
+            }
+        } else {
+            self.fit_target_in_dock(rect, DEFAULT_FIT_MARGIN, zoom)
+        };
+        self.pending_quench_wheel = true;
+        self.model.camera_mut().ease_to(target);
+        self.model.notify_changed();
+        true
+    }
+
+    /// The focused terminal's unit if it is on a row: its id, row and slot in the
+    /// store's rows (hidden units included).
+    fn focused_unit_slot(&self) -> Result<(String, usize, usize), String> {
+        let focused = self
+            .model
+            .focused_id()
+            .ok_or_else(|| "no terminal is focused".to_owned())?;
+        let unit = self.unit_of(focused);
+        let (r, i) = self
+            .model
+            .store()
+            .strips()
+            .find(&unit)
+            .ok_or_else(|| format!("{unit} floats: it is on no row (wall.strip.float off)"))?;
+        Ok((unit, r, i))
+    }
+
+    /// Write `state` as the rows and lay them out at the next layout.
+    fn set_strips(&mut self, state: crate::strips::StripsState) {
+        self.model.store_mut().set_strips(state);
+        self.strips_due = true;
+        self.model.notify_changed();
+    }
+
+    /// The slot a unit centred at `x` takes on row `row_id`, among its other units.
+    fn slot_by_x(&self, row_id: &str, unit: &str, x: f64) -> usize {
+        let bands = self.strip_bands();
+        let state = self.model.store().strips();
+        let Some(band) = bands.iter().find(|b| b.id == row_id) else {
+            return state
+                .rows
+                .iter()
+                .find(|r| r.id == row_id)
+                .map_or(0, |r| r.slots.len());
+        };
+        // Count in the store's slots, hidden units included, up to the shown unit
+        // the drop lands after.
+        let after: Vec<&String> = band
+            .units
+            .iter()
+            .filter(|(id, r)| id != unit && r.centre().x < x)
+            .map(|(id, _)| id)
+            .collect();
+        let row = state.rows.iter().find(|r| r.id == row_id);
+        match (after.last(), row) {
+            (Some(last), Some(row)) => row
+                .slots
+                .iter()
+                .filter(|s| s.as_str() != unit)
+                .position(|s| s == *last)
+                .map_or(0, |p| p + 1),
+            _ => 0,
+        }
+    }
+
+    /// `wall.strip.move <dir>`: move the focused terminal along the rows. Left and
+    /// right trade its unit's slot with the next unit's; up and down move the
+    /// terminal within its column, and past the column's end move the unit to the row
+    /// above or below (past the last row, a new row). With strips off, the arrows move
+    /// a pane within its group (`wall.pane.move`).
+    fn strip_move(&mut self, dir: StripDir) -> Result<String, String> {
+        if !self.model.config().strips {
+            let id = self
+                .model
+                .focused_id()
+                .map(str::to_owned)
+                .ok_or_else(|| "no terminal is focused".to_owned())?;
+            let d = match dir {
+                StripDir::Left => "left",
+                StripDir::Right => "right",
+                StripDir::Up => "up",
+                StripDir::Down => "down",
+                StripDir::First | StripDir::Last => {
+                    return Err("strips are off (wall.arrange auto on)".into())
+                }
+            };
+            return Ok(match WallApi::group_move_pane(self, &id, d)? {
+                Some(o) => format!("{id} traded places with {o}"),
+                None => format!("nothing {d} of {id} in its group"),
+            });
+        }
+        let (unit, r, i) = self.focused_unit_slot()?;
+        let mut state = self.model.store().strips().clone();
+        match dir {
+            StripDir::Left | StripDir::Right | StripDir::First | StripDir::Last => {
+                let shown: Vec<String> = self
+                    .rows_of_units()
+                    .into_iter()
+                    .flatten()
+                    .map(|u| u.id)
+                    .collect();
+                let slots = &state.rows[r].slots;
+                // The next shown unit that way, past hidden ones.
+                let to = match dir {
+                    StripDir::Left => slots[..i].iter().rposition(|s| shown.contains(s)),
+                    StripDir::Right => slots[i + 1..]
+                        .iter()
+                        .position(|s| shown.contains(s))
+                        .map(|p| p + i + 1),
+                    StripDir::First => (i > 0).then_some(0),
+                    _ => (i + 1 < slots.len()).then_some(slots.len() - 1),
+                };
+                let Some(to) = to else {
+                    return Ok(format!("{unit} is at the row's end"));
+                };
+                let row_id = state.rows[r].id.clone();
+                state.insert(&unit, &row_id, to);
+                self.set_strips(state);
+                Ok(format!("moved {unit} {}", dir.as_str()))
+            }
+            StripDir::Up | StripDir::Down => {
+                let focused = self
+                    .model
+                    .focused_id()
+                    .map(str::to_owned)
+                    .unwrap_or_default();
+                if unit != focused {
+                    let d = if dir == StripDir::Up { "up" } else { "down" };
+                    if let Ok(Some(other)) = WallApi::group_move_pane(self, &focused, d) {
+                        return Ok(format!("{focused} traded places with {other}"));
+                    }
+                }
+                let x = self
+                    .unit_list(self.arrange_zoom())
+                    .iter()
+                    .find(|u| u.id == unit)
+                    .map(|u| u.rect.centre().x)
+                    .unwrap_or(0.0);
+                let alone = state.rows[r].slots.len() == 1;
+                let to_row = match dir {
+                    StripDir::Up if r == 0 => {
+                        return Ok(format!("{unit} is on the top row"));
+                    }
+                    StripDir::Up => state.rows[r - 1].id.clone(),
+                    _ if r + 1 < state.rows.len() => state.rows[r + 1].id.clone(),
+                    _ if alone => return Ok(format!("{unit} is alone on the last row")),
+                    _ => state.new_row_id(),
+                };
+                let slot = self.slot_by_x(&to_row, &unit, x);
+                state.insert(&unit, &to_row, slot);
+                self.set_strips(state);
+                Ok(format!("moved {unit} to row {to_row}"))
+            }
+        }
+    }
+
+    /// `wall.strip.consume <left|right>` (niri's consume-or-expel): a terminal in a
+    /// column of two or more leaves it for a column of its own on that side; a
+    /// terminal alone joins the column on that side (a lone terminal there and it
+    /// make a new one). With strips off, `⌘[`/`⌘]` cycle focus as before.
+    fn strip_consume(&mut self, right: bool) -> Result<String, String> {
+        if !self.model.config().strips {
+            return Ok(match self.cycle_focus(if right { 1 } else { -1 }) {
+                Some(id) => format!("focused {id}"),
+                None => "nothing to focus".into(),
+            });
+        }
+        let focused = self
+            .model
+            .focused_id()
+            .map(str::to_owned)
+            .ok_or_else(|| "no terminal is focused".to_owned())?;
+        let (unit, r, i) = self.focused_unit_slot()?;
+        if unit != focused {
+            // Expel: out of its column, into a column of its own beside it.
+            WallApi::group_remove(self, std::slice::from_ref(&focused))?;
+            let mut state = self.model.store().strips().clone();
+            let row_id = state.rows[r].id.clone();
+            let at = state.find(&unit).map_or(i, |(_, j)| j);
+            state.insert(&focused, &row_id, if right { at + 1 } else { at });
+            self.set_strips(state);
+            return Ok(format!("{focused} left {unit}"));
+        }
+        let rows = self.rows_of_units();
+        let (sr, si) = self
+            .focused_slot(&rows)
+            .ok_or_else(|| format!("{unit} is not shown on a row"))?;
+        let next = if right {
+            rows[sr].get(si + 1)
+        } else {
+            si.checked_sub(1).and_then(|j| rows[sr].get(j))
+        };
+        let Some(next) = next.cloned() else {
+            return Ok(format!(
+                "no column {} of {focused}",
+                if right { "right" } else { "left" }
+            ));
+        };
+        if next.group {
+            WallApi::group_add(self, &next.id, std::slice::from_ref(&focused))?;
+            self.strips_due = true;
+            Ok(format!("{focused} joined {}", next.id))
+        } else {
+            let gid = WallApi::group_create(self, &[next.id.clone(), focused.clone()])?;
+            self.strips_due = true;
+            Ok(format!("{focused} and {} made {gid}", next.id))
+        }
+    }
+
+    /// `wall.strip.float [on|off|toggle] [id]`: take terminal `id`'s unit (default: the
+    /// focused terminal's) off the rows (it stays where it is), or put it back on its
+    /// section's row where it stands across.
+    fn strip_float(&mut self, mode: Option<&str>, id: Option<&str>) -> Result<String, String> {
+        let focused = id
+            .map(str::to_owned)
+            .or_else(|| self.model.focused_id().map(str::to_owned))
+            .ok_or_else(|| "no terminal is focused".to_owned())?;
+        let unit = self.unit_of(&focused);
+        let mut state = self.model.store().strips().clone();
+        let floats = state.floating.contains(&unit) || state.find(&unit).is_none();
+        let on = match mode {
+            None | Some("toggle") => !floats,
+            Some("on") => true,
+            Some("off") => false,
+            Some(other) => {
+                return Err(format!(
+                    "wall.strip.float: expected on, off or toggle, got '{other}'"
+                ))
+            }
+        };
+        if on {
+            state.remove(&unit);
+            state.floating.insert(unit.clone());
+            self.set_strips(state);
+            return Ok(format!("{unit} floats"));
+        }
+        let units = self.unit_list(self.arrange_zoom());
+        let Some(u) = units.iter().find(|u| u.id == unit) else {
+            return Err(format!("{unit} is not shown"));
+        };
+        let row = self.strip_units(std::slice::from_ref(u))[0].row.clone();
+        let slot = self.slot_by_x(&row, &unit, u.rect.centre().x);
+        state.insert(&unit, &row, slot);
+        self.set_strips(state);
+        Ok(format!("{unit} is on row {row}"))
+    }
+
+    /// `wall.strip.sort`: put each row's units in name order, once. How many rows
+    /// changed order.
+    fn strip_sort(&mut self) -> usize {
+        let mut state = self.model.store().strips().clone();
+        let before = state.clone();
+        let key = |id: &str| -> String {
+            if self.groups.group(id).is_some() {
+                self.groups
+                    .name_of(id, &|t| self.model.shown_name(t))
+                    .unwrap_or_else(|_| id.to_owned())
+                    .to_lowercase()
+            } else {
+                self.model.name_of(id).to_lowercase()
+            }
+        };
+        crate::strips::sort(&mut state, &key);
+        let changed = state
+            .rows
+            .iter()
+            .zip(&before.rows)
+            .filter(|(a, b)| a != b)
+            .count();
+        self.set_strips(state);
+        changed
+    }
+
+    /// The unit a drag of `id` (a title bar, a header) moves on the rows: a lone
+    /// terminal or a top-level group, while strips are on and not in fullscreen.
+    fn strip_drag_unit(&self, id: &str) -> Option<String> {
+        if !self.model.config().strips || self.fullscreen.active() || !self.unit_exists(id) {
+            return None;
+        }
+        Some(id.to_owned())
+    }
+
+    /// The insert hint for dropping unit `id` at `world`: a bar in the gap it would
+    /// take, or `None` off every row (it would float).
+    fn strip_drop_hint(&self, id: &str, world: Point) -> Option<DropPreview> {
+        let unit = self.strip_drag_unit(id)?;
+        let units = self.unit_list(self.arrange_zoom());
+        let bands = self.strip_bands_of(&units);
+        let w = units
+            .iter()
+            .find(|u| u.id == unit)
+            .map_or(0.0, |u| u.rect.width());
+        let (gap, row_gap) = self.strip_gaps();
+        let (row, slot) = crate::strips::slot_at(&bands, &unit, world, w * 0.5, row_gap * 0.5)?;
+        let band = bands.iter().find(|b| b.id == row)?;
+        let zoom = self.model.camera().zoom().max(1e-9);
+        let bar = (INSERT_HINT_PX / zoom).max(gap * 0.25);
+        Some(DropPreview {
+            rect: crate::strips::insert_hint(band, &unit, slot, gap, bar),
+            ok: true,
+        })
+    }
+
+    /// Drop unit `id` at `world`: into the slot under it, or off every row (it
+    /// floats where it is). Whether it was a unit the rows take.
+    fn strip_drop(&mut self, id: &str, world: Point) -> bool {
+        let Some(unit) = self.strip_drag_unit(id) else {
+            return false;
+        };
+        let units = self.unit_list(self.arrange_zoom());
+        let bands = self.strip_bands_of(&units);
+        let w = units
+            .iter()
+            .find(|u| u.id == unit)
+            .map_or(0.0, |u| u.rect.width());
+        let (_, row_gap) = self.strip_gaps();
+        let mut state = self.model.store().strips().clone();
+        match crate::strips::slot_at(&bands, &unit, world, w * 0.5, row_gap * 0.5) {
+            Some((row, slot)) => {
+                // `slot` counts shown units; the store's row may hold hidden ones too.
+                let x = bands
+                    .iter()
+                    .find(|b| b.id == row)
+                    .and_then(|b| {
+                        b.units
+                            .iter()
+                            .filter(|(u, _)| *u != unit)
+                            .nth(slot)
+                            .map(|(_, r)| r.centre().x - 1e-3)
+                    })
+                    .unwrap_or(f64::INFINITY);
+                let at = self.slot_by_x(&row, &unit, x);
+                state.insert(&unit, &row, at);
+            }
+            None => {
+                state.remove(&unit);
+                state.floating.insert(unit);
+            }
+        }
+        self.set_strips(state);
+        true
+    }
+
+    /// What the strips look like, for a reader (the minimap, the overview): the rows
+    /// in order with their shown units' world boxes at the camera's zoom, the units
+    /// off the rows (every unit while strips are off), and the part of the world in
+    /// view beside the UI. Built fresh on each call.
+    fn strips_view(&self) -> crate::strips::StripsView {
+        use crate::strips::{RowView, StripsView, UnitView};
+        let cam = self.model.camera();
+        let zoom = cam.zoom();
+        let focused = self.model.focused_id().map(|f| self.unit_of(f));
+        let units = self.units(zoom);
+        let view_of = |u: &WallUnit| UnitView {
+            id: u.id.clone(),
+            group: u.group,
+            label: if u.group {
+                self.groups
+                    .name_of(&u.id, &|id| self.model.shown_name(id))
+                    .unwrap_or_else(|_| u.id.clone())
+            } else {
+                self.model.name_of(&u.id)
+            },
+            rect: u.rect,
+            focused: focused.as_deref() == Some(u.id.as_str()),
+            attention: u
+                .members
+                .iter()
+                .any(|tid| self.terminal_needs_attention(tid)),
+        };
+        let state = self.model.store().strips();
+        let mut rows: Vec<RowView> = Vec::new();
+        let mut floating = Vec::new();
+        for u in &units {
+            let row = if self.model.config().strips {
+                state.find(&u.id).map(|(r, _)| &state.rows[r].id)
+            } else {
+                None
+            };
+            match row {
+                Some(row_id) => match rows.iter_mut().find(|r| &r.id == row_id) {
+                    Some(r) => r.units.push(view_of(u)),
+                    None => rows.push(RowView {
+                        id: row_id.clone(),
+                        label: crate::strips::row_label(row_id),
+                        units: vec![view_of(u)],
+                    }),
+                },
+                None => floating.push(view_of(u)),
+            }
+        }
+        let mut viewport = cam.visible_rect();
+        if zoom > 0.0 {
+            viewport.min_x = (viewport.min_x + self.ui_covers_left / zoom).min(viewport.max_x);
+        }
+        let mut all: Vec<Rect> = units.iter().map(|u| u.rect).collect();
+        all.push(viewport);
+        let bounds = crate::layout::union_rect(&all).unwrap_or(viewport);
+        StripsView {
+            rows,
+            floating,
+            viewport,
+            bounds,
+        }
     }
 
     fn hide_terminal(&mut self, id: &str) -> bool {
@@ -4272,45 +5321,6 @@ impl WallCore {
         self.groups.shown_members(&view, gid).unwrap_or_default()
     }
 
-    fn top_units(&self) -> Vec<(bool, String, Vec<String>, Rect)> {
-        let zoom = self.model.camera().zoom();
-        let mut raw: Vec<(bool, String, Vec<String>, Rect)> = Vec::new();
-        let mut grouped: HashSet<String> = HashSet::new();
-        for gid in self.groups.ids() {
-            let members = self.group_pane_order(&gid);
-            if members.is_empty() {
-                continue;
-            }
-            let rects: Vec<Rect> = members
-                .iter()
-                .filter_map(|id| self.canvas_window_rect(id, zoom))
-                .collect();
-            if let Some(bounds) = union_rect(&rects) {
-                for m in &members {
-                    grouped.insert(m.clone());
-                }
-                raw.push((true, gid, members, bounds));
-            }
-        }
-        for id in self.model.shown_order() {
-            if !grouped.contains(&id) {
-                if let Some(rect) = self.canvas_window_rect(&id, zoom) {
-                    raw.push((false, id.clone(), vec![id], rect));
-                }
-            }
-        }
-        let items: Vec<ReadingItem> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, (_, _, _, rect))| ReadingItem::new(i.to_string(), *rect))
-            .collect();
-        reading_order(&items)
-            .into_iter()
-            .filter_map(|s| s.parse::<usize>().ok())
-            .map(|i| raw[i].clone())
-            .collect()
-    }
-
     fn cycle_focus(&mut self, dir: i32) -> Option<String> {
         let zoom = self.model.camera().zoom();
         let focused = self.model.focused_id().map(str::to_owned);
@@ -4343,9 +5353,9 @@ impl WallCore {
                     .collect();
                 reading_order(&items)
             } else {
-                self.top_units()
+                self.units(zoom)
                     .into_iter()
-                    .flat_map(|(_, _, members, _)| members)
+                    .flat_map(|u| u.members)
                     .collect()
             }
         });
@@ -4355,16 +5365,14 @@ impl WallCore {
     }
 
     fn cycle_group_focus(&mut self, dir: i32) -> Option<String> {
-        let units = self.top_units();
+        let units = self.units(self.model.camera().zoom());
         if units.is_empty() {
             return None;
         }
         let focused = self.model.focused_id().map(str::to_owned);
-        let cur_idx = focused.as_deref().and_then(|f| {
-            units
-                .iter()
-                .position(|(_, _, members, _)| members.iter().any(|m| m == f))
-        });
+        let cur_idx = focused
+            .as_deref()
+            .and_then(|f| units.iter().position(|u| u.members.iter().any(|m| m == f)));
         let idx = match cur_idx {
             None => {
                 if dir > 0 {
@@ -4378,7 +5386,12 @@ impl WallCore {
                 (i as isize + step).rem_euclid(units.len() as isize) as usize
             }
         };
-        let (is_group, unit_id, members, unit_rect) = &units[idx];
+        let WallUnit {
+            group: is_group,
+            id: unit_id,
+            members,
+            rect: unit_rect,
+        } = &units[idx];
         let mut target = members[0].clone();
         if *is_group && members.len() > 1 {
             for h in self.model.focus_history().iter().rev() {
@@ -6229,10 +7242,12 @@ impl WallApi for WallCore {
     }
 
     fn fullscreen_enter_default(&mut self, id: &str) -> Result<bool, String> {
+        self.overview_exit(false);
         Ok(self.with_fullscreen(|fs, host| fs.enter_default(host, id)))
     }
 
     fn fullscreen_enter(&mut self, id: &str, return_group: Option<&str>) -> Result<bool, String> {
+        self.overview_exit(false);
         let opts = EnterOptions {
             return_group: return_group.map(str::to_owned),
             solo_override: true,
@@ -6241,6 +7256,7 @@ impl WallApi for WallCore {
     }
 
     fn fullscreen_enter_group(&mut self, gid: &str) -> Result<bool, String> {
+        self.overview_exit(false);
         Ok(self.with_fullscreen(|fs, host| fs.enter_group(host, gid)))
     }
 
@@ -6370,11 +7386,79 @@ impl WallApi for WallCore {
         if let Some(by) = by {
             self.config_set("arrangeBy", json!(by.as_str()))?;
         }
-        Ok(self.arrange_wall(true))
+        Ok(self.arrange_wall())
+    }
+
+    fn strip_focus(&mut self, dir: &str) -> Result<Option<String>, String> {
+        let dir = StripDir::parse(dir).ok_or_else(|| {
+            format!("a strip goes left, right, up, down, first or last, not '{dir}'")
+        })?;
+        WallCore::strip_focus(self, dir)
+    }
+
+    fn strip_move(&mut self, dir: &str) -> Result<String, String> {
+        let dir = StripDir::parse(dir)
+            .filter(|d| !matches!(d, StripDir::First | StripDir::Last))
+            .ok_or_else(|| format!("a unit moves left, right, up or down, not '{dir}'"))?;
+        WallCore::strip_move(self, dir)
+    }
+
+    fn strip_consume(&mut self, dir: &str) -> Result<String, String> {
+        let right = match dir {
+            "left" => false,
+            "right" => true,
+            other => return Err(format!("consume takes left or right, not '{other}'")),
+        };
+        WallCore::strip_consume(self, right)
+    }
+
+    fn strip_float(&mut self, mode: Option<&str>, id: Option<&str>) -> Result<String, String> {
+        WallCore::strip_float(self, mode, id)
+    }
+
+    fn strip_sort(&mut self) -> Result<usize, String> {
+        Ok(WallCore::strip_sort(self))
     }
 
     fn go_to_unit(&mut self, n: usize) -> Result<String, String> {
         WallCore::go_to_unit(self, n)
+    }
+
+    fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
+        WallCore::go_to_unit_id(self, id)
+    }
+
+    fn attention(&mut self, dir: i32) -> Result<Option<String>, String> {
+        Ok(WallCore::attention(self, dir))
+    }
+
+    fn pan_to(&mut self, x: f64, y: f64) -> Result<(), String> {
+        WallCore::pan_to(self, x, y)
+    }
+
+    fn overview(&mut self, mode: &str) -> Result<bool, String> {
+        match mode {
+            "on" => self.overview_enter(),
+            "off" => {
+                self.overview_exit(true);
+                Ok(false)
+            }
+            "toggle" => {
+                if self.overview_saved_camera.is_some() {
+                    self.overview_exit(true);
+                    Ok(false)
+                } else {
+                    self.overview_enter()
+                }
+            }
+            other => Err(format!(
+                "wall.overview takes toggle, on or off, not '{other}'"
+            )),
+        }
+    }
+
+    fn cycle_column_width(&mut self, step: i32) -> Result<(String, f64, usize), String> {
+        WallCore::cycle_column_width(self, step)
     }
 
     fn group_move(&mut self, gid: &str, dx: f64, dy: f64) -> Result<(), String> {
@@ -7445,6 +8529,56 @@ impl WallApi for WallCore {
     }
 }
 
+/// Pick the next (`step >= 0`) or previous (`step < 0`) fraction from sorted `presets`,
+/// treating widths within `eps` of a preset as sitting on that preset so integer-column
+/// quantization never stalls cycling.
+fn pick_width_preset(presets: &[f64], cur_frac: f64, eps: f64, step: i32) -> f64 {
+    debug_assert!(!presets.is_empty());
+    let closest = presets
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - cur_frac).abs().total_cmp(&(*b - cur_frac).abs()));
+    if let Some((idx, &val)) = closest {
+        if (val - cur_frac).abs() <= eps {
+            let next = if step >= 0 {
+                (idx + 1) % presets.len()
+            } else {
+                (idx + presets.len() - 1) % presets.len()
+            };
+            return presets[next];
+        }
+    }
+    if step >= 0 {
+        presets
+            .iter()
+            .copied()
+            .find(|&p| p > cur_frac + eps)
+            .unwrap_or(presets[0])
+    } else {
+        presets
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < cur_frac - eps)
+            .unwrap_or(presets[presets.len() - 1])
+    }
+}
+
+/// Character columns needed so a terminal body (`(cols * stride.x + 2 * padding.x) * scale`)
+/// matches `world_w`, clamped to `[MIN_PANE_COLS, MAX_CELLS]`.
+fn cols_for_world_width(world_w: f64, scale: f64, geom: CellGeometry) -> u32 {
+    let s = scale.max(1e-6);
+    let stride_x = geom.stride.x.max(1e-6);
+    let raw = ((world_w / s - 2.0 * geom.padding.x) / stride_x).round();
+    if !raw.is_finite() {
+        return crate::model::MIN_PANE_COLS;
+    }
+    (raw as i64).clamp(
+        i64::from(crate::model::MIN_PANE_COLS),
+        i64::from(crate::menu::MAX_CELLS),
+    ) as u32
+}
+
 // ── Core `terminal.*` verbs on the shared router ─────────────────────────────
 
 fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
@@ -8305,6 +9439,14 @@ impl PointerHost for PointerBridge<'_, '_> {
         })
     }
 
+    fn strip_drop(&mut self, id: &str, world: Point) -> Option<DropPreview> {
+        self.router.context.strip_drop_hint(id, world)
+    }
+
+    fn strip_drop_end(&mut self, id: &str, world: Point) -> bool {
+        self.router.context.strip_drop(id, world)
+    }
+
     fn resize_split(&mut self, group_id: &str, rect: Rect) {
         let gid = group_id.to_owned();
         let _ = self
@@ -8430,6 +9572,7 @@ impl WallCore {
             terminals,
             groups,
             clips: store.clips().clone(),
+            strips: store.strips().clone(),
         }
     }
 
@@ -8585,6 +9728,9 @@ impl WallCore {
             crate::clips::sweep(&mut clips);
         }
         self.model.store_mut().set_clips(clips);
+        // The rows go back whole; the next layout drops what the wall no longer has.
+        self.model.store_mut().set_strips(to.strips.clone());
+        self.strips_due = true;
 
         for (id, t) in &to.terminals {
             let Some(now) = self.model.terminal(id) else {
@@ -8703,6 +9849,7 @@ impl WallCore {
             terminals,
             groups,
             clips: now.clips.clone(),
+            strips: now.strips.clone(),
         }
     }
 
@@ -8799,6 +9946,7 @@ impl WallCore {
             terminals,
             groups,
             clips: layout.clips.clone(),
+            strips: layout.strips.clone(),
         }
     }
 }
@@ -9000,6 +10148,11 @@ impl Wall {
         self.router.context.strips_view()
     }
 
+    /// Whether overview mode (`wall.overview`, `⌘O`) is currently active.
+    pub fn in_overview(&self) -> bool {
+        self.router.context.overview_saved_camera.is_some()
+    }
+
     /// Update the logical viewport size in px and display scale factor.
     pub fn set_viewport(&mut self, width: f64, height: f64, scale_factor: f64) {
         let w = width.max(1.0);
@@ -9155,6 +10308,23 @@ impl Wall {
         }
         self.router.context.pending_link_click = None;
         self.router.context.set_hovered_link(None);
+        if self.router.context.overview_saved_camera.is_some()
+            && event.button == Some(Button::Left)
+            && !event.mods.ctrl
+            && !event.mods.alt
+            && !event.mods.shift
+        {
+            if let Some((uid, is_group, clicked_tid)) =
+                self.router.context.overview_unit_at(event.x, event.y)
+            {
+                self.router.context.pending_overview_pick =
+                    Some((uid, is_group, clicked_tid, Point::new(event.x, event.y)));
+                self.sync_pointer_flags();
+                self.router.context.model.notify_changed();
+                return;
+            }
+        }
+        self.router.context.pending_overview_pick = None;
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9176,6 +10346,11 @@ impl Wall {
                 self.router.context.pending_link_click = None;
             }
         }
+        if let Some((_, _, _, start)) = &self.router.context.pending_overview_pick {
+            if (event.x - start.x).hypot(event.y - start.y) > DRAG_SLOP_PX {
+                self.router.context.pending_overview_pick = None;
+            }
+        }
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9187,6 +10362,15 @@ impl Wall {
             let hit_label = self.router.context.hit_map_label(event.x, event.y);
             self.router.context.set_hovered_label(hit_label.as_deref());
             self.router.context.update_hovered_link(event.mods, screens);
+            if self.router.context.overview_saved_camera.is_some()
+                && self
+                    .router
+                    .context
+                    .overview_unit_at(event.x, event.y)
+                    .is_some()
+            {
+                self.router.context.set_cursor(CursorIcon::Pointer);
+            }
         } else {
             self.router.context.set_hovered_link(None);
         }
@@ -9199,6 +10383,26 @@ impl Wall {
         self.router.context.last_pointer_screen = Some(Point::new(event.x, event.y));
         self.router.context.last_pointer_mods = event.mods;
         if event.button == Some(Button::Left) {
+            if let Some((uid, is_group, clicked_tid, start)) =
+                self.router.context.pending_overview_pick.take()
+            {
+                if (event.x - start.x).hypot(event.y - start.y) <= DRAG_SLOP_PX {
+                    self.router.context.overview_exit(false);
+                    if is_group {
+                        if let Some(tid) = clicked_tid {
+                            self.router.context.focus(Some(&tid), false);
+                            let _ = self.router.context.frame_group(&uid);
+                        } else {
+                            let _ = self.router.context.focus_and_frame_unit(&uid, true);
+                        }
+                    } else {
+                        let _ = self.router.context.focus_and_frame_unit(&uid, false);
+                    }
+                }
+                self.sync_pointer_flags();
+                self.router.context.model.notify_changed();
+                return;
+            }
             if let Some((tid, start, url)) = self.router.context.pending_link_click.take() {
                 if (event.x - start.x).hypot(event.y - start.y) <= DRAG_SLOP_PX
                     && is_allowed_url_scheme(&url)
@@ -9256,6 +10460,7 @@ impl Wall {
         self.router.context.tie_armed = false;
         self.router.context.cancel_close_hold();
         self.router.context.pending_link_click = None;
+        self.router.context.pending_overview_pick = None;
         self.router.context.last_pointer_mods = Mods::default();
         {
             let mut bridge = PointerBridge {
@@ -9310,6 +10515,7 @@ impl Wall {
     pub fn pointer_cancel(&mut self, event: &PointerEvent) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
         self.router.context.pending_link_click = None;
+        self.router.context.pending_overview_pick = None;
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9331,6 +10537,9 @@ impl Wall {
     /// header, or fits all on empty canvas).
     pub fn pointer_double_click(&mut self, event: &PointerEvent) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
+        if self.router.context.overview_saved_camera.is_some() {
+            return;
+        }
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9346,6 +10555,15 @@ impl Wall {
     pub fn press_label(&mut self, id: &str, event: &PointerEvent) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
         self.router.context.model.close_menu();
+        if self.router.context.overview_saved_camera.is_some() && event.button == Some(Button::Left)
+        {
+            let (uid, is_group, clicked_tid) = self.router.context.overview_unit_for_terminal(id);
+            self.router.context.pending_overview_pick =
+                Some((uid, is_group, clicked_tid, Point::new(event.x, event.y)));
+            self.sync_pointer_flags();
+            self.router.context.model.notify_changed();
+            return;
+        }
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9550,6 +10768,14 @@ impl Wall {
             if self.router.context.palette_open {
                 self.router.context.palette_open = false;
                 self.router.context.model.notify_changed();
+                return KeyDecision::Chord {
+                    command: None,
+                    blur_field: false,
+                    release_close_hold: true,
+                };
+            }
+            if self.router.context.overview_exit(true) {
+                self.sync_pointer_flags();
                 return KeyDecision::Chord {
                     command: None,
                     blur_field: false,

@@ -61,6 +61,10 @@ pub struct Panels {
     /// The UI kit's theme (read once from the settings) and its egui state.
     kit_theme: Option<ui_kit::Theme>,
     pub kit: crate::kit::KitState,
+    /// The kit's minimap state (bottom-right corner, draws `Wall::strips_view()`).
+    pub minimap: crate::minimap::MinimapState,
+    /// Whether the minimap was drawn on the last pass (drives [`Self::follows_camera`]).
+    minimap_shown: bool,
     /// How far from the left the kit's shell covered the canvas on the last pass, in
     /// points; handed to the wall after it ([`Self::sync_after_pass`]).
     kit_covers_left: f64,
@@ -111,6 +115,7 @@ impl Panels {
                 .any(|t| t.close_hold_progress.is_some())
             || (!self.wall_dragging && described.title_bars.iter().any(|b| b.hovered))
             || !described.selection_outlines.is_empty()
+            || (self.minimap_shown && described.fullscreen_backdrop.is_none())
     }
 
     /// Whether a title bar's close hold is running (its ring fills over time).
@@ -768,12 +773,31 @@ impl Panels {
             settings_open && ctx.memory(|m| m.has_focus(egui::Id::new(SETTINGS_SEARCH_ID)));
 
         self.kit_covers_left = 0.0;
+        self.minimap_shown = false;
         if let Some(shell) = &shell {
             let theme = self
                 .kit_theme
                 .get_or_insert_with(crate::kit::configured_theme);
             self.kit_covers_left =
                 f64::from(crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out));
+            if wall.config().minimap {
+                let strips = wall.strips_view();
+                self.minimap_shown = crate::minimap::show(
+                    ctx,
+                    theme,
+                    &crate::minimap::MinimapInput {
+                        strips: &strips,
+                        covered_left: self.kit_covers_left as f32,
+                        in_overview: wall.in_overview(),
+                    },
+                    &mut self.minimap,
+                    &mut out,
+                );
+            } else {
+                self.minimap.clear();
+            }
+        } else {
+            self.minimap.clear();
         }
 
         // The UI kit's gallery (`wall.kit`): every primitive over the canvas, to look at.
@@ -1148,6 +1172,16 @@ impl Panels {
             },
         ));
 
+        if let Some(rect) = self.minimap.last_rect {
+            lines.push(format!(
+                "minimap rect={} units={} viewport={} close={}",
+                fmt_rect(rect),
+                self.minimap.unit_rects.len(),
+                fmt_opt_rect(self.minimap.viewport_rect),
+                fmt_opt_rect(self.minimap.close_rect),
+            ));
+        }
+
         lines.join("\n")
     }
 
@@ -1423,6 +1457,7 @@ fn build_menu_state(wall: &Wall, snap: &WallSnapshot, described: &WallFrame) -> 
             menu_sizes: snap.config.menu_sizes.clone(),
             snap: snap.config.snap,
             grid_show: snap.config.grid_show,
+            strips: snap.config.strips,
         },
         terminals: snap
             .terminals
@@ -2746,5 +2781,124 @@ mod tests {
         let closed = person_pass(2.1, vec![key(egui::Key::Escape)], &mut wall);
         assert_eq!(closed, vec!["wall.menu close".to_owned()]);
         assert!(wall.menu().is_none());
+    }
+
+    #[test]
+    fn kit_minimap_mounts_follows_camera_clicks_unit_and_hides_via_knob_or_fullscreen() {
+        let ctx = egui::Context::default();
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let mut wall = test_wall();
+        wall.terminal_appeared(TerminalAppeared::new("t2", 100, 30).with_title("shell2"));
+        let _ = wall.run("wall.arrange");
+        let _ = wall.tick(5.0, 10_000.0);
+        let mut panels = Panels::new();
+        let _ = wall.run("wall.config uiShell true");
+        let _ = wall.run("wall.config minimap true");
+
+        // Warm up two passes: minimap mounts and `follows_camera` tracks it.
+        for t in [0.0, 0.05] {
+            let _ = run_pass_at(&ctx, t, Vec::new(), &mut panels, &mut wall);
+        }
+        assert!(panels.minimap.last_rect.is_some(), "minimap mounted");
+        let frame = wall.frame();
+        assert!(
+            panels.follows_camera(&frame),
+            "mounted minimap must follow the camera so viewport outline updates"
+        );
+        let where_text = panels.format_where(&wall, &frame);
+        assert!(where_text.contains("minimap rect="), "{where_text}");
+
+        // Click `t2` in the minimap: emits `wall.go t2` and focuses `t2`.
+        let _ = wall.run("wall.focus t1");
+        assert_eq!(wall.focused_id(), Some("t1"));
+        let t2_pt = panels
+            .minimap
+            .unit_rects
+            .iter()
+            .find(|(id, _)| id == "t2")
+            .expect("t2 in minimap")
+            .1
+            .center();
+        let _ = run_pass_at(
+            &ctx,
+            0.1,
+            vec![egui::Event::PointerMoved(t2_pt)],
+            &mut panels,
+            &mut wall,
+        );
+        let _ = run_pass_at(
+            &ctx,
+            0.15,
+            vec![egui::Event::PointerButton {
+                pos: t2_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut panels,
+            &mut wall,
+        );
+        let (verbs, _) = run_pass_at(
+            &ctx,
+            0.2,
+            vec![egui::Event::PointerButton {
+                pos: t2_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut panels,
+            &mut wall,
+        );
+        assert_eq!(verbs, vec!["wall.go t2"]);
+        assert_eq!(wall.focused_id(), Some("t2"));
+
+        // Entering fullscreen hides the minimap and clears `follows_camera`.
+        let _ = wall.run("wall.fullscreen on t2");
+        let _ = run_pass_at(&ctx, 0.3, Vec::new(), &mut panels, &mut wall);
+        assert!(panels.minimap.last_rect.is_none());
+        assert!(!panels.follows_camera(&wall.frame()));
+        let _ = wall.run("wall.fullscreen off");
+        let _ = run_pass_at(&ctx, 0.35, Vec::new(), &mut panels, &mut wall);
+        assert!(panels.minimap.last_rect.is_some());
+
+        // Clicking the hide button sets `minimap` false and unmounts the minimap.
+        let close_pt = panels.minimap.close_rect.expect("close button").center();
+        let _ = run_pass_at(
+            &ctx,
+            0.4,
+            vec![egui::Event::PointerMoved(close_pt)],
+            &mut panels,
+            &mut wall,
+        );
+        let _ = run_pass_at(
+            &ctx,
+            0.45,
+            vec![egui::Event::PointerButton {
+                pos: close_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut panels,
+            &mut wall,
+        );
+        let (hide_verbs, _) = run_pass_at(
+            &ctx,
+            0.5,
+            vec![egui::Event::PointerButton {
+                pos: close_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut panels,
+            &mut wall,
+        );
+        assert_eq!(hide_verbs, vec!["wall.config minimap false"]);
+        assert!(!wall.config().minimap);
+        let _ = run_pass_at(&ctx, 0.55, Vec::new(), &mut panels, &mut wall);
+        assert!(panels.minimap.last_rect.is_none());
+        assert!(!panels.follows_camera(&wall.frame()));
     }
 }

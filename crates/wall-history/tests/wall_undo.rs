@@ -6,6 +6,8 @@ use wall_history::LinearHistory;
 
 fn wall_with(ids: &[&str]) -> Wall {
     let mut wall = Wall::in_memory(WallOptions::default());
+    // Free canvas: these steps move terminals by hand, off any row slot.
+    assert!(wall.run("wall.config strips false").text.starts_with("OK"));
     for id in ids {
         wall.terminal_appeared(TerminalAppeared::adopted(*id, 80, 24));
     }
