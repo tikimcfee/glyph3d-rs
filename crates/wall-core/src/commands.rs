@@ -793,6 +793,10 @@ pub trait WallApi {
     fn pan_to(&mut self, _x: f64, _y: f64) -> Result<(), String> {
         Err("this wall does not pan by verb".into())
     }
+    /// Enter, exit, or toggle overview mode (`toggle|on|off`); returns whether overview is now active.
+    fn overview(&mut self, _mode: &str) -> Result<bool, String> {
+        Err("this wall has no overview".into())
+    }
     fn close_terminal(&mut self, id: &str) -> Result<CommandReply, String>;
     fn rename_terminal(&mut self, id: &str, name: &str) -> Result<(), String>;
     fn terminal_name(&self, id: &str) -> String;
@@ -1804,6 +1808,26 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 None => "no agent waiting".to_owned(),
             };
             Ok(CommandReply::ok(msg, Some(json!({ "id": to }))))
+        },
+    );
+
+    reg(
+        router,
+        "wall.overview",
+        "[toggle|on|off]",
+        "Zoom out to every row (⌘O): click a unit to focus and frame it, or press Esc / ⌘O to put the camera back",
+        |args, wall| {
+            let what = args.first().map_or("toggle", String::as_str);
+            if !matches!(what, "toggle" | "on" | "off") {
+                return Err(format!(
+                    "wall.overview takes toggle, on or off, not '{what}'"
+                ));
+            }
+            let active = wall.overview(what)?;
+            Ok(CommandReply::ok(
+                if active { "overview on" } else { "overview off" },
+                Some(json!({ "overview": active })),
+            ))
         },
     );
 
@@ -5524,8 +5548,8 @@ mod tests {
         // wall.agent.{new,form} + wall.kit
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
-        // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.pan + call + help.
-        assert_eq!(cmds.len(), 133);
+        // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.overview + wall.pan + call + help.
+        assert_eq!(cmds.len(), 134);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

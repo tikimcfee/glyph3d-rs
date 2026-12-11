@@ -13600,3 +13600,147 @@ fn wall_pan_centers_viewport_beside_left_ui() {
     assert!(h.wall.run("wall.pan NaN 0").is_err());
     assert!(h.wall.run("wall.pan 10").is_err());
 }
+
+/// Overview (`wall.overview toggle`, `⌘O`): saves camera, fits every row, `Esc` / `⌘O`
+/// restores saved camera without forwarding `Esc` to terminals, and clicking a unit
+/// focuses+frames it and leaves overview.
+#[test]
+fn overview_saves_camera_restores_on_esc_and_o_and_picks_unit_on_click() {
+    let mut h = Harness::new();
+    // Empty wall refuses overview.
+    assert!(h.wall.run("wall.overview on").is_err());
+    assert!(!h.wall.in_overview());
+
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    let t4 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
+    // Spread units far apart so overview zoom differs sharply from single-terminal framing.
+    h.run_ok(&format!("wall.group.move {gid} -300 200"));
+    h.run_ok("wall.arrange");
+    h.run_ok(&format!("wall.reveal {t3}"));
+    h.settle();
+    let saved_pose = h.wall.camera().pose();
+    assert_eq!(h.wall.focused_id(), Some(t3.as_str()));
+
+    // ⌘O enters overview and zooms out to fit every unit.
+    let mods = wall_core::chord::chord_mods();
+    h.key_press("o", "KeyO", mods);
+    assert!(h.wall.in_overview());
+    h.settle();
+    let overview_pose = h.wall.camera().pose();
+    assert!(
+        overview_pose.zoom < saved_pose.zoom * 0.9,
+        "overview zoomed out: {overview_pose:?} vs {saved_pose:?}"
+    );
+
+    // Escape restores the saved camera and does NOT reach the focused terminal.
+    h.keys_sent.clear();
+    h.key_press("Escape", "Escape", MODS_NONE);
+    assert!(!h.wall.in_overview());
+    assert!(
+        h.keys_sent.is_empty(),
+        "Escape must not leak to focused terminal"
+    );
+    h.settle();
+    let after_esc = h.wall.camera().pose();
+    assert!(
+        (after_esc.x - saved_pose.x).abs() < 1e-3
+            && (after_esc.y - saved_pose.y).abs() < 1e-3
+            && (after_esc.zoom - saved_pose.zoom).abs() < 1e-3,
+        "after Esc {after_esc:?} != saved {saved_pose:?}"
+    );
+
+    // Enter overview again, then ⌘O toggles back and restores saved pose.
+    h.key_press("o", "KeyO", mods);
+    assert!(h.wall.in_overview());
+    h.settle();
+    h.key_press("o", "KeyO", mods);
+    assert!(!h.wall.in_overview());
+    h.settle();
+    let after_toggle = h.wall.camera().pose();
+    assert!(
+        (after_toggle.x - saved_pose.x).abs() < 1e-3
+            && (after_toggle.y - saved_pose.y).abs() < 1e-3
+            && (after_toggle.zoom - saved_pose.zoom).abs() < 1e-3,
+        "after ⌘O toggle {after_toggle:?} != saved {saved_pose:?}"
+    );
+
+    // Enter overview, drag past slop on t4: must NOT pick t4 or leave overview.
+    h.run_ok("wall.overview on");
+    h.settle();
+    let t4_rect = h.wall.terminal_rect(&t4).expect("t4 rect");
+    let t4_screen = h.screen_pt(rect_center(t4_rect));
+    let down = h.ptr(t4_screen, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let moved = h.ptr(
+        Point::new(t4_screen.x + 20.0, t4_screen.y),
+        None,
+        Buttons::LEFT,
+        MODS_NONE,
+    );
+    h.wall.pointer_move(&moved, &h.screens);
+    let up = h.ptr(
+        Point::new(t4_screen.x + 20.0, t4_screen.y),
+        Some(Button::Left),
+        Buttons::NONE,
+        MODS_NONE,
+    );
+    h.wall.pointer_up(&up, &h.screens);
+    assert!(h.wall.in_overview(), "drag must not pick unit");
+    assert_eq!(h.wall.focused_id(), Some(t3.as_str()));
+
+    // Blur while pending pick is held clears it cleanly.
+    let down = h.ptr(t4_screen, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    h.wall.blur();
+    let up = h.ptr(t4_screen, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    h.wall.pointer_up(&up, &h.screens);
+    assert!(h.wall.in_overview(), "blur cancels pending pick");
+
+    // Plain click on lone terminal t4 focuses + frames t4 and leaves overview.
+    h.click_world(rect_center(t4_rect), MODS_NONE);
+    assert!(!h.wall.in_overview());
+    assert_eq!(h.wall.focused_id(), Some(t4.as_str()));
+    h.settle();
+    let framed_t4 = h.wall.camera().pose();
+    assert!(
+        framed_t4.zoom > overview_pose.zoom * 1.1,
+        "click framed t4 instead of staying zoomed out: {framed_t4:?} vs {overview_pose:?}"
+    );
+
+    // Enter overview and click on the group unit (its member t2): focuses t2, frames group,
+    // and leaves overview.
+    h.run_ok("wall.overview on");
+    h.settle();
+    let t2_rect = h.wall.terminal_rect(&t2).expect("t2 rect");
+    h.click_world(rect_center(t2_rect), MODS_NONE);
+    assert!(!h.wall.in_overview());
+    assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
+    h.settle();
+    assert!(h.wall.camera().pose().zoom > overview_pose.zoom);
+
+    // Entering overview from fullscreen exits fullscreen and saves the canvas camera.
+    h.run_ok(&format!("wall.reveal {t3}"));
+    h.settle();
+    let pre_fs = h.wall.camera().pose();
+    h.run_ok(&format!("wall.fullscreen on {t3}"));
+    assert!(h.wall.fullscreen().active());
+    h.run_ok("wall.overview toggle");
+    assert!(!h.wall.fullscreen().active());
+    assert!(h.wall.in_overview());
+    h.key_press("Escape", "Escape", MODS_NONE);
+    assert!(!h.wall.in_overview());
+    h.settle();
+    let restored_after_fs = h.wall.camera().pose();
+    assert!(
+        (restored_after_fs.x - pre_fs.x).abs() < 1e-3
+            && (restored_after_fs.y - pre_fs.y).abs() < 1e-3
+            && (restored_after_fs.zoom - pre_fs.zoom).abs() < 1e-3,
+        "restored {restored_after_fs:?} != pre_fs {pre_fs:?}"
+    );
+
+    assert!(h.wall.run("wall.overview sideways").is_err());
+}

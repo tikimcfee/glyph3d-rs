@@ -1045,6 +1045,11 @@ struct WallCore {
     /// Terminals that entered fullscreen while carrying an unconfirmed user-initiated canvas
     /// resize, so fullscreen exit preserves passive vs user-initiated provenance (N9).
     carried_fullscreen_user_resize: HashSet<String>,
+    /// Saved camera pose while overview mode (`wall.overview`, `⌘O`) is active.
+    overview_saved_camera: Option<CameraPose>,
+    /// Pending click on a unit while overview mode is active: `(unit_id, is_group,
+    /// clicked_terminal_id, press_screen_point)`.
+    pending_overview_pick: Option<(String, bool, Option<String>, Point)>,
 }
 
 // ── Zero-cost borrow bridges implementing host traits ────────────────────────
@@ -1914,6 +1919,8 @@ impl WallCore {
             ui_covers_left: 0.0,
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
+            overview_saved_camera: None,
+            pending_overview_pick: None,
         }
     }
 
@@ -2754,6 +2761,8 @@ impl WallCore {
         let Some(target) = self.frame_target(id) else {
             return false;
         };
+        self.overview_saved_camera = None;
+        self.pending_overview_pick = None;
         self.pending_quench_wheel = true;
         self.model.camera_mut().ease_to(target);
         self.model.notify_changed();
@@ -2802,6 +2811,8 @@ impl WallCore {
         let Some(first_box) = at else {
             return Ok(false);
         };
+        self.overview_saved_camera = None;
+        self.pending_overview_pick = None;
         self.pending_quench_wheel = true;
         let first = self.fit_target_in_dock(first_box, FIT_ALL_MARGIN, f64::INFINITY);
         let second_box = {
@@ -3236,6 +3247,121 @@ impl WallCore {
         self.model.camera_mut().set_pose(pose);
         self.model.notify_view_changed();
         Ok(())
+    }
+
+    /// Enter overview mode (`wall.overview on|toggle`, `⌘O`): save the current camera
+    /// pose (exiting fullscreen first if active) and ease the camera to fit every row
+    /// from [`Self::strips_view`] beside docked UI.
+    fn overview_enter(&mut self) -> Result<bool, String> {
+        if self.fullscreen.active() {
+            self.with_fullscreen(|fs, host| fs.exit(host));
+        }
+        let view = self.strips_view();
+        let mut units: Vec<(String, bool, Rect)> = view
+            .rows
+            .iter()
+            .flat_map(|r| r.units.iter())
+            .map(|u| (u.id.clone(), u.group, u.rect))
+            .collect();
+        if units.is_empty() {
+            units = view
+                .floating
+                .iter()
+                .map(|u| (u.id.clone(), u.group, u.rect))
+                .collect();
+        }
+        let first_rects: Vec<Rect> = units.iter().map(|(_, _, r)| *r).collect();
+        let Some(all) = union_rect(&first_rects) else {
+            return Err("no shown terminal for overview".into());
+        };
+        if self.overview_saved_camera.is_none() {
+            let saved = self
+                .model
+                .camera()
+                .target()
+                .unwrap_or_else(|| self.model.camera().pose());
+            self.overview_saved_camera = Some(saved);
+        }
+        self.pending_overview_pick = None;
+        self.pending_quench_wheel = true;
+        let first = self.fit_target_in_dock(all, FIT_ALL_MARGIN, f64::INFINITY);
+        let gv = self.read_groups_view();
+        let second_rects: Vec<Rect> = units
+            .iter()
+            .filter_map(|(id, is_group, _)| {
+                if *is_group {
+                    self.groups
+                        .box_rect(&gv, id, first.zoom, None)
+                        .ok()
+                        .flatten()
+                } else {
+                    self.footprint_rect(id, first.zoom)
+                }
+            })
+            .collect();
+        let target = union_rect(&second_rects)
+            .map(|r| self.fit_target_in_dock(r, FIT_ALL_MARGIN, f64::INFINITY))
+            .unwrap_or(first);
+        self.model.camera_mut().ease_to(target);
+        self.model.notify_changed();
+        Ok(true)
+    }
+
+    /// Exit overview mode; when `restore_camera` is true (`Esc` or `⌘O`), ease the
+    /// camera back to the pose saved when overview began.
+    fn overview_exit(&mut self, restore_camera: bool) -> bool {
+        self.pending_overview_pick = None;
+        let Some(saved) = self.overview_saved_camera.take() else {
+            return false;
+        };
+        if restore_camera {
+            self.pending_quench_wheel = true;
+            self.model.camera_mut().ease_to(saved);
+        }
+        self.model.notify_changed();
+        true
+    }
+
+    /// Top-level group id walking any parent chain from group `gid`.
+    fn top_group_from_gid(&self, gid: &str) -> String {
+        let mut cur = gid.to_owned();
+        while let Some(parent) = self.groups.group(&cur).and_then(|g| g.parent.clone()) {
+            cur = parent;
+        }
+        cur
+    }
+
+    /// Resolve a terminal id to `(unit_id, is_group, clicked_terminal_id)` for overview picking.
+    fn overview_unit_for_terminal(&self, tid: &str) -> (String, bool, Option<String>) {
+        match self.top_group_of(tid) {
+            Some(gid) => (gid, true, Some(tid.to_owned())),
+            None => (tid.to_owned(), false, None),
+        }
+    }
+
+    /// Unit under logical screen coordinates `(screen_x, screen_y)` for overview click-to-go.
+    fn overview_unit_at(
+        &self,
+        screen_x: f64,
+        screen_y: f64,
+    ) -> Option<(String, bool, Option<String>)> {
+        if let Some(tid) = self.hit_map_label(screen_x, screen_y) {
+            return Some(self.overview_unit_for_terminal(&tid));
+        }
+        let world = self.model.camera().to_world(Point::new(screen_x, screen_y));
+        match self.hit(world) {
+            Some(CanvasHit::Terminal { id, .. }) => Some(self.overview_unit_for_terminal(&id)),
+            Some(
+                CanvasHit::GroupHeader { group }
+                | CanvasHit::GroupFrame { group, .. }
+                | CanvasHit::Divider { group, .. },
+            ) => Some((self.top_group_from_gid(&group), true, None)),
+            None => self
+                .strips_view()
+                .units()
+                .find(|u| u.rect.contains(world))
+                .map(|u| (u.id.clone(), u.group, None)),
+        }
     }
 
     fn hide_terminal(&mut self, id: &str) -> bool {
@@ -6359,10 +6485,12 @@ impl WallApi for WallCore {
     }
 
     fn fullscreen_enter_default(&mut self, id: &str) -> Result<bool, String> {
+        self.overview_exit(false);
         Ok(self.with_fullscreen(|fs, host| fs.enter_default(host, id)))
     }
 
     fn fullscreen_enter(&mut self, id: &str, return_group: Option<&str>) -> Result<bool, String> {
+        self.overview_exit(false);
         let opts = EnterOptions {
             return_group: return_group.map(str::to_owned),
             solo_override: true,
@@ -6371,6 +6499,7 @@ impl WallApi for WallCore {
     }
 
     fn fullscreen_enter_group(&mut self, gid: &str) -> Result<bool, String> {
+        self.overview_exit(false);
         Ok(self.with_fullscreen(|fs, host| fs.enter_group(host, gid)))
     }
 
@@ -6553,6 +6682,27 @@ impl WallApi for WallCore {
 
     fn pan_to(&mut self, x: f64, y: f64) -> Result<(), String> {
         WallCore::pan_to(self, x, y)
+    }
+
+    fn overview(&mut self, mode: &str) -> Result<bool, String> {
+        match mode {
+            "on" => self.overview_enter(),
+            "off" => {
+                self.overview_exit(true);
+                Ok(false)
+            }
+            "toggle" => {
+                if self.overview_saved_camera.is_some() {
+                    self.overview_exit(true);
+                    Ok(false)
+                } else {
+                    self.overview_enter()
+                }
+            }
+            other => Err(format!(
+                "wall.overview takes toggle, on or off, not '{other}'"
+            )),
+        }
     }
 
     fn group_move(&mut self, gid: &str, dx: f64, dy: f64) -> Result<(), String> {
@@ -9260,6 +9410,11 @@ impl Wall {
         self.router.context.strips_view()
     }
 
+    /// Whether overview mode (`wall.overview`, `⌘O`) is currently active.
+    pub fn in_overview(&self) -> bool {
+        self.router.context.overview_saved_camera.is_some()
+    }
+
     /// Update the logical viewport size in px and display scale factor.
     pub fn set_viewport(&mut self, width: f64, height: f64, scale_factor: f64) {
         let w = width.max(1.0);
@@ -9416,6 +9571,23 @@ impl Wall {
         }
         self.router.context.pending_link_click = None;
         self.router.context.set_hovered_link(None);
+        if self.router.context.overview_saved_camera.is_some()
+            && event.button == Some(Button::Left)
+            && !event.mods.ctrl
+            && !event.mods.alt
+            && !event.mods.shift
+        {
+            if let Some((uid, is_group, clicked_tid)) =
+                self.router.context.overview_unit_at(event.x, event.y)
+            {
+                self.router.context.pending_overview_pick =
+                    Some((uid, is_group, clicked_tid, Point::new(event.x, event.y)));
+                self.sync_pointer_flags();
+                self.router.context.model.notify_changed();
+                return;
+            }
+        }
+        self.router.context.pending_overview_pick = None;
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9437,6 +9609,11 @@ impl Wall {
                 self.router.context.pending_link_click = None;
             }
         }
+        if let Some((_, _, _, start)) = &self.router.context.pending_overview_pick {
+            if (event.x - start.x).hypot(event.y - start.y) > DRAG_SLOP_PX {
+                self.router.context.pending_overview_pick = None;
+            }
+        }
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9448,6 +9625,15 @@ impl Wall {
             let hit_label = self.router.context.hit_map_label(event.x, event.y);
             self.router.context.set_hovered_label(hit_label.as_deref());
             self.router.context.update_hovered_link(event.mods, screens);
+            if self.router.context.overview_saved_camera.is_some()
+                && self
+                    .router
+                    .context
+                    .overview_unit_at(event.x, event.y)
+                    .is_some()
+            {
+                self.router.context.set_cursor(CursorIcon::Pointer);
+            }
         } else {
             self.router.context.set_hovered_link(None);
         }
@@ -9460,6 +9646,26 @@ impl Wall {
         self.router.context.last_pointer_screen = Some(Point::new(event.x, event.y));
         self.router.context.last_pointer_mods = event.mods;
         if event.button == Some(Button::Left) {
+            if let Some((uid, is_group, clicked_tid, start)) =
+                self.router.context.pending_overview_pick.take()
+            {
+                if (event.x - start.x).hypot(event.y - start.y) <= DRAG_SLOP_PX {
+                    self.router.context.overview_exit(false);
+                    if is_group {
+                        if let Some(tid) = clicked_tid {
+                            self.router.context.focus(Some(&tid), false);
+                            let _ = self.router.context.frame_group(&uid);
+                        } else {
+                            let _ = self.router.context.focus_and_frame_unit(&uid, true);
+                        }
+                    } else {
+                        let _ = self.router.context.focus_and_frame_unit(&uid, false);
+                    }
+                }
+                self.sync_pointer_flags();
+                self.router.context.model.notify_changed();
+                return;
+            }
             if let Some((tid, start, url)) = self.router.context.pending_link_click.take() {
                 if (event.x - start.x).hypot(event.y - start.y) <= DRAG_SLOP_PX
                     && is_allowed_url_scheme(&url)
@@ -9517,6 +9723,7 @@ impl Wall {
         self.router.context.tie_armed = false;
         self.router.context.cancel_close_hold();
         self.router.context.pending_link_click = None;
+        self.router.context.pending_overview_pick = None;
         self.router.context.last_pointer_mods = Mods::default();
         {
             let mut bridge = PointerBridge {
@@ -9571,6 +9778,7 @@ impl Wall {
     pub fn pointer_cancel(&mut self, event: &PointerEvent) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
         self.router.context.pending_link_click = None;
+        self.router.context.pending_overview_pick = None;
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9592,6 +9800,9 @@ impl Wall {
     /// header, or fits all on empty canvas).
     pub fn pointer_double_click(&mut self, event: &PointerEvent) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
+        if self.router.context.overview_saved_camera.is_some() {
+            return;
+        }
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9607,6 +9818,15 @@ impl Wall {
     pub fn press_label(&mut self, id: &str, event: &PointerEvent) {
         self.router.context.now_ms = event.time_ms.max(self.router.context.now_ms);
         self.router.context.model.close_menu();
+        if self.router.context.overview_saved_camera.is_some() && event.button == Some(Button::Left)
+        {
+            let (uid, is_group, clicked_tid) = self.router.context.overview_unit_for_terminal(id);
+            self.router.context.pending_overview_pick =
+                Some((uid, is_group, clicked_tid, Point::new(event.x, event.y)));
+            self.sync_pointer_flags();
+            self.router.context.model.notify_changed();
+            return;
+        }
         {
             let mut bridge = PointerBridge {
                 router: &mut self.router,
@@ -9811,6 +10031,14 @@ impl Wall {
             if self.router.context.palette_open {
                 self.router.context.palette_open = false;
                 self.router.context.model.notify_changed();
+                return KeyDecision::Chord {
+                    command: None,
+                    blur_field: false,
+                    release_close_hold: true,
+                };
+            }
+            if self.router.context.overview_exit(true) {
+                self.sync_pointer_flags();
                 return KeyDecision::Chord {
                     command: None,
                     blur_field: false,

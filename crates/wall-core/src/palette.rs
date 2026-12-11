@@ -417,6 +417,12 @@ fn build_actions(
             effect: run_cmd(["wall.attention", "next"], true),
         },
         RawAction {
+            id: "overview".to_string(),
+            label: "overview: zoom out to every row".to_string(),
+            detail: chord_label(p, &["O"], false),
+            effect: run_cmd(["wall.overview", "toggle"], true),
+        },
+        RawAction {
             id: "tie-wires".to_string(),
             label: "tie wires with a clip…".to_string(),
             detail: "⌥⇧-drag".to_string(),

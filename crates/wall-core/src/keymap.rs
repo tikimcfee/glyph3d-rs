@@ -165,6 +165,8 @@ pub enum ChordAction {
     GoUnit(u8),
     /// Focus the next or previous terminal whose agent is waiting on you (`wall.attention`).
     Attention(CycleDir),
+    /// Toggle overview mode (`wall.overview toggle`).
+    ToggleOverview,
     /// Toggle grid snapping (`wall.snap toggle`).
     ToggleSnap,
     /// Toggle grid visibility (`wall.grid toggle`).
@@ -525,6 +527,15 @@ pub const KEYMAP: &[WallChord] = &[
         key: "0",
         does: "fit every terminal in view",
         action: Some(ChordAction::FitAll),
+    },
+    WallChord {
+        section: SectionId::Canvas,
+        code: "KeyO",
+        shift: Some(false),
+        mode: None,
+        key: "O",
+        does: "overview: zoom out to every row (click goes, Esc returns)",
+        action: Some(ChordAction::ToggleOverview),
     },
     WallChord {
         section: SectionId::Canvas,
@@ -1386,6 +1397,7 @@ pub fn resolve_chord_action(
                 CycleDir::Prev => "prev",
             },
         ])),
+        ChordAction::ToggleOverview => Some(verb(["wall.overview", "toggle"])),
         ChordAction::ToggleSnap => Some(verb(["wall.snap", "toggle"])),
         ChordAction::ToggleGrid => Some(verb(["wall.grid", "toggle"])),
         ChordAction::ToggleSidebar => Some(verb(["wall.sidebar", "toggle"])),
