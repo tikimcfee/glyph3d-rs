@@ -14703,3 +14703,74 @@ fn a_hold_lost_with_its_connection_is_asked_again_when_the_role_comes_first() {
         "{asks:?}"
     );
 }
+
+fn live_gen(generation: u64) -> wall_core::conn::PanelConnState {
+    wall_core::conn::PanelConnState::Live {
+        instance: "i".into(),
+        generation,
+    }
+}
+
+/// rvh-4, an engine upgrade: termd drops every lease with the old brain and the
+/// connection stays live at a new generation. Not "taken back": fullscreen asks again,
+/// whichever of the role and the generation comes first.
+#[test]
+fn a_hold_ended_by_an_engine_upgrade_is_asked_again() {
+    use wall_core::conn::Role;
+    for role_first in [true, false] {
+        let mut h = strips_on();
+        attach_terminal(&mut h, "ag", None);
+        h.wall.terminal_conn_state("ag", live_gen(1));
+        h.settle();
+        ownership_asks(&mut h);
+        h.run_ok("wall.fullscreen on ag");
+        ownership_asks(&mut h);
+        grant_hold(&mut h, "ag", 150, 40);
+        if role_first {
+            h.wall.terminal_role("ag", Role::Attach);
+            h.wall.terminal_owner("ag", None);
+            h.wall.terminal_conn_state("ag", live_gen(2));
+        } else {
+            h.wall.terminal_conn_state("ag", live_gen(2));
+            h.wall.terminal_role("ag", Role::Attach);
+            h.wall.terminal_owner("ag", None);
+        }
+        h.settle();
+        let asks = ownership_asks(&mut h);
+        assert!(
+            asks.len() == 1 && asks[0].ends_with(" transient"),
+            "role first: {role_first}: {asks:?}"
+        );
+    }
+}
+
+/// rvh-4, the order a real `g3d upgrade` gave on a scratch wall: termd demotes the lease
+/// (role Attach), the connection reconnects, and comes back live on the new engine.
+#[test]
+fn a_hold_ended_by_an_upgrade_in_the_order_termd_sends_is_asked_again() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.wall.terminal_conn_state("ag", live_gen(1));
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    ownership_asks(&mut h);
+    grant_hold(&mut h, "ag", 150, 40);
+    h.wall.terminal_role("ag", Role::Attach);
+    h.wall.terminal_conn_state(
+        "ag",
+        wall_core::conn::PanelConnState::Reconnecting {
+            reason: wall_core::conn::ReconnectReason::TermdRestart,
+            host: None,
+        },
+    );
+    h.wall.terminal_conn_state("ag", live_gen(2));
+    h.wall.terminal_role("ag", Role::Attach);
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].ends_with(" transient"),
+        "{asks:?}"
+    );
+}

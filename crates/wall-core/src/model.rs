@@ -2132,26 +2132,45 @@ impl WallModel {
         if same_state {
             return false;
         }
-        // What was asked on this connection went with it: the layout asks again, and a
-        // hold (whose lease termd ends with the connection) is asked again once termd's
-        // role says the old one is over.
+        // What was asked on this connection, or of the engine before an upgrade, went with
+        // it: the layout asks again, and a hold (whose lease termd ends with the connection or
+        // the old engine) is over: asked again once termd's role no longer says it is ours.
         self.layout_takes.remove(id);
         self.layout_refused.remove(id);
-        if !state.is_live() {
-            if let Some(FsHold::Asked { .. } | FsHold::Held) = self.fs_holds.get(id) {
-                self.fs_holds.insert(
-                    id.to_owned(),
-                    FsHold::Releasing {
-                        granted: true,
-                        retake: None,
-                    },
-                );
+        let new_engine = matches!(
+            (self.terminals.get(id).map(|e| &e.conn_state), &state),
+            (
+                Some(PanelConnState::Live { generation: was, .. }),
+                PanelConnState::Live { generation: now, .. },
+            ) if was != now
+        );
+        if !state.is_live() || new_engine {
+            // A refusal, or a demotion, the old connection or engine gave is over too (an
+            // upgrade demotes the lease before the connection drops; busy handing over).
+            let held = matches!(
+                self.fs_holds.get(id),
+                Some(FsHold::Asked { .. } | FsHold::Held | FsHold::Refused)
+            );
+            if held {
+                if is_owner {
+                    self.fs_holds.insert(
+                        id.to_owned(),
+                        FsHold::Releasing {
+                            granted: true,
+                            retake: None,
+                        },
+                    );
+                } else {
+                    self.fs_holds.remove(id);
+                }
                 if let Some(entry) = self.terminals.get_mut(id) {
                     entry.box_cols = entry.durable_cols;
                     entry.box_rows = entry.durable_rows;
                     self.dirty = true;
                 }
             }
+        }
+        if !state.is_live() {
             let pending_canvas = self
                 .pending_resizes
                 .remove(id)

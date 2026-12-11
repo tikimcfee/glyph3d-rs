@@ -4928,6 +4928,15 @@ impl WallCore {
             }
             self.model.set_terminal_preview(id, "");
         } else if was_live && changed {
+            // A new engine ended any hold: fullscreen fits it again (asking afresh).
+            if prev_gen != next_gen
+                && self.fullscreen.active()
+                && self.fullscreen.has(&self.read_fs_view(), id)
+            {
+                self.with_fullscreen(|fs, host| {
+                    fs.refit(host);
+                });
+            }
             if let (Some(old_g), Some(new_g)) = (prev_gen, next_gen) {
                 if new_g > old_g {
                     let label = self.model.name_of(id);
