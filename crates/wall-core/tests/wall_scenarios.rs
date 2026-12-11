@@ -12651,7 +12651,6 @@ fn attention_fills_strips_view_and_cycles_waiting_agents_in_row_order() {
 /// the column wears `UnitView.attention` in `StripsView`, and `⌘J` / `⌘⇧J`
 /// (`wall.attention`) focuses the waiting agent and switches the active tab to it.
 #[test]
-#[ignore = "waiting on lane B rvg-4: all unhidden column members (un-ignore after wt/colm merges)"]
 fn attention_reaches_waiting_agent_on_hidden_tab_in_tabs_column() {
     let mut h = strips_on();
     let make_agent = |name: &str, status: &str| wall_core::bus::AgentRecord {
@@ -12931,7 +12930,6 @@ fn overview_saves_camera_restores_on_esc_and_o_and_picks_unit_on_click() {
 /// leaves overview so left-clicks and `Esc` inside the maximized terminal are not
 /// hijacked by overview state.
 #[test]
-#[ignore = "waiting on lane B rvg-5: maximize_enter must leave overview (un-ignore after wt/colm merges)"]
 fn overview_then_maximize_chord_exits_overview_and_does_not_hijack_clicks_or_esc() {
     let mut h = strips_on();
     let t1 = h.spawn();
