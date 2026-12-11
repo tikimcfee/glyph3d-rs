@@ -69,12 +69,7 @@ pub(super) fn draw_group_row(
         push_cmd(out, &g.collapse_cmd);
     }
 
-    let tiled = g.cols_dec_cmd.is_some() && g.cols_inc_cmd.is_some();
-    let tools_hit_w = if tiled {
-        18.0 + 14.0 + 18.0 + 34.0 + 18.0 + 12.0
-    } else {
-        34.0 + 18.0 + 8.0
-    };
+    let tools_hit_w = 34.0 + 18.0 + 8.0;
     let visual_tools_w = if pointer_in_row { tools_hit_w } else { 6.0 };
     if ui.is_rect_visible(row_rect) {
         let chip_x = row_ui.cursor().min.x + 2.0;
@@ -103,10 +98,9 @@ pub(super) fn draw_group_row(
             push_cmd(out, &g.ungroup_cmd);
         }
 
-        let layout_tip = if tiled {
-            "freeform: members keep their own spots"
-        } else {
-            "tile: pack members in columns"
+        let layout_tip = match g.layout {
+            wall_core::config::GroupLayout::Stack => "tabs: one terminal shown at a time",
+            wall_core::config::GroupLayout::Tabs => "stack: terminals top to bottom",
         };
         let (badge_rect, badge_resp) =
             ui.allocate_exact_size(egui::vec2(32.0, 18.0), egui::Sense::click());
@@ -142,37 +136,6 @@ pub(super) fn draw_group_row(
         if badge_resp.clicked() {
             tool_interacted = true;
             push_cmd(out, &g.toggle_layout_cmd);
-        }
-
-        if let (Some(dec_cmd), Some(inc_cmd)) = (&g.cols_dec_cmd, &g.cols_inc_cmd) {
-            if row_tool_btn(ui, ChromeIcon::Plus, "more columns", false, pointer_in_row).clicked() {
-                tool_interacted = true;
-                push_cmd(out, inc_cmd);
-            }
-            let (cols_rect, cols_resp) =
-                ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
-            if pointer_in_row && ui.is_rect_visible(cols_rect) {
-                ui.painter().text(
-                    cols_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    g.columns.to_string(),
-                    egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(0x8b, 0x95, 0xa7),
-                );
-                let _ = cols_resp.on_hover_text("columns");
-            }
-            if row_tool_btn(
-                ui,
-                ChromeIcon::Minus,
-                "fewer columns",
-                false,
-                pointer_in_row,
-            )
-            .clicked()
-            {
-                tool_interacted = true;
-                push_cmd(out, dec_cmd);
-            }
         }
     });
 

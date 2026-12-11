@@ -238,7 +238,7 @@ mod tests {
             open: Some(group_open),
             ..Default::default()
         };
-        // Non-sep rows on tiled group g1: 0=frame, 1=rename…, 2=layout, 3=columns, ...
+        // Non-sep rows on column g1: 0=frame, 1=maximize, 2=rename…, 3=layout, ...
         let (_, out_cols, _) = run_frame(
             &ctx,
             &mut state,
@@ -256,7 +256,10 @@ mod tests {
                 ],
             ),
         );
-        assert_eq!(out_cols, vec!["wall.group.columns g1 +1"]);
+        assert_eq!(
+            out_cols,
+            vec!["wall.group.layout g1 tabs", "wall.menu close"]
+        );
 
         // Escape closes the menu.
         let (_, out_esc, _) = run_frame(

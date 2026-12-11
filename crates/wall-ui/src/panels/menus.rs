@@ -96,7 +96,7 @@ mod tests {
                 id: "g1".to_owned(),
                 name: "workers".to_owned(),
                 named: true,
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 bars: true,
                 members: vec![],

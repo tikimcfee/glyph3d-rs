@@ -820,8 +820,8 @@ mod tests {
         fn fullscreen_enter_group(&mut self, _: &str) -> Result<bool, String> {
             Ok(true)
         }
-        fn fullscreen_toggle_pane(&mut self, _: Option<&str>) -> Result<(), String> {
-            Ok(())
+        fn maximize_enter(&mut self, _: &str) -> Result<bool, String> {
+            Ok(true)
         }
         fn fullscreen_text(&mut self, _: i32) -> Result<Option<f64>, String> {
             Ok(Some(14.0))
@@ -850,22 +850,7 @@ mod tests {
         fn group_ungroup(&mut self, _: &str) -> Result<(), String> {
             Ok(())
         }
-        fn group_nest(&mut self, _: &str, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn group_unnest(&mut self, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn group_set_layout(
-            &mut self,
-            _: &str,
-            _: &str,
-            _: Option<i64>,
-            _: Option<f64>,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn group_set_columns(&mut self, _: &str, _: usize) -> Result<(), String> {
+        fn group_set_layout(&mut self, _: &str, _: &str, _: Option<f64>) -> Result<(), String> {
             Ok(())
         }
         fn group_set_bars(&mut self, _: &str, _: bool) -> Result<(), String> {

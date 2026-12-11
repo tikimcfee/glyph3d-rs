@@ -540,7 +540,7 @@ mod test_support {
             groups: vec![SidebarGroup {
                 id: "g1".to_string(),
                 name: "Backend".to_string(),
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 members: vec!["t1".to_string()],
             }],

@@ -1,19 +1,28 @@
-//! Port of `wall/WallFullscreen.js`: the fullscreen state machine for a single
-//! terminal or an entire group (`split`, `tile`, or `freeform`), with no DOM or
-//! CSS backdrop.
+//! Fullscreen and maximize (first ported from `wall/WallFullscreen.js`),
+//! with no DOM or CSS backdrop.
 //!
-//! Entering fullscreen elevates the target above the canvas (`FULLSCREEN_Z` in
+//! **Fullscreen** (`⌘↵`, `wall.fullscreen`) is always one terminal: the
+//! focused one ([`FullscreenMode::Single`]). **Maximize** (`⌘⇧↵`, `⌘F`,
+//! `wall.maximize`; 2026-12-11) is the focused terminal's column: its stack,
+//! or its shown tab ([`FullscreenMode::Group`]); a terminal in no column
+//! maximizes alone, as a [`FullscreenMode::Single`] whose `solo_override`
+//! is `false`. Fullscreen entered from a maximized column remembers it
+//! (`return_group`) and goes back to it when left.
+//!
+//! Entering elevates the target above the canvas (`FULLSCREEN_Z` in
 //! [`crate::layout`]), re-wraps panes to fill the viewport area left by docked
-//! panels ([`crate::dock::dock_layout`]) less `fullscreenPad` at the target's
+//! panels and the window's own UI (the kit's rail and panel,
+//! [`FullscreenHost::ui_covers_left`]) less `fullscreenPad` at the target's
 //! fullscreen text size, and eases the camera onto it while remembering the
 //! pre-fullscreen canvas cols × rows, spot, and camera pose. Leaving restores
 //! every re-wrapped terminal and eases the camera back to its canvas pose.
 //!
-//! Supports group fullscreen (`⌘↵` on a group with 2+ shown panes), single-pane
-//! zoom out of and back into group fullscreen (`⌘⇧↵` via `return_group`), focus
-//! transitions inside and across fullscreen targets, per-terminal and per-group
-//! text size stepping and reset, debounced window/dock re-fits (`REFIT_SETTLE_MS`),
-//! and reload adoption from [`crate::store::FullscreenState`].
+//! While either is on, focus moving to another terminal carries the mode
+//! there ([`WallFullscreen::on_focus`], the one place that re-targets):
+//! fullscreen to that terminal, maximize to its column. Also: per-terminal
+//! and per-column text size stepping and reset, debounced window/dock
+//! re-fits (`REFIT_SETTLE_MS`), and reload adoption from
+//! [`crate::store::FullscreenState`].
 
 use std::collections::BTreeMap;
 
@@ -22,9 +31,8 @@ use crate::config::{GroupLayout, WallConfig};
 use crate::dock::{dock_layout, DockPanel, DockState};
 use crate::geom::{Point, Rect};
 use crate::input::Platform;
-use crate::layout::{fit_rect, tile_layout, union_rect, GridSize, Size, TileOptions, BAR_ROOM};
+use crate::layout::{tile_layout, union_rect, GridSize, Size, TileOptions, BAR_ROOM};
 use crate::model::{CellGeometry, MIN_PANE_COLS, MIN_PANE_ROWS};
-use crate::split;
 use crate::store::{
     CameraPose, FullscreenMode, FullscreenState, SavedCanvasPane, WallGroup, WallStore,
 };
@@ -178,6 +186,13 @@ pub trait FullscreenHost {
     /// Canvas viewport dimensions `(w, h)` in CSS pixels.
     fn viewport_size(&self) -> Size;
 
+    /// How far from the left edge the window's own UI (the kit's rail and
+    /// side panel) covers the canvas, in CSS pixels: fullscreen keeps clear
+    /// of it as it does of docked panels.
+    fn ui_covers_left(&self) -> f64 {
+        0.0
+    }
+
     /// Current camera world position `(x, y)` and `zoom` (`WallCamera.camera`),
     /// captured when entering fullscreen from the open canvas.
     fn camera_pose(&self) -> CameraPose;
@@ -304,8 +319,6 @@ pub struct WallFullscreen {
     state: Option<FullscreenState>,
     area_key: Option<AreaKey>,
     refit_at: Option<f64>,
-    fs_split_rect: Option<Rect>,
-    fs_split_first_member: Option<String>,
     refitting: bool,
     adopted_notice_shown: bool,
 }
@@ -317,8 +330,6 @@ impl WallFullscreen {
             state: None,
             area_key: None,
             refit_at: None,
-            fs_split_rect: None,
-            fs_split_first_member: None,
             refitting: false,
             adopted_notice_shown: false,
         }
@@ -329,7 +340,7 @@ impl WallFullscreen {
         self.state.as_ref()
     }
 
-    /// True while any fullscreen (single pane or group) is active.
+    /// True while fullscreen or maximize is on.
     pub const fn active(&self) -> bool {
         self.state.is_some()
     }
@@ -419,17 +430,6 @@ impl WallFullscreen {
             || (s.id.as_deref() == Some(id) && s.canvas.is_some())
     }
 
-    /// Active fullscreen split rect for group `group`, or `None` when `group`
-    /// is not currently fullscreened as a split (`WallFullscreen.splitRectForGroup`).
-    pub fn split_rect_for_group(&self, group: &WallGroup) -> Option<Rect> {
-        if self.mode() != Some(FullscreenMode::Group) || group.members.is_empty() {
-            return None;
-        }
-        let rect = self.fs_split_rect?;
-        let first = self.fs_split_first_member.as_deref()?;
-        group.members.iter().any(|m| m == first).then_some(rect)
-    }
-
     /// Pre-fullscreen body rect of `id` (defaults to [`Self::id`] when `None`),
     /// reconstructed from its saved `{ cols, rows, x, y }` so directional pane
     /// navigation and canvas group frames read where it lives on the canvas.
@@ -456,10 +456,11 @@ impl WallFullscreen {
     pub fn area(&self, host: &impl FullscreenHost) -> FullscreenArea {
         let view = host.viewport_size();
         let edges = dock_layout(&host.dock_state()).edges;
+        let left = edges.left.max(host.ui_covers_left()).min(view.w);
         FullscreenArea {
-            left: edges.left,
+            left,
             top: 0.0,
-            width: (view.w - edges.left - edges.right).max(0.0),
+            width: (view.w - left - edges.right).max(0.0),
             height: view.h,
         }
     }
@@ -469,22 +470,25 @@ impl WallFullscreen {
         self.refit_at.is_some()
     }
 
-    /// Default fullscreen toggle (`⌘↵`): exits active fullscreen when `target` is
-    /// `None` or matches the active solo/group target; otherwise enters group
-    /// fullscreen for a named group or when the target terminal belongs to a group
-    /// with 2+ shown panes, else solo fullscreen.
+    /// Whether a column (or a lone terminal) is maximized rather than one
+    /// terminal fullscreen.
+    pub fn maximized(&self) -> bool {
+        let Some(s) = &self.state else {
+            return false;
+        };
+        effective_mode(s) == FullscreenMode::Group || s.solo_override == Some(false)
+    }
+
+    /// Fullscreen toggle (`⌘↵`, `wall.fullscreen toggle`), always one
+    /// terminal: `target`, else the focused one. Fullscreen on `target` (or
+    /// with no `target`) goes back to the column it came from
+    /// (`return_group`) or to the canvas; anything else fullscreens it, a
+    /// maximized column remembered to go back to.
     pub fn toggle(&mut self, host: &mut impl FullscreenHost, target: Option<&str>) {
-        if self.state.is_some()
-            && (target.is_none() || target == self.id() || target == self.group_id())
-        {
-            self.exit(host);
+        let fullscreen = self.state.is_some() && !self.maximized();
+        if fullscreen && (target.is_none() || target == self.id()) {
+            self.leave_fullscreen(host);
             return;
-        }
-        if let Some(t) = target {
-            if host.group(t).is_some() {
-                self.enter_group(host, t);
-                return;
-            }
         }
         let resolved = target
             .map(str::to_owned)
@@ -494,14 +498,71 @@ impl WallFullscreen {
         }
     }
 
-    /// Enter group fullscreen if `id` belongs to a group with 2+ shown members,
-    /// else single-pane fullscreen on `id` with `solo_override: false`.
+    /// Fullscreen terminal `id` alone. From a maximized column holding it,
+    /// the column is remembered to go back to ([`Self::toggle`]).
     pub fn enter_default(&mut self, host: &mut impl FullscreenHost, id: &str) -> bool {
         if id.is_empty() {
             return false;
         }
+        let return_group = self
+            .group_id()
+            .filter(|gid| host.group_of(id) == Some(*gid))
+            .map(str::to_owned);
+        self.enter_with(
+            host,
+            id,
+            EnterOptions {
+                return_group,
+                solo_override: true,
+            },
+        )
+    }
+
+    /// Leave one terminal's fullscreen: back to the maximized column it came
+    /// from while that column still shows something, else to the canvas.
+    fn leave_fullscreen(&mut self, host: &mut impl FullscreenHost) {
+        let rg = self.state.as_ref().and_then(|s| s.return_group.clone());
+        if let Some(rg_id) = rg {
+            if host.group(&rg_id).is_some() && !shown_of(host, &rg_id).is_empty() {
+                self.enter_group(host, &rg_id);
+                return;
+            }
+        }
+        self.exit(host);
+    }
+
+    /// Maximize toggle (`⌘⇧↵`, `⌘F`, `wall.maximize toggle`): `id`'s column
+    /// (else the focused terminal's) fills the view, or a maximize on goes
+    /// back to the canvas. From one terminal's fullscreen it maximizes that
+    /// terminal's column.
+    pub fn toggle_maximize(&mut self, host: &mut impl FullscreenHost, id: Option<&str>) -> bool {
+        if self.maximized() && id.is_none_or(|i| self.column_holds(host, i)) {
+            self.exit(host);
+            return false;
+        }
+        let target = id
+            .map(str::to_owned)
+            .or_else(|| self.id().map(str::to_owned))
+            .or_else(|| host.focused_id().map(str::to_owned));
+        match target {
+            Some(target) => self.enter_column(host, &target),
+            None => false,
+        }
+    }
+
+    /// Whether the maximized column (or lone terminal) holds terminal `id`.
+    fn column_holds(&self, host: &impl FullscreenHost, id: &str) -> bool {
+        match self.group_id() {
+            Some(gid) => host.group_of(id) == Some(gid),
+            None => self.id() == Some(id),
+        }
+    }
+
+    /// Maximize terminal `id`'s column: its group's shown stack or tab, or
+    /// `id` alone when it is in no column.
+    pub fn enter_column(&mut self, host: &mut impl FullscreenHost, id: &str) -> bool {
         if let Some(gid) = host.group_of(id).map(str::to_owned) {
-            if shown_of(host, &gid).len() >= 2 {
+            if !shown_of(host, &gid).is_empty() {
                 return self.enter_group(host, &gid);
             }
         }
@@ -513,72 +574,6 @@ impl WallFullscreen {
                 solo_override: false,
             },
         )
-    }
-
-    /// Single-pane fullscreen / zoom toggle (`⌘⇧↵`):
-    /// - From canvas: enters solo fullscreen on `id` or `focused_id`.
-    /// - From group fullscreen: zooms `id` (else `focused_id` in group, else first shown)
-    ///   solo while remembering `return_group`.
-    /// - From solo fullscreen: switches to `id` if different; else unzooms back to
-    ///   `return_group` if it still has 2+ shown members, or exits to the canvas.
-    pub fn toggle_pane(&mut self, host: &mut impl FullscreenHost, id: Option<&str>) -> bool {
-        if self.state.is_none() {
-            let Some(target) = id
-                .map(str::to_owned)
-                .or_else(|| host.focused_id().map(str::to_owned))
-            else {
-                return false;
-            };
-            return self.enter(host, &target);
-        }
-
-        if self.mode() == Some(FullscreenMode::Group) {
-            let Some(gid) = self.group_id().map(str::to_owned) else {
-                return false;
-            };
-            let shown = shown_of(host, &gid);
-            let chosen = id.map(str::to_owned).or_else(|| {
-                let focused = host
-                    .focused_id()
-                    .filter(|f| shown.iter().any(|s| s == *f))
-                    .map(str::to_owned);
-                focused.or_else(|| shown.first().cloned())
-            });
-            let Some(target) = chosen else {
-                return false;
-            };
-            return self.enter_with(
-                host,
-                &target,
-                EnterOptions {
-                    return_group: Some(gid),
-                    solo_override: true,
-                },
-            );
-        }
-
-        // Currently in single-pane fullscreen:
-        if let Some(other) = id.filter(|other| Some(*other) != self.id()) {
-            let current_rg = self.state.as_ref().and_then(|s| s.return_group.clone());
-            let keep_rg = current_rg.filter(|rg| host.group_of(other) == Some(rg.as_str()));
-            return self.enter_with(
-                host,
-                other,
-                EnterOptions {
-                    return_group: keep_rg,
-                    solo_override: true,
-                },
-            );
-        }
-
-        let rg = self.state.as_ref().and_then(|s| s.return_group.clone());
-        if let Some(rg_id) = rg {
-            if host.group(&rg_id).is_some() && shown_of(host, &rg_id).len() >= 2 {
-                return self.enter_group(host, &rg_id);
-            }
-        }
-        self.exit(host);
-        false
     }
 
     /// Put terminal `id` into single-pane fullscreen with default [`EnterOptions`].
@@ -639,9 +634,6 @@ impl WallFullscreen {
             .map(|p| p.entry_line_px)
             .unwrap_or_else(|| clamp_line(canvas_px.max(cfg.fullscreen_min_line_px)));
 
-        self.fs_split_rect = None;
-        self.fs_split_first_member = None;
-
         let line_px = host.fullscreen_text(id).unwrap_or(entry_line_px);
         let new_state = FullscreenState {
             mode: Some(FullscreenMode::Single),
@@ -670,20 +662,19 @@ impl WallFullscreen {
         true
     }
 
-    /// Put group `gid` fullscreen (`mode == Group`).
+    /// Maximize column `gid` (`mode == Group`): its shown stack, or its
+    /// shown tab. Already maximized, the members it shows are taken again
+    /// (a tab switched, a member come or gone) and refit.
     pub fn enter_group(&mut self, host: &mut impl FullscreenHost, gid: &str) -> bool {
-        let Some(group_layout) = host.group(gid).map(|g| g.layout) else {
+        if host.group(gid).is_none() {
             return false;
-        };
+        }
         let shown = shown_of(host, gid);
         if shown.is_empty() {
             return false;
         }
-        if shown.len() == 1 && group_layout != GroupLayout::Freeform {
-            return self.enter(host, &shown[0]);
-        }
         if self.mode() == Some(FullscreenMode::Group) && self.group_id() == Some(gid) {
-            self.refit(host);
+            self.retake_members(host, &shown);
             return true;
         }
 
@@ -709,19 +700,17 @@ impl WallFullscreen {
         }
 
         let mut saved = BTreeMap::new();
-        if group_layout != GroupLayout::Freeform {
-            for member in &shown {
-                let Some(mg) = host.terminal(member) else {
-                    continue;
-                };
-                let pane = prev_saved.get(member).copied().unwrap_or(SavedCanvasPane {
-                    cols: mg.cols,
-                    rows: mg.rows,
-                    x: mg.position.x,
-                    y: mg.position.y,
-                });
-                saved.insert(member.clone(), pane);
-            }
+        for member in &shown {
+            let Some(mg) = host.terminal(member) else {
+                continue;
+            };
+            let pane = prev_saved.get(member).copied().unwrap_or(SavedCanvasPane {
+                cols: mg.cols,
+                rows: mg.rows,
+                x: mg.position.x,
+                y: mg.position.y,
+            });
+            saved.insert(member.clone(), pane);
         }
 
         let Some(ref_term) = host.terminal(&shown[0]) else {
@@ -735,9 +724,6 @@ impl WallFullscreen {
             .unwrap_or_else(|| clamp_line(canvas_px.max(cfg.fullscreen_min_line_px)));
         let text_key = format!("group:{gid}");
         let line_px = host.fullscreen_text(&text_key).unwrap_or(entry_line_px);
-
-        self.fs_split_rect = None;
-        self.fs_split_first_member = None;
 
         let new_state = FullscreenState {
             mode: Some(FullscreenMode::Group),
@@ -777,33 +763,29 @@ impl WallFullscreen {
         true
     }
 
-    /// Handle focus moving to `id` while fullscreen is active:
-    /// - Inside group fullscreen: focusing another member of the same group stays
-    ///   in place; focusing outside transitions via [`Self::enter_default`].
-    /// - Inside single-pane fullscreen: moves fullscreen to `id` (via
-    ///   [`Self::enter_default`] when `solo_override == Some(false)`, else solo
-    ///   while keeping `return_group` if `id` belongs to it).
+    /// Carry the mode to `id`, focus having moved there while fullscreen or
+    /// maximize is on: fullscreen goes to `id` (keeping `return_group` while
+    /// `id` is in it); maximize goes to `id`'s column, staying put (but
+    /// taking its members again: a tab may have switched) when that is the
+    /// column already maximized. The one place either re-targets on focus.
     pub fn on_focus(&mut self, host: &mut impl FullscreenHost, id: &str) {
         if id.is_empty() || self.state.is_none() {
             return;
         }
-        if self.mode() == Some(FullscreenMode::Group) {
-            if host.group_of(id) == self.group_id() {
-                return;
+        if self.maximized() {
+            match self.group_id().map(str::to_owned) {
+                Some(gid) if host.group_of(id) == Some(gid.as_str()) => {
+                    let shown = shown_of(host, &gid);
+                    self.retake_members(host, &shown);
+                }
+                _ if self.id() == Some(id) => {}
+                _ => {
+                    self.enter_column(host, id);
+                }
             }
-            self.enter_default(host, id);
             return;
         }
         if self.id() != Some(id) {
-            let solo_override = self
-                .state
-                .as_ref()
-                .and_then(|s| s.solo_override)
-                .unwrap_or(true);
-            if !solo_override {
-                self.enter_default(host, id);
-                return;
-            }
             let rg = self.state.as_ref().and_then(|s| s.return_group.clone());
             let keep_rg = rg.filter(|g| host.group_of(id) == Some(g.as_str()));
             self.enter_with(
@@ -817,6 +799,51 @@ impl WallFullscreen {
         }
     }
 
+    /// The maximized column now shows `shown`: give back what it no longer
+    /// shows (a tab switched away from, keeping its canvas size and spot),
+    /// remember the canvas of what it shows newly, and refit.
+    fn retake_members(&mut self, host: &mut impl FullscreenHost, shown: &[String]) {
+        let Some(s) = self.state.as_mut() else {
+            return;
+        };
+        let saved = s.saved.get_or_insert_with(BTreeMap::new);
+        let left: Vec<String> = saved
+            .keys()
+            .filter(|id| !shown.contains(id))
+            .cloned()
+            .collect();
+        let mut given = Vec::new();
+        for id in left {
+            if let Some(sv) = saved.remove(&id) {
+                given.push((id, sv));
+            }
+        }
+        for id in shown {
+            if saved.contains_key(id) {
+                continue;
+            }
+            if let Some(grid) = host.terminal(id) {
+                saved.insert(
+                    id.clone(),
+                    SavedCanvasPane {
+                        cols: grid.cols,
+                        rows: grid.rows,
+                        x: grid.position.x,
+                        y: grid.position.y,
+                    },
+                );
+            }
+        }
+        let snapshot = s.clone();
+        for (id, sv) in given {
+            give_back_one(host, &id, sv, true);
+        }
+        host.set_saved_fullscreen(Some(snapshot));
+        let elevated = self.elevated_ids(host);
+        host.apply_canvas(&elevated);
+        self.refit(host);
+    }
+
     /// Leave fullscreen, restoring all saved canvas geometries and easing the
     /// camera back to its saved canvas pose.
     pub fn exit(&mut self, host: &mut impl FullscreenHost) {
@@ -828,8 +855,6 @@ impl WallFullscreen {
                 .and_then(|id| host.group_of(id))
                 .map(str::to_owned)
         });
-        self.fs_split_rect = None;
-        self.fs_split_first_member = None;
         self.adopted_notice_shown = false;
 
         host.set_saved_fullscreen(None);
@@ -837,11 +862,9 @@ impl WallFullscreen {
         // A split's or tile's members are sized by the relayout below: giving
         // each its saved grid first would ask termd for a size it leaves at
         // once (a flash, and after a font change the wrong one).
-        let relaid = gid.as_deref().filter(|g| {
-            host.group(g).is_some_and(|grp| {
-                grp.split.is_some() && matches!(grp.layout, GroupLayout::Split | GroupLayout::Tile)
-            })
-        });
+        let relaid = gid
+            .as_deref()
+            .filter(|g| host.group(g).is_some_and(|grp| grp.split.is_some()));
         restore_state_sized_by(host, &s, None, relaid);
         host.apply_canvas(&[]);
         if let Some(ref g) = gid {
@@ -872,11 +895,7 @@ impl WallFullscreen {
         let Some(ref mut s) = self.state else {
             return;
         };
-        let is_split_member = |id: &str| {
-            host.group_of(id)
-                .and_then(|gid| host.group(gid))
-                .is_some_and(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
-        };
+        let is_split_member = |id: &str| host.group_of(id).is_some();
         let rescale = |pane: &mut SavedCanvasPane| {
             let panel_w = f64::from(pane.cols) * old.stride.x + 2.0 * old.padding.x;
             let panel_h = f64::from(pane.rows) * old.stride.y + 2.0 * old.padding.y;
@@ -938,12 +957,8 @@ impl WallFullscreen {
             self.exit(host);
             return;
         }
-        if let Some(ref s) = self.state {
-            host.set_saved_fullscreen(Some(s.clone()));
-        }
-        let elevated = self.elevated_ids(host);
-        host.apply_canvas(&elevated);
-        self.refit(host);
+        // A tab hidden or gone shows the next: it is taken in.
+        self.retake_members(host, &shown);
     }
 
     /// Handle terminal `id` closing or dying: ends single-pane fullscreen on `id`,
@@ -958,8 +973,6 @@ impl WallFullscreen {
             }
             let cam = s.camera;
             self.state = None;
-            self.fs_split_rect = None;
-            self.fs_split_first_member = None;
             host.set_saved_fullscreen(None);
             host.quench_wheel();
             host.apply_canvas(&[]);
@@ -980,8 +993,6 @@ impl WallFullscreen {
             .unwrap_or_default();
         if shown.is_empty() {
             let cam = self.state.take().expect("checked Some above").camera;
-            self.fs_split_rect = None;
-            self.fs_split_first_member = None;
             host.set_saved_fullscreen(None);
             host.quench_wheel();
             host.apply_canvas(&[]);
@@ -1006,12 +1017,7 @@ impl WallFullscreen {
                 && host.group_of(id) == self.group_id()
                 && host.is_shown(id)
             {
-                let gid = self.group_id().map(str::to_owned);
-                let is_non_freeform = gid
-                    .as_deref()
-                    .and_then(|g| host.group(g))
-                    .is_some_and(|g| g.layout != GroupLayout::Freeform);
-                if is_non_freeform {
+                {
                     let already = self
                         .state
                         .as_ref()
@@ -1046,12 +1052,12 @@ impl WallFullscreen {
             if host.group_of(id) != Some(gid.as_str()) || !host.is_shown(id) {
                 return;
             }
-            let Some(group_layout) = host.group(gid).map(|g| g.layout) else {
+            if host.group(gid).is_none() {
                 return;
-            };
+            }
             let mut resumed = saved.clone();
             resumed.mode = Some(FullscreenMode::Group);
-            if group_layout != GroupLayout::Freeform {
+            {
                 let map = resumed.saved.get_or_insert_with(BTreeMap::new);
                 for member in shown_of(host, gid) {
                     if let std::collections::btree_map::Entry::Vacant(vacant) = map.entry(member) {
@@ -1073,9 +1079,9 @@ impl WallFullscreen {
             if !self.adopted_notice_shown {
                 self.adopted_notice_shown = true;
                 let label = host.group_name(gid);
-                let chord = chord_label(host.platform(), &["↵"], false);
+                let chord = chord_label(host.platform(), &["↵"], true);
                 host.notify(format!(
-                    "fullscreen: {label} — {chord} shows the whole wall again"
+                    "maximized: {label} — {chord} shows the whole wall again"
                 ));
             }
             host.emit();
@@ -1122,28 +1128,6 @@ impl WallFullscreen {
     pub fn text(&mut self, host: &mut impl FullscreenHost, step_dir: TextStep) -> Option<f64> {
         self.state.as_ref()?;
         let step = host.config().fullscreen_text_step;
-        let is_freeform_group = self.mode() == Some(FullscreenMode::Group)
-            && self.group_layout(host) == Some(GroupLayout::Freeform);
-
-        if is_freeform_group {
-            let line_px = {
-                let s = self.state.as_mut().expect("checked Some above");
-                let next_scale = if step_dir == TextStep::Reset {
-                    1.0
-                } else {
-                    let cur = s.zoom_scale.unwrap_or(1.0);
-                    (cur * step.powi(step_dir.exponent())).clamp(0.2, 8.0)
-                };
-                s.zoom_scale = Some(next_scale);
-                s.line_px = clamp_line(s.entry_line_px * next_scale);
-                host.set_saved_fullscreen(Some(s.clone()));
-                s.line_px
-            };
-            self.refit(host);
-            host.emit();
-            return Some(line_px);
-        }
-
         let key = if self.mode() == Some(FullscreenMode::Group) {
             self.group_id().map(|gid| format!("group:{gid}"))
         } else {
@@ -1218,8 +1202,6 @@ impl WallFullscreen {
         let line_px = s.line_px;
         let grid = host.terminal(id)?;
         let rect = host.terminal_rect(id)?;
-        self.fs_split_rect = None;
-        self.fs_split_first_member = None;
 
         let stride = grid.cell_stride;
         let zoom = line_px / stride.y;
@@ -1263,108 +1245,7 @@ impl WallFullscreen {
         if shown.is_empty() {
             return None;
         }
-        match group.layout {
-            GroupLayout::Split => self.refit_split(host, &group, &shown, area),
-            GroupLayout::Tile => self.refit_tile(host, &group, &shown, area),
-            GroupLayout::Freeform => self.refit_freeform(host, &shown, area),
-        }
-    }
-
-    fn refit_split(
-        &mut self,
-        host: &mut impl FullscreenHost,
-        group: &WallGroup,
-        shown: &[String],
-        area: FullscreenArea,
-    ) -> Option<GridSize> {
-        let line_px = self.state.as_ref()?.line_px;
-        let split_spec = group.split.as_ref()?;
-        let ref_term = host.terminal(&shown[0])?;
-        let stride = ref_term.cell_stride;
-        let cfg = host.config();
-        let pad = cfg.fullscreen_pad;
-        let split_gap = cfg.split_gap;
-        let room = if split_spec.bars {
-            cfg.split_bar_rows * stride.y
-        } else {
-            0.0
-        };
-        let f0 = frame_of(host, &shown[0])?;
-
-        let mut tree = split_spec.tree.clone();
-        for member in &group.members {
-            if !shown.iter().any(|s| s == member) {
-                if let Some(pruned) = split::remove(&tree, member) {
-                    tree = pruned;
-                }
-            }
-        }
-
-        let min = split::min_size(
-            &tree,
-            |_| {
-                split::Size::new(
-                    f64::from(MIN_FULLSCREEN_SIZE.cols) * stride.x + f0.x,
-                    f64::from(MIN_FULLSCREEN_SIZE.rows) * stride.y + f0.y + room,
-                )
-            },
-            split_gap,
-        );
-        let mut zoom = line_px / stride.y;
-        let fit_w = (area.width - 2.0 * pad).max(1.0);
-        let fit_h = (area.height - 2.0 * pad).max(1.0);
-        if fit_w / zoom < min.w || fit_h / zoom < min.h {
-            zoom = 0.05_f64.max((fit_w / min.w).min(fit_h / min.h));
-        }
-        let avail_w = min.w.max(fit_w / zoom);
-        let avail_h = min.h.max(fit_h / zoom);
-        let origin = group.origin.unwrap_or(Point::new(0.0, 0.0));
-        let fs_rect = Rect {
-            min_x: origin.x,
-            min_y: origin.y - avail_h,
-            max_x: origin.x + avail_w,
-            max_y: origin.y,
-        };
-        self.fs_split_rect = Some(fs_rect);
-        self.fs_split_first_member = group.members.first().cloned();
-
-        let mut first_size: Option<GridSize> = None;
-        for (id, pr) in split::panes(&tree, fs_rect, split_gap) {
-            let Some(grid) = host.terminal(&id) else {
-                continue;
-            };
-            let Some(f) = frame_of(host, &id) else {
-                continue;
-            };
-            let cols = MIN_FULLSCREEN_SIZE
-                .cols
-                .max((((pr.max_x - pr.min_x - f.x) / stride.x + EDGE_EPS).floor()).max(0.0) as u32);
-            let rows = MIN_FULLSCREEN_SIZE.rows.max(
-                (((pr.max_y - pr.min_y - room - f.y) / stride.y + EDGE_EPS).floor()).max(0.0)
-                    as u32,
-            );
-            if cols != grid.cols || rows != grid.rows {
-                host.resize_terminal(&id, cols, rows);
-            }
-            host.place_body(&id, Point::new(pr.min_x, pr.max_y - room));
-            host.set_bar_room(&id, room);
-            first_size.get_or_insert(GridSize::new(cols, rows));
-        }
-
-        let rects: Vec<Rect> = shown
-            .iter()
-            .filter_map(|id| {
-                if split_spec.bars {
-                    host.window_rect(id, zoom)
-                } else {
-                    host.terminal_rect(id)
-                }
-            })
-            .collect();
-        if let Some(u) = union_rect(&rects) {
-            center_rect_in_area(host, u, area, zoom);
-        }
-        first_size
+        self.refit_tile(host, &group, &shown, area)
     }
 
     fn refit_tile(
@@ -1374,8 +1255,6 @@ impl WallFullscreen {
         shown: &[String],
         area: FullscreenArea,
     ) -> Option<GridSize> {
-        self.fs_split_rect = None;
-        self.fs_split_first_member = None;
         let s = self.state.as_ref()?;
         let line_px = s.line_px;
         let ref_term = host.terminal(&shown[0])?;
@@ -1529,42 +1408,6 @@ impl WallFullscreen {
             center_rect_in_area(host, u, area, zoom);
         }
         first_size
-    }
-
-    fn refit_freeform(
-        &mut self,
-        host: &mut impl FullscreenHost,
-        shown: &[String],
-        area: FullscreenArea,
-    ) -> Option<GridSize> {
-        self.fs_split_rect = None;
-        self.fs_split_first_member = None;
-        let zoom_scale = self
-            .state
-            .as_ref()
-            .and_then(|s| s.zoom_scale)
-            .unwrap_or(1.0);
-        let pad = host.config().fullscreen_pad;
-        let fit_w = (area.width - 2.0 * pad).max(1.0);
-        let fit_h = (area.height - 2.0 * pad).max(1.0);
-
-        let win_at = |z: f64| -> Option<Rect> {
-            let rects: Vec<Rect> = shown
-                .iter()
-                .filter_map(|id| host.window_rect(id, z))
-                .collect();
-            union_rect(&rects)
-        };
-        let r_initial = win_at(host.viewport_zoom())?;
-        let first = fit_rect(r_initial, fit_w, fit_h, 1.0, f64::INFINITY);
-        let r_first = win_at(first.zoom)?;
-        let second = fit_rect(r_first, fit_w, fit_h, 1.0, f64::INFINITY);
-        let zoom = 0.05_f64.max(second.zoom * zoom_scale);
-        if let Some(r_final) = win_at(zoom) {
-            center_rect_in_area(host, r_final, area, zoom);
-        }
-        host.terminal(&shown[0])
-            .map(|t| GridSize::new(t.cols, t.rows))
     }
 }
 
@@ -1741,6 +1584,8 @@ mod tests {
         z_order: Vec<String>,
         z_positions: HashMap<String, f64>,
         bar_height: Option<f64>,
+        /// What the window's UI covers of the canvas's left, px.
+        ui_left: f64,
         ran: Vec<Vec<String>>,
         eased: Vec<CameraPose>,
         notices: Vec<String>,
@@ -1768,6 +1613,7 @@ mod tests {
                 z_order: vec!["a".to_owned(), "b".to_owned()],
                 z_positions: HashMap::new(),
                 bar_height: None,
+                ui_left: 0.0,
                 ran: Vec::new(),
                 eased: Vec::new(),
                 notices: Vec::new(),
@@ -1797,6 +1643,7 @@ mod tests {
                 z_order: Vec::new(),
                 z_positions: HashMap::new(),
                 bar_height: Some(2.0),
+                ui_left: 0.0,
                 ran: Vec::new(),
                 eased: Vec::new(),
                 notices: Vec::new(),
@@ -1828,41 +1675,6 @@ mod tests {
                 fs.on_focus(self, id);
             }
         }
-
-        fn layout_split_on_canvas(&mut self, gid: &str) {
-            let Some(g) = self.store.group(gid).cloned() else {
-                return;
-            };
-            let Some(sp) = g.split.as_ref() else {
-                return;
-            };
-            let origin = g.origin.unwrap_or(Point::new(0.0, 0.0));
-            let sr = Rect {
-                min_x: origin.x,
-                min_y: origin.y - sp.h,
-                max_x: origin.x + sp.w,
-                max_y: origin.y,
-            };
-            let stride = self.terminals[&g.members[0]].cell_stride;
-            let room = if sp.bars {
-                self.config.split_bar_rows * stride.y
-            } else {
-                0.0
-            };
-            let tree = sp.tree.clone();
-            for (id, pr) in split::panes(&tree, sr, self.config.split_gap) {
-                let f = frame_of(self, &id).unwrap();
-                let cols = MIN_FULLSCREEN_SIZE.cols.max(
-                    (((pr.max_x - pr.min_x - f.x) / stride.x + EDGE_EPS).floor()).max(0.0) as u32,
-                );
-                let rows = MIN_FULLSCREEN_SIZE.rows.max(
-                    (((pr.max_y - pr.min_y - room - f.y) / stride.y + EDGE_EPS).floor()).max(0.0)
-                        as u32,
-                );
-                self.resize_terminal(&id, cols, rows);
-                self.place_body(&id, Point::new(pr.min_x, pr.max_y - room));
-            }
-        }
     }
 
     fn mock_grid(cols: u32, rows: u32, x: f64, y: f64) -> MockGrid {
@@ -1892,6 +1704,10 @@ mod tests {
             self.view
         }
 
+        fn ui_covers_left(&self) -> f64 {
+            self.ui_left
+        }
+
         fn camera_pose(&self) -> CameraPose {
             self.camera
         }
@@ -1915,7 +1731,16 @@ mod tests {
         }
 
         fn is_shown(&self, id: &str) -> bool {
-            self.terminals.contains_key(id) && !self.store.hidden(id)
+            // As the wall's model: a tab its `tabs` column isn't showing is
+            // not shown.
+            let up = |m: &str| self.terminals.contains_key(m) && !self.store.hidden(m);
+            let tab_hidden = self
+                .store
+                .group_of(id)
+                .and_then(|g| self.store.group(g))
+                .and_then(|g| g.shown_tab(up))
+                .is_some_and(|tab| tab != id);
+            up(id) && !tab_hidden
         }
 
         fn terminal_rect(&self, id: &str) -> Option<Rect> {
@@ -2003,16 +1828,6 @@ mod tests {
             );
             self.z_order = stack.order;
             self.z_positions = stack.terminals;
-        }
-
-        fn relayout_group(&mut self, gid: &str) {
-            if self
-                .store
-                .group(gid)
-                .is_some_and(|g| g.layout == GroupLayout::Split)
-            {
-                self.layout_split_on_canvas(gid);
-            }
         }
 
         fn group(&self, gid: &str) -> Option<&WallGroup> {
@@ -2320,173 +2135,168 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_fullscreen_split_tile_freeform_and_single_pane_zoom_unzoom() {
+    /// `group_screen` with `a` and `b` stacked in column `g-1`, `loose` in
+    /// none, and `a` focused.
+    fn stacked_screen() -> StandIn {
         let mut wall = StandIn::group_screen();
-        let mut fs = WallFullscreen::new();
-
-        // 1. Split Group Fullscreen + ⌘⇧↵ single-pane zoom/unzoom + live divider ratio update.
-        let g_split = "g-1";
-        let r_a = wall.window_rect("a", wall.viewport_zoom).unwrap();
-        let r_b = wall.window_rect("b", wall.viewport_zoom).unwrap();
-        let split_union = union_rect(&[r_a, r_b]).unwrap();
         wall.store.set_group(
-            g_split,
+            "g-1",
             WallGroup {
                 parent: None,
                 team: None,
+                active: None,
                 name: String::new(),
-                layout: GroupLayout::Split,
-                columns: 2,
+                layout: GroupLayout::Stack,
+                columns: 1,
                 gap: 2.0,
-                origin: Some(Point::new(split_union.min_x, split_union.max_y)),
+                origin: Some(Point::new(0.0, BAR_ROOM)),
                 members: vec!["a".to_owned(), "b".to_owned()],
-                split: Some(WallSplit {
-                    w: split_union.width(),
-                    h: split_union.height(),
-                    bars: true,
-                    tree: crate::split::SplitNode::Branch {
-                        dir: crate::split::SplitDir::Row,
-                        ratio: 0.5,
-                        a: Box::new(crate::split::SplitNode::Leaf { id: "a".to_owned() }),
-                        b: Box::new(crate::split::SplitNode::Leaf { id: "b".to_owned() }),
-                    },
-                }),
+                split: None,
             },
         );
-        wall.layout_split_on_canvas(g_split);
-        let a_canvas_cols = wall.terminals["a"].cols;
-        let b_canvas_cols = wall.terminals["b"].cols;
-        wall.focus_terminal(&mut fs, "a");
+        wall.focus("a");
+        wall
+    }
 
-        // ⌘↵ (`toggle`) fullscreens the whole split group because 'a' is in a 2-pane group.
+    #[test]
+    fn fullscreen_is_always_the_focused_terminal_and_carries_to_the_next_focused() {
+        let mut wall = stacked_screen();
+        let mut fs = WallFullscreen::new();
+        let a_cols = wall.terminals["a"].cols;
+
+        // ⌘↵ on a terminal in a two-member column: the terminal, not the column.
         fs.toggle(&mut wall, None);
+        assert_eq!(fs.mode(), Some(FullscreenMode::Single));
+        assert_eq!(fs.id(), Some("a"));
+        assert!(!fs.maximized());
+        assert_eq!(fs.elevated_ids(&wall), ["a"]);
+        assert!(wall.z_positions["a"] >= FULLSCREEN_Z);
+        assert!(wall.z_positions["b"] < FULLSCREEN_Z);
+        assert!(wall.terminals["a"].cols > a_cols);
+
+        // Focus moving carries it: in the column, and out of it.
+        wall.focus_terminal(&mut fs, "b");
+        assert_eq!(fs.id(), Some("b"));
+        assert_eq!(
+            wall.terminals["a"].cols, a_cols,
+            "a got its canvas size back"
+        );
+        wall.focus_terminal(&mut fs, "loose");
+        assert_eq!(fs.id(), Some("loose"));
+        assert!(!fs.maximized());
+
+        // ⌘↵ again: back to the canvas.
+        fs.toggle(&mut wall, None);
+        assert!(!fs.active());
+    }
+
+    #[test]
+    fn maximize_fills_the_view_with_the_column_and_carries_to_the_focused_ones_column() {
+        let mut wall = stacked_screen();
+        let mut fs = WallFullscreen::new();
+        let (a_cols, b_cols) = (wall.terminals["a"].cols, wall.terminals["b"].cols);
+
+        assert!(fs.toggle_maximize(&mut wall, None));
         assert_eq!(fs.mode(), Some(FullscreenMode::Group));
-        assert_eq!(fs.group_id(), Some(g_split));
-        assert_eq!(fs.target(), Some(g_split));
+        assert_eq!(fs.group_id(), Some("g-1"));
+        assert!(fs.maximized());
         assert!(wall.z_positions["a"] >= FULLSCREEN_Z);
         assert!(wall.z_positions["b"] >= FULLSCREEN_Z);
         assert!(wall.z_positions["loose"] < FULLSCREEN_Z);
-        assert!(wall.terminals["a"].cols > a_canvas_cols);
-        assert!(wall.terminals["b"].cols > b_canvas_cols);
+        assert!(wall.terminals["a"].cols > a_cols);
+        // One column: its members one above the other, as wide as each other.
+        assert_eq!(wall.terminals["a"].cols, wall.terminals["b"].cols);
+        assert_eq!(
+            wall.terminals["a"].position.x,
+            wall.terminals["b"].position.x
+        );
+        assert!(wall.terminals["a"].position.y > wall.terminals["b"].position.y);
 
-        // Switching focus between 'a' and 'b' inside the group stays in Group Fullscreen.
+        // Focus inside the column stays; outside, the mode goes to that
+        // terminal's column (alone when it is in none), and back.
         wall.focus_terminal(&mut fs, "b");
-        assert_eq!(fs.mode(), Some(FullscreenMode::Group));
-        assert_eq!(fs.group_id(), Some(g_split));
-        wall.focus_terminal(&mut fs, "a");
-        assert_eq!(fs.group_id(), Some(g_split));
-
-        // Dragging the split divider to 0.35 inside Group Fullscreen re-wraps both panes live.
-        let fs_split_rect = fs
-            .split_rect_for_group(wall.store.group(g_split).unwrap())
-            .expect("active fullscreen split rect");
-        assert!(fs_split_rect.width() > 0.0);
-        let mut updated = wall.store.group(g_split).unwrap().clone();
-        if let Some(ref mut sp) = updated.split {
-            if let crate::split::SplitNode::Branch { ref mut ratio, .. } = sp.tree {
-                *ratio = 0.35;
-            }
-        }
-        wall.store.set_group(g_split, updated);
-        fs.refit(&mut wall);
-        assert!(wall.terminals["a"].cols < wall.terminals["b"].cols);
-
-        // ⌘⇧↵ (`toggle_pane`) zooms 'a' solo while remembering `return_group = g_split`.
-        assert!(fs.toggle_pane(&mut wall, None));
-        assert_eq!(fs.mode(), Some(FullscreenMode::Single));
-        assert_eq!(fs.id(), Some("a"));
-        assert_eq!(fs.state().unwrap().return_group.as_deref(), Some(g_split));
-        assert_eq!(wall.z_positions["a"], FULLSCREEN_Z);
-        assert!(wall.z_positions["b"] < FULLSCREEN_Z);
-        assert!(wall.terminals["a"].cols > wall.terminals["b"].cols * 2);
-
-        // ⌘⇧↵ again unzooms back into Group Fullscreen on `g_split`.
-        assert!(fs.toggle_pane(&mut wall, None));
-        assert_eq!(fs.mode(), Some(FullscreenMode::Group));
-        assert_eq!(fs.group_id(), Some(g_split));
-        assert!(wall.z_positions["b"] >= FULLSCREEN_Z);
-
-        // Focusing outside `g_split` onto 'loose' transitions solo, then focusing 'a' transitions back to `g_split`.
+        assert_eq!(fs.group_id(), Some("g-1"));
         wall.focus_terminal(&mut fs, "loose");
         assert_eq!(fs.mode(), Some(FullscreenMode::Single));
         assert_eq!(fs.id(), Some("loose"));
+        assert!(fs.maximized(), "a lone terminal maximized, not fullscreen");
+        assert_eq!(wall.terminals["a"].cols, a_cols);
         wall.focus_terminal(&mut fs, "a");
-        assert_eq!(fs.mode(), Some(FullscreenMode::Group));
-        assert_eq!(fs.group_id(), Some(g_split));
+        assert_eq!(fs.group_id(), Some("g-1"));
 
-        // ⌘↵ (`toggle`) exits all the way back to the canvas, keeping the updated 0.35 split ratio.
+        // ⌘↵ from the maximized column: the terminal alone, and back to it.
         fs.toggle(&mut wall, None);
+        assert_eq!(fs.id(), Some("a"));
+        assert!(!fs.maximized());
+        assert_eq!(fs.state().unwrap().return_group.as_deref(), Some("g-1"));
+        fs.toggle(&mut wall, None);
+        assert_eq!(fs.group_id(), Some("g-1"));
+        assert!(fs.maximized());
+
+        // ⌘⇧↵ again: the canvas, every size given back.
+        assert!(!fs.toggle_maximize(&mut wall, None));
         assert!(!fs.active());
-        assert!(wall.terminals["a"].cols < wall.terminals["b"].cols);
-
-        // 2. Tile Group Fullscreen preserves custom 2 : 3 : 2 column proportions while showing more text.
-        wall.insert_scaled_grid("t1", 40, 20, 0.0, -120.0);
-        wall.insert_scaled_grid("t2", 60, 20, 60.0, -120.0);
-        wall.insert_scaled_grid("t3", 40, 20, 140.0, -120.0);
-        let g_tile = "g-2";
-        wall.store.set_group(
-            g_tile,
-            WallGroup {
-                parent: None,
-                team: None,
-                name: String::new(),
-                layout: GroupLayout::Tile,
-                columns: 3,
-                gap: 2.0,
-                origin: Some(Point::new(0.0, -120.0 + BAR_ROOM)),
-                members: vec!["t1".to_owned(), "t2".to_owned(), "t3".to_owned()],
-                split: None,
-            },
-        );
-        wall.focus_terminal(&mut fs, "t2");
-        fs.toggle(&mut wall, None);
-        assert_eq!(fs.group_id(), Some(g_tile));
-        assert!(wall.terminals["t1"].cols > 40);
-        assert!(wall.terminals["t1"].rows > 20);
-        assert_eq!(wall.terminals["t1"].cols, wall.terminals["t3"].cols);
-        let ratio = f64::from(wall.terminals["t2"].cols) / f64::from(wall.terminals["t1"].cols);
-        assert!(ratio > 1.4 && ratio < 1.6);
-        fs.toggle(&mut wall, None);
         assert_eq!(
-            [
-                wall.terminals["t1"].cols,
-                wall.terminals["t2"].cols,
-                wall.terminals["t3"].cols
-            ],
-            [40, 60, 40]
+            (wall.terminals["a"].cols, wall.terminals["b"].cols),
+            (a_cols, b_cols)
         );
+    }
 
-        // 3. Freeform Group Fullscreen leaves sizes & spots untouched so panes move freely and keep their new spots.
-        wall.insert_scaled_grid("f1", 50, 16, 10.0, -260.0);
-        wall.insert_scaled_grid("f2", 50, 16, 40.0, -270.0);
-        let g_free = "g-3";
-        wall.store.set_group(
-            g_free,
-            WallGroup {
-                parent: None,
-                team: None,
-                name: String::new(),
-                layout: GroupLayout::Freeform,
-                columns: 2,
-                gap: 2.0,
-                origin: None,
-                members: vec!["f1".to_owned(), "f2".to_owned()],
-                split: None,
-            },
+    #[test]
+    fn a_maximized_tabs_column_takes_the_tab_focus_switches_to() {
+        let mut wall = stacked_screen();
+        let mut g = wall.store.group("g-1").unwrap().clone();
+        g.layout = GroupLayout::Tabs;
+        wall.store.set_group("g-1", g);
+        let b_cols = wall.terminals["b"].cols;
+        let mut fs = WallFullscreen::new();
+        assert!(fs.toggle_maximize(&mut wall, None));
+        assert_eq!(fs.elevated_ids(&wall), ["a"]);
+
+        // A tab switch (the column's shown tab) then focus: b is taken in, a
+        // given back.
+        let mut g = wall.store.group("g-1").unwrap().clone();
+        g.active = Some("b".into());
+        wall.store.set_group("g-1", g);
+        let a_cols_maxed = wall.terminals["a"].cols;
+        wall.focus_terminal(&mut fs, "b");
+        assert_eq!(fs.group_id(), Some("g-1"));
+        assert_eq!(fs.elevated_ids(&wall), ["b"]);
+        assert!(wall.terminals["b"].cols > b_cols);
+        assert!(
+            wall.terminals["a"].cols < a_cols_maxed,
+            "a got its size back"
         );
-        wall.focus_terminal(&mut fs, "f1");
-        fs.toggle(&mut wall, None);
-        assert_eq!(fs.group_id(), Some(g_free));
-        assert_eq!(wall.terminals["f1"].cols, 50);
-        assert_eq!(wall.terminals["f2"].cols, 50);
-        assert!(wall.z_positions["f2"] >= FULLSCREEN_Z);
-        assert!(wall.z_positions["f1"] - 1.0 > wall.z_positions["f2"] + 0.1);
+        fs.exit(&mut wall);
+        assert_eq!(wall.terminals["b"].cols, b_cols);
+    }
 
-        wall.place_body("f2", Point::new(180.0, -260.0));
-        let moved_x = wall.terminals["f2"].position.x;
+    #[test]
+    fn fullscreen_and_maximize_keep_clear_of_the_ui_covering_the_left() {
+        let mut wall = stacked_screen();
+        let mut fs = WallFullscreen::new();
         fs.toggle(&mut wall, None);
-        assert_eq!(wall.terminals["f2"].position.x, moved_x);
+        let wide = fs.area(&wall);
+        let cols = wall.terminals["a"].cols;
+        fs.exit(&mut wall);
+
+        wall.ui_left = 300.0;
+        fs.toggle(&mut wall, None);
+        let area = fs.area(&wall);
+        assert_eq!(area.left, 300.0);
+        assert_eq!(area.width, wide.width - 300.0);
+        assert!(
+            wall.terminals["a"].cols < cols,
+            "re-wrapped to the narrower area"
+        );
+        // The camera centres it in the area beside the UI.
+        let pose = *wall.eased.last().unwrap();
+        let body = wall.terminal_rect("a").unwrap();
+        let left_px = (body.min_x - pose.x) * pose.zoom + wall.view.w / 2.0;
+        assert!(left_px >= 300.0, "{left_px}");
+
+        assert!(fs.toggle_maximize(&mut wall, None));
+        assert_eq!(fs.area(&wall).left, 300.0);
     }
 
     #[test]
@@ -2498,8 +2308,9 @@ mod tests {
             WallGroup {
                 parent: None,
                 team: None,
+                active: None,
                 name: "ops".to_owned(),
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 gap: 2.0,
                 origin: Some(Point::new(0.0, BAR_ROOM)),
@@ -2518,7 +2329,7 @@ mod tests {
         assert_eq!(reloaded_fs.group_id(), Some("g-1"));
         assert_eq!(
             reloaded_wall.notices,
-            vec!["fullscreen: ops — ⌘↵ shows the whole wall again"]
+            vec!["maximized: ops — ⌘⇧↵ shows the whole wall again"]
         );
         reloaded_fs.adopt(&mut reloaded_wall, "b");
         assert_eq!(reloaded_wall.notices.len(), 1);

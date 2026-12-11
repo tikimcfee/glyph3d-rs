@@ -1082,7 +1082,7 @@ mod boot_fit_tests {
             ..Default::default()
         };
 
-        // 1. Session 1: create a 2-member Tile group and enter group fullscreen (persisted to store).
+        // 1. Session 1: create a 2-member column and maximize it (persisted to store).
         let mem = MemoryStorage::new();
         let (gid, fs_sizes) = {
             let store = WallStore::with_storage(Box::new(mem.clone()), "boot-fs");
@@ -1091,7 +1091,7 @@ mod boot_fit_tests {
             wall1.terminal_appeared(TerminalAppeared::new("t2", 80, 24));
             wall1.run("wall.group t1 t2");
             let gid = wall1.groups().group_of("t1").expect("g1");
-            wall1.run(format!("wall.fullscreen on {gid}"));
+            wall1.run(format!("wall.maximize on {gid}"));
             assert!(wall1.fullscreen().active());
             assert_eq!(wall1.fullscreen().group_id(), Some(gid.as_str()));
             assert!(wall1.store().fullscreen().is_some());

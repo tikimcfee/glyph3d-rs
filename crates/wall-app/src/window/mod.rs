@@ -19,7 +19,7 @@
 //! 4. **Native OS fullscreen & zoom vs `wall.fullscreen`** — handles `⌃⌘F`
 //!    (`Ctrl+Super+F` off macOS) for OS window fullscreen (`Fullscreen::Borderless`),
 //!    keeping it distinct from `wall.fullscreen` (`⌘↵`) and
-//!    `wall.fullscreen.pane` (`⌘⇧↵`).
+//!    `wall.maximize` (`⌘⇧↵`, `⌘F`).
 //! 5. **Window focus (`Focused(bool)`)** — draws the focused terminal's cursor
 //!    hollow and pauses cursor-blink wakeups while the OS window is not key,
 //!    and releases stuck modifiers, active drags, and close-holds on blur.
@@ -224,7 +224,7 @@ pub fn sync_viewport_and_style(
 
 /// True when a key press is the native OS window fullscreen shortcut, `⌃⌘F`
 /// (`Ctrl+Super+F` off macOS) — kept separate from `wall.fullscreen` (`⌘↵`) and
-/// `wall.fullscreen.pane` (`⌘⇧↵`).
+/// `wall.maximize` (`⌘⇧↵`, `⌘F`).
 pub fn is_os_fullscreen_shortcut(
     modifiers: ModifiersState,
     code: KeyCode,

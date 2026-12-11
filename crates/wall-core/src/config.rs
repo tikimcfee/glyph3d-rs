@@ -54,30 +54,31 @@ impl fmt::Display for AgentSide {
     }
 }
 
-/// How a group arranges its member terminals on the canvas.
+/// How a group (a column, one level deep) shows its member terminals
+/// (2026-12-11, the strips batch): `stack` puts them top to bottom, `tabs`
+/// draws one of them, with a tab per member in its header. Stores written
+/// before name `tile`, `split` or `freeform`; they read as `stack`
+/// ([`crate::store::WallGroup`]'s load).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GroupLayout {
     #[default]
-    Tile,
-    Freeform,
-    Split,
+    Stack,
+    Tabs,
 }
 
 impl GroupLayout {
     pub const fn as_str(self) -> &'static str {
         match self {
-            GroupLayout::Tile => "tile",
-            GroupLayout::Freeform => "freeform",
-            GroupLayout::Split => "split",
+            GroupLayout::Stack => "stack",
+            GroupLayout::Tabs => "tabs",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "tile" => Some(GroupLayout::Tile),
-            "freeform" => Some(GroupLayout::Freeform),
-            "split" => Some(GroupLayout::Split),
+            "stack" => Some(GroupLayout::Stack),
+            "tabs" => Some(GroupLayout::Tabs),
             _ => None,
         }
     }
@@ -93,9 +94,8 @@ impl std::str::FromStr for GroupLayout {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        GroupLayout::parse(raw).ok_or_else(|| {
-            format!("a group's layout is 'tile', 'freeform' or 'split', not '{raw}'")
-        })
+        GroupLayout::parse(raw)
+            .ok_or_else(|| format!("a group's layout is 'stack' or 'tabs', not '{raw}'"))
     }
 }
 
@@ -304,13 +304,13 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "focusPublish",
     "focusForBot",
     "agentTeams",
+    "teamTabsOver",
     "agentDir",
     "edgeBundling",
     "messageHistory",
     "clipSpacing",
     "clipTieEvery",
     "groupLayout",
-    "groupColumns",
     "groupGap",
     "groupPad",
     "splitGap",
@@ -395,6 +395,9 @@ pub struct WallConfig {
     /// Gather each agent and the agents it spawned into a group, nested for
     /// sub-teams (`wall.agents.teams`, 2026-12-04). Off until turned on.
     pub agent_teams: bool,
+    /// A team's column with more members than this opens as tabs, not a
+    /// stack (`teamTabsOver`, 2026-12-11).
+    pub team_tabs_over: f64,
     /// The folder a new agent started from the canvas begins in (`""`: the one last used,
     /// else home).
     pub agent_dir: String,
@@ -410,8 +413,6 @@ pub struct WallConfig {
     pub clip_tie_every: f64,
     /// Layout mode a newly created group starts with.
     pub group_layout: GroupLayout,
-    /// Column count for a new tiled group (`0` picks `ceil(sqrt(len))`).
-    pub group_columns: f64,
     /// World gap between members of a new tiled group.
     pub group_gap: f64,
     /// World margin a group's backdrop extends past its members' windows.
@@ -527,13 +528,13 @@ impl Default for WallConfig {
             focus_publish: false,
             focus_for_bot: String::new(),
             agent_teams: true,
+            team_tabs_over: 3.0,
             agent_dir: String::new(),
             edge_bundling: crate::bundle::STRENGTH_DEFAULT,
             message_history: false,
             clip_spacing: 6.0,
             clip_tie_every: 120.0,
-            group_layout: GroupLayout::Tile,
-            group_columns: 0.0,
+            group_layout: GroupLayout::Stack,
             group_gap: 2.0,
             group_pad: 3.0,
             split_gap: 0.5,
@@ -627,13 +628,13 @@ impl WallConfig {
             "focusPublish" => KnobValue::Bool(self.focus_publish),
             "focusForBot" => KnobValue::Text(self.focus_for_bot.clone()),
             "agentTeams" => KnobValue::Bool(self.agent_teams),
+            "teamTabsOver" => KnobValue::Number(self.team_tabs_over),
             "agentDir" => KnobValue::Text(self.agent_dir.clone()),
             "edgeBundling" => KnobValue::Number(self.edge_bundling),
             "messageHistory" => KnobValue::Bool(self.message_history),
             "clipSpacing" => KnobValue::Number(self.clip_spacing),
             "clipTieEvery" => KnobValue::Number(self.clip_tie_every),
             "groupLayout" => KnobValue::Text(self.group_layout.as_str().to_string()),
-            "groupColumns" => KnobValue::Number(self.group_columns),
             "groupGap" => KnobValue::Number(self.group_gap),
             "groupPad" => KnobValue::Number(self.group_pad),
             "splitGap" => KnobValue::Number(self.split_gap),
@@ -748,6 +749,7 @@ impl WallConfig {
             "focusPublish" => self.focus_publish = flag(checked),
             "focusForBot" => self.focus_for_bot = text(checked).to_string(),
             "agentTeams" => self.agent_teams = flag(checked),
+            "teamTabsOver" => self.team_tabs_over = num(checked),
             "agentDir" => self.agent_dir = text(checked).to_string(),
             "edgeBundling" => self.edge_bundling = num(checked),
             "messageHistory" => self.message_history = flag(checked),
@@ -757,7 +759,6 @@ impl WallConfig {
                 self.group_layout =
                     GroupLayout::parse(text(checked)).expect("checked groupLayout option")
             }
-            "groupColumns" => self.group_columns = num(checked),
             "groupGap" => self.group_gap = num(checked),
             "groupPad" => self.group_pad = num(checked),
             "splitGap" => self.split_gap = num(checked),

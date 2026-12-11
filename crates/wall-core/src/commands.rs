@@ -506,6 +506,9 @@ pub struct FullscreenStatus {
     pub group_id: Option<String>,
     /// Remembered group to return to when unzooming single-pane fullscreen.
     pub return_group: Option<String>,
+    /// Whether a column (or a lone terminal) is maximized rather than one
+    /// terminal fullscreen (`wall.maximize`).
+    pub maximized: bool,
     pub line_px: f64,
     /// Raw state payload included in `data.fullscreen`.
     pub state: Option<Value>,
@@ -806,7 +809,8 @@ pub trait WallApi {
     fn fullscreen_enter_default(&mut self, id: &str) -> Result<bool, String>;
     fn fullscreen_enter(&mut self, id: &str, return_group: Option<&str>) -> Result<bool, String>;
     fn fullscreen_enter_group(&mut self, gid: &str) -> Result<bool, String>;
-    fn fullscreen_toggle_pane(&mut self, id: Option<&str>) -> Result<(), String>;
+    /// Maximize terminal `id`'s column (`id` alone when it is in none).
+    fn maximize_enter(&mut self, id: &str) -> Result<bool, String>;
     fn fullscreen_text(&mut self, dir: i32) -> Result<Option<f64>, String>;
 
     // ── Groups, splits, panes & focus history ────────────────────────────
@@ -818,18 +822,8 @@ pub trait WallApi {
     fn group_add(&mut self, gid: &str, ids: &[String]) -> Result<(), String>;
     fn group_remove(&mut self, ids: &[String]) -> Result<(), String>;
     fn group_ungroup(&mut self, gid: &str) -> Result<(), String>;
-    /// Nest group `child` in group `parent`, where it takes one cell.
-    fn group_nest(&mut self, child: &str, parent: &str) -> Result<(), String>;
-    /// Take group `child` out of the group holding it, one level up.
-    fn group_unnest(&mut self, child: &str) -> Result<(), String>;
-    fn group_set_layout(
-        &mut self,
-        gid: &str,
-        layout: &str,
-        columns: Option<i64>,
-        gap: Option<f64>,
-    ) -> Result<(), String>;
-    fn group_set_columns(&mut self, gid: &str, columns: usize) -> Result<(), String>;
+    fn group_set_layout(&mut self, gid: &str, layout: &str, gap: Option<f64>)
+        -> Result<(), String>;
     fn group_set_bars(&mut self, gid: &str, on: bool) -> Result<(), String>;
     fn group_set_gap(&mut self, gid: &str, gap: f64) -> Result<(), String>;
     fn group_rename(&mut self, gid: &str, name: &str) -> Result<(), String>;
@@ -1253,8 +1247,13 @@ fn on_off_knob<W: WallApi>(wall: &mut W, key: &str, how: Option<&String>) -> Res
 fn fullscreen_reply(fs: FullscreenStatus) -> CommandReply {
     if fs.active {
         let target = fs.target.as_deref().unwrap_or("");
+        let what = if fs.maximized {
+            "maximized"
+        } else {
+            "fullscreen"
+        };
         CommandReply::ok(
-            format!("fullscreen {target}: {:.1} px a row", fs.line_px),
+            format!("{what} {target}: {:.1} px a row", fs.line_px),
             Some(json!({ "fullscreen": fs.state })),
         )
     } else {
@@ -1537,53 +1536,40 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.fullscreen",
-        "[toggle|on|off] [id|gid]",
-        "Put a group (when focused in one with 2+ panes) or terminal fullscreen, or back on the canvas",
+        "[toggle|on|off] [id]",
+        "Fullscreen one terminal (default: the focused one), or back: to the column it was maximized from, else the canvas",
         |args, wall| {
             let what = args.first().map_or("toggle", String::as_str);
             let named = args.get(1).map(String::as_str);
+            if !matches!(what, "toggle" | "on" | "off") {
+                return Err(format!("fullscreen takes toggle|on|off, not '{what}'"));
+            }
             if what == "off" {
                 wall.fullscreen_exit()?;
-            } else if what == "on" || what == "toggle" {
-                match named {
-                    None => {
-                        if what == "toggle" && wall.fullscreen_info().active {
-                            wall.fullscreen_exit()?;
-                        } else {
-                            let Some(focused) = wall.focused_id() else {
-                                return Err(
-                                    "nothing focused to put fullscreen: focus one, or name a terminal or group"
-                                        .into(),
-                                );
-                            };
-                            if !wall.fullscreen_enter_default(&focused)? {
-                                return Err(format!("'{focused}' is hidden"));
-                            }
-                        }
-                    }
-                    Some(name) if wall.has_group(name) => {
-                        if what == "toggle"
-                            && wall.fullscreen_info().group_id.as_deref() == Some(name)
-                        {
-                            wall.fullscreen_exit()?;
-                        } else if !wall.fullscreen_enter_group(name)? {
-                            return Err(format!(
-                                "group '{name}' has no shown member to put fullscreen"
-                            ));
-                        }
-                    }
-                    Some(name) => {
-                        let ids = terminal_ids(wall, &[name.to_string()], 1)?;
-                        let id = &ids[0];
-                        if what == "toggle" && wall.fullscreen_info().id.as_deref() == Some(id) {
-                            wall.fullscreen_exit()?;
-                        } else if !wall.fullscreen_enter(id, None)? {
-                            return Err(format!("terminal '{id}' is hidden"));
-                        }
-                    }
+                return Ok(fullscreen_reply(wall.fullscreen_info()));
+            }
+            if named.is_some_and(|n| wall.has_group(n)) {
+                return Err(format!(
+                    "fullscreen is one terminal: wall.maximize {} fills the view with a column",
+                    named.unwrap_or_default()
+                ));
+            }
+            let id = match named {
+                Some(name) => terminal_ids(wall, &[name.to_string()], 1)?.remove(0),
+                None => wall.focused_id().ok_or_else(|| {
+                    "nothing focused to put fullscreen: focus one, or name a terminal".to_string()
+                })?,
+            };
+            let fs = wall.fullscreen_info();
+            let on_it = fs.active && !fs.maximized && (named.is_none() || fs.id.as_deref() == Some(&id));
+            if what == "toggle" && on_it {
+                // Back to the column it was maximized from, else the canvas.
+                match fs.return_group.filter(|rg| wall.has_group(rg)) {
+                    Some(rg) if wall.fullscreen_enter_group(&rg)? => {}
+                    _ => wall.fullscreen_exit()?,
                 }
-            } else {
-                return Err(format!("fullscreen takes toggle|on|off, not '{what}'"));
+            } else if !wall.fullscreen_enter_default(&id)? {
+                return Err(format!("terminal '{id}' is hidden"));
             }
             Ok(fullscreen_reply(wall.fullscreen_info()))
         },
@@ -1591,60 +1577,55 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
-        "wall.fullscreen.pane",
-        "[toggle|on|off] [id]",
-        "Fullscreen a single pane alone (zooming out of Group Fullscreen and back on toggle)",
+        "wall.maximize",
+        "[toggle|on|off] [id|gid]",
+        "Fill the view with a column (default: the focused terminal's; a terminal in none, alone), or back to the canvas",
         |args, wall| {
             let what = args.first().map_or("toggle", String::as_str);
-            let id = match args.get(1) {
-                Some(named) => Some(terminal_ids(wall, std::slice::from_ref(named), 1)?.remove(0)),
-                None => None,
-            };
+            let named = args.get(1).map(String::as_str);
+            if !matches!(what, "toggle" | "on" | "off") {
+                return Err(format!("maximize takes toggle|on|off, not '{what}'"));
+            }
             let fs = wall.fullscreen_info();
-            match what {
-                "off" => {
-                    if fs.mode == "single"
-                        && fs
-                            .return_group
-                            .as_deref()
-                            .is_some_and(|rg| wall.has_group(rg))
-                    {
-                        wall.fullscreen_toggle_pane(None)?;
-                    } else {
-                        wall.fullscreen_exit()?;
-                    }
+            if what == "off" {
+                if fs.maximized {
+                    wall.fullscreen_exit()?;
                 }
-                "toggle" => {
-                    let focused = wall.focused_id();
-                    if !fs.active && id.is_none() && focused.is_none() {
-                        return Err("no terminal to put fullscreen: focus one, or name it".into());
-                    }
-                    if !fs.active {
-                        let target = id.as_deref().or(focused.as_deref()).expect("checked above");
-                        if !wall.fullscreen_enter(target, None)? {
-                            return Err(format!("terminal '{target}' is hidden"));
-                        }
-                    } else {
-                        wall.fullscreen_toggle_pane(id.as_deref())?;
-                    }
+                return Ok(fullscreen_reply(wall.fullscreen_info()));
+            }
+            // A bare toggle while maximized leaves, whatever is focused.
+            if what == "toggle" && fs.maximized && named.is_none() {
+                wall.fullscreen_exit()?;
+                return Ok(fullscreen_reply(wall.fullscreen_info()));
+            }
+            if let Some(gid) = named.filter(|n| wall.has_group(n)) {
+                if what == "toggle" && fs.maximized && fs.group_id.as_deref() == Some(gid) {
+                    wall.fullscreen_exit()?;
+                } else if !wall.fullscreen_enter_group(gid)? {
+                    return Err(format!("group '{gid}' has no shown member to maximize"));
                 }
-                "on" => {
-                    let focused = wall.focused_id();
-                    let Some(target) = id.as_deref().or(focused.as_deref()) else {
-                        return Err("no terminal to put fullscreen: focus one, or name it".into());
-                    };
-                    let rg_candidate = if fs.mode == "group" {
-                        fs.group_id.clone()
-                    } else {
-                        fs.return_group.clone()
-                    };
-                    let return_group = rg_candidate
-                        .filter(|rg| wall.group_of(target).as_deref() == Some(rg.as_str()));
-                    if !wall.fullscreen_enter(target, return_group.as_deref())? {
-                        return Err(format!("terminal '{target}' is hidden"));
+                return Ok(fullscreen_reply(wall.fullscreen_info()));
+            }
+            let id = match named {
+                Some(name) => terminal_ids(wall, &[name.to_string()], 1)?.remove(0),
+                None => match fs.id.clone().filter(|_| fs.active).or_else(|| wall.focused_id()) {
+                    Some(id) => id,
+                    None => {
+                        return Err(
+                            "nothing focused to maximize: focus one, or name a terminal or group"
+                                .into(),
+                        )
                     }
-                }
-                _ => return Err(format!("fullscreen.pane takes toggle|on|off, not '{what}'")),
+                },
+            };
+            let holds = match fs.group_id.as_deref() {
+                Some(gid) => wall.group_of(&id).as_deref() == Some(gid),
+                None => fs.id.as_deref() == Some(id.as_str()),
+            };
+            if what == "toggle" && fs.maximized && holds {
+                wall.fullscreen_exit()?;
+            } else if !wall.maximize_enter(&id)? {
+                return Err(format!("terminal '{id}' is hidden"));
             }
             Ok(fullscreen_reply(wall.fullscreen_info()))
         },
@@ -1963,25 +1944,27 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.group.add",
         "<gid> <id…>",
-        "Add terminals to a group, moving them out of any other; a group named instead is nested in it (one undo step)",
+        "Add terminals to a group, moving them out of any other; a group named instead gives it all its terminals (one undo step)",
         |args, wall| {
             let gid = args.first().map_or("", String::as_str);
             let rest = args.get(1..).unwrap_or(&[]);
-            let (nested, terms): (Vec<String>, Vec<String>) =
+            let (merged, terms): (Vec<String>, Vec<String>) =
                 rest.iter().cloned().partition(|a| wall.has_group(a));
-            if !terms.is_empty() || nested.is_empty() {
+            if !terms.is_empty() || merged.is_empty() {
                 let ids = terminal_ids(wall, &terms, 1)?;
                 wall.group_add(gid, &ids)?;
             }
-            for child in &nested {
-                wall.group_nest(child, gid)?;
+            // Columns are one level deep: a group named joins by its terminals.
+            for other in merged.iter().filter(|o| o.as_str() != gid) {
+                let ids = wall.group_info(other)?.members;
+                wall.group_add(gid, &ids)?;
             }
             let g = wall.group_info(gid)?;
             let mut said = format!("{gid} has {}", g.members.len());
-            if !nested.is_empty() {
-                said.push_str(&format!(" and holds {}", nested.join(", ")));
+            if !merged.is_empty() {
+                said.push_str(&format!(", {}'s terminals among them", merged.join(", ")));
             }
-            Ok(CommandReply::ok(said, Some(json!({ "gid": gid, "nested": nested }))))
+            Ok(CommandReply::ok(said, Some(json!({ "gid": gid, "merged": merged }))))
         },
     );
 
@@ -1989,37 +1972,13 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.group.nest",
         "<gid> <in-gid>",
-        "Nest a group in another, where it takes one cell after its terminals (one undo step; groupNestDepth levels at most)",
-        |args, wall| {
-            let (Some(child), Some(parent)) = (args.first(), args.get(1)) else {
-                return Err("name the group to nest and the group to nest it in".into());
-            };
-            wall.group_nest(child, parent)?;
-            Ok(CommandReply::ok(
-                format!("{child} is in {parent}"),
-                Some(json!({ "gid": child, "parent": parent })),
-            ))
-        },
-    );
-
-    reg(
-        router,
-        "wall.group.unnest",
-        "<gid>",
-        "Take a nested group out, one level up; out of the outermost it is set beside it",
-        |args, wall| {
-            let Some(child) = args.first().filter(|s| !s.is_empty()) else {
-                return Err("name a nested group".into());
-            };
-            let was = wall.group_info(child)?.parent;
-            wall.group_unnest(child)?;
-            let now = wall.group_info(child)?.parent;
-            let said = match (was, now) {
-                (Some(was), Some(now)) => format!("{child} left {was} for {now}"),
-                (Some(was), None) => format!("{child} left {was}"),
-                _ => format!("{child} is not nested"),
-            };
-            Ok(CommandReply::ok(said, Some(json!({ "gid": child }))))
+        "Retired: columns are one level deep, so a group holds terminals, never another group",
+        |_args, _wall| {
+            Err(
+                "columns are one level deep: a group holds terminals, not groups; \
+                 set them side by side, or add one's terminals to the other (wall.group.add)"
+                    .into(),
+            )
         },
     );
 
@@ -2058,25 +2017,19 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.group.layout",
-        "<gid> tile [columns] [gap] | freeform | split [columns]",
-        "Set a group's layout (split: one rect cut into panes, rows of columns)",
+        "<gid> stack|tabs [gap]",
+        "Show a column's terminals top to bottom (stack), or one at a time with a tab each (tabs)",
         |args, wall| {
             let gid = args.first().map_or("undefined", String::as_str);
             let layout = args.get(1).map_or("undefined", String::as_str);
-            if !matches!(layout, "tile" | "freeform" | "split") {
-                return Err(format!(
-                    "a layout is 'tile', 'freeform' or 'split', not '{layout}'"
-                ));
+            if !matches!(layout, "stack" | "tabs") {
+                return Err(format!("a layout is 'stack' or 'tabs', not '{layout}'"));
             }
-            let cols = match args.get(2) {
-                Some(c) => Some(int_arg(Some(c), "columns")?),
-                None => None,
-            };
-            let gap = match args.get(3) {
+            let gap = match args.get(2) {
                 Some(g) => Some(num_arg(Some(g), "gap")?),
                 None => None,
             };
-            wall.group_set_layout(gid, layout, cols, gap)?;
+            wall.group_set_layout(gid, layout, gap)?;
             let g = wall.group_info(gid)?;
             Ok(CommandReply::ok(
                 format!("{gid} is {layout}"),
@@ -2087,27 +2040,40 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
-        "wall.group.columns",
-        "<gid> <n|+n|-n>",
-        "Set a tiled group's columns (+n / -n steps)",
+        "wall.column.tabs",
+        "[toggle|on|off] [gid|id]",
+        "Turn a column (default: the focused terminal's) to tabs, one terminal shown at a time, or back to a stack",
         |args, wall| {
-            let gid = args.first().map_or("undefined", String::as_str);
-            let g = wall.group_info(gid)?;
-            let raw_n = args.get(1);
-            let parsed = int_arg(raw_n, "columns")?;
-            let is_delta = raw_n.is_some_and(|s| s.starts_with('+') || s.starts_with('-'));
-            let cols = if is_delta {
-                g.columns as i64 + parsed
-            } else {
-                parsed
+            let how = args.first().map_or("toggle", String::as_str);
+            if !matches!(how, "toggle" | "on" | "off") {
+                return Err(format!("tabs take toggle|on|off, not '{how}'"));
+            }
+            let named = args.get(1).map(String::as_str);
+            let gid = match named {
+                Some(n) if wall.has_group(n) => n.to_string(),
+                Some(n) => {
+                    let id = terminal_ids(wall, &[n.to_string()], 1)?.remove(0);
+                    wall.group_of(&id)
+                        .ok_or_else(|| format!("'{id}' is in no column"))?
+                }
+                None => {
+                    let id = wall
+                        .focused_id()
+                        .ok_or_else(|| "nothing focused: focus a terminal in a column, or name one".to_string())?;
+                    wall.group_of(&id)
+                        .ok_or_else(|| format!("'{id}' is in no column"))?
+                }
             };
-            let max_cols = g.members.len().max(1) as i64;
-            let clamped = cols.clamp(1, max_cols) as usize;
-            wall.group_set_columns(gid, clamped)?;
-            let now = wall.group_info(gid)?.columns;
+            let tabs = match how {
+                "on" => true,
+                "off" => false,
+                _ => wall.group_info(&gid)?.layout != "tabs",
+            };
+            let layout = if tabs { "tabs" } else { "stack" };
+            wall.group_set_layout(&gid, layout, None)?;
             Ok(CommandReply::ok(
-                format!("{gid} tiles in {now}"),
-                Some(json!({ "gid": gid, "columns": now })),
+                format!("{gid} is {layout}"),
+                Some(json!({ "gid": gid, "layout": layout })),
             ))
         },
     );
@@ -2115,12 +2081,12 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.split",
-        "<right|down> [id]",
-        "Split a terminal (default: the focused one): a new terminal takes the half to its right or below",
+        "<down|right> [id]",
+        "A new terminal beside one (default: the focused one): down, below it in its column; right, a column of its own to its right",
         |args, wall| {
             let dir = args.first().map_or("", String::as_str);
             if dir != "right" && dir != "down" {
-                return Err(format!("a split goes right or down, not '{dir}'"));
+                return Err(format!("a new terminal goes down or right, not '{dir}'"));
             }
             let id = match args.get(1) {
                 Some(named) => Some(terminal_ids(wall, std::slice::from_ref(named), 1)?.remove(0)),
@@ -2160,7 +2126,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.pane.move",
         "<left|right|up|down> [id]",
-        "Move a terminal (default: the focused one) a step within its group: a split pane trades places with the pane that way, a tile with the next tile",
+        "Move a terminal (default: the focused one) a step up or down its column, trading places with the one there",
         |args, wall| {
             let dir = args.first().map_or("", String::as_str);
             if !matches!(dir, "left" | "right" | "up" | "down") {
@@ -4850,20 +4816,11 @@ mod tests {
         }
 
         fn fullscreen_enter_default(&mut self, id: &str) -> Result<bool, String> {
-            if !self.is_shown(id) {
-                return Ok(false);
-            }
-            if let Some(gid) = self.group_of(id) {
-                let shown_members = self.groups[&gid]
-                    .members
-                    .iter()
-                    .filter(|m| self.is_shown(m))
-                    .count();
-                if shown_members >= 2 {
-                    return self.fullscreen_enter_group(&gid);
-                }
-            }
-            self.fullscreen_enter(id, None)
+            let rg = (self.fullscreen.mode == "group")
+                .then(|| self.fullscreen.group_id.clone())
+                .flatten()
+                .filter(|g| self.group_of(id).as_deref() == Some(g.as_str()));
+            self.fullscreen_enter(id, rg.as_deref())
         }
 
         fn fullscreen_enter(
@@ -4881,6 +4838,7 @@ mod tests {
                 id: Some(id.to_string()),
                 group_id: None,
                 return_group: return_group.map(str::to_string),
+                maximized: false,
                 line_px: 18.0,
                 state: Some(json!({ "id": id, "linePx": 18.0 })),
             };
@@ -4901,26 +4859,25 @@ mod tests {
                 id: None,
                 group_id: Some(gid.to_string()),
                 return_group: None,
+                maximized: true,
                 line_px: 18.0,
                 state: Some(json!({ "groupId": gid, "linePx": 18.0 })),
             };
             Ok(true)
         }
 
-        fn fullscreen_toggle_pane(&mut self, id: Option<&str>) -> Result<(), String> {
-            if self.fullscreen.mode == "group" {
-                let rg = self.fullscreen.group_id.clone();
-                let target = id
-                    .map(str::to_string)
-                    .or_else(|| self.focused_id.clone())
-                    .ok_or_else(|| "no terminal to put fullscreen".to_string())?;
-                self.fullscreen_enter(&target, rg.as_deref())?;
-            } else if let Some(rg) = self.fullscreen.return_group.clone() {
-                self.fullscreen_enter_group(&rg)?;
-            } else {
-                self.fullscreen_exit()?;
+        fn maximize_enter(&mut self, id: &str) -> Result<bool, String> {
+            if !self.is_shown(id) {
+                return Ok(false);
             }
-            Ok(())
+            match self.group_of(id) {
+                Some(gid) => self.fullscreen_enter_group(&gid),
+                None => {
+                    let entered = self.fullscreen_enter(id, None)?;
+                    self.fullscreen.maximized = entered;
+                    Ok(entered)
+                }
+            }
         }
 
         fn fullscreen_text(&mut self, dir: i32) -> Result<Option<f64>, String> {
@@ -5004,33 +4961,10 @@ mod tests {
             Ok(())
         }
 
-        fn group_nest(&mut self, child: &str, parent: &str) -> Result<(), String> {
-            if !self.groups.contains_key(parent) {
-                return Err(format!("no group '{parent}'"));
-            }
-            self.groups
-                .get_mut(child)
-                .ok_or_else(|| format!("no group '{child}'"))?
-                .parent = Some(parent.to_string());
-            Ok(())
-        }
-
-        fn group_unnest(&mut self, child: &str) -> Result<(), String> {
-            let g = self
-                .groups
-                .get_mut(child)
-                .ok_or_else(|| format!("no group '{child}'"))?;
-            g.parent
-                .take()
-                .ok_or_else(|| format!("'{child}' is not nested"))?;
-            Ok(())
-        }
-
         fn group_set_layout(
             &mut self,
             gid: &str,
             layout: &str,
-            columns: Option<i64>,
             gap: Option<f64>,
         ) -> Result<(), String> {
             let g = self
@@ -5038,24 +4972,9 @@ mod tests {
                 .get_mut(gid)
                 .ok_or_else(|| format!("no group '{gid}'"))?;
             g.layout = layout.to_string();
-            if let Some(c) = columns {
-                g.columns = c.max(1) as usize;
-            }
             if let Some(gv) = gap {
                 g.gap = gv;
             }
-            if layout == "split" && g.bars.is_none() {
-                g.bars = Some(true);
-            }
-            Ok(())
-        }
-
-        fn group_set_columns(&mut self, gid: &str, columns: usize) -> Result<(), String> {
-            let g = self
-                .groups
-                .get_mut(gid)
-                .ok_or_else(|| format!("no group '{gid}'"))?;
-            g.columns = columns;
             Ok(())
         }
 
@@ -5112,8 +5031,7 @@ mod tests {
             if let Some(gid) = self.group_of(base) {
                 self.group_add(&gid, std::slice::from_ref(&born))?;
             } else {
-                let gid = self.group_create(&[base.to_string(), born.clone()])?;
-                self.group_set_layout(&gid, "split", None, None)?;
+                self.group_create(&[base.to_string(), born.clone()])?;
             }
             Ok(born)
         }
@@ -5133,7 +5051,7 @@ mod tests {
                 return Err(format!("'{id}' is in no group"));
             };
             let g = self.groups.get_mut(&gid).unwrap();
-            if dir == "right" && g.members.len() >= 2 && g.members[0] == id {
+            if dir == "down" && g.members.len() >= 2 && g.members[0] == id {
                 g.members.swap(0, 1);
                 return Ok(Some(g.members[0].clone()));
             }
@@ -5444,7 +5362,9 @@ mod tests {
         // 54 JS wall.* verbs + wall.focus + wall.palette + wall.agent.follow + wall.mode
         // + the five wall.graph verbs + wall.focus.publish + the five history
         // verbs (wall.undo, wall.redo, wall.history, .begin, .end) +
-        // wall.group.nest and .unnest + wall.clips and the ten wall.clip
+        // wall.group.nest (which refuses: columns are one level deep) +
+        // wall.maximize and wall.column.tabs (2026-12-11; wall.fullscreen.pane,
+        // wall.group.unnest and wall.group.columns retired) + wall.clips and the ten wall.clip
         // verbs + wall.fleet + wall.fleet.{open,close,tasks,decisions,backup,
         // prune,untrack,track} + wall.agent.{approve,deny,resume,revive,cleanup}
         // + wall.task.{claim,update,done} + wall.decision.answer +
@@ -5453,7 +5373,7 @@ mod tests {
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
         // .practice.propose} + wall.arrange + wall.go + call + help.
-        assert_eq!(cmds.len(), 131);
+        assert_eq!(cmds.len(), 130);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()
@@ -5645,14 +5565,11 @@ mod tests {
     // ── Port of fullscreen & focus-history verb assertions (wall-fullscreen.test.mjs) ──
 
     #[test]
-    fn fullscreen_pane_text_and_focus_history_verbs_match_js() {
+    fn fullscreen_maximize_text_and_focus_history_verbs() {
         let mut r = wall_router();
         r.context.add_term("a", false);
         r.context.add_term("b", false);
         let gid = r.context.group_create(&["a".into(), "b".into()]).unwrap();
-        r.context
-            .group_set_layout(&gid, "split", Some(2), None)
-            .unwrap();
         r.context.focused_id = Some("a".into());
         r.context.focus_history = vec!["a".into(), "c".into(), "d".into()];
         r.context.focus_index = 2;
@@ -5666,18 +5583,26 @@ mod tests {
             json!("d")
         );
 
-        // Focused 'a' in 2-pane split: wall.fullscreen toggle enters group fullscreen.
+        // Focused 'a' in a two-member column: fullscreen is 'a' alone.
         r.context.focused_id = Some("a".into());
-        let enter_grp = r.execute(["wall.fullscreen", "toggle"]);
+        let solo = r.execute(["wall.fullscreen", "toggle"]);
+        assert_eq!(solo.text, "OK: fullscreen a: 18.0 px a row");
+        assert_eq!(r.context.fullscreen.mode, "single");
+        assert!(r
+            .execute(["wall.fullscreen", "on", &gid])
+            .text
+            .contains("wall.maximize"));
         assert_eq!(
-            enter_grp.text,
-            format!("OK: fullscreen {gid}: 18.0 px a row")
+            r.execute(["wall.fullscreen", "toggle"]).text,
+            "OK: fullscreen off"
         );
-        assert_eq!(r.context.fullscreen.mode, "group");
 
-        // wall.fullscreen.pane toggle zooms 'a' solo with returnGroup = gid, then back.
-        let zoom_pane = r.execute(["wall.fullscreen.pane", "toggle"]);
-        assert_eq!(zoom_pane.text, "OK: fullscreen a: 18.0 px a row");
+        // Maximize: the column; fullscreen from it remembers it, and goes back.
+        let max = r.execute(["wall.maximize", "toggle"]);
+        assert_eq!(max.text, format!("OK: maximized {gid}: 18.0 px a row"));
+        assert!(r.context.fullscreen.maximized);
+        let zoom = r.execute(["wall.fullscreen", "toggle"]);
+        assert_eq!(zoom.text, "OK: fullscreen a: 18.0 px a row");
         assert_eq!(
             r.context.fullscreen.return_group.as_deref(),
             Some(gid.as_str())
@@ -5686,15 +5611,63 @@ mod tests {
         let text_up = r.execute(["wall.fullscreen.text", "bigger"]);
         assert_eq!(text_up.text, "OK: fullscreen text 19.8 px a row");
 
-        let unzoom_pane = r.execute(["wall.fullscreen.pane", "toggle"]);
-        assert_eq!(
-            unzoom_pane.text,
-            format!("OK: fullscreen {gid}: 18.0 px a row")
-        );
-
-        let exit_fs = r.execute(["wall.fullscreen", "toggle"]);
-        assert_eq!(exit_fs.text, "OK: fullscreen off");
+        let back = r.execute(["wall.fullscreen", "toggle"]);
+        assert_eq!(back.text, format!("OK: maximized {gid}: 18.0 px a row"));
+        let off = r.execute(["wall.maximize", "toggle"]);
+        assert_eq!(off.text, "OK: fullscreen off");
         assert!(!r.context.fullscreen.active);
+
+        // A lone terminal maximizes alone; `off` with nothing maximized is a no-op.
+        r.context.add_term("c", false);
+        r.context.focused_id = Some("c".into());
+        assert_eq!(
+            r.execute(["wall.maximize", "on"]).text,
+            "OK: maximized c: 18.0 px a row"
+        );
+        r.execute(["wall.maximize", "off"]);
+        assert!(!r.context.fullscreen.active);
+        assert!(r
+            .execute(["wall.maximize", "sideways"])
+            .text
+            .starts_with("ERR"));
+    }
+
+    #[test]
+    fn column_tabs_toggles_the_focused_terminals_column_and_nest_is_refused() {
+        let mut r = wall_router();
+        r.context.add_term("a", false);
+        r.context.add_term("b", false);
+        r.context.add_term("c", false);
+        let gid = r.context.group_create(&["a".into(), "b".into()]).unwrap();
+        r.context.focused_id = Some("b".into());
+        assert_eq!(
+            r.execute(["wall.column.tabs", "toggle"]).text,
+            format!("OK: {gid} is tabs")
+        );
+        assert_eq!(r.context.groups[&gid].layout, "tabs");
+        assert_eq!(
+            r.execute(["wall.column.tabs", "toggle", &gid]).text,
+            format!("OK: {gid} is stack")
+        );
+        r.execute(["wall.column.tabs", "on", "a"]);
+        assert_eq!(r.context.groups[&gid].layout, "tabs");
+        r.context.focused_id = Some("c".into());
+        assert!(r
+            .execute(["wall.column.tabs"])
+            .text
+            .contains("'c' is in no column"));
+        assert!(r
+            .execute(["wall.group.layout", &gid, "tile"])
+            .text
+            .contains("'stack' or 'tabs'"));
+        let g2 = r.context.group_create(&["c".into()]).unwrap();
+        assert!(r
+            .execute(["wall.group.nest", &g2, &gid])
+            .text
+            .contains("one level deep"));
+        // Named instead, a group gives its terminals: no nesting.
+        r.execute(["wall.group.add", &gid, &g2]);
+        assert_eq!(r.context.groups[&gid].members, ["a", "b", "c"]);
     }
 
     // ── Port of bus, attach, agent-view & token verb assertions ──────────────
@@ -5885,23 +5858,15 @@ mod tests {
         assert!(r.context.selection.is_empty());
 
         assert_eq!(
-            r.execute(["wall.group.columns", "g-1", "-1"]).text,
-            "OK: g-1 tiles in 1"
-        );
-        assert_eq!(
-            r.execute(["wall.group.columns", "g-1", "+1"]).text,
-            "OK: g-1 tiles in 2"
-        );
-        assert_eq!(
-            r.execute(["wall.group.layout", "g-1", "split"]).text,
-            "OK: g-1 is split"
+            r.execute(["wall.group.layout", "g-1", "tabs"]).text,
+            "OK: g-1 is tabs"
         );
         assert_eq!(
             r.execute(["wall.group.bars", "g-1"]).text,
-            "OK: g-1 bars hidden"
+            "OK: g-1 bars shown"
         );
         assert_eq!(
-            r.execute(["wall.pane.move", "right", "a"]).text,
+            r.execute(["wall.pane.move", "down", "a"]).text,
             "OK: a traded places with b"
         );
         assert_eq!(

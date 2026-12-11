@@ -152,7 +152,7 @@ fn a_partial_undo_never_puts_a_terminal_in_two_groups() {
     // into g2, the agent moves again. Undo restores a whole layout only.
     let group = |members: &[&str]| WallGroup {
         name: "g".into(),
-        layout: GroupLayout::Tile,
+        layout: GroupLayout::Stack,
         columns: 0,
         gap: 2.0,
         origin: None,
@@ -160,6 +160,7 @@ fn a_partial_undo_never_puts_a_terminal_in_two_groups() {
         split: None,
         parent: None,
         team: None,
+        active: None,
     };
     let with = |g1: &[&str], g2: &[&str], x: f64| {
         let mut l = layout(&[

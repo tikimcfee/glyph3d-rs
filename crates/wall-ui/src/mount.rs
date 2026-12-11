@@ -2348,7 +2348,7 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        for (chip, layout) in [("layout.split", "split"), ("layout.freeform", "freeform")] {
+        for (chip, layout) in [("layout.tabs", "tabs"), ("layout.stack", "stack")] {
             assert!(wall
                 .run(format!("wall.menu group {gid} 300 200"))
                 .text

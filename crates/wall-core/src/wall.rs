@@ -624,8 +624,12 @@ pub struct GroupFrame {
     /// How many groups hold it (0 when it is not nested).
     pub level: usize,
     /// A team group's members' open tasks, as chips in its header
-    /// ([`crate::team_chips`]); empty for any other group.
+    /// ([`crate::team_chips`]); empty for any other group, and for a `tabs`
+    /// column, whose header holds its tabs.
     pub chips: Vec<crate::team_chips::TeamChip>,
+    /// A `tabs` column's tabs, one per member, in its header; empty for a
+    /// stack.
+    pub tabs: Vec<crate::team_chips::ColumnTab>,
 }
 
 /// World-space selection outline around a selected terminal.
@@ -959,6 +963,9 @@ struct WallCore {
     /// fleet's tasks wanted), and the chips drawn then, for the pointer.
     team_chips_on_screen: bool,
     drawn_chips: Vec<(String, crate::team_chips::TeamChip)>,
+    /// The `tabs` columns' tabs as last drawn, by group: what a click on a
+    /// header finds ([`WallCore::group_tab_at`]).
+    drawn_tabs: Vec<(String, crate::team_chips::ColumnTab)>,
     /// The chip the pointer is over: its group and the task it stands for
     /// (`None` for the group's "+N" chip). Keyed by task, so tasks closing or
     /// arriving never move the hover to another chip.
@@ -1120,12 +1127,13 @@ impl WallHost for GroupsBridge<'_> {
         self.model.order().to_vec()
     }
 
+    // A column's layout decides which of its tabs it shows ([`Groups`]).
     fn is_shown(&self, id: &str) -> bool {
-        self.model.is_shown(id)
+        self.model.is_unhidden(id)
     }
 
     fn on_canvas(&self, id: &str) -> bool {
-        self.model.is_shown(id) && !self.fullscreen.active()
+        self.model.is_unhidden(id) && !self.fullscreen.active()
     }
 
     fn place_body(&mut self, id: &str, pos: Point) {
@@ -1179,10 +1187,6 @@ impl WallHost for GroupsBridge<'_> {
 
     fn fullscreen_group_id(&self) -> Option<&str> {
         self.fullscreen.group_id()
-    }
-
-    fn fullscreen_split_rect(&self, group: &Group) -> Option<Rect> {
-        self.fullscreen.split_rect_for_group(group)
     }
 
     fn refit_fullscreen(&mut self) {
@@ -1581,12 +1585,13 @@ impl WallHost for ReadGroupsView<'_> {
         self.model.order().to_vec()
     }
 
+    // A column's layout decides which of its tabs it shows ([`Groups`]).
     fn is_shown(&self, id: &str) -> bool {
-        self.model.is_shown(id)
+        self.model.is_unhidden(id)
     }
 
     fn on_canvas(&self, id: &str) -> bool {
-        self.model.is_shown(id) && !self.fullscreen.active()
+        self.model.is_unhidden(id) && !self.fullscreen.active()
     }
 
     fn place_body(&mut self, _id: &str, _pos: Point) {}
@@ -1597,10 +1602,6 @@ impl WallHost for ReadGroupsView<'_> {
 
     fn fullscreen_group_id(&self) -> Option<&str> {
         self.fullscreen.group_id()
-    }
-
-    fn fullscreen_split_rect(&self, group: &Group) -> Option<Rect> {
-        self.fullscreen.split_rect_for_group(group)
     }
 
     fn agent_inset(&self, id: &str) -> PaneInset {
@@ -1877,6 +1878,7 @@ impl WallCore {
             last_pointer_screen: None,
             team_chips_on_screen: false,
             drawn_chips: Vec::new(),
+            drawn_tabs: Vec::new(),
             hovered_chip: None,
             team_work_cache: None,
             last_pointer_mods: Mods::default(),
@@ -1946,12 +1948,7 @@ impl WallCore {
         zoom: f64,
         tol: f64,
     ) -> Option<Edges> {
-        let group = self.groups.get(gid).ok()?;
-        // A nested group's size is its cell's: its frame resizes nothing.
-        if !matches!(group.layout, GroupLayout::Split | GroupLayout::Tile) || group.parent.is_some()
-        {
-            return None;
-        }
+        self.groups.get(gid).ok()?;
         let frame = self.groups.frame_rect(view, gid, zoom, None).ok()??;
         let band = tol.max(view.group_config().group_pad);
         let outer = crate::layout::pad_rect(frame, tol);
@@ -2449,36 +2446,12 @@ impl WallCore {
                     part: HitPart::Body,
                 });
             }
-            let gid = self.fullscreen.group_id()?.to_owned();
-            let layout = self.fullscreen.group_layout(&self.read_fs_view());
-            if layout == Some(GroupLayout::Split) {
-                if let Some(div) =
-                    self.groups
-                        .group_divider_at(&self.read_groups_view(), &gid, point, tol)
-                {
-                    return Some(CanvasHit::Divider {
-                        group: gid,
-                        path: div.path,
-                        axis: div.axis,
-                    });
-                }
-            }
             let fs_view = self.read_fs_view();
             for id in self.model.z_order().iter().rev() {
                 if !self.model.is_shown(id) || !self.fullscreen.has(&fs_view, id) {
                     continue;
                 }
-                if layout == Some(GroupLayout::Freeform) {
-                    if let (Some(win), Some(body)) = (
-                        self.window_rect_at_zoom(id, zoom),
-                        self.model.terminal_rect(id),
-                    ) {
-                        let target = [HitTarget::new(id.clone(), win, body)];
-                        if let Some(hit) = hit_test(&target, point.x, point.y, tol) {
-                            return Some(CanvasHit::from(hit));
-                        }
-                    }
-                } else if let (Some(win), Some(body)) = (
+                if let (Some(win), Some(body)) = (
                     self.window_rect_at_zoom(id, zoom),
                     self.model.terminal_rect(id),
                 ) {
@@ -2515,22 +2488,10 @@ impl WallCore {
         }
 
         let groups_view = self.read_groups_view();
-        let mut seen_splits: HashSet<String> = HashSet::new();
         let mut checked_headers: HashSet<String> = HashSet::new();
 
         for (idx, id) in shown_front_to_back.iter().enumerate() {
             let gid_opt = self.groups.group_of(id);
-            if let Some(ref gid) = gid_opt {
-                if seen_splits.insert(gid.clone()) {
-                    if let Some(div) = self.groups.group_divider_at(&groups_view, gid, point, tol) {
-                        return Some(CanvasHit::Divider {
-                            group: gid.clone(),
-                            path: div.path,
-                            axis: div.axis,
-                        });
-                    }
-                }
-            }
             if let (Some(win), Some(body)) = (
                 self.window_rect_at_zoom(id, zoom),
                 self.model.terminal_rect(id),
@@ -2645,6 +2606,14 @@ impl WallCore {
         if self.model.store().hidden(target_id) {
             self.show_terminal(target_id);
         }
+        // A tab its column isn't showing: focus shows it (a tab clicked,
+        // `⌘↑`/`⌘↓` along the column, a jump from the palette).
+        if self.model.tab_hidden(target_id) {
+            if let Some(gid) = self.groups.group_of(target_id) {
+                let owned = target_id.to_owned();
+                let _ = self.with_groups(|g, host| g.show_tab(host, &gid, &owned));
+            }
+        }
         self.model.set_focused_raw(Some(target_id), true);
         self.apply_z_order();
         if self.fullscreen.active() {
@@ -2655,6 +2624,21 @@ impl WallCore {
         }
         self.model.notify_changed();
         true
+    }
+
+    /// Focus the terminal `dir` steps along `from`'s column (negative is up),
+    /// in member order, a `tabs` column's hidden tabs included: the focus
+    /// shows that tab, and fullscreen or maximize carry to it. Returns the
+    /// terminal focused, or `None` when `from` is in no column or the step
+    /// goes past its end (the caller, `wall.strip.focus up|down`, then
+    /// moves on to the row above or below).
+    pub(crate) fn column_step(&mut self, from: &str, dir: isize) -> Option<String> {
+        let gid = self.groups.group_of(from)?;
+        let to = self
+            .groups
+            .column_step(&self.read_groups_view(), &gid, from, dir)?;
+        self.focus(Some(&to), false);
+        Some(to)
     }
 
     /// The `(cols, rows)` every new terminal is asked for: the
@@ -3114,10 +3098,6 @@ impl WallCore {
             let owned = id.to_owned();
             self.with_fullscreen(|fs, host| fs.on_hide(host, &owned));
         }
-        if self.groups.splits(id) {
-            let owned = id.to_owned();
-            let _ = self.with_groups(|g, host| g.remove(host, &[owned]));
-        }
         self.model.store_mut().set_hidden(id, true);
         self.model.prune_focus_history_raw();
         if was_fs_group {
@@ -3459,48 +3439,32 @@ impl WallCore {
         {
             let at = at.clone();
             let dir = *dir;
-            // Split in fullscreen: the canvas sizes come back first (the split
-            // halves the pane's canvas size, not its fullscreen one), and
-            // fullscreen takes the whole group once the pane is in it. The
-            // camera eases from where it is, so the view never visits the canvas.
-            let in_fullscreen = self.fullscreen.active();
-            if in_fullscreen {
+            // In fullscreen or maximize the canvas sizes come back first (the
+            // new terminal joins the column at its canvas size, not its
+            // fullscreen one), and the mode goes on around the new terminal:
+            // fullscreen on it, maximize on its column. The camera eases from
+            // where it is, so the view never visits the canvas.
+            let was = self
+                .fullscreen
+                .active()
+                .then(|| self.fullscreen.maximized());
+            if was.is_some() {
                 self.with_fullscreen(|fs, host| fs.exit(host));
             }
-            let inserted = self.with_groups(|g, host| g.insert_pane(host, &at, &id, dir));
-            if in_fullscreen {
-                let gid = inserted
-                    .as_ref()
-                    .ok()
-                    .cloned()
-                    .or_else(|| self.groups.group_of(&at));
-                match gid {
-                    Some(gid) => {
-                        self.with_fullscreen(|fs, host| fs.enter_group(host, &gid));
-                    }
-                    None => {
-                        let owned = at.clone();
-                        self.with_fullscreen(|fs, host| fs.enter_default(host, &owned));
-                    }
+            let landed = self.land_split(&at, &id, dir);
+            self.apply_z_order();
+            self.focus(Some(&id), was.is_none());
+            match was {
+                Some(true) => {
+                    self.with_fullscreen(|fs, host| fs.enter_column(host, &id));
                 }
+                Some(false) => {
+                    self.with_fullscreen(|fs, host| fs.enter_default(host, &id));
+                }
+                None => {}
             }
-            match inserted {
-                Ok(group_id) => {
-                    self.apply_z_order();
-                    self.focus(Some(&id), false);
-                    let axis = match dir {
-                        SplitInsertDir::Right => SplitAxis::Right,
-                        SplitInsertDir::Down => SplitAxis::Down,
-                    };
-                    return LandedAs::Split { group_id, at, axis };
-                }
-                Err(err) => {
-                    self.model.notify(
-                        format!("split {} of {at}: {err}", dir.as_str()),
-                        self.now_ms,
-                    );
-                }
-            }
+            self.model.notify_changed();
+            return landed;
         }
 
         // Only a terminal a person asked for takes focus and the camera. One that arrives on
@@ -3539,6 +3503,59 @@ impl WallCore {
         }
         self.model.notify_changed();
         LandedAs::Canvas
+    }
+
+    /// Land `id`, asked for by `wall.split <dir> <at>`: `down` (`⌘D`) puts it
+    /// below `at` in `at`'s column (a column of the two when `at` is in
+    /// none); `right` (`⌘⇧D`) sets it as its own unit just right of `at`'s.
+    fn land_split(&mut self, at: &str, id: &str, dir: SplitInsertDir) -> LandedAs {
+        match dir {
+            SplitInsertDir::Down => {
+                let landed = match self.groups.group_of(at) {
+                    Some(gid) => self
+                        .with_groups(|g, host| g.insert_below(host, &gid, at, id))
+                        .map(|()| gid),
+                    None => self.with_groups(|g, host| {
+                        g.create(host, &[at, id], CreateGroupOptions::default())
+                    }),
+                };
+                match landed {
+                    Ok(group_id) => LandedAs::Split {
+                        group_id,
+                        at: at.to_owned(),
+                        axis: SplitAxis::Down,
+                    },
+                    Err(err) => {
+                        self.model
+                            .notify(format!("new terminal below {at}: {err}"), self.now_ms);
+                        LandedAs::Canvas
+                    }
+                }
+            }
+            SplitInsertDir::Right => {
+                let zoom = self.model.camera().zoom();
+                let unit = match self.groups.group_of(at) {
+                    Some(gid) => self
+                        .groups
+                        .box_rect(&self.read_groups_view(), &gid, zoom, None)
+                        .ok()
+                        .flatten(),
+                    None => self.canvas_window_rect(at, zoom),
+                };
+                if let Some(unit) = unit {
+                    let gap = self
+                        .model
+                        .config()
+                        .group_gap
+                        .max(self.model.config().group_pad);
+                    let bar = self.bar_height(id, zoom);
+                    self.model
+                        .place_body(id, Point::new(unit.max_x + gap, unit.max_y - bar));
+                    self.model.remember_position(id);
+                }
+                LandedAs::Canvas
+            }
+        }
     }
 
     fn terminal_resized(&mut self, id: &str, cols: u32, rows: u32) -> ResizeOutcome {
@@ -3782,14 +3799,7 @@ impl WallCore {
                     fs.refit(host);
                 });
             } else if let Some(gid) = self.groups.group_of(id) {
-                let is_split = self
-                    .groups
-                    .group(&gid)
-                    .is_some_and(|g| g.layout == GroupLayout::Split);
-                if is_split {
-                    self.model.clear_deferred_resize(id);
-                    let _ = self.with_groups(|g, host| g.relayout(host, &gid));
-                } else if let Some((cols, rows)) = self.model.take_deferred_resize(id) {
+                if let Some((cols, rows)) = self.model.take_deferred_resize(id) {
                     if self
                         .model
                         .terminal(id)
@@ -3822,17 +3832,10 @@ impl WallCore {
         changed
     }
 
-    /// Re-lays out `id`'s group only when it is a `Tile` group (a `Split` group's relayout would
-    /// re-emit `ResizeTerminal` for the pane size that was just rolled back or rejected).
+    /// Re-lays out `id`'s column, if it is in one.
     fn relayout_tile_group_of(&mut self, id: &str) {
         if let Some(gid) = self.groups.group_of(id) {
-            if self
-                .groups
-                .group(&gid)
-                .is_some_and(|g| g.layout == GroupLayout::Tile)
-            {
-                let _ = self.with_groups(|g, host| g.relayout(host, &gid));
-            }
+            let _ = self.with_groups(|g, host| g.relayout(host, &gid));
         }
     }
 
@@ -4219,6 +4222,13 @@ impl WallCore {
     fn set_live_terminals<S: AsRef<str>>(&mut self, live_ids: &[S]) -> Vec<String> {
         let mut keep: HashSet<String> = live_ids.iter().map(|s| s.as_ref().to_owned()).collect();
         keep.extend(self.model.order().iter().cloned());
+        let sizes_before: HashMap<String, usize> = self
+            .model
+            .store()
+            .groups()
+            .iter()
+            .map(|(gid, g)| (gid.clone(), g.members.len()))
+            .collect();
         let gone = self.model.store_mut().prune(keep);
         for id in &gone {
             self.adopt_failed.remove(id);
@@ -4231,21 +4241,23 @@ impl WallCore {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let child_counts: HashMap<String, usize> = map
-                .keys()
-                .map(|gid| {
-                    let count = map
-                        .values()
-                        .filter(|c| c.parent.as_deref() == Some(gid.as_str()))
-                        .count();
-                    (gid.clone(), count)
-                })
-                .collect();
             for (gid, g) in &mut map {
-                let child_count = child_counts.get(gid).copied().unwrap_or(0);
-                if self.groups.reconcile_pruned_tile(gid, g, child_count) {
+                if self.groups.reconcile_pruned_tile(gid, g) {
                     self.model.store_mut().set_group(gid, g.clone());
                 }
+            }
+            // A column the prune left with one member (or none) dissolves
+            // into a lone terminal, as one left so on the wall does.
+            let lone: Vec<String> = map
+                .iter()
+                .filter(|(gid, g)| {
+                    g.members.len() <= 1 && sizes_before.get(*gid).is_some_and(|&n| n > 1)
+                })
+                .map(|(gid, _)| gid.clone())
+                .collect();
+            for gid in &lone {
+                map.remove(gid);
+                self.model.store_mut().delete_group(gid);
             }
             self.groups = Groups::from_map(map);
             let _ = self.with_groups(|g, host| g.relayout_all(host));
@@ -4256,23 +4268,8 @@ impl WallCore {
     }
 
     fn group_pane_order(&self, gid: &str) -> Vec<String> {
-        let Ok(group) = self.groups.get(gid) else {
-            return Vec::new();
-        };
         let view = self.read_groups_view();
-        let shown = self.groups.shown_members(&view, gid).unwrap_or_default();
-        if group.layout == GroupLayout::Freeform {
-            let zoom = self.model.camera().zoom();
-            let items: Vec<ReadingItem> = shown
-                .iter()
-                .filter_map(|id| {
-                    self.canvas_window_rect(id, zoom)
-                        .map(|rect| ReadingItem::new(id.clone(), rect))
-                })
-                .collect();
-            return reading_order(&items);
-        }
-        shown
+        self.groups.shown_members(&view, gid).unwrap_or_default()
     }
 
     fn top_units(&self) -> Vec<(bool, String, Vec<String>, Rect)> {
@@ -4571,7 +4568,7 @@ impl WallCore {
             for id in open_ids {
                 self.agent_footprint_changed(&id);
             }
-        } else if matches!(key, "splitGap" | "tileGap" | "groupPad" | "groupColumns") {
+        } else if matches!(key, "splitGap" | "tileGap" | "groupPad") {
             let _ = self.with_groups(|g, host| g.relayout_all(host));
         }
         if self.fullscreen.active()
@@ -4732,7 +4729,9 @@ impl WallCore {
             };
             // A team's members' open tasks, as chips after its name: laid out
             // only for a team near the screen, and only big enough to draw.
+            let tabbed = group.layout == GroupLayout::Tabs;
             let draws = group.team.is_some()
+                && !tabbed
                 && !self.fullscreen.active()
                 && crate::team_chips::header_draws_chips(&header_rect, zoom);
             let mut chips = match (group.team.as_deref(), &team_work) {
@@ -4777,6 +4776,28 @@ impl WallCore {
             // chips show: it wants the fleet's tasks (with none yet there are
             // no chips to count, so the header is what counts).
             chips_on_screen |= draws && header_rect.overlaps(&want_rect);
+            // A tabs column's header: a tab per member after its name.
+            let tabs = if tabbed && !self.fullscreen.active() {
+                let members: Vec<(String, String)> = group
+                    .members
+                    .iter()
+                    .filter(|m| self.model.is_unhidden(m))
+                    .map(|m| (m.clone(), self.title_parts(m).3))
+                    .collect();
+                let shown = self.groups.shown_tab(&groups_view, &gid);
+                crate::team_chips::tab_layout(
+                    &crate::team_chips::ChipRoom {
+                        header: header_rect,
+                        name_right: header_layout.text_left + unit_w * header_layout.line_height,
+                        zoom,
+                        char_unit: self.char_widths.title_unit_width,
+                    },
+                    &members,
+                    shown.as_deref(),
+                )
+            } else {
+                Vec::new()
+            };
             group_frames.push(GroupFrame {
                 id: gid.clone(),
                 name,
@@ -4793,6 +4814,7 @@ impl WallCore {
                 hovered,
                 level: self.groups.nest_level(&gid),
                 chips,
+                tabs,
             });
         }
         group_frames.sort_by(|a, b| a.z.total_cmp(&b.z));
@@ -4801,6 +4823,10 @@ impl WallCore {
         self.drawn_chips = group_frames
             .iter()
             .flat_map(|g| g.chips.iter().map(|c| (g.id.clone(), c.clone())))
+            .collect();
+        self.drawn_tabs = group_frames
+            .iter()
+            .flat_map(|g| g.tabs.iter().map(|t| (g.id.clone(), t.clone())))
             .collect();
         // A hovered chip gone (its task closed) or no longer under the
         // pointer lets go of the hover.
@@ -5058,35 +5084,13 @@ impl WallCore {
                     .and_then(|id| self.model.terminal_rect(id))
                     .into_iter()
                     .collect(),
-                FullscreenMode::Group => {
-                    let group = self
-                        .fullscreen
-                        .group_id()
-                        .and_then(|gid| self.groups.group(gid));
-                    let is_split = group.is_some_and(|g| g.layout == GroupLayout::Split);
-                    if is_split {
-                        let has_bars = group.and_then(|g| g.split.as_ref()).is_some_and(|s| s.bars);
-                        let rects: Vec<Rect> = fs_view_elevated
-                            .iter()
-                            .filter_map(|id| {
-                                if has_bars {
-                                    self.window_rect_at_zoom(id, zoom)
-                                } else {
-                                    self.model.terminal_rect(id)
-                                }
-                            })
-                            .collect();
-                        union_rect(&rects).into_iter().collect()
-                    } else {
-                        fs_view_elevated
-                            .iter()
-                            .filter_map(|id| {
-                                self.window_rect_at_zoom(id, zoom)
-                                    .or_else(|| self.model.terminal_rect(id))
-                            })
-                            .collect()
-                    }
-                }
+                FullscreenMode::Group => fs_view_elevated
+                    .iter()
+                    .filter_map(|id| {
+                        self.window_rect_at_zoom(id, zoom)
+                            .or_else(|| self.model.terminal_rect(id))
+                    })
+                    .collect(),
             };
             Some(FullscreenBackdrop {
                 mode,
@@ -5263,8 +5267,9 @@ impl WallCore {
             return;
         }
         let view = self.graph_view();
-        let depth = GroupConfig::from(self.model.config()).nest_depth;
-        let plans = crate::teams::plan(&view, depth);
+        // Columns are one level deep: every team plans, however deep its
+        // lead sits, and each forms its own column.
+        let plans = crate::teams::plan(&view, usize::MAX);
         // A `team:<lead>` record goes with its team's group, never because a
         // read plans no team for it (an empty or not yet connected fleet, a
         // team a cell short for a while): it is what keeps a sub-team a
@@ -5287,9 +5292,14 @@ impl WallCore {
         }
     }
 
-    /// Form or grow one team: its terminals in no group and its sub-teams'
-    /// groups at the top level, each only if no team placed it before. A new
-    /// team needs two cells to place, one a terminal. What it did, if anything.
+    /// Form or grow one team's column: its lead's terminal first, then its
+    /// workers' terminals in no group, each only if no team placed it
+    /// before. A sub-team is a column of its own (its lead first), not a
+    /// cell of this one. A new team needs two terminals to place; a lead
+    /// that sat in its own lead's column as a worker leaves it for its own
+    /// when it spawns its first agent. A team column grown past
+    /// `teamTabsOver` members turns to tabs (once, as it crosses: a person
+    /// who stacks it again keeps the stack). What it did, if anything.
     fn form_team(&mut self, plan: &crate::teams::TeamPlan) -> Option<String> {
         use crate::teams::TeamCell;
         let lead = plan.lead.clone();
@@ -5297,56 +5307,44 @@ impl WallCore {
             Some(TeamCell::Terminal(t)) => Some(t.clone()),
             _ => None,
         };
-        let (mut place, mut nest, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut place, mut seen) = (Vec::new(), Vec::new());
         for cell in &plan.cells {
             match cell {
                 TeamCell::Terminal(t) if self.model.store().teamed(t) => {}
                 TeamCell::Terminal(t) if self.groups.group_of(t).is_none() => place.push(t.clone()),
                 TeamCell::Terminal(t) => seen.push(t.clone()),
-                TeamCell::Team(sub) => {
-                    let key = format!("team:{sub}");
-                    let Some(sub_gid) = self.groups.team_of(sub) else {
-                        continue;
-                    };
-                    if self.model.store().teamed(&key) {
-                        continue;
-                    }
-                    if self.groups.parent_of(&sub_gid).is_none() {
-                        nest.push((key, sub_gid));
-                    } else {
-                        seen.push(key);
-                    }
-                }
+                // A sub-team forms its own column, beside this one.
+                TeamCell::Team(_) => {}
             }
         }
         let existing = self.groups.team_of(&lead);
-        // When a sub-lead was previously placed directly inside an ancestor's team group (before
-        // it had any children of its own) and now spawns its first child, promote the sub-lead
-        // into its own nested sub-team inside that ancestor team group (never overriding a human
-        // move out to the canvas or into a non-team group).
-        let promote_from_team = if existing.is_none() && (place.len() + nest.len() >= 1) {
+        // A sub-lead placed as a worker in an ancestor's team column (before
+        // it had agents of its own) that now spawns its first one takes its
+        // own column, never overriding a person's move out to the canvas or
+        // into a column that is no team.
+        let promote_from_team = if existing.is_none() && !place.is_empty() {
             lead_terminal.as_ref().and_then(|lt| {
                 if place.contains(lt) {
                     return None;
                 }
                 let anc_gid = self.groups.group_of(lt)?;
-                let anc = self.groups.group(&anc_gid)?;
-                (anc.team.is_some() && anc.layout != GroupLayout::Split).then_some(anc_gid)
+                self.groups.group(&anc_gid)?.team.as_ref()?;
+                Some(anc_gid)
             })
         } else {
             None
         };
-        if existing.is_none()
-            && promote_from_team.is_none()
-            && (place.is_empty() || place.len() + nest.len() < 2)
-        {
+        if existing.is_none() && promote_from_team.is_none() && place.len() < 2 {
             return None;
         }
+        let tabs_over = self.model.config().team_tabs_over.max(0.0) as usize;
         let mut marks = seen;
-        let acted = !place.is_empty() || !nest.is_empty() || promote_from_team.is_some();
-        let created_with_children = existing.is_none();
-        let gid = match existing {
-            Some(gid) => gid,
+        let acted = !place.is_empty() || promote_from_team.is_some();
+        let (gid, before) = match existing {
+            Some(gid) => {
+                let before = self.groups.group(&gid).map_or(0, |g| g.members.len());
+                (gid, before)
+            }
             None => {
                 let name = lead.split('@').next().unwrap_or(&lead).to_owned();
                 let mut first = Vec::new();
@@ -5357,22 +5355,14 @@ impl WallCore {
                     first.push(lt.clone());
                 }
                 first.extend(place.iter().cloned());
-                let sub_gids: Vec<String> =
-                    nest.iter().map(|(_, sub_gid)| sub_gid.clone()).collect();
                 let options = CreateGroupOptions {
                     name: Some(name),
-                    layout: Some(GroupLayout::Tile),
+                    layout: Some(GroupLayout::Stack),
                     ..CreateGroupOptions::default()
                 };
                 let made = self.with_groups(|g, host| {
-                    if let Some(ref lt) = promoted_lt {
-                        let _ = g.remove(host, &[lt.as_str()]);
-                    }
-                    let gid = g.create_with_children(host, &first, &sub_gids, options)?;
+                    let gid = g.create(host, &first, options)?;
                     g.set_team(&gid, Some(&lead))?;
-                    if let Some(ref anc_gid) = promote_from_team {
-                        let _ = g.nest(host, &gid, anc_gid);
-                    }
                     Ok::<_, crate::groups::GroupError>(gid)
                 });
                 let gid = made.ok()?;
@@ -5380,10 +5370,10 @@ impl WallCore {
                     marks.push(format!("team:{lead}"));
                 }
                 marks.append(&mut place);
-                gid
+                (gid, 0)
             }
         };
-        let (more, subs) = (place.clone(), nest.clone());
+        let more = place.clone();
         self.with_groups(|g, host| {
             if !more.is_empty() {
                 let _ = g.add(host, &gid, &more);
@@ -5391,15 +5381,20 @@ impl WallCore {
             if let Some(t) = lead_terminal.as_ref().filter(|t| more.contains(t)) {
                 let _ = g.put_first(host, &gid, t);
             }
-            if !created_with_children {
-                for (_, sub_gid) in &subs {
-                    let _ = g.nest(host, sub_gid, &gid);
-                }
+            let after = g.group(&gid).map_or(0, |x| x.members.len());
+            let stacked = g
+                .group(&gid)
+                .is_some_and(|x| x.layout == GroupLayout::Stack);
+            if stacked && before <= tabs_over && after > tabs_over {
+                let _ = g.set_layout(
+                    host,
+                    &gid,
+                    GroupLayout::Tabs,
+                    crate::groups::SetLayoutOptions::default(),
+                );
             }
-            let _ = g.relayout_stale(host);
         });
         marks.extend(place);
-        marks.extend(nest.into_iter().map(|(key, _)| key));
         self.model.store_mut().mark_teamed(&marks, None);
         acted.then(|| format!("agent teams: {lead}'s team ({gid})"))
     }
@@ -5787,8 +5782,9 @@ impl WallCore {
             return None;
         }
         let view = self.graph_view();
-        let depth = GroupConfig::from(self.model.config()).nest_depth;
-        let plans = crate::teams::plan(&view, depth);
+        // Columns are one level deep: every team plans, however deep its
+        // lead sits, and each forms its own column.
+        let plans = crate::teams::plan(&view, usize::MAX);
         let agent_of = view
             .nodes
             .iter()
@@ -5843,6 +5839,15 @@ impl WallCore {
             .iter()
             .find(|(g, c)| g == group && c.contains(at))
             .map(|(_, c)| c.task_id.clone())
+    }
+
+    /// The terminal a tab of `group`'s header at world point `at` shows, if
+    /// one is there.
+    fn group_tab_at(&self, at: Point, group: &str) -> Option<String> {
+        self.drawn_tabs
+            .iter()
+            .find(|(g, t)| g == group && t.contains(at))
+            .map(|(_, t)| t.id.clone())
     }
 
     /// The pointer is over `chip` (group and task), or over none: a change
@@ -6212,6 +6217,7 @@ impl WallApi for WallCore {
             id: self.fullscreen.id().map(str::to_owned),
             group_id: self.fullscreen.group_id().map(str::to_owned),
             return_group: state.and_then(|s| s.return_group.clone()),
+            maximized: self.fullscreen.maximized(),
             line_px: state.map_or(0.0, |s| s.line_px),
             state: state.and_then(|s| serde_json::to_value(s).ok()),
         }
@@ -6238,11 +6244,8 @@ impl WallApi for WallCore {
         Ok(self.with_fullscreen(|fs, host| fs.enter_group(host, gid)))
     }
 
-    fn fullscreen_toggle_pane(&mut self, id: Option<&str>) -> Result<(), String> {
-        self.with_fullscreen(|fs, host| {
-            fs.toggle_pane(host, id);
-        });
-        Ok(())
+    fn maximize_enter(&mut self, id: &str) -> Result<bool, String> {
+        Ok(self.with_fullscreen(|fs, host| fs.enter_column(host, id)))
     }
 
     fn fullscreen_text(&mut self, dir: i32) -> Result<Option<f64>, String> {
@@ -6328,49 +6331,16 @@ impl WallApi for WallCore {
         Ok(())
     }
 
-    fn group_nest(&mut self, child: &str, parent: &str) -> Result<(), String> {
-        self.with_groups(|g, host| g.nest(host, child, parent))
-            .map_err(|e| e.to_string())?;
-        self.apply_z_order();
-        self.model.notify_changed();
-        Ok(())
-    }
-
-    fn group_unnest(&mut self, child: &str) -> Result<(), String> {
-        self.with_groups(|g, host| g.unnest(host, child))
-            .map_err(|e| e.to_string())?;
-        self.apply_z_order();
-        self.model.notify_changed();
-        Ok(())
-    }
-
     fn group_set_layout(
         &mut self,
         gid: &str,
         layout: &str,
-        columns: Option<i64>,
         gap: Option<f64>,
     ) -> Result<(), String> {
         let parsed = GroupLayout::from_str(layout)?;
-        let cols = match columns {
-            Some(c) if c < 1 => {
-                return Err(format!("columns must be a whole number ≥ 1, not '{c}'"));
-            }
-            Some(c) => Some(c as usize),
-            None => None,
-        };
-        self.with_groups(|g, host| {
-            g.set_layout(host, gid, parsed, SetLayoutOptions { columns: cols, gap })
-        })
-        .map_err(|e| e.to_string())?;
-        self.apply_z_order();
-        self.model.notify_changed();
-        Ok(())
-    }
-
-    fn group_set_columns(&mut self, gid: &str, columns: usize) -> Result<(), String> {
-        self.with_groups(|g, host| g.set_columns(host, gid, columns))
+        self.with_groups(|g, host| g.set_layout(host, gid, parsed, SetLayoutOptions { gap }))
             .map_err(|e| e.to_string())?;
+        self.apply_z_order();
         self.model.notify_changed();
         Ok(())
     }
@@ -6435,15 +6405,8 @@ impl WallApi for WallCore {
                 format!("no terminal '{target}'")
             });
         }
-        {
-            let view = self.read_groups_view();
-            self.groups
-                .can_split(&view, &target, split_dir)
-                .map_err(|e| e.to_string())?;
-        }
-        // A split made in fullscreen stays in fullscreen: the new pane lands
-        // (in `add_terminal`'s split branch) and fullscreen re-forms around
-        // the group it made, rather than dropping back to the canvas.
+        // One made in fullscreen or maximize stays there: the new terminal
+        // lands (`land_split`) and the mode carries on around it.
         let zoom = self.model.camera().zoom();
         let request = self.ask_spawn(PendingSpawn {
             window_top_left: None,
@@ -7916,7 +7879,7 @@ impl PointerHost for PointerBridge<'_, '_> {
                 let group_layout = core
                     .fullscreen
                     .group_layout(&fs_view)
-                    .unwrap_or(GroupLayout::Tile);
+                    .unwrap_or(GroupLayout::Stack);
                 let elevated_ids = core.fullscreen.elevated_ids(&fs_view);
                 Some(PointerFullscreenState::Group {
                     group_layout,
@@ -8014,13 +7977,8 @@ impl PointerHost for PointerBridge<'_, '_> {
         self.router.context.groups.tiles(id)
     }
 
-    fn is_split_member(&self, id: &str) -> bool {
-        self.router.context.groups.splits(id)
-    }
-
     fn resizes_with_group(&self, id: &str) -> bool {
-        let groups = &self.router.context.groups;
-        groups.splits(id) || groups.tiles(id)
+        self.router.context.groups.tiles(id)
     }
 
     fn shown_group_members(&self, group_id: &str) -> Vec<String> {
@@ -8035,18 +7993,10 @@ impl PointerHost for PointerBridge<'_, '_> {
         let core = &self.router.context;
         let view = core.read_groups_view();
         let target = core.groups.split_edge(&view, id, edges).ok()?;
-        if let Some(div) = target.divider {
-            Some(SplitEdge::Divider {
-                group: target.gid,
-                path: div.path,
-                axis: div.axis,
-            })
-        } else {
-            target.outer.map(|outer_edges| SplitEdge::Outer {
-                group: target.gid,
-                edges: outer_edges,
-            })
-        }
+        target.outer.map(|outer_edges| SplitEdge::Outer {
+            group: target.gid,
+            edges: outer_edges,
+        })
     }
 
     fn split_rect(&self, group_id: &str) -> Option<Rect> {
@@ -8217,6 +8167,10 @@ impl PointerHost for PointerBridge<'_, '_> {
         self.router.context.team_chip_at(at, group)
     }
 
+    fn group_tab_at(&self, at: Point, group: &str) -> Option<String> {
+        self.router.context.group_tab_at(at, group)
+    }
+
     fn set_hovered_chip(&mut self, chip: Option<(String, Option<String>)>) {
         self.router.context.set_hovered_chip(chip);
     }
@@ -8351,34 +8305,6 @@ impl PointerHost for PointerBridge<'_, '_> {
         })
     }
 
-    fn pane_drop(&mut self, id: &str, world: Point) -> Option<DropPreview> {
-        let core = &self.router.context;
-        let view = core.read_groups_view();
-        core.groups
-            .pane_drop(&view, id, world)
-            .map(|drop| DropPreview {
-                rect: drop.rect,
-                ok: drop.fits,
-            })
-    }
-
-    fn drop_pane(&mut self, id: &str, world: Point) {
-        let owned = id.to_owned();
-        let _ = self
-            .router
-            .context
-            .with_groups(|g, host| g.drop_pane(host, &owned, world));
-    }
-
-    fn drag_divider(&mut self, group_id: &str, path: &[BranchSide], coord: f64) {
-        let gid = group_id.to_owned();
-        let path_vec = path.to_vec();
-        let _ = self
-            .router
-            .context
-            .with_groups_user_resize(|g, host| g.drag_divider(host, &gid, &path_vec, coord));
-    }
-
     fn resize_split(&mut self, group_id: &str, rect: Rect) {
         let gid = group_id.to_owned();
         let _ = self
@@ -8427,25 +8353,11 @@ impl PointerHost for PointerBridge<'_, '_> {
             .filter(|gid| Some(gid.as_str()) != except)
     }
 
-    fn group_drop_target(&self, group_id: &str, world: Point) -> Option<String> {
-        let core = &self.router.context;
-        if core.fullscreen.active() {
-            return None;
-        }
-        let zoom = core.model.camera().zoom().max(1e-9);
-        let view = core.read_groups_view();
-        core.groups.group_drop_target(&view, group_id, world, zoom)
-    }
-
-    fn drop_group(&mut self, group_id: &str, into: Option<&str>, nest: bool) {
-        let (gid, into) = (group_id.to_owned(), into.map(str::to_owned));
+    // Columns are one level deep: a header dropped anywhere changes what
+    // holds nothing; it only settles where the drag left it.
+    fn drop_group(&mut self, _group_id: &str, _into: Option<&str>, _nest: bool) {
         let core = &mut self.router.context;
-        let moved_by = core.ended_group_drag.take();
-        if let Err(err) =
-            core.with_groups(|g, host| g.drop_group(host, &gid, into.as_deref(), nest, moved_by))
-        {
-            core.notify(&format!("couldn't nest {gid}: {}", err.message()));
-        }
+        core.ended_group_drag = None;
         core.apply_z_order();
         core.settle_drag_clips();
     }
@@ -8653,42 +8565,10 @@ impl WallCore {
                 .retain(|id| self.model.terminal(id).is_some() && !held.contains(id));
             groups.insert(gid.clone(), g);
         }
-        // A group left with no terminal goes, unless it holds a group that
-        // stays (a group holding only groups, `wall.group.nest`).
-        loop {
-            let parents: HashSet<String> =
-                groups.values().filter_map(|g| g.parent.clone()).collect();
-            let before = groups.len();
-            groups.retain(|gid, g| !g.members.is_empty() || parents.contains(gid));
-            if groups.len() == before {
-                break;
-            }
-        }
-        // What a group's tree may name: its members and the groups nested in it.
-        let cells_of = |groups: &HashMap<String, Group>, gid: &str, g: &Group| -> Vec<String> {
-            let mut ids: Vec<String> = groups
-                .iter()
-                .filter(|(_, c)| c.parent.as_deref() == Some(gid))
-                .map(|(c, _)| c.clone())
-                .collect();
-            ids.sort();
-            g.members.iter().cloned().chain(ids).collect()
-        };
-        let allowed: HashMap<String, Vec<String>> = groups
-            .iter()
-            .map(|(gid, g)| (gid.clone(), cells_of(&groups, gid, g)))
-            .collect();
-        // A split's tree names its panes; one whose pane went is not put back.
-        // A tile's tree is rebuilt (and its `split.h` scaled on row drop) by `Groups::tile_grid`
-        // during `g.relayout_all(host)` below, keeping `Groups` as the sole tile-tree builder.
-        groups.retain(|gid, g| {
-            g.layout == GroupLayout::Tile
-                || g.split.as_ref().is_none_or(|sp| {
-                    crate::split::leaves(&sp.tree)
-                        .iter()
-                        .all(|id| allowed[gid].contains(id))
-                })
-        });
+        // A group left with no terminal goes. Its tree is rebuilt (and its
+        // `split.h` scaled on row drop) by `Groups::tile_grid` during the
+        // relayout below, keeping `Groups` the one builder of a column's tree.
+        groups.retain(|_, g| !g.members.is_empty());
         self.groups = Groups::from_map(groups);
         self.sync_groups_to_store();
         // Clips name graph nodes, not terminals: they go back whole, less the
@@ -8890,7 +8770,8 @@ impl WallCore {
     }
 
     /// `layout` less what the wall no longer has: closed terminals, and
-    /// groups' closed members (a group left empty goes).
+    /// groups' closed members (a group left with one member or none by them
+    /// goes, as it dissolves on the wall).
     fn live_part(&self, layout: &LayoutProjection) -> LayoutProjection {
         let live = |id: &str| self.model.terminal(id).is_some();
         let terminals = layout
@@ -8905,7 +8786,13 @@ impl WallCore {
             .filter_map(|(gid, g)| {
                 let mut g = g.clone();
                 g.members.retain(|m| live(m));
-                (!g.members.is_empty()).then(|| (gid.clone(), g))
+                let lost = g.members.len() < layout.groups[gid].members.len();
+                let kept = if lost {
+                    g.members.len() > 1
+                } else {
+                    !g.members.is_empty()
+                };
+                kept.then(|| (gid.clone(), g))
             })
             .collect();
         LayoutProjection {
@@ -8946,11 +8833,12 @@ fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) 
             .iter()
             .filter(|m| after.terminals.contains_key(*m))
             .collect();
-        if had_closed && surv_members.is_empty() {
-            // Losing its last member dissolved the group automatically.
+        if had_closed && surv_members.len() <= 1 {
+            // Left with one member or none, the column dissolved on its own.
             if after.groups.contains_key(gid) {
                 return true;
             }
+            auto_relayout_members.extend(surv_members.iter().map(|m| m.as_str()));
             continue;
         }
         let Some(g_after) = after.groups.get(gid) else {
@@ -8961,9 +8849,9 @@ fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) 
             .iter()
             .filter(|m| before.terminals.contains_key(*m))
             .collect();
-        let split_dims_unchanged = if had_closed && g_after.layout == GroupLayout::Tile {
-            // Closing a tile member may drop a row (`split.h`) or drop below the allocated
-            // column count (`split.w`) automatically; only `bars` stays invariant.
+        let split_dims_unchanged = if had_closed {
+            // Closing a column's member may drop a row (`split.h`) on its
+            // own; only `bars` stays invariant.
             g_before.split.as_ref().map(|s| s.bars) == g_after.split.as_ref().map(|s| s.bars)
         } else {
             g_before.split.as_ref().map(|s| (s.w, s.h, s.bars))
@@ -8980,7 +8868,7 @@ fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) 
         if !unchanged {
             return true;
         }
-        if had_closed && g_after.layout != GroupLayout::Freeform {
+        if had_closed {
             for m in surv_members {
                 auto_relayout_members.insert(m.as_str());
             }
@@ -9150,7 +9038,6 @@ impl Wall {
             .ids()
             .into_iter()
             .filter_map(|gid| core.groups.group(&gid))
-            .filter(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
             .flat_map(|g| g.members.iter().cloned())
             .collect();
         core.model
@@ -9690,7 +9577,7 @@ impl Wall {
                 .and_then(|id| core.groups.group_of(id));
             let focused_in_split_or_tile = focused_id
                 .as_deref()
-                .is_some_and(|id| core.groups.splits(id) || core.groups.tiles(id));
+                .is_some_and(|id| core.groups.tiles(id));
             let ctx = KeyContext {
                 menu_open: core.model.menu().is_some(),
                 field_focus: core.field_focus,

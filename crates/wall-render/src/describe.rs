@@ -407,7 +407,11 @@ pub fn describe_frame_chrome_full(
                 focused: group.focused,
                 hovered: group.hovered,
                 level: group.level,
-                title_right: group.chips.first().map(|c| c.rect.min_x as f32),
+                title_right: group
+                    .chips
+                    .first()
+                    .map(|c| c.rect.min_x as f32)
+                    .or_else(|| group.tabs.first().map(|t| t.rect.min_x as f32)),
             },
         );
         if !group.chips.is_empty() {
@@ -431,6 +435,32 @@ pub fn describe_frame_chrome_full(
                 fonts,
                 view,
                 &chips,
+                group.z as f32 + style.group_header_z_offset + 0.01,
+            );
+        }
+        // A tabs column's tabs, drawn as the header's chips are: the shown
+        // one lit.
+        if !group.tabs.is_empty() {
+            let tabs: Vec<TeamChipDesc<'_>> = group
+                .tabs
+                .iter()
+                .map(|t| TeamChipDesc {
+                    rect: to_world_rect(t.rect),
+                    label: &t.label,
+                    text_height: t.text_height as f32,
+                    state: if t.shown { "tab-shown" } else { "tab" },
+                    blocked_by_decision: false,
+                    hovered: false,
+                    full: "",
+                    stale: false,
+                })
+                .collect();
+            push_team_chips(
+                shapes,
+                labels,
+                fonts,
+                view,
+                &tabs,
                 group.z as f32 + style.group_header_z_offset + 0.01,
             );
         }
@@ -1005,15 +1035,14 @@ mod tests {
             .into_iter()
             .next()
             .expect("created group");
-        let _ = wall.run(format!("wall.group.layout {gid} split"));
 
-        // Enter group fullscreen on the 2-pane split, applying ResizeTerminal effects
+        // Maximize the 2-terminal column, applying ResizeTerminal effects
         // and stepping camera easing just as `app.rs` does!
         let _ = wall.run("wall.sidebar left");
-        let reply = wall.run(format!("wall.fullscreen on {gid}"));
+        let reply = wall.run(format!("wall.maximize on {gid}"));
         assert!(
             reply.text.starts_with("OK:"),
-            "fullscreen failed: {}",
+            "maximize failed: {}",
             reply.text
         );
         for effect in wall.drain_effects() {

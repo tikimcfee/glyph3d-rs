@@ -354,12 +354,14 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     and growable `FontAtlas` with dirty-texel spans. Depends on `term-cells`,
     `ttf-parser`, and `icu_normalizer`: must not depend on wgpu or a window.
   - `crates/wall-core` — pure `f64` model and rules ported from JS `wall/`
-    (`Wall`, `WallModel`, `Groups` (a tile group holds other groups, one
-    cell each, `wall.group.nest`/`.unnest`, up to `groupNestDepth` levels,
-    2026-12-03), `teams` (agent teams: each agent and the agents it
-    spawned gathered into a group from the graph's spawn edges, sub-teams
-    nested, off by default: `wall.agents.teams`, the `agentTeams` knob,
-    2026-12-04), `split`, `WallFullscreen`, `WallNames`,
+    (`Wall`, `WallModel`, `Groups` (columns, one level deep: a group
+    stacks its terminals top to bottom or shows them as tabs, 2026-12-11;
+    older tile, split, freeform and nested groups load as stacks), `teams`
+    (agent teams: each agent and the agents it spawned gathered into a
+    column from the graph's spawn edges, a sub-team a column of its own:
+    `wall.agents.teams`, the `agentTeams` knob, 2026-12-04), `split` (the
+    pane tree a column lays out with), `WallFullscreen` (fullscreen is one
+    terminal, maximize one column), `WallNames`,
     `WallPointer`, `PressedKeys`, `TerminalSelection`, `AgentViews`,
     `CommandRouter` with `wall.*` and `terminal.*` verbs, `WallConfig`,
     `run_mode` (live or compiled, and the switch, `wall.mode`, restart

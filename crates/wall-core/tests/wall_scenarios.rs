@@ -976,7 +976,7 @@ fn chord_g_groups_tiled_and_header_drag_moves_group() {
     let frame0 = h.frame();
     assert_eq!(frame0.groups.len(), 1, "Cmd+G must create one group");
     let grp = &frame0.groups[0];
-    assert_eq!(grp.layout, GroupLayout::Tile);
+    assert_eq!(grp.layout, GroupLayout::Stack);
     let gid = grp.id.clone();
 
     // Tiled members sit without overlap inside the group's frame.
@@ -1014,74 +1014,86 @@ fn chord_g_groups_tiled_and_header_drag_moves_group() {
         );
     }
 
-    // Switch layout to freeform via verb: dragging one member's title bar moves only that member.
-    h.run_ok(&format!("wall.group.layout {gid} freeform"));
+    // Switch the column to tabs via verb: one member drawn, a tab for each.
+    h.run_ok(&format!("wall.group.layout {gid} tabs"));
     let frame1 = h.frame();
-    assert_eq!(frame1.groups[0].layout, GroupLayout::Freeform);
-    let bar1 = frame1
-        .title_bars
+    assert_eq!(frame1.groups[0].layout, GroupLayout::Tabs);
+    assert_eq!(frame1.terminals.len(), 1, "only the shown tab is drawn");
+    assert_eq!(frame1.terminals[0].id, t1);
+    let ids: Vec<&str> = frame1.groups[0]
+        .tabs
         .iter()
-        .find(|b| b.terminal_id == t1)
-        .expect("t1 bar");
-    let t1_before = h.wall.terminal(&t1).expect("t1").position;
-    let t2_before = h.wall.terminal(&t2).expect("t2").position;
-    let from = rect_center(bar1.rect);
-    h.drag_world(from, Point::new(from.x + 12.0, from.y - 6.0), MODS_NONE);
-    let t1_after = h.wall.terminal(&t1).expect("t1").position;
-    let t2_after = h.wall.terminal(&t2).expect("t2").position;
-    assert!((t1_after.x - (t1_before.x + 12.0)).abs() < 1e-4);
-    assert!((t2_after.x - t2_before.x).abs() < 1e-6);
+        .map(|t| t.id.as_str())
+        .collect();
+    assert_eq!(ids, [t1.as_str(), t2.as_str(), t3.as_str()]);
+    assert!(frame1.groups[0].tabs[0].shown);
+    // Clicking t3's tab shows it.
+    let tab3 = rect_center(frame1.groups[0].tabs[2].rect);
+    h.click_world(tab3, MODS_NONE);
+    let frame2 = h.frame();
+    assert_eq!(h.wall.focused_id(), Some(t3.as_str()));
+    assert_eq!(frame2.terminals.len(), 1);
+    assert_eq!(frame2.terminals[0].id, t3);
 }
 
 #[test]
-fn chord_d_splits_and_new_terminal_lands_as_pane() {
+fn chord_d_puts_a_new_terminal_below_in_the_column_and_shift_d_a_column_right() {
     let mut h = Harness::new();
     let t1 = h.spawn();
     let orig_cols = h.wall.terminal(&t1).expect("t1").cols;
-    let orig_rows = h.wall.terminal(&t1).expect("t1").rows;
 
-    // Chord+D splits right: emits SpawnTerminal, fake backend spawns t2, t2 lands as pane.
-    h.resizes.clear();
+    // ⌘D: a new terminal below t1, the two a column.
     h.key_press("d", "KeyD", MODS_META);
     h.settle();
-
     let t2 = "t2".to_owned();
     assert!(h.wall.terminal(&t2).is_some(), "Cmd+D must spawn t2");
     assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
-
     let frame = h.frame();
     assert_eq!(frame.groups.len(), 1);
-    assert_eq!(frame.groups[0].layout, GroupLayout::Split);
-    assert!(
-        !h.resizes.is_empty(),
-        "splitting must emit ResizeTerminal for the split panes"
+    assert_eq!(frame.groups[0].layout, GroupLayout::Stack);
+    let gid = frame.groups[0].id.clone();
+    assert_eq!(
+        h.wall.groups().group(&gid).unwrap().members,
+        [t1.as_str(), "t2"]
     );
-
     let r1 = h.wall.terminal_rect(&t1).expect("r1");
     let r2 = h.wall.terminal_rect(&t2).expect("r2");
-    assert!(
-        r2.min_x > r1.max_x,
-        "right split should place t2 to the right of t1: r1={r1:?} r2={r2:?}"
-    );
-    assert!(
-        h.wall.terminal(&t1).expect("t1").cols < orig_cols
-            && h.wall.terminal(&t2).expect("t2").cols < orig_cols,
-        "each horizontal pane should shrink below original width {orig_cols}"
+    assert!(r2.max_y < r1.min_y, "t2 below t1: r1={r1:?} r2={r2:?}");
+    assert!((r2.min_x - r1.min_x).abs() < 1e-9, "one column");
+    assert_eq!(
+        h.wall.terminal(&t1).expect("t1").cols,
+        orig_cols,
+        "as wide as t1 was"
     );
 
-    // Split t2 downward via verb: t3 lands below t2 inside the same split group.
-    h.run_ok("wall.split down");
+    // ⌘D on t1 (the top): the new one goes right below it, not at the end.
+    h.run_ok(&format!("terminal.focus {t1}"));
+    h.key_press("d", "KeyD", MODS_META);
     h.settle();
-    let t3 = "t3".to_owned();
-    assert!(h.wall.terminal(&t3).is_some());
-    assert_eq!(h.frame().groups.len(), 1);
-    let r2_after = h.wall.terminal_rect(&t2).expect("r2_after");
-    let r3_after = h.wall.terminal_rect(&t3).expect("r3_after");
-    assert!(
-        r3_after.max_y < r2_after.min_y,
-        "down split should place t3 below t2: r2={r2_after:?} r3={r3_after:?}"
+    assert_eq!(
+        h.wall.groups().group(&gid).unwrap().members,
+        [t1.as_str(), "t3", "t2"]
     );
-    assert!(h.wall.terminal(&t3).expect("t3").rows < orig_rows);
+
+    // ⌘⇧D: a new terminal on its own, right of t3's column.
+    h.key_press("D", "KeyD", MODS_META_SHIFT);
+    h.settle();
+    let t4 = "t4".to_owned();
+    assert!(h.wall.terminal(&t4).is_some());
+    assert_eq!(h.wall.groups().group_of(&t4), None, "a column of its own");
+    assert_eq!(h.wall.focused_id(), Some(t4.as_str()));
+    let column = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == gid)
+        .map(|g| g.frame_rect)
+        .expect("the column's frame");
+    let r4 = h.wall.terminal_rect(&t4).expect("r4");
+    assert!(
+        r4.min_x > column.max_x,
+        "right of the column: {column:?} {r4:?}"
+    );
 }
 
 /// The native window's shortcuts are a terminal app's: ⌘T opens a new
@@ -1260,11 +1272,12 @@ fn a_terminal_that_arrives_unasked_leaves_focus_and_camera_alone() {
     );
 }
 
-/// A split made in fullscreen stays in fullscreen: solo fullscreen becomes the
-/// new split group's, a group's takes the new pane in, and leaving restores
-/// the panes' canvas sizes (halves of the canvas size, not of the fullscreen one).
+/// A new terminal made in fullscreen or maximize keeps the mode, carried to
+/// it: fullscreen goes to the new terminal; a maximized column takes it in
+/// (`⌘D` below); and leaving gives the column its canvas sizes back, the new
+/// one stacked under the old at the old one's width.
 #[test]
-fn a_split_in_fullscreen_stays_in_fullscreen() {
+fn a_new_terminal_made_in_fullscreen_or_maximize_carries_the_mode_to_it() {
     let mut h = Harness::new();
     let t1 = h.spawn();
     h.run_ok("wall.fit");
@@ -1273,29 +1286,29 @@ fn a_split_in_fullscreen_stays_in_fullscreen() {
 
     h.key_press("Enter", "Enter", MODS_META);
     h.settle();
-    assert!(h.wall.fullscreen().active());
+    assert_eq!(h.wall.fullscreen().id(), Some(t1.as_str()));
 
-    // Solo fullscreen, split right: fullscreen is now the group's, both panes in it.
+    // ⌘D in fullscreen: a column of t1 and t2, fullscreen on t2 alone.
     h.key_press("d", "KeyD", MODS_META);
     h.settle();
     let t2 = "t2".to_owned();
-    let gid = h.wall.groups().group_of(&t2).expect("split group");
+    let gid = h.wall.groups().group_of(&t2).expect("a column of the two");
+    assert_eq!(
+        h.wall.groups().group(&gid).unwrap().members,
+        [t1.as_str(), "t2"]
+    );
     let f = h.frame();
     assert_eq!(
         f.fullscreen_backdrop.as_ref().map(|b| b.mode),
-        Some(FullscreenMode::Group)
+        Some(FullscreenMode::Single)
     );
-    assert_eq!(
-        f.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()),
-        Some(gid.as_str())
-    );
-    assert!(
-        f.terminals.iter().all(|t| t.fullscreen),
-        "both panes are in fullscreen"
-    );
+    assert_eq!(h.wall.fullscreen().id(), Some(t2.as_str()));
     assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
 
-    // Group fullscreen, split down: still the same group's fullscreen, three panes.
+    // Maximized, ⌘D again: the column takes the third in.
+    h.run_ok("wall.maximize on");
+    h.settle();
+    assert_eq!(h.wall.fullscreen().group_id(), Some(gid.as_str()));
     h.run_ok("wall.split down");
     h.settle();
     let f = h.frame();
@@ -1305,137 +1318,17 @@ fn a_split_in_fullscreen_stays_in_fullscreen() {
     );
     assert_eq!(f.terminals.iter().filter(|t| t.fullscreen).count(), 3);
 
-    // Leaving restores canvas sizes: the right half of t1's canvas width, not of its fullscreen one.
-    h.key_press("Enter", "Enter", MODS_META);
+    // Leaving gives the canvas back: one column, t1 as wide as it was.
+    h.key_press("Enter", "Enter", MODS_META_SHIFT);
     h.settle();
     assert!(!h.wall.fullscreen().active());
     let cols1 = h.wall.terminal(&t1).expect("t1").cols;
     assert!(
-        cols1 < orig_cols,
-        "t1 is a split half on the canvas: {cols1} of {orig_cols}"
+        cols1.abs_diff(orig_cols) <= 1,
+        "t1 keeps its canvas width: {cols1} of {orig_cols}"
     );
-}
-
-#[test]
-fn divider_drag_resizes_split_panes() {
-    let mut h = Harness::new();
-    let t1 = h.spawn();
-    h.run_ok("wall.snap off");
-    h.key_press("d", "KeyD", MODS_META);
-    let t2 = "t2".to_owned();
-    h.run_ok("wall.fit");
-    h.settle();
-
-    let r1_before = h.wall.terminal_rect(&t1).expect("r1");
-    let r2_before = h.wall.terminal_rect(&t2).expect("r2");
-    let cols1_before = h.wall.terminal(&t1).expect("t1").cols;
-    let cols2_before = h.wall.terminal(&t2).expect("t2").cols;
-
-    // Drag the vertical divider band between t1 and t2 to the right.
-    let divider_pt = Point::new(
-        (r1_before.max_x + r2_before.min_x) * 0.5,
-        (r1_before.min_y + r1_before.max_y) * 0.5,
-    );
-    let delta_x = (r1_before.max_x - r1_before.min_x) * 0.25;
-    h.resizes.clear();
-    h.drag_world(
-        divider_pt,
-        Point::new(divider_pt.x + delta_x, divider_pt.y),
-        MODS_NONE,
-    );
-
-    assert!(
-        !h.resizes.is_empty(),
-        "divider drag must emit ResizeTerminal"
-    );
-    let cols1_after = h.wall.terminal(&t1).expect("t1").cols;
-    let cols2_after = h.wall.terminal(&t2).expect("t2").cols;
-    assert!(
-        cols1_after > cols1_before && cols2_after < cols2_before,
-        "dragging divider right must widen t1 ({cols1_before}->{cols1_after}) and narrow t2 ({cols2_before}->{cols2_after})"
-    );
-}
-
-/// A split group's frame, the padding around its panes, resizes the whole
-/// split: its edges and corners show a resize cursor, and dragging the
-/// bottom-right corner grows every pane that touches it.
-#[test]
-fn a_split_resizes_from_its_frame_edges_and_corners() {
-    let mut h = Harness::new();
-    let t1 = h.spawn();
-    h.run_ok("wall.snap off");
-    h.key_press("d", "KeyD", MODS_META);
-    let t2 = "t2".to_owned();
-    h.run_ok("wall.fit");
-    h.settle();
-    let gid = h.wall.groups().group_of(&t2).expect("split group");
-    let frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == gid)
-        .expect("group frame")
-        .frame_rect;
-    let r1 = h.wall.terminal_rect(&t1).expect("r1");
-    let r2 = h.wall.terminal_rect(&t2).expect("r2");
-    let (rows1, cols2) = (
-        h.wall.terminal(&t1).unwrap().rows,
-        h.wall.terminal(&t2).unwrap().cols,
-    );
-
-    let hover = |h: &mut Harness, world: Point| {
-        let s = h.screen_pt(world);
-        h.now_ms += 16.0;
-        h.wall.pointer_move(
-            &PointerEvent {
-                x: s.x,
-                y: s.y,
-                buttons: Buttons::NONE,
-                time_ms: h.now_ms,
-                ..Default::default()
-            },
-            &h.screens,
-        );
-        h.wall.cursor()
-    };
-    let pad = (frame.max_x - r2.max_x).max(0.5);
-    let corner = Point::new(frame.max_x - pad * 0.5, frame.min_y + pad * 0.5);
-    let bottom = Point::new((r1.min_x + r1.max_x) * 0.5, frame.min_y + pad * 0.5);
-    assert_eq!(
-        hover(&mut h, corner),
-        CursorIcon::Resize(ResizeCursor::NwseResize)
-    );
-    assert_eq!(
-        hover(&mut h, bottom),
-        CursorIcon::Resize(ResizeCursor::NsResize)
-    );
-
-    let grow = (r2.max_x - r2.min_x) * 0.5;
-    h.resizes.clear();
-    h.drag_world(
-        corner,
-        Point::new(corner.x + grow, corner.y - grow),
-        MODS_NONE,
-    );
-    assert!(!h.resizes.is_empty(), "a frame drag must resize the panes");
-    let (r1b, r2b) = (
-        h.wall.terminal_rect(&t1).unwrap(),
-        h.wall.terminal_rect(&t2).unwrap(),
-    );
-    assert!(
-        r2b.max_x > r2.max_x + grow * 0.5,
-        "the right edge followed: {r2:?} -> {r2b:?}"
-    );
-    assert!(
-        r1b.min_y < r1.min_y - grow * 0.5,
-        "the bottom edge followed: {r1:?} -> {r1b:?}"
-    );
-    assert!(
-        (r1b.min_x - r1.min_x).abs() < 1e-6 && (r1b.max_y - r1.max_y).abs() < 1e-6,
-        "the top-left stays"
-    );
-    assert!(h.wall.terminal(&t1).unwrap().rows > rows1);
-    assert!(h.wall.terminal(&t2).unwrap().cols > cols2);
+    let x = |id: &str| h.wall.terminal(id).unwrap().position.x;
+    assert_eq!(x("t2"), x(&t1));
 }
 
 /// A tile group fills its rect like a split: members of different sizes come
@@ -1463,8 +1356,8 @@ fn a_tile_fills_its_group_and_resizes_from_its_frame() {
         h.wall.terminal_rect(&t2).unwrap(),
     );
     assert!(
-        r2.min_x > r1.max_x && (r1.max_y - r2.max_y).abs() < 1e-6,
-        "one row: {r1:?} {r2:?}"
+        r2.max_y < r1.min_y && (r1.min_x - r2.min_x).abs() < 1e-6,
+        "one column: {r1:?} {r2:?}"
     );
 
     let hover = |h: &mut Harness, world: Point| {
@@ -1482,11 +1375,11 @@ fn a_tile_fills_its_group_and_resizes_from_its_frame() {
         );
         h.wall.cursor()
     };
-    let inner = Point::new(r1.max_x, (r1.min_y + r1.max_y) * 0.5);
-    assert_eq!(
+    let inner = Point::new((r1.min_x + r1.max_x) * 0.5, r1.min_y);
+    assert_ne!(
         hover(&mut h, inner),
-        CursorIcon::Text,
-        "no divider between a tile's cells"
+        CursorIcon::RowResize,
+        "no divider between a column's cells"
     );
 
     let frame = h
@@ -1524,17 +1417,17 @@ fn a_tile_fills_its_group_and_resizes_from_its_frame() {
 #[test]
 fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
     let mut h = Harness::new();
-    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
-    let (t1, t2, t3, t4) = (&ids[0], &ids[1], &ids[2], &ids[3]);
-    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
+    let (t1, t2, t3, t4, t5) = (&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]);
+    h.run_ok(&format!("wall.group {t1} {t2} {t5}"));
     h.run_ok(&format!("wall.group {t3} {t4}"));
     let g1 = h.wall.groups().group_of(t1).expect("g1");
     let g2 = h.wall.groups().group_of(t3).expect("g2");
     assert_ne!(g1, g2);
-    h.run_ok(&format!("wall.group.layout {g2} split"));
+    h.run_ok(&format!("wall.group.layout {g2} stack"));
     h.run_ok(&format!("wall.group.move {g2} 300 0"));
     // Close enough that a title bar is taller than the edge-grab band.
-    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.run_ok(&format!("wall.reveal {t1}"));
     h.settle();
     let log = with_history_log(&mut h);
 
@@ -1625,7 +1518,10 @@ fn a_terminal_moves_between_groups_by_its_title_bar_or_the_verb() {
         g2_members.contains(t1) && g2_members.len() == 3,
         "{g2_members:?}"
     );
-    assert_eq!(h.wall.store().group(&g1).unwrap().members, vec![t2.clone()]);
+    assert_eq!(
+        h.wall.store().group(&g1).unwrap().members,
+        vec![t2.clone(), t5.clone()]
+    );
     assert!(
         log.lines()
             .iter()
@@ -1705,527 +1601,12 @@ fn two_groups(
     (ids, g1, g2)
 }
 
-/// A group nests in another by verb: it takes the cell after the outer
-/// group's terminals, its frame a level in and stacked above the outer one.
-/// The outer header drags the whole; the nested header drags it out, and
-/// onto the outer frame with the nest combo held (lit) back in. The outer frame's corner resizes
-/// both; `wall.group.unnest` sets it beside, and `wall.group.add` nests it.
-#[test]
-fn a_group_nests_in_another_by_verb_and_comes_back_out() {
-    let mut h = Harness::new();
-    let (ids, g1, g2) = two_groups(&mut h, "tile", None);
-    h.run_ok("wall.snap off");
-    let reply = h.wall.run(format!("wall.group.nest {g2} {g1}"));
-    assert_eq!(reply.text, format!("OK: {g2} is in {g1}"));
-    h.pump();
-    h.run_ok(&format!("wall.group.frame {g1}"));
-    h.settle();
-
-    let frames = h.frame().groups;
-    let outer = frames.iter().find(|g| g.id == g1).unwrap().clone();
-    let inner = frames.iter().find(|g| g.id == g2).unwrap().clone();
-    assert_eq!((outer.level, inner.level), (0, 1));
-    assert!(inner.z > outer.z, "the nested frame is drawn above");
-    let inside = |r: Rect| {
-        outer.frame_rect.contains(Point::new(r.min_x, r.max_y))
-            && outer.frame_rect.contains(Point::new(r.max_x, r.min_y))
-    };
-    assert!(
-        inside(inner.frame_rect) && inside(inner.header_rect),
-        "{inner:?} in {outer:?}"
-    );
-    for id in &ids[2..] {
-        let r = h.wall.terminal_rect(id).unwrap();
-        assert!(
-            inner.frame_rect.contains(Point::new(r.min_x, r.max_y)),
-            "{id} in {g2}"
-        );
-    }
-    let listed = h.wall.run("wall.list");
-    let parent = listed.data.as_ref().unwrap()["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["id"] == g2.as_str())
-        .unwrap()["parent"]
-        .clone();
-    assert_eq!(parent, g1.as_str());
-
-    // The outer header drags all it holds.
-    let (t1_at, t3_at) = (
-        h.wall.terminal_rect(&ids[0]).unwrap(),
-        h.wall.terminal_rect(&ids[2]).unwrap(),
-    );
-    let grab = Point::new(
-        outer.header_rect.min_x + 2.0,
-        (outer.header_rect.min_y + outer.header_rect.max_y) * 0.5,
-    );
-    h.drag_world(grab, Point::new(grab.x + 40.0, grab.y), MODS_NONE);
-    for (id, was) in [(&ids[0], t1_at), (&ids[2], t3_at)] {
-        let now = h.wall.terminal_rect(id).unwrap();
-        assert!(
-            (now.min_x - was.min_x - 40.0).abs() < 1e-6,
-            "{id}: {was:?} -> {now:?}"
-        );
-    }
-    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
-
-    // The nested header drags its group: dropped plainly anywhere it goes
-    // back to its cell (beside the outer frame, or over the outer frame
-    // outside its cell); with the grouping key let go of before the drop
-    // too; held at release, out where it lands...
-    let header_of = |h: &mut Harness, gid: &str| {
-        h.frame()
-            .groups
-            .iter()
-            .find(|g| g.id == gid)
-            .unwrap()
-            .header_rect
-    };
-    let outer_frame = |h: &mut Harness| {
-        h.frame()
-            .groups
-            .iter()
-            .find(|g| g.id == g1)
-            .unwrap()
-            .frame_rect
-    };
-    let cell = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g2)
-        .unwrap()
-        .frame_rect;
-    let grab = rect_center(header_of(&mut h, &g2));
-    let away = Point::new(outer_frame(&mut h).max_x + 150.0, grab.y);
-    let corner = Point::new(
-        outer_frame(&mut h).min_x + 1.0,
-        outer_frame(&mut h).min_y + 1.0,
-    );
-    for (to, down, held, up) in [
-        (away, MODS_NONE, MODS_NONE, MODS_NONE),
-        (corner, MODS_NONE, MODS_NONE, MODS_NONE),
-        (away, MODS_NONE, MODS_NEST, MODS_NONE),
-    ] {
-        let (s0, s1) = (h.screen_pt(grab), h.screen_pt(to));
-        let d = h.ptr(s0, Some(Button::Left), Buttons::LEFT, down);
-        h.wall.pointer_down(&d, &h.screens);
-        let m = h.ptr(s1, None, Buttons::LEFT, held);
-        h.wall.pointer_move(&m, &h.screens);
-        let u = h.ptr(s1, Some(Button::Left), Buttons::NONE, up);
-        h.wall.pointer_up(&u, &h.screens);
-        h.pump();
-        assert_eq!(
-            h.wall.groups().parent_of(&g2),
-            Some(g1.as_str()),
-            "to {to:?} held {held:?}: snaps back"
-        );
-        let now = h
-            .frame()
-            .groups
-            .iter()
-            .find(|g| g.id == g2)
-            .unwrap()
-            .frame_rect;
-        assert!(
-            (now.min_x - cell.min_x).abs() < 1e-6 && (now.max_y - cell.max_y).abs() < 1e-6,
-            "{cell:?} -> {now:?}"
-        );
-    }
-    h.drag_world_with_move_mods(grab, away, MODS_NONE, MODS_NEST);
-    assert_eq!(
-        h.wall.groups().parent_of(&g2),
-        None,
-        "dragged out with the grouping key"
-    );
-    assert!(!rects_overlap(
-        outer_frame(&mut h),
-        h.frame()
-            .groups
-            .iter()
-            .find(|g| g.id == g2)
-            .unwrap()
-            .frame_rect
-    ));
-    // ...and dropped on the outer frame with the combo held, that frame's
-    // header lit on the way, it nests again.
-    let grab = rect_center(header_of(&mut h, &g2));
-    let onto = rect_center(outer_frame(&mut h));
-    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
-    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_down(&down, &h.screens);
-    let mid = h.ptr(
-        Point::new((s0.x + s1.x) * 0.5, (s0.y + s1.y) * 0.5),
-        None,
-        Buttons::LEFT,
-        MODS_NEST,
-    );
-    h.wall.pointer_move(&mid, &h.screens);
-    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NEST);
-    h.wall.pointer_move(&over, &h.screens);
-    assert!(
-        h.frame()
-            .groups
-            .iter()
-            .find(|g| g.id == g1)
-            .unwrap()
-            .hovered,
-        "the target's header is lit"
-    );
-    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NEST);
-    h.wall.pointer_up(&up, &h.screens);
-    h.pump();
-    assert_eq!(
-        h.wall.groups().parent_of(&g2),
-        Some(g1.as_str()),
-        "dropped in"
-    );
-    assert!(
-        !h.frame().groups.iter().any(|g| g.hovered),
-        "unlit after the drop"
-    );
-
-    // The outer corner resizes both.
-    let frames = h.frame().groups;
-    let outer = frames.iter().find(|g| g.id == g1).unwrap().clone();
-    let inner_w = frames
-        .iter()
-        .find(|g| g.id == g2)
-        .unwrap()
-        .frame_rect
-        .width();
-    let pad = 0.5;
-    let corner = Point::new(outer.frame_rect.max_x - pad, outer.frame_rect.min_y + pad);
-    h.drag_world(
-        corner,
-        Point::new(corner.x + 60.0, corner.y - 30.0),
-        MODS_NONE,
-    );
-    let frames = h.frame().groups;
-    assert!(
-        frames
-            .iter()
-            .find(|g| g.id == g1)
-            .unwrap()
-            .frame_rect
-            .width()
-            > outer.frame_rect.width()
-    );
-    assert!(
-        frames
-            .iter()
-            .find(|g| g.id == g2)
-            .unwrap()
-            .frame_rect
-            .width()
-            > inner_w,
-        "the nested group grew with its cell"
-    );
-
-    let reply = h.wall.run(format!("wall.group.unnest {g2}"));
-    assert_eq!(reply.text, format!("OK: {g2} left {g1}"));
-    h.pump();
-    let frames = h.frame().groups;
-    let (a, b) = (
-        frames.iter().find(|g| g.id == g1).unwrap().frame_rect,
-        frames.iter().find(|g| g.id == g2).unwrap().frame_rect,
-    );
-    assert!(!rects_overlap(a, b), "out beside: {a:?} {b:?}");
-
-    let reply = h.wall.run(format!("wall.group.add {g1} {g2}"));
-    assert!(
-        reply.text.contains(&format!("holds {g2}")),
-        "{}",
-        reply.text
-    );
-    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
-}
-
-/// A group dragged by its header onto a group that refuses it (a split)
-/// goes back where it was, and the wall says why.
-#[test]
-fn a_header_drop_a_split_refuses_puts_the_group_back() {
-    let mut h = Harness::new();
-    let (ids, g1, g2) = two_groups(&mut h, "split", None);
-    h.run_ok("wall.snap off");
-    let frames = h.frame().groups;
-    let header = frames.iter().find(|g| g.id == g1).unwrap().header_rect;
-    let target = frames.iter().find(|g| g.id == g2).unwrap().frame_rect;
-    let before = h.wall.terminal_rect(&ids[0]).unwrap();
-    let grab = Point::new(header.min_x + 2.0, (header.min_y + header.max_y) * 0.5);
-    h.drag_world_with_move_mods(grab, rect_center(target), MODS_NONE, MODS_NEST);
-    assert!(
-        h.wall.notice().is_some_and(|n| n.contains("couldn't nest")),
-        "{:?}",
-        h.wall.notice()
-    );
-    assert_eq!(h.wall.groups().parent_of(&g1), None);
-    let after = h.wall.terminal_rect(&ids[0]).unwrap();
-    assert!(
-        (after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6,
-        "{before:?} -> {after:?}"
-    );
-}
-
-/// Only the nest combo held at release nests a dropped group (2026-12-04):
-/// a plain drop over another group's frame moves the group there
-/// with no header lit; the combo held over the frame lights its header and,
-/// still held at release, nests; let go of before the release, it does not.
-#[test]
-fn only_the_nest_combo_held_at_release_nests_a_dropped_group() {
-    let mut h = Harness::new();
-    let (ids, g1, g2) = two_groups(&mut h, "tile", None);
-    h.run_ok("wall.snap off");
-    let frame_of = |h: &mut Harness, gid: &str| {
-        h.frame()
-            .groups
-            .iter()
-            .find(|g| g.id == gid)
-            .unwrap()
-            .clone()
-    };
-    let header_grab = |h: &mut Harness| {
-        let r = frame_of(h, &g2).header_rect;
-        Point::new(r.min_x + 2.0, (r.min_y + r.max_y) * 0.5)
-    };
-    // Plain: moved over g1, nothing lit, not nested.
-    let before = h.wall.terminal_rect(&ids[2]).unwrap();
-    let (grab, onto) = (
-        header_grab(&mut h),
-        rect_center(frame_of(&mut h, &g1).frame_rect),
-    );
-    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
-    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_down(&down, &h.screens);
-    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_move(&over, &h.screens);
-    assert!(
-        !frame_of(&mut h, &g1).hovered,
-        "no header lit without the combo"
-    );
-    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
-    h.wall.pointer_up(&up, &h.screens);
-    h.pump();
-    assert_eq!(
-        h.wall.groups().parent_of(&g2),
-        None,
-        "a plain drop does not nest"
-    );
-    let after = h.wall.terminal_rect(&ids[2]).unwrap();
-    assert!(
-        (after.min_x - before.min_x - (onto.x - grab.x)).abs() < 1e-6,
-        "moved: {before:?} -> {after:?}"
-    );
-    h.run_ok(&format!("wall.group.move {g2} 300 0"));
-
-    // The combo pressed over g1 with the pointer still, then let go of
-    // before the release: lit while held, not nested.
-    let (grab, onto) = (
-        header_grab(&mut h),
-        rect_center(frame_of(&mut h, &g1).frame_rect),
-    );
-    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(onto));
-    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_down(&down, &h.screens);
-    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_move(&over, &h.screens);
-    assert!(!frame_of(&mut h, &g1).hovered);
-    h.key_press("Control", "ControlLeft", MODS_CTRL);
-    h.key_press("Alt", "AltLeft", MODS_NEST);
-    assert!(
-        frame_of(&mut h, &g1).hovered,
-        "lit once the combo is pressed"
-    );
-    // ⌘ as well is not the combo (a drop would not nest): unlit.
-    h.key_press(
-        "Meta",
-        "MetaLeft",
-        Mods {
-            meta: true,
-            ..MODS_NEST
-        },
-    );
-    assert!(!frame_of(&mut h, &g1).hovered, "⌘⌃⌥ is not the combo");
-    h.key_release("Meta", "MetaLeft", MODS_NEST);
-    assert!(frame_of(&mut h, &g1).hovered, "lit again without ⌘");
-    h.key_release("Alt", "AltLeft", MODS_CTRL);
-    assert!(!frame_of(&mut h, &g1).hovered, "unlit once it is let go of");
-    h.key_release("Control", "ControlLeft", MODS_NONE);
-    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NONE);
-    h.wall.pointer_up(&up, &h.screens);
-    h.pump();
-    assert_eq!(
-        h.wall.groups().parent_of(&g2),
-        None,
-        "the combo let go of before the drop"
-    );
-    h.run_ok(&format!("wall.group.move {g2} 300 0"));
-
-    // Held at release: nests.
-    let (grab, onto) = (
-        header_grab(&mut h),
-        rect_center(frame_of(&mut h, &g1).frame_rect),
-    );
-    h.drag_world_with_move_mods(grab, onto, MODS_NONE, MODS_NEST);
-    assert_eq!(
-        h.wall.groups().parent_of(&g2),
-        Some(g1.as_str()),
-        "a combo drop nests"
-    );
-    assert!(
-        !h.frame().groups.iter().any(|g| g.hovered),
-        "unlit after the drop"
-    );
-}
-
-/// A nested group's header drag cut short (the window loses focus) puts it
-/// back in its cell, still nested.
-#[test]
-fn a_nested_groups_drag_cut_short_goes_back_to_its_cell() {
-    let mut h = Harness::new();
-    let (_ids, g1, g2) = two_groups(&mut h, "tile", None);
-    h.run_ok("wall.snap off");
-    h.run_ok(&format!("wall.group.nest {g2} {g1}"));
-    h.pump();
-    let frame_of = |h: &mut Harness, gid: &str| {
-        h.frame()
-            .groups
-            .iter()
-            .find(|g| g.id == gid)
-            .unwrap()
-            .clone()
-    };
-    let before = frame_of(&mut h, &g2).frame_rect;
-    let outer = frame_of(&mut h, &g1).frame_rect;
-    let r = frame_of(&mut h, &g2).header_rect;
-    let grab = Point::new(r.min_x + 2.0, (r.min_y + r.max_y) * 0.5);
-    let away = Point::new(outer.max_x + 150.0, grab.y);
-    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(away));
-    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_down(&down, &h.screens);
-    let out = h.ptr(s1, None, Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_move(&out, &h.screens);
-    assert!(
-        frame_of(&mut h, &g2).frame_rect.min_x > outer.max_x,
-        "dragged out"
-    );
-    h.wall.blur();
-    h.pump();
-    assert_eq!(h.wall.groups().parent_of(&g2), Some(g1.as_str()));
-    let after = frame_of(&mut h, &g2).frame_rect;
-    assert!(
-        (after.min_x - before.min_x).abs() < 1e-6 && (after.max_y - before.max_y).abs() < 1e-6,
-        "{before:?} -> {after:?}"
-    );
-}
-
-/// Closing a nested group's last terminals gives its cell back to the group
-/// that held it at once.
-#[test]
-fn closing_a_nested_groups_terminals_gives_its_cell_back() {
-    let mut h = Harness::new();
-    let (ids, g1, g2) = two_groups(&mut h, "tile", None);
-    h.run_ok(&format!("wall.group.nest {g2} {g1}"));
-    h.run_ok(&format!("wall.close {}", ids[2]));
-    h.run_ok(&format!("wall.close {}", ids[3]));
-    assert!(h.wall.groups().group(&g2).is_none());
-    let g = h.wall.groups().group(&g1).unwrap();
-    assert_eq!(
-        wall_core::split::leaves(&g.split.as_ref().unwrap().tree),
-        [ids[0].clone(), ids[1].clone()]
-    );
-}
-
-/// A move a target refuses (a split with no room) puts the terminal back in
-/// its own group's cells, and says why.
-#[test]
-fn a_refused_move_into_a_full_split_settles_the_terminal_back_in_its_tile() {
-    let mut h = Harness::new();
-    let (ids, g1, g2) = two_groups(&mut h, "split", Some((20, 5)));
-    let t1 = &ids[0];
-    let g2_frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g2)
-        .unwrap()
-        .frame_rect;
-    drag_title_bar_mods(&mut h, t1, rect_center(g2_frame), MODS_NEST);
-    assert_eq!(
-        h.wall.groups().group_of(t1).as_deref(),
-        Some(g1.as_str()),
-        "refused: still in its tile"
-    );
-    assert!(
-        h.wall.notice().is_some_and(|n| n.contains("couldn't move")),
-        "{:?}",
-        h.wall.notice()
-    );
-    let r1 = h.wall.terminal_rect(t1).unwrap();
-    let frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g1)
-        .unwrap()
-        .frame_rect;
-    assert!(
-        frame.contains(Point::new(r1.min_x, r1.max_y))
-            && frame.contains(Point::new(r1.max_x, r1.min_y)),
-        "back inside its tile: {r1:?} in {frame:?}"
-    );
-}
-
-/// An ungrouped terminal dropped plainly over a group stays ungrouped where
-/// dropped; a terminal dropped into a freeform group with the grouping key
-/// held joins it and keeps its drop spot across a store reload.
-#[test]
-fn a_drop_into_a_freeform_group_keeps_the_spot() {
-    let mut h = Harness::new();
-    let (ids, _g1, g2) = two_groups(&mut h, "freeform", None);
-    let loose = h.spawn();
-    h.run_ok("wall.snap off");
-    h.run_ok(&format!("wall.group.frame {g2}"));
-    h.settle();
-    let g2_frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g2)
-        .unwrap()
-        .frame_rect;
-    drag_title_bar(&mut h, &loose, rect_center(g2_frame));
-    assert_eq!(
-        h.wall.groups().group_of(&loose),
-        None,
-        "plain drop over g2 keeps loose terminal ungrouped"
-    );
-
-    let t1 = &ids[0];
-    let g2_frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g2)
-        .unwrap()
-        .frame_rect;
-    drag_title_bar_mods(&mut h, t1, rect_center(g2_frame), MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(g2.as_str()));
-    let at = h.wall.model().terminal(t1).unwrap().position;
-    assert_eq!(
-        h.wall.store().position(t1),
-        Some(at),
-        "the drop spot is remembered"
-    );
-}
-
 /// A short drag inside its own group's frame moves a terminal into no group
 /// behind that frame, even with the grouping key held.
 #[test]
 fn a_short_drag_inside_its_own_frame_never_reaches_a_group_behind() {
     let mut h = Harness::new();
-    let (ids, g1, g2) = two_groups(&mut h, "freeform", None);
+    let (ids, g1, g2) = two_groups(&mut h, "stack", None);
     let t1 = &ids[0];
     // Put g2 under the lower right of g1's frame, clear of g1's header and
     // t1, then raise g1 over it by its header.
@@ -2273,10 +1654,11 @@ fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
     let mut h = Harness::new();
     let t1 = h.spawn();
     let t2 = h.spawn();
-    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2} {t3}"));
     let g1 = h.wall.groups().group_of(&t1).unwrap();
     h.run_ok("wall.snap off");
-    h.run_ok(&format!("wall.group.frame {g1}"));
+    h.run_ok(&format!("wall.reveal {t1}"));
     h.settle();
 
     let g1_frame = h
@@ -2364,11 +1746,11 @@ fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
         "drop spot remembered"
     );
     let g1_now = h.wall.groups().group(&g1).unwrap();
-    assert_eq!(g1_now.members, vec![t2.clone()]);
+    assert_eq!(g1_now.members, vec![t2.clone(), t3.clone()]);
     assert_eq!(
         wall_core::split::leaves(&g1_now.split.as_ref().unwrap().tree),
-        vec![t2.clone()],
-        "g1 relayed out around t2"
+        vec![t2.clone(), t3.clone()],
+        "g1 relayed out around t2 and t3"
     );
     assert_eq!(
         log.steps_by("person").len(),
@@ -2412,233 +1794,6 @@ fn dragging_a_tiled_member_outside_every_frame_removes_it_in_one_step() {
     assert!(h.wall.terminal_rect(&t1).unwrap().min_x > g1_frame2.max_x);
 }
 
-/// Ungroup P1: a plain drag of a split pane outside its frame snaps back into
-/// the split; holding the grouping key at release takes it out where dropped
-/// while the split relays out its remaining pane.
-#[test]
-fn dragging_a_split_pane_outside_every_frame_removes_it() {
-    let mut h = Harness::new();
-    let t1 = h.spawn();
-    let t2 = h.spawn();
-    h.run_ok(&format!("wall.group {t1} {t2}"));
-    let g1 = h.wall.groups().group_of(&t1).unwrap();
-    h.run_ok(&format!("wall.group.layout {g1} split"));
-    h.run_ok("wall.snap off");
-    h.run_ok(&format!("wall.group.frame {g1}"));
-    h.settle();
-
-    let g1_frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g1)
-        .unwrap()
-        .frame_rect;
-    let r1_before = h.wall.terminal_rect(&t1).unwrap();
-    let outside = Point::new(g1_frame.max_x + 120.0, rect_center(g1_frame).y);
-    drag_title_bar(&mut h, &t1, outside);
-    assert_eq!(
-        h.wall.groups().group_of(&t1).as_deref(),
-        Some(g1.as_str()),
-        "plain drag never leaves split"
-    );
-    let r1_snapped = h.wall.terminal_rect(&t1).unwrap();
-    assert!(
-        (r1_snapped.min_x - r1_before.min_x).abs() < 1e-6,
-        "pane snapped back: {r1_before:?} -> {r1_snapped:?}"
-    );
-
-    let log = with_history_log(&mut h);
-    let r2_before = h.wall.terminal_rect(&t2).unwrap();
-    drag_title_bar_mods(&mut h, &t1, outside, MODS_NEST);
-
-    assert_eq!(
-        h.wall.groups().group_of(&t1),
-        None,
-        "split pane left its group with ⌃⌥"
-    );
-    assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
-    let r1 = h.wall.terminal_rect(&t1).unwrap();
-    let r2_after = h.wall.terminal_rect(&t2).unwrap();
-    assert!(r1.min_x > g1_frame.max_x, "t1 stayed where dropped: {r1:?}");
-    assert!(
-        r2_after.width() > r2_before.width(),
-        "remaining split pane expanded to fill the split: {r2_before:?} -> {r2_after:?}"
-    );
-    assert_eq!(
-        log.steps_by("person").len(),
-        1,
-        "one undo step: {:?}",
-        log.lines()
-    );
-}
-
-/// Ungroup P1: a plain drag of a freeform member past the edge widens the
-/// group and keeps it a member; holding the grouping key inside keeps it,
-/// while holding the grouping key outside takes it out.
-#[test]
-fn dragging_a_freeform_member_outside_its_frame_removes_it_while_inside_keeps_it() {
-    let mut h = Harness::new();
-    let t1 = h.spawn();
-    let t2 = h.spawn();
-    h.run_ok(&format!("wall.group {t1} {t2}"));
-    let g1 = h.wall.groups().group_of(&t1).unwrap();
-    h.run_ok(&format!("wall.group.layout {g1} freeform"));
-    h.run_ok("wall.snap off");
-    h.run_ok(&format!("wall.group.frame {g1}"));
-    h.settle();
-
-    // Plain drag past the edge widens the freeform group and keeps t1 a member.
-    let f1_before = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g1)
-        .unwrap()
-        .frame_rect;
-    let past_edge = Point::new(f1_before.max_x + 120.0, rect_center(f1_before).y);
-    drag_title_bar(&mut h, &t1, past_edge);
-    assert_eq!(
-        h.wall.groups().group_of(&t1).as_deref(),
-        Some(g1.as_str()),
-        "plain drag past edge keeps freeform member"
-    );
-    let f1_widened = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g1)
-        .unwrap()
-        .frame_rect;
-    assert!(
-        f1_widened.max_x > f1_before.max_x + 50.0,
-        "freeform frame widened around the moved member: {f1_before:?} -> {f1_widened:?}"
-    );
-
-    // Drag inside g1's frame with the grouping key held still keeps t1 in g1.
-    let inside = Point::new(
-        (f1_widened.min_x + f1_widened.max_x) * 0.5,
-        rect_center(f1_widened).y,
-    );
-    assert!(f1_widened.contains(inside));
-    drag_title_bar_mods(&mut h, &t1, inside, MODS_NEST);
-    assert_eq!(
-        h.wall.groups().group_of(&t1).as_deref(),
-        Some(g1.as_str()),
-        "⌃⌥ drag inside frame keeps member"
-    );
-
-    // Drag outside g1's frame with the grouping key held leaves g1.
-    let f1_now = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g1)
-        .unwrap()
-        .frame_rect;
-    let outside = Point::new(f1_now.max_x + 140.0, rect_center(f1_now).y);
-    drag_title_bar_mods(&mut h, &t1, outside, MODS_NEST);
-    assert_eq!(
-        h.wall.groups().group_of(&t1),
-        None,
-        "⌃⌥ drag outside freeform frame removes member"
-    );
-    assert_eq!(h.wall.groups().group_of(&t2).as_deref(), Some(g1.as_str()));
-    assert!(h.wall.terminal_rect(&t1).unwrap().min_x > f1_now.max_x);
-}
-
-/// Ungroup P1 with nested groups: plain drags never leave a nested group;
-/// with the grouping key held, dropping in the outer frame moves the terminal
-/// one level up and dropping outside every frame leaves all groups, pruning
-/// the emptied nested group and relaying out the outer group via
-/// `relayout_stale`.
-#[test]
-fn dragging_the_last_member_out_of_a_nested_group_prunes_it_and_relays_out_outer() {
-    let mut h = Harness::new();
-    let t1 = h.spawn();
-    let t2 = h.spawn();
-    let t3 = h.spawn();
-    h.run_ok(&format!("wall.group {t1} {t2}"));
-    h.run_ok(&format!("wall.group {t3}"));
-    let g1 = h.wall.groups().group_of(&t1).unwrap();
-    let g2 = h.wall.groups().group_of(&t3).unwrap();
-    h.run_ok(&format!("wall.group.nest {g2} {g1}"));
-    h.run_ok("wall.snap off");
-    h.run_ok(&format!("wall.group.frame {g1}"));
-    h.settle();
-    // Zoom in slightly so the 2-row group's title bars stay taller than the edge-grab band.
-    h.wall.pinch(640.0, 400.0, 1.4);
-    h.settle();
-
-    // Plain drags into the outer frame and outside every frame keep t3 in g2.
-    let t1_center = rect_center(h.wall.terminal_rect(&t1).unwrap());
-    let outer_frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g1)
-        .unwrap()
-        .frame_rect;
-    let outside = Point::new(outer_frame.max_x + 140.0, rect_center(outer_frame).y);
-    drag_title_bar(&mut h, &t3, t1_center);
-    assert_eq!(
-        h.wall.groups().group_of(&t3).as_deref(),
-        Some(g2.as_str()),
-        "plain drag into outer stays in g2"
-    );
-    drag_title_bar(&mut h, &t3, outside);
-    assert_eq!(
-        h.wall.groups().group_of(&t3).as_deref(),
-        Some(g2.as_str()),
-        "plain drag outside stays in g2"
-    );
-
-    // ⌃⌥ drop inside the outer frame (outside g2) moves t3 one level up into g1 and prunes g2.
-    drag_title_bar_mods(&mut h, &t3, t1_center, MODS_NEST);
-    assert_eq!(
-        h.wall.groups().group_of(&t3).as_deref(),
-        Some(g1.as_str()),
-        "⌃⌥ drop in outer moves one level up"
-    );
-    assert!(
-        h.wall.groups().group(&g2).is_none(),
-        "emptied nested group g2 was pruned"
-    );
-
-    // Re-nest t3 in a new child group, then ⌃⌥ drop outside every frame leaves all groups.
-    h.run_ok(&format!("wall.group.remove {t3}"));
-    h.run_ok(&format!("wall.group {t3}"));
-    let g3 = h.wall.groups().group_of(&t3).unwrap();
-    h.run_ok(&format!("wall.group.nest {g3} {g1}"));
-    h.run_ok(&format!("wall.group.frame {g1}"));
-    h.settle();
-    h.wall.pinch(640.0, 400.0, 1.4);
-    h.settle();
-
-    let outer_frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == g1)
-        .unwrap()
-        .frame_rect;
-    let outside = Point::new(outer_frame.max_x + 140.0, rect_center(outer_frame).y);
-    drag_title_bar_mods(&mut h, &t3, outside, MODS_NEST);
-
-    assert_eq!(h.wall.groups().group_of(&t3), None, "t3 is now ungrouped");
-    assert!(
-        h.wall.groups().group(&g3).is_none(),
-        "emptied nested group g3 was pruned"
-    );
-    let outer = h.wall.groups().group(&g1).unwrap();
-    assert_eq!(
-        wall_core::split::leaves(&outer.split.as_ref().unwrap().tree),
-        vec![t1.clone(), t2.clone()],
-        "outer group relayed out to reclaim g3's cell"
-    );
-    assert!(h.wall.terminal_rect(&t3).unwrap().min_x > outer_frame.max_x);
-}
-
 /// Ungroup P3: `wall.ungroup` keeps the dissolved group's shown old members
 /// selected (flat, with hidden members filtered, nested inner, and outer
 /// holding a nested group).
@@ -2671,99 +1826,18 @@ fn ungroup_keeps_the_dissolved_groups_shown_members_selected() {
     assert_eq!(h.wall.model().selection(), &[t1.clone(), t3.clone()]);
     h.run_ok(&format!("wall.show {t2}"));
 
-    // 3. Nested groups: ungrouping outer selects its own direct old members (not the lifted child's),
-    //    and ungrouping inner selects inner's old members.
+    // 3. Two columns: ungrouping one selects its old members, leaving the other.
     h.run_ok(&format!("wall.group {t1} {t2}"));
     h.run_ok(&format!("wall.group {t3} {t4}"));
-    let outer = h.wall.groups().group_of(&t1).unwrap();
-    let inner = h.wall.groups().group_of(&t3).unwrap();
-    h.run_ok(&format!("wall.group.nest {inner} {outer}"));
+    let left = h.wall.groups().group_of(&t1).unwrap();
+    let right = h.wall.groups().group_of(&t3).unwrap();
     h.run_ok("wall.select none");
-    h.run_ok(&format!("wall.ungroup {outer}"));
-    assert_eq!(
-        h.wall.model().selection(),
-        &[t1.clone(), t2.clone()],
-        "outer's direct old members stay selected while nested child stays its own group"
-    );
+    h.run_ok(&format!("wall.ungroup {left}"));
+    assert_eq!(h.wall.model().selection(), &[t1.clone(), t2.clone()]);
     assert_eq!(
         h.wall.groups().group_of(&t3).as_deref(),
-        Some(inner.as_str())
+        Some(right.as_str())
     );
-
-    h.run_ok(&format!("wall.ungroup {inner}"));
-    assert_eq!(h.wall.model().selection(), &[t3, t4]);
-}
-
-#[test]
-fn pane_swap_and_dock_by_title_bar_drag() {
-    let mut h = Harness::new();
-    let t1 = h.spawn();
-    h.key_press("d", "KeyD", MODS_META);
-    let t2 = "t2".to_owned();
-    h.run_ok("wall.fit");
-    h.settle();
-
-    let r1_init = h.wall.terminal_rect(&t1).expect("r1");
-    let r2_init = h.wall.terminal_rect(&t2).expect("r2");
-    assert!(r1_init.min_x < r2_init.min_x);
-
-    // Drag t1's title bar over t2's center: shows drop preview, and releasing swaps panes.
-    let frame0 = h.frame();
-    let bar1 = frame0
-        .title_bars
-        .iter()
-        .find(|b| b.terminal_id == t1)
-        .expect("t1 bar");
-    let s_from = h.screen_pt(rect_center(bar1.rect));
-    let s_center2 = h.screen_pt(rect_center(r2_init));
-    let down = h.ptr(s_from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_down(&down, &h.screens);
-    let mv = h.ptr(s_center2, None, Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_move(&mv, &h.screens);
-
-    let mid_frame = h.frame();
-    assert!(
-        mid_frame.drop_preview.is_some_and(|p| p.ok),
-        "dragging pane over sibling center must produce an ok drop_preview"
-    );
-
-    let up = h.ptr(s_center2, Some(Button::Left), Buttons::NONE, MODS_NONE);
-    h.wall.pointer_up(&up, &h.screens);
-    h.pump();
-
-    let r1_swapped = h.wall.terminal_rect(&t1).expect("r1 swapped");
-    let r2_swapped = h.wall.terminal_rect(&t2).expect("r2 swapped");
-    assert!(
-        r2_swapped.min_x < r1_swapped.min_x,
-        "drop onto sibling center must swap panes: r2={r2_swapped:?} r1={r1_swapped:?}"
-    );
-    assert!(h.frame().drop_preview.is_none());
-
-    // Drag t1's title bar onto t2's bottom edge: docks t1 below t2.
-    let frame1 = h.frame();
-    let bar1_b = frame1
-        .title_bars
-        .iter()
-        .find(|b| b.terminal_id == t1)
-        .expect("t1 bar");
-    let bottom_zone = Point::new(
-        (r2_swapped.min_x + r2_swapped.max_x) * 0.5,
-        r2_swapped.min_y + (r2_swapped.max_y - r2_swapped.min_y) * 0.1,
-    );
-    h.drag_world(rect_center(bar1_b.rect), bottom_zone, MODS_NONE);
-
-    let r1_docked = h.wall.terminal_rect(&t1).expect("r1 docked");
-    let r2_docked = h.wall.terminal_rect(&t2).expect("r2 docked");
-    assert!(
-        r1_docked.max_y < r2_docked.min_y,
-        "drop onto bottom edge must dock t1 below t2: r1={r1_docked:?} r2={r2_docked:?}"
-    );
-
-    // `wall.pane.move` verb swaps them vertically too.
-    h.run_ok(&format!("wall.pane.move up {t1}"));
-    let r1_up = h.wall.terminal_rect(&t1).expect("r1 up");
-    let r2_up = h.wall.terminal_rect(&t2).expect("r2 up");
-    assert!(r1_up.min_y > r2_up.max_y);
 }
 
 // ── Fullscreen (solo, group, pane zoom, text scale, refit, exit) ─────────────
@@ -2837,13 +1911,26 @@ fn fullscreen_single_group_pane_zoom_text_scale_and_exit() {
     assert!((restored.position.y - orig_pos.y).abs() < 1e-5);
     assert!((h.wall.camera().pose().zoom - orig_cam.zoom).abs() < 1e-3);
 
-    // 2. Group fullscreen on a 2-pane split, then Cmd+Shift+Enter zooms into one pane and back.
+    // 2. In a column: Cmd+Enter is the focused terminal alone; Cmd+Shift+Enter
+    // maximizes the column; Cmd+Enter from there is the terminal alone and,
+    // again, back to the column.
     h.key_press("d", "KeyD", MODS_META);
     let t2 = "t2".to_owned();
     h.settle();
-    let gid = h.wall.groups().group_of(&t2).expect("split group");
+    let gid = h.wall.groups().group_of(&t2).expect("a column");
 
     h.key_press("Enter", "Enter", MODS_META);
+    h.settle();
+    let sfs = h.frame();
+    assert_eq!(
+        sfs.fullscreen_backdrop.as_ref().map(|b| b.target.as_str()),
+        Some(t2.as_str())
+    );
+    h.key_press("Enter", "Enter", MODS_META);
+    h.settle();
+    assert!(!h.wall.fullscreen().active());
+
+    h.key_press("Enter", "Enter", MODS_META_SHIFT);
     h.settle();
     let gfs = h.frame();
     assert_eq!(
@@ -2856,8 +1943,8 @@ fn fullscreen_single_group_pane_zoom_text_scale_and_exit() {
     );
     assert!(gfs.terminals.iter().all(|t| t.fullscreen));
 
-    // Zoom into focused pane (t2) alone with Cmd+Shift+Enter.
-    h.key_press("Enter", "Enter", MODS_META_SHIFT);
+    // Zoom into the focused terminal (t2) alone with Cmd+Enter.
+    h.key_press("Enter", "Enter", MODS_META);
     h.settle();
     let pfs = h.frame();
     assert_eq!(
@@ -2869,16 +1956,16 @@ fn fullscreen_single_group_pane_zoom_text_scale_and_exit() {
         Some(t2.as_str())
     );
 
-    // Cmd+Shift+Enter again returns to the group fullscreen.
-    h.key_press("Enter", "Enter", MODS_META_SHIFT);
+    // Cmd+Enter again returns to the maximized column.
+    h.key_press("Enter", "Enter", MODS_META);
     h.settle();
     assert_eq!(
         h.frame().fullscreen_backdrop.as_ref().map(|b| b.mode),
         Some(FullscreenMode::Group)
     );
 
-    // Cmd+Enter exits fullscreen completely back to the canvas.
-    h.key_press("Enter", "Enter", MODS_META);
+    // Cmd+Shift+Enter (or Cmd+F) leaves to the canvas.
+    h.key_press("f", "KeyF", MODS_META);
     h.settle();
     assert!(!h.wall.fullscreen().active());
 }
@@ -3150,13 +2237,13 @@ fn state_survives_restart_through_store() {
         h.run_ok("wall.sidebar left");
         h.run_ok(&format!("wall.group {t1} {t2}"));
         let gid = h.wall.groups().group_of(&t1).expect("group for t1");
-        h.run_ok(&format!("wall.group.layout {gid} split"));
+        h.run_ok(&format!("wall.group.layout {gid} tabs"));
         h.run_ok(&format!("wall.group.rename {gid} work"));
         h.settle();
 
-        // Focus t1 and enter group fullscreen so fullscreen persists across restart too.
+        // Focus t1 and maximize its column so maximize persists across restart too.
         h.run_ok(&format!("terminal.focus {t1}"));
-        h.key_press("Enter", "Enter", MODS_META);
+        h.key_press("Enter", "Enter", MODS_META_SHIFT);
         h.settle();
         assert!(h.wall.fullscreen().active());
 
@@ -3219,7 +2306,7 @@ fn state_survives_restart_through_store() {
     );
     assert_eq!(
         h2.wall.groups().group(&gid).map(|g| g.layout),
-        Some(GroupLayout::Split)
+        Some(GroupLayout::Tabs)
     );
     assert_eq!(
         h2.wall
@@ -3246,8 +2333,8 @@ fn state_survives_restart_through_store() {
         "hidden terminal t3 must remain hidden after restart"
     );
 
-    // Exiting adopted group fullscreen returns cleanly to the canvas.
-    h2.key_press("Enter", "Enter", MODS_META);
+    // Leaving the adopted maximize returns cleanly to the canvas.
+    h2.key_press("Enter", "Enter", MODS_META_SHIFT);
     h2.settle();
     assert!(!h2.wall.fullscreen().active());
     assert!(h2.frame().fullscreen_backdrop.is_none());
@@ -3280,10 +2367,10 @@ fn double_click_frames_pane_focus_and_other_platform_chords() {
         "double-clicking title bar should zoom in to frame {t1}"
     );
 
-    // `wall.pane right` moves focus from t1 to t2.
+    // `wall.pane down` moves focus from t1 to t2, below it in its column.
     h.run_ok(&format!("terminal.focus {t1}"));
     assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
-    h.run_ok("wall.pane right");
+    h.run_ok("wall.pane down");
     assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
 
     // Double-clicking empty canvas fits all again.
@@ -4084,7 +3171,7 @@ fn frame_group_hovered_tracks_pointer_over_group_header() {
         &h.screens,
     );
     assert_eq!(h.wall.hovered_group_id(), Some(gid.as_str()));
-    h.run_ok(&format!("wall.fullscreen on {gid}"));
+    h.run_ok(&format!("wall.maximize on {gid}"));
     h.settle();
     let f_fs = h.frame();
     assert!(
@@ -4094,7 +3181,7 @@ fn frame_group_hovered_tracks_pointer_over_group_header() {
 }
 
 #[test]
-fn frame_fullscreen_backdrop_exposes_opacity_and_cutouts_for_single_split_and_tile() {
+fn frame_fullscreen_backdrop_exposes_opacity_and_cutouts_for_single_stack_and_tabs() {
     let mut h = Harness::new();
     let t1 = h.spawn();
     let t2 = h.spawn();
@@ -4108,7 +3195,7 @@ fn frame_fullscreen_backdrop_exposes_opacity_and_cutouts_for_single_split_and_ti
         .expect("created group");
 
     // 1. Single-pane fullscreen: opacity = BACKDROP_OPACITY (0.9), single cutout = body_rect.
-    h.run_ok(&format!("wall.fullscreen.pane on {t1}"));
+    h.run_ok(&format!("wall.fullscreen on {t1}"));
     h.settle();
     let f_single = h.frame();
     let veil_single = f_single
@@ -4128,7 +3215,7 @@ fn frame_fullscreen_backdrop_exposes_opacity_and_cutouts_for_single_split_and_ti
     h.settle();
 
     // 2. Group Tile fullscreen: one cutout per elevated member (body + visible title bar).
-    h.run_ok(&format!("wall.fullscreen on {gid}"));
+    h.run_ok(&format!("wall.maximize on {gid}"));
     h.settle();
     let f_tile = h.frame();
     let veil_tile = f_tile
@@ -4165,66 +3252,17 @@ fn frame_fullscreen_backdrop_exposes_opacity_and_cutouts_for_single_split_and_ti
     h.run_ok("wall.fullscreen off");
     h.settle();
 
-    // 3. Group Split fullscreen (bars ON): single union cutout spanning both panes + bars.
-    h.run_ok(&format!("wall.group.layout {gid} split"));
-    h.run_ok(&format!("wall.group.bars {gid} on"));
-    h.run_ok(&format!("wall.fullscreen on {gid}"));
+    // 3. A maximized tabs column: one cutout, its shown tab's window.
+    h.run_ok(&format!("wall.group.layout {gid} tabs"));
+    h.run_ok(&format!("wall.maximize on {gid}"));
     h.settle();
-    let f_split_bars = h.frame();
-    let veil_split_bars = f_split_bars
+    let f_tabs = h.frame();
+    let veil_tabs = f_tabs
         .fullscreen_backdrop
         .as_ref()
-        .expect("split fullscreen backdrop");
-    assert_eq!(
-        veil_split_bars.cutouts.len(),
-        1,
-        "split group fullscreen must merge elevated panes into one cutout rect"
-    );
-    let split_win_rects: Vec<Rect> = [&t1, &t2]
-        .iter()
-        .map(|id| {
-            let body = f_split_bars
-                .terminals
-                .iter()
-                .find(|t| t.id == **id)
-                .expect("term")
-                .body_rect;
-            let bar = f_split_bars
-                .title_bars
-                .iter()
-                .find(|b| b.terminal_id == **id)
-                .expect("bar")
-                .rect;
-            union_rect(&[body, bar]).expect("win")
-        })
-        .collect();
-    let expected_union_bars = union_rect(&split_win_rects).expect("split union");
-    assert_eq!(veil_split_bars.cutouts, vec![expected_union_bars]);
-
-    // 4. Group Split fullscreen (bars OFF): single union cutout spanning body rects only.
-    h.run_ok(&format!("wall.group.bars {gid} off"));
-    h.settle();
-    let f_split_nobars = h.frame();
-    let veil_split_nobars = f_split_nobars
-        .fullscreen_backdrop
-        .as_ref()
-        .expect("split no-bars backdrop");
-    let body_union = union_rect(&[
-        f_split_nobars
-            .terminals
-            .iter()
-            .find(|t| t.id == t1)
-            .expect("t1")
-            .body_rect,
-        f_split_nobars
-            .terminals
-            .iter()
-            .find(|t| t.id == t2)
-            .expect("t2")
-            .body_rect,
-    ])
-    .expect("body union");
-    assert_eq!(veil_split_nobars.cutouts, vec![body_union]);
+        .expect("tabs maximize backdrop");
+    assert_eq!(veil_tabs.cutouts.len(), 1, "one tab shown, one cutout");
+    assert!(f_tabs.terminals.iter().all(|t| t.id == t1));
 }
 
 #[test]
@@ -4576,6 +3614,14 @@ fn fit_and_frame_shrink_and_shift_clear_of_docked_panels() {
     let t2 = h.spawn();
     h.run_ok(&format!("wall.group {t1} {t2}"));
     let gid = h.wall.groups().ids().into_iter().next().expect("group id");
+    // A loose third far to the right: the wall is wide, so width bounds the fit.
+    let t3 = h.spawn();
+    let r = h.wall.terminal_rect(&t1).expect("t1");
+    h.run_ok(&format!(
+        "terminal.move {t3} {} {}",
+        r.max_x + 300.0,
+        r.max_y
+    ));
 
     // Baseline fit with no panels docked.
     h.run_ok("wall.fit");
@@ -4881,7 +3927,7 @@ fn fullscreen_saved_canvas_grid_rescales_on_font_geometry_change() {
     let pre_group_rows = h.wall.terminal(&t1).expect("t1").rows;
     assert_eq!((pre_group_cols, pre_group_rows), (50, 15));
 
-    h.run_ok(&format!("wall.fullscreen on {gid}"));
+    h.run_ok(&format!("wall.maximize on {gid}"));
     h.settle();
     h.wall.set_geometry_preserving_panels(old_geom);
     h.pump();
@@ -5549,7 +4595,7 @@ fn context_menu_hits_map_labels_and_fullscreen_padding_and_pinch_respects_fullsc
     //    right-clicking a pane targets that terminal, and pinch zoom is ignored.
     h.run_ok(&format!("wall.group {t1} {t2}"));
     let gid = h.wall.groups().ids().into_iter().next().expect("group id");
-    h.run_ok(&format!("wall.fullscreen on {gid}"));
+    h.run_ok(&format!("wall.maximize on {gid}"));
     h.pump();
     h.settle();
     let zoom_grp_before = h.wall.camera().zoom();
@@ -6710,52 +5756,6 @@ fn a_clips_field_that_is_no_map_is_said_too() {
     assert!(notice.contains("not a map of clips"), "{notice}");
 }
 
-#[test]
-fn a_refused_header_drop_puts_riding_clips_back_and_a_drag_saves_them_once() {
-    let storage = SharedStorage::default();
-    let mut h = Harness::with_storage(
-        storage.clone(),
-        "ride-scope",
-        WallOptions {
-            platform: Platform::Mac,
-            ..Default::default()
-        },
-    );
-    let (ids, g1, g2) = two_groups(&mut h, "split", None);
-    h.run_ok("wall.snap off");
-    h.run_ok(&format!("wall.graph.link {} {}", ids[0], ids[1]));
-    h.run_ok(&format!("wall.clip.add 5 5 0 {} {}", ids[0], ids[1]));
-    let stored_x = || -> f64 {
-        let bytes = storage.load("ride-scope").unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        v["clips"]["c-1"]["x"].as_f64().unwrap()
-    };
-    assert_eq!(stored_x(), 5.0);
-    let frames = h.frame().groups;
-    let header = frames.iter().find(|g| g.id == g1).unwrap().header_rect;
-    let target = frames.iter().find(|g| g.id == g2).unwrap().frame_rect;
-    let grab = Point::new(header.min_x + 2.0, (header.min_y + header.max_y) * 0.5);
-    let (s0, s1) = (h.screen_pt(grab), h.screen_pt(rect_center(target)));
-    let down = h.ptr(s0, Some(Button::Left), Buttons::LEFT, MODS_NONE);
-    h.wall.pointer_down(&down, &h.screens);
-    let over = h.ptr(s1, None, Buttons::LEFT, MODS_NEST);
-    h.wall.pointer_move(&over, &h.screens);
-    // Mid-drag the clip rides along, and nothing is written yet.
-    assert!(h.wall.store().clips()["c-1"].x > 5.0 + 1.0);
-    assert_eq!(stored_x(), 5.0, "a drag saves at its end, not each step");
-    let up = h.ptr(s1, Some(Button::Left), Buttons::NONE, MODS_NEST);
-    h.wall.pointer_up(&up, &h.screens);
-    h.pump();
-    // The split refuses it: the group goes back, and its clip with it.
-    assert!(h.wall.notice().is_some_and(|n| n.contains("couldn't nest")));
-    let c = &h.wall.store().clips()["c-1"];
-    assert!(
-        (c.x - 5.0).abs() < 1e-9 && (c.y - 5.0).abs() < 1e-9,
-        "{c:?}"
-    );
-    assert!((stored_x() - 5.0).abs() < 1e-9);
-}
-
 /// Three terminals, `a` linked to `b` and to `c`, the two wires crossing
 /// empty canvas: where each wire's middle is.
 fn two_wires(h: &mut Harness) -> (String, String, String, Point, Point) {
@@ -7638,9 +6638,9 @@ fn fullscreen_enter_exit_and_switch_emit_at_most_one_resize_per_transition() {
 
     // 2. 1-member split group (matches live wall g-1) + 2-member split group (g-2).
     h.run_ok(&format!("wall.group {t1}"));
-    h.run_ok("wall.group.layout g-1 split");
+    h.run_ok("wall.group.layout g-1 stack");
     h.run_ok(&format!("wall.group {t2} {t3}"));
-    h.run_ok("wall.group.layout g-2 split");
+    h.run_ok("wall.group.layout g-2 stack");
     h.settle();
     h.resizes.clear();
 
@@ -7660,7 +6660,7 @@ fn fullscreen_enter_exit_and_switch_emit_at_most_one_resize_per_transition() {
     );
 
     // 3. Switch from 2-member split group fullscreen to t1 and back.
-    h.run_ok("wall.fullscreen on g-2");
+    h.run_ok("wall.maximize on g-2");
     h.settle();
     assert_eq!(
         count_resizes(&mut h, &t2),
@@ -7711,12 +6711,11 @@ fn map_labels_never_overlap_group_headers_at_medium_zoom() {
     // Left: 1-col tile group `logs` (files over graph).
     h.run_ok(&format!("wall.group {t1} {t2}"));
     h.run_ok("wall.group.rename g-1 logs");
-    h.run_ok("wall.group.columns g-1 1");
 
     // Right: 2-pane horizontal split group `code` (diff | rust).
     h.run_ok(&format!("wall.group {t3} {t4}"));
     h.run_ok("wall.group.rename g-2 code");
-    h.run_ok("wall.group.layout g-2 split");
+    h.run_ok("wall.group.layout g-2 stack");
     h.pump();
 
     // Place `code` to the right of `logs` and `prompt` below `code`.
@@ -7791,7 +6790,6 @@ fn map_labels_in_dense_3x2_group_never_overlap_group_header() {
     }
     h.run_ok(&format!("wall.group {}", ids.join(" ")));
     h.run_ok("wall.group.rename g-1 cluster");
-    h.run_ok("wall.group.columns g-1 3");
     h.run_ok(&format!("wall.focus {}", ids[1])); // top-middle pane highest priority
     h.run_ok("wall.fit");
     h.settle();
@@ -8257,6 +7255,49 @@ fn a_team_chips_hover_lets_go_and_stays_with_its_task() {
     assert_eq!(hovered(&mut h), None, "the wall moved, the hover went");
 }
 
+/// A team column with more members than `teamTabsOver` (3) opens as tabs,
+/// once, as it crosses: stacked again by hand it stays a stack as it grows.
+#[test]
+fn a_team_column_past_team_tabs_over_turns_to_tabs_once() {
+    let mut h = Harness::new();
+    let fleet = [
+        ("lead", ""),
+        ("w1", "lead"),
+        ("w2", "lead"),
+        ("w3", "lead"),
+        ("w4", "lead"),
+    ];
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+    for name in ["lead", "w1", "w2"] {
+        appear_agent(&mut h, name);
+    }
+    let gid = team_group(&h, "lead").expect("lead's team");
+    let layout = |h: &Harness| h.wall.groups().group(&gid).unwrap().layout;
+    assert_eq!(layout(&h), GroupLayout::Stack, "three members: a stack");
+    appear_agent(&mut h, "w3");
+    assert_eq!(
+        layout(&h),
+        GroupLayout::Tabs,
+        "four: past teamTabsOver, tabs"
+    );
+    // Tabs: one member drawn, a tab each, the lead's shown.
+    let f = h.frame();
+    let g = f.groups.iter().find(|g| g.id == gid).unwrap();
+    assert_eq!(g.tabs.len(), 4);
+    assert_eq!(f.terminals.len(), 1);
+    assert_eq!(f.terminals[0].id, "gx-lead");
+
+    h.run_ok(&format!("wall.column.tabs off {gid}"));
+    appear_agent(&mut h, "w4");
+    assert_eq!(
+        h.wall.groups().group(&gid).unwrap().members.len(),
+        5,
+        "w4 joined"
+    );
+    assert_eq!(layout(&h), GroupLayout::Stack, "a person's stack stays");
+}
+
 /// Agent teams (2026-12-04): turned on, the agents already running are
 /// grouped by who spawned whom, the lead's terminal first and a sub-team one
 /// nested cell, each placing the lead's step. A newly spawned agent joins its
@@ -8290,19 +7331,23 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     );
 
     h.run_ok("wall.agents.teams on");
-    let lead_g = team_group(&h, "lead").expect("lead's team");
     let ui_g = team_group(&h, "ui").expect("ui's team");
     let groups = h.wall.groups();
     assert_eq!(
         groups.group(&ui_g).unwrap().members,
         ["gx-ui", "gx-ui-helper"]
     );
-    assert_eq!(groups.group(&lead_g).unwrap().members, ["gx-lead"]);
     assert_eq!(
         groups.parent_of(&ui_g),
-        Some(lead_g.as_str()),
-        "the sub-team nests in its lead's"
+        None,
+        "a sub-team is a column of its own"
     );
+    assert_eq!(
+        team_group(&h, "lead"),
+        None,
+        "lead's own terminal alone (its sub-team beside it) makes no column"
+    );
+    assert_eq!(groups.group_of("gx-lead"), None);
     assert_eq!(
         groups.group_of("gx-solo"),
         None,
@@ -8314,53 +7359,28 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
         "{:#?}",
         log.lines()
     );
+    let reply = h.wall.run("wall.agents.teams");
+    assert!(
+        reply.text.contains("agent teams on · 1 team(s)"),
+        "{}",
+        reply.text
+    );
+
+    // A newly spawned agent of the lead's: the lead's column forms, lead first.
+    appear_agent(&mut h, "db");
+    let lead_g = team_group(&h, "lead").expect("lead's team");
+    assert_eq!(
+        h.wall.groups().group(&lead_g).unwrap().members,
+        ["gx-lead", "gx-db"]
+    );
     assert_eq!(
         log.steps_by("agent:lead@host-a").len(),
         1,
         "{:#?}",
         log.lines()
     );
-    let reply = h.wall.run("wall.agents.teams");
-    assert!(
-        reply.text.contains("agent teams on · 2 team(s)"),
-        "{}",
-        reply.text
-    );
 
-    // A person takes the sub-team out: a read that plans no team (an empty
-    // fleet, the bus not yet connected) does not forget it, so the same fleet
-    // read after it leaves the sub-team out.
-    h.run_ok(&format!("wall.group.unnest {ui_g}"));
-    assert_eq!(h.wall.groups().parent_of(&ui_g), None);
-    h.wall.set_bus_snapshot(Some(team_fleet(&[])), "");
-    h.wall.set_bus_snapshot(None, "");
-    h.pump();
-    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
-    h.pump();
-    assert_eq!(
-        h.wall.groups().parent_of(&ui_g),
-        None,
-        "a sub-team taken out stays out"
-    );
-
-    // A newly spawned agent joins its lead's team.
-    appear_agent(&mut h, "db");
-    assert_eq!(
-        h.wall.groups().group(&lead_g).unwrap().members,
-        ["gx-lead", "gx-db"]
-    );
-
-    // A person takes it out: the next fleet read leaves it out.
-    h.run_ok("wall.group.remove gx-db");
-    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
-    h.pump();
-    assert_eq!(
-        h.wall.groups().group_of("gx-db"),
-        None,
-        "a person's move out sticks"
-    );
-
-    // The lead ends: its team keeps its group, the header says so.
+    // The lead ends: its team keeps its column, the header says so.
     let without_lead: Vec<(&str, &str)> = fleet
         .iter()
         .copied()
@@ -8377,6 +7397,18 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
         .unwrap()
         .name;
     assert!(header.ends_with("· ended"), "{header}");
+
+    // A person takes db out: the column of one left dissolves, and the next
+    // fleet read leaves db out.
+    h.run_ok("wall.group.remove gx-db");
+    assert_eq!(team_group(&h, "lead"), None);
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+    assert_eq!(
+        h.wall.groups().group_of("gx-db"),
+        None,
+        "a person's move out sticks"
+    );
 
     // A lead whose terminal comes after its team formed takes the first cell.
     let mut fleet2 = without_lead.clone();
@@ -9116,7 +8148,7 @@ fn non_live_panels_block_all_resize_paths_without_drifting_cols_or_rows() {
     // 5. Split relayout (`Groups::relayout` via `GroupsBridge::resize_terminal`).
     let _ = h.wall.run(format!("wall.group {t1} {t2}"));
     let gid = h.wall.model().store().group_of(t1).unwrap().to_owned();
-    let _ = h.wall.run(format!("wall.group.layout {gid} split"));
+    let _ = h.wall.run(format!("wall.group.layout {gid} stack"));
     assert_t1_frozen(&mut h, "split relayout");
 }
 
@@ -9422,20 +8454,26 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
     h.wall.terminal_resized(t1, new_cols, new_rows);
     h.wall.drain_effects();
 
-    // 3. Split divider drag while t1 is non-Live: t2 resizes, t1 stays frozen while down,
-    //    and returning to Live reruns split relayout to widen t1 into its new pane.
+    // 3. A column's frame widened while t1 is non-Live: t2 resizes, t1 stays frozen
+    //    while down, and returning to Live reruns the column's layout to widen t1.
     let _ = h.wall.run(format!("wall.group {t1} {t2}"));
     let gid = h.wall.model().store().group_of(t1).unwrap().to_owned();
-    let _ = h.wall.run(format!("wall.group.layout {gid} split"));
+    let _ = h.wall.run(format!("wall.group.layout {gid} stack"));
     h.run_ok("wall.fit");
     h.settle();
     h.wall.drain_effects();
 
     let r1_before = h.wall.terminal_rect(t1).expect("r1");
-    let r2_before = h.wall.terminal_rect(t2).expect("r2");
     let cols1_before = h.wall.model().terminal(t1).unwrap().cols;
+    let frame = h
+        .frame()
+        .groups
+        .iter()
+        .find(|g| g.id == gid)
+        .expect("column frame")
+        .frame_rect;
     let divider_pt = Point::new(
-        (r1_before.max_x + r2_before.min_x) * 0.5,
+        (frame.max_x + r1_before.max_x) * 0.5,
         (r1_before.min_y + r1_before.max_y) * 0.5,
     );
     let delta_x = (r1_before.max_x - r1_before.min_x) * 0.25;
@@ -9456,7 +8494,7 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
     );
     assert!(
         !h.resizes.iter().any(|(id, _, _)| id == t1),
-        "split divider drag must not resize non-live t1: {:?}",
+        "a frame drag must not resize non-live t1: {:?}",
         h.resizes
     );
     assert_eq!(h.wall.model().terminal(t1).unwrap().cols, cols1_before);
@@ -9475,10 +8513,10 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
             WallEffect::ResizeTerminal { id, cols, .. } if id == t1 => Some(*cols),
             _ => None,
         })
-        .expect("returning to Live must rerun split relayout and resize t1");
+        .expect("returning to Live must rerun the column's layout and resize t1");
     assert!(
         widened_cols > cols1_before,
-        "returning to Live after rightward divider drag should widen t1 ({cols1_before} -> {widened_cols})"
+        "returning to Live after widening the column should widen t1 ({cols1_before} -> {widened_cols})"
     );
 }
 
@@ -9647,7 +8685,7 @@ fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit()
     let reply = h1.wall.run("wall.group t1 gx-agent");
     assert!(!reply.is_err(), "{}", reply.text);
     let gid = h1.wall.store().group_of("gx-agent").unwrap().to_owned();
-    let reply = h1.wall.run(format!("wall.group.layout {gid} split"));
+    let reply = h1.wall.run(format!("wall.group.layout {gid} stack"));
     assert!(!reply.is_err(), "{}", reply.text);
     let split_effs = h1.wall.drain_effects();
     assert!(
@@ -9706,7 +8744,7 @@ fn attach_pane_in_split_is_never_taken_by_boot_font_change_or_fullscreen_refit()
     let _ = wall.run("wall.fullscreen on gx-agent");
     wall.set_viewport(1600.0, 1000.0, 1.0);
     let _ = wall.run("wall.fullscreen off");
-    let _ = wall.run(format!("wall.fullscreen on {gid}"));
+    let _ = wall.run(format!("wall.maximize on {gid}"));
     wall.set_viewport(1280.0, 800.0, 1.0);
     let _ = wall.run("wall.fullscreen off");
     let fs_effs = wall.drain_effects();
@@ -9898,7 +8936,7 @@ fn pending_remote_attach_metadata_not_stolen_by_concurrent_local_spawn() {
 }
 
 #[test]
-fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group() {
+fn remote_agent_joins_its_team_column_by_default_and_release_dissolves_it() {
     use wall_core::conn::{PanelConnState, PanelExitInfo, Role};
 
     let mut h = Harness::new();
@@ -9950,23 +8988,20 @@ fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group()
         .terminal_appeared(TerminalAppeared::new(remote_leaf_id, 80, 24).with_role(Role::Attach));
     h.wall.drain_effects();
 
-    // Direct `<host>/agents/agent-<name>` ids are recognized by `title_parts` and land in their
-    // nested parent->child groups automatically because `agentTeams` defaults to true!
+    // Direct `<host>/agents/agent-<name>` ids are recognized by `title_parts` and land in
+    // their team's column automatically because `agentTeams` defaults to true: sub leads
+    // its own column (sub, leaf); lead, alone beside it, makes none.
     let sub_gid = h
         .wall
         .groups()
         .group_of(remote_leaf_id)
         .expect("leaf should be grouped under sub's team");
-    let lead_gid = h
-        .wall
-        .groups()
-        .group_of(lead_id)
-        .expect("lead should have outer team group");
     assert_eq!(
-        h.wall.groups().parent_of(&sub_gid),
-        Some(lead_gid.as_str()),
-        "remote sub-team must nest inside local lead's team"
+        h.wall.groups().group(&sub_gid).unwrap().members,
+        [remote_sub_id, remote_leaf_id]
     );
+    assert_eq!(h.wall.groups().parent_of(&sub_gid), None);
+    assert_eq!(h.wall.groups().group_of(lead_id), None);
 
     // Even when `remote_leaf_id` holds a dismissible `[exited]` card, `release_terminal`
     // (called on `agent cleanup`) unmounts it, forgets it from the store, and cleans up its group.
@@ -9985,11 +9020,11 @@ fn remote_agent_joins_nested_team_by_default_and_release_collapses_empty_group()
     assert!(h.wall.release_terminal(remote_leaf_id));
     assert!(h.wall.model().terminal(remote_leaf_id).is_none());
     assert!(!h.wall.store().known_terminal_ids().contains(remote_leaf_id));
-    assert!(h.wall.release_terminal(remote_sub_id));
     assert!(
         h.wall.groups().group(&sub_gid).is_none(),
-        "empty nested sub-team group must collapse when its members are released"
+        "a team column left with one member dissolves when the other is released"
     );
+    assert!(h.wall.release_terminal(remote_sub_id));
 }
 
 #[test]
@@ -11019,13 +10054,14 @@ fn geometry_rescale_split_relayout_and_fullscreen_resize_rollback_on_refusal() {
     let _ = h.wall.run("wall.fullscreen off");
     h.wall.drain_effects();
 
-    // 3. Split pane layout previews `box_size` while keeping `pty` read-only; refusal snaps
-    //    `box_size` cleanly back to confirmed durable (80, 24).
-    let split = h.wall.run("wall.split right t1");
+    // 3. A column's layout previews `box_size` while keeping `pty` read-only (a
+    //    wider t2 below widens t1's cell); refusal snaps `box_size` cleanly
+    //    back to confirmed durable (80, 24).
+    let split = h.wall.run("wall.split down t1");
     assert!(!split.is_err(), "{}", split.text);
     let split_request = spawn_request(&h.wall.drain_effects());
     h.wall
-        .terminal_appeared(TerminalAppeared::new("t2", 80, 24).answering(split_request));
+        .terminal_appeared(TerminalAppeared::new("t2", 100, 24).answering(split_request));
     let split_effs = h.wall.drain_effects();
     assert!(
         split_effs
@@ -11353,7 +10389,7 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
 // ── Bug 1 & Bug 2 regression tests (2026-12-08) ─────────────────────────────
 
 #[test]
-fn tile_group_resizes_on_every_add_path_and_restores_on_remove() {
+fn a_column_resizes_on_every_add_path_and_restores_on_remove() {
     let mut h = Harness::new();
     h.run_ok("wall.snap off");
     let t1 = h.spawn();
@@ -11363,9 +10399,9 @@ fn tile_group_resizes_on_every_add_path_and_restores_on_remove() {
     let t5 = h.spawn();
     let t6 = h.spawn();
 
-    // 1. 2-terminal Tile group: adding t3 via `wall.group.add` adds a 2nd row and grows height
-    //    proportionally without crushing t1/t2's row count; adding t4 fills row 2 without extra
-    //    growth; removing t3 & t4 shrinks back to exact 1-row height.
+    // 1. A 2-terminal column: adding t3 via `wall.group.add` adds a 3rd row and grows its
+    //    height proportionally without crushing t1/t2's row count; removing t3 & t4 shrinks
+    //    it back to its exact 2-row height.
     h.run_ok(&format!("wall.group {t1} {t2}"));
     let g1 = h.wall.groups().group_of(&t1).expect("g1");
     let frame_of = |h: &mut Harness, gid: &str| {
@@ -11382,15 +10418,14 @@ fn tile_group_resizes_on_every_add_path_and_restores_on_remove() {
     h.run_ok(&format!("wall.group.add {g1} {t3}"));
     let f_three = frame_of(&mut h, &g1).frame_rect;
     assert!(
-        f_three.height() > f_two.height() * 1.5,
-        "adding 3rd terminal to 2-col tile must grow group height: {f_two:?} -> {f_three:?}"
+        f_three.height() > f_two.height() * 1.4,
+        "adding a 3rd terminal to a 2-row column must grow its height: {f_two:?} -> {f_three:?}"
     );
-    assert_eq!(
-        h.wall.terminal(&t1).unwrap().rows,
-        rows_before,
+    assert!(
+        h.wall.terminal(&t1).unwrap().rows.abs_diff(rows_before) <= 1,
         "existing member rows must not be crushed when a new row is added"
     );
-    assert_eq!(h.wall.terminal(&t3).unwrap().rows, rows_before);
+    assert!(h.wall.terminal(&t3).unwrap().rows.abs_diff(rows_before) <= 1);
 
     // 2. Ctrl+Alt drag (`move_into_group`): adds t4 into g1, keeps it inside frame_rect, AND
     //    raises its Z above g1's backdrop (`apply_z_order`).
@@ -11413,17 +10448,17 @@ fn tile_group_resizes_on_every_add_path_and_restores_on_remove() {
         h.wall.terminal(&t4).unwrap().z > g1_four.z,
         "move_into_group must run apply_z_order so t4 renders above group backdrop"
     );
-    assert_eq!(h.wall.terminal(&t4).unwrap().rows, rows_before);
+    assert!(h.wall.terminal(&t4).unwrap().rows.abs_diff(rows_before) <= 1);
 
-    // Removing t3 & t4 shrinks g1 cleanly back to 1-row height.
+    // Removing t3 & t4 shrinks g1 cleanly back to its 2-row height.
     h.run_ok(&format!("wall.group.remove {t3} {t4}"));
     let f_back = frame_of(&mut h, &g1).frame_rect;
     assert!(
         (f_back.height() - f_two.height()).abs() < 1e-6,
-        "removing row-2 members must restore 1-row height: {f_two:?} vs {f_back:?}"
+        "removing the added members must restore the 2-row height: {f_two:?} vs {f_back:?}"
     );
 
-    // 3. 1-terminal Tile group: adding t6 grows height to 2 rows instead of crushing both.
+    // 3. A 1-terminal column: adding t6 grows height to 2 rows instead of crushing both.
     h.run_ok(&format!("wall.group {t5}"));
     let g2 = h.wall.groups().group_of(&t5).expect("g2");
     let f_one = frame_of(&mut h, &g2).frame_rect;
@@ -11432,7 +10467,7 @@ fn tile_group_resizes_on_every_add_path_and_restores_on_remove() {
     let f_one_plus = frame_of(&mut h, &g2).frame_rect;
     assert!(
         f_one_plus.height() > f_one.height() * 1.5,
-        "adding 2nd terminal to 1-term tile must grow height: {f_one:?} -> {f_one_plus:?}"
+        "adding a 2nd terminal to a column of one must grow its height: {f_one:?} -> {f_one_plus:?}"
     );
     assert_eq!(h.wall.terminal(&t5).unwrap().rows, rows_t5);
     assert_eq!(h.wall.terminal(&t6).unwrap().rows, rows_t5);
@@ -11444,6 +10479,8 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
 
     let mut h = Harness::new();
     assert!(h.wall.config().agent_teams);
+    // Four members stay a stack (past `teamTabsOver` they would be tabs).
+    h.run_ok("wall.config teamTabsOver 9");
     let fleet = [("lead", ""), ("w1", "lead"), ("w2", "lead"), ("w3", "lead")];
     h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
     h.pump();
@@ -11490,7 +10527,7 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
         .frame_rect;
     assert!(
         f4.height() > f2.height() * 1.5,
-        "team tile group must grow for 2nd row of Attach agents: {f2:?} -> {f4:?}"
+        "team column must grow for the 3rd and 4th Attach agents: {f2:?} -> {f4:?}"
     );
 
     let ids = [&lead, &w1, &w2, &w3];
@@ -11522,6 +10559,8 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
     // Adding an Attach panel into a smaller Split pane fits its visual box (`fit_ratio < 1.0`)
     // without touching PTY size or emitting Resize/Take, and removing it restores its durable box.
     let own = h.spawn();
+    h.run_ok(&format!("terminal.resize {own} 60 20"));
+    h.settle();
     let att = "gx-split-attach";
     h.screens.insert(att.to_owned(), Screen::new(100, 30));
     h.wall
@@ -11529,7 +10568,7 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
     h.wall.drain_effects();
     h.run_ok(&format!("wall.group {own}"));
     let sgid = h.wall.groups().group_of(&own).expect("split seed");
-    h.run_ok(&format!("wall.group.layout {sgid} split"));
+    h.run_ok(&format!("wall.group.layout {sgid} stack"));
     h.wall.drain_effects();
     h.run_ok(&format!("wall.group.add {sgid} {att}"));
     let split_effs = h.wall.drain_effects();
@@ -11672,7 +10711,7 @@ fn boot_restore_adopted_tile_group_keeps_rect_until_all_siblings_adopt() {
 }
 
 #[test]
-fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner() {
+fn font_geometry_change_relays_out_both_columns_through_groups_owner() {
     use wall_core::conn::Role;
 
     let mut h = Harness::new();
@@ -11689,8 +10728,6 @@ fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner()
     let gid = h.wall.groups().group_of(&t1).expect("outer gid");
     h.run_ok(&format!("wall.group {t3} {att}"));
     let child_gid = h.wall.groups().group_of(&t3).expect("child gid");
-    h.run_ok(&format!("wall.group.nest {child_gid} {gid}"));
-    assert_eq!(h.wall.groups().parent_of(&child_gid), Some(gid.as_str()));
     h.wall.drain_effects();
 
     // Grow font cell stride by 1.4x: `Wall::set_geometry_preserving_panels` must lay out BOTH
@@ -11719,11 +10756,6 @@ fn font_geometry_change_relays_out_tile_and_nested_groups_through_groups_owner()
         .find(|g| g.id == child_gid)
         .expect("nested child frame")
         .frame_rect;
-    assert!(
-        f_outer.contains(Point::new(f_child.min_x, f_child.max_y))
-            && f_outer.contains(Point::new(f_child.max_x, f_child.min_y)),
-        "nested child frame {f_child:?} must remain inside outer frame {f_outer:?}"
-    );
     for id in [&t1, &t2] {
         let r = h.wall.terminal_rect(id).unwrap();
         assert!(
@@ -11868,44 +10900,6 @@ fn group_header_drag_and_frame_resize_snap_drawn_frame_rect_to_grid() {
         "resized group frame_rect.max_y={} must lie on grid step={step2}",
         gf4.max_y
     );
-
-    // 3. Container-only group (no direct terminals, holds only a nested group) also snaps its
-    //    drawn `frame_rect` top-left onto the grid when dragged by its header.
-    let t3 = h.spawn();
-    h.run_ok(&format!("wall.group {t3}"));
-    let g_child = h.wall.groups().group_of(&t3).expect("g_child");
-    h.run_ok(&format!("wall.group.nest {g_child} {g1}"));
-    h.run_ok(&format!("wall.group.remove {t1} {t2}"));
-    assert!(h.wall.groups().group(&g1).unwrap().members.is_empty());
-    h.run_ok(&format!("wall.group.frame {g1}"));
-    h.settle();
-    let step3 = snap_step(grid, h.wall.model().camera().zoom());
-    let gc0 = h
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == g1)
-        .expect("container g1");
-    let cgrab = rect_center(gc0.header_rect);
-    h.drag_world(
-        cgrab,
-        Point::new(cgrab.x + step3 * 1.23, cgrab.y - step3 * 0.77),
-        MODS_NONE,
-    );
-    let gc1 = h
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == g1)
-        .expect("container g1 after drag")
-        .frame_rect;
-    assert!(
-        (gc1.min_x - snap_to(gc1.min_x, step3)).abs() < 1e-6
-            && (gc1.max_y - snap_to(gc1.max_y, step3)).abs() < 1e-6,
-        "container-only group frame_rect ({}, {}) must snap to grid step={step3}",
-        gc1.min_x,
-        gc1.max_y
-    );
 }
 
 #[test]
@@ -11915,6 +10909,9 @@ fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non
     let mut h = Harness::new();
     h.run_ok("wall.snap off");
     let own = h.spawn();
+    // Narrower than the Attach panel, so a column of the two squeezes it.
+    h.run_ok(&format!("terminal.resize {own} 60 20"));
+    h.settle();
     let att = "gx-fs-attach";
     h.screens.insert(att.to_owned(), Screen::new(100, 30));
     h.wall
@@ -11923,18 +10920,17 @@ fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non
 
     h.run_ok(&format!("wall.group {own}"));
     let sgid = h.wall.groups().group_of(&own).expect("split seed");
-    h.run_ok(&format!("wall.group.layout {sgid} split"));
+    h.run_ok(&format!("wall.group.layout {sgid} stack"));
     h.run_ok(&format!("wall.group.add {sgid} {att}"));
     h.wall.drain_effects();
-
     let fitted_before = h.wall.model().terminal(att).unwrap().box_size();
     assert!(fitted_before.0 < 100);
 
     // Enter fullscreen on the split group AND on the pane alone, then exit fullscreen:
     // `restore_box_to_durable` must run BEFORE `Groups::relayout` so `att` stays fitted in its pane.
     for cmd in [
-        format!("wall.fullscreen on {sgid}"),
-        format!("wall.fullscreen.pane on {att}"),
+        format!("wall.maximize on {sgid}"),
+        format!("wall.fullscreen on {att}"),
     ] {
         h.run_ok(&cmd);
         assert!(h.wall.fullscreen().active(), "{cmd} must enter fullscreen");
@@ -11980,12 +10976,15 @@ fn exiting_fullscreen_keeps_grouped_non_owner_fitted_and_restores_standalone_non
 }
 
 #[test]
-fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
+fn non_owner_box_restores_on_leaving_a_column_and_group_transfer() {
     use wall_core::conn::Role;
 
     let mut h = Harness::new();
     h.run_ok("wall.snap off");
     let own = h.spawn();
+    // Narrower than the Attach panel, so a column of the two squeezes it.
+    h.run_ok(&format!("terminal.resize {own} 60 20"));
+    h.settle();
     let t_free = h.spawn();
     let t_new = h.spawn();
     let att = "gx-transfer-attach";
@@ -11995,31 +10994,32 @@ fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
     h.wall.drain_effects();
     let durable_w = h.wall.terminal_rect(att).unwrap().width();
 
-    // (a) Switching a Split group to Freeform restores non-owner boxes to durable.
+    // (a) Taking a non-owner out of its column restores its box to durable.
     h.run_ok(&format!("wall.group {own}"));
     let g1 = h.wall.groups().group_of(&own).expect("g1");
-    h.run_ok(&format!("wall.group.layout {g1} split"));
     h.run_ok(&format!("wall.group.add {g1} {att}"));
     assert!(h.wall.model().terminal(att).unwrap().box_size().0 < 100);
-    h.run_ok(&format!("wall.group.layout {g1} freeform"));
+    h.run_ok(&format!("wall.group.remove {att}"));
     let att_ff = h.wall.model().terminal(att).unwrap();
     assert_eq!(
         att_ff.box_size(),
         (100, 30),
-        "switching group to Freeform must restore non-owner box to durable"
+        "leaving its column must restore non-owner box to durable"
     );
     assert_eq!(att_ff.fit_ratio(), 1.0);
 
-    // (b) Moving a fitted non-owner out of a Split group into a Freeform group restores its box.
-    h.run_ok(&format!("wall.ungroup {g1}"));
+    // (b) Moving a fitted non-owner from a narrow column into a wide one restores its box.
+    if let Some(g1) = h.wall.groups().group_of(&own) {
+        h.run_ok(&format!("wall.ungroup {g1}"));
+    }
     h.run_ok(&format!("wall.group {own}"));
     let g_small = h.wall.groups().group_of(&own).expect("g_small");
-    h.run_ok(&format!("wall.group.layout {g_small} split"));
+    h.run_ok(&format!("wall.group.layout {g_small} stack"));
     h.run_ok(&format!("wall.group.add {g_small} {att}"));
     assert!(h.wall.model().terminal(att).unwrap().box_size().0 < 100);
     h.run_ok(&format!("wall.group {t_free}"));
     let g_free = h.wall.groups().group_of(&t_free).expect("g_free");
-    h.run_ok(&format!("wall.group.layout {g_free} freeform"));
+    h.run_ok(&format!("wall.group.layout {g_free} stack"));
     h.run_ok(&format!("wall.group.add {g_free} {att}"));
     let att_moved = h.wall.model().terminal(att).unwrap();
     assert_eq!(
@@ -12031,7 +11031,11 @@ fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
 
     // (c) Creating a brand-new Tile group taking a fitted non-owner from a Split group must
     //     measure it at its durable 100x30 footprint (not its squeezed 48x30 split pane).
-    h.run_ok(&format!("wall.group.add {g_small} {att}"));
+    // (g_small, left with `own` alone when att moved, dissolved.)
+    assert!(h.wall.groups().group(&g_small).is_none());
+    h.run_ok(&format!("wall.group {own}"));
+    let g_own = h.wall.groups().group_of(&own).expect("g_own");
+    h.run_ok(&format!("wall.group.add {g_own} {att}"));
     assert!(h.wall.model().terminal(att).unwrap().box_size().0 < 100);
     h.run_ok(&format!("wall.group {att} {t_new}"));
     let g_new = h.wall.groups().group_of(att).expect("g_new");
@@ -12039,7 +11043,7 @@ fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
     assert_eq!(
         att_new.box_size(),
         (100, 30),
-        "new Tile group taking non-owner from Split must measure durable 100x30 box"
+        "a new column taking a non-owner from another must measure its durable 100x30 box"
     );
     assert_eq!(att_new.fit_ratio(), 1.0);
     let new_w = h
@@ -12051,199 +11055,9 @@ fn non_owner_box_restores_on_freeform_switch_and_group_transfer() {
         .frame_rect
         .width();
     assert!(
-        new_w >= durable_w * 1.9,
-        "new 2-col Tile group width {new_w} must fit full durable width ({durable_w} * 2)"
+        new_w >= durable_w,
+        "a new column {new_w} must fit the full durable width ({durable_w})"
     );
-}
-
-#[test]
-fn tile_group_grows_horizontally_for_nested_subteams_and_added_columns() {
-    let mut h = Harness::new();
-    h.run_ok("wall.snap off");
-    h.run_ok("wall.agents.teams off");
-
-    // (a) `form_team` with group_columns=0: `ui` + `ui-helper` form a 2-terminal sub-team, then
-    //     `lead` forms a parent team with `first=[gx-lead]` and `nest=[ui_g]`. Neither `gx-lead`
-    //     nor the nested sub-team `ui_g` may be crushed horizontally into 1 terminal's width.
-    for name in ["lead", "ui", "ui-helper"] {
-        appear_agent(&mut h, name);
-    }
-    let single_w = h.wall.terminal_rect("gx-lead").unwrap().width();
-    let fleet = [("lead", ""), ("ui", "lead"), ("ui-helper", "ui")];
-    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
-    h.pump();
-    h.run_ok("wall.agents.teams on");
-
-    let lead_g = team_group(&h, "lead").expect("lead team");
-    let ui_g = team_group(&h, "ui").expect("ui sub-team");
-    assert_eq!(h.wall.groups().parent_of(&ui_g), Some(lead_g.as_str()));
-    assert_eq!(h.wall.groups().group(&lead_g).unwrap().columns, 2);
-    let lead_frame = h
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == lead_g)
-        .expect("lead frame")
-        .frame_rect;
-    assert!(
-        lead_frame.width() >= single_w * 2.0,
-        "lead team frame width {} must grow horizontally for lead + nested sub-team (single={single_w})",
-        lead_frame.width()
-    );
-    assert!(
-        h.wall.terminal("gx-lead").unwrap().cols >= 80,
-        "gx-lead must not be crushed below 80 cols, got {}",
-        h.wall.terminal("gx-lead").unwrap().cols
-    );
-
-    // (b) Explicit `groupColumns 2` on a 1-terminal tile group + adding a 2nd terminal must grow
-    //     horizontally to 2 columns wide instead of crushing both terminals to half width.
-    h.run_ok("wall.config groupColumns 2");
-    let a = h.spawn();
-    let b = h.spawn();
-    let cols_a = h.wall.terminal(&a).unwrap().cols;
-    h.run_ok(&format!("wall.group {a}"));
-    let g_col2 = h.wall.groups().group_of(&a).expect("1-term tile");
-    let w1 = h
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == g_col2)
-        .expect("w1")
-        .frame_rect
-        .width();
-    h.run_ok(&format!("wall.group.add {g_col2} {b}"));
-    let w2 = h
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == g_col2)
-        .expect("w2")
-        .frame_rect
-        .width();
-    assert!(
-        w2 >= w1 * 1.8,
-        "adding 2nd terminal to 1-term groupColumns=2 tile must grow width: {w1} -> {w2}"
-    );
-    assert!(
-        h.wall.terminal(&a).unwrap().cols + 2 >= cols_a
-            && h.wall.terminal(&b).unwrap().cols + 2 >= cols_a,
-        "neither terminal may be crushed horizontally: a={} b={} orig={cols_a}",
-        h.wall.terminal(&a).unwrap().cols,
-        h.wall.terminal(&b).unwrap().cols
-    );
-}
-
-#[test]
-fn tile_width_stays_stable_across_repeated_remove_hide_unnest_add_and_child_promotion() {
-    let mut h = Harness::new();
-    h.run_ok("wall.snap off");
-
-    let width_of = |h: &mut Harness, gid: &str| {
-        h.frame()
-            .groups
-            .into_iter()
-            .find(|g| g.id == gid)
-            .expect("group frame")
-            .frame_rect
-            .width()
-    };
-
-    // (a) Remove + re-add 5 cycles on a 2-column Tile group: width must remain stable (never 2W->4W->8W).
-    let t1 = h.spawn();
-    let t2 = h.spawn();
-    let cols_orig = h.wall.terminal(&t1).unwrap().cols;
-    h.run_ok(&format!("wall.group {t1} {t2}"));
-    let g1 = h.wall.groups().group_of(&t1).expect("g1");
-    let w_initial = width_of(&mut h, &g1);
-    for cycle in 0..5 {
-        h.run_ok(&format!("wall.group.remove {t2}"));
-        h.run_ok(&format!("wall.group.add {g1} {t2}"));
-        let w_now = width_of(&mut h, &g1);
-        assert!(
-            (w_now - w_initial).abs() < 1e-6,
-            "remove+add cycle {cycle} drifted width: initial={w_initial} now={w_now}"
-        );
-        assert!(
-            h.wall.terminal(&t1).unwrap().cols.abs_diff(cols_orig) <= 2,
-            "cycle {cycle} changed t1 cols: orig={cols_orig} now={}",
-            h.wall.terminal(&t1).unwrap().cols
-        );
-    }
-
-    // (b) Hide + add: hiding t2 then adding t3 must keep 2-column width (never double to 4W).
-    let t3 = h.spawn();
-    h.run_ok(&format!("wall.hide {t2}"));
-    h.run_ok(&format!("wall.group.add {g1} {t3}"));
-    let w_hide_add = width_of(&mut h, &g1);
-    assert!(
-        (w_hide_add - w_initial).abs() < 1e-6,
-        "hide+add drifted width: initial={w_initial} now={w_hide_add}"
-    );
-    h.run_ok(&format!("wall.show {t2}"));
-    assert!(
-        (width_of(&mut h, &g1) - w_initial).abs() < 1e-6,
-        "showing t2 after hide+add must preserve width"
-    );
-
-    // (c) Unnest + nest 5 cycles on a 2-column Tile parent: width must remain stable.
-    let p1 = h.spawn();
-    let c1 = h.spawn();
-    h.run_ok(&format!("wall.group {p1}"));
-    let gp = h.wall.groups().group_of(&p1).expect("gp");
-    h.run_ok(&format!("wall.group.columns {gp} 2"));
-    h.run_ok(&format!("wall.group {c1}"));
-    let gc = h.wall.groups().group_of(&c1).expect("gc");
-    h.run_ok(&format!("wall.group.nest {gc} {gp}"));
-    let wp_initial = width_of(&mut h, &gp);
-    for cycle in 0..5 {
-        h.run_ok(&format!("wall.group.unnest {gc}"));
-        h.run_ok(&format!("wall.group.nest {gc} {gp}"));
-        let wp_now = width_of(&mut h, &gp);
-        assert!(
-            (wp_now - wp_initial).abs() < 1e-6,
-            "unnest+nest cycle {cycle} drifted parent width: initial={wp_initial} now={wp_now}"
-        );
-    }
-
-    // (d) Moving a nested child's sole member into its 3-column parent prunes the child so the
-    //     parent still has only 2 cells [q1, q2] and MUST NOT overcount to 3 columns wide.
-    let q1 = h.spawn();
-    let q2 = h.spawn();
-    h.run_ok(&format!("wall.group {q1}"));
-    let gq = h.wall.groups().group_of(&q1).expect("gq");
-    h.run_ok(&format!("wall.group.columns {gq} 3"));
-    h.run_ok(&format!("wall.group {q2}"));
-    let gq_child = h.wall.groups().group_of(&q2).expect("gq_child");
-    h.run_ok(&format!("wall.group.nest {gq_child} {gq}"));
-    let wq_two_cells = width_of(&mut h, &gq);
-    h.run_ok(&format!("wall.group.add {gq} {q2}"));
-    assert!(
-        h.wall.groups().group(&gq_child).is_none(),
-        "emptied nested child must be pruned"
-    );
-    let wq_after = width_of(&mut h, &gq);
-    assert!(
-        (wq_after - wq_two_cells).abs() < 1e-6,
-        "promoting nested child's last member must not overcount columns: before={wq_two_cells} after={wq_after}"
-    );
-
-    // (e) Close + add 3 cycles on a 2-column Tile group: width stays stable across `wall.close`.
-    let c_a = h.spawn();
-    let mut c_b = h.spawn();
-    h.run_ok(&format!("wall.group {c_a} {c_b}"));
-    let g_close = h.wall.groups().group_of(&c_a).expect("g_close");
-    let wc_initial = width_of(&mut h, &g_close);
-    for cycle in 0..3 {
-        h.run_ok(&format!("wall.close {c_b}"));
-        c_b = h.spawn();
-        h.run_ok(&format!("wall.group.add {g_close} {c_b}"));
-        let wc_now = width_of(&mut h, &g_close);
-        assert!(
-            (wc_now - wc_initial).abs() < 1e-6,
-            "close+add cycle {cycle} drifted width: initial={wc_initial} now={wc_now}"
-        );
-    }
 }
 
 #[test]
@@ -12383,7 +11197,6 @@ fn groups_tile_cycle_focus_across_groups_and_spawn_at_snaps_window_corner() {
     h.run_ok(&format!("wall.group {a} {b}"));
     let gid = h.wall.groups().group_of(&a).expect("gid");
     h.run_ok(&format!("wall.group.rename {gid} backend"));
-    h.run_ok(&format!("wall.group.columns {gid} 2"));
     h.run_ok(&format!("wall.group.gap {gid} 2"));
     assert_eq!(
         h.wall
@@ -12445,7 +11258,7 @@ fn groups_tile_cycle_focus_across_groups_and_spawn_at_snaps_window_corner() {
 }
 
 #[test]
-fn boot_restore_pruning_row1_member_of_multirow_tile_preserves_width() {
+fn boot_restore_pruning_members_of_a_column_keeps_its_width_and_row_height() {
     let storage = SharedStorage::default();
     let (gid, saved_w, saved_h, saved_size) = {
         let mut h1 = Harness::with_storage(storage.clone(), "prune-row1", WallOptions::default());
@@ -12469,9 +11282,15 @@ fn boot_restore_pruning_row1_member_of_multirow_tile_preserves_width() {
         );
         (gid, frame.width(), frame.height(), sz)
     };
+    let frame_of = |h: &mut Harness| {
+        h.frame()
+            .groups
+            .into_iter()
+            .find(|g| g.id == gid)
+            .map(|g| g.frame_rect)
+    };
 
-    // Case A: row-1 member t2 dies -> [t1, t3, t4] still needs 2 columns x 2 rows.
-    // Width MUST stay saved_w (never halve to 1 column).
+    // Case A: t2 dies -> [t1, t3, t4], three rows of the same height, as wide.
     let mut h_a = Harness::with_storage(storage.clone(), "prune-row1", WallOptions::default());
     h_a.wall.set_live_terminals(&["t1", "t3", "t4"]);
     for id in ["t1", "t3", "t4"] {
@@ -12479,32 +11298,26 @@ fn boot_restore_pruning_row1_member_of_multirow_tile_preserves_width() {
             .terminal_appeared(TerminalAppeared::adopted(id, saved_size.0, saved_size.1));
     }
     h_a.pump();
-    let frame_a = h_a
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == gid)
-        .expect("frame A")
-        .frame_rect;
+    let frame_a = frame_of(&mut h_a).expect("frame A");
     assert!(
         (frame_a.width() - saved_w).abs() < 1e-6,
-        "pruning row-1 member t2 must preserve 2-column width: saved={saved_w} got={}",
+        "pruning t2 must keep the column's width: saved={saved_w} got={}",
         frame_a.width()
     );
+    let share = frame_a.height() / saved_h;
     assert!(
-        (frame_a.height() - saved_h).abs() < 1e-6,
-        "pruning t2 leaves 3 members (2 rows): saved={saved_h} got={}",
+        (0.65..0.85).contains(&share),
+        "pruning t2 leaves 3 of 4 rows: saved={saved_h} got={}",
         frame_a.height()
     );
     assert!(
-        h_a.wall.terminal("t1").unwrap().cols.abs_diff(saved_size.0) <= 2,
-        "t1 cols must not be crushed to half-width: saved={} got={}",
-        saved_size.0,
-        h_a.wall.terminal("t1").unwrap().cols
+        h_a.wall.terminal("t1").unwrap().rows.abs_diff(saved_size.1) <= 1,
+        "t1 rows must not be crushed: saved={} got={}",
+        saved_size.1,
+        h_a.wall.terminal("t1").unwrap().rows
     );
 
-    // Case B: t2 and t4 die -> [t1, t3] forms 2 columns x 1 row.
-    // Width MUST stay saved_w while height shrinks to 1 row.
+    // Case B: t2 and t4 die -> [t1, t3], two rows.
     let mut h_b = Harness::with_storage(storage.clone(), "prune-row1", WallOptions::default());
     h_b.wall.set_live_terminals(&["t1", "t3"]);
     for id in ["t1", "t3"] {
@@ -12512,52 +11325,28 @@ fn boot_restore_pruning_row1_member_of_multirow_tile_preserves_width() {
             .terminal_appeared(TerminalAppeared::adopted(id, saved_size.0, saved_size.1));
     }
     h_b.pump();
-    let frame_b = h_b
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == gid)
-        .expect("frame B")
-        .frame_rect;
-    assert!(
-        (frame_b.width() - saved_w).abs() < 1e-6,
-        "pruning t2+t4 leaves 2 columns: saved={saved_w} got={}",
-        frame_b.width()
-    );
-    assert!(
-        frame_b.height() < saved_h * 0.75,
-        "pruning t2+t4 leaves 1 row: saved={saved_h} got={}",
-        frame_b.height()
-    );
+    let frame_b = frame_of(&mut h_b).expect("frame B");
+    assert!((frame_b.width() - saved_w).abs() < 1e-6);
+    let share = frame_b.height() / saved_h;
+    assert!((0.4..0.6).contains(&share), "two of four rows: {share}");
 
-    // Case C: t2, t3, t4 die -> sole survivor [t1] shrinks cleanly to 1 column x 1 row.
+    // Case C: t2, t3, t4 die -> t1 alone: the column dissolves into a lone terminal.
     let mut h_c = Harness::with_storage(storage, "prune-row1", WallOptions::default());
     h_c.wall.set_live_terminals(&["t1"]);
     h_c.wall
         .terminal_appeared(TerminalAppeared::adopted("t1", saved_size.0, saved_size.1));
     h_c.pump();
-    let frame_c = h_c
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == gid)
-        .expect("frame C")
-        .frame_rect;
-    assert!(
-        frame_c.width() < saved_w * 0.75,
-        "sole survivor [t1] must shrink to 1 column: saved={saved_w} got={}",
-        frame_c.width()
+    assert_eq!(
+        frame_of(&mut h_c),
+        None,
+        "a column left with one member dissolves"
     );
-    assert!(
-        frame_c.height() < saved_h * 0.75,
-        "sole survivor [t1] must shrink to 1 row: saved={saved_h} got={}",
-        frame_c.height()
-    );
+    assert_eq!(h_c.wall.groups().group_of("t1"), None);
 }
 
 #[test]
 fn boot_restore_adopts_fullscreen_before_group_relayout_without_canvas_resize() {
-    // Case A: 1-member Tile group saved in group fullscreen -> adopting t1 at its saved
+    // Case A: 1-member column saved maximized -> adopting t1 at its saved
     // fullscreen grid must adopt fullscreen BEFORE Groups::relayout runs, emitting zero
     // spurious canvas-size ResizeTerminal effects.
     let storage_a = SharedStorage::default();
@@ -12570,7 +11359,7 @@ fn boot_restore_adopts_fullscreen_before_group_relayout_without_canvas_resize() 
         );
         h1.run_ok(&format!("wall.group {t1}"));
         let gid = h1.wall.groups().group_of(&t1).expect("gid");
-        h1.run_ok(&format!("wall.fullscreen on {gid}"));
+        h1.run_ok(&format!("wall.maximize on {gid}"));
         assert!(h1.wall.fullscreen().active());
         let fs = (
             h1.wall.terminal(&t1).unwrap().cols,
@@ -12599,10 +11388,13 @@ fn boot_restore_adopts_fullscreen_before_group_relayout_without_canvas_resize() 
         "boot adopt of 1-member fullscreen group must not emit canvas resize before fs.adopt (canvas={canvas_a:?}, fs={fs_a:?}): {canvas_resizes_a:?}"
     );
     assert!(h_a.wall.fullscreen().active());
-    assert_eq!(h_a.wall.fullscreen().solo_id(), Some("t1"));
+    assert!(
+        h_a.wall.fullscreen().maximized(),
+        "a column of one maximizes as a column"
+    );
 
-    // Case B: 2-member Tile group [t1, t2] where t2 (adopted second) was saved in single-pane
-    // fullscreen (`wall.fullscreen.pane`) -> adopting t1 then t2 must adopt solo fullscreen
+    // Case B: 2-member column [t1, t2] where t2 (adopted second) was saved in
+    // fullscreen (`wall.fullscreen`) -> adopting t1 then t2 must adopt solo fullscreen
     // BEFORE Groups::relayout runs so t2 receives zero spurious canvas-size ResizeTerminal.
     let storage_b = SharedStorage::default();
     let (canvas_t1, fs_t2) = {
@@ -12618,7 +11410,7 @@ fn boot_restore_adopts_fullscreen_before_group_relayout_without_canvas_resize() 
             h1.wall.terminal(&t2).unwrap().cols,
             h1.wall.terminal(&t2).unwrap().rows,
         );
-        h1.run_ok(&format!("wall.fullscreen.pane on {t2}"));
+        h1.run_ok(&format!("wall.fullscreen on {t2}"));
         assert!(h1.wall.fullscreen().active());
         assert_eq!(h1.wall.fullscreen().solo_id(), Some(t2.as_str()));
         let f2 = (
@@ -12716,10 +11508,10 @@ fn low_zoom_group_header_right_click_beats_member_outer_edge_halo() {
         h.wall.menu().map(|m| m.target.clone()),
         Some(MenuTarget::Group { id: gid.clone() })
     );
-    h.run_ok(&format!("wall.group.layout {gid} split"));
+    h.run_ok(&format!("wall.group.layout {gid} stack"));
     assert_eq!(
         h.wall.groups().group(&gid).expect("group").layout,
-        GroupLayout::Split
+        GroupLayout::Stack
     );
     h.run_ok("wall.menu close");
 
@@ -12766,88 +11558,6 @@ fn low_zoom_group_header_right_click_beats_member_outer_edge_halo() {
         h.wall.hit(click_world),
         Some(CanvasHit::GroupHeader { group: gid.clone() }),
         "higher-Z terminal's outer resize halo must yield to a group header"
-    );
-}
-
-#[test]
-fn nested_group_header_beats_focused_outer_member_outer_edge_halo() {
-    use wall_core::menu::MenuTarget;
-    use wall_core::model::EDGE_GRAB_PX;
-    use wall_core::pointer::CanvasHit;
-
-    let mut h = Harness::new();
-    let (ids, outer_gid, inner_gid) = two_groups(&mut h, "tile", None);
-    h.run_ok(&format!("wall.group.nest {inner_gid} {outer_gid}"));
-    h.run_ok(&format!("wall.group.columns {outer_gid} 2"));
-    h.pump();
-    h.run_ok(&format!("wall.group.frame {outer_gid}"));
-    h.settle();
-
-    // Focus the outer group's direct member so it sits highest in z above the nested group.
-    let outer_member = &ids[0];
-    h.run_ok(&format!("terminal.focus {outer_member}"));
-    let factor = 0.5 / h.wall.camera().zoom();
-    h.wall.pinch(700.0, 450.0, factor);
-    h.settle();
-    let zoom = h.wall.camera().zoom();
-    assert!((zoom - 0.5).abs() < 1e-3, "expected zoom ~0.5, got {zoom}");
-
-    let frame = h.frame();
-    let inner = frame
-        .groups
-        .iter()
-        .find(|g| g.id == inner_gid)
-        .expect("nested group frame");
-    let outer_win = h
-        .wall
-        .terminal_rect(outer_member)
-        .expect("outer member rect");
-    let halo_tol = EDGE_GRAB_PX / zoom;
-
-    // Confirm the focused outer member sits directly above the nested header with its outer
-    // bottom edge-grab halo reaching into the nested header.
-    let probe_world = Point::new(
-        0.5 * (inner.header_rect.min_x.max(outer_win.min_x)
-            + inner.header_rect.max_x.min(outer_win.max_x)),
-        inner.header_rect.max_y - 1.0,
-    );
-    assert!(
-        inner.header_rect.contains(probe_world),
-        "probe {probe_world:?} must lie inside nested header {:?}",
-        inner.header_rect
-    );
-    assert!(
-        !outer_win.contains(probe_world) && outer_win.min_y - probe_world.y < halo_tol,
-        "focused outer member's outer bottom halo must reach probe {probe_world:?} (outer_win={outer_win:?}, tol={halo_tol})"
-    );
-
-    // Every sampled point across the nested header must resolve to `GroupHeader { inner_gid }`.
-    for ix in 1..=9 {
-        let tx = f64::from(ix) / 10.0;
-        let x = inner.header_rect.min_x + tx * inner.header_rect.width();
-        for iy in 1..=5 {
-            let ty = f64::from(iy) / 6.0;
-            let y = inner.header_rect.min_y + ty * inner.header_rect.height();
-            let p = Point::new(x, y);
-            assert_eq!(
-                h.wall.hit(p),
-                Some(CanvasHit::GroupHeader {
-                    group: inner_gid.clone()
-                }),
-                "nested header point {p:?} was stolen at zoom {zoom}"
-            );
-        }
-    }
-
-    // Right-clicking the nested header opens the nested group's context menu.
-    let probe_screen = h.wall.camera().to_screen(probe_world);
-    let dec = h
-        .wall
-        .context_menu(probe_screen.x, probe_screen.y, MODS_NONE);
-    assert_eq!(dec.verdict, Verdict::Ours);
-    assert_eq!(
-        h.wall.menu().map(|m| m.target.clone()),
-        Some(MenuTarget::Group { id: inner_gid })
     );
 }
 
@@ -13285,126 +11995,6 @@ fn window_rects(h: &Harness) -> Vec<(String, Rect)> {
         .filter(|t| !t.hidden)
         .filter_map(|t| h.wall.window_rect(&t.id).map(|r| (t.id.clone(), r)))
         .collect()
-}
-
-/// `wall.arrange` (2026-12-10): every group and loose terminal goes to its place, in
-/// name order, none overlapping; arranging again moves nothing; `wall.go n` counts
-/// them in reading order; and with auto on a new terminal is arranged in as it comes.
-#[test]
-fn arrange_puts_each_unit_in_its_place_and_again_moves_nothing() {
-    let mut h = Harness::new();
-    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
-    h.run_ok(&format!("wall.group {} {}", ids[0], ids[1]));
-    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
-    // Scatter: the group far down and right, the last terminal far up and left.
-    h.run_ok(&format!("wall.group.move {gid} 400 -300"));
-    let t5 = h.wall.terminal(&ids[4]).expect("t5").position;
-    h.run_ok("wall.fit");
-    h.settle();
-    let bar = h
-        .frame()
-        .title_bars
-        .iter()
-        .find(|b| b.terminal_id == ids[4])
-        .expect("t5 bar")
-        .rect;
-    h.drag_world(
-        rect_center(bar),
-        Point::new(rect_center(bar).x - 250.0, rect_center(bar).y + 180.0),
-        MODS_NONE,
-    );
-    assert_ne!(
-        h.wall.terminal(&ids[4]).expect("t5").position,
-        t5,
-        "the drag moved it"
-    );
-
-    h.run_ok("wall.arrange name");
-    h.settle();
-    assert_eq!(h.wall.config().arrange_by.as_str(), "name");
-    let arranged = window_rects(&h);
-    // The group's two members are one unit; the other three stand alone. No window of
-    // one unit comes near a window of another.
-    let unit_of = |id: &str| {
-        h.wall
-            .groups()
-            .group_of(id)
-            .unwrap_or_else(|| id.to_owned())
-    };
-    for (i, (a, ra)) in arranged.iter().enumerate() {
-        for (b, rb) in &arranged[i + 1..] {
-            if unit_of(a) != unit_of(b) {
-                assert!(!rects_overlap(*ra, *rb), "{a} {ra:?} overlaps {b} {rb:?}");
-            }
-        }
-    }
-    // Name order is reading order (rows top to bottom, left to right): the group
-    // ("t1 +1") first, then t3, t4, t5.
-    let rect_of =
-        |rects: &[(String, Rect)], id: &str| rects.iter().find(|(t, _)| t == id).expect("rect").1;
-    let reads_before = |a: Rect, b: Rect| {
-        a.max_y > b.max_y + 1e-6 || ((a.max_y - b.max_y).abs() < 1e-6 && a.min_x < b.min_x)
-    };
-    for pair in [&ids[0], &ids[2], &ids[3], &ids[4]].windows(2) {
-        assert!(
-            reads_before(rect_of(&arranged, pair[0]), rect_of(&arranged, pair[1])),
-            "{} reads before {}",
-            pair[0],
-            pair[1]
-        );
-    }
-
-    // Arranging an arranged wall moves nothing.
-    let positions = |h: &Harness| -> Vec<Point> {
-        ids.iter()
-            .map(|id| h.wall.terminal(id).expect("terminal").position)
-            .collect()
-    };
-    let once = positions(&h);
-    h.run_ok("wall.arrange");
-    assert_eq!(positions(&h), once);
-    // A move with auto off stays, and nothing re-arranges by itself.
-    h.run_ok(&format!("wall.group.move {gid} 0 -500"));
-    assert_ne!(positions(&h), once);
-    h.run_ok("wall.arrange");
-
-    // ⌘2 goes to the second unit in reading order: t3, focused.
-    let reply = h.wall.run("wall.go 2");
-    assert!(!reply.is_err(), "{}", reply.text);
-    assert_eq!(h.wall.focused_id(), Some(ids[2].as_str()));
-    let reply = h.wall.run("wall.go 1");
-    assert!(!reply.is_err(), "{}", reply.text);
-    assert_eq!(
-        h.wall
-            .groups()
-            .group_of(h.wall.focused_id().expect("focus")),
-        Some(gid.clone()),
-        "unit 1 is the group: one of its members is focused"
-    );
-    assert!(h.wall.run("wall.go 9").is_err(), "four units, no ninth");
-    assert!(h.wall.run("wall.go 0").is_err());
-
-    // Auto: a new terminal lands in its place, apart from the rest, with nothing else moving
-    // unless it has to.
-    h.run_ok("wall.arrange auto on");
-    assert!(h.wall.config().auto_arrange);
-    let t6 = h.spawn();
-    let after = window_rects(&h);
-    let r6 = after.iter().find(|(t, _)| *t == t6).expect("t6").1;
-    for (id, r) in &after {
-        if *id != t6 {
-            assert!(!rects_overlap(r6, *r), "the new terminal overlaps {id}");
-        }
-    }
-    assert!(
-        reads_before(rect_of(&after, &ids[4]), r6),
-        "t6 comes after t5 in name order"
-    );
-    // With auto on, a drag that changes nothing arranged stays; the next change puts it back.
-    h.run_ok(&format!("wall.group.move {gid} 0 -500"));
-    let moved = positions(&h);
-    h.run_ok("wall.arrange auto off");
-    assert_eq!(positions(&h), moved, "turning auto off moves nothing");
 }
 
 /// The kit's rail and side panel cover the canvas's left edge: fitting (and every

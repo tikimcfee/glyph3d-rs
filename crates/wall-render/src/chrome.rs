@@ -921,9 +921,12 @@ pub struct TeamChipDesc<'a> {
     pub stale: bool,
 }
 
-/// A chip's fill for a task state.
+/// A chip's fill for a task state, or for a column's tab (`tab`, and
+/// `tab-shown` for the tab its column shows).
 pub fn team_chip_fill(state: &str) -> [f32; 4] {
     match state {
+        "tab" => [0.20, 0.22, 0.27, 0.9],
+        "tab-shown" => [0.33, 0.43, 0.62, 0.97],
         "open" => [0.36, 0.42, 0.52, 0.95],
         "in_progress" => [0.24, 0.45, 0.80, 0.95],
         "review" => [0.52, 0.36, 0.80, 0.95],

@@ -326,11 +326,11 @@ fn undo_passes_over_a_closed_terminals_step_after_another_terminal_appeared() {
 }
 
 #[test]
-fn undo_keeps_a_split_pane_that_appeared_since_in_its_split() {
+fn undo_keeps_a_terminal_that_appeared_since_in_its_column() {
     let mut wall = wall_with(&["t1"]);
     ok(&mut wall, "wall.rename t1 build");
-    ok(&mut wall, "wall.split right t1");
-    // termd answers the split's spawn: the new pane joins t1's split.
+    ok(&mut wall, "wall.split down t1");
+    // termd answers the split's spawn: the new terminal joins t1's column.
     let request = wall
         .drain_effects()
         .into_iter()
@@ -363,7 +363,7 @@ fn passing_over_every_step_says_so_and_leaves_the_history_on_the_wall_as_it_is()
     // The reviewer's probe: move t1, split t1 (t2 appears), undo.
     let mut wall = wall_with(&["t1"]);
     ok(&mut wall, "terminal.move t1 40 0");
-    ok(&mut wall, "wall.split right t1");
+    ok(&mut wall, "wall.split down t1");
     let request = wall
         .drain_effects()
         .into_iter()
@@ -399,12 +399,11 @@ fn passing_over_every_step_says_so_and_leaves_the_history_on_the_wall_as_it_is()
 
 #[test]
 fn moving_a_terminal_between_groups_undoes_and_redoes_whole() {
-    let mut wall = wall_with(&["t1", "t2", "t3", "t4"]);
-    ok(&mut wall, "wall.group t1 t2");
+    let mut wall = wall_with(&["t1", "t2", "t3", "t4", "t5"]);
+    ok(&mut wall, "wall.group t1 t2 t5");
     ok(&mut wall, "wall.group t3 t4");
     let g1 = wall.store().group_of("t1").unwrap().to_owned();
     let g2 = wall.store().group_of("t3").unwrap().to_owned();
-    ok(&mut wall, &format!("wall.group.layout {g2} split"));
     ok(&mut wall, &format!("wall.group.move {g2} 300 0"));
     let before = wall.store().groups().clone();
 
@@ -437,7 +436,7 @@ fn moving_a_terminal_between_groups_undoes_and_redoes_whole() {
 }
 
 #[test]
-fn nesting_a_group_undoes_and_redoes_whole() {
+fn merging_a_group_into_another_undoes_and_redoes_whole() {
     let mut wall = wall_with(&["t1", "t2", "t3", "t4"]);
     ok(&mut wall, "wall.group t1 t2");
     ok(&mut wall, "wall.group t3 t4");
@@ -446,49 +445,40 @@ fn nesting_a_group_undoes_and_redoes_whole() {
     let before = wall.store().groups().clone();
     let t3_before = wall.terminal("t3").unwrap().position;
 
-    ok(&mut wall, &format!("wall.group.nest {g2} {g1}"));
-    let nested = wall.store().groups().clone();
-    assert_eq!(nested[g2].parent.as_deref(), Some(g1));
-    assert_ne!(
-        wall.terminal("t3").unwrap().position,
-        t3_before,
-        "t3 moved into g1's cell"
-    );
+    // Named as a member, a group gives its terminals: columns are one level.
+    ok(&mut wall, &format!("wall.group.add {g1} {g2}"));
+    let merged = wall.store().groups().clone();
+    assert_eq!(merged[g1].members, ["t1", "t2", "t3", "t4"]);
+    assert!(!merged.contains_key(g2), "g2, emptied, is gone");
+    assert_ne!(wall.terminal("t3").unwrap().position, t3_before);
 
     ok(&mut wall, "wall.undo");
     assert_eq!(
         wall.store().groups(),
         &before,
-        "one step takes the nest back whole"
+        "one step takes the merge back whole"
     );
     assert_eq!(wall.terminal("t3").unwrap().position, t3_before);
 
     ok(&mut wall, "wall.redo");
-    assert_eq!(wall.store().groups(), &nested);
-
-    // A group holding only groups comes back with what it holds.
-    ok(&mut wall, "wall.group.remove t1 t2");
-    assert!(wall.store().group(g1).unwrap().members.is_empty());
-    ok(&mut wall, "wall.undo");
-    ok(&mut wall, "wall.redo");
-    assert!(
-        wall.store().group(g1).is_some(),
-        "the container is restored"
-    );
-    assert_eq!(wall.store().group(g2).unwrap().parent.as_deref(), Some(g1));
+    assert_eq!(wall.store().groups(), &merged);
 }
 
 #[test]
-fn undo_past_a_tile_members_close_keeps_the_tile() {
+fn undo_past_a_column_members_close_keeps_the_column() {
     let mut wall = wall_with(&["t1", "t2", "t3"]);
     ok(&mut wall, "wall.group t1 t2 t3");
     let gid = wall.store().group_of("t1").unwrap().to_owned();
-    ok(&mut wall, &format!("wall.group.columns {gid} 1"));
+    ok(&mut wall, &format!("wall.group.layout {gid} tabs"));
     wall.terminal_ended("t3");
     ok(&mut wall, "wall.undo");
-    let g = wall.store().group(&gid).expect("the tile is still there");
+    let g = wall.store().group(&gid).expect("the column is still there");
     assert_eq!(g.members, ["t1", "t2"]);
-    assert_eq!(g.columns, 2, "the columns change was undone");
+    assert_eq!(
+        g.layout,
+        wall_core::config::GroupLayout::Stack,
+        "the tabs change was undone"
+    );
     assert_eq!(
         wall_core::split::leaves(&g.split.as_ref().unwrap().tree),
         ["t1", "t2"]
@@ -569,9 +559,12 @@ fn leaving_fullscreen_group_with_pending_fullscreen_resize_never_records_fullscr
     let gid = wall.groups().group_of("t1").expect("t1 in group");
     asked(&mut wall);
 
-    ok(&mut wall, &format!("wall.fullscreen on {gid}"));
+    ok(&mut wall, &format!("wall.maximize on {gid}"));
     let fs_asks = asked(&mut wall);
-    assert!(!fs_asks.is_empty(), "group fullscreen resizes its members");
+    assert!(
+        !fs_asks.is_empty(),
+        "a maximized column resizes its members"
+    );
     let (_, fs_cols, fs_rows) = fs_asks[0];
     assert_ne!((fs_cols, fs_rows), (80, 24));
 
@@ -778,7 +771,7 @@ fn closing_a_grouped_terminal_logs_sys_terminals_once() {
 }
 
 #[test]
-fn dragging_a_terminal_out_of_a_group_and_nested_group_undoes_in_one_step() {
+fn dragging_a_terminal_out_of_a_column_undoes_in_one_step() {
     use wall_core::geom::Point;
     use wall_core::input::{Button, Mods};
     use wall_core::pointer::{Buttons, PointerEvent};
@@ -826,12 +819,10 @@ fn dragging_a_terminal_out_of_a_group_and_nested_group_undoes_in_one_step() {
 
     let mut wall = wall_with(&["t1", "t2", "t3"]);
     ok(&mut wall, "wall.snap off");
-    ok(&mut wall, "wall.group t1 t2");
-    ok(&mut wall, "wall.group t3");
+    ok(&mut wall, "wall.group t1 t2 t3");
     let g1 = wall.groups().group_of("t1").unwrap();
-    let g2 = wall.groups().group_of("t3").unwrap();
-    ok(&mut wall, &format!("wall.group.nest {g2} {g1}"));
-    ok(&mut wall, &format!("wall.group.frame {g1}"));
+    // Close enough that t3's title bar is taller than the frame's edge band.
+    ok(&mut wall, "wall.reveal t3");
     for step in 0..64 {
         if !wall.tick(0.25, f64::from(step + 1) * 250.0) {
             break;
@@ -839,37 +830,25 @@ fn dragging_a_terminal_out_of_a_group_and_nested_group_undoes_in_one_step() {
     }
 
     let t3_before = at(&wall, "t3");
-    let outer_frame = wall
+    let frame = wall
         .frame()
         .groups
         .into_iter()
         .find(|g| g.id == g1)
         .unwrap()
         .frame_rect;
-    let outside = Point::new(
-        outer_frame.max_x + 140.0,
-        (outer_frame.min_y + outer_frame.max_y) * 0.5,
-    );
+    let outside = Point::new(frame.max_x + 140.0, (frame.min_y + frame.max_y) * 0.5);
 
     drag_bar(&mut wall, "t3", outside);
-    assert_eq!(
-        wall.groups().group_of("t3"),
-        None,
-        "t3 left its nested group"
-    );
-    assert!(wall.groups().group(&g2).is_none(), "nested group g2 pruned");
+    assert_eq!(wall.groups().group_of("t3"), None, "t3 left its column");
+    assert_eq!(wall.groups().group(&g1).unwrap().members, ["t1", "t2"]);
 
-    // One undo puts t3 back inside nested g2 inside g1 at its pre-drag spot.
+    // One undo puts t3 back in its column at its pre-drag spot.
     ok(&mut wall, "wall.undo");
     assert_eq!(
         wall.groups().group_of("t3").as_deref(),
-        Some(g2.as_str()),
-        "t3 restored to g2"
-    );
-    assert_eq!(
-        wall.groups().parent_of(&g2),
         Some(g1.as_str()),
-        "g2 restored inside g1"
+        "t3 restored to g1"
     );
     assert_eq!(
         at(&wall, "t3"),
@@ -1242,8 +1221,7 @@ fn undo_and_redo_group_add_restores_non_owner_box_without_resize() {
     wall.drain_effects();
 
     ok(&mut wall, "wall.group own");
-    let sgid = wall.groups().group_of("own").expect("split seed");
-    ok(&mut wall, &format!("wall.group.layout {sgid} split"));
+    let sgid = wall.groups().group_of("own").expect("column seed");
     wall.drain_effects();
 
     // Add non-owner Attach panel into smaller split group -> fits box via fit_ratio < 1.0.

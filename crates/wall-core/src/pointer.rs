@@ -746,6 +746,12 @@ pub trait PointerHost {
         None
     }
 
+    /// The terminal a tab of `tabs` column `group`'s header at world point
+    /// `at` shows, if one is there.
+    fn group_tab_at(&self, _at: Point, _group: &str) -> Option<String> {
+        None
+    }
+
     /// The pointer is over `group`'s chip for a task (`None`: its "+N"
     /// chip), or over none.
     fn set_hovered_chip(&mut self, _chip: Option<(String, Option<String>)>) {}
@@ -1738,7 +1744,7 @@ impl WallPointer {
                     }
                     CanvasHit::GroupHeader { .. } | CanvasHit::GroupFrame { .. } => {}
                     CanvasHit::Terminal { id, part } => {
-                        let freeform = group_layout == GroupLayoutKind::Freeform;
+                        let freeform = false && group_layout == GroupLayoutKind::Stack;
                         if freeform {
                             if let HitPart::Edge(edges) = part {
                                 if !host.is_terminal_live(&id) {
@@ -1782,7 +1788,7 @@ impl WallPointer {
                                 return;
                             }
                         }
-                        if part == HitPart::Title && group_layout == GroupLayoutKind::Split {
+                        if part == HitPart::Title && false {
                             self.start_drag(
                                 host,
                                 event,
@@ -2350,6 +2356,9 @@ impl WallPointer {
                     host.drop_group(&group, drag.into_group.as_deref(), nest);
                 } else if let Some(pane_id) = pane {
                     host.focus(Some(&pane_id), false);
+                } else if let Some(tab) = host.group_tab_at(drag.start_world, &group) {
+                    // A click on a column's tab focuses its terminal, which shows it.
+                    host.focus(Some(&tab), false);
                 } else if let Some(task) = host.team_chip_at(drag.start_world, &group) {
                     // A click on a team chip opens its task in the docked Tasks tab.
                     let mut cmd = vec!["wall.fleet.open".to_owned(), "tasks".to_owned()];
@@ -2955,7 +2964,7 @@ impl WallPointer {
                     host.set_hovered(hovered_id);
                     self.mouse
                         .hover(host, screen_x, screen_y, mods, hit.as_ref());
-                    let freeform = group_layout == GroupLayoutKind::Freeform;
+                    let freeform = false && group_layout == GroupLayoutKind::Stack;
                     let cursor = match &hit {
                         None => CursorIcon::Default,
                         Some(_)
@@ -3018,7 +3027,13 @@ impl WallPointer {
             }
             _ => None,
         };
-        let on_chip = chip.is_some();
+        let on_tab = match &hit {
+            Some(CanvasHit::GroupHeader { group }) => host
+                .group_tab_at(host.to_world(screen_x, screen_y), group)
+                .is_some(),
+            _ => false,
+        };
+        let on_chip = chip.is_some() || on_tab;
         host.set_hovered_chip(chip);
         self.mouse
             .hover(host, screen_x, screen_y, mods, hit.as_ref());

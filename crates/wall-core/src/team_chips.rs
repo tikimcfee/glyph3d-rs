@@ -258,6 +258,89 @@ pub fn layout(room: &ChipRoom, owners: &[OwnerTasks]) -> Vec<TeamChip> {
     out
 }
 
+/// One tab of a `tabs` column's header (2026-12-11): the terminal it
+/// shows, sized and drawn like a [`TeamChip`]. Clicking one focuses its
+/// terminal, which shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnTab {
+    /// The terminal it shows.
+    pub id: String,
+    pub rect: Rect,
+    /// Its terminal's name (truncated with an ellipsis), empty when too
+    /// small for text.
+    pub label: String,
+    /// Its text's height, world units (0 with no text).
+    pub text_height: f64,
+    /// The column shows this tab's terminal.
+    pub shown: bool,
+}
+
+impl ColumnTab {
+    /// Whether `at` (world) is on it.
+    pub fn contains(&self, at: Point) -> bool {
+        self.rect.contains(at)
+    }
+}
+
+/// Lay out a `tabs` column's tabs in `room`, left to right after its name:
+/// `tabs` is each member's terminal id and name, and `shown` the one it
+/// shows. Each tab is as wide as its name (up to [`CHIP_MAX_PX`]); when
+/// they do not all fit they share the room evenly, names cut short, and
+/// below a readable size they are bare pills. Every member keeps a tab.
+pub fn tab_layout(
+    room: &ChipRoom,
+    tabs: &[(String, String)],
+    shown: Option<&str>,
+) -> Vec<ColumnTab> {
+    let z = room.zoom.max(1e-9);
+    let px = |v: f64| v / z;
+    if !header_draws_chips(&room.header, z) || tabs.is_empty() {
+        return Vec::new();
+    }
+    let h = room.header.height() * CHIP_HEIGHT;
+    let text_h = h * CHIP_TEXT;
+    let char_w = room.char_unit * text_h;
+    let (min_y, max_y) = (
+        room.header.centre().y - h * 0.5,
+        room.header.centre().y + h * 0.5,
+    );
+    let left = room.name_right + px(AFTER_NAME_PX);
+    let right = room.header.max_x - px(CHIP_PAD_PX);
+    let gap = px(CHIP_GAP_PX);
+    let n = tabs.len() as f64;
+    let avail = (right - left - gap * (n - 1.0)).max(0.0);
+    let natural = |name: &str| {
+        (name.chars().count() as f64 * char_w + 2.0 * px(CHIP_PAD_PX)).min(px(CHIP_MAX_PX))
+    };
+    let total: f64 = tabs.iter().map(|(_, name)| natural(name)).sum();
+    let even = avail / n;
+    // Too narrow for a pill each: no tabs (the shown terminal is still drawn).
+    if even < h {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(tabs.len());
+    let mut x = left;
+    for (id, name) in tabs {
+        let w = if total <= avail { natural(name) } else { even };
+        let max_chars = ((w - 2.0 * px(CHIP_PAD_PX)) / char_w).floor().max(0.0) as usize;
+        let with_text = text_h * z >= CHIP_MIN_TEXT_PX
+            && max_chars >= LABEL_MIN_CHARS.min(name.chars().count()).max(1);
+        out.push(ColumnTab {
+            id: id.clone(),
+            rect: Rect::new(x, min_y, x + w, max_y),
+            label: if with_text {
+                truncate(name, max_chars.min(name.chars().count()).max(1))
+            } else {
+                String::new()
+            },
+            text_height: if with_text { text_h } else { 0.0 },
+            shown: shown == Some(id.as_str()),
+        });
+        x += w + gap;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +521,37 @@ mod tests {
         assert_eq!(qualify("ui", ""), "ui");
         assert!(header_draws_chips(&room(20.0).header, 20.0));
         assert!(!header_draws_chips(&room(20.0).header, 3.0));
+    }
+
+    #[test]
+    fn a_tabs_header_gives_every_member_a_tab_after_the_name_the_shown_one_marked() {
+        let tabs = vec![
+            ("t1".to_string(), "lead".to_string()),
+            ("t2".to_string(), "worker".to_string()),
+            ("t3".to_string(), "critic".to_string()),
+        ];
+        let laid = tab_layout(&room(40.0), &tabs, Some("t2"));
+        assert_eq!(laid.len(), 3);
+        let ids: Vec<&str> = laid.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["t1", "t2", "t3"]);
+        assert!(laid[0].rect.min_x > 20.0, "after the name");
+        assert!(laid.windows(2).all(|w| w[0].rect.max_x < w[1].rect.min_x));
+        assert_eq!(laid.iter().filter(|t| t.shown).count(), 1);
+        assert!(laid[1].shown);
+        assert_eq!(laid[1].label, "worker");
+        assert!(laid[1].contains(laid[1].rect.centre()));
+    }
+
+    #[test]
+    fn tabs_too_many_for_the_header_share_it_evenly_and_too_small_draw_none() {
+        let tabs: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("t{i}"), format!("a-rather-long-agent-name-{i}")))
+            .collect();
+        let laid = tab_layout(&room(40.0), &tabs, Some("t0"));
+        assert_eq!(laid.len(), 12, "every member keeps a tab");
+        assert!(laid.last().unwrap().rect.max_x <= 400.0);
+        let w0 = laid[0].rect.width();
+        assert!(laid.iter().all(|t| (t.rect.width() - w0).abs() < 1e-9));
+        assert!(tab_layout(&room(0.5), &tabs, Some("t0")).is_empty());
     }
 }

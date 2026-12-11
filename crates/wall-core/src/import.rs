@@ -639,23 +639,22 @@ fn import_groups(
             .trim()
             .to_string();
 
-        let mut layout = match g_obj.get("layout").and_then(Value::as_str) {
-            Some(raw) => match GroupLayout::parse(raw) {
-                Some(l) => l,
-                None => {
-                    unmapped.push(UnmappedItem {
-                        key: format!("groups.{gid}.layout"),
-                        reason: format!("unknown layout '{raw}'; fell back to 'tile'"),
-                    });
-                    GroupLayout::Tile
-                }
-            },
-            None => GroupLayout::Tile,
-        };
-
-        let columns = match g_obj.get("columns").and_then(Value::as_f64) {
-            Some(n) if n.is_finite() && n >= 0.0 => n.round() as usize,
-            _ => members.len().isqrt().max(1),
+        // The browser wall's `tile`, `split` and `freeform` groups come in
+        // as stacks of the same members (a split's in its panes' order), as
+        // a native store written before columns loads.
+        let raw_layout = g_obj
+            .get("layout")
+            .and_then(Value::as_str)
+            .unwrap_or("tile");
+        let layout = match raw_layout {
+            "tile" | "split" | "freeform" => GroupLayout::Stack,
+            raw => GroupLayout::parse(raw).unwrap_or_else(|| {
+                unmapped.push(UnmappedItem {
+                    key: format!("groups.{gid}.layout"),
+                    reason: format!("unknown layout '{raw}'; fell back to 'stack'"),
+                });
+                GroupLayout::Stack
+            }),
         };
 
         let gap = g_obj
@@ -678,30 +677,25 @@ fn import_groups(
             },
         };
 
-        let mut split = None;
-        if layout == GroupLayout::Split {
+        if raw_layout == "split" {
             match g_obj.get("split") {
                 Some(s_val) if !s_val.is_null() => match parse_wall_split(s_val, &members) {
                     Ok(ws) => {
-                        split = Some(ws);
+                        let order = crate::split::leaves(&ws.tree);
+                        members.sort_by_key(|m| {
+                            order.iter().position(|o| o == m).unwrap_or(usize::MAX)
+                        });
                         split_count += 1;
                     }
-                    Err(reason) => {
-                        unmapped.push(UnmappedItem {
-                            key: format!("groups.{gid}.split"),
-                            reason: format!("{reason}; downgraded group layout to 'tile'"),
-                        });
-                        layout = GroupLayout::Tile;
-                    }
-                },
-                _ => {
-                    unmapped.push(UnmappedItem {
+                    Err(reason) => unmapped.push(UnmappedItem {
                         key: format!("groups.{gid}.split"),
-                        reason: "split group had no split state; downgraded layout to 'tile'"
-                            .to_string(),
-                    });
-                    layout = GroupLayout::Tile;
-                }
+                        reason: format!("{reason}; stacked in member order"),
+                    }),
+                },
+                _ => unmapped.push(UnmappedItem {
+                    key: format!("groups.{gid}.split"),
+                    reason: "split group had no split state; stacked in member order".to_string(),
+                }),
             }
         }
 
@@ -712,15 +706,12 @@ fn import_groups(
                 team: None,
                 name,
                 layout,
-                columns: if columns == 0 {
-                    (members.len() as f64).sqrt().ceil() as usize
-                } else {
-                    columns
-                },
+                columns: 1,
                 gap,
                 origin,
                 members,
-                split,
+                split: None,
+                active: None,
             },
         );
         group_count += 1;
@@ -1318,8 +1309,9 @@ mod tests {
         assert_eq!(store.attached("gx-planner"), Some("planner@workstation"));
         assert!(store.hidden("t3"));
         let g1 = store.group("g-1").expect("g-1 imported");
-        assert_eq!(g1.layout, GroupLayout::Split);
-        assert!(g1.split.is_some());
+        // A browser split comes in as a stack, its rect made again on layout.
+        assert_eq!(g1.layout, GroupLayout::Stack);
+        assert!(g1.split.is_none());
         assert_eq!(store.sidebar().side, PanelSide::Left);
         assert!(store.sidebar().open);
         assert_eq!(
@@ -1419,7 +1411,7 @@ mod tests {
         )
         .expect("import succeeds with downgraded split");
         let g = store.group("g-1").expect("group kept");
-        assert_eq!(g.layout, GroupLayout::Tile);
+        assert_eq!(g.layout, GroupLayout::Stack);
         assert!(g.split.is_none());
         assert!(report.unmapped.iter().any(|u| u.key == "groups.g-1.split"));
     }

@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(state.query, "snap crossing");
         assert_eq!(out, vec!["wall.config snap false"]);
 
-        // Clear and search "groupLayout", then press Enter to step from default `tile` to `freeform`.
+        // Clear and search "groupLayout", then press Enter to step from default `stack` to `tabs`.
         state.query.clear();
         let (out_enum, _) = run_frame(
             &ctx,
@@ -622,7 +622,7 @@ mod tests {
             &mut state,
             &input,
         );
-        assert_eq!(out_enum, vec!["wall.config groupLayout freeform"]);
+        assert_eq!(out_enum, vec!["wall.config groupLayout tabs"]);
 
         // ArrowDown navigation across matching knobs ("major" matches gridMajorEvery, gridMinPx, gridMajorColor).
         state.query.clear();

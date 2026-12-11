@@ -54,13 +54,15 @@ const WORLD_CELL_HEIGHT: f32 = 2.4;
 /// Named deterministic wall golden scenes accepted by `--wall-golden <SCENE>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallGoldenScene {
-    /// 3-pane split group with named panes and SGR/syntax content.
+    /// A 3-terminal stacked column with named terminals and SGR/syntax
+    /// content (the scene's name is from before columns, 2026-12-11).
     Split,
-    /// 4-pane 2×2 tile group with tile fill, group header, and title bars.
+    /// A 4-terminal tabs column: one terminal shown, a tab per member in its
+    /// header (named `tile` from before columns, 2026-12-11).
     Tile,
     /// Single terminal elevated into fullscreen over a canvas backdrop.
     Fullscreen,
-    /// Nested-free mixed canvas: one tile group, one split group, and one standalone terminal.
+    /// Mixed canvas: two stacked columns and one standalone terminal.
     Mixed,
     /// Medium/overview-zoom mixed canvas where map-label pills activate alongside group headers.
     Labels,
@@ -335,7 +337,6 @@ fn build_scene(
         WallGoldenScene::Split => {
             run_ok(&mut wall, "wall.group t1 t2 t3");
             run_ok(&mut wall, "wall.group.rename g-1 workspace");
-            run_ok(&mut wall, "wall.group.layout g-1 split");
             settle_resizes(&mut wall, &mut fixtures);
             run_ok(&mut wall, "wall.focus t2");
             run_ok(&mut wall, "wall.fit");
@@ -343,7 +344,8 @@ fn build_scene(
         WallGoldenScene::Tile => {
             run_ok(&mut wall, "wall.group t1 t2 t3 t4");
             run_ok(&mut wall, "wall.group.rename g-1 build-grid");
-            run_ok(&mut wall, "wall.group.columns g-1 2");
+            // A tabs column (2026-12-11): t2 shown, a tab for each member.
+            run_ok(&mut wall, "wall.group.layout g-1 tabs");
             settle_resizes(&mut wall, &mut fixtures);
             run_ok(&mut wall, "wall.focus t2");
             run_ok(&mut wall, "wall.fit");
@@ -359,14 +361,12 @@ fn build_scene(
             settle_resizes(&mut wall, &mut fixtures);
         }
         WallGoldenScene::Mixed => {
-            // Top-left: 2-pane horizontal tile group.
+            // Top-left: a 2-terminal column.
             run_ok(&mut wall, "wall.group t1 t2");
             run_ok(&mut wall, "wall.group.rename g-1 logs");
-            run_ok(&mut wall, "wall.group.columns g-1 2");
-            // Bottom-left: 2-pane split group directly below g-1.
+            // Bottom-left: a second column directly below g-1.
             run_ok(&mut wall, "wall.group t3 t4");
             run_ok(&mut wall, "wall.group.rename g-2 code");
-            run_ok(&mut wall, "wall.group.layout g-2 split");
             settle_resizes(&mut wall, &mut fixtures);
 
             let g1_bounds = group_union_rect(&wall, "g-1");
@@ -393,10 +393,8 @@ fn build_scene(
             // Two one-column groups side by side, a loose terminal below between them.
             run_ok(&mut wall, "wall.group t1 t2 t3");
             run_ok(&mut wall, "wall.group.rename g-1 left");
-            run_ok(&mut wall, "wall.group.columns g-1 1");
             run_ok(&mut wall, "wall.group t4 t5");
             run_ok(&mut wall, "wall.group.rename g-2 right");
-            run_ok(&mut wall, "wall.group.columns g-2 1");
             settle_resizes(&mut wall, &mut fixtures);
             if let (Some(b1), Some(b2)) = (
                 group_union_rect(&wall, "g-1"),
@@ -512,16 +510,14 @@ fn build_scene(
         WallGoldenScene::Labels => {
             // Exact zoomed-out mixed composition that previously caused map-label
             // pills (`files`, `diff`, `rust`) to overlap the `logs` / `code` group
-            // headers: 1-column tile group `logs` on the left, 2-pane split group
+            // headers: column `logs` on the left, column
             // `code` on the right, standalone `prompt` below `code`, zoomed to
             // medium overview so every terminal activates its map label.
             run_ok(&mut wall, "wall.group t1 t2");
             run_ok(&mut wall, "wall.group.rename g-1 logs");
-            run_ok(&mut wall, "wall.group.columns g-1 1");
 
             run_ok(&mut wall, "wall.group t3 t4");
             run_ok(&mut wall, "wall.group.rename g-2 code");
-            run_ok(&mut wall, "wall.group.layout g-2 split");
             settle_resizes(&mut wall, &mut fixtures);
 
             if let (Some(b1), Some(b2)) = (
@@ -781,9 +777,17 @@ mod tests {
         ] {
             let (mut wall, fixtures) = build_scene(scene, geom, widths, (1280, 720));
             let frame = wall.frame();
+            // The tabs column draws its shown tab alone, a tab each in its header.
+            let drawn = if scene == WallGoldenScene::Tile {
+                let tabs: usize = frame.groups.iter().map(|g| g.tabs.len()).sum();
+                assert_eq!(tabs, fixtures.len(), "scene tile shows a tab per terminal");
+                1
+            } else {
+                fixtures.len()
+            };
             assert_eq!(
                 frame.terminals.len(),
-                fixtures.len(),
+                drawn,
                 "scene {} dropped terminals",
                 scene.as_str()
             );

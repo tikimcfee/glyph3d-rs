@@ -873,7 +873,7 @@ mod tests {
                 id: "g1".to_string(),
                 name: "Backend".to_string(),
                 named: true,
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 members: vec!["t1".to_string()],
             }],

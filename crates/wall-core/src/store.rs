@@ -235,8 +235,15 @@ pub struct WallSplit {
     pub tree: SplitNode,
 }
 
-/// A terminal group as persisted in [`WallStore`].
+/// A terminal group as persisted in [`WallStore`]: a column, one level deep
+/// (the strips batch, 2026-12-11).
+///
+/// Loading migrates a store written before: a `tile`, `split` or
+/// `freeform` group reads as a `stack` of the same members (a split's in its
+/// panes' reading order), packed again from where they stand; a nested group
+/// reads as a column of its own. Every group and terminal id is kept.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredGroup")]
 pub struct WallGroup {
     pub name: String,
     pub layout: GroupLayout,
@@ -245,17 +252,96 @@ pub struct WallGroup {
     #[serde(default, with = "serde_opt_point")]
     pub origin: Option<Point>,
     pub members: Vec<String>,
+    /// The column's rect and the stack's pane tree, made again on every
+    /// layout from `members` ([`crate::groups`]).
     #[serde(default)]
     pub split: Option<WallSplit>,
-    /// The group this one is nested in, taking one of its cells
-    /// (`wall.group.nest`, 2026-12-03). A store written before reads as
-    /// unnested.
+    /// Always `None` since columns are one level deep (2026-12-11); kept so
+    /// an older wall reading this store sees its groups unnested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     /// The agent (`name@host`) whose team this group is, when agent teams
     /// formed it (`wall.agents.teams`, 2026-12-04).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
+    /// The tab a `tabs` column shows ([`WallGroup::shown_tab`]); `None`
+    /// shows its first shown member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+}
+
+impl WallGroup {
+    /// The member a `tabs` column draws: [`Self::active`] when it is a
+    /// member and `shown(it)`, else the first member `shown` lets through.
+    /// `None` for a stack, or when no member is shown. The one definition
+    /// of the shown tab: the store's [`WallStore::tab_hidden`] and
+    /// [`crate::groups::Groups`] both ask it.
+    pub fn shown_tab(&self, shown: impl Fn(&str) -> bool) -> Option<&str> {
+        if self.layout != GroupLayout::Tabs {
+            return None;
+        }
+        self.active
+            .as_deref()
+            .filter(|a| self.members.iter().any(|m| m == a) && shown(a))
+            .or_else(|| self.members.iter().map(String::as_str).find(|m| shown(m)))
+    }
+}
+
+/// A [`WallGroup`] as read from disk, any layout a store has ever written.
+#[derive(Deserialize)]
+struct StoredGroup {
+    name: String,
+    #[serde(default)]
+    layout: String,
+    #[serde(default)]
+    columns: usize,
+    gap: f64,
+    #[serde(default, with = "serde_opt_point")]
+    origin: Option<Point>,
+    members: Vec<String>,
+    #[serde(default)]
+    split: Option<WallSplit>,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    team: Option<String>,
+    #[serde(default)]
+    active: Option<String>,
+}
+
+impl From<StoredGroup> for WallGroup {
+    fn from(raw: StoredGroup) -> WallGroup {
+        let (layout, split, members) = match GroupLayout::parse(&raw.layout) {
+            Some(layout) => (layout, raw.split, raw.members),
+            // A layout from before columns: the members stack in the order
+            // they read (a split's panes as its tree has them), packed again
+            // from where they stand, so no one is resized by the load.
+            None => {
+                let mut members = raw.members;
+                if raw.layout == "split" {
+                    if let Some(split) = raw.split.as_ref() {
+                        let order = crate::split::leaves(&split.tree);
+                        members.sort_by_key(|m| {
+                            order.iter().position(|o| o == m).unwrap_or(usize::MAX)
+                        });
+                    }
+                }
+                (GroupLayout::Stack, None, members)
+            }
+        };
+        WallGroup {
+            name: raw.name,
+            layout,
+            columns: 1,
+            gap: raw.gap,
+            origin: raw.origin,
+            members,
+            split,
+            parent: None,
+            team: raw.team,
+            active: raw.active,
+        }
+    }
 }
 
 /// Edge docking or floating mode shared by the wall's panels (unified with [`crate::dock::DockSide`]).
@@ -1953,9 +2039,10 @@ mod tests {
         WallGroup {
             parent: None,
             team: None,
+            active: None,
             name: String::new(),
-            layout: GroupLayout::Tile,
-            columns: 2,
+            layout: GroupLayout::Stack,
+            columns: 1,
             gap: 2.0,
             origin: Some(Point::new(0.0, 0.0)),
             members: members.iter().map(|s| (*s).to_string()).collect(),
@@ -2035,6 +2122,7 @@ mod tests {
         s.set_group(
             &gid1,
             WallGroup {
+                active: None,
                 name: "build".to_string(),
                 ..make_group(&["term-1", "term-2"])
             },
@@ -2043,7 +2131,7 @@ mod tests {
         s.set_group(
             &gid2,
             WallGroup {
-                layout: GroupLayout::Freeform,
+                layout: GroupLayout::Stack,
                 origin: None,
                 ..make_group(&["term-3"])
             },
@@ -2063,6 +2151,7 @@ mod tests {
         expected_groups.insert(
             "g-1".to_string(),
             WallGroup {
+                active: None,
                 name: "build".to_string(),
                 ..make_group(&["term-1", "term-2"])
             },
@@ -2070,7 +2159,7 @@ mod tests {
         expected_groups.insert(
             "g-2".to_string(),
             WallGroup {
-                layout: GroupLayout::Freeform,
+                layout: GroupLayout::Stack,
                 origin: None,
                 ..make_group(&["term-3"])
             },
@@ -2263,8 +2352,9 @@ mod tests {
             WallGroup {
                 parent: None,
                 team: None,
+                active: None,
                 name: "pair".to_string(),
-                layout: GroupLayout::Split,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 gap: 0.5,
                 origin: Some(Point::new(10.0, 20.0)),
@@ -2606,8 +2696,9 @@ mod tests {
         s.set_group(
             "g1",
             WallGroup {
+                active: None,
                 name: "Team".into(),
-                layout: GroupLayout::Split,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 gap: 1.0,
                 origin: Some(Point::new(0.0, 0.0)),
@@ -2673,8 +2764,9 @@ mod tests {
         s.set_group(
             "g1",
             WallGroup {
+                active: None,
                 name: "Team".into(),
-                layout: GroupLayout::Split,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 gap: 1.0,
                 origin: None,
@@ -2727,8 +2819,9 @@ mod tests {
         s.set_group(
             "g1",
             WallGroup {
+                active: None,
                 name: "Workspace".into(),
-                layout: GroupLayout::Split,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 gap: 1.0,
                 origin: Some(Point::new(0.0, 0.0)),
@@ -2751,8 +2844,9 @@ mod tests {
         s.set_group(
             "g2",
             WallGroup {
+                active: None,
                 name: "Team".into(),
-                layout: GroupLayout::Split,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 gap: 1.0,
                 origin: Some(Point::new(200.0, 0.0)),
@@ -2814,7 +2908,7 @@ mod tests {
             "g1",
             WallGroup {
                 name: "OldManual".into(),
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 1,
                 gap: 1.0,
                 origin: None,
@@ -2822,13 +2916,15 @@ mod tests {
                 split: None,
                 parent: None,
                 team: None,
+                active: None,
             },
         );
         s.set_group(
             "g2",
             WallGroup {
+                active: None,
                 name: "NewManual".into(),
-                layout: GroupLayout::Split,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 gap: 1.0,
                 origin: None,
@@ -2910,7 +3006,7 @@ mod tests {
         let mut s = WallStore::open(&dir.0, "h6");
         let make_group = |name: &str, members: Vec<&str>, parent: Option<&str>| WallGroup {
             name: name.into(),
-            layout: GroupLayout::Tile,
+            layout: GroupLayout::Stack,
             columns: 2,
             gap: 1.0,
             origin: Some(Point::new(0.0, 0.0)),
@@ -2918,6 +3014,7 @@ mod tests {
             split: None,
             parent: parent.map(str::to_owned),
             team: None,
+            active: None,
         };
         s.set_group("g-parent", make_group("Outer", vec![], None));
         s.set_group("g-child", make_group("Inner", vec!["t9"], Some("g-parent")));

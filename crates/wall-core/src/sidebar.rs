@@ -533,18 +533,13 @@ pub struct GroupRow {
     pub count_short: String,
     pub collapsed: bool,
     pub layout: GroupLayout,
-    pub columns: usize,
-    /// Text of the layout toggle button (`"tile"` when tiled, `"free"` otherwise).
+    /// Text of the layout toggle button: the column's layout (`"stack"` or `"tabs"`).
     pub layout_badge: &'static str,
     /// Clicking the group row frames the group (`["wall.group.frame", id]`).
     pub click_cmd: Vec<String>,
     /// Fold/unfold chevron (`["wall.sidebar.collapse", id]`).
     pub collapse_cmd: Vec<String>,
-    /// `"−"` button when `layout == GroupLayout::Tile` (`["wall.group.columns", id, "-1"]`).
-    pub cols_dec_cmd: Option<Vec<String>>,
-    /// `"+"` button when `layout == GroupLayout::Tile` (`["wall.group.columns", id, "+1"]`).
-    pub cols_inc_cmd: Option<Vec<String>>,
-    /// Layout toggle button (`["wall.group.layout", id, "freeform" | "tile"]`).
+    /// Layout toggle button (`["wall.group.layout", id, "tabs" | "stack"]`).
     pub toggle_layout_cmd: Vec<String>,
     /// Ungroup button (`["wall.ungroup", id]`).
     pub ungroup_cmd: Vec<String>,
@@ -846,7 +841,6 @@ fn build_terminal_part(t: &SidebarTerminal, in_group: bool) -> TerminalPart {
 }
 
 fn build_group_row(g: &SidebarGroup, collapsed: bool, hosts: Vec<HostCount>) -> GroupRow {
-    let tiled = g.layout == GroupLayout::Tile;
     let member_count = hosts.iter().map(|h| h.count).sum();
     GroupRow {
         id: g.id.clone(),
@@ -858,28 +852,17 @@ fn build_group_row(g: &SidebarGroup, collapsed: bool, hosts: Vec<HostCount>) -> 
         hosts,
         collapsed,
         layout: g.layout,
-        columns: g.columns,
-        layout_badge: if tiled { "tile" } else { "free" },
+        layout_badge: g.layout.as_str(),
         click_cmd: vec!["wall.group.frame".to_string(), g.id.clone()],
         collapse_cmd: vec!["wall.sidebar.collapse".to_string(), g.id.clone()],
-        cols_dec_cmd: tiled.then(|| {
-            vec![
-                "wall.group.columns".to_string(),
-                g.id.clone(),
-                "-1".to_string(),
-            ]
-        }),
-        cols_inc_cmd: tiled.then(|| {
-            vec![
-                "wall.group.columns".to_string(),
-                g.id.clone(),
-                "+1".to_string(),
-            ]
-        }),
         toggle_layout_cmd: vec![
             "wall.group.layout".to_string(),
             g.id.clone(),
-            if tiled { "freeform" } else { "tile" }.to_string(),
+            match g.layout {
+                GroupLayout::Stack => "tabs",
+                GroupLayout::Tabs => "stack",
+            }
+            .to_string(),
         ],
         ungroup_cmd: vec!["wall.ungroup".to_string(), g.id.clone()],
     }
@@ -1405,7 +1388,7 @@ mod tests {
         SidebarGroup {
             id: id.to_string(),
             name: name.to_string(),
-            layout: GroupLayout::Tile,
+            layout: GroupLayout::Stack,
             columns: 2,
             members: members.iter().map(|m| (*m).to_string()).collect(),
         }
@@ -1773,14 +1756,14 @@ mod tests {
                 SidebarGroup {
                     id: "g1".to_string(),
                     name: "Backend".to_string(),
-                    layout: GroupLayout::Tile,
+                    layout: GroupLayout::Stack,
                     columns: 2,
                     members: vec!["t1".to_string(), "missing".to_string(), "t2".to_string()],
                 },
                 SidebarGroup {
                     id: "g2".to_string(),
                     name: "Docs".to_string(),
-                    layout: GroupLayout::Freeform,
+                    layout: GroupLayout::Tabs,
                     columns: 1,
                     members: vec!["t3".to_string()],
                 },
@@ -1810,20 +1793,12 @@ mod tests {
         assert_eq!(g1.count_label, "2 (this host 2)");
         assert_eq!(g1.count_short, "this host 2");
         assert!(!g1.collapsed);
-        assert_eq!(g1.layout_badge, "tile");
+        assert_eq!(g1.layout_badge, "stack");
         assert_eq!(g1.click_cmd, vec!["wall.group.frame", "g1"]);
         assert_eq!(g1.collapse_cmd, vec!["wall.sidebar.collapse", "g1"]);
         assert_eq!(
-            g1.cols_dec_cmd.as_deref(),
-            Some(["wall.group.columns".to_string(), "g1".into(), "-1".into()].as_slice())
-        );
-        assert_eq!(
-            g1.cols_inc_cmd.as_deref(),
-            Some(["wall.group.columns".to_string(), "g1".into(), "+1".into()].as_slice())
-        );
-        assert_eq!(
             g1.toggle_layout_cmd,
-            vec!["wall.group.layout", "g1", "freeform"]
+            vec!["wall.group.layout", "g1", "tabs"]
         );
         assert_eq!(g1.ungroup_cmd, vec!["wall.ungroup", "g1"]);
 
@@ -1862,12 +1837,10 @@ mod tests {
             g2.count_label, "1 (this host 1)",
             "a folded group still counts"
         );
-        assert_eq!(g2.layout_badge, "free");
-        assert!(g2.cols_dec_cmd.is_none());
-        assert!(g2.cols_inc_cmd.is_none());
+        assert_eq!(g2.layout_badge, "tabs");
         assert_eq!(
             g2.toggle_layout_cmd,
-            vec!["wall.group.layout", "g2", "tile"]
+            vec!["wall.group.layout", "g2", "stack"]
         );
 
         let SidebarRow::Entry(t4) = &model.rows[5] else {

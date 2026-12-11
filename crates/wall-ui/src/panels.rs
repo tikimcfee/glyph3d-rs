@@ -161,8 +161,6 @@ pub(crate) enum ChromeIcon {
     LeaveGroup,
     ShowCircle,
     HideDash,
-    Minus,
-    Plus,
     Ungroup,
 }
 
@@ -299,22 +297,6 @@ pub(crate) fn paint_chrome_icon(
         ChromeIcon::HideDash => {
             painter.line_segment(
                 [egui::pos2(c.x - 3.8, c.y), egui::pos2(c.x + 3.8, c.y)],
-                stroke,
-            );
-        }
-        ChromeIcon::Minus => {
-            painter.line_segment(
-                [egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)],
-                stroke,
-            );
-        }
-        ChromeIcon::Plus => {
-            painter.line_segment(
-                [egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(c.x, c.y - 3.5), egui::pos2(c.x, c.y + 3.5)],
                 stroke,
             );
         }
@@ -970,7 +952,7 @@ mod tests {
                 SidebarGroup {
                     id: "g-1".to_string(),
                     name: "fleet".to_string(),
-                    layout: GroupLayout::Tile,
+                    layout: GroupLayout::Stack,
                     columns: 2,
                     members: vec![
                         "gx-wall-lead".to_string(),
@@ -981,7 +963,7 @@ mod tests {
                 SidebarGroup {
                     id: "g-2".to_string(),
                     name: "folded docs".to_string(),
-                    layout: GroupLayout::Freeform,
+                    layout: GroupLayout::Stack,
                     columns: 1,
                     members: vec!["term-5".to_string()],
                 },
@@ -1037,7 +1019,7 @@ mod tests {
                 id: "g1".to_string(),
                 name: "Core Fleet".to_string(),
                 named: true,
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 members: vec!["gx-wall-lead".to_string(), "term-2".to_string()],
             }],

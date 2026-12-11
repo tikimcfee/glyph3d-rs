@@ -799,9 +799,9 @@ fn terminal_items(
     if is_group_fs {
         items.push(action(
             "fullscreen-pane",
-            "fullscreen pane",
-            verb(["wall.fullscreen.pane", "on", id]),
-            Some(chord_label(platform, &["↵"], true)),
+            "fullscreen",
+            verb(["wall.fullscreen", "on", id]),
+            Some(chord_label(platform, &["↵"], false)),
         ));
     }
     if state.focused_id.as_deref() != Some(id) {
@@ -892,15 +892,15 @@ fn terminal_items(
 
     items.push(sep("s2"));
     items.push(action(
-        "split-right",
-        "split right",
-        verb(["wall.split", "right", id]),
+        "split-down",
+        "new terminal below",
+        verb(["wall.split", "down", id]),
         Some(chord_label(platform, &["D"], false)),
     ));
     items.push(action(
-        "split-down",
-        "split down",
-        verb(["wall.split", "down", id]),
+        "split-right",
+        "new column to the right",
+        verb(["wall.split", "right", id]),
         Some(chord_label(platform, &["D"], true)),
     ));
     if state.starts_agents {
@@ -912,15 +912,22 @@ fn terminal_items(
         ));
     }
 
-    let size_owned_elsewhere = group
-        .is_some_and(|g| matches!(g.layout, GroupLayout::Split | GroupLayout::Tile))
-        || is_solo_fs
-        || (is_group_fs && group.is_some_and(|g| g.layout != GroupLayout::Freeform));
-    if size_owned_elsewhere {
-        append_tail(&mut items, id, config);
-        return items;
+    // A column member's size is its column's; fullscreen's is fullscreen's.
+    let size_owned_elsewhere = group.is_some() || is_solo_fs || is_group_fs;
+    if !size_owned_elsewhere {
+        items.push(size_item(id, term, config));
     }
+    if let Some(agent) = agent_on(id, state) {
+        items.push(sep("s-agent"));
+        items.extend(agent_manage_items(agent));
+    }
+    append_tail(&mut items, id, config);
+    items
+}
 
+/// The size row: the configured sizes, `custom…`, and the current size when
+/// it is none of them.
+fn size_item(id: &str, term: &MenuTerminal, config: &MenuConfig) -> MenuItem {
     let parsed_sizes = parse_sizes(&config.menu_sizes)
         .expect("MenuConfig.menu_sizes must hold valid COLSxROWS entries");
     let mut size_options: Vec<ChoiceOption> = parsed_sizes
@@ -946,7 +953,7 @@ fn terminal_items(
         on: false,
         custom: true,
     });
-    items.push(MenuItem::Choice {
+    MenuItem::Choice {
         id: "size".to_owned(),
         label: "size".to_owned(),
         detail: if matches_offer {
@@ -960,14 +967,7 @@ fn terminal_items(
             cols: term.cols,
             rows: term.rows,
         }),
-    });
-
-    if let Some(agent) = agent_on(id, state) {
-        items.push(sep("s-agent"));
-        items.extend(agent_manage_items(agent));
     }
-    append_tail(&mut items, id, config);
-    items
 }
 
 fn append_tail(items: &mut Vec<MenuItem>, id: &str, config: &MenuConfig) {
@@ -1017,17 +1017,15 @@ fn group_items(gid: &str, state: &MenuState, platform: Platform) -> Vec<MenuItem
         .filter(|mid| state.terminals.iter().any(|t| t.id == **mid && !t.hidden))
         .cloned()
         .collect();
-    let is_tile = group.layout == GroupLayout::Tile;
-    let is_split = group.layout == GroupLayout::Split;
     let is_fs = state.fullscreen.as_deref() == Some(gid);
 
     let mut items = Vec::new();
     if is_fs {
         items.push(action(
             "fullscreen-off",
-            "exit fullscreen",
-            verb(["wall.fullscreen", "off"]),
-            Some(chord_label(platform, &["↵"], false)),
+            "exit maximize",
+            verb(["wall.maximize", "off"]),
+            Some(chord_label(platform, &["↵"], true)),
         ));
     } else {
         items.push(action(
@@ -1035,6 +1033,12 @@ fn group_items(gid: &str, state: &MenuState, platform: Platform) -> Vec<MenuItem
             "frame",
             verb(["wall.group.frame", gid]),
             None,
+        ));
+        items.push(action(
+            "maximize",
+            "maximize",
+            verb(["wall.maximize", "on", gid]),
+            Some(chord_label(platform, &["↵"], true)),
         ));
     }
 
@@ -1057,79 +1061,22 @@ fn group_items(gid: &str, state: &MenuState, platform: Platform) -> Vec<MenuItem
         detail: None,
         options: vec![
             ChoiceOption {
-                id: "tile".to_owned(),
-                label: "tile".to_owned(),
-                verb: Some(verb(["wall.group.layout", gid, "tile"])),
-                on: is_tile,
+                id: "stack".to_owned(),
+                label: "stack".to_owned(),
+                verb: Some(verb(["wall.group.layout", gid, "stack"])),
+                on: group.layout == GroupLayout::Stack,
                 custom: false,
             },
             ChoiceOption {
-                id: "freeform".to_owned(),
-                label: "freeform".to_owned(),
-                verb: Some(verb(["wall.group.layout", gid, "freeform"])),
-                on: group.layout == GroupLayout::Freeform,
-                custom: false,
-            },
-            ChoiceOption {
-                id: "split".to_owned(),
-                label: "split".to_owned(),
-                verb: Some(verb(["wall.group.layout", gid, "split"])),
-                on: is_split,
+                id: "tabs".to_owned(),
+                label: "tabs".to_owned(),
+                verb: Some(verb(["wall.group.layout", gid, "tabs"])),
+                on: group.layout == GroupLayout::Tabs,
                 custom: false,
             },
         ],
         edit: None,
     });
-
-    if is_split {
-        items.push(MenuItem::Choice {
-            id: "bars".to_owned(),
-            label: "title bars".to_owned(),
-            detail: None,
-            options: vec![
-                ChoiceOption {
-                    id: "on".to_owned(),
-                    label: "shown".to_owned(),
-                    verb: Some(verb(["wall.group.bars", gid, "on"])),
-                    on: group.bars,
-                    custom: false,
-                },
-                ChoiceOption {
-                    id: "off".to_owned(),
-                    label: "hidden".to_owned(),
-                    verb: Some(verb(["wall.group.bars", gid, "off"])),
-                    on: !group.bars,
-                    custom: false,
-                },
-            ],
-            edit: None,
-        });
-    }
-
-    if is_tile {
-        items.push(MenuItem::Choice {
-            id: "columns".to_owned(),
-            label: "columns".to_owned(),
-            detail: Some(group.columns.to_string()),
-            options: vec![
-                ChoiceOption {
-                    id: "fewer".to_owned(),
-                    label: "−".to_owned(),
-                    verb: Some(verb(["wall.group.columns", gid, "-1"])),
-                    on: false,
-                    custom: false,
-                },
-                ChoiceOption {
-                    id: "more".to_owned(),
-                    label: "+".to_owned(),
-                    verb: Some(verb(["wall.group.columns", gid, "+1"])),
-                    on: false,
-                    custom: false,
-                },
-            ],
-            edit: None,
-        });
-    }
 
     items.push(sep("s2"));
     if !shown.is_empty() {
@@ -1476,7 +1423,7 @@ mod tests {
                 id: "g-1".to_owned(),
                 name: "group 1".to_owned(),
                 named: false,
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 bars: false,
                 members: vec!["t3".to_owned(), "t4".to_owned()],
@@ -2023,8 +1970,8 @@ mod tests {
                 "select",
                 "group",
                 "add-to",
-                "split-right",
                 "split-down",
+                "split-right",
                 "size",
                 "redraw",
                 "option-as-alt",
@@ -2327,7 +2274,7 @@ mod tests {
         );
         assert_eq!(
             non_sep_ids(&raw),
-            vec!["frame", "rename", "layout", "columns", "select", "hide-all", "ungroup"]
+            vec!["frame", "maximize", "rename", "layout", "select", "hide-all", "ungroup"]
         );
         let items = by_id(&raw);
 
@@ -2345,27 +2292,20 @@ mod tests {
         assert_eq!(
             layout_pairs,
             vec![
-                (strs(["wall.group.layout", "g-1", "tile"]), true),
-                (strs(["wall.group.layout", "g-1", "freeform"]), false),
-                (strs(["wall.group.layout", "g-1", "split"]), false),
+                (strs(["wall.group.layout", "g-1", "stack"]), true),
+                (strs(["wall.group.layout", "g-1", "tabs"]), false),
             ]
         );
-
-        let MenuItem::Choice {
-            options: col_opts, ..
-        } = items["columns"]
+        let MenuItem::Action {
+            verb: max_verb,
+            detail: max_detail,
+            ..
+        } = items["maximize"]
         else {
-            panic!("columns must be Choice");
+            panic!("maximize must be Action");
         };
-        let col_verbs: Vec<Vec<String>> =
-            col_opts.iter().map(|o| o.verb.clone().unwrap()).collect();
-        assert_eq!(
-            col_verbs,
-            vec![
-                strs(["wall.group.columns", "g-1", "-1"]),
-                strs(["wall.group.columns", "g-1", "+1"]),
-            ]
-        );
+        assert_eq!(max_verb, &strs(["wall.maximize", "on", "g-1"]));
+        assert_eq!(max_detail.as_deref(), Some("⌘⇧↵"));
 
         let MenuItem::Action {
             verb: hide_all_verb,
@@ -2384,17 +2324,20 @@ mod tests {
         };
         assert_eq!(ungroup_verb, &strs(["wall.ungroup", "g-1"]));
 
-        let mut free_state = snap.clone();
-        free_state.groups[0].layout = GroupLayout::Freeform;
-        let free_raw = menu_items(
+        let mut tabs_state = snap.clone();
+        tabs_state.groups[0].layout = GroupLayout::Tabs;
+        let tabs_raw = menu_items(
             &MenuTarget::Group {
                 id: "g-1".to_owned(),
             },
-            &free_state,
+            &tabs_state,
             &cfg,
             Platform::Mac,
         );
-        assert!(!by_id(&free_raw).contains_key("columns"));
+        let MenuItem::Choice { options, .. } = by_id(&tabs_raw)["layout"] else {
+            panic!("layout must be Choice");
+        };
+        assert!(options.iter().any(|o| o.id == "tabs" && o.on));
 
         assert!(menu_items(
             &MenuTarget::Group {
@@ -2709,43 +2652,31 @@ mod tests {
         else {
             panic!("fullscreen-pane must be Action");
         };
-        assert_eq!(fs_pane_detail.as_deref(), Some("Super+Shift+↵"));
-        assert_eq!(fs_pane_verb, &strs(["wall.fullscreen.pane", "on", "t3"]));
+        assert_eq!(fs_pane_detail.as_deref(), Some("Super+↵"));
+        assert_eq!(fs_pane_verb, &strs(["wall.fullscreen", "on", "t3"]));
 
-        // Freeform group in fullscreen keeps its size row.
-        state.groups[0].layout = GroupLayout::Freeform;
-        let free_fs = menu_items(
-            &MenuTarget::Terminal {
-                id: "t3".to_owned(),
-                part: TerminalPart::Body,
-            },
-            &state,
-            &cfg,
-            Platform::Mac,
-        );
-        assert!(by_id(&free_fs).contains_key("size"));
-
-        // Split group header offers title bars toggle and fullscreen-off when fullscreen.
-        state.groups[0].layout = GroupLayout::Split;
-        state.groups[0].bars = true;
-        let split_grp = menu_items(
+        // A maximized column's header: exit maximize, its own chord.
+        let max_grp = menu_items(
             &MenuTarget::Group {
                 id: "g-1".to_owned(),
             },
             &state,
             &cfg,
-            Platform::Mac,
+            Platform::Other,
         );
-        let grp_items = by_id(&split_grp);
-        assert!(grp_items.contains_key("fullscreen-off"));
-        let MenuItem::Choice {
-            options: bar_opts, ..
-        } = grp_items["bars"]
+        let grp_items = by_id(&max_grp);
+        let MenuItem::Action {
+            detail: max_off_detail,
+            verb: max_off_verb,
+            ..
+        } = grp_items["fullscreen-off"]
         else {
-            panic!("bars must be Choice");
+            panic!("fullscreen-off must be Action");
         };
-        let bar_pairs: Vec<(&str, bool)> = bar_opts.iter().map(|o| (o.id.as_str(), o.on)).collect();
-        assert_eq!(bar_pairs, vec![("on", true), ("off", false)]);
+        assert_eq!(max_off_detail.as_deref(), Some("Super+Shift+↵"));
+        assert_eq!(max_off_verb, &strs(["wall.maximize", "off"]));
+        assert!(!grp_items.contains_key("maximize"));
+        assert!(!grp_items.contains_key("bars"), "no split title-bar choice");
     }
 
     #[test]

@@ -497,7 +497,7 @@ mod test_support {
                 id: "g1".to_owned(),
                 name: "workers".to_owned(),
                 named: true,
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 bars: true,
                 members: vec!["t2".to_owned()],
@@ -870,7 +870,7 @@ mod tests {
                 id: format!("g-{}", i + 1),
                 name: (*name).to_owned(),
                 named: true,
-                layout: wall_core::menu::GroupLayout::Tile,
+                layout: wall_core::menu::GroupLayout::Stack,
                 columns: 2,
                 bars: true,
                 members: vec!["t1".to_owned()],
@@ -1032,7 +1032,7 @@ mod tests {
                 id: format!("g-{i}"),
                 name: format!("team-group-name-{i:02}"),
                 named: true,
-                layout: wall_core::menu::GroupLayout::Tile,
+                layout: wall_core::menu::GroupLayout::Stack,
                 columns: 2,
                 bars: true,
                 members: vec!["t1".to_owned()],
@@ -1067,7 +1067,7 @@ mod tests {
             "24 groups must stay within MENU_MAX_WIDTH: {big_rect:?}"
         );
         let gap_above_split =
-            big_state.item_rects["split-right"].top() - big_state.item_rects["group"].bottom();
+            big_state.item_rects["split-down"].top() - big_state.item_rects["group"].bottom();
         assert!(
             gap_above_split <= CHOICE_SCROLL_MAX_H + 56.0,
             "24-group add-to row should scroll within CHOICE_SCROLL_MAX_H ({CHOICE_SCROLL_MAX_H}), got gap={gap_above_split}"
@@ -1140,7 +1140,7 @@ mod tests {
             id: "g-long".to_owned(),
             name: long_group.to_owned(),
             named: true,
-            layout: wall_core::menu::GroupLayout::Freeform,
+            layout: wall_core::menu::GroupLayout::Stack,
             columns: 2,
             bars: true,
             members: vec!["t-long".to_owned()],

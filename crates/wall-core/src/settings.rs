@@ -228,7 +228,7 @@ impl KnobDef {
 pub(crate) const RENDER_LOOP_OPTIONS: &[&str] = &["demand", "always"];
 pub(crate) const ARRANGE_BY_OPTIONS: &[&str] = &["host", "name"];
 pub(crate) const AGENT_SIDE_OPTIONS: &[&str] = &["right", "left", "top", "bottom"];
-pub(crate) const GROUP_LAYOUT_OPTIONS: &[&str] = &["tile", "freeform", "split"];
+pub(crate) const GROUP_LAYOUT_OPTIONS: &[&str] = &["stack", "tabs"];
 pub(crate) const OPTION_AS_ALT_OPTIONS: &[&str] = &["auto", "true", "false"];
 pub(crate) const COPY_ON_SELECT_OPTIONS: &[&str] = &["true", "clipboard", "false"];
 
@@ -667,27 +667,10 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         "groupLayout",
         KnobDef {
             section: "groups",
-            label: "New group layout",
-            summary: "How a new group arranges its terminals.",
+            label: "New column layout",
+            summary: "How a new group (a column) shows its terminals.",
             kind: KnobKind::Enum { options: GROUP_LAYOUT_OPTIONS },
-            description: "A new group's layout: tile packs its members in columns; freeform leaves each where it is; split cuts their union into panes, each re-wrapped to fill its own.",
-        },
-    ),
-    (
-        "groupColumns",
-        KnobDef {
-            section: "groups",
-            label: "New group columns",
-            summary: "How many columns a new tiled group has; 0 picks for you.",
-            kind: KnobKind::Number {
-                min: Some(0.0),
-                above: None,
-                max: None,
-                step: Some(1.0),
-                whole: true,
-                unit: None,
-            },
-            description: "A new tiled group's columns; 0 picks the square root of its size, rounded up.",
+            description: "A new group is a column: stack puts its terminals top to bottom; tabs shows one at a time, with a tab per terminal in its header.",
         },
     ),
     (
@@ -1038,7 +1021,24 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
             label: "Agent teams",
             summary: "Group each agent with the agents it spawned.",
             kind: KnobKind::Bool,
-            description: "Gather each agent that spawned others into a group with them, its own terminal first, a sub-team nested as one cell (as deep as Nesting depth allows). Turned on, it groups the agents already running too. A terminal or team a team placed once is never placed again, so moving one out sticks; a team whose lead ended keeps its group, its header saying so. wall.agents.teams on|off.",
+            description: "Gather each agent that spawned others into a column with them, its own terminal first; an agent that spawned agents of its own leads a column of its own. Turned on, it groups the agents already running too. A terminal or team a team placed once is never placed again, so moving one out sticks; a team whose lead ended keeps its group, its header saying so. wall.agents.teams on|off.",
+        },
+    ),
+    (
+        "teamTabsOver",
+        KnobDef {
+            section: "agent",
+            label: "Team tabs over",
+            summary: "A team column with more members than this shows them as tabs.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: None,
+                step: Some(1.0),
+                whole: true,
+                unit: None,
+            },
+            description: "A team's column stacks its members top to bottom until it holds more than this many; then it turns to tabs, one member shown at a time (once, as it crosses: a column stacked again by hand stays stacked).",
         },
     ),
     (
@@ -1882,7 +1882,7 @@ mod tests {
             .contains("gridLinePx takes a number"));
         assert!(check_config("groupLayout", "grid")
             .unwrap_err()
-            .contains("groupLayout is tile, freeform"));
+            .contains("groupLayout is stack, tabs"));
         assert_eq!(
             check_config("fontFamily", "cousine").unwrap(),
             KnobValue::Text("cousine".to_string())
@@ -2127,7 +2127,6 @@ mod tests {
                 "groups",
                 &[
                     "groupLayout",
-                    "groupColumns",
                     "groupGap",
                     "groupPad",
                     "splitGap",
@@ -2165,6 +2164,7 @@ mod tests {
                     "focusPublish",
                     "focusForBot",
                     "agentTeams",
+                    "teamTabsOver",
                     "agentDir",
                     "edgeBundling",
                     "messageHistory",
@@ -2226,11 +2226,11 @@ mod tests {
                 ("terminals", 8),
                 ("text", 9),
                 ("canvas", 12),
-                ("groups", 8),
+                ("groups", 7),
                 ("fullscreen", 3),
                 ("selection", 6),
                 ("input", 3),
-                ("agent", 12),
+                ("agent", 13),
                 ("status", 3),
             ]
         );

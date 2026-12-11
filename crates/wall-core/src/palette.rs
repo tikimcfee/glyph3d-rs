@@ -48,15 +48,8 @@ pub fn subsequence_score(query: &str, candidate: &str) -> Option<usize> {
 }
 
 /// Format a group's layout summary (`layoutText` in `wall/Palette.jsx`).
-pub fn group_layout_text(layout: GroupLayout, columns: usize) -> String {
-    if layout == GroupLayout::Tile {
-        format!(
-            "tile · {columns} col{}",
-            if columns == 1 { "" } else { "s" }
-        )
-    } else {
-        "freeform".to_string()
-    }
+pub fn group_layout_text(layout: GroupLayout) -> String {
+    layout.as_str().to_string()
 }
 
 /// Extract `<val>` when the user types `wall.token <val>` / `wall token <val>`
@@ -349,11 +342,7 @@ fn make_group_item(g: &PaletteGroup, score: usize) -> PaletteItem {
         key: format!("group:{}", g.id),
         kind: PaletteItemKind::Group { id: g.id.clone() },
         label: g.name.clone(),
-        detail: format!(
-            "{} · {}",
-            g.members.len(),
-            group_layout_text(g.layout, g.columns)
-        ),
+        detail: format!("{} · {}", g.members.len(), group_layout_text(g.layout)),
         depth: 0,
         hidden: false,
         dim: false,
@@ -565,31 +554,9 @@ fn build_actions(
                     },
                 },
             });
-            if group.layout == GroupLayout::Tile {
-                out.push(RawAction {
-                    id: "cols+".to_string(),
-                    label: format!("\"{}\": tile in {} columns", group.name, group.columns + 1),
-                    detail: group.id.clone(),
-                    effect: run_cmd(["wall.group.columns", group.id.as_str(), "+1"], false),
-                });
-                if group.columns > 1 {
-                    let dec = group.columns - 1;
-                    out.push(RawAction {
-                        id: "cols-".to_string(),
-                        label: format!(
-                            "\"{}\": tile in {dec} column{}",
-                            group.name,
-                            if dec == 1 { "" } else { "s" }
-                        ),
-                        detail: group.id.clone(),
-                        effect: run_cmd(["wall.group.columns", group.id.as_str(), "-1"], false),
-                    });
-                }
-            }
-            let next_layout = if group.layout == GroupLayout::Tile {
-                "freeform"
-            } else {
-                "tile"
+            let next_layout = match group.layout {
+                GroupLayout::Stack => "tabs",
+                GroupLayout::Tabs => "stack",
             };
             out.push(RawAction {
                 id: "layout".to_string(),
@@ -1049,7 +1016,7 @@ mod tests {
                 id: "g1".to_string(),
                 name: "Services".to_string(),
                 named: true,
-                layout: GroupLayout::Tile,
+                layout: GroupLayout::Stack,
                 columns: 2,
                 members: vec!["term-1".to_string(), "term-2".to_string()],
             }],
@@ -1096,7 +1063,7 @@ mod tests {
         // First 5 listed items: group g1 -> term-1 (depth 1) -> term-2 (depth 1, hidden) -> loose term-3 (depth 0) -> agent.
         assert_eq!(items[0].key, "group:g1");
         assert_eq!(items[0].display_label(), "▤ Services");
-        assert_eq!(items[0].detail, "2 · tile · 2 cols");
+        assert_eq!(items[0].detail, "2 · stack");
         assert_eq!(items[0].depth, 0);
 
         assert_eq!(items[1].key, "terminal:term-1");
@@ -1120,28 +1087,17 @@ mod tests {
         assert_eq!(items[4].display_label(), "◆ wall-lead@mac");
         assert_eq!(items[4].detail, "waiting · reviewing");
 
-        // Focused terminal is in tiled group g1 (2 columns), so cols+ and cols- actions exist and keep palette open!
-        let cols_inc = items
+        // Focused terminal is in column g1, a stack: an action turns it to tabs.
+        let layout = items
             .iter()
-            .find(|i| i.key == "action:cols+")
-            .expect("cols+ action");
+            .find(|i| i.key == "action:layout")
+            .expect("layout action");
+        assert_eq!(layout.label, "\"Services\": tabs");
         assert_eq!(
-            choose_item(cols_inc),
+            choose_item(layout),
             PaletteEffect::Run {
-                cmd: vec!["wall.group.columns".into(), "g1".into(), "+1".into()],
-                close: false,
-            }
-        );
-        let cols_dec = items
-            .iter()
-            .find(|i| i.key == "action:cols-")
-            .expect("cols- action");
-        assert_eq!(cols_dec.label, "\"Services\": tile in 1 column");
-        assert_eq!(
-            choose_item(cols_dec),
-            PaletteEffect::Run {
-                cmd: vec!["wall.group.columns".into(), "g1".into(), "-1".into()],
-                close: false,
+                cmd: vec!["wall.group.layout".into(), "g1".into(), "tabs".into()],
+                close: true,
             }
         );
     }

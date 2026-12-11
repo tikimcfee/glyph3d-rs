@@ -361,7 +361,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = ContextMenuState::default();
 
-        // Navigate to row 1 ("rename…") and press Enter to open inline field.
+        // Navigate to row 2 ("rename…", after "frame" and "maximize") and
+        // press Enter to open inline field.
         let (_, out0, _) = run_frame(
             &ctx,
             &mut state,
@@ -370,6 +371,7 @@ mod tests {
                 (800.0, 600.0),
                 0.0,
                 vec![
+                    key_down(egui::Key::ArrowDown),
                     key_down(egui::Key::ArrowDown),
                     key_down(egui::Key::ArrowDown),
                     key_down(egui::Key::Enter),

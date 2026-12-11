@@ -909,16 +909,38 @@ impl WallModel {
         &self.z_order
     }
 
-    /// Whether terminal `id` is mounted on the wall and not hidden.
+    /// Whether terminal `id` is mounted on the wall, not hidden, and not a
+    /// tab its `tabs` column isn't showing: whether it is drawn.
     pub fn is_shown(&self, id: &str) -> bool {
+        self.is_unhidden(id) && !self.tab_hidden(id)
+    }
+
+    /// Whether terminal `id` is mounted on the wall and not hidden, a tab
+    /// its column isn't showing included (what a column's layout asks).
+    pub fn is_unhidden(&self, id: &str) -> bool {
         self.terminals.contains_key(id) && !self.store.hidden(id)
+    }
+
+    /// Whether `id` is a member of a `tabs` column that shows another
+    /// ([`crate::store::WallGroup::shown_tab`]): not drawn, taking no room.
+    pub fn tab_hidden(&self, id: &str) -> bool {
+        let Some(group) = self
+            .store
+            .group_of(id)
+            .and_then(|gid| self.store.group(gid))
+        else {
+            return false;
+        };
+        group
+            .shown_tab(|m| self.is_unhidden(m))
+            .is_some_and(|tab| tab != id)
     }
 
     /// Shown terminals in arrival order.
     pub fn shown_order(&self) -> Vec<String> {
         self.order
             .iter()
-            .filter(|id| !self.store.hidden(id))
+            .filter(|id| self.is_shown(id))
             .cloned()
             .collect()
     }

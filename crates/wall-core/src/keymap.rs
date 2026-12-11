@@ -132,11 +132,15 @@ impl FullscreenTextStep {
 pub enum ChordAction {
     /// Focus the next (`+1`) or previous (`-1`) pane in reading order.
     CycleFocus(CycleDir),
-    /// Toggle fullscreen on the focused group/terminal (or exit active fullscreen);
-    /// when neither fullscreen nor focused, fit every terminal in view.
+    /// Toggle fullscreen on the focused terminal (or leave it: back to the
+    /// column it was maximized from, else the canvas); when neither
+    /// fullscreen nor focused, fit every terminal in view.
     ToggleFullscreenOrFit,
-    /// Toggle single-pane fullscreen when fullscreen is active or a terminal is focused.
-    TogglePaneFullscreen,
+    /// Toggle maximize on the focused terminal's column (`wall.maximize`).
+    ToggleMaximize,
+    /// Turn the focused terminal's column to tabs or back to a stack
+    /// (`wall.column.tabs`).
+    ToggleTabs,
     /// Adjust text size of the fullscreen terminal or group.
     FullscreenText(FullscreenTextStep),
     /// Spawn a new terminal.
@@ -224,7 +228,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "↵",
-        does: "fullscreen the focused group (or terminal); again: back to the canvas",
+        does:
+            "fullscreen the focused terminal; again: back (to its maximized column, or the canvas)",
         action: Some(ChordAction::ToggleFullscreenOrFit),
     },
     WallChord {
@@ -233,8 +238,17 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "↵",
-        does: "fullscreen the focused pane alone (again: back to its group, or the canvas)",
-        action: Some(ChordAction::TogglePaneFullscreen),
+        does: "maximize the focused terminal's column; again: back to the canvas",
+        action: Some(ChordAction::ToggleMaximize),
+    },
+    WallChord {
+        section: SectionId::Fullscreen,
+        code: "KeyF",
+        shift: Some(false),
+        mode: None,
+        key: "F",
+        does: "maximize the focused terminal's column; again: back to the canvas",
+        action: Some(ChordAction::ToggleMaximize),
     },
     WallChord {
         section: SectionId::Fullscreen,
@@ -332,8 +346,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "D",
-        does: "split the focused terminal: a new one to its right",
-        action: Some(ChordAction::Split(SplitDir::Right)),
+        does: "a new terminal below the focused one, in its column",
+        action: Some(ChordAction::Split(SplitDir::Down)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -341,8 +355,17 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "D",
-        does: "split the focused terminal: a new one below it",
-        action: Some(ChordAction::Split(SplitDir::Down)),
+        does: "a new terminal as a column of its own, right of the focused one's",
+        action: Some(ChordAction::Split(SplitDir::Right)),
+    },
+    WallChord {
+        section: SectionId::Splits,
+        code: "KeyE",
+        shift: Some(false),
+        mode: None,
+        key: "E",
+        does: "the focused terminal's column: tabs (one shown at a time) or a stack",
+        action: Some(ChordAction::ToggleTabs),
     },
     WallChord {
         section: SectionId::Splits,
@@ -1311,13 +1334,14 @@ pub fn resolve_chord_action(
                 Some(WallCommand::FitAll)
             }
         }
-        ChordAction::TogglePaneFullscreen => {
+        ChordAction::ToggleMaximize => {
             if ctx.fullscreen || ctx.focused_id.is_some() {
-                Some(verb(["wall.fullscreen.pane", "toggle"]))
+                Some(verb(["wall.maximize", "toggle"]))
             } else {
                 None
             }
         }
+        ChordAction::ToggleTabs => ctx.focused_id.map(|_| verb(["wall.column.tabs", "toggle"])),
         ChordAction::FullscreenText(step) => Some(verb(["wall.fullscreen.text", step.as_str()])),
         ChordAction::Spawn => Some(WallCommand::Spawn),
         ChordAction::ToggleAgentView => ctx.focused_id.map(|id| verb(["wall.agent", id, "toggle"])),
@@ -1708,7 +1732,7 @@ mod tests {
         assert!(at("Enter", KeyMode::Canvas, false)
             .unwrap()
             .does
-            .contains("fullscreen the focused group"));
+            .contains("fullscreen the focused terminal"));
         assert_eq!(
             at("Enter", KeyMode::Fullscreen, false),
             at("Enter", KeyMode::Canvas, false)
@@ -1716,7 +1740,23 @@ mod tests {
         assert!(at("Enter", KeyMode::Canvas, true)
             .unwrap()
             .does
-            .contains("focused pane alone"));
+            .contains("maximize the focused terminal's column"));
+        assert_eq!(
+            at("KeyF", KeyMode::Canvas, false).unwrap().action,
+            Some(ChordAction::ToggleMaximize)
+        );
+        assert_eq!(
+            at("KeyE", KeyMode::Canvas, false).unwrap().action,
+            Some(ChordAction::ToggleTabs)
+        );
+        assert_eq!(
+            at("KeyD", KeyMode::Canvas, false).unwrap().action,
+            Some(ChordAction::Split(SplitDir::Down))
+        );
+        assert_eq!(
+            at("KeyD", KeyMode::Canvas, true).unwrap().action,
+            Some(ChordAction::Split(SplitDir::Right))
+        );
         assert_eq!(
             at("Enter", KeyMode::Fullscreen, true),
             at("Enter", KeyMode::Canvas, true)
@@ -1824,7 +1864,7 @@ mod tests {
                 WallCommand::Spawn,
                 verb(["wall.help", "toggle"]),
                 WallCommand::FitAll,
-                verb(["wall.fullscreen.pane", "toggle"]),
+                verb(["wall.maximize", "toggle"]),
                 verb(["wall.fullscreen.text", "smaller"]),
                 verb(["wall.fullscreen", "toggle"]),
             ]

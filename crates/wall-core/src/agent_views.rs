@@ -2798,7 +2798,7 @@ impl AgentViews {
     /// Reconcile canvas layout when terminal `id`'s Agent View opened, closed, moved
     /// side, or changed configured dimensions (`TerminalWall.footprintChanged`).
     ///
-    /// - Re-layouts `id`'s group when `id` belongs to a tiled or split group.
+    /// - Re-layouts `id`'s column when `id` belongs to one.
     /// - Restores any canvas terminals/groups previously shoved aside by `id` that
     ///   have not been moved since and whose original spots are now clear.
     /// - Shoves aside any loose terminals or other groups covered by the newly
@@ -2810,7 +2810,7 @@ impl AgentViews {
         let laid = own
             .as_deref()
             .and_then(|gid| canvas.group_stand(gid))
-            .is_some_and(|g| matches!(g.layout, GroupLayout::Tile | GroupLayout::Split));
+            .is_some();
         let on_canvas = canvas.terminal(id).is_some_and(|t| t.on_canvas);
 
         let before = if laid && on_canvas {
@@ -2977,12 +2977,8 @@ impl AgentViews {
 
     fn stand_of<C: FootprintCanvas>(canvas: &C, id: &str) -> Option<Point> {
         if let Some(gid) = canvas.group_of(id) {
-            if let Some(stand) = canvas.group_stand(&gid) {
-                if stand.layout != GroupLayout::Freeform {
-                    if let Some(origin) = stand.origin {
-                        return Some(origin);
-                    }
-                }
+            if let Some(origin) = canvas.group_stand(&gid).and_then(|stand| stand.origin) {
+                return Some(origin);
             }
         }
         canvas.terminal(id).map(|t| t.position)
@@ -3469,8 +3465,7 @@ mod tests {
     use crate::agent_view::AGENT_SIDES;
     use crate::config::WallConfig;
     use crate::groups::{
-        CreateGroupOptions, GroupConfig, GroupLayout, Groups, SplitInsertDir, TerminalGeometry,
-        WallHost,
+        CreateGroupOptions, GroupConfig, GroupLayout, Groups, TerminalGeometry, WallHost,
     };
     use crate::input::{KeyEvent, Mods};
     use crate::keymap::{chord_for, ChordAction, KeyMode};
@@ -3910,13 +3905,8 @@ mod tests {
             self.groups.create(&mut bridge, ids, opts).unwrap()
         }
 
-        fn insert_pane(
-            &mut self,
-            views: &AgentViews,
-            at: &str,
-            id: &str,
-            dir: SplitInsertDir,
-        ) -> String {
+        /// Stack `ids` in a column of their own.
+        fn stack(&mut self, views: &AgentViews, ids: &[&str]) -> String {
             let mut bridge = GroupsBridge {
                 terminals: &mut self.terminals,
                 order: &self.order,
@@ -3924,7 +3914,9 @@ mod tests {
                 group_config: self.group_config,
                 views,
             };
-            self.groups.insert_pane(&mut bridge, at, id, dir).unwrap()
+            self.groups
+                .create(&mut bridge, ids, CreateGroupOptions::default())
+                .unwrap()
         }
 
         fn resize_split(&mut self, views: &AgentViews, gid: &str, rect: Rect) {
@@ -3974,8 +3966,7 @@ mod tests {
             &views,
             &["a", "b", "c", "d"],
             CreateGroupOptions {
-                layout: Some(GroupLayout::Tile),
-                columns: Some(2),
+                layout: Some(GroupLayout::Stack),
                 gap: Some(4.0),
                 ..CreateGroupOptions::default()
             },
@@ -4045,7 +4036,7 @@ mod tests {
             &views,
             &["c", "d"],
             CreateGroupOptions {
-                layout: Some(GroupLayout::Freeform),
+                layout: Some(GroupLayout::Stack),
                 ..CreateGroupOptions::default()
             },
         );
@@ -4127,8 +4118,7 @@ mod tests {
             &views,
             &["a", "b"],
             CreateGroupOptions {
-                layout: Some(GroupLayout::Tile),
-                columns: Some(2),
+                layout: Some(GroupLayout::Stack),
                 gap: Some(4.0),
                 ..CreateGroupOptions::default()
             },
@@ -4170,7 +4160,7 @@ mod tests {
     /// made them uneven closes, even after a frame resize dropped the fit's
     /// memo of the even ratios.
     #[test]
-    fn a_tiles_cells_go_even_again_when_the_agent_view_closes_after_a_resize() {
+    fn a_columns_cells_go_even_again_when_the_agent_view_closes_after_a_resize() {
         let (sx, sy) = (0.6, 1.2);
         let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 22, 6), ("b", 22, 6)], sx, sy);
         canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
@@ -4179,8 +4169,7 @@ mod tests {
             &views,
             &["a", "b"],
             CreateGroupOptions {
-                layout: Some(GroupLayout::Tile),
-                columns: Some(2),
+                layout: Some(GroupLayout::Stack),
                 gap: Some(4.0),
                 ..CreateGroupOptions::default()
             },
@@ -4198,7 +4187,7 @@ mod tests {
                 .unwrap()
         };
         views
-            .set_side_on_canvas(&mut canvas, None, "a", "right")
+            .set_side_on_canvas(&mut canvas, None, "a", "bottom")
             .unwrap();
         let fitted = match &canvas
             .groups
@@ -4212,20 +4201,20 @@ mod tests {
             SplitNode::Branch { ratio, .. } => *ratio,
             SplitNode::Leaf { .. } => panic!("two cells"),
         };
-        assert!(fitted > 0.5, "the view's cell was fitted wider: {fitted}");
+        assert!(fitted > 0.5, "the view's cell was fitted taller: {fitted}");
         let r = rect(&canvas);
         canvas.resize_split(
             &views,
             &gid,
             Rect {
-                max_x: r.max_x + 4.0,
+                min_y: r.min_y - 4.0,
                 ..r
             },
         );
         views
             .set_open_on_canvas(&mut canvas, None, "a", "close", None)
             .unwrap();
-        let (a, b) = (canvas.terminals["a"].cols, canvas.terminals["b"].cols);
+        let (a, b) = (canvas.terminals["a"].rows, canvas.terminals["b"].rows);
         assert!(a.abs_diff(b) <= 1, "even again: {a} and {b}");
     }
 
@@ -4241,8 +4230,7 @@ mod tests {
             &views,
             &["a", "b"],
             CreateGroupOptions {
-                layout: Some(GroupLayout::Tile),
-                columns: Some(2),
+                layout: Some(GroupLayout::Stack),
                 gap: Some(4.0),
                 ..CreateGroupOptions::default()
             },
@@ -4292,8 +4280,7 @@ mod tests {
             &views,
             &["a", "b"],
             CreateGroupOptions {
-                layout: Some(GroupLayout::Tile),
-                columns: Some(2),
+                layout: Some(GroupLayout::Stack),
                 gap: Some(4.0),
                 ..CreateGroupOptions::default()
             },
@@ -4322,8 +4309,7 @@ mod tests {
             &views,
             &["a", "b"],
             CreateGroupOptions {
-                layout: Some(GroupLayout::Tile),
-                columns: Some(2),
+                layout: Some(GroupLayout::Stack),
                 gap: Some(4.0),
                 ..CreateGroupOptions::default()
             },
@@ -4765,15 +4751,14 @@ mod tests {
     }
 
     #[test]
-    fn agent_view_on_split_pane_takes_share_of_pane_and_closing_gives_it_back() {
+    fn agent_view_on_a_column_member_takes_share_of_its_cell_and_closing_gives_it_back() {
         let (sx, sy) = (0.6, 1.2);
         let mut canvas =
             HeadlessCanvas::new_split_cells(&[("a", 80, 24), ("b", 80, 24), ("c", 80, 24)], sx, sy);
         canvas.av_config.dims = AgentViewDims::new(12.0, 8.0, 0.5);
         let mut views = AgentViews::new();
 
-        let gid = canvas.insert_pane(&views, "a", "b", SplitInsertDir::Right);
-        canvas.insert_pane(&views, "a", "c", SplitInsertDir::Down);
+        let gid = canvas.stack(&views, &["a", "b", "c"]);
 
         let room = canvas.group_config.split_bar_rows * sy;
         let before = (canvas.terminals["a"].cols, canvas.terminals["a"].rows);
@@ -4813,13 +4798,13 @@ mod tests {
     }
 
     #[test]
-    fn small_split_pane_grows_split_and_adjusts_ratio_for_agent_view_and_restores_on_close() {
+    fn small_column_member_grows_the_column_for_agent_view_and_restores_on_close() {
         let (sx, sy) = (0.6, 1.2);
         let mut canvas = HeadlessCanvas::new_split_cells(&[("a", 44, 24), ("b", 44, 24)], sx, sy);
         canvas.av_config.dims = AgentViewDims::new(30.0, 8.0, 0.5);
         let mut views = AgentViews::new();
 
-        let gid = canvas.insert_pane(&views, "a", "b", SplitInsertDir::Right);
+        let gid = canvas.stack(&views, &["a", "b"]);
         let w0 = canvas.groups.get(&gid).unwrap().split.as_ref().unwrap().w;
 
         views
