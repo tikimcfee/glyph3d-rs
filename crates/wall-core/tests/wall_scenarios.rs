@@ -13106,3 +13106,56 @@ fn a_waiting_agent_on_a_hidden_tab_wears_attention_and_the_column_keeps_its_row(
     h.settle();
     assert_eq!(row_of(&h, &gid), home);
 }
+
+/// A maximized column of two loses one: the column dissolves, maximize
+/// ends, and the one left gets its canvas size back (rvf-4).
+#[test]
+fn a_maximized_column_of_two_losing_one_gives_the_other_its_size_back() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.settle();
+    let canvas = |h: &Harness| {
+        let t = h.wall.terminal(&t1).unwrap();
+        (t.cols, t.rows)
+    };
+    let before = canvas(&h);
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.run_ok("wall.maximize toggle");
+    h.settle();
+    assert_ne!(canvas(&h), before, "maximized");
+    h.run_ok(&format!("wall.close {t2}"));
+    h.wall.terminal_ended(&t2);
+    h.pump();
+    h.settle();
+    assert!(
+        !h.wall.fullscreen().active(),
+        "maximize ended with its column"
+    );
+    assert_eq!(h.wall.groups().group_of(&t1), None);
+    assert_eq!(canvas(&h), before, "t1's canvas size is back");
+}
+
+/// Undo takes away the column a maximize is on: maximize ends rather than
+/// staying on nothing (rvf-5).
+#[test]
+fn undoing_the_maximized_columns_grouping_ends_maximize() {
+    let mut h = strips_on();
+    h.wall.set_history(Box::<StackUndo>::default());
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.run_ok("wall.maximize toggle");
+    h.settle();
+    assert!(h.wall.fullscreen().active());
+    h.run_ok("wall.undo");
+    h.settle();
+    assert!(h.wall.groups().ids().is_empty(), "the grouping undone");
+    assert!(
+        !h.wall.fullscreen().active(),
+        "maximize is not left on nothing"
+    );
+    assert_eq!(h.wall.snapshot().fullscreen, None);
+}

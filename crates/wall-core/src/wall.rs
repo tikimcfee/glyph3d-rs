@@ -9678,6 +9678,15 @@ impl WallCore {
         groups.retain(|_, g| !g.members.is_empty());
         self.groups = Groups::from_map(groups);
         self.sync_groups_to_store();
+        // A maximize on a column the step takes away ends, giving its members
+        // their canvas back, before the step's places and sizes go on.
+        if self
+            .fullscreen
+            .group_id()
+            .is_some_and(|gid| self.groups.group(gid).is_none())
+        {
+            self.with_fullscreen(|fs, host| fs.exit(host));
+        }
         // Clips name graph nodes, not terminals: they go back whole, less the
         // strands of pairs whose last edge was removed on purpose since and
         // has not come back.

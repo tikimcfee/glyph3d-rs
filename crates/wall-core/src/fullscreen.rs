@@ -986,12 +986,9 @@ impl WallFullscreen {
             .map(|gid| shown_of(host, gid))
             .unwrap_or_default();
         if shown.is_empty() {
-            let cam = self.state.take().expect("checked Some above").camera;
-            host.set_saved_fullscreen(None);
-            host.quench_wheel();
-            host.apply_canvas(&[]);
-            host.ease_camera(cam);
-            host.emit();
+            // The column went with it (a column left with one member
+            // dissolves): leave, giving whoever is left their canvas back.
+            self.exit(host);
             return;
         }
         if let Some(ref state) = self.state {
