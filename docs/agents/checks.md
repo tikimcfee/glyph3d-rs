@@ -731,8 +731,9 @@ and the union is not:
   `--wall-golden` from fixed `native/fixtures/wall-replay/*.vt` through the
   real `wall.*` verbs, adopted on metal-apple and vulkan-nvidia (since
   2026-12-11 `wall-split` draws a stacked column and `wall-tile` a tabs
-  column, `wall-mixed` and `wall-labels` columns: their baselines wait on a
-  deliberate re-baseline); `wall-edges`,
+  column, `wall-mixed`, `wall-labels`, `wall-edges` and `wall-chips` columns;
+  those six were re-adopted on vulkan-nvidia on 2026-12-11 after a look at each,
+  and wait on metal-apple); `wall-edges`,
   the graph's bundled edges and a message caught in flight, and `wall-clips`,
   a ribbon between two clips with its tie marks and a ghosted pinned clip,
   since 2026-12-04; `wall-chips`, an agent team's header with its members'

@@ -564,6 +564,17 @@ fn build_scene(
         wall.set_now_ms(t0 + 10_000.0 + wall_core::graph::TRAVEL_MS * 0.5);
     }
     if scene == WallGoldenScene::Chips {
+        // A team's column is a stack as tall as the view once fitted, so the header sits
+        // at the frame's top edge: lower the view 40 px (the zoom kept, so every chip
+        // stays readable) and the hovered chip's title shows above the header.
+        let seen = wall.camera().visible_rect();
+        let lift = 40.0 / wall.camera().zoom();
+        let (cx, cy) = (
+            (seen.min_x + seen.max_x) * 0.5,
+            (seen.min_y + seen.max_y) * 0.5 + lift,
+        );
+        run_ok(&mut wall, &format!("wall.pan {cx:.3} {cy:.3}"));
+        settle_camera(&mut wall);
         // The pointer over the review chip: its full title shows above it.
         let frame = wall.frame();
         let chip = frame
