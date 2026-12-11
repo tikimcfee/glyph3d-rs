@@ -15692,3 +15692,55 @@ fn strips_a_member_taken_out_lands_right_of_its_column_and_joins_back() {
     assert_eq!(h.wall.groups().group_of(t4), None);
     assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t4, t5])]);
 }
+
+/// `⌘D` from a lone terminal maximized makes a column of the two, laid out on the canvas
+/// first (its split tree built), then maximized: only a split into the column already
+/// maximized joins it in place.
+#[test]
+fn a_split_from_a_lone_maximized_terminal_lays_its_new_column_out() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    h.settle();
+    h.run_ok(&format!("wall.maximize on {t1}"));
+    h.settle();
+    h.key_press("d", "KeyD", MODS_META);
+    h.settle();
+    let gid = h.wall.groups().group_of(&t1).expect("a column of the two");
+    assert_eq!(h.wall.fullscreen().group_id(), Some(gid.as_str()));
+    assert!(
+        h.wall.groups().group(&gid).unwrap().split.is_some(),
+        "the new column is laid out"
+    );
+    assert_eq!(elevated(&mut h).len(), 2);
+}
+
+/// A split in another column while one is maximized carries the maximize there and
+/// leaves the first by its exit: a member that joined it while maximized is laid out in
+/// it again (the column's width, under the others), not left at its own size.
+#[test]
+fn a_split_in_another_column_while_maximized_relays_the_column_left() {
+    let mut h = strips_on();
+    let (a1, a2, b1, b2, n) = (h.spawn(), h.spawn(), h.spawn(), h.spawn(), h.spawn());
+    h.run_ok(&format!("terminal.resize {n} 50 12"));
+    h.run_ok(&format!("wall.group {a1} {a2}"));
+    h.run_ok(&format!("wall.group {b1} {b2}"));
+    h.settle();
+    let ga = h.wall.groups().group_of(&a1).unwrap();
+    let gb = h.wall.groups().group_of(&b1).unwrap();
+    h.run_ok(&format!("wall.maximize on {ga}"));
+    h.settle();
+    h.run_ok(&format!("wall.group.add {ga} {n}"));
+    h.settle();
+
+    h.run_ok(&format!("wall.split down {b1}"));
+    h.settle();
+    assert_eq!(h.wall.fullscreen().group_id(), Some(gb.as_str()));
+    let (ta, tn) = (h.wall.terminal(&a1).unwrap(), h.wall.terminal(&n).unwrap());
+    assert_eq!(tn.cols, ta.cols, "the joined member at the column's width");
+    assert!(
+        (tn.position.x - ta.position.x).abs() < 1e-6,
+        "and in the column: {} vs {}",
+        tn.position.x,
+        ta.position.x
+    );
+}

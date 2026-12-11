@@ -4804,7 +4804,12 @@ impl WallCore {
             // column takes the new member in (`WallFullscreen::enter_column`), and what
             // it showed stays put, a hold on another device's terminal held throughout
             // rather than given back and asked again.
-            let stays = was == Some(true) && dir == SplitInsertDir::Down;
+            // Only into the column maximized: a lone terminal maximized makes a new column
+            // (laid out on the canvas first), and another column's split carries the mode
+            // away (the column left behind relaid by the exit).
+            let stays = dir == SplitInsertDir::Down
+                && self.fullscreen.group_id().is_some()
+                && self.fullscreen.group_id() == self.groups.group_of(&at).as_deref();
             if was.is_some() && !stays {
                 self.with_fullscreen(|fs, host| fs.exit(host));
             }
