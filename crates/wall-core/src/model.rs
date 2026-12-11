@@ -959,8 +959,8 @@ impl WallModel {
         self.terminals.contains_key(id) && !self.store.hidden(id)
     }
 
-    /// Whether `id` is a member of a `tabs` column that shows another
-    /// ([`crate::store::WallGroup::shown_tab`]): not drawn, taking no room.
+    /// Whether `id` is a pane of a tabbed column that shows another
+    /// ([`crate::store::WallGroup::desk_shown`]): not drawn, taking no room.
     pub fn tab_hidden(&self, id: &str) -> bool {
         let Some(group) = self
             .store
@@ -969,9 +969,11 @@ impl WallModel {
         else {
             return false;
         };
-        group
-            .shown_tab(|m| self.is_unhidden(m))
-            .is_some_and(|tab| tab != id)
+        self.is_unhidden(id)
+            && !group
+                .desk_shown(|m| self.is_unhidden(m))
+                .iter()
+                .any(|m| m == id)
     }
 
     /// Shown terminals in arrival order.

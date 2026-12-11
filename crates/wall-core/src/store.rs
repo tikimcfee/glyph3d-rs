@@ -277,6 +277,40 @@ pub struct WallGroup {
 }
 
 impl WallGroup {
+    /// The panes the desktop shows, column by column, top to bottom, of those `shown` lets
+    /// through (on the wall, not hidden): every pane of a stacked column; of a tabbed one,
+    /// its active pane, else its first shown. A legacy `tabs` group shows its one tab
+    /// ([`Self::shown_tab`]).
+    pub fn desk_shown(&self, shown: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.layout == GroupLayout::Tabs {
+            return self
+                .shown_tab(&shown)
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
+        }
+        let mut out = Vec::new();
+        for col in &self.desk.columns {
+            match col.display {
+                crate::desktop::Display::Normal => out.extend(
+                    col.panes
+                        .iter()
+                        .filter(|p| shown(&p.id))
+                        .map(|p| p.id.clone()),
+                ),
+                crate::desktop::Display::Tabbed => {
+                    let tab = col
+                        .panes
+                        .get(col.active)
+                        .filter(|p| shown(&p.id))
+                        .or_else(|| col.panes.iter().find(|p| shown(&p.id)));
+                    out.extend(tab.map(|p| p.id.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Bring the desktop in step with [`Self::members`] as the group API set it: a pane no
     /// longer a member leaves its column, a member in none gets a column of its own at the
     /// end (half width); panes and columns take the members' order (a column by its first
@@ -428,7 +462,8 @@ impl From<StoredGroup> for WallGroup {
         }
         let mut group = WallGroup {
             name: raw.name,
-            layout,
+            // Migrated, a tabs column's members are columns of their own, all shown.
+            layout: if migrated { GroupLayout::Stack } else { layout },
             columns: 1,
             gap: raw.gap,
             origin: raw.origin,

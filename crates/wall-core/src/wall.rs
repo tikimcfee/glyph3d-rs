@@ -1123,14 +1123,46 @@ struct WallCore {
     carried_fullscreen_user_resize: HashSet<String>,
     /// Saved camera pose while overview mode (`wall.overview`, `⌘O`) is active.
     overview_saved_camera: Option<CameraPose>,
+    /// The view the desktops were last laid out for ([`desk_view_of`]), and when a changed
+    /// one settles ([`WallCore::settle_desktops`]).
+    desk_view_laid: Option<(f64, f64)>,
+    desk_pending: Option<((f64, f64), f64)>,
     /// Pending click on a unit while overview mode is active: `(unit_id, is_group,
     /// clicked_terminal_id, press_screen_point)`.
     pending_overview_pick: Option<(String, bool, Option<String>, Point)>,
 }
 
+/// The view a desktop lays out for, in world units: the canvas viewport beside the docked
+/// panels and the kit's covers, at the reading zoom (desktops, 2026-12-11). Entering a
+/// desktop frames exactly this at that zoom, so no pane resizes on the way in. `(0, 0)`
+/// before the window has a size.
+pub(crate) fn desk_view_of(model: &WallModel, ui_covers: UiCovers) -> (f64, f64) {
+    let (vw, vh) = model.camera().view();
+    let line = model.geometry().stride.y;
+    if vw <= 0.0 || vh <= 0.0 || line <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let docked = dock_layout(&dock_state_from_store(model.store())).edges;
+    let covers = ui_covers.sanitized();
+    let edges = UiCovers {
+        left: docked.left.max(covers.left),
+        right: docked.right.max(covers.right),
+        top: covers.top,
+        bottom: covers.bottom,
+    }
+    .clamp_to(vw, vh);
+    let zoom = FRAME_MAX_LINE_PX / line;
+    (
+        (vw - edges.left - edges.right).max(0.0) / zoom,
+        (vh - edges.top - edges.bottom).max(0.0) / zoom,
+    )
+}
+
 // ── Zero-cost borrow bridges implementing host traits ────────────────────────
 
 struct GroupsBridge<'a> {
+    /// The view a desktop lays out for ([`desk_view_of`]), taken when the bridge is made.
+    desk_view: (f64, f64),
     model: &'a mut WallModel,
     fullscreen: &'a WallFullscreen,
     names: &'a mut WallNames,
@@ -1181,6 +1213,10 @@ impl GroupsBridge<'_> {
 }
 
 impl WallHost for GroupsBridge<'_> {
+    fn desk_view(&self) -> (f64, f64) {
+        self.desk_view
+    }
+
     fn group_config(&self) -> GroupConfig {
         GroupConfig::from(self.model.config())
     }
@@ -1617,6 +1653,7 @@ impl FullscreenHost for ReadFullscreenView<'_> {
 
 /// Read-only `WallHost` view used for pure group queries (`frame_rect`, `header_rect`, `hit`).
 struct ReadGroupsView<'a> {
+    desk_view: (f64, f64),
     model: &'a WallModel,
     fullscreen: &'a WallFullscreen,
     names: &'a WallNames,
@@ -1665,6 +1702,10 @@ impl ReadGroupsView<'_> {
 }
 
 impl WallHost for ReadGroupsView<'_> {
+    fn desk_view(&self) -> (f64, f64) {
+        self.desk_view
+    }
+
     fn group_config(&self) -> GroupConfig {
         GroupConfig::from(self.model.config())
     }
@@ -1760,6 +1801,7 @@ impl WallHost for ReadGroupsView<'_> {
 /// Split-borrow adapter wiring [`crate::agent_views::AgentViews::footprint_changed`]
 /// against `WallCore` (`TerminalWall.footprintChanged` / `_giveRoomBack`).
 struct AgentFootprintBridge<'a> {
+    desk_view: (f64, f64),
     model: &'a mut WallModel,
     groups: &'a mut Groups,
     fullscreen: &'a WallFullscreen,
@@ -1790,6 +1832,7 @@ impl crate::agent_views::AgentViewsHost for AgentFootprintBridge<'_> {
     fn terminal(&self, id: &str) -> Option<crate::agent_views::AgentTerminalSnapshot> {
         let entry = self.model.terminal(id)?;
         let rgv = ReadGroupsView {
+            desk_view: self.desk_view,
             model: self.model,
             fullscreen: self.fullscreen,
             names: self.names,
@@ -1851,6 +1894,7 @@ impl crate::agent_views::FootprintCanvas for AgentFootprintBridge<'_> {
 
     fn relayout_group(&mut self, _views: &crate::agent_views::AgentViews, gid: &str) {
         let mut gb = GroupsBridge {
+            desk_view: self.desk_view,
             model: self.model,
             fullscreen: self.fullscreen,
             names: self.names,
@@ -1869,6 +1913,7 @@ impl crate::agent_views::FootprintCanvas for AgentFootprintBridge<'_> {
         bare: Option<&str>,
     ) -> Option<Rect> {
         let rgv = ReadGroupsView {
+            desk_view: self.desk_view,
             model: self.model,
             fullscreen: self.fullscreen,
             names: self.names,
@@ -1878,6 +1923,7 @@ impl crate::agent_views::FootprintCanvas for AgentFootprintBridge<'_> {
 
     fn move_group(&mut self, gid: &str, dx: f64, dy: f64) {
         let mut gb = GroupsBridge {
+            desk_view: self.desk_view,
             model: self.model,
             fullscreen: self.fullscreen,
             names: self.names,
@@ -2023,6 +2069,8 @@ impl WallCore {
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
             overview_saved_camera: None,
+            desk_view_laid: None,
+            desk_pending: None,
             pending_overview_pick: None,
         }
     }
@@ -2039,6 +2087,7 @@ impl WallCore {
 
     fn read_groups_view(&self) -> ReadGroupsView<'_> {
         ReadGroupsView {
+            desk_view: desk_view_of(&self.model, self.ui_covers),
             model: &self.model,
             fullscreen: &self.fullscreen,
             names: &self.names,
@@ -2102,6 +2151,7 @@ impl WallCore {
         f: impl FnOnce(&mut Groups, &mut GroupsBridge<'_>) -> R,
     ) -> R {
         let mut bridge = GroupsBridge {
+            desk_view: desk_view_of(&self.model, self.ui_covers),
             model: &mut self.model,
             fullscreen: &self.fullscreen,
             names: &mut self.names,
@@ -2207,6 +2257,7 @@ impl WallCore {
             let mut next_refit = false;
             for gid in next_gids {
                 let mut bridge = GroupsBridge {
+                    desk_view: desk_view_of(&self.model, self.ui_covers),
                     model: &mut self.model,
                     fullscreen: &self.fullscreen,
                     names: &mut self.names,
@@ -3257,6 +3308,38 @@ impl WallCore {
     /// The zoom arranging measures title bars and headers at, whatever the camera's: the
     /// one that frames a terminal for reading (a row [`FRAME_MAX_LINE_PX`] tall), so an
     /// arrangement does not hang on how far out the camera was when it was made.
+    /// Per-frame: when the desktops' view changed (the window, the docked panels, the
+    /// kit's covers, the font), every desktop is laid out for the new one once it has
+    /// settled ([`crate::fullscreen::REFIT_SETTLE_MS`] after the last change, as a
+    /// fullscreen refit does), so a window dragged to a new size resizes each pane once.
+    /// The first view is laid at once. Whether a relayout is still waiting.
+    fn settle_desktops(&mut self, now_ms: f64) -> bool {
+        let view = desk_view_of(&self.model, self.ui_covers);
+        if view.0 <= 0.0 || view.1 <= 0.0 || self.desk_view_laid == Some(view) {
+            self.desk_pending = None;
+            return false;
+        }
+        if self.desk_view_laid.is_some() {
+            // Each further change starts the wait again.
+            let at = match self.desk_pending {
+                Some((pending, at)) if pending == view => at,
+                _ => {
+                    let at = now_ms + crate::fullscreen::REFIT_SETTLE_MS;
+                    self.desk_pending = Some((view, at));
+                    at
+                }
+            };
+            if now_ms < at {
+                return true;
+            }
+        }
+        self.desk_view_laid = Some(view);
+        self.desk_pending = None;
+        let _ = self.with_groups(|g, host| g.relayout_all(host));
+        self.model.notify_changed();
+        false
+    }
+
     fn arrange_zoom(&self) -> f64 {
         let line = self.model.geometry().stride.y;
         if line > 0.0 {
@@ -7265,6 +7348,7 @@ impl WallCore {
         let default_side = self.model.config().agent_view_side;
         av.sync_open_from_store(self.model.store(), default_side);
         let mut bridge = AgentFootprintBridge {
+            desk_view: desk_view_of(&self.model, self.ui_covers),
             model: &mut self.model,
             groups: &mut self.groups,
             fullscreen: &self.fullscreen,
@@ -10836,8 +10920,10 @@ impl Wall {
         // the next frame is wanted to draw it.
         let refit_now = was_settling && !self.router.context.fullscreen.settling();
         let holding = self.router.context.tick_close_hold();
+        let desks_settling = self.router.context.settle_desktops(now_ms);
         self.sync_pointer_flags();
         cam_moving
+            || desks_settling
             || self.pointer.gliding()
             || self.router.context.fullscreen.settling()
             || refit_now

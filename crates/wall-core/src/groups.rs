@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
+use crate::desktop::{Desktop, Spacing, Width};
 use crate::geom::{Point, Rect};
 use crate::layout::{self, Edges, Size, TileOptions, BAR_ROOM};
 use crate::split::{self, Direction, PaneMap, SplitDir, SplitNode};
@@ -124,6 +125,10 @@ pub struct GroupConfig {
     pub split_bar_rows: f64,
     /// Whether newly created splits show pane title bars (`splitBars`: `true`).
     pub split_bars: bool,
+    /// A desktop's spacing between and around its columns (`deskGap`, `deskPad`).
+    pub desk_spacing: crate::desktop::Spacing,
+    /// The width a column opened in a desktop gets (`deskNewWidth`).
+    pub desk_new_width: f64,
 }
 
 impl From<&crate::config::WallConfig> for GroupConfig {
@@ -135,6 +140,8 @@ impl From<&crate::config::WallConfig> for GroupConfig {
             split_gap: cfg.split_gap,
             split_bar_rows: cfg.split_bar_rows,
             split_bars: cfg.split_bars,
+            desk_spacing: cfg.desk_spacing(),
+            desk_new_width: cfg.desk_new_width,
         }
     }
 }
@@ -200,6 +207,13 @@ pub trait WallHost {
     /// Group and split configuration knobs currently active on the wall.
     fn group_config(&self) -> GroupConfig {
         GroupConfig::default()
+    }
+
+    /// The view a desktop lays its columns out for, in world units: the canvas viewport
+    /// beside the wall's docked panels and covers, at reading zoom. `(0, 0)` when the wall
+    /// has none (no window yet): a group is then left where it is.
+    fn desk_view(&self) -> (f64, f64) {
+        (0.0, 0.0)
     }
 
     /// Live geometry of terminal `id`, or `None` if no such terminal exists on the wall.
@@ -457,20 +471,7 @@ impl Groups {
         wall: &W,
         gid: &str,
     ) -> Result<Vec<String>, GroupError> {
-        let group = self.get(gid)?;
-        if group.layout == GroupLayout::Tabs {
-            return Ok(group
-                .shown_tab(|id| wall.is_shown(id))
-                .map(str::to_owned)
-                .into_iter()
-                .collect());
-        }
-        Ok(group
-            .members
-            .iter()
-            .filter(|id| wall.is_shown(id))
-            .cloned()
-            .collect())
+        Ok(self.get(gid)?.desk_shown(|id| wall.is_shown(id)))
     }
 
     /// The tab column `gid` shows, if it is a `tabs` column showing one.
@@ -1179,6 +1180,9 @@ impl Groups {
         if cells.is_empty() {
             return Ok(());
         }
+        if let Some(view) = Self::view_of(wall, &group) {
+            return self.layout_desktop(wall, gid, group, &cells, view);
+        }
         let gridded = self.tile_grid(wall, gid, group.clone(), &cells)?;
         if gridded != group {
             self.set_group_in_store(gid, gridded.clone());
@@ -1204,6 +1208,161 @@ impl Groups {
         Ok(())
     }
 
+    // ── desktops ─────────────────────────────────────────────────────────────
+
+    /// A desktop's spacing between and around its columns (`deskGap`, `deskPad`).
+    pub fn spacing<W: WallHost>(&self, wall: &W) -> Spacing {
+        wall.group_config().desk_spacing
+    }
+
+    /// Group `gid` as a desktop.
+    pub fn desktop(&self, gid: &str) -> Option<&Desktop> {
+        self.groups.get(gid).map(|g| &g.desk)
+    }
+
+    /// The view group `group`'s desktop lays out for: its own size, else the wall's; `None`
+    /// while the wall has no view (the group then stays where it is).
+    fn view_of<W: WallHost>(wall: &W, group: &Group) -> Option<(f64, f64)> {
+        let view = group.desk.size.unwrap_or_else(|| wall.desk_view());
+        (view.0 > 0.0 && view.1 > 0.0).then_some(view)
+    }
+
+    /// Edit group `gid`'s desktop with `f`, then lay it out again: the one way a desktop's
+    /// columns change from outside (focus, moves, sizes, panes in and out). Its members
+    /// follow the columns; one left with no pane goes. What `f` returned.
+    pub fn edit_desktop<W: WallHost, R>(
+        &mut self,
+        wall: &mut W,
+        gid: &str,
+        f: impl FnOnce(&mut Desktop) -> R,
+    ) -> Result<R, GroupError> {
+        let mut group = self.get(gid)?.clone();
+        let before = group.members.clone();
+        let out = f(&mut group.desk);
+        group.members = group.desk.pane_ids().cloned().collect();
+        let left: Vec<String> = before
+            .iter()
+            .filter(|m| !group.members.contains(m))
+            .cloned()
+            .collect();
+        if group.members.is_empty() {
+            self.delete_group_from_store(gid);
+        } else {
+            let taken = self.set_group_in_store(gid, group);
+            for id in &taken {
+                wall.restore_terminal_box(id);
+            }
+            self.relayout(wall, gid)?;
+        }
+        for id in &left {
+            wall.restore_terminal_box(id);
+        }
+        self.sync_bars(wall);
+        Ok(out)
+    }
+
+    /// A desktop of terminal `id` alone (taken out of any other first), where `id` is; a
+    /// desktop of one stays one, it never dissolves. Its id.
+    pub fn create_desktop<W: WallHost>(
+        &mut self,
+        wall: &mut W,
+        id: &str,
+    ) -> Result<String, GroupError> {
+        if wall.terminal(id).is_none() {
+            return Err(GroupError::new(format!("no terminal '{id}'")));
+        }
+        if let Some(gid) = self.group_of(id) {
+            if self.get(&gid)?.members.len() == 1 {
+                return Ok(gid);
+            }
+            self.edit_desktop(wall, &gid, |d| d.remove(id))?;
+        }
+        let gid = self.new_group_id();
+        let mut desk = Desktop::new();
+        desk.add_column(
+            id,
+            Width::Proportion(wall.group_config().desk_new_width),
+            None,
+            true,
+        );
+        let group = Group {
+            name: String::new(),
+            layout: GroupLayout::Stack,
+            columns: 1,
+            gap: wall.group_config().group_gap,
+            origin: self.origin_of(wall, &[id.to_owned()]),
+            members: vec![id.to_owned()],
+            split: None,
+            team: None,
+            active: None,
+            desk,
+        };
+        self.set_group_in_store(&gid, group);
+        self.relayout(wall, &gid)?;
+        self.sync_bars(wall);
+        Ok(gid)
+    }
+
+    /// Lay desktop `gid` out for `view`: every shown pane fitted to its place
+    /// ([`Desktop::layout`]), the strip hanging from the group's origin (its top-left,
+    /// set where its members were the first time). A desktop is no split: its old tree
+    /// goes.
+    fn layout_desktop<W: WallHost>(
+        &mut self,
+        wall: &mut W,
+        gid: &str,
+        group: Group,
+        shown: &[String],
+        view: (f64, f64),
+    ) -> Result<(), GroupError> {
+        let mut next = group.clone();
+        if next.origin.is_none() {
+            next.origin = self.origin_of(wall, shown);
+        }
+        next.split = None;
+        if next != group {
+            self.set_group_in_store(gid, next.clone());
+        }
+        let Some(origin) = next.origin else {
+            return Err(GroupError::new("a desktop needs its terminals on the wall"));
+        };
+        // Panes not shown (hidden terminals) take no room.
+        let mut desk = next.desk.clone();
+        let unseen: Vec<String> = desk
+            .pane_ids()
+            .filter(|id| !wall.is_shown(id))
+            .cloned()
+            .collect();
+        for id in unseen {
+            desk.remove(&id);
+        }
+        let room = self.bar_room_of(wall, &next);
+        for placed in desk.layout(view, self.spacing(wall)) {
+            if !placed.shown {
+                continue;
+            }
+            let r = placed.rect;
+            let pane = Rect {
+                min_x: origin.x + r.min_x,
+                max_x: origin.x + r.max_x,
+                min_y: origin.y - r.max_y,
+                max_y: origin.y - r.min_y,
+            };
+            self.fit_pane(wall, &placed.id, pane, room);
+        }
+        Ok(())
+    }
+
+    /// Desktop `gid`'s strip in world units (its whole width by its view's height, from its
+    /// origin), or `None` when it is not laid out as a desktop.
+    pub fn desktop_rect<W: WallHost>(&self, wall: &W, gid: &str) -> Option<Rect> {
+        let group = self.groups.get(gid)?;
+        let view = Self::view_of(wall, group)?;
+        let origin = group.origin?;
+        let w = group.desk.strip_width(view.0, self.spacing(wall));
+        Some(Rect::from_top_left(origin.x, origin.y, w, view.1))
+    }
+
     // ── frame, header & Z-depth geometry ─────────────────────────────────────
 
     /// Group `gid`'s backdrop rectangle at `zoom` (padded union of shown member
@@ -1221,6 +1380,9 @@ impl Groups {
             return Ok(None);
         }
         let group = self.get(gid)?;
+        if let Some(strip) = self.desktop_rect(wall, gid) {
+            return Ok(Some(strip));
+        }
         let pad = wall.group_config().group_pad;
         if group.split.is_some() {
             let (Some(origin), Some(split)) = (group.origin, group.split.as_ref()) else {
@@ -1523,10 +1685,12 @@ impl Groups {
     }
 
     fn bar_room_of<W: WallHost>(&self, wall: &W, group: &Group) -> f64 {
-        let Some(split) = group.split.as_ref() else {
-            return 0.0;
-        };
-        if split.bars {
+        // A desktop's panes keep a title bar each (`splitBars`).
+        let bars = group
+            .split
+            .as_ref()
+            .map_or(wall.group_config().split_bars, |split| split.bars);
+        if bars {
             wall.group_config().split_bar_rows * self.cell_stride_of(wall, group).y
         } else {
             0.0
@@ -1822,8 +1986,17 @@ impl Groups {
         }
         let room = self.bar_room_of(wall, group);
         for (id, &pane_rect) in &self.pane_rects_of(wall, group) {
+            self.fit_pane(wall, id, pane_rect, room);
+        }
+    }
+
+    /// Fit terminal `id` to world rect `pane_rect` (its title bar's `room` at the top, any
+    /// Agent View inset beside): the size its cells take there, through the wall's resize
+    /// path, and its body placed.
+    fn fit_pane<W: WallHost>(&self, wall: &mut W, id: &str, pane_rect: Rect, room: f64) {
+        {
             let Some(term) = wall.terminal(id) else {
-                continue;
+                return;
             };
             let stride = term.cell_stride;
             let frame = self.frame_padding_of(wall, id);
