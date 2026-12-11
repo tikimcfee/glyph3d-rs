@@ -811,6 +811,11 @@ pub trait WallApi {
     fn desk_leave(&mut self) -> Result<String, String> {
         Err(NO_DESKS.into())
     }
+    /// `wall.desk.send <desktop> [id]`: pane `id` (default: the focused one) into another
+    /// desktop as a new column.
+    fn desk_send_to(&mut self, _to: &str, _id: Option<&str>) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
     /// `wall.strip.consume <left|right> [id]`: terminal `id` (default: the focused
     /// one, else focused first) into the next column, or out of its own.
     fn strip_consume(&mut self, _dir: &str, _id: Option<&str>) -> Result<String, String> {
@@ -1855,6 +1860,20 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 return Err("name a desktop".into());
             };
             let said = wall.desk_enter(id)?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.send",
+        "<desktop> [id]",
+        "Move a pane (default: the focused one) into another desktop, as a new column right of its active one; focus goes with it",
+        |args, wall| {
+            let Some(to) = args.first().filter(|a| !a.is_empty()) else {
+                return Err("name a desktop".into());
+            };
+            let said = wall.desk_send_to(to, args.get(1).map(String::as_str))?;
             Ok(CommandReply::ok(said, None))
         },
     );
@@ -5627,8 +5646,8 @@ mod tests {
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
         // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.column.width
         // + wall.overview + wall.pan + wall.strip.{focus,move,consume,float,sort}
-        // + wall.desk.{enter,leave} + call + help.
-        assert_eq!(cmds.len(), 141);
+        // + wall.desk.{enter,leave,send} + call + help.
+        assert_eq!(cmds.len(), 142);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

@@ -356,6 +356,15 @@ impl Groups {
             "no desktop '{gid}' yet (D1 seam stub)"
         )))
     }
+    pub fn create_desktop<W: WallHost>(
+        &mut self,
+        _wall: &mut W,
+        id: &str,
+    ) -> Result<String, GroupError> {
+        Err(GroupError::new(format!(
+            "no desktop for '{id}' yet (D1 seam stub)"
+        )))
+    }
     pub fn spacing<W: WallHost>(&self, _wall: &W) -> crate::desktop::Spacing {
         crate::desktop::Spacing { gap: 1.0, pad: 1.0 }
     }

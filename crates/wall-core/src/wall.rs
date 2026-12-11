@@ -4400,6 +4400,108 @@ impl WallCore {
         self.desk_frame(gid);
     }
 
+    /// The width a pane arriving in a desktop as a new column gets.
+    fn desk_new_width(&self) -> crate::desktop::Width {
+        crate::desktop::Width::Proportion(0.5)
+    }
+
+    /// The desktop above or below desktop `gid` on the rows: on the next row that way,
+    /// the one nearest across to it.
+    fn desk_beside(&self, gid: &str, dir: crate::desktop::Vert) -> Option<String> {
+        let rows = self.rows_of_units();
+        let (r, i) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(r, row)| row.iter().position(|u| u.id == gid).map(|i| (r, i)))?;
+        let to = match dir {
+            crate::desktop::Vert::Up => r.checked_sub(1)?,
+            crate::desktop::Vert::Down => r + 1,
+        };
+        let row = rows.get(to)?;
+        let x = rows[r][i].rect.centre().x;
+        let j = Self::nearest_across(row, x);
+        Some(row[j].id.clone()).filter(|id| self.groups.desktop(id).is_some())
+    }
+
+    /// Go to desktop `gid`'s active pane: entered, when a desktop is; else focused, the
+    /// camera revealing it on the canvas.
+    fn desk_go(&mut self, gid: &str) -> Result<Option<String>, String> {
+        if self.entered().is_some() {
+            self.desk_enter(gid)?;
+            return Ok(self.model.focused_id().map(str::to_owned));
+        }
+        let pane = self
+            .groups
+            .desktop(gid)
+            .and_then(|d| d.active_pane().cloned())
+            .ok_or_else(|| format!("desktop '{gid}' has no pane"))?;
+        self.focus_and_reveal(&pane);
+        Ok(Some(pane))
+    }
+
+    /// `⌘↑` `⌘↓` past the end of a column: to the desktop above or below on the rows.
+    /// Called by the in-desktop focus verb (D1) when the focused pane's column has nothing
+    /// further that way. Whether it crossed.
+    #[allow(dead_code, reason = "D1's in-desktop verbs call it at a column's end")]
+    pub(crate) fn desk_cross(&mut self, dir: crate::desktop::Vert) -> bool {
+        let Some(gid) = self
+            .model
+            .focused_id()
+            .and_then(|f| self.groups.group_of(f))
+        else {
+            return false;
+        };
+        match self.desk_beside(&gid, dir) {
+            Some(to) => self.desk_go(&to).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Move pane `id` out of its desktop into desktop `to`, as a new column right of the
+    /// active one there, and go with it. A desktop left with no pane goes.
+    fn desk_move_pane_to(&mut self, id: &str, to: &str) -> Result<String, String> {
+        let from = self
+            .groups
+            .group_of(id)
+            .ok_or_else(|| format!("{id} is in no desktop"))?;
+        if from == to {
+            return Ok(format!("{id} is in {to} already"));
+        }
+        if self.groups.desktop(to).is_none() {
+            return Err(format!("no desktop '{to}'"));
+        }
+        let width = self.desk_new_width();
+        let pane = id.to_owned();
+        self.with_groups(|g, host| g.edit_desktop(host, &from, |d| d.remove(&pane)))
+            .map_err(|e| e.to_string())?;
+        self.with_groups(|g, host| {
+            g.edit_desktop(host, to, |d| {
+                d.add_column(pane.clone(), width, None, true);
+            })
+        })
+        .map_err(|e| e.to_string())?;
+        self.strips_due = true;
+        self.desk_go(to)?;
+        Ok(format!("{id} moved to {to}"))
+    }
+
+    /// `⌘⇧↑` `⌘⇧↓` past the end of a column: the focused pane to the desktop above or
+    /// below on the rows. Called by the in-desktop move verb (D1) when the pane can move
+    /// no further in its column. Whether it moved.
+    #[allow(dead_code, reason = "D1's in-desktop verbs call it at a column's end")]
+    pub(crate) fn desk_send(&mut self, dir: crate::desktop::Vert) -> bool {
+        let Some(focused) = self.model.focused_id().map(str::to_owned) else {
+            return false;
+        };
+        let Some(gid) = self.groups.group_of(&focused) else {
+            return false;
+        };
+        let Some(to) = self.desk_beside(&gid, dir) else {
+            return false;
+        };
+        self.desk_move_pane_to(&focused, &to).is_ok()
+    }
+
     /// The unit a drag of `id` (a title bar, a header) moves on the rows: a lone
     /// terminal or a top-level group, while strips are on and not in fullscreen.
     fn strip_drag_unit(&self, id: &str) -> Option<String> {
@@ -8008,6 +8110,14 @@ impl WallApi for WallCore {
 
     fn desk_leave(&mut self) -> Result<String, String> {
         WallCore::desk_leave(self)
+    }
+
+    fn desk_send_to(&mut self, to: &str, id: Option<&str>) -> Result<String, String> {
+        let pane = id
+            .map(str::to_owned)
+            .or_else(|| self.model.focused_id().map(str::to_owned))
+            .ok_or_else(|| "no pane is focused".to_owned())?;
+        WallCore::desk_move_pane_to(self, &pane, to)
     }
 
     fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
