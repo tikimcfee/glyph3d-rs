@@ -385,6 +385,12 @@ impl Desktop {
     }
 
     /// The view's left edge now (strip x): the active column's left edge plus `view_offset`.
+    /// TEMP seam stub (D1's body replaces it): store `x` (strip x of the view's left edge)
+    /// back as the offset from the active column.
+    pub fn set_view_x(&mut self, x: f64, view_w: f64, spacing: Spacing) {
+        todo!()
+    }
+
     pub fn view_x(&self, view_w: f64, spacing: Spacing) -> f64 {
         todo!()
     }

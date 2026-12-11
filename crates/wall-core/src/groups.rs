@@ -197,6 +197,11 @@ pub struct TerminalGeometry {
 
 /// Host interface through which [`Groups`] queries and updates terminals on the wall.
 pub trait WallHost {
+    /// TEMP seam stub (desktops D2 builds against D1's names; D1's version replaces it).
+    fn desk_view(&self) -> (f64, f64) {
+        (0.0, 0.0)
+    }
+
     /// Group and split configuration knobs currently active on the wall.
     fn group_config(&self) -> GroupConfig {
         GroupConfig::default()
@@ -334,6 +339,24 @@ pub struct Groups {
     groups: HashMap<String, Group>,
     group_z: HashMap<String, f64>,
     fit_memo: HashMap<String, FitMemo>,
+}
+
+// TEMP seam stubs (desktops D2 builds against D1's names; D1's bodies replace these).
+impl Groups {
+    pub fn desktop(&self, _gid: &str) -> Option<&crate::desktop::Desktop> {
+        None
+    }
+    pub fn edit_desktop<W: WallHost, R>(
+        &mut self,
+        _wall: &mut W,
+        gid: &str,
+        _edit: impl FnOnce(&mut crate::desktop::Desktop) -> R,
+    ) -> Result<R, GroupError> {
+        Err(GroupError::new(format!("no desktop '{gid}' yet (D1 seam stub)")))
+    }
+    pub fn spacing<W: WallHost>(&self, _wall: &W) -> crate::desktop::Spacing {
+        crate::desktop::Spacing { gap: 1.0, pad: 1.0 }
+    }
 }
 
 impl Groups {
