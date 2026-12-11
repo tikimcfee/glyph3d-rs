@@ -1397,3 +1397,25 @@ fn with_rows_a_rows_only_step_is_logged() {
         "{whats:?}"
     );
 }
+
+/// A close that dissolves a column, made while the rows were not being kept
+/// (turned off after they were used, or something fullscreen): the barrier
+/// alone, as on a wall that never had rows.
+#[test]
+fn a_close_dissolving_a_column_while_the_rows_wait_is_a_barrier() {
+    for wait in ["strips off", "fullscreen"] {
+        let mut wall = rows_wall(&["t1", "t2", "t3"]);
+        ok(&mut wall, "wall.group t1 t2");
+        match wait {
+            "strips off" => ok(&mut wall, "wall.config strips false"),
+            _ => ok(&mut wall, "wall.fullscreen on t3"),
+        }
+        ok(&mut wall, "wall.close t1");
+        wall.terminal_ended("t1");
+        let whats = person_whats(&mut wall);
+        assert!(
+            !whats.iter().any(|w| w == "wall.close t1"),
+            "{wait}: {whats:?}"
+        );
+    }
+}
