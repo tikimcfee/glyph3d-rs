@@ -1638,7 +1638,7 @@ impl WallModel {
     ///
     /// A live `Attach` terminal this wall does not own is sized through a temporary hold
     /// instead: a `take` with `transient: true` at `cols × rows` (termd keeps the size, and any
-    /// owner, it had before, to give back on [`Self::release_fullscreen_hold`]). One termd
+    /// owner, it had before, to give back when fullscreen lets the terminal go). One termd
     /// refused stays letterboxed and is not asked again; a `Watch` one is never sized.
     pub fn push_fullscreen_resize(&mut self, id: &str, cols: u32, rows: u32) {
         if let Some(entry) = self.terminals.get(id) {

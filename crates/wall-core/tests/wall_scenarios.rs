@@ -262,8 +262,6 @@ impl Harness {
                         self.screens.remove(&id);
                     }
                     WallEffect::RetryTerminal { .. }
-                    | WallEffect::TakeTerminal { .. }
-                    | WallEffect::ReleaseTerminal { .. }
                     | WallEffect::SetViewport { .. }
                     | WallEffect::RefreshTerminal { .. }
                     | WallEffect::SpawnAgent { .. }
