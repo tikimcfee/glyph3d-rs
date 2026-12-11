@@ -2316,6 +2316,38 @@ impl WallCore {
         snap.agents.get(idx)
     }
 
+    /// Live rmuxai agent status of terminal `id`, if it shows a live agent on the bus.
+    fn agent_status_of(&self, id: &str) -> Option<AgentStatus> {
+        let attached_agent = self
+            .model
+            .store()
+            .attached(id)
+            .map(str::to_owned)
+            .or_else(|| names::agent_of_terminal_id(id));
+        attached_agent
+            .as_deref()
+            .and_then(|target| self.find_bus_agent_fast(target))
+            .map(|a| {
+                if !a.host_reachable {
+                    AgentStatus::Offline
+                } else {
+                    AgentStatus::parse(a.status.as_deref().unwrap_or(""))
+                }
+            })
+    }
+
+    /// Whether terminal `id` shows a live agent waiting on a person on a fresh bus feed.
+    fn terminal_needs_attention(&self, id: &str) -> bool {
+        if self.bus_stale.is_some() {
+            return false;
+        }
+        let live = self
+            .model
+            .terminal(id)
+            .is_some_and(|e| e.conn_state.is_live());
+        live && self.agent_status_of(id) == Some(AgentStatus::Waiting)
+    }
+
     fn title_parts(&self, id: &str) -> (String, Option<String>, Option<AgentStatus>, String) {
         let name = self.model.name_of(id);
         let attached_agent = self
@@ -2886,13 +2918,20 @@ impl WallCore {
             } else {
                 self.model.name_of(&unit.id)
             };
+            let attention = if *group {
+                self.all_shown_members(&unit.id)
+                    .iter()
+                    .any(|tid| self.terminal_needs_attention(tid))
+            } else {
+                self.terminal_needs_attention(&unit.id)
+            };
             let view = UnitView {
                 id: unit.id.clone(),
                 group: *group,
                 label,
                 rect: *rect,
                 focused: is_focused,
-                attention: false,
+                attention,
             };
             match rows.iter_mut().find(|r| r.id == row_id) {
                 Some(row) => row.units.push(view),
@@ -2928,6 +2967,25 @@ impl WallCore {
             .children(gid)
             .iter()
             .find_map(|child| self.first_shown_member(child))
+    }
+
+    /// Every shown terminal in group `gid` (direct members in pane order, then any
+    /// nested child groups' shown members).
+    fn all_shown_members(&self, gid: &str) -> Vec<String> {
+        let mut out = self.group_pane_order(gid);
+        for child in self.groups.children(gid) {
+            out.extend(self.all_shown_members(&child));
+        }
+        out
+    }
+
+    /// Top-level group holding terminal `id`, walking any parent chain.
+    fn top_group_of(&self, id: &str) -> Option<String> {
+        let mut cur = self.groups.group_of(id)?;
+        while let Some(parent) = self.groups.group(&cur).and_then(|g| g.parent.clone()) {
+            cur = parent;
+        }
+        Some(cur)
     }
 
     /// The zoom arranging measures title bars and headers at, whatever the camera's: the
@@ -2988,17 +3046,10 @@ impl WallCore {
         };
         let plain: Vec<arrange::Unit> = units.iter().map(|(u, _, _)| u.clone()).collect();
         let placed = arrange::arrange(&plain, Point::new(all.min_x, all.max_y), spacing);
-        let focused_unit = self.model.focused_id().map(|id| {
-            let mut unit = self.groups.group_of(id);
-            while let Some(parent) = unit
-                .as_deref()
-                .and_then(|g| self.groups.group(g))
-                .and_then(|g| g.parent.clone())
-            {
-                unit = Some(parent);
-            }
-            unit.unwrap_or_else(|| id.to_owned())
-        });
+        let focused_unit = self
+            .model
+            .focused_id()
+            .map(|id| self.top_group_of(id).unwrap_or_else(|| id.to_owned()));
         let mut moved = 0;
         let mut focused_shift = None;
         for spot in placed {
@@ -3070,16 +3121,11 @@ impl WallCore {
             .collect()
     }
 
-    /// Go to the `n`th unit (from 1) in reading order: focus its terminal (the one
-    /// focused already when it is in that unit, else its first) and frame it.
-    fn go_to_unit(&mut self, n: usize) -> Result<String, String> {
-        let units = self.units_in_reading_order();
-        let Some((id, is_group)) = n.checked_sub(1).and_then(|i| units.get(i)).cloned() else {
-            return Err(format!("no unit {n}: the wall has {}", units.len()));
-        };
+    /// Focus and frame unit `id` (a group or a lone shown terminal).
+    fn focus_and_frame_unit(&mut self, id: &str, is_group: bool) -> Result<String, String> {
         if !is_group {
-            self.focus(Some(&id), true);
-            return Ok(id);
+            self.focus(Some(id), true);
+            return Ok(id.to_owned());
         }
         let focused = self.model.focused_id().map(str::to_owned);
         let inside = |t: &str| {
@@ -3094,12 +3140,102 @@ impl WallCore {
         };
         let target = focused
             .filter(|f| inside(f))
-            .or_else(|| self.first_shown_member(&id));
+            .or_else(|| self.first_shown_member(id));
         if let Some(t) = &target {
             self.focus(Some(t), false);
         }
-        self.frame_group(&id)?;
-        Ok(id)
+        self.frame_group(id)?;
+        Ok(id.to_owned())
+    }
+
+    /// Go to the `n`th unit (from 1) in reading order: focus its terminal (the one
+    /// focused already when it is in that unit, else its first) and frame it.
+    fn go_to_unit(&mut self, n: usize) -> Result<String, String> {
+        let units = self.units_in_reading_order();
+        let Some((id, is_group)) = n.checked_sub(1).and_then(|i| units.get(i)).cloned() else {
+            return Err(format!("no unit {n}: the wall has {}", units.len()));
+        };
+        self.focus_and_frame_unit(&id, is_group)
+    }
+
+    /// Go to unit `id` (a group id or a shown terminal id): focus and frame it.
+    fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
+        if self.groups.group(id).is_some() {
+            if self.first_shown_member(id).is_none() {
+                return Err(format!("no shown terminal in unit '{id}'"));
+            }
+            return self.focus_and_frame_unit(id, true);
+        }
+        if self.model.is_shown(id) {
+            return self.focus_and_frame_unit(id, false);
+        }
+        Err(format!("no unit '{id}'"))
+    }
+
+    /// Focus and frame the next (`dir >= 0`) or previous (`dir < 0`) shown terminal
+    /// whose agent is waiting on a person, in [`crate::strips::StripsView`] row order.
+    fn attention(&mut self, dir: i32) -> Option<String> {
+        let view = self.strips_view();
+        let mut order: Vec<String> = Vec::new();
+        for unit in view.units() {
+            if unit.group {
+                order.extend(self.all_shown_members(&unit.id));
+            } else {
+                order.push(unit.id.clone());
+            }
+        }
+        let waiting: Vec<bool> = order
+            .iter()
+            .map(|id| self.terminal_needs_attention(id))
+            .collect();
+        if !waiting.iter().any(|&w| w) {
+            return None;
+        }
+        let cur = self
+            .model
+            .focused_id()
+            .and_then(|f| order.iter().position(|id| id == f));
+        let pick = if dir >= 0 {
+            match cur {
+                Some(i) => (i + 1..order.len()).chain(0..=i).find(|&idx| waiting[idx]),
+                None => (0..order.len()).find(|&idx| waiting[idx]),
+            }
+        } else {
+            match cur {
+                Some(i) => (0..i)
+                    .rev()
+                    .chain((i..order.len()).rev())
+                    .find(|&idx| waiting[idx]),
+                None => (0..order.len()).rev().find(|&idx| waiting[idx]),
+            }
+        }?;
+        let target = order[pick].clone();
+        self.focus(Some(&target), true);
+        Some(target)
+    }
+
+    /// Move the camera immediately so the visible viewport beside the UI centers on
+    /// world `(x, y)` at the current zoom (used by the minimap's viewport drag).
+    fn pan_to(&mut self, x: f64, y: f64) -> Result<(), String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("wall.pan: coordinates must be finite numbers".into());
+        }
+        if self.fullscreen.active() {
+            return Err("cannot pan while fullscreen".into());
+        }
+        let mut pose = self.model.camera().pose();
+        let zoom = pose.zoom;
+        let ui_shift = if zoom > 0.0 {
+            0.5 * (self.ui_covers_left / zoom)
+        } else {
+            0.0
+        };
+        pose.x = x - ui_shift;
+        pose.y = y;
+        self.pending_quench_wheel = true;
+        self.model.camera_mut().set_pose(pose);
+        self.model.notify_view_changed();
+        Ok(())
     }
 
     fn hide_terminal(&mut self, id: &str) -> bool {
@@ -6405,6 +6541,18 @@ impl WallApi for WallCore {
 
     fn go_to_unit(&mut self, n: usize) -> Result<String, String> {
         WallCore::go_to_unit(self, n)
+    }
+
+    fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
+        WallCore::go_to_unit_id(self, id)
+    }
+
+    fn attention(&mut self, dir: i32) -> Result<Option<String>, String> {
+        Ok(WallCore::attention(self, dir))
+    }
+
+    fn pan_to(&mut self, x: f64, y: f64) -> Result<(), String> {
+        WallCore::pan_to(self, x, y)
     }
 
     fn group_move(&mut self, gid: &str, dx: f64, dy: f64) -> Result<(), String> {

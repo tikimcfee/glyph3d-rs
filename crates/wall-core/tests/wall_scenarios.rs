@@ -13442,3 +13442,161 @@ fn fit_keeps_clear_of_what_the_ui_covers_on_the_left() {
         "with nothing covering, the fit starts further left: {lefts:?}"
     );
 }
+
+/// `wall.go <unit id>` focuses and frames a group or a lone shown terminal by id,
+/// refusing unknown or hidden ids while preserving `wall.go <n>` numbering.
+#[test]
+fn wall_go_by_unit_id_focuses_and_frames_group_or_terminal() {
+    let mut h = Harness::new();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
+
+    // Go to the lone terminal by id.
+    let reply = h.wall.run(format!("wall.go {t3}"));
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(h.wall.focused_id(), Some(t3.as_str()));
+
+    // Go to the group by id: focuses a member of the group and frames the group.
+    let reply = h.wall.run(format!("wall.go {gid}"));
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(
+        h.wall
+            .groups()
+            .group_of(h.wall.focused_id().expect("focused")),
+        Some(gid.clone())
+    );
+
+    // Unknown and hidden units are refused.
+    assert!(h.wall.run("wall.go nonexistent").is_err());
+    h.run_ok(&format!("wall.hide {t3}"));
+    assert!(h.wall.run(format!("wall.go {t3}")).is_err());
+    assert!(h.wall.run("wall.go 0").is_err());
+    assert!(h.wall.run("wall.go").is_err());
+}
+
+/// Attention: `StripsView` marks units holding a waiting agent (`UnitView.attention`),
+/// ignores non-waiting agents and stale feeds, and `wall.attention next|prev` (`⌘J` / `⌘⇧J`)
+/// cycles waiting terminals in `StripsView` row order.
+#[test]
+fn attention_fills_strips_view_and_cycles_waiting_agents_in_row_order() {
+    let mut h = Harness::new();
+    let make_agent = |name: &str, host: &str, status: &str| wall_core::bus::AgentRecord {
+        name: name.to_owned(),
+        host: Some(host.to_owned()),
+        live: true,
+        host_reachable: true,
+        status: Some(status.to_owned()),
+        ..Default::default()
+    };
+    let snap = wall_core::bus::AgentsSnapshot {
+        host: Some("local".to_owned()),
+        agents: vec![
+            make_agent("alpha", "local", "waiting"),
+            make_agent("beta", "local", "processing"),
+            make_agent("gamma", "local", "waiting"),
+            make_agent("delta", "remote", "waiting"),
+        ],
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(Some(snap), "");
+    // Mount four agent terminals (two local in a group, one local lone, one remote lone)
+    // plus one plain shell.
+    for id in [
+        "gx-alpha",
+        "gx-beta",
+        "gx-gamma",
+        "remote/agents/agent-delta",
+    ] {
+        h.screens.insert(id.to_owned(), Screen::new(80, 24));
+        h.wall.terminal_appeared(TerminalAppeared::new(id, 80, 24));
+    }
+    let shell = h.spawn();
+
+    // Put beta (processing) and gamma (waiting) in one group: the group wears attention.
+    h.run_ok("wall.group gx-beta gx-gamma");
+    let gid = h.wall.groups().ids().into_iter().next().expect("group");
+
+    let view = h.wall.strips_view();
+    let find_unit = |v: &wall_core::strips::StripsView, id: &str| {
+        v.units()
+            .find(|u| u.id == id)
+            .unwrap_or_else(|| panic!("unit {id} missing from {v:?}"))
+            .clone()
+    };
+    assert!(find_unit(&view, "gx-alpha").attention, "alpha is waiting");
+    assert!(
+        find_unit(&view, &gid).attention,
+        "group containing waiting gamma wears attention"
+    );
+    assert!(
+        find_unit(&view, "remote/agents/agent-delta").attention,
+        "remote waiting agent wears attention"
+    );
+    assert!(
+        !find_unit(&view, &shell).attention,
+        "plain shell never wears attention"
+    );
+
+    // Cycle forward with `wall.attention next` from the plain shell: row order is
+    // local host (alpha, group(beta, gamma)), then remote host (delta).
+    h.run_ok(&format!("wall.focus {shell}"));
+    h.run_ok("wall.attention next");
+    assert_eq!(h.wall.focused_id(), Some("gx-alpha"));
+    // Chord ⌘J advances to the next waiting terminal in row order (gx-gamma inside the group).
+    let mods = wall_core::chord::chord_mods();
+    h.key_press("j", "KeyJ", mods);
+    assert_eq!(h.wall.focused_id(), Some("gx-gamma"));
+    // Next advances to the remote waiting agent.
+    h.run_ok("wall.attention next");
+    assert_eq!(h.wall.focused_id(), Some("remote/agents/agent-delta"));
+    // Wraps around back to gx-alpha.
+    h.run_ok("wall.attention next");
+    assert_eq!(h.wall.focused_id(), Some("gx-alpha"));
+    // ⌘⇧J (`wall.attention prev`) steps backward, wrapping to remote delta.
+    let shift_mods = Mods {
+        shift: true,
+        ..mods
+    };
+    h.key_press("J", "KeyJ", shift_mods);
+    assert_eq!(h.wall.focused_id(), Some("remote/agents/agent-delta"));
+    h.run_ok("wall.attention prev");
+    assert_eq!(h.wall.focused_id(), Some("gx-gamma"));
+
+    // Stale bus clears attention so stale waiting states aren't flagged or jumped to.
+    h.wall.set_bus_stale(Some(wall_core::sidebar::BusStale {
+        since_ms: 0,
+        clock: "12:00".into(),
+    }));
+    let stale_view = h.wall.strips_view();
+    assert!(
+        stale_view.units().all(|u| !u.attention),
+        "stale feed clears all attention flags"
+    );
+    let reply = h.wall.run("wall.attention next");
+    assert!(!reply.is_err());
+    assert!(
+        reply.text.contains("no agent waiting"),
+        "expected no agent waiting, got: {}",
+        reply.text
+    );
+    assert!(h.wall.run("wall.attention sideways").is_err());
+}
+
+/// `wall.pan <x> <y>` centers `StripsView.viewport` (beside `ui_covers_left`) on `(x, y)`.
+#[test]
+fn wall_pan_centers_viewport_beside_left_ui() {
+    let mut h = Harness::new();
+    let _t1 = h.spawn();
+    h.wall.set_ui_covers_left(240.0);
+    h.run_ok("wall.pan 123.5 -42.25");
+    let vp = h.wall.strips_view().viewport;
+    let cx = 0.5 * (vp.min_x + vp.max_x);
+    let cy = 0.5 * (vp.min_y + vp.max_y);
+    assert!((cx - 123.5).abs() < 1e-6, "cx={cx}, vp={vp:?}");
+    assert!((cy - -42.25).abs() < 1e-6, "cy={cy}, vp={vp:?}");
+    assert!(h.wall.run("wall.pan NaN 0").is_err());
+    assert!(h.wall.run("wall.pan 10").is_err());
+}

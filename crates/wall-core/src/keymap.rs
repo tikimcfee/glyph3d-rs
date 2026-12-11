@@ -163,6 +163,8 @@ pub enum ChordAction {
     FitAll,
     /// Go to the nth group or loose terminal in reading order (`wall.go n`).
     GoUnit(u8),
+    /// Focus the next or previous terminal whose agent is waiting on you (`wall.attention`).
+    Attention(CycleDir),
     /// Toggle grid snapping (`wall.snap toggle`).
     ToggleSnap,
     /// Toggle grid visibility (`wall.grid toggle`).
@@ -523,6 +525,24 @@ pub const KEYMAP: &[WallChord] = &[
         key: "0",
         does: "fit every terminal in view",
         action: Some(ChordAction::FitAll),
+    },
+    WallChord {
+        section: SectionId::Canvas,
+        code: "KeyJ",
+        shift: Some(false),
+        mode: None,
+        key: "J",
+        does: "focus the next agent waiting on you",
+        action: Some(ChordAction::Attention(CycleDir::Next)),
+    },
+    WallChord {
+        section: SectionId::Canvas,
+        code: "KeyJ",
+        shift: Some(true),
+        mode: None,
+        key: "J",
+        does: "focus the previous agent waiting on you",
+        action: Some(ChordAction::Attention(CycleDir::Prev)),
     },
     WallChord {
         section: SectionId::Canvas,
@@ -1359,6 +1379,13 @@ pub fn resolve_chord_action(
         }
         ChordAction::FitAll => Some(WallCommand::FitAll),
         ChordAction::GoUnit(n) => Some(WallCommand::Verb(vec!["wall.go".into(), n.to_string()])),
+        ChordAction::Attention(dir) => Some(verb([
+            "wall.attention",
+            match dir {
+                CycleDir::Next => "next",
+                CycleDir::Prev => "prev",
+            },
+        ])),
         ChordAction::ToggleSnap => Some(verb(["wall.snap", "toggle"])),
         ChordAction::ToggleGrid => Some(verb(["wall.grid", "toggle"])),
         ChordAction::ToggleSidebar => Some(verb(["wall.sidebar", "toggle"])),

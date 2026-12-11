@@ -780,6 +780,19 @@ pub trait WallApi {
     fn go_to_unit(&mut self, _n: usize) -> Result<String, String> {
         Err("this wall does not count its groups".into())
     }
+    /// Focus and frame the unit (group or shown terminal) named `id`; returns its id.
+    fn go_to_unit_id(&mut self, _id: &str) -> Result<String, String> {
+        Err("this wall does not navigate by unit id".into())
+    }
+    /// Focus and frame the next (`dir >= 0`) or previous (`dir < 0`) terminal whose agent
+    /// is waiting on a person, in row order.
+    fn attention(&mut self, _dir: i32) -> Result<Option<String>, String> {
+        Err("this wall does not track waiting agents".into())
+    }
+    /// Center the visible viewport (beside docked UI) on world `(x, y)` at current zoom.
+    fn pan_to(&mut self, _x: f64, _y: f64) -> Result<(), String> {
+        Err("this wall does not pan by verb".into())
+    }
     fn close_terminal(&mut self, id: &str) -> Result<CommandReply, String>;
     fn rename_terminal(&mut self, id: &str, name: &str) -> Result<(), String>;
     fn terminal_name(&self, id: &str) -> String;
@@ -1746,16 +1759,75 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.go",
-        "<n>",
-        "Focus and frame the nth group or loose terminal, counting in reading order (top row first, left to right): what ⌘1…⌘9 do",
+        "<n|unit>",
+        "Focus and frame the nth group or loose terminal (reading order, ⌘1…⌘9), or the unit with that id",
         |args, wall| {
-            let n: usize = args
+            let Some(arg) = args.first().filter(|a| !a.is_empty()) else {
+                return Err("wall.go: expected a number from 1 or a unit id".to_owned());
+            };
+            if let Ok(n) = arg.parse::<usize>() {
+                if n == 0 {
+                    return Err("wall.go: expected a number from 1".to_owned());
+                }
+                let id = wall.go_to_unit(n)?;
+                return Ok(CommandReply::ok(
+                    format!("went to {id}"),
+                    Some(json!({ "id": id, "n": n })),
+                ));
+            }
+            let id = wall.go_to_unit_id(arg)?;
+            Ok(CommandReply::ok(
+                format!("went to {id}"),
+                Some(json!({ "id": id })),
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.attention",
+        "[next|prev]",
+        "Focus and frame the next or previous terminal whose agent is waiting on you, in row order (⌘J / ⌘⇧J)",
+        |args, wall| {
+            let dir = match args.first().map_or("next", String::as_str) {
+                "next" => 1,
+                "prev" => -1,
+                other => {
+                    return Err(format!(
+                        "wall.attention takes next or prev, not '{other}'"
+                    ))
+                }
+            };
+            let to = wall.attention(dir)?;
+            let msg = match &to {
+                Some(id) => format!("focused {id}"),
+                None => "no agent waiting".to_owned(),
+            };
+            Ok(CommandReply::ok(msg, Some(json!({ "id": to }))))
+        },
+    );
+
+    reg(
+        router,
+        "wall.pan",
+        "<x> <y>",
+        "Center the visible viewport on world coordinates (x, y) at the current zoom",
+        |args, wall| {
+            let x: f64 = args
                 .first()
-                .and_then(|a| a.parse().ok())
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| "wall.go: expected a number from 1".to_owned())?;
-            let id = wall.go_to_unit(n)?;
-            Ok(CommandReply::ok(format!("went to {id}"), Some(json!({ "id": id, "n": n }))))
+                .and_then(|s| s.parse().ok())
+                .filter(|v: &f64| v.is_finite())
+                .ok_or_else(|| "wall.pan: expected finite <x> <y>".to_owned())?;
+            let y: f64 = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .filter(|v: &f64| v.is_finite())
+                .ok_or_else(|| "wall.pan: expected finite <x> <y>".to_owned())?;
+            wall.pan_to(x, y)?;
+            Ok(CommandReply::ok(
+                format!("panned to ({x:.1}, {y:.1})"),
+                Some(json!({ "x": x, "y": y })),
+            ))
         },
     );
 
@@ -5452,8 +5524,8 @@ mod tests {
         // wall.agent.{new,form} + wall.kit
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
-        // .practice.propose} + wall.arrange + wall.go + call + help.
-        assert_eq!(cmds.len(), 131);
+        // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.pan + call + help.
+        assert_eq!(cmds.len(), 133);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

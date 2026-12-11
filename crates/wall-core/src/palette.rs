@@ -411,6 +411,12 @@ fn build_actions(
             effect: run_cmd(["wall.arrange", "auto", "toggle"], true),
         },
         RawAction {
+            id: "attention-next".to_string(),
+            label: "next agent waiting on you".to_string(),
+            detail: chord_label(p, &["J"], false),
+            effect: run_cmd(["wall.attention", "next"], true),
+        },
+        RawAction {
             id: "tie-wires".to_string(),
             label: "tie wires with a clip…".to_string(),
             detail: "⌥⇧-drag".to_string(),
