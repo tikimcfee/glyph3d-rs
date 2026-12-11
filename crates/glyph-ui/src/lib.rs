@@ -9,9 +9,10 @@ pub mod layout;
 pub mod theme;
 
 pub use chrome::{
-    build_minimap, build_palette, build_status_bar, build_title_bar, MinimapModel, MinimapWindow,
-    MinimapWorkspace, PaletteModel, StatusBarModel, TitleBarModel,
+    build_minimap, build_palette, build_status_bar, build_status_bar_ext, build_title_bar,
+    build_window_frame, MinimapModel, MinimapWindow, MinimapWorkspace, PaletteModel,
+    StatusBarModel, TitleBarModel,
 };
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
-pub use layout::{solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
+pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use theme::{Color, ThemePatch, ThemeTokens};
