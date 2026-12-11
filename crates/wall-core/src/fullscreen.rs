@@ -793,6 +793,26 @@ impl WallFullscreen {
         }
     }
 
+    /// Refit after the column under a maximize changed (a tab switched, its
+    /// layout toggled, a member come or gone): a maximized column takes its
+    /// members again first, so one shown newly has its canvas size saved
+    /// before the refit resizes it, and one no longer shown gets its own back.
+    pub fn refresh(&mut self, host: &mut impl FullscreenHost) {
+        match self.group_id().map(str::to_owned) {
+            Some(gid) if host.group(&gid).is_some() => {
+                let shown = shown_of(host, &gid);
+                if shown.is_empty() {
+                    self.exit(host);
+                } else {
+                    self.retake_members(host, &shown);
+                }
+            }
+            _ => {
+                self.refit(host);
+            }
+        }
+    }
+
     /// The maximized column now shows `shown`: give back what it no longer
     /// shows (a tab switched away from, keeping its canvas size and spot),
     /// remember the canvas of what it shows newly, and refit.

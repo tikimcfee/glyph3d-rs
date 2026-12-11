@@ -13159,3 +13159,50 @@ fn undoing_the_maximized_columns_grouping_ends_maximize() {
     );
     assert_eq!(h.wall.snapshot().fullscreen, None);
 }
+
+/// Switching tabs, or stack and tabs, while a column is maximized keeps
+/// every member's canvas size for the way out (rvg-6).
+#[test]
+fn tab_switches_and_layout_changes_while_maximized_keep_canvas_sizes() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2} {t3}"));
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    h.settle();
+    let size = |h: &Harness, id: &str| {
+        let t = h.wall.terminal(id).unwrap();
+        (t.cols, t.rows)
+    };
+    // Canvas sizes as tabs (one cell each).
+    h.run_ok(&format!("wall.column.tabs on {gid}"));
+    h.run_ok(&format!("wall.focus {t1}"));
+    for id in [&t2, &t3, &t1] {
+        h.run_ok(&format!("wall.focus {id}"));
+        h.settle();
+    }
+    let canvas: Vec<(u32, u32)> = [&t1, &t2, &t3].iter().map(|id| size(&h, id)).collect();
+
+    h.run_ok("wall.maximize on");
+    h.settle();
+    h.key_press("ArrowDown", "ArrowDown", MODS_META);
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
+    h.run_ok("wall.maximize off");
+    h.settle();
+    let after: Vec<(u32, u32)> = [&t1, &t2, &t3].iter().map(|id| size(&h, id)).collect();
+    assert_eq!(after, canvas, "a tab switched to while maximized");
+
+    // ⌘E twice while maximized: tabs to a stack and back.
+    h.run_ok("wall.maximize on");
+    h.settle();
+    h.key_press("e", "KeyE", MODS_META);
+    h.settle();
+    h.key_press("e", "KeyE", MODS_META);
+    h.settle();
+    h.run_ok("wall.maximize off");
+    h.settle();
+    let after: Vec<(u32, u32)> = [&t1, &t2, &t3].iter().map(|id| size(&h, id)).collect();
+    assert_eq!(after, canvas, "stack and tabs while maximized");
+}

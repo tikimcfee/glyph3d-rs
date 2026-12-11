@@ -2156,7 +2156,7 @@ impl WallCore {
                     relayout_gids: Vec::new(),
                     ui_covers_left: self.ui_covers_left,
                 };
-                self.fullscreen.refit(&mut bridge);
+                self.fullscreen.refresh(&mut bridge);
                 relayout_gids.extend(bridge.relayout_gids);
             }
             refit_fs = next_refit;
