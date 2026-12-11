@@ -670,6 +670,10 @@ impl Groups {
                 for id in out.iter().chain(&members) {
                     wall.restore_terminal_box(id);
                 }
+                // A maximize on it ends ([`crate::fullscreen::WallFullscreen::refresh`]).
+                if wall.fullscreen_group_id() == Some(gid.as_str()) {
+                    wall.refit_fullscreen();
+                }
                 continue;
             }
             let any_shown = members.iter().any(|id| wall.is_shown(id));

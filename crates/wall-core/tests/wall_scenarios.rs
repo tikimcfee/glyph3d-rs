@@ -15744,3 +15744,37 @@ fn a_split_in_another_column_while_maximized_relays_the_column_left() {
         ta.position.x
     );
 }
+
+/// Taking one of two members out of a maximized column dissolves it, and the maximize on
+/// it ends (as an ungroup's does): both get their canvas back and the hold on another
+/// device's member is let go, not left on a column that is gone.
+#[test]
+fn a_maximized_column_dissolved_by_a_remove_ends_its_maximize() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ph", Some(handset_owner()));
+    h.run_ok(&format!("wall.group {t1} ph"));
+    h.settle();
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    let canvas_cols = h.wall.terminal(&t1).unwrap().cols;
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    grant_hold(&mut h, "ph", 105, 14);
+    h.settle();
+    ownership_asks(&mut h);
+
+    h.run_ok("wall.group.remove ph");
+    h.settle();
+    assert!(
+        h.wall.groups().group(&gid).is_none(),
+        "the column dissolved"
+    );
+    assert!(!h.wall.fullscreen().active(), "its maximize ended");
+    assert_eq!(ownership_asks(&mut h), ["release ph"]);
+    assert_eq!(
+        h.wall.terminal(&t1).unwrap().cols,
+        canvas_cols,
+        "t1's canvas back"
+    );
+    assert!(elevated(&mut h).is_empty());
+}
