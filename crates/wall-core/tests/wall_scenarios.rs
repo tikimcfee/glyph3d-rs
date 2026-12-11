@@ -13937,3 +13937,35 @@ fn a_panel_dragged_while_maximized_refits_once_it_settles() {
         "narrower: {asked:?}"
     );
 }
+
+/// Closing the shown tab of a maximized tabs column of three: the tab shown
+/// in its place has its canvas size saved before the refit, so when it is
+/// hidden again (a tab switch) it gets that size back, not the fullscreen one.
+#[test]
+fn closing_the_shown_tab_while_maximized_keeps_the_next_tabs_canvas_size() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    h.run_ok(&format!("wall.group {} {} {}", ids[0], ids[1], ids[2]));
+    let gid = h.wall.groups().group_of(&ids[0]).unwrap();
+    h.run_ok(&format!("wall.column.tabs on {gid}"));
+    h.run_ok(&format!("wall.focus {}", ids[0]));
+    h.settle();
+    let size = |h: &Harness, id: &str| {
+        let t = h.wall.terminal(id).unwrap();
+        (t.cols, t.rows)
+    };
+    let canvas = size(&h, &ids[1]);
+    h.run_ok("wall.maximize on");
+    h.settle();
+    h.wall.terminal_ended(&ids[0]);
+    h.pump();
+    h.settle();
+    assert!(h.wall.fullscreen().maximized(), "still maximized on two");
+    assert_ne!(size(&h, &ids[1]), canvas, "shown in its place, fullscreen");
+    h.run_ok(&format!("wall.focus {}", ids[2]));
+    h.settle();
+    assert_eq!(size(&h, &ids[1]), canvas, "hidden again, its canvas size");
+    h.run_ok("wall.maximize off");
+    h.settle();
+    assert_eq!(size(&h, &ids[1]), canvas, "and after the maximize");
+}

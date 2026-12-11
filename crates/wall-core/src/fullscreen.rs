@@ -1018,12 +1018,9 @@ impl WallFullscreen {
             self.exit(host);
             return;
         }
-        if let Some(ref state) = self.state {
-            host.set_saved_fullscreen(Some(state.clone()));
-        }
-        let elevated = self.elevated_ids(host);
-        host.apply_canvas(&elevated);
-        self.refit(host);
+        // A tab shown newly in its place has its canvas size saved before
+        // the refit resizes it.
+        self.retake_members(host, &shown);
         host.emit();
     }
 
