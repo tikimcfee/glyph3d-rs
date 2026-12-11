@@ -375,6 +375,7 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "arrangeBy",
     "arrangeGap",
     "arrangeRowGap",
+    "deskCentering",
     "columnWidths",
     "minimap",
     "menuHint",
@@ -499,6 +500,9 @@ pub struct WallConfig {
     pub arrange_gap: f64,
     /// World gap the rows keep between one row and the next.
     pub arrange_row_gap: f64,
+    /// How an entered desktop's view follows its active column (niri's
+    /// `center-focused-column`): `never` (fit), `always` (centre), `on-overflow`.
+    pub desk_centering: String,
     /// Comma-separated width presets as fractions of the view at reading zoom
     /// (`wall.column.width next|prev`, `⌘R` / `⌘⇧R`).
     pub column_widths: String,
@@ -597,6 +601,7 @@ impl Default for WallConfig {
             arrange_by: crate::arrange::ArrangeBy::Host,
             arrange_gap: 6.0,
             arrange_row_gap: 18.0,
+            desk_centering: "never".to_string(),
             column_widths: COLUMN_WIDTHS_DEFAULT.to_string(),
             minimap: true,
             grid_show: true,
@@ -715,6 +720,7 @@ impl WallConfig {
             "arrangeBy" => KnobValue::Text(self.arrange_by.as_str().to_string()),
             "arrangeGap" => KnobValue::Number(self.arrange_gap),
             "arrangeRowGap" => KnobValue::Number(self.arrange_row_gap),
+            "deskCentering" => KnobValue::Text(self.desk_centering.clone()),
             "columnWidths" => KnobValue::Text(self.column_widths.clone()),
             "minimap" => KnobValue::Bool(self.minimap),
             "menuHint" => KnobValue::Bool(self.menu_hint),
@@ -853,6 +859,7 @@ impl WallConfig {
             }
             "arrangeGap" => self.arrange_gap = num(checked),
             "arrangeRowGap" => self.arrange_row_gap = num(checked),
+            "deskCentering" => self.desk_centering = text(checked).to_string(),
             "columnWidths" => self.column_widths = text(checked).to_string(),
             "minimap" => self.minimap = flag(checked),
             "menuHint" => self.menu_hint = flag(checked),
@@ -919,8 +926,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 69);
-        assert_eq!(KNOBS.len(), 69);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 70);
+        assert_eq!(KNOBS.len(), 70);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

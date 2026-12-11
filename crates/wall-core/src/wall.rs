@@ -951,6 +951,16 @@ pub(crate) fn desk_view(model: &WallModel, ui_covers: UiCovers) -> (f64, f64) {
     )
 }
 
+/// The `deskCentering` knob as a [`crate::desktop::Centering`] (`never`, `always`,
+/// `on-overflow`; anything else is `never`).
+fn desk_centering(knob: &str) -> crate::desktop::Centering {
+    match knob {
+        "always" => crate::desktop::Centering::Always,
+        "on-overflow" => crate::desktop::Centering::OnOverflow,
+        _ => crate::desktop::Centering::Never,
+    }
+}
+
 /// How wide the insert hint is drawn while a unit is dragged along the rows, in px.
 const INSERT_HINT_PX: f64 = 6.0;
 
@@ -1140,6 +1150,11 @@ struct WallCore {
     /// The unit a person just dropped into a slot by hand: the next layout moves
     /// no camera for it.
     strip_dropped: Option<String>,
+    /// The desktop entered (desktops D2): the camera frames its view and follows its
+    /// active column; `None` on the canvas.
+    entered: Option<String>,
+    /// Where the camera was on the canvas when a desktop was entered, for leaving.
+    entered_from: Option<CameraPose>,
     /// A pointer gesture is under way (as the pointer said after its last event):
     /// the rows wait for it to end before they are laid out again.
     pointer_busy: bool,
@@ -2054,6 +2069,8 @@ impl WallCore {
             pointer_busy: false,
             strip_spots: HashMap::new(),
             strip_dropped: None,
+            entered: None,
+            entered_from: None,
             ui_covers: UiCovers::default(),
             window_hidden: false,
             durable_sizes: HashMap::new(),
@@ -2813,6 +2830,8 @@ impl WallCore {
         if self.fullscreen.active() {
             let owned = target_id.to_owned();
             self.with_fullscreen(|fs, host| fs.on_focus(host, &owned));
+        } else if self.desk_on_focus(target_id) {
+            // Inside an entered desktop, its view follows (the one camera controller).
         } else if frame {
             self.frame_terminal(target_id);
         }
@@ -3377,6 +3396,11 @@ impl WallCore {
         let Some((id, is_group)) = n.checked_sub(1).and_then(|i| units.get(i)).cloned() else {
             return Err(format!("no unit {n}: the wall has {}", units.len()));
         };
+        // A desktop is entered (⌘1…⌘9).
+        if self.groups.desktop(&id).is_some() {
+            self.desk_enter(&id)?;
+            return Ok(id);
+        }
         self.focus_and_frame_unit(&id, is_group)
     }
 
@@ -4216,6 +4240,164 @@ impl WallCore {
             .count();
         self.set_strips(state);
         changed
+    }
+
+    // ── Desktops on the canvas (desktops D2) ────────────────────────────────
+
+    /// The spacing desktops lay their columns out with (`deskGap`, `deskPad`).
+    fn desk_spacing(&self) -> crate::desktop::Spacing {
+        let view = self.read_groups_view();
+        self.groups.spacing(&view)
+    }
+
+    /// Desktop `d`'s view (w, h) in world units at scale 1: its own `size`, else the
+    /// canvas viewport's ([`desk_view`]).
+    fn desk_view_size(&self, d: &crate::desktop::Desktop) -> (f64, f64) {
+        d.size
+            .unwrap_or_else(|| desk_view(&self.model, self.ui_covers))
+    }
+
+    /// Where desktop `gid`'s view is in the world now: from its strip's top-left (the
+    /// group's origin), the view's left edge along the strip ([`Desktop::view_x`]), the
+    /// view's size, all drawn at the desktop's `scale`.
+    ///
+    /// [`Desktop::view_x`]: crate::desktop::Desktop::view_x
+    fn desk_view_rect(&self, gid: &str) -> Option<Rect> {
+        let d = self.groups.desktop(gid)?;
+        let origin = self.groups.group(gid)?.origin?;
+        let (w, h) = self.desk_view_size(d);
+        let x = d.view_x(w, self.desk_spacing());
+        let s = d.scale.max(1e-6);
+        Some(Rect {
+            min_x: origin.x + x * s,
+            max_x: origin.x + (x + w) * s,
+            min_y: origin.y - h * s,
+            max_y: origin.y,
+        })
+    }
+
+    /// The camera pose that frames desktop `gid`'s view exactly in the area beside the
+    /// UI: at the reading zoom (over the desktop's scale), so its panes, laid out for
+    /// that view, need no resize.
+    fn desk_view_pose(&self, gid: &str) -> Option<CameraPose> {
+        let rect = self.desk_view_rect(gid)?;
+        Some(self.fit_target_in_dock(rect, 1.0, f64::INFINITY))
+    }
+
+    /// The desktop entered, if any.
+    fn entered(&self) -> Option<&str> {
+        self.entered
+            .as_deref()
+            .filter(|gid| self.groups.desktop(gid).is_some())
+    }
+
+    /// `wall.desk.enter <id>`: enter desktop `gid` (a desktop's id, or a pane's: its
+    /// desktop): the camera eases to frame its view, and its active pane takes focus. From
+    /// the canvas, where the camera was is kept for [`Self::desk_leave`].
+    fn desk_enter(&mut self, id: &str) -> Result<String, String> {
+        let gid = if self.groups.desktop(id).is_some() {
+            id.to_owned()
+        } else {
+            self.groups
+                .group_of(id)
+                .filter(|g| self.groups.desktop(g).is_some())
+                .ok_or_else(|| format!("no desktop '{id}'"))?
+        };
+        if self.fullscreen.active() {
+            self.with_fullscreen(|fs, host| fs.exit(host));
+        }
+        if self.entered().is_none() {
+            self.entered_from = Some(self.camera_goal());
+        }
+        self.entered = Some(gid.clone());
+        // A pane named: it becomes the desktop's active one.
+        if id != gid {
+            let pane = id.to_owned();
+            let _ = self.with_groups(|g, host| g.edit_desktop(host, &gid, |d| d.focus(&pane)));
+        }
+        let active = self
+            .groups
+            .desktop(&gid)
+            .and_then(|d| d.active_pane().cloned());
+        if let Some(pane) = active {
+            self.model.set_focused_raw(Some(&pane), true);
+            self.apply_z_order();
+        }
+        self.desk_frame(&gid);
+        self.model.notify_changed();
+        Ok(format!("entered {gid}"))
+    }
+
+    /// `wall.desk.leave`: back to the canvas, the camera where it was before entering
+    /// (else showing the whole desktop). Focus stays.
+    fn desk_leave(&mut self) -> Result<String, String> {
+        let Some(gid) = self.entered.take() else {
+            return Err("no desktop is entered".into());
+        };
+        let back = self.entered_from.take();
+        match back {
+            Some(pose) => self.model.camera_mut().ease_to(pose),
+            None => {
+                if let Some(rect) = self
+                    .unit_list(self.model.camera().zoom())
+                    .into_iter()
+                    .find(|u| u.id == gid)
+                    .map(|u| u.rect)
+                {
+                    self.reveal(rect);
+                }
+            }
+        }
+        self.model.notify_changed();
+        Ok(format!("left {gid}"))
+    }
+
+    /// Ease the camera onto entered desktop `gid`'s view.
+    fn desk_frame(&mut self, gid: &str) {
+        if let Some(pose) = self.desk_view_pose(gid) {
+            self.pending_quench_wheel = true;
+            self.model.camera_mut().ease_to(pose);
+        }
+    }
+
+    /// Focus moved to pane `id`. In the entered desktop, it becomes that desktop's active
+    /// pane and the view follows its column ([`Desktop::view_target`], from the column
+    /// active before); in another desktop while one is entered, that one is entered.
+    /// Whether this desktop controller moves the camera (nothing else should then).
+    ///
+    /// [`Desktop::view_target`]: crate::desktop::Desktop::view_target
+    fn desk_on_focus(&mut self, id: &str) -> bool {
+        let Some(entered) = self.entered().map(str::to_owned) else {
+            return false;
+        };
+        let Some(gid) = self.groups.group_of(id) else {
+            return false;
+        };
+        if gid != entered {
+            return self.desk_enter(id).is_ok();
+        }
+        let pane = id.to_owned();
+        let came_from = self.groups.desktop(&gid).map(|d| d.active);
+        let _ = self.with_groups(|g, host| g.edit_desktop(host, &gid, |d| d.focus(&pane)));
+        self.desk_follow(&gid, came_from);
+        true
+    }
+
+    /// The view of entered desktop `gid` follows its active column the niri way
+    /// (`deskCentering`), from column `came_from`; the offset is stored back and the
+    /// camera eases there.
+    fn desk_follow(&mut self, gid: &str, came_from: Option<usize>) {
+        let Some(d) = self.groups.desktop(gid) else {
+            return;
+        };
+        let spacing = self.desk_spacing();
+        let (w, _) = self.desk_view_size(d);
+        let centering = desk_centering(&self.model.config().desk_centering);
+        let came_from = came_from.filter(|&c| c != d.active);
+        let x = d.view_target(w, spacing, centering, came_from);
+        let _ =
+            self.with_groups(|g, host| g.edit_desktop(host, gid, |d| d.set_view_x(x, w, spacing)));
+        self.desk_frame(gid);
     }
 
     /// The unit a drag of `id` (a title bar, a header) moves on the rows: a lone
@@ -7818,6 +8000,14 @@ impl WallApi for WallCore {
 
     fn go_to_unit(&mut self, n: usize) -> Result<String, String> {
         WallCore::go_to_unit(self, n)
+    }
+
+    fn desk_enter(&mut self, id: &str) -> Result<String, String> {
+        WallCore::desk_enter(self, id)
+    }
+
+    fn desk_leave(&mut self) -> Result<String, String> {
+        WallCore::desk_leave(self)
     }
 
     fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {

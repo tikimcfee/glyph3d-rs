@@ -230,6 +230,7 @@ impl KnobDef {
 
 pub(crate) const RENDER_LOOP_OPTIONS: &[&str] = &["demand", "always"];
 pub(crate) const ARRANGE_BY_OPTIONS: &[&str] = &["host", "name"];
+pub(crate) const DESK_CENTERING_OPTIONS: &[&str] = &["never", "always", "on-overflow"];
 pub(crate) const AGENT_SIDE_OPTIONS: &[&str] = &["right", "left", "top", "bottom"];
 pub(crate) const GROUP_LAYOUT_OPTIONS: &[&str] = &["stack", "tabs"];
 pub(crate) const OPTION_AS_ALT_OPTIONS: &[&str] = &["auto", "true", "false"];
@@ -681,6 +682,16 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
                 unit: None,
             },
             description: "World units between the bottom of one row and the top of the next.",
+        },
+    ),
+    (
+        "deskCentering",
+        KnobDef {
+            section: "canvas",
+            label: "Desktop view follows",
+            summary: "Inside a desktop, how the view follows the column you move to.",
+            kind: KnobKind::Enum { options: DESK_CENTERING_OPTIONS },
+            description: "never: move only as far as shows the column whole; always: centre it; on-overflow: fit when it and the column you came from fit side by side, else centre.",
         },
     ),
     (
@@ -2145,6 +2156,7 @@ mod tests {
                     "arrangeBy",
                     "arrangeGap",
                     "arrangeRowGap",
+                    "deskCentering",
                     "columnWidths",
                     "minimap",
                 ],
@@ -2215,7 +2227,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 69);
+        assert_eq!(all.len(), 70);
     }
 
     #[test]
@@ -2243,14 +2255,14 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 66);
+        assert_eq!(v.matched, 67);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
             vec![
                 ("terminals", 8),
                 ("text", 9),
-                ("canvas", 15),
+                ("canvas", 16),
                 ("groups", 6),
                 ("fullscreen", 3),
                 ("selection", 6),

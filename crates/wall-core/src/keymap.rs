@@ -169,8 +169,11 @@ pub enum ChordAction {
     UngroupFocused,
     /// Fit every shown terminal in view.
     FitAll,
-    /// Go to the nth group or loose terminal in reading order (`wall.go n`).
+    /// Go to the nth group or loose terminal in reading order (`wall.go n`); a desktop is
+    /// entered.
     GoUnit(u8),
+    /// Leave the entered desktop for the canvas (`wall.desk.leave`).
+    DeskLeave,
     /// Focus the next or previous terminal whose agent is waiting on you (`wall.attention`).
     Attention(CycleDir),
     /// Toggle overview mode (`wall.overview toggle`).
@@ -484,6 +487,15 @@ pub const KEYMAP: &[WallChord] = &[
         key: "G",
         does: "ungroup the focused terminal's group",
         action: Some(ChordAction::UngroupFocused),
+    },
+    WallChord {
+        section: SectionId::Canvas,
+        code: "Escape",
+        shift: Some(false),
+        mode: None,
+        key: "Esc",
+        does: "leave the entered desktop for the canvas",
+        action: Some(ChordAction::DeskLeave),
     },
     WallChord {
         section: SectionId::Canvas,
@@ -1443,6 +1455,7 @@ pub fn resolve_chord_action(
             },
         ])),
         ChordAction::ToggleOverview => Some(verb(["wall.overview", "toggle"])),
+        ChordAction::DeskLeave => Some(verb(["wall.desk.leave"])),
         ChordAction::ColumnWidth(dir) => Some(verb([
             "wall.column.width",
             match dir {

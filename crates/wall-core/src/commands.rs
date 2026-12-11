@@ -709,6 +709,7 @@ fn value_display(v: &Value) -> String {
 const NO_HISTORY: &str = "this wall keeps no layout history";
 
 const NO_STRIPS: &str = "this wall has no strips";
+const NO_DESKS: &str = "this wall has no desktops";
 
 pub trait WallApi {
     // ── Terminals, visibility, focus & framing ───────────────────────────
@@ -800,6 +801,15 @@ pub trait WallApi {
     /// `wall.strip.move <left|right|up|down>`: move the focused unit along the rows.
     fn strip_move(&mut self, _dir: &str) -> Result<String, String> {
         Err(NO_STRIPS.into())
+    }
+    /// `wall.desk.enter <id>`: enter a desktop (by its id or a pane's): the camera frames
+    /// its view; the desktop entered.
+    fn desk_enter(&mut self, _id: &str) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.leave`: back to the canvas.
+    fn desk_leave(&mut self) -> Result<String, String> {
+        Err(NO_DESKS.into())
     }
     /// `wall.strip.consume <left|right> [id]`: terminal `id` (default: the focused
     /// one, else focused first) into the next column, or out of its own.
@@ -1832,6 +1842,31 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 format!("sorted: {n} row(s) changed order"),
                 Some(json!({ "rows": n })),
             ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.enter",
+        "<id>",
+        "Enter a desktop (by its id, or a pane's: its desktop, that pane active): the camera frames the desktop's view, with no resize (⌘1…⌘9, a click on its header)",
+        |args, wall| {
+            let Some(id) = args.first().filter(|a| !a.is_empty()) else {
+                return Err("name a desktop".into());
+            };
+            let said = wall.desk_enter(id)?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.leave",
+        "",
+        "Leave the entered desktop for the canvas, the camera back where it was (⌘Esc)",
+        |_args, wall| {
+            let said = wall.desk_leave()?;
+            Ok(CommandReply::ok(said, None))
         },
     );
 
@@ -5591,8 +5626,9 @@ mod tests {
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
         // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.column.width
-        // + wall.overview + wall.pan + wall.strip.{focus,move,consume,float,sort} + call + help.
-        assert_eq!(cmds.len(), 139);
+        // + wall.overview + wall.pan + wall.strip.{focus,move,consume,float,sort}
+        // + wall.desk.{enter,leave} + call + help.
+        assert_eq!(cmds.len(), 141);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

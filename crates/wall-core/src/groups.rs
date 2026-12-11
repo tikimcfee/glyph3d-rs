@@ -352,7 +352,9 @@ impl Groups {
         gid: &str,
         _edit: impl FnOnce(&mut crate::desktop::Desktop) -> R,
     ) -> Result<R, GroupError> {
-        Err(GroupError::new(format!("no desktop '{gid}' yet (D1 seam stub)")))
+        Err(GroupError::new(format!(
+            "no desktop '{gid}' yet (D1 seam stub)"
+        )))
     }
     pub fn spacing<W: WallHost>(&self, _wall: &W) -> crate::desktop::Spacing {
         crate::desktop::Spacing { gap: 1.0, pad: 1.0 }
