@@ -908,7 +908,7 @@ impl Groups {
         let other_id = order[other_index].clone();
         let mut order = order;
         order.swap(index, other_index);
-        let members = self.with_hidden(wall, &group, &order);
+        let members = Self::with_hidden(&group, &order);
         self.commit(wall, &gid, Group { members, ..group }, &[])?;
         Ok(Some(other_id))
     }
@@ -1136,10 +1136,14 @@ impl Groups {
             .group_of(id)
             .ok_or_else(|| GroupError::new(format!("'{id}' is in no group")))?;
         let group = self.get(&gid)?.clone();
+        // A tabs column has one cell: a tab dropped goes back to it.
+        if group.layout == GroupLayout::Tabs {
+            return self.relayout(wall, &gid);
+        }
         let shown = self.shown_members(wall, &gid)?;
         let mut order: Vec<String> = shown.into_iter().filter(|m| m != id).collect();
         order.insert(drop.to, id.to_string());
-        let members = self.with_hidden(wall, &group, &order);
+        let members = Self::with_hidden(&group, &order);
         self.commit(wall, &gid, Group { members, ..group }, &[])
     }
 
@@ -1381,19 +1385,22 @@ impl Groups {
         out
     }
 
-    fn with_hidden<W: WallHost>(
-        &self,
-        wall: &W,
-        group: &Group,
-        shown_order: &[String],
-    ) -> Vec<String> {
-        let mut shown_iter = shown_order.iter();
+    /// `group`'s members with the ones `order` names put in `order`'s order,
+    /// in the places those members held; every other member stays where it
+    /// is. A member is never lost or doubled, whatever `order` holds.
+    fn with_hidden(group: &Group, order: &[String]) -> Vec<String> {
+        let named: HashSet<&str> = order
+            .iter()
+            .map(String::as_str)
+            .filter(|id| group.members.iter().any(|m| m == id))
+            .collect();
+        let mut next = order.iter().filter(|id| named.contains(id.as_str()));
         group
             .members
             .iter()
             .map(|member| {
-                if wall.is_shown(member) {
-                    shown_iter.next().cloned().unwrap_or_else(|| member.clone())
+                if named.contains(member.as_str()) {
+                    next.next().cloned().unwrap_or_else(|| member.clone())
                 } else {
                     member.clone()
                 }
@@ -2651,6 +2658,34 @@ mod tests {
         groups2.insert_below(&mut wall2, &g1, "a", "b").unwrap();
         assert_eq!(groups2.get(&g1).unwrap().members, ["a", "b"]);
         assert_eq!(groups2.group(&g2), None);
+    }
+
+    #[test]
+    fn a_tab_dragged_and_dropped_keeps_every_member_once() {
+        let (mut wall, mut groups, gid) = three_stacked();
+        groups
+            .set_layout(
+                &mut wall,
+                &gid,
+                GroupLayout::Tabs,
+                SetLayoutOptions::default(),
+            )
+            .unwrap();
+        groups.show_tab(&mut wall, &gid, "b").unwrap();
+        let cell = wall.terminals["b"].position;
+        wall.place_body("b", Point::new(cell.x + 500.0, cell.y - 300.0));
+        groups.drop_member(&mut wall, "b").unwrap();
+        assert_eq!(groups.get(&gid).unwrap().members, ["a", "b", "c"]);
+        assert_eq!(wall.terminals["b"].position, cell, "back in its cell");
+        groups
+            .set_layout(
+                &mut wall,
+                &gid,
+                GroupLayout::Stack,
+                SetLayoutOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(groups.shown_members(&wall, &gid).unwrap(), ["a", "b", "c"]);
     }
 
     /// Names shown terminals in tests: `a` is `A`.
