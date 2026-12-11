@@ -503,6 +503,65 @@ pub fn insert_hint(band: &RowBand, unit: &str, slot: usize, gap: f64, width: f64
     )
 }
 
+/// `state` with only the units `known` names, for comparing two layouts' rows: a
+/// row left empty goes, and the origin is left out (it is set once, by the first
+/// layout, and says nothing about order).
+pub fn only_known(state: &StripsState, known: &dyn Fn(&str) -> bool) -> StripsState {
+    StripsState {
+        rows: state
+            .rows
+            .iter()
+            .map(|r| StripRow {
+                id: r.id.clone(),
+                slots: r.slots.iter().filter(|s| known(s)).cloned().collect(),
+            })
+            .filter(|r| !r.slots.is_empty())
+            .collect(),
+        floating: state
+            .floating
+            .iter()
+            .filter(|s| known(s))
+            .cloned()
+            .collect(),
+        origin: None,
+    }
+}
+
+/// `to` (an undo's rows) with every unit `now` holds that `to` does not know put
+/// back where `now` has it: right of the nearest unit left of it on its row that
+/// the result holds there, else first on that row; floating stays floating. An
+/// older step never wipes a newer unit's place.
+pub fn keep_unknown(
+    to: &StripsState,
+    now: &StripsState,
+    known_to: &dyn Fn(&str) -> bool,
+) -> StripsState {
+    let mut out = to.clone();
+    for row in &now.rows {
+        for (i, id) in row.slots.iter().enumerate() {
+            if known_to(id) || out.holds(id) {
+                continue;
+            }
+            let after = row.slots[..i].iter().rev().find_map(|left| {
+                out.rows
+                    .iter()
+                    .find(|r| r.id == row.id)
+                    .and_then(|r| r.slots.iter().position(|s| s == left))
+            });
+            out.insert(id, &row.id, after.map_or(0, |p| p + 1));
+        }
+    }
+    for id in &now.floating {
+        if !known_to(id) && !out.holds(id) {
+            out.floating.insert(id.clone());
+        }
+    }
+    if out.origin.is_none() {
+        out.origin = now.origin;
+    }
+    out
+}
+
 /// Put every row's units in name order (`wall.strip.sort`): `key` gives a unit's.
 pub fn sort(state: &mut StripsState, key: &dyn Fn(&str) -> String) -> bool {
     let before = state.clone();
@@ -684,6 +743,31 @@ mod tests {
         let hint = insert_hint(&bands[0], "c", 1, 10.0, 4.0);
         assert_eq!((hint.min_x, hint.max_x), (103.0, 107.0));
         assert_eq!((hint.min_y, hint.max_y), (-50.0, 0.0));
+    }
+
+    #[test]
+    fn an_older_rows_state_keeps_the_newer_units_and_known_filters() {
+        let mut to = StripsState::default();
+        to.insert("a", "shells", 0);
+        to.insert("b", "shells", 1);
+        let mut now = StripsState::default();
+        now.insert("b", "shells", 0);
+        now.insert("a", "shells", 1);
+        now.insert("n", "shells", 2);
+        now.insert("m", "row:1", 0);
+        now.floating.insert("f".into());
+        let known = |id: &str| matches!(id, "a" | "b");
+        let back = keep_unknown(&to, &now, &known);
+        // The undo's order for what it knows; a newer unit right of the unit it
+        // stood right of (n was right of a).
+        assert_eq!(back.rows[0].slots, ["a", "n", "b"]);
+        assert_eq!(back.rows[1].id, "row:1");
+        assert_eq!(back.rows[1].slots, ["m"]);
+        assert!(back.floating.contains("f"));
+        let k = only_known(&now, &known);
+        assert_eq!(k.rows.len(), 1, "row:1 had nothing known: gone");
+        assert_eq!(k.rows[0].slots, ["b", "a"]);
+        assert!(k.floating.is_empty());
     }
 
     #[test]

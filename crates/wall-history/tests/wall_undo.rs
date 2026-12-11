@@ -1302,3 +1302,98 @@ fn undo_back_to_tile_group_with_closed_bottom_row_scales_height_via_groups() {
         "t1 must keep its 1-row height instead of stretching to 2x"
     );
 }
+
+// ── With the rows on (`strips`, the wall's default) ─────────────────────────
+
+/// A wall with the rows on, `ids` adopted in order, and a history.
+fn rows_wall(ids: &[&str]) -> Wall {
+    let mut wall = Wall::in_memory(WallOptions::default());
+    for id in ids {
+        wall.terminal_appeared(TerminalAppeared::adopted(*id, 80, 24));
+    }
+    wall.set_history(Box::new(LinearHistory::new()));
+    wall
+}
+
+fn rows(wall: &Wall) -> Vec<Vec<String>> {
+    wall.store()
+        .strips()
+        .rows
+        .iter()
+        .map(|r| r.slots.clone())
+        .collect()
+}
+
+fn person_whats(wall: &mut Wall) -> Vec<String> {
+    let log = wall.run("wall.history 20 person");
+    log.data.unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["what"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn with_rows_undo_passes_over_a_step_whose_terminal_closed() {
+    let mut wall = rows_wall(&["t1", "t2"]);
+    assert!(wall.config().strips);
+    ok(&mut wall, "wall.rename t2 build");
+    ok(&mut wall, "wall.close t2");
+    wall.terminal_ended("t2");
+    let reply = wall.run("wall.undo");
+    assert!(reply.is_err(), "nothing left to undo: {}", reply.text);
+    assert!(reply.text.contains("passed over"), "{}", reply.text);
+}
+
+#[test]
+fn with_rows_a_close_that_closes_up_its_row_is_a_barrier_not_the_persons_step() {
+    let mut wall = rows_wall(&["t1", "t2"]);
+    assert_eq!(rows(&wall), [["t1", "t2"]]);
+    let t2_before = at(&wall, "t2");
+    ok(&mut wall, "wall.close t1");
+    wall.terminal_ended("t1");
+    assert_ne!(at(&wall, "t2"), t2_before, "the row closed up");
+    let whats = person_whats(&mut wall);
+    assert!(!whats.iter().any(|w| w == "wall.close t1"), "{whats:?}");
+    let reply = wall.run("wall.undo");
+    assert!(reply.is_err(), "no step of the person's: {}", reply.text);
+}
+
+#[test]
+fn with_rows_an_older_step_keeps_a_newer_units_place() {
+    let mut wall = rows_wall(&["t1", "t2"]);
+    ok(&mut wall, "wall.focus t1");
+    ok(&mut wall, "wall.strip.move right");
+    assert_eq!(rows(&wall), [["t2", "t1"]]);
+    // t3, asked for at a point, floats there; then the move is undone.
+    ok(&mut wall, "wall.spawn 400 -400");
+    let request = wall
+        .drain_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            WallEffect::SpawnTerminal { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("the spawn asks for a terminal");
+    wall.terminal_appeared(TerminalAppeared::new("t3", 80, 24).answering(request));
+    assert!(wall.store().strips().floating.contains("t3"));
+    let reply = wall.run("wall.undo");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(rows(&wall), [["t1", "t2"]]);
+    assert!(
+        wall.store().strips().floating.contains("t3"),
+        "t3 still floats: the undo knew nothing of it"
+    );
+}
+
+#[test]
+fn with_rows_a_rows_only_step_is_logged() {
+    let mut wall = rows_wall(&["t1", "t2"]);
+    ok(&mut wall, "wall.strip.float on t2");
+    let whats = person_whats(&mut wall);
+    assert!(
+        whats.iter().any(|w| w == "wall.strip.float on t2"),
+        "{whats:?}"
+    );
+}

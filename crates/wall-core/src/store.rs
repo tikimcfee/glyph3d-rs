@@ -1173,7 +1173,23 @@ impl WallStore {
         if self.agent_views.remove(id).is_some() {
             changed = true;
         }
+        // A terminal forgotten (closed, ended, pruned) gives up its slot on the rows.
+        if self.strips.remove(id) {
+            changed = true;
+        }
         changed
+    }
+
+    /// Whether the store still keeps terminal `id` (a place, a name, an attach, a
+    /// mark): one not mounted yet, or unmounted for a while, keeps its slot on the
+    /// rows until it is forgotten.
+    pub fn knows_terminal(&self, id: &str) -> bool {
+        self.positions.contains_key(id)
+            || self.names.contains_key(id)
+            || self.attached.contains_key(id)
+            || self.hidden.contains(id)
+            || self.agent_views.contains_key(id)
+            || self.teamed.contains(id)
     }
 
     /// Atomically moves every persisted entry for `old_id` onto `new_id` (`positions`, `names`,
