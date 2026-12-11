@@ -14445,3 +14445,261 @@ fn leaving_before_a_hold_is_granted_only_releases_it() {
         "no take to give it back"
     );
 }
+
+// ── Hold review fixes (rvh, 2026-12-11) ──────────────────────────────────────
+
+/// The ResizeTerminal asks for `id` since the last call.
+fn resizes_of(h: &mut Harness, id: &str) -> Vec<(u32, u32)> {
+    h.pump();
+    let out = h
+        .resizes
+        .iter()
+        .filter(|(t, _, _)| t == id)
+        .map(|(_, c, r)| (*c, *r))
+        .collect();
+    h.resizes.clear();
+    out
+}
+
+fn reconnecting() -> wall_core::conn::PanelConnState {
+    wall_core::conn::PanelConnState::Reconnecting {
+        reason: wall_core::conn::ReconnectReason::HostOffline,
+        host: None,
+    }
+}
+
+fn live() -> wall_core::conn::PanelConnState {
+    wall_core::conn::PanelConnState::Live {
+        instance: "i".into(),
+        generation: 1,
+    }
+}
+
+/// rvh-1: a refusal after the hold is granted (a refit's resize too large) keeps the
+/// lease, and leaving fullscreen still releases it.
+#[test]
+fn a_refusal_after_the_grant_keeps_the_hold_and_its_release() {
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ph", Some(handset_owner()));
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ph");
+    ownership_asks(&mut h);
+    grant_hold(&mut h, "ph", 150, 40);
+    h.wall.set_viewport(1300.0, 800.0, 1.0);
+    h.settle();
+    h.wall
+        .terminal_resize_rejected("ph", wall_core::conn::ResizeRejectReason::TooLarge);
+    h.settle();
+    h.run_ok("wall.fullscreen off");
+    assert_eq!(ownership_asks(&mut h), ["release ph"]);
+}
+
+/// rvh-2: refits before the grant ask no second take; once granted, it is sized to what
+/// fullscreen wants by then.
+#[test]
+fn refits_before_the_grant_ask_once_and_the_size_follows_the_grant() {
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    let asks = ownership_asks(&mut h);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    h.wall.set_viewport(1300.0, 800.0, 1.0);
+    h.settle();
+    h.wall.set_viewport(1500.0, 950.0, 1.0);
+    h.settle();
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "one take out at a time"
+    );
+    let want = h.wall.model().terminal("ag").unwrap().box_size();
+    resizes_of(&mut h, "ag");
+    // termd grants the first ask, at its size.
+    let asked: Vec<u32> = asks[0]
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .split('x')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    assert_ne!(
+        (asked[0], asked[1]),
+        want,
+        "the window changed while it was out"
+    );
+    use wall_core::conn::Role;
+    h.wall.terminal_role("ag", Role::Own);
+    h.pump();
+    assert_eq!(resizes_of(&mut h, "ag").last(), Some(&want), "sized to now");
+}
+
+/// rvh-3: after the release nothing resizes it as ours until termd's role says the
+/// release is done, and re-entering fullscreen in that window asks a hold afterwards.
+#[test]
+fn a_hold_being_let_go_is_not_resized_as_ours_and_reentering_asks_after_it() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ph", Some(handset_owner()));
+    h.run_ok(&format!("wall.group {t1} ph"));
+    h.settle();
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    ownership_asks(&mut h);
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    assert!(ownership_asks(&mut h)
+        .iter()
+        .any(|a| a.starts_with("take ph ")));
+    grant_hold(&mut h, "ph", 150, 40);
+    resizes_of(&mut h, "ph");
+    h.run_ok("wall.maximize off");
+    h.settle();
+    assert_eq!(ownership_asks(&mut h), ["release ph"]);
+    assert_eq!(resizes_of(&mut h, "ph"), [], "no resize after the release");
+    // Back in before termd's role event: no take, no resize yet.
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new());
+    assert_eq!(resizes_of(&mut h, "ph"), []);
+    // termd: released, the handset owns it again. Now the hold is asked.
+    h.wall.terminal_role("ph", Role::Attach);
+    h.wall.terminal_owner("ph", Some(handset_owner()));
+    h.pump();
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].starts_with("take ph ") && asks[0].ends_with(" transient"),
+        "{asks:?}"
+    );
+}
+
+/// rvh-4 (wall side): a hold's connection drops (termd ends the lease with it); back live,
+/// nothing is resized as ours on the stale role, and once termd says it is not ours the
+/// hold is asked again (no recall by term-session: the wall is the only controller).
+#[test]
+fn a_hold_lost_with_its_connection_is_asked_again_once_termd_says_so() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    ownership_asks(&mut h);
+    grant_hold(&mut h, "ag", 150, 40);
+    resizes_of(&mut h, "ag");
+    h.wall.terminal_conn_state("ag", reconnecting());
+    h.wall.terminal_conn_state("ag", live());
+    h.settle();
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "no release to a dead lease"
+    );
+    assert_eq!(resizes_of(&mut h, "ag"), [], "not ours on a stale role");
+    h.wall.terminal_role("ag", Role::Attach);
+    h.wall.terminal_owner("ag", None);
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].ends_with(" transient"),
+        "{asks:?}"
+    );
+}
+
+/// rvh-5: a layout take refused without an owner (busy) is not asked on every relayout.
+#[test]
+fn a_layout_take_refused_without_an_owner_is_not_asked_again() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok(&format!("wall.group {t1} ag"));
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+    h.wall
+        .terminal_resize_rejected("ag", wall_core::conn::ResizeRejectReason::ReadOnly);
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group.add {gid} {t3}"));
+    h.settle();
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new());
+}
+
+/// rvh-6: a layout take out when the connection drops is asked again by the next layout.
+#[test]
+fn a_layout_take_lost_with_its_connection_is_asked_again() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok(&format!("wall.group {t1} ag"));
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+    h.wall.terminal_conn_state("ag", reconnecting());
+    h.wall.terminal_conn_state("ag", live());
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group.add {gid} {t3}"));
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].ends_with(" if_vacant"),
+        "{asks:?}"
+    );
+}
+
+/// rvh-7: a person's resize racing the layout's take answers for itself: its refusal
+/// opens the "Owned by … · Take & resize?" prompt.
+#[test]
+fn a_resize_racing_the_layout_take_keeps_its_prompt() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok(&format!("wall.group {t1} ag"));
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+    h.run_ok("terminal.resize ag 90 20");
+    assert!(ownership_asks(&mut h)
+        .iter()
+        .any(|a| a == "take ag 90x20 if_vacant"));
+    h.wall.terminal_resize_rejected(
+        "ag",
+        wall_core::conn::ResizeRejectReason::Owned(Some(handset_owner())),
+    );
+    assert!(
+        h.wall.model().pending_resize_confirm().is_some(),
+        "the person's prompt"
+    );
+}
+
+/// rvh-4, the other order: termd says the lease is over before the connection is back.
+#[test]
+fn a_hold_lost_with_its_connection_is_asked_again_when_the_role_comes_first() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    ownership_asks(&mut h);
+    grant_hold(&mut h, "ag", 150, 40);
+    h.wall.terminal_conn_state("ag", reconnecting());
+    h.wall.terminal_role("ag", Role::Attach);
+    h.wall.terminal_owner("ag", None);
+    h.settle();
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "not while it is away"
+    );
+    h.wall.terminal_conn_state("ag", live());
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].ends_with(" transient"),
+        "{asks:?}"
+    );
+}

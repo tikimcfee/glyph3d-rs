@@ -4949,6 +4949,18 @@ impl WallCore {
                 }
             }
         }
+        // Back to `Live` in fullscreen without owning it: its hold went with the old
+        // connection, so fullscreen fits it again (asking a fresh one).
+        if !leaving_live
+            && !was_live
+            && self.model.terminal(id).is_some_and(|t| !t.is_owner())
+            && self.fullscreen.active()
+            && self.fullscreen.has(&self.read_fs_view(), id)
+        {
+            self.with_fullscreen(|fs, host| {
+                fs.refit(host);
+            });
+        }
         if !leaving_live
             && !was_live
             && self.model.terminal(id).is_some_and(TerminalEntry::is_owner)

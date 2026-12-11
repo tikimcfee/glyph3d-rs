@@ -1060,6 +1060,9 @@ fn apply_session_news<'a>(
                 } else {
                     wall_core::conn::ResizeRejectReason::ReadOnly
                 };
+                // A refusal of what the wall asked on its own (fullscreen's hold, the
+                // layout's take) letterboxes quietly; one a person asked for is said.
+                let walls_own = wall.model().asks_on_its_own(&id);
                 let _ = wall.terminal_resize_rejected(&id, reason);
                 let label = wall.model().name_of(&id);
                 let text = if code == term_session::code::OWNED {
@@ -1070,7 +1073,9 @@ fn apply_session_news<'a>(
                 } else {
                     format!("{label}: {message}")
                 };
-                wall.notify(&text);
+                if !walls_own {
+                    wall.notify(&text);
+                }
                 out.heard = true;
                 out.ui_heard = true;
             }
@@ -2300,6 +2305,70 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("owned by mobile")),
             "News::TakeRefused(owned) must name the owning client: {:?}",
+            wall.snapshot().notice
+        );
+    }
+
+    /// A refusal of what the wall asked on its own (fullscreen's hold) letterboxes quietly;
+    /// one of a person's own resize is still said.
+    #[test]
+    fn a_refused_hold_is_quiet_and_a_refused_resize_is_said() {
+        use wall_core::conn::Role;
+        use wall_core::store::{Storage, WallStore};
+        use wall_core::wall::{Wall, WallOptions};
+
+        struct NullStorage;
+        impl Storage for NullStorage {
+            fn load(&self, _scope: &str) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn save(&self, _scope: &str, _bytes: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let refused = |id: &str| News::TakeRefused {
+            id: id.into(),
+            code: term_session::code::BUSY.into(),
+            message: "busy".into(),
+            owner: None,
+        };
+        let mut wall = Wall::new(
+            WallStore::with_storage(Box::new(NullStorage), "quiet"),
+            WallOptions::default(),
+        );
+        wall.terminal_appeared(TerminalAppeared::new("ag", 80, 24).with_role(Role::Attach));
+        let _ = wall.run("wall.fullscreen on ag");
+        let _ = wall.drain_effects();
+        let no_screen = |_: &str| None;
+        apply_session_news(
+            &mut wall,
+            vec![refused("ag")],
+            9_000,
+            no_screen,
+            |_, _, _, _, _| {},
+            |_| {},
+            |_, _| {},
+        );
+        assert_eq!(wall.snapshot().notice, None, "the wall's own hold: quiet");
+
+        let _ = wall.run("wall.fullscreen off");
+        let _ = wall.run("terminal.resize ag 90 30");
+        let _ = wall.drain_effects();
+        apply_session_news(
+            &mut wall,
+            vec![refused("ag")],
+            9_100,
+            no_screen,
+            |_, _, _, _, _| {},
+            |_| {},
+            |_, _| {},
+        );
+        assert!(
+            wall.snapshot()
+                .notice
+                .as_deref()
+                .is_some_and(|s| s.contains("busy")),
+            "a person's resize: said ({:?})",
             wall.snapshot().notice
         );
     }
