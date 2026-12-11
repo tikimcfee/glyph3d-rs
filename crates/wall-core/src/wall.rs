@@ -56,7 +56,7 @@ use crate::conn::{
     client_display_label, role_is_owner, OwnerInfo, PanelConnState, PanelOwnerBadge,
     ResizeRejectReason, ResizeTakeConfirm, Role, WriterInfo,
 };
-use crate::dock::{dock_layout, DockLayout, DockSide, DockState, PanelSize};
+use crate::dock::{dock_layout, DockLayout, DockSide, DockState, PanelSize, UiCovers};
 use crate::fullscreen::{
     dock_state_from_store, EnterOptions, FullscreenArea, FullscreenConfig, FullscreenHost,
     FullscreenTerminal, TextStep, WallFullscreen, BACKDROP_OPACITY,
@@ -1091,10 +1091,11 @@ struct WallCore {
     /// A pointer gesture is under way (as the pointer said after its last event):
     /// the rows wait for it to end before they are laid out again.
     pointer_busy: bool,
-    /// How far from the left edge the window's UI (the kit's rail and side panel) covers
-    /// the canvas, in px, as the UI last drew it ([`Wall::set_ui_covers_left`]): framing
-    /// keeps clear of it as it does of docked panels.
-    ui_covers_left: f64,
+    /// How far from each edge the window's UI (the kit's rail, side panel, status
+    /// bar, and any top/right chrome) covers the canvas, in px, as the UI last drew
+    /// it ([`Wall::set_ui_covers`]): fullscreen, framing, reveal, and the minimap's
+    /// viewport keep clear of it as they do of docked panels.
+    ui_covers: UiCovers,
     /// The window is not shown (minimised, hidden, as the host says): fullscreen's holds
     /// are let go meanwhile and asked again when it is shown ([`Wall::set_window_visible`]).
     window_hidden: bool,
@@ -1312,8 +1313,8 @@ struct FullscreenBridge<'a> {
     quench_wheel: &'a mut bool,
     cancel_scroll: &'a mut bool,
     relayout_gids: Vec<String>,
-    /// What the window's UI covers of the canvas's left, px.
-    ui_covers_left: f64,
+    /// What the window's UI covers of each canvas edge, px.
+    ui_covers: UiCovers,
 }
 
 impl FullscreenHost for FullscreenBridge<'_> {
@@ -1329,8 +1330,12 @@ impl FullscreenHost for FullscreenBridge<'_> {
         dock_state_from_store(self.model.store())
     }
 
+    fn ui_covers(&self) -> UiCovers {
+        self.ui_covers
+    }
+
     fn ui_covers_left(&self) -> f64 {
-        self.ui_covers_left
+        self.ui_covers.left
     }
 
     fn viewport_size(&self) -> Size {
@@ -1481,7 +1486,7 @@ struct ReadFullscreenView<'a> {
     groups: &'a Groups,
     names: &'a WallNames,
     platform: Platform,
-    ui_covers_left: f64,
+    ui_covers: UiCovers,
 }
 
 impl FullscreenHost for ReadFullscreenView<'_> {
@@ -1497,8 +1502,12 @@ impl FullscreenHost for ReadFullscreenView<'_> {
         dock_state_from_store(self.model.store())
     }
 
+    fn ui_covers(&self) -> UiCovers {
+        self.ui_covers
+    }
+
     fn ui_covers_left(&self) -> f64 {
-        self.ui_covers_left
+        self.ui_covers.left
     }
 
     fn viewport_size(&self) -> Size {
@@ -1993,7 +2002,7 @@ impl WallCore {
             pointer_busy: false,
             strip_spots: HashMap::new(),
             strip_dropped: None,
-            ui_covers_left: 0.0,
+            ui_covers: UiCovers::default(),
             window_hidden: false,
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
@@ -2008,7 +2017,7 @@ impl WallCore {
             groups: &self.groups,
             names: &self.names,
             platform: self.platform,
-            ui_covers_left: self.ui_covers_left,
+            ui_covers: self.ui_covers,
         }
     }
 
@@ -2114,7 +2123,7 @@ impl WallCore {
             quench_wheel: &mut self.pending_quench_wheel,
             cancel_scroll: &mut self.pending_cancel_scroll,
             relayout_gids: Vec::new(),
-            ui_covers_left: self.ui_covers_left,
+            ui_covers: self.ui_covers,
         };
         let out = f(&mut self.fullscreen, &mut bridge);
         let relayout_gids = bridge.relayout_gids;
@@ -2202,7 +2211,7 @@ impl WallCore {
                     quench_wheel: &mut self.pending_quench_wheel,
                     cancel_scroll: &mut self.pending_cancel_scroll,
                     relayout_gids: Vec::new(),
-                    ui_covers_left: self.ui_covers_left,
+                    ui_covers: self.ui_covers,
                 };
                 self.fullscreen.refresh(&mut bridge);
                 relayout_gids.extend(bridge.relayout_gids);
@@ -2769,23 +2778,31 @@ impl WallCore {
         self.model.config().new_terminal_cells()
     }
 
-    fn dock_edges(&self) -> crate::dock::EdgeWidths {
-        let mut edges = dock_layout(&dock_state_from_store(self.model.store())).edges;
-        edges.left = edges.left.max(self.ui_covers_left);
-        edges
+    fn dock_edges(&self) -> UiCovers {
+        let docked = dock_layout(&dock_state_from_store(self.model.store())).edges;
+        UiCovers {
+            left: docked.left.max(self.ui_covers.left),
+            right: docked.right.max(self.ui_covers.right),
+            top: self.ui_covers.top,
+            bottom: self.ui_covers.bottom,
+        }
     }
 
     /// Compute the [`CameraPose`] that fits `rect` inside the viewport area left
-    /// clear of any docked left/right panels (`dockLayout.edges`), shifting the
-    /// camera horizontally so `rect` centres in `[edges.left, view_w - edges.right]`.
+    /// clear of docked panels and host UI covers (`dock_edges`), shifting the
+    /// camera so `rect` centres in `[edges.left, view_w - edges.right]` and
+    /// `[edges.top, view_h - edges.bottom]`.
     fn fit_target_in_dock(&self, rect: Rect, margin: f64, max_zoom: f64) -> CameraPose {
         let (vw, vh) = self.model.camera().view();
-        let edges = self.dock_edges();
+        let edges = self.dock_edges().clamp_to(vw, vh);
         let avail_w = (vw - edges.left - edges.right).max(1.0);
-        let mut pose = crate::layout::fit_rect(rect, avail_w, vh, margin, max_zoom);
+        let avail_h = (vh - edges.top - edges.bottom).max(1.0);
+        let mut pose = crate::layout::fit_rect(rect, avail_w, avail_h, margin, max_zoom);
         let area_cx = (edges.left + avail_w * 0.5).clamp(0.0, vw);
+        let area_cy = (edges.top + avail_h * 0.5).clamp(0.0, vh);
         if pose.zoom > 0.0 {
             pose.x += (vw * 0.5 - area_cx) / pose.zoom;
+            pose.y -= (vh * 0.5 - area_cy) / pose.zoom;
         }
         pose
     }
@@ -3377,13 +3394,18 @@ impl WallCore {
         }
         let mut pose = self.model.camera().pose();
         let zoom = pose.zoom;
-        let ui_shift = if zoom > 0.0 {
-            0.5 * (self.ui_covers_left / zoom)
+        let (vw, vh) = self.model.camera().view();
+        let edges = self.dock_edges().clamp_to(vw, vh);
+        let (ui_shift_x, ui_shift_y) = if zoom > 0.0 {
+            (
+                0.5 * ((edges.left - edges.right) / zoom),
+                0.5 * ((edges.bottom - edges.top) / zoom),
+            )
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        pose.x = x - ui_shift;
-        pose.y = y;
+        pose.x = x - ui_shift_x;
+        pose.y = y - ui_shift_y;
         self.pending_quench_wheel = true;
         self.model.camera_mut().set_pose(pose);
         self.model.notify_view_changed();
@@ -3758,13 +3780,13 @@ impl WallCore {
     /// the kit's UI, a margin in from each edge (left, top, right, bottom).
     fn reveal_area(&self) -> (f64, f64, f64, f64) {
         let (vw, vh) = self.model.camera().view();
-        let edges = self.dock_edges();
+        let edges = self.dock_edges().clamp_to(vw, vh);
         let m = REVEAL_MARGIN_PX;
         (
             edges.left + m,
-            m,
+            edges.top + m,
             (vw - edges.right - m).max(edges.left + m),
-            (vh - m).max(m),
+            (vh - edges.bottom - m).max(edges.top + m),
         )
     }
 
@@ -4237,7 +4259,12 @@ impl WallCore {
         }
         let mut viewport = cam.visible_rect();
         if zoom > 0.0 {
-            viewport.min_x = (viewport.min_x + self.ui_covers_left / zoom).min(viewport.max_x);
+            let (vw, vh) = cam.view();
+            let edges = self.dock_edges().clamp_to(vw, vh);
+            viewport.min_x = (viewport.min_x + edges.left / zoom).min(viewport.max_x);
+            viewport.max_x = (viewport.max_x - edges.right / zoom).max(viewport.min_x);
+            viewport.min_y = (viewport.min_y + edges.bottom / zoom).min(viewport.max_y);
+            viewport.max_y = (viewport.max_y - edges.top / zoom).max(viewport.min_y);
         }
         let mut all: Vec<Rect> = units.iter().map(|u| u.rect).collect();
         all.push(viewport);
@@ -5535,12 +5562,12 @@ impl WallCore {
         } else if *is_group {
             let sbox = self.model.camera().to_screen_box(*unit_rect);
             let (vw, vh) = self.model.camera().view();
-            let edges = self.dock_edges();
+            let edges = self.dock_edges().clamp_to(vw, vh);
             self.focus(Some(&target), false);
             if sbox.left < edges.left
-                || sbox.top < 0.0
+                || sbox.top < edges.top
                 || sbox.right > vw - edges.right
-                || sbox.bottom > vh
+                || sbox.bottom > vh - edges.bottom
             {
                 let _ = self.frame_group(unit_id);
             }
@@ -10383,9 +10410,11 @@ impl Wall {
 
     // ── Viewport & clock ─────────────────────────────────────────────────────
 
-    /// How far from the left edge the window's UI covers the canvas, in px (the kit's
-    /// rail and open side panel), as it drew it last: framing (`wall.fit`, `wall.go`,
-    /// a focus that frames) centres what it shows in the canvas beside it.
+    /// How far from each edge the window's UI covers the canvas, in px (the kit's
+    /// rail and open side panel on the left, the status bar on the bottom, plus any
+    /// top or right chrome), as it drew it last: framing (`wall.fit`, `wall.go`,
+    /// `wall.overview`, a focus that frames), `reveal`, and the minimap's viewport
+    /// keep clear of it.
     ///
     /// Fullscreen and maximize keep clear of it too, refitting as a window or
     /// dock change does: once it has held still for
@@ -10396,18 +10425,31 @@ impl Wall {
     /// Returns whether the wall changed in a way that wants frames (a
     /// fullscreen or maximize to settle beside the new cover): a host
     /// drawing on demand schedules a redraw on it.
-    pub fn set_ui_covers_left(&mut self, px: f64) -> bool {
+    pub fn set_ui_covers(&mut self, covers: UiCovers) -> bool {
         let core = &mut self.router.context;
-        let px = if px.is_finite() { px.max(0.0) } else { 0.0 };
-        if (core.ui_covers_left - px).abs() < 0.5 {
+        let covers = covers.sanitized();
+        if core.ui_covers.approx_eq(covers, 0.5) {
             return false;
         }
-        core.ui_covers_left = px;
+        core.ui_covers = covers;
         if core.fullscreen.active() {
             core.model.notify_changed();
             return true;
         }
         false
+    }
+
+    /// Last reported host UI edge covers ([`Self::set_ui_covers`]).
+    pub fn ui_covers(&self) -> UiCovers {
+        self.router.context.ui_covers
+    }
+
+    /// Shorthand updating only the left edge of [`Self::set_ui_covers`] while
+    /// preserving the remaining edges.
+    pub fn set_ui_covers_left(&mut self, px: f64) -> bool {
+        let mut covers = self.router.context.ui_covers;
+        covers.left = px;
+        self.set_ui_covers(covers)
     }
 
     /// Whether the window is shown (not minimised or hidden; one merely covered by other

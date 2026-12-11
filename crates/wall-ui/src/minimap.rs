@@ -5,6 +5,7 @@
 //! outline emits `wall.pan <x> <y>`; clicking `×` emits `wall.config minimap false`.
 
 use ui_kit::{Rgba, Theme};
+use wall_core::dock::UiCovers;
 use wall_core::geom::{Point, Rect};
 use wall_core::strips::StripsView;
 
@@ -109,8 +110,8 @@ struct MinimapDrag {
 /// Read-only inputs to [`show`].
 pub struct MinimapInput<'a> {
     pub strips: &'a StripsView,
-    /// Left edge covered by the kit's activity rail and open side panel (logical px).
-    pub covered_left: f32,
+    /// Canvas edges covered by the kit's chrome and docked panels (logical px).
+    pub covered: UiCovers,
     /// Whether overview mode (`wall.overview`, `⌘O`) is active.
     pub in_overview: bool,
 }
@@ -152,7 +153,7 @@ struct DrawnUnit<'a> {
 }
 
 /// Draw the minimap in the bottom-right corner above the status bar and clear of
-/// `input.covered_left`. Returns `true` when the minimap was drawn.
+/// `input.covered`. Returns `true` when the minimap was drawn.
 pub fn show(
     ctx: &egui::Context,
     theme: &Theme,
@@ -168,12 +169,19 @@ pub fn show(
     let has_units =
         input.strips.rows.iter().any(|r| !r.units.is_empty()) || !input.strips.floating.is_empty();
     let screen = ctx.content_rect();
+    let covered = input
+        .covered
+        .clamp_to(f64::from(screen.width()), f64::from(screen.height()));
+    let bottom = (covered.bottom as f32).max(theme.size.status_bar);
     let body = egui::Rect::from_min_max(
-        screen.min,
-        egui::pos2(screen.max.x, screen.max.y - theme.size.status_bar),
+        egui::pos2(
+            screen.min.x + covered.left as f32,
+            screen.min.y + covered.top as f32,
+        ),
+        egui::pos2(screen.max.x - covered.right as f32, screen.max.y - bottom),
     );
     let margin = theme.space.md;
-    let avail_w = body.max.x - (screen.min.x + input.covered_left) - margin * 2.0;
+    let avail_w = body.width() - margin * 2.0;
     let avail_h = body.height() - margin * 2.0;
     if !has_units || avail_w < MIN_AVAIL_W || avail_h < MIN_AVAIL_H {
         state.clear();
@@ -674,7 +682,12 @@ mod tests {
                 &theme,
                 &MinimapInput {
                     strips,
-                    covered_left,
+                    covered: UiCovers {
+                        left: f64::from(covered_left),
+                        right: 0.0,
+                        top: 0.0,
+                        bottom: f64::from(theme.size.status_bar),
+                    },
                     in_overview,
                 },
                 state,

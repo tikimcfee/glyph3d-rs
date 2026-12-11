@@ -11,10 +11,10 @@
 //!
 //! Entering elevates the target above the canvas (`FULLSCREEN_Z` in
 //! [`crate::layout`]), re-wraps panes to fill the viewport area left by docked
-//! panels and the window's own UI (the kit's rail and panel,
-//! [`FullscreenHost::ui_covers_left`]) less `fullscreenPad` at the target's
-//! fullscreen text size, and eases the camera onto it while remembering the
-//! pre-fullscreen canvas cols × rows, spot, and camera pose. Leaving restores
+//! panels and the window's own UI (the kit's rail, side panel, status bar, and
+//! any top/right chrome, [`FullscreenHost::ui_covers`]) less `fullscreenPad` at
+//! the target's fullscreen text size, and eases the camera onto it while
+//! remembering the pre-fullscreen canvas cols × rows, spot, and camera pose. Leaving restores
 //! every re-wrapped terminal and eases the camera back to its canvas pose.
 //!
 //! While either is on, focus moving to another terminal carries the mode
@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 
 use crate::chord::chord_label;
 use crate::config::WallConfig;
-use crate::dock::{dock_layout, DockPanel, DockState};
+use crate::dock::{dock_layout, DockPanel, DockState, UiCovers};
 use crate::geom::{Point, Rect};
 use crate::input::Platform;
 use crate::layout::{tile_layout, union_rect, GridSize, Size, TileOptions, BAR_ROOM};
@@ -186,9 +186,18 @@ pub trait FullscreenHost {
     /// Canvas viewport dimensions `(w, h)` in CSS pixels.
     fn viewport_size(&self) -> Size;
 
-    /// How far from the left edge the window's own UI (the kit's rail and
-    /// side panel) covers the canvas, in CSS pixels: fullscreen keeps clear
-    /// of it as it does of docked panels.
+    /// How far from each edge the window's own UI (the kit's rail, side panel,
+    /// status bar, and any top/right chrome) covers the canvas, in CSS pixels:
+    /// fullscreen and maximize keep clear of it as they do of docked panels.
+    fn ui_covers(&self) -> UiCovers {
+        UiCovers {
+            left: self.ui_covers_left(),
+            ..UiCovers::default()
+        }
+    }
+
+    /// Left-edge shorthand when only the left cover is supplied; override
+    /// [`Self::ui_covers`] to report all four edges.
     fn ui_covers_left(&self) -> f64 {
         0.0
     }
@@ -454,16 +463,24 @@ impl WallFullscreen {
         })
     }
 
-    /// Viewport region fullscreen fills: the viewport less docked side panels, in CSS pixels.
+    /// Viewport region fullscreen fills: the viewport less docked panels and
+    /// host UI covers on all four edges, in CSS pixels.
     pub fn area(&self, host: &impl FullscreenHost) -> FullscreenArea {
         let view = host.viewport_size();
         let edges = dock_layout(&host.dock_state()).edges;
-        let left = edges.left.max(host.ui_covers_left()).min(view.w);
+        let covers = host.ui_covers().sanitized();
+        let combined = UiCovers {
+            left: edges.left.max(covers.left),
+            right: edges.right.max(covers.right),
+            top: covers.top,
+            bottom: covers.bottom,
+        }
+        .clamp_to(view.w, view.h);
         FullscreenArea {
-            left,
-            top: 0.0,
-            width: (view.w - left - edges.right).max(0.0),
-            height: view.h,
+            left: combined.left,
+            top: combined.top,
+            width: (view.w - combined.left - combined.right).max(0.0),
+            height: (view.h - combined.top - combined.bottom).max(0.0),
         }
     }
 
@@ -1612,8 +1629,8 @@ mod tests {
         z_order: Vec<String>,
         z_positions: HashMap<String, f64>,
         bar_height: Option<f64>,
-        /// What the window's UI covers of the canvas's left, px.
-        ui_left: f64,
+        /// What the window's UI covers of each canvas edge, px.
+        ui_covers: UiCovers,
         ran: Vec<Vec<String>>,
         eased: Vec<CameraPose>,
         notices: Vec<String>,
@@ -1641,7 +1658,7 @@ mod tests {
                 z_order: vec!["a".to_owned(), "b".to_owned()],
                 z_positions: HashMap::new(),
                 bar_height: None,
-                ui_left: 0.0,
+                ui_covers: UiCovers::default(),
                 ran: Vec::new(),
                 eased: Vec::new(),
                 notices: Vec::new(),
@@ -1671,7 +1688,7 @@ mod tests {
                 z_order: Vec::new(),
                 z_positions: HashMap::new(),
                 bar_height: Some(2.0),
-                ui_left: 0.0,
+                ui_covers: UiCovers::default(),
                 ran: Vec::new(),
                 eased: Vec::new(),
                 notices: Vec::new(),
@@ -1732,8 +1749,12 @@ mod tests {
             self.view
         }
 
+        fn ui_covers(&self) -> UiCovers {
+            self.ui_covers
+        }
+
         fn ui_covers_left(&self) -> f64 {
-            self.ui_left
+            self.ui_covers.left
         }
 
         fn camera_pose(&self) -> CameraPose {
@@ -2307,7 +2328,7 @@ mod tests {
         let cols = wall.terminals["a"].cols;
         fs.exit(&mut wall);
 
-        wall.ui_left = 300.0;
+        wall.ui_covers.left = 300.0;
         fs.toggle(&mut wall, None);
         let area = fs.area(&wall);
         assert_eq!(area.left, 300.0);
@@ -2324,6 +2345,61 @@ mod tests {
 
         assert!(fs.toggle_maximize(&mut wall, None));
         assert_eq!(fs.area(&wall).left, 300.0);
+    }
+
+    #[test]
+    fn fullscreen_and_maximize_keep_clear_of_bottom_and_top_ui_covers() {
+        let mut wall = stacked_screen();
+        let mut fs = WallFullscreen::new();
+        fs.toggle(&mut wall, None);
+        let full_area = fs.area(&wall);
+        let full_rows = wall.terminals["a"].rows;
+        fs.exit(&mut wall);
+
+        wall.ui_covers = UiCovers {
+            left: 44.0,
+            right: 0.0,
+            top: 32.0,
+            bottom: 80.0,
+        };
+        fs.toggle(&mut wall, None);
+        let area = fs.area(&wall);
+        assert_eq!(area.left, 44.0);
+        assert_eq!(area.top, 32.0);
+        assert_eq!(area.width, full_area.width - 44.0);
+        assert_eq!(area.height, full_area.height - 32.0 - 80.0);
+        assert!(
+            wall.terminals["a"].rows < full_rows,
+            "re-wrapped shorter for top+bottom covers: {} < {full_rows}",
+            wall.terminals["a"].rows
+        );
+        let pose = *wall.eased.last().unwrap();
+        let body = wall.terminal_rect("a").unwrap();
+        let top_px = wall.view.h / 2.0 - (body.max_y - pose.y) * pose.zoom;
+        let bottom_px = wall.view.h / 2.0 - (body.min_y - pose.y) * pose.zoom;
+        assert!(top_px >= 32.0 - 0.5, "below top cover: {top_px}");
+        assert!(
+            bottom_px <= wall.view.h - 80.0 + 0.5,
+            "above bottom cover: {bottom_px} <= {}",
+            wall.view.h - 80.0
+        );
+
+        assert!(fs.toggle_maximize(&mut wall, None));
+        let max_area = fs.area(&wall);
+        assert_eq!(max_area.top, 32.0);
+        assert_eq!(max_area.height, full_area.height - 32.0 - 80.0);
+        let max_pose = *wall.eased.last().unwrap();
+        for id in ["a", "b"] {
+            let win = wall.window_rect(id, max_pose.zoom).unwrap();
+            let top_px = wall.view.h / 2.0 - (win.max_y - max_pose.y) * max_pose.zoom;
+            let bottom_px = wall.view.h / 2.0 - (win.min_y - max_pose.y) * max_pose.zoom;
+            assert!(top_px >= 32.0 - 0.5, "{id} below top cover: {top_px}");
+            assert!(
+                bottom_px <= wall.view.h - 80.0 + 0.5,
+                "{id} above bottom cover: {bottom_px} <= {}",
+                wall.view.h - 80.0
+            );
+        }
     }
 
     #[test]
