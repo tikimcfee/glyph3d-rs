@@ -3162,9 +3162,9 @@ impl WallCore {
         let mut focused_shift = None;
         let spots = crate::strips::spots(&bands);
         for spot in &spots {
-            if focused_unit.as_deref() != Some(spot.id.as_str())
-                || dropped.as_deref() == Some(spot.id.as_str())
-            {
+            // A drop by hand moves no camera, whichever unit has focus: what was
+            // dropped stays where it was let go on screen.
+            if focused_unit.as_deref() != Some(spot.id.as_str()) || dropped.is_some() {
                 continue;
             }
             // A unit that had a slot: how far its slot moved (none when it is only

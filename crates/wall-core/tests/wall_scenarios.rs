@@ -15138,10 +15138,20 @@ fn strips_drag_a_terminal_into_a_column_and_back_out() {
     assert_eq!(members(&h), ids_of(&[t4, t2, t3]));
 
     // Dragged out plainly, into the gap left of the column: it leaves it there.
+    // The column, focused, moves right for it, and the camera stays: a drop by
+    // hand moves no camera.
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.settle();
+    let pose = h.wall.camera().pose();
     let r1 = h.wall.window_rect(t1).expect("t1");
     let col = h.wall.window_rect(t2).expect("t2");
     let gap = Point::new((r1.max_x + col.min_x) * 0.5, r1.centre().y);
     let hint = drag_bar_with_hint(&mut h, t4, gap).expect("a slot hint");
+    assert!(
+        h.wall.window_rect(t2).expect("t2").min_x > col.min_x,
+        "the column moved right"
+    );
+    assert_eq!(h.wall.camera().pose(), pose, "no camera moved for the drop");
     assert!(hint.max_x <= col.min_x + 1e-6, "{hint:?}");
     assert_eq!(h.wall.groups().group_of(t4), None, "t4 left the column");
     assert_eq!(members(&h), ids_of(&[t2, t3]));
