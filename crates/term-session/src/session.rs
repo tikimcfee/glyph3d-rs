@@ -315,6 +315,11 @@ pub(crate) struct SessionShared {
     /// Set by `set_conn_state_and_clear` before closing the inbox and joining the worker so
     /// `session_worker_loop` exits without publishing a stale `Live` / ghost-text snapshot.
     suppress_publish: AtomicBool,
+    /// The caller asked for this session's transient lease itself (`take` with `transient`,
+    /// not a recall: the wall's fullscreen hold) and alone lets it go (`release`). Until it
+    /// does, the session leaves that lease alone: no release when the panel or window is
+    /// hidden, and no recall after a reconnect (the caller asks again if it still wants it).
+    caller_lease: AtomicBool,
 }
 
 impl SessionShared {
@@ -629,6 +634,7 @@ impl TerminalSession {
             window_suspended: AtomicBool::new(window_suspended),
             awaiting_unsuspend_state: AtomicBool::new(false),
             suppress_publish: AtomicBool::new(false),
+            caller_lease: AtomicBool::new(false),
         });
 
         let vt = Arc::new(Mutex::new(initial_vt));
@@ -841,7 +847,7 @@ impl TerminalSession {
                     .expect("published mutex poisoned");
                 slot.meta.role == Role::Own && slot.meta.transient_own
             };
-            if is_transient {
+            if is_transient && !self.shared.caller_lease.load(Ordering::Acquire) {
                 self.send_release(None);
             }
             self.inbox.push_control(WorkerControl::Visibility {
@@ -908,7 +914,7 @@ impl TerminalSession {
                     .expect("published mutex poisoned");
                 slot.meta.role == Role::Own && slot.meta.transient_own
             };
-            if is_transient {
+            if is_transient && !self.shared.caller_lease.load(Ordering::Acquire) {
                 self.send_release(None);
             }
             self.inbox.push_control(WorkerControl::Visibility {
@@ -1167,12 +1173,16 @@ impl TerminalSession {
         if opts.size.is_some() {
             self.shared.resize_asked.store(true, Ordering::Release);
         }
+        if opts.transient && !opts.recall {
+            self.shared.caller_lease.store(true, Ordering::Release);
+        }
         self.hub.termd_handle().take_with(self.handle, opts)
     }
 
     /// Sends `release` synchronously; clears armed recall/durable ownership via `WorkerControl`
     /// (reset point 3) without mutating `TerminalView` from the reply.
     pub fn release(&mut self, restore: Option<(u16, u16)>) -> Result<ReleaseReply, Error> {
+        self.shared.caller_lease.store(false, Ordering::Release);
         self.inbox
             .push_control(WorkerControl::ClearOwnershipOnRelease);
         let res = self.hub.termd_handle().release(self.handle, restore);
@@ -1369,6 +1379,9 @@ impl TerminalSession {
         if opts.size.is_some() {
             self.shared.resize_asked.store(true, Ordering::Release);
         }
+        if opts.transient && !opts.recall {
+            self.shared.caller_lease.store(true, Ordering::Release);
+        }
         self.hub.send_async(AsyncCmd::Take {
             handle: self.handle,
             id: self.id.clone(),
@@ -1385,6 +1398,7 @@ impl TerminalSession {
         if self.meta.closed || self.meta.conn_state.is_ended() {
             return;
         }
+        self.shared.caller_lease.store(false, Ordering::Release);
         self.inbox
             .push_control(WorkerControl::ClearOwnershipOnRelease);
         self.hub.send_async(AsyncCmd::Release {
@@ -1910,7 +1924,14 @@ fn session_worker_loop(
                             (Role::Own, true) => {
                                 was_durable_owner = false;
                                 recall_sent_for_conn = false;
-                                if let Some(ref token) = state.you.lease {
+                                // A lease the caller holds is its own to keep or let go:
+                                // never cached for a recall.
+                                if let Some(token) = state
+                                    .you
+                                    .lease
+                                    .as_ref()
+                                    .filter(|_| !shared.caller_lease.load(Ordering::Acquire))
+                                {
                                     last_transient_lease = Some(CachedLease {
                                         generation: state.generation,
                                         lease: token.clone(),
@@ -3913,6 +3934,7 @@ mod tests {
             window_suspended: AtomicBool::new(false),
             awaiting_unsuspend_state: AtomicBool::new(false),
             suppress_publish: AtomicBool::new(false),
+            caller_lease: AtomicBool::new(false),
         })
     }
 

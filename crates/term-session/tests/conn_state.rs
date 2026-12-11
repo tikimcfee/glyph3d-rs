@@ -2372,7 +2372,8 @@ fn protocol_1_9_live_sessions_owner_writer_take_release_viewport_and_sync() {
     assert_eq!(sess_b.role(&wid), Some(Role::Attach));
 
     // Transient `take_sync` returns `TakeReply`; authoritative `EVENT state` updates
-    // `is_transient_owner` and `cached_lease` on `pump()` (single-writer rule).
+    // `is_transient_owner` on `pump()` (single-writer rule). A lease the caller asked for
+    // itself is the caller's to keep or let go: never cached for a recall.
     let taken = sess_b
         .take_sync(
             &wid,
@@ -2386,8 +2387,12 @@ fn protocol_1_9_live_sessions_owner_writer_take_release_viewport_and_sync() {
     assert_eq!(taken.role, Role::Own);
     assert!(wake_b.wait_until(Duration::from_secs(5), || {
         sess_b.pump();
-        sess_b.is_transient_owner(&wid) && sess_b.cached_lease(&wid).is_some()
+        sess_b.is_transient_owner(&wid)
     }));
+    assert!(
+        sess_b.cached_lease(&wid).is_none(),
+        "the caller's lease is not cached"
+    );
 
     // Advisory viewport + interactive input + sync barrier -> wall-a hears `News::State` with owner + writer.
     sess_b.viewport(&wid, 64, 22);
