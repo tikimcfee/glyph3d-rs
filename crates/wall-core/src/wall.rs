@@ -3491,6 +3491,22 @@ impl WallCore {
 
     /// Go to unit `id` (a group id or a lone shown terminal id): focus and frame it.
     fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
+        // A desktop, or the pane of a desktop of one (a unit of its own): entered. A
+        // pane among others is a member, not a unit.
+        let unit = if self.groups.desktop(id).is_some() {
+            true
+        } else {
+            self.model.is_shown(id)
+                && self
+                    .groups
+                    .group_of(id)
+                    .and_then(|g| self.groups.desktop(&g).map(|d| d.pane_ids().count() == 1))
+                    .unwrap_or(false)
+        };
+        if unit {
+            self.desk_enter(id)?;
+            return Ok(id.to_owned());
+        }
         if self.groups.group(id).is_some() {
             if self.unit_members(id).is_empty() {
                 return Err(format!("no shown terminal in unit '{id}'"));
@@ -4775,11 +4791,22 @@ impl WallCore {
     /// [`Desktop::insert_position`]: crate::desktop::Desktop::insert_position
     fn desk_drop_target(&self, world: Point) -> Option<(String, crate::desktop::Insert, Rect)> {
         use crate::desktop::Insert;
+        // A desktop's strip and the header above it (a drop there lands at the top).
+        let zoom = self.model.camera().zoom().max(1e-9);
+        let header = names::bar_world_height(zoom, BAR_ROOM);
         let gid = self
             .groups
             .ids()
             .into_iter()
-            .filter(|g| self.desk_box(g).is_some_and(|b| b.contains(world)))
+            .filter(|g| {
+                self.desk_box(g).is_some_and(|b| {
+                    Rect {
+                        max_y: b.max_y + header,
+                        ..b
+                    }
+                    .contains(world)
+                })
+            })
             .max_by(|a, b| self.groups.depth_of(a).total_cmp(&self.groups.depth_of(b)))?;
         let d = self.groups.desktop(&gid)?;
         let (o, s, view, spacing) = self.desk_frame_of(&gid)?;
@@ -4803,7 +4830,6 @@ impl WallCore {
                 .collect();
             union_rect(&rects)
         };
-        let zoom = self.model.camera().zoom().max(1e-9);
         let bar = INSERT_HINT_PX / zoom / s;
         let (top, bottom) = (spacing.pad, view.1 - spacing.pad);
         let local_hint = match at {
@@ -4872,6 +4898,9 @@ impl WallCore {
     /// Off every desktop: the row slot under `world` a new desktop of pane `id` takes, or
     /// [`StripDrop::Float`] off every row.
     fn desk_slot_target(&self, id: &str, world: Point) -> Option<StripDrop> {
+        if !self.model.config().strips {
+            return Some(StripDrop::Float);
+        }
         let units = self.unit_list(self.arrange_zoom());
         let bands = self.strip_bands_of(&units);
         let w = self.window_rect(id).map_or(0.0, |r| r.width());
