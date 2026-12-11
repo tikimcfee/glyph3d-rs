@@ -2195,6 +2195,7 @@ mod tests {
         wall.store.set_group(
             "g-1",
             WallGroup {
+                desk: Default::default(),
                 team: None,
                 active: None,
                 name: String::new(),
@@ -2413,6 +2414,7 @@ mod tests {
         wall.store.set_group(
             "g-1",
             WallGroup {
+                desk: Default::default(),
                 team: None,
                 active: None,
                 name: "ops".to_owned(),

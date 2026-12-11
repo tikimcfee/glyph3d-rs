@@ -87,9 +87,10 @@ pub struct Column {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Desktop {
-    pub columns: Vec<Column>,
-    /// The active column's index.
     #[serde(default)]
+    pub columns: Vec<Column>,
+    /// The active column's index (`activeColumn` in a store, beside a group's other fields).
+    #[serde(default, rename = "activeColumn")]
     pub active: usize,
     /// The view's left edge relative to the active column's left edge (niri's offset), so
     /// activating another column moves nothing until the view is asked to follow.
@@ -228,6 +229,19 @@ impl Desktop {
     }
 
     // --- edits ---
+
+    /// Pane `old` takes id `new` where it is (a terminal rekeyed). Whether it was here;
+    /// a `new` already here leaves `old` where it is untouched (remove one first).
+    pub fn rename(&mut self, old: &str, new: &str) -> bool {
+        if self.find(new).is_some() {
+            return false;
+        }
+        let Some((c, p)) = self.find(old) else {
+            return false;
+        };
+        self.columns[c].panes[p].id = new.to_owned();
+        true
+    }
 
     /// A new column of pane `id` at `width`, at index `at` (default: right of the active
     /// column); `activate` makes it the active column (remembering the one it was opened

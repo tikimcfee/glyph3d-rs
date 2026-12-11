@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AgentSide, GroupLayout};
+use crate::desktop::Desktop;
 use crate::dock::{DockWidths, PanelKind, PanelSize, PALETTE_LIMITS};
 use crate::geom::Point;
 use crate::sidebar::SidebarMode;
@@ -247,6 +248,9 @@ pub struct WallSplit {
 pub struct WallGroup {
     pub name: String,
     pub layout: GroupLayout,
+    /// The old tile grid's column count, always 1 since columns (read for nothing, never
+    /// written: a store's `columns` are the desktop's).
+    #[serde(skip)]
     pub columns: usize,
     pub gap: f64,
     #[serde(default, with = "serde_opt_point")]
@@ -264,9 +268,97 @@ pub struct WallGroup {
     /// shows its first shown member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    /// The group as a desktop (desktops, 2026-12-11): its columns of panes, the active
+    /// column, its view and size. The authority for its members' grouping and order;
+    /// [`Self::members`] is derived from it ([`Self::sync_desk`]). Written flat beside the
+    /// group's other fields (`columns`, `activeColumn`, `viewOffset`, …).
+    #[serde(flatten)]
+    pub desk: Desktop,
 }
 
 impl WallGroup {
+    /// The panes the desktop shows, column by column, top to bottom, of those `shown` lets
+    /// through (on the wall, not hidden): every pane of a stacked column; of a tabbed one,
+    /// its active pane, else its first shown. A legacy `tabs` group shows its one tab
+    /// ([`Self::shown_tab`]).
+    pub fn desk_shown(&self, shown: impl Fn(&str) -> bool) -> Vec<String> {
+        if self.layout == GroupLayout::Tabs {
+            return self
+                .shown_tab(&shown)
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
+        }
+        let mut out = Vec::new();
+        for col in &self.desk.columns {
+            match col.display {
+                crate::desktop::Display::Normal => out.extend(
+                    col.panes
+                        .iter()
+                        .filter(|p| shown(&p.id))
+                        .map(|p| p.id.clone()),
+                ),
+                crate::desktop::Display::Tabbed => {
+                    let tab = col
+                        .panes
+                        .get(col.active)
+                        .filter(|p| shown(&p.id))
+                        .or_else(|| col.panes.iter().find(|p| shown(&p.id)));
+                    out.extend(tab.map(|p| p.id.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Bring the desktop in step with [`Self::members`] as the group API set it: a pane no
+    /// longer a member leaves its column, a member in none gets a column of its own at the
+    /// end (half width); panes and columns take the members' order (a column by its first
+    /// pane), the active pane and column kept; then `members` reads the desktop.
+    pub fn sync_desk(&mut self) {
+        let gone: Vec<String> = self
+            .desk
+            .pane_ids()
+            .filter(|id| !self.members.contains(id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.desk.remove(&id);
+        }
+        for m in &self.members {
+            if self.desk.find(m).is_none() {
+                let end = self.desk.columns.len();
+                self.desk
+                    .add_column(m.clone(), crate::desktop::DEFAULT_WIDTH, Some(end), false);
+            }
+        }
+        let rank = |id: &str| {
+            self.members
+                .iter()
+                .position(|m| m == id)
+                .unwrap_or(usize::MAX)
+        };
+        let active = self.desk.active_pane().cloned();
+        for col in &mut self.desk.columns {
+            let shown = col.panes.get(col.active).map(|p| p.id.clone());
+            col.panes.sort_by_key(|p| rank(&p.id));
+            if let Some(shown) = shown {
+                col.active = col.panes.iter().position(|p| p.id == shown).unwrap_or(0);
+            }
+        }
+        self.desk.columns.sort_by_key(|c| {
+            c.panes
+                .iter()
+                .map(|p| rank(&p.id))
+                .min()
+                .unwrap_or(usize::MAX)
+        });
+        if let Some(active) = active {
+            self.desk.focus(&active);
+        }
+        self.members = self.desk.pane_ids().cloned().collect();
+    }
+
     /// The member a `tabs` column draws: [`Self::active`] when it is a
     /// member and `shown(it)`, else the first member `shown` lets through.
     /// `None` for a stack, or when no member is shown. The one definition
@@ -305,6 +397,22 @@ struct StoredGroup {
     team: Option<String>,
     #[serde(default)]
     active: Option<String>,
+    /// The desktop's columns (an array); a store from before desktops wrote the old tile
+    /// grid's count here, a number, read as none.
+    #[serde(default)]
+    columns: serde_json::Value,
+    #[serde(default, rename = "activeColumn")]
+    active_column: usize,
+    #[serde(default, rename = "viewOffset")]
+    view_offset: f64,
+    #[serde(default, rename = "prevOnRemoval")]
+    prev_on_removal: Option<usize>,
+    #[serde(default)]
+    size: Option<(f64, f64)>,
+    #[serde(default)]
+    scale: Option<f64>,
+    #[serde(default, rename = "heightPresets")]
+    height_presets: Vec<f64>,
 }
 
 /// A group a store wrote without its gap gets the wall's default one.
@@ -335,17 +443,51 @@ impl From<StoredGroup> for WallGroup {
                 (GroupLayout::Stack, None, members)
             }
         };
-        WallGroup {
+        // The desktop: as the store wrote it, else (a store from before desktops) each
+        // member a column of its own at half width, the shown tab's column active.
+        let columns: Vec<crate::desktop::Column> =
+            serde_json::from_value(raw.columns).unwrap_or_default();
+        let migrated = columns.is_empty();
+        let mut desk = Desktop {
+            columns,
+            active: raw.active_column,
+            view_offset: raw.view_offset,
+            prev_on_removal: raw.prev_on_removal,
+            size: raw.size,
+            scale: raw.scale.unwrap_or(1.0),
+            height_presets: raw.height_presets,
+        };
+        if desk.active >= desk.columns.len() {
+            desk.active = 0;
+        }
+        let mut group = WallGroup {
             name: raw.name,
-            layout,
+            // Migrated, a tabs column's members are columns of their own, all shown.
+            layout: if migrated { GroupLayout::Stack } else { layout },
             columns: 1,
             gap: raw.gap,
             origin: raw.origin,
-            members,
+            // Written beside the columns, they agree; a member the columns lack (or a store
+            // from before desktops) gets a column of its own: no id is lost.
+            members: if migrated {
+                members
+            } else {
+                let mut all: Vec<String> = desk.pane_ids().cloned().collect();
+                all.extend(members.into_iter().filter(|m| desk.find(m).is_none()));
+                all
+            },
             split,
             team: raw.team,
             active: raw.active,
+            desk,
+        };
+        group.sync_desk();
+        if migrated {
+            if let Some(shown) = group.active.clone() {
+                group.desk.focus(&shown);
+            }
         }
+        group
     }
 }
 
@@ -1420,6 +1562,7 @@ impl WallStore {
                         group_changed = true;
                     }
                 } else if had_old {
+                    group.desk.rename(old_id, new_id);
                     for m in &mut group.members {
                         if m == old_id {
                             *m = new_id.to_owned();
@@ -1450,6 +1593,7 @@ impl WallStore {
             }
             if group_changed {
                 changed = true;
+                group.sync_desk();
                 if group.members.is_empty() {
                     touched_groups.push(gid.clone());
                 }
@@ -1650,6 +1794,8 @@ impl WallStore {
                 self.drop_members_in_memory(&other, &refs);
             }
         }
+        let mut group = group;
+        group.sync_desk();
         self.groups.insert(gid.to_string(), group);
         self.persist();
     }
@@ -1668,6 +1814,7 @@ impl WallStore {
             return;
         };
         group.members.retain(|m| !ids.contains(&m.as_str()));
+        group.sync_desk();
         if let Some(ref mut split) = group.split {
             for &id in ids {
                 if let Some(next_tree) = split::remove(&split.tree, id) {
@@ -2117,6 +2264,7 @@ fn remove_terminal_from_group(group: &mut WallGroup, id: &str) -> bool {
     let mut changed = false;
     let before = group.members.len();
     group.members.retain(|m| m != id);
+    group.desk.remove(id);
     if group.members.len() != before {
         changed = true;
     }
@@ -2155,6 +2303,99 @@ fn rekey_split_node(node: &mut SplitNode, old_id: &str, new_id: &str) -> bool {
 mod tests {
     use super::*;
     use crate::split::SplitDir;
+
+    /// A group from before desktops reads as a desktop with each member a column of its own
+    /// at half width, every id kept, a tabs column's shown tab the active column; written
+    /// and read again it comes back the same, `members` beside the columns for old readers.
+    #[test]
+    fn an_old_group_migrates_to_a_desktop_of_half_width_columns_and_round_trips() {
+        use crate::desktop::Width;
+        let read: WallGroup = serde_json::from_value(serde_json::json!({
+            "name": "w", "layout": "tabs", "columns": 1, "members": ["a", "b", "c"], "active": "b"
+        }))
+        .expect("an old group");
+        assert_eq!(read.members, ["a", "b", "c"]);
+        let panes: Vec<&str> = read.desk.pane_ids().map(String::as_str).collect();
+        assert_eq!(panes, ["a", "b", "c"]);
+        assert!(read
+            .desk
+            .columns
+            .iter()
+            .all(|c| c.panes.len() == 1 && c.width == Width::Proportion(0.5)));
+        assert_eq!(read.desk.active_pane().map(String::as_str), Some("b"));
+
+        let json = serde_json::to_value(&read).expect("written");
+        assert!(json["columns"].is_array(), "the desktop's columns: {json}");
+        assert_eq!(json["activeColumn"], 1);
+        assert_eq!(json["members"], serde_json::json!(["a", "b", "c"]));
+        let back: WallGroup = serde_json::from_value(json).expect("read again");
+        assert_eq!(back, read);
+    }
+
+    /// The desktop as written wins over `members` for grouping and order; a member it lacks
+    /// still gets a column (no id lost).
+    #[test]
+    fn a_written_desktop_wins_and_a_member_it_lacks_gets_a_column() {
+        let read: WallGroup = serde_json::from_value(serde_json::json!({
+            "layout": "stack",
+            "members": ["x", "b", "a"],
+            "columns": [
+                { "panes": [{ "id": "a", "height": { "auto": 1.0 } }, { "id": "b", "height": { "auto": 1.0 } }], "width": { "proportion": 0.5 } }
+            ],
+            "activeColumn": 0
+        }))
+        .expect("a desktop");
+        assert_eq!(read.members, ["a", "b", "x"]);
+        assert_eq!(read.desk.columns.len(), 2);
+        assert_eq!(read.desk.find("x"), Some((1, 0)));
+    }
+
+    /// The group API's member list and the desktop stay one: a member gone leaves its pane,
+    /// a new one gets a column, the order follows the list.
+    #[test]
+    fn sync_desk_follows_the_member_list() {
+        let mut g: WallGroup = serde_json::from_value(
+            serde_json::json!({ "layout": "stack", "members": ["a", "b", "c"] }),
+        )
+        .expect("a group");
+        g.members = vec!["c".into(), "a".into(), "d".into()];
+        g.sync_desk();
+        let panes: Vec<&str> = g.desk.pane_ids().map(String::as_str).collect();
+        assert_eq!(panes, ["c", "a", "d"]);
+        assert_eq!(g.members, ["c", "a", "d"]);
+        // Inside a column too: the panes take the list's order.
+        g.desk.focus("c");
+        g.desk.consume_or_expel(crate::desktop::Side::Right);
+        assert_eq!(g.desk.columns[0].panes.len(), 2);
+        let order = |g: &WallGroup| -> Vec<String> {
+            g.desk.columns[0]
+                .panes
+                .iter()
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        assert_eq!(order(&g), ["a", "c"]);
+        g.members = vec!["c".into(), "a".into(), "d".into()];
+        g.sync_desk();
+        assert_eq!(order(&g), ["c", "a"]);
+    }
+
+    /// A terminal rekeyed keeps its pane where it is in its column.
+    #[test]
+    fn a_rekeyed_terminal_keeps_its_place_in_its_column() {
+        let mut s =
+            WallStore::with_storage(Box::new(crate::model::MemoryStorage::new()), "rekey-desk");
+        let mut g: WallGroup =
+            serde_json::from_value(serde_json::json!({ "layout": "stack", "members": ["a", "b"] }))
+                .expect("a group");
+        g.desk.focus("b");
+        g.desk.consume_or_expel(crate::desktop::Side::Left);
+        s.set_group("g1", g);
+        assert!(s.rekey_terminal("a", "z"));
+        let g = s.group("g1").expect("kept");
+        assert_eq!(g.desk.find("z"), Some((0, 0)), "{:?}", g.desk);
+        assert_eq!(g.desk.find("b"), Some((0, 1)));
+    }
 
     /// Every copy of the group spacing defaults is the wall's own
     /// ([`crate::config::WallConfig`]): a group a store wrote without its gap, the
@@ -2203,6 +2444,7 @@ mod tests {
 
     fn make_group(members: &[&str]) -> WallGroup {
         WallGroup {
+            desk: Default::default(),
             team: None,
             active: None,
             name: String::new(),
@@ -2329,6 +2571,9 @@ mod tests {
                 ..make_group(&["term-3"])
             },
         );
+        for g in expected_groups.values_mut() {
+            g.sync_desk();
+        }
         assert_eq!(back.groups(), &expected_groups);
         assert_eq!(back.group_of("term-3"), Some("g-2"));
         assert_eq!(
@@ -2515,6 +2760,7 @@ mod tests {
         s.set_group(
             "g-1",
             WallGroup {
+                desk: Default::default(),
                 team: None,
                 active: None,
                 name: "pair".to_string(),
@@ -3037,6 +3283,7 @@ mod tests {
         s.set_group(
             "g1",
             WallGroup {
+                desk: Default::default(),
                 active: None,
                 name: "Team".into(),
                 layout: GroupLayout::Stack,
@@ -3104,6 +3351,7 @@ mod tests {
         s.set_group(
             "g1",
             WallGroup {
+                desk: Default::default(),
                 active: None,
                 name: "Team".into(),
                 layout: GroupLayout::Stack,
@@ -3158,6 +3406,7 @@ mod tests {
         s.set_group(
             "g1",
             WallGroup {
+                desk: Default::default(),
                 active: None,
                 name: "Workspace".into(),
                 layout: GroupLayout::Stack,
@@ -3182,6 +3431,7 @@ mod tests {
         s.set_group(
             "g2",
             WallGroup {
+                desk: Default::default(),
                 active: None,
                 name: "Team".into(),
                 layout: GroupLayout::Stack,
@@ -3244,6 +3494,7 @@ mod tests {
         s.set_group(
             "g1",
             WallGroup {
+                desk: Default::default(),
                 name: "OldManual".into(),
                 layout: GroupLayout::Stack,
                 columns: 1,
@@ -3258,6 +3509,7 @@ mod tests {
         s.set_group(
             "g2",
             WallGroup {
+                desk: Default::default(),
                 active: None,
                 name: "NewManual".into(),
                 layout: GroupLayout::Stack,
@@ -3338,6 +3590,7 @@ mod tests {
         let dir = ScratchDir::new("h6-rekey");
         let mut s = WallStore::open(&dir.0, "h6");
         let make_group = |name: &str, members: Vec<&str>| WallGroup {
+            desk: Default::default(),
             name: name.into(),
             layout: GroupLayout::Stack,
             columns: 1,

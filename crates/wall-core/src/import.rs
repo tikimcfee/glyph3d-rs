@@ -702,6 +702,7 @@ fn import_groups(
         store.set_group(
             gid,
             WallGroup {
+                desk: Default::default(),
                 team: None,
                 name,
                 layout,
