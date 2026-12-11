@@ -3520,16 +3520,18 @@ impl WallCore {
     /// The terminal to focus in `unit`: the one focused there last, else the
     /// tab a `tabs` column shows, else its last (`last`) or first.
     fn unit_target(&self, unit: &WallUnit, last: bool) -> Option<String> {
-        self.model
-            .focus_history()
-            .iter()
-            .rev()
-            .find(|h| unit.members.contains(h))
-            .cloned()
+        // A tabs column's shown tab, what the person sees; else the member
+        // focused last; else the first (or last) in order.
+        unit.group
+            .then(|| self.groups.shown_tab(&self.read_groups_view(), &unit.id))
+            .flatten()
             .or_else(|| {
-                self.groups
-                    .shown_tab(&self.read_groups_view(), &unit.id)
-                    .filter(|_| unit.group)
+                self.model
+                    .focus_history()
+                    .iter()
+                    .rev()
+                    .find(|h| unit.members.contains(h))
+                    .cloned()
             })
             .or_else(|| {
                 if last {
@@ -5445,15 +5447,9 @@ impl WallCore {
             members,
             rect: unit_rect,
         } = &units[idx];
-        let mut target = members[0].clone();
-        if *is_group && members.len() > 1 {
-            for h in self.model.focus_history().iter().rev() {
-                if members.iter().any(|m| m == h) {
-                    target = h.clone();
-                    break;
-                }
-            }
-        }
+        let target = self
+            .unit_target(&units[idx], false)
+            .unwrap_or_else(|| members[0].clone());
         if self.fullscreen.active() {
             self.focus(Some(&target), true);
         } else if *is_group {

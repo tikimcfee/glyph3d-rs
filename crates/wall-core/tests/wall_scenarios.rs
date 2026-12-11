@@ -13969,3 +13969,41 @@ fn closing_the_shown_tab_while_maximized_keeps_the_next_tabs_canvas_size() {
     h.settle();
     assert_eq!(size(&h, &ids[1]), canvas, "and after the maximize");
 }
+
+/// ⌃⇧] onto a tabs column no focus history reaches lands on its shown tab,
+/// not its first member (rvg #4).
+#[test]
+fn cycling_onto_a_tabs_column_lands_on_its_shown_tab() {
+    let storage = SharedStorage::default();
+    {
+        let mut h1 = Harness::with_storage(storage.clone(), "cyc", harness_opts());
+        let ids: Vec<String> = (0..4).map(|_| h1.spawn()).collect();
+        h1.run_ok(&format!("wall.group {} {} {}", ids[0], ids[1], ids[2]));
+        let gid = h1.wall.groups().group_of(&ids[0]).unwrap();
+        h1.run_ok(&format!("wall.column.tabs on {gid}"));
+        h1.run_ok(&format!("wall.focus {}", ids[1]));
+        h1.settle();
+    }
+    let mut h = Harness::with_storage(storage, "cyc", harness_opts());
+    let names = ["t1", "t2", "t3", "t4"];
+    h.wall.set_live_terminals(&names);
+    for id in names {
+        h.wall
+            .terminal_appeared(TerminalAppeared::adopted(id, 80, 24));
+    }
+    h.pump();
+    h.run_ok("wall.focus t4");
+    let shift_ctrl = Mods {
+        shift: true,
+        ..MODS_CTRL
+    };
+    // Around the units until the column's turn.
+    for _ in 0..2 {
+        h.key_press("]", "BracketRight", shift_ctrl);
+        h.settle();
+        if h.wall.focused_id() != Some("t4") {
+            break;
+        }
+    }
+    assert_eq!(h.wall.focused_id(), Some("t2"), "the shown tab");
+}
