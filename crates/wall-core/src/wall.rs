@@ -4611,7 +4611,12 @@ impl WallCore {
                 .fullscreen
                 .active()
                 .then(|| self.fullscreen.maximized());
-            if was.is_some() {
+            // `⌘D` in a maximize joins the maximized column without leaving it: the
+            // column takes the new member in (`WallFullscreen::enter_column`), and what
+            // it showed stays put, a hold on another device's terminal held throughout
+            // rather than given back and asked again.
+            let stays = was == Some(true) && dir == SplitInsertDir::Down;
+            if was.is_some() && !stays {
                 self.with_fullscreen(|fs, host| fs.exit(host));
             }
             let landed = self.land_split(&at, &id, dir);
