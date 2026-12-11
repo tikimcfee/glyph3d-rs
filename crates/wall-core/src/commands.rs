@@ -811,6 +811,49 @@ pub trait WallApi {
     fn desk_leave(&mut self) -> Result<String, String> {
         Err(NO_DESKS.into())
     }
+    /// Whether every terminal lives in a desktop (`wall.maximize` then enters one).
+    fn desktops_on(&self) -> bool {
+        false
+    }
+    /// The desktop entered, if any.
+    fn desk_entered(&self) -> Option<String> {
+        None
+    }
+    /// `wall.desk.focus <left|right|up|down|first|last>`: in the focused pane's desktop,
+    /// the column or pane that way (the view following); past a column's end up or down,
+    /// the desktop above or below; at a strip's end on the canvas, along the rows. The
+    /// pane focused, if focus moved.
+    fn desk_focus(&mut self, _dir: &str) -> Result<Option<String>, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.move <left|right|up|down>`: the focused pane's column left or right in
+    /// its desktop, or the pane up or down its column; past the end up or down, to the
+    /// desktop above or below; at a strip's end on the canvas, its desktop along the row.
+    fn desk_move(&mut self, _dir: &str) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.consume <left|right>`: a lone pane joins the column that way; a stacked
+    /// one leaves as a column of its own.
+    fn desk_consume(&mut self, _dir: &str) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.width <next|prev>` / `wall.desk.height <next|prev|reset>`: the focused
+    /// pane's column width (`columnWidths`) or pane height (`deskHeights`) presets.
+    fn desk_width(&mut self, _forward: bool) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    fn desk_height(&mut self, _step: Option<bool>) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.full [toggle|on|off]`: the focused pane's column at the view's full width.
+    fn desk_full(&mut self, _on: Option<bool>) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.display [toggle|stacked|tabbed]`: the focused pane's column stacked or
+    /// tabbed.
+    fn desk_display(&mut self, _tabbed: Option<bool>) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
     /// `wall.desk.size <w> <h>|fit [id]` and `wall.desk.scale <f> [id]`: a desktop's own view
     /// size (`None`: fit the viewport) and its drawn scale (default: the focused one's).
     fn desk_size(
@@ -1652,6 +1695,26 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             if !matches!(what, "toggle" | "on" | "off") {
                 return Err(format!("maximize takes toggle|on|off, not '{what}'"));
             }
+            // With desktops, a desktop fills the view by being entered.
+            if wall.desktops_on() {
+                let entered = wall.desk_entered();
+                let leave = what == "off" || (what == "toggle" && entered.is_some() && named.is_none());
+                if leave {
+                    let said = if entered.is_some() {
+                        wall.desk_leave()?
+                    } else {
+                        "no desktop is entered".to_owned()
+                    };
+                    return Ok(CommandReply::ok(said, None));
+                }
+                let target = match named {
+                    Some(n) => n.to_owned(),
+                    None => wall
+                        .focused_id()
+                        .ok_or_else(|| "nothing to maximize: focus a pane, or name one".to_owned())?,
+                };
+                return Ok(CommandReply::ok(wall.desk_enter(&target)?, None));
+            }
             let fs = wall.fullscreen_info();
             if what == "off" {
                 if fs.maximized {
@@ -1939,6 +2002,114 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         |_args, wall| {
             let said = wall.desk_leave()?;
             Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.focus",
+        "<left|right|up|down|first|last>",
+        "Focus the column or pane that way in the focused pane's desktop (⌘←→↑↓, ⌘Home/End); past a column's end, the desktop above or below",
+        |args, wall| {
+            let dir = args.first().map_or("", String::as_str);
+            let to = wall.desk_focus(dir)?;
+            Ok(CommandReply::ok(
+                to.as_deref().map_or_else(|| "focus stays".to_owned(), |t| format!("focus {t}")),
+                Some(json!({ "focused": to })),
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.move",
+        "<left|right|up|down>",
+        "Move the focused pane's column left or right in its desktop, or the pane up or down its column (⌘⇧←→↑↓); past the end, to the desktop above or below",
+        |args, wall| {
+            let said = wall.desk_move(args.first().map_or("", String::as_str))?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.consume",
+        "<left|right>",
+        "The focused pane joins the column that way when alone, or leaves its column for one of its own (⌘[ ⌘])",
+        |args, wall| {
+            let said = wall.desk_consume(args.first().map_or("", String::as_str))?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.width",
+        "<next|prev>",
+        "Step the focused pane's column through the columnWidths presets (⌘R / ⌘⇧R)",
+        |args, wall| {
+            let forward = match args.first().map_or("", String::as_str) {
+                "next" => true,
+                "prev" => false,
+                other => return Err(format!("wall.desk.width takes next or prev, not '{other}'")),
+            };
+            Ok(CommandReply::ok(wall.desk_width(forward)?, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.height",
+        "<next|prev|reset>",
+        "Step the focused pane's height through the deskHeights presets, the column's others sharing the rest; reset: equal shares",
+        |args, wall| {
+            let step = match args.first().map_or("", String::as_str) {
+                "next" => Some(true),
+                "prev" => Some(false),
+                "reset" => None,
+                other => {
+                    return Err(format!(
+                        "wall.desk.height takes next, prev or reset, not '{other}'"
+                    ))
+                }
+            };
+            Ok(CommandReply::ok(wall.desk_height(step)?, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.full",
+        "[toggle|on|off]",
+        "The focused pane's column at the view's full width, or back to its own (⌘F)",
+        |args, wall| {
+            let on = match args.first().map_or("toggle", String::as_str) {
+                "toggle" => None,
+                "on" => Some(true),
+                "off" => Some(false),
+                other => return Err(format!("wall.desk.full takes toggle|on|off, not '{other}'")),
+            };
+            Ok(CommandReply::ok(wall.desk_full(on)?, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.display",
+        "[toggle|stacked|tabbed]",
+        "The focused pane's column stacked (every pane shown) or tabbed (one at a time) (⌘E)",
+        |args, wall| {
+            let tabbed = match args.first().map_or("toggle", String::as_str) {
+                "toggle" => None,
+                "stacked" => Some(false),
+                "tabbed" => Some(true),
+                other => {
+                    return Err(format!(
+                        "wall.desk.display takes toggle|stacked|tabbed, not '{other}'"
+                    ))
+                }
+            };
+            Ok(CommandReply::ok(wall.desk_display(tabbed)?, None))
         },
     );
 

@@ -11972,6 +11972,14 @@ fn strips_on() -> Harness {
     h
 }
 
+/// The free canvas (strips off): no desktop to enter, so `wall.maximize` fills the view with
+/// a column, as before desktops: its holds and canvas sizes are what a test on it watches.
+fn free_canvas() -> Harness {
+    let mut h = Harness::new();
+    h.run_ok("wall.config strips false");
+    h
+}
+
 /// The rows as the strips view gives them: each row's unit ids, left to right.
 fn rows_of(h: &Harness) -> Vec<Vec<String>> {
     h.wall
@@ -13600,7 +13608,7 @@ fn a_waiting_agent_on_a_hidden_tab_wears_attention_and_the_column_keeps_its_row(
 /// ends, and the one left gets its canvas size back (rvf-4).
 #[test]
 fn a_maximized_column_of_two_losing_one_gives_the_other_its_size_back() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     let t2 = h.spawn();
     h.run_ok(&format!("wall.group {t1} {t2}"));
@@ -13630,7 +13638,7 @@ fn a_maximized_column_of_two_losing_one_gives_the_other_its_size_back() {
 /// staying on nothing (rvf-5).
 #[test]
 fn undoing_the_maximized_columns_grouping_ends_maximize() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     h.wall.set_history(Box::<StackUndo>::default());
     let t1 = h.spawn();
     let t2 = h.spawn();
@@ -13653,7 +13661,7 @@ fn undoing_the_maximized_columns_grouping_ends_maximize() {
 /// every member's canvas size for the way out (rvg-6).
 #[test]
 fn tab_switches_and_layout_changes_while_maximized_keep_canvas_sizes() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     let t2 = h.spawn();
     let t3 = h.spawn();
@@ -13699,14 +13707,14 @@ fn tab_switches_and_layout_changes_while_maximized_keep_canvas_sizes() {
 /// ⌘O then ⌘F: maximize leaves the overview (rvg-5).
 #[test]
 fn maximize_from_the_overview_leaves_it() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     let _t2 = h.spawn();
     h.run_ok(&format!("wall.focus {t1}"));
     h.key_press("o", "KeyO", MODS_META);
     h.settle();
     assert!(h.wall.in_overview());
-    h.key_press("f", "KeyF", MODS_META);
+    h.key_press("Enter", "Enter", MODS_META_SHIFT);
     h.settle();
     assert!(h.wall.fullscreen().active());
     assert!(!h.wall.in_overview(), "maximize leaves the overview");
@@ -13840,7 +13848,7 @@ fn a_lone_terminals_maximize_survives_a_restart_and_says_so() {
 /// column that is gone.
 #[test]
 fn ungrouping_the_maximized_column_ends_maximize() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     let t2 = h.spawn();
     h.run_ok(&format!("wall.group {t1} {t2}"));
@@ -14002,7 +14010,7 @@ fn strips_lay_out_on_a_live_config_edit_of_the_gap() {
 /// hidden again (a tab switch) it gets that size back, not the fullscreen one.
 #[test]
 fn closing_the_shown_tab_while_maximized_keeps_the_next_tabs_canvas_size() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
     h.run_ok(&format!("wall.group {} {} {}", ids[0], ids[1], ids[2]));
     let gid = h.wall.groups().group_of(&ids[0]).unwrap();
@@ -14309,9 +14317,10 @@ fn the_layout_takes_a_vacant_terminal_for_good_once() {
     use wall_core::conn::Role;
     let mut h = strips_on();
     let t1 = h.spawn();
+    // On its own it is a one-pane desktop: the layout takes it as it appears; a column
+    // with t1 asks nothing more while that take is out.
     attach_terminal(&mut h, "ag", None);
     h.settle();
-    ownership_asks(&mut h);
     h.run_ok(&format!("wall.group {t1} ag"));
     h.settle();
     let asks = ownership_asks(&mut h);
@@ -14361,9 +14370,10 @@ fn the_layout_takes_a_vacant_terminal_for_good_once() {
 fn a_refused_layout_take_letterboxes_without_a_prompt() {
     let mut h = strips_on();
     let t1 = h.spawn();
+    // On its own it is a one-pane desktop: the layout takes it as it appears; a column
+    // with t1 asks nothing more while that take is out.
     attach_terminal(&mut h, "ag", None);
     h.settle();
-    ownership_asks(&mut h);
     h.run_ok(&format!("wall.group {t1} ag"));
     assert_eq!(ownership_asks(&mut h).len(), 1);
     // The handset got there first.
@@ -14504,7 +14514,7 @@ fn refits_before_the_grant_ask_once_and_the_size_follows_the_grant() {
 #[test]
 fn a_hold_being_let_go_is_not_resized_as_ours_and_reentering_asks_after_it() {
     use wall_core::conn::Role;
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     attach_terminal(&mut h, "ph", Some(handset_owner()));
     h.run_ok(&format!("wall.group {t1} ph"));
@@ -14576,9 +14586,10 @@ fn a_hold_lost_with_its_connection_is_asked_again_once_termd_says_so() {
 fn a_layout_take_refused_without_an_owner_is_not_asked_again() {
     let mut h = strips_on();
     let t1 = h.spawn();
+    // On its own it is a one-pane desktop: the layout takes it as it appears; a column
+    // with t1 asks nothing more while that take is out.
     attach_terminal(&mut h, "ag", None);
     h.settle();
-    ownership_asks(&mut h);
     h.run_ok(&format!("wall.group {t1} ag"));
     assert_eq!(ownership_asks(&mut h).len(), 1);
     h.wall
@@ -14595,9 +14606,10 @@ fn a_layout_take_refused_without_an_owner_is_not_asked_again() {
 fn a_layout_take_lost_with_its_connection_is_asked_again() {
     let mut h = strips_on();
     let t1 = h.spawn();
+    // On its own it is a one-pane desktop: the layout takes it as it appears; a column
+    // with t1 asks nothing more while that take is out.
     attach_terminal(&mut h, "ag", None);
     h.settle();
-    ownership_asks(&mut h);
     h.run_ok(&format!("wall.group {t1} ag"));
     assert_eq!(ownership_asks(&mut h).len(), 1);
     h.wall.terminal_conn_state("ag", reconnecting());
@@ -14619,9 +14631,10 @@ fn a_layout_take_lost_with_its_connection_is_asked_again() {
 fn a_resize_racing_the_layout_take_keeps_its_prompt() {
     let mut h = strips_on();
     let t1 = h.spawn();
+    // On its own it is a one-pane desktop: the layout takes it as it appears; a column
+    // with t1 asks nothing more while that take is out.
     attach_terminal(&mut h, "ag", None);
     h.settle();
-    ownership_asks(&mut h);
     h.run_ok(&format!("wall.group {t1} ag"));
     assert_eq!(ownership_asks(&mut h).len(), 1);
     h.run_ok("terminal.resize ag 90 20");
@@ -14750,7 +14763,8 @@ fn a_hold_let_go_before_its_grant_blocks_nothing_after() {
     let t1 = h.spawn();
     attach_terminal(&mut h, "ag", None);
     h.settle();
-    ownership_asks(&mut h);
+    // On its own it is a one-pane desktop: the layout's take goes out as it appears.
+    let layout = ownership_asks(&mut h);
     h.run_ok("wall.fullscreen on ag");
     h.run_ok("wall.fullscreen off");
     h.settle();
@@ -14767,11 +14781,11 @@ fn a_hold_let_go_before_its_grant_blocks_nothing_after() {
     h.run_ok("wall.fullscreen off");
     h.settle();
     ownership_asks(&mut h);
-    // Into a column: the layout takes it for good, and resizes it as ours from then on.
+    // Its desktop's take, granted, is for good: it is resized as ours from then on.
     h.run_ok(&format!("wall.group {t1} ag"));
     h.settle();
-    let asks = ownership_asks(&mut h);
-    let take = asks
+    ownership_asks(&mut h);
+    let take = layout
         .iter()
         .find(|a| a.ends_with(" if_vacant"))
         .expect("the layout's take");
@@ -14926,7 +14940,7 @@ fn a_refused_hold_the_wall_comes_to_own_by_role_alone_is_sized_as_ours() {
 #[test]
 fn a_hidden_window_asks_no_hold_when_its_release_lands() {
     use wall_core::conn::Role;
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     attach_terminal(&mut h, "ph", Some(handset_owner()));
     h.run_ok(&format!("wall.group {t1} ph"));
@@ -14997,7 +15011,7 @@ fn a_refusal_with_a_persons_ask_and_the_holds_take_out_ends_the_hold() {
 fn fullscreen_and_maximize_keep_clear_of_bottom_and_top_covers_and_settle_on_change() {
     use wall_core::dock::UiCovers;
 
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let (vw, vh) = h.wall.camera().view();
     let t1 = h.spawn();
     let t2 = h.spawn();
@@ -15328,7 +15342,7 @@ fn elevated(h: &mut Harness) -> Vec<String> {
 /// width), and both are shown.
 #[test]
 fn a_member_added_to_a_maximized_column_comes_out_as_wide_as_the_column() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     let t2 = h.spawn();
     let narrow = h.spawn();
@@ -15369,7 +15383,7 @@ fn a_member_added_to_a_maximized_column_comes_out_as_wide_as_the_column() {
 /// release and take again, so that device never gets its size back in between).
 #[test]
 fn a_split_into_a_maximized_column_keeps_its_holds() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     attach_terminal(&mut h, "ph", Some(handset_owner()));
     h.run_ok(&format!("wall.group {t1} ph"));
@@ -15382,7 +15396,7 @@ fn a_split_into_a_maximized_column_keeps_its_holds() {
     h.settle();
     h.run_ok(&format!("wall.focus {t1}"));
 
-    h.key_press("d", "KeyD", MODS_META);
+    h.key_press("d", "KeyD", MODS_META_SHIFT);
     h.settle();
     let new = h.wall.focused_id().unwrap().to_owned();
     assert_ne!(new, t1);
@@ -15410,7 +15424,7 @@ fn a_split_into_a_maximized_column_keeps_its_holds() {
 /// width and is shown.
 #[test]
 fn a_team_growing_while_maximized_joins_at_the_columns_width() {
-    let mut h = Harness::new();
+    let mut h = free_canvas();
     let fleet = [("lead", ""), ("w1", "lead"), ("w2", "lead")];
     h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
     h.pump();
@@ -15802,19 +15816,18 @@ fn a_cancelled_member_drag_keeps_its_columns_order() {
 /// maximized joins it in place.
 #[test]
 fn a_split_from_a_lone_maximized_terminal_lays_its_new_column_out() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     h.settle();
     h.run_ok(&format!("wall.maximize on {t1}"));
     h.settle();
-    h.key_press("d", "KeyD", MODS_META);
+    h.key_press("d", "KeyD", MODS_META_SHIFT);
     h.settle();
     let gid = h.wall.groups().group_of(&t1).expect("a column of the two");
     assert_eq!(h.wall.fullscreen().group_id(), Some(gid.as_str()));
-    assert!(
-        h.wall.groups().group(&gid).unwrap().split.is_some(),
-        "the new column is laid out"
-    );
+    let desk = h.wall.groups().desktop(&gid).unwrap();
+    assert_eq!(desk.columns.len(), 1, "one column of the two");
+    assert_eq!(desk.columns[0].panes.len(), 2);
     assert_eq!(elevated(&mut h).len(), 2);
 }
 
@@ -15823,7 +15836,7 @@ fn a_split_from_a_lone_maximized_terminal_lays_its_new_column_out() {
 /// it again (the column's width, under the others), not left at its own size.
 #[test]
 fn a_split_in_another_column_while_maximized_relays_the_column_left() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let (a1, a2, b1, b2, n) = (h.spawn(), h.spawn(), h.spawn(), h.spawn(), h.spawn());
     h.run_ok(&format!("terminal.resize {n} 50 12"));
     h.run_ok(&format!("wall.group {a1} {a2}"));
@@ -15840,12 +15853,10 @@ fn a_split_in_another_column_while_maximized_relays_the_column_left() {
     h.settle();
     assert_eq!(h.wall.fullscreen().group_id(), Some(gb.as_str()));
     let (ta, tn) = (h.wall.terminal(&a1).unwrap(), h.wall.terminal(&n).unwrap());
-    assert_eq!(tn.cols, ta.cols, "the joined member at the column's width");
-    assert!(
-        (tn.position.x - ta.position.x).abs() < 1e-6,
-        "and in the column: {} vs {}",
-        tn.position.x,
-        ta.position.x
+    assert_eq!(
+        (tn.cols, tn.rows),
+        (ta.cols, ta.rows),
+        "the joined member laid out as a pane of the desktop left behind, not at its own size"
     );
 }
 
@@ -15854,7 +15865,7 @@ fn a_split_in_another_column_while_maximized_relays_the_column_left() {
 /// device's member is let go, not left on a column that is gone.
 #[test]
 fn a_maximized_column_dissolved_by_a_remove_ends_its_maximize() {
-    let mut h = strips_on();
+    let mut h = free_canvas();
     let t1 = h.spawn();
     attach_terminal(&mut h, "ph", Some(handset_owner()));
     h.run_ok(&format!("wall.group {t1} ph"));

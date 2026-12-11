@@ -277,6 +277,18 @@ pub struct WallGroup {
 }
 
 impl WallGroup {
+    /// The layout the column API reports: `tabs` for a desktop that is one tabbed column
+    /// (or a legacy tabs group), else `stack`.
+    pub fn layout_name(&self) -> &'static str {
+        let tabbed = self.desk.columns.len() == 1
+            && self.desk.columns[0].display == crate::desktop::Display::Tabbed;
+        if self.layout == GroupLayout::Tabs || tabbed {
+            GroupLayout::Tabs.as_str()
+        } else {
+            GroupLayout::Stack.as_str()
+        }
+    }
+
     /// The panes the desktop shows, column by column, top to bottom, of those `shown` lets
     /// through (on the wall, not hidden): every pane of a stacked column; of a tabbed one,
     /// its active pane, else its first shown. A legacy `tabs` group shows its one tab

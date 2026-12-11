@@ -174,6 +174,8 @@ pub enum ChordAction {
     GoUnit(u8),
     /// Leave the entered desktop for the canvas (`wall.desk.leave`).
     DeskLeave,
+    /// The focused pane's column at full width, or back (`wall.desk.full toggle`).
+    DeskFull,
     /// Focus the next or previous terminal whose agent is waiting on you (`wall.attention`).
     Attention(CycleDir),
     /// Toggle overview mode (`wall.overview toggle`).
@@ -223,7 +225,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "]",
-        does: "join the column to the right, or leave yours for a column of its own (strips off: next pane)",
+        does: "join the column to the right when alone, or leave yours for a column of its own",
         action: Some(ChordAction::StripConsume(StripDir::Right)),
     },
     WallChord {
@@ -232,7 +234,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "[",
-        does: "join the column to the left, or leave yours for a column of its own (strips off: previous pane)",
+        does: "join the column to the left when alone, or leave yours for a column of its own",
         action: Some(ChordAction::StripConsume(StripDir::Left)),
     },
     WallChord {
@@ -260,8 +262,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "F",
-        does: "maximize the focused terminal's column; again: back to the canvas",
-        action: Some(ChordAction::ToggleMaximize),
+        does: "the focused pane's column at the view's full width; again: back to its own",
+        action: Some(ChordAction::DeskFull),
     },
     WallChord {
         section: SectionId::Fullscreen,
@@ -359,8 +361,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "D",
-        does: "a new terminal below the focused one, in its column",
-        action: Some(ChordAction::Split(SplitDir::Down)),
+        does: "split right: a new terminal as a new column right of the focused one's",
+        action: Some(ChordAction::Split(SplitDir::Right)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -368,8 +370,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "D",
-        does: "a new terminal as a column of its own, right of the focused one's",
-        action: Some(ChordAction::Split(SplitDir::Right)),
+        does: "split down: a new terminal below the focused one, in its column",
+        action: Some(ChordAction::Split(SplitDir::Down)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -377,7 +379,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "E",
-        does: "the focused terminal's column: tabs (one shown at a time) or a stack",
+        does: "the focused pane's column: tabbed (one shown at a time) or stacked",
         action: Some(ChordAction::ToggleTabs),
     },
     WallChord {
@@ -386,7 +388,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "←",
-        does: "focus the unit to the left on the row (strips off: the pane to the left)",
+        does: "focus the column to the left in the desktop (at its end, on the canvas: along the row)",
         action: Some(ChordAction::StripFocus(StripDir::Left)),
     },
     WallChord {
@@ -395,7 +397,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "→",
-        does: "focus the unit to the right on the row (strips off: the pane to the right)",
+        does: "focus the column to the right in the desktop (at its end, on the canvas: along the row)",
         action: Some(ChordAction::StripFocus(StripDir::Right)),
     },
     WallChord {
@@ -404,7 +406,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "↑",
-        does: "focus up the column, then the row above (strips off: the pane above)",
+        does: "focus the pane above in the column, then the desktop above",
         action: Some(ChordAction::StripFocus(StripDir::Up)),
     },
     WallChord {
@@ -413,7 +415,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "↓",
-        does: "focus down the column, then the row below (strips off: the pane below)",
+        does: "focus the pane below in the column, then the desktop below",
         action: Some(ChordAction::StripFocus(StripDir::Down)),
     },
     WallChord {
@@ -422,7 +424,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "←",
-        does: "move the focused group or terminal a slot left on its row",
+        does: "move the focused pane's column left in its desktop (at its end, on the canvas: its desktop along the row)",
         action: Some(ChordAction::StripMove(StripDir::Left)),
     },
     WallChord {
@@ -431,7 +433,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "→",
-        does: "move the focused group or terminal a slot right on its row",
+        does: "move the focused pane's column right in its desktop (at its end, on the canvas: its desktop along the row)",
         action: Some(ChordAction::StripMove(StripDir::Right)),
     },
     WallChord {
@@ -440,7 +442,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "↑",
-        does: "move the focused terminal up its column, then its unit to the row above",
+        does: "move the focused pane up its column, then into the desktop above",
         action: Some(ChordAction::StripMove(StripDir::Up)),
     },
     WallChord {
@@ -449,7 +451,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "↓",
-        does: "move the focused terminal down its column, then its unit to the row below (a new row past the last)",
+        does: "move the focused pane down its column, then into the desktop below",
         action: Some(ChordAction::StripMove(StripDir::Down)),
     },
     WallChord {
@@ -458,7 +460,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "Home",
-        does: "focus the first group or terminal on the row",
+        does: "focus the desktop's first column",
         action: Some(ChordAction::StripFocus(StripDir::First)),
     },
     WallChord {
@@ -467,7 +469,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "End",
-        does: "focus the last group or terminal on the row",
+        does: "focus the desktop's last column",
         action: Some(ChordAction::StripFocus(StripDir::Last)),
     },
     WallChord {
@@ -602,7 +604,7 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: Some(KeyMode::Canvas),
         key: "R",
-        does: "next column width preset (1/3, 1/2, 2/3 of the view)",
+        does: "next column width preset (1/3, 1/2, 2/3 of the desktop's view)",
         action: Some(ChordAction::ColumnWidth(CycleDir::Next)),
     },
     WallChord {
@@ -1408,7 +1410,9 @@ pub fn resolve_chord_action(
                 None
             }
         }
-        ChordAction::ToggleTabs => ctx.focused_id.map(|_| verb(["wall.column.tabs", "toggle"])),
+        ChordAction::ToggleTabs => ctx
+            .focused_id
+            .map(|_| verb(["wall.desk.display", "toggle"])),
         ChordAction::FullscreenText(step) => Some(verb(["wall.fullscreen.text", step.as_str()])),
         ChordAction::Spawn => Some(WallCommand::Spawn),
         ChordAction::ToggleAgentView => ctx.focused_id.map(|id| verb(["wall.agent", id, "toggle"])),
@@ -1429,11 +1433,13 @@ pub fn resolve_chord_action(
             }
         }
         ChordAction::Split(dir) => Some(verb(["wall.split", dir.as_str()])),
-        ChordAction::StripFocus(dir) => Some(verb(["wall.strip.focus", dir.as_str()])),
+        // Inside the focused pane's desktop; past its ends the verbs go along the rows.
+        ChordAction::StripFocus(dir) => Some(verb(["wall.desk.focus", dir.as_str()])),
         ChordAction::StripMove(dir) => ctx
             .focused_id
-            .map(|_| verb(["wall.strip.move", dir.as_str()])),
-        ChordAction::StripConsume(dir) => Some(verb(["wall.strip.consume", dir.as_str()])),
+            .map(|_| verb(["wall.desk.move", dir.as_str()])),
+        ChordAction::StripConsume(dir) => Some(verb(["wall.desk.consume", dir.as_str()])),
+        ChordAction::DeskFull => Some(verb(["wall.desk.full", "toggle"])),
         ChordAction::GroupSelectionOrFocused => match (ctx.has_wall_selection, ctx.focused_id) {
             (true, _) | (false, None) => Some(verb(["wall.group"])),
             (false, Some(id)) => Some(verb(["wall.group", id])),
@@ -1457,7 +1463,7 @@ pub fn resolve_chord_action(
         ChordAction::ToggleOverview => Some(verb(["wall.overview", "toggle"])),
         ChordAction::DeskLeave => Some(verb(["wall.desk.leave"])),
         ChordAction::ColumnWidth(dir) => Some(verb([
-            "wall.column.width",
+            "wall.desk.width",
             match dir {
                 CycleDir::Next => "next",
                 CycleDir::Prev => "prev",

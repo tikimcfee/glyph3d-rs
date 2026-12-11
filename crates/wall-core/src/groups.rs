@@ -740,12 +740,56 @@ impl Groups {
         options: SetLayoutOptions,
     ) -> Result<(), GroupError> {
         let current = self.get(gid)?.clone();
-        let next = Group {
-            layout,
+        let mut next = Group {
+            // A desktop's columns carry the display; the group's own layout stays a stack.
+            layout: GroupLayout::Stack,
             columns: 1,
             gap: options.gap.unwrap_or(current.gap),
             ..current.clone()
         };
+        // The column API's layout on a desktop: tabs gathers every pane into one tabbed
+        // column (the active pane its shown tab); stack shows every column stacked.
+        match layout {
+            GroupLayout::Tabs => {
+                let shown = next.desk.active_pane().cloned();
+                let width = next
+                    .desk
+                    .columns
+                    .first()
+                    .map_or(crate::desktop::DEFAULT_WIDTH, |c| c.width);
+                let panes: Vec<crate::desktop::Pane> = next
+                    .desk
+                    .columns
+                    .drain(..)
+                    .flat_map(|c| c.panes)
+                    .map(|p| crate::desktop::Pane {
+                        height: crate::desktop::Height::Auto(1.0),
+                        ..p
+                    })
+                    .collect();
+                let active = shown
+                    .and_then(|id| panes.iter().position(|p| p.id == id))
+                    .unwrap_or(0);
+                if !panes.is_empty() {
+                    next.desk.columns.push(crate::desktop::Column {
+                        panes,
+                        active,
+                        width,
+                        preset: None,
+                        full_width: false,
+                        display: crate::desktop::Display::Tabbed,
+                    });
+                }
+                next.desk.active = 0;
+                next.desk.prev_on_removal = None;
+            }
+            GroupLayout::Stack => {
+                for col in &mut next.desk.columns {
+                    col.display = crate::desktop::Display::Normal;
+                }
+            }
+        }
+        next.members = next.desk.pane_ids().cloned().collect();
         Self::check_group(&next)?;
         // A tab not shown keeps its size and spot (no resize while tabs
         // switch); only the shown tab is laid out.
@@ -767,7 +811,20 @@ impl Groups {
         if !group.members.iter().any(|m| m == id) {
             return Err(GroupError::new(format!("'{id}' is not in group '{gid}'")));
         }
-        if group.layout != GroupLayout::Tabs || group.shown_tab(|m| wall.is_shown(m)) == Some(id) {
+        if group.layout != GroupLayout::Tabs {
+            // A desktop: its pane's column makes it active (a tabbed one shows it).
+            if group
+                .desk_shown(|m| wall.is_shown(m))
+                .iter()
+                .any(|m| m == id)
+            {
+                return Ok(false);
+            }
+            let pane = id.to_owned();
+            self.edit_desktop(wall, gid, |d| d.focus(&pane))?;
+            return Ok(true);
+        }
+        if group.shown_tab(|m| wall.is_shown(m)) == Some(id) {
             return Ok(false);
         }
         let next = Group {

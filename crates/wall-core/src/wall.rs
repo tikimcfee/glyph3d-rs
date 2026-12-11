@@ -4324,6 +4324,244 @@ impl WallCore {
         changed
     }
 
+    // ── Inside a desktop (desktops D1) ──────────────────────────────────────
+
+    /// Pane `id`'s desktop makes it its active pane, if it is not already.
+    fn desk_remember_focus(&mut self, id: &str) {
+        let Some(gid) = self.groups.group_of(id) else {
+            return;
+        };
+        if self
+            .groups
+            .desktop(&gid)
+            .is_none_or(|d| d.active_pane().map(String::as_str) == Some(id))
+        {
+            return;
+        }
+        let pane = id.to_owned();
+        let _ = self.with_groups(|g, host| g.edit_desktop(host, &gid, |d| d.focus(&pane)));
+    }
+
+    /// The focused pane's desktop, with a copy of it.
+    fn focused_desktop(&self) -> Option<(String, crate::desktop::Desktop)> {
+        let gid = self.groups.group_of(self.model.focused_id()?)?;
+        let d = self.groups.desktop(&gid)?.clone();
+        Some((gid, d))
+    }
+
+    /// Edit the focused pane's desktop with `f` (given its view and spacing), lay it out
+    /// again, keep focus on its active pane, and let the view of an entered desktop follow
+    /// ([`Self::desk_follow`]). `None` when the focused pane is in no desktop.
+    fn edit_focused_desktop<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::desktop::Desktop, (f64, f64), crate::desktop::Spacing) -> R,
+    ) -> Option<Result<R, String>> {
+        let (gid, d) = self.focused_desktop()?;
+        let view = self.desk_view_size(&d);
+        let spacing = self.desk_spacing();
+        let out =
+            match self.with_groups(|g, host| g.edit_desktop(host, &gid, |d| f(d, view, spacing))) {
+                Ok(out) => out,
+                Err(e) => return Some(Err(e.to_string())),
+            };
+        let active = self
+            .groups
+            .desktop(&gid)
+            .and_then(|d| d.active_pane().cloned());
+        if let Some(pane) = active {
+            if self.model.focused_id() != Some(pane.as_str()) {
+                self.model.set_focused_raw(Some(&pane), true);
+            }
+        }
+        self.apply_z_order();
+        if self.entered() == Some(gid.as_str()) {
+            self.desk_follow(&gid, None);
+        }
+        self.model.notify_changed();
+        Some(Ok(out))
+    }
+
+    /// `wall.desk.focus`: see [`crate::commands::WallApi::desk_focus`]. The pane that way
+    /// is found on a copy of the desktop and focused through [`Self::focus`], so the
+    /// desktop and its view take it the one way every focus move does.
+    fn desk_focus_verb(&mut self, dir: &str) -> Result<Option<String>, String> {
+        use crate::desktop::{Side, Vert};
+        let strip = StripDir::parse(dir).ok_or_else(|| {
+            format!("focus goes left, right, up, down, first or last, not '{dir}'")
+        })?;
+        let Some((_, d)) = self.focused_desktop() else {
+            return WallCore::strip_focus(self, strip);
+        };
+        let mut next = d.clone();
+        let moved = match strip {
+            StripDir::Left => next.focus_column(Side::Left),
+            StripDir::Right => next.focus_column(Side::Right),
+            StripDir::Up => next.focus_pane(Vert::Up),
+            StripDir::Down => next.focus_pane(Vert::Down),
+            StripDir::First => {
+                next.focus_column_first();
+                next.active != d.active
+            }
+            StripDir::Last => {
+                next.focus_column_last();
+                next.active != d.active
+            }
+        };
+        if moved {
+            let target = next.active_pane().cloned();
+            if let Some(t) = &target {
+                self.focus(Some(t), true);
+            }
+            return Ok(target);
+        }
+        match strip {
+            StripDir::Up | StripDir::Down => {
+                let vert = if strip == StripDir::Up {
+                    Vert::Up
+                } else {
+                    Vert::Down
+                };
+                Ok(self
+                    .desk_cross(vert)
+                    .then(|| self.model.focused_id().map(str::to_owned))
+                    .flatten())
+            }
+            // At the strip's end: inside a desktop, nothing; on the canvas, along the rows.
+            _ if self.entered().is_some() => Ok(None),
+            _ => WallCore::strip_focus(self, strip),
+        }
+    }
+
+    /// `wall.desk.move`: see [`crate::commands::WallApi::desk_move`].
+    fn desk_move_verb(&mut self, dir: &str) -> Result<String, String> {
+        use crate::desktop::{Side, Vert};
+        let strip = StripDir::parse(dir)
+            .filter(|d| !matches!(d, StripDir::First | StripDir::Last))
+            .ok_or_else(|| format!("a pane moves left, right, up or down, not '{dir}'"))?;
+        let moved = self.edit_focused_desktop(|d, _, _| match strip {
+            StripDir::Left => d.move_column(Side::Left),
+            StripDir::Right => d.move_column(Side::Right),
+            StripDir::Up => d.move_pane(Vert::Up),
+            _ => d.move_pane(Vert::Down),
+        });
+        match moved {
+            None => WallCore::strip_move(self, strip),
+            Some(Err(e)) => Err(e),
+            Some(Ok(true)) => Ok(format!("moved {dir}")),
+            Some(Ok(false)) => match strip {
+                StripDir::Up | StripDir::Down => {
+                    let vert = if strip == StripDir::Up {
+                        Vert::Up
+                    } else {
+                        Vert::Down
+                    };
+                    if self.desk_send(vert) {
+                        Ok(format!("moved to the desktop {dir}"))
+                    } else {
+                        Ok("nothing that way".into())
+                    }
+                }
+                _ if self.entered().is_some() => Ok("at the end".into()),
+                _ => WallCore::strip_move(self, strip),
+            },
+        }
+    }
+
+    /// `wall.desk.consume`: see [`crate::commands::WallApi::desk_consume`]. A pane whose
+    /// desktop has nothing that way, on the canvas, goes along the rows as before.
+    fn desk_consume_verb(&mut self, dir: &str) -> Result<String, String> {
+        use crate::desktop::Side;
+        let side = match dir {
+            "left" => Side::Left,
+            "right" => Side::Right,
+            other => return Err(format!("consume takes left or right, not '{other}'")),
+        };
+        match self.edit_focused_desktop(|d, _, _| d.consume_or_expel(side)) {
+            None => WallCore::strip_consume(self, side == Side::Right),
+            Some(Err(e)) => Err(e),
+            Some(Ok(true)) => Ok(format!("consumed or expelled {dir}")),
+            Some(Ok(false)) if self.entered().is_some() => Ok("nothing that way".into()),
+            Some(Ok(false)) => WallCore::strip_consume(self, side == Side::Right),
+        }
+    }
+
+    /// `wall.desk.width`: the focused pane's column through `columnWidths`; a terminal in
+    /// no desktop, as `wall.column.width` sizes it.
+    fn desk_width_verb(&mut self, forward: bool) -> Result<String, String> {
+        let presets = self.model.config().column_width_presets();
+        match self.edit_focused_desktop(|d, view, spacing| {
+            d.cycle_width(&presets, forward, view.0, spacing);
+            d.columns.get(d.active).map(|c| c.width)
+        }) {
+            None => {
+                let (id, fraction, _) = self.cycle_column_width(if forward { 1 } else { -1 })?;
+                Ok(format!("{id}: width {}%", (fraction * 100.0).round()))
+            }
+            Some(Err(e)) => Err(e),
+            Some(Ok(width)) => Ok(match width {
+                Some(crate::desktop::Width::Proportion(p)) => {
+                    format!("column width {}%", (p * 100.0).round())
+                }
+                Some(crate::desktop::Width::Fixed(w)) => format!("column width {w}"),
+                None => "no column".into(),
+            }),
+        }
+    }
+
+    /// `wall.desk.height`: the focused pane through `deskHeights` (`None`: equal shares).
+    fn desk_height_verb(&mut self, step: Option<bool>) -> Result<String, String> {
+        let presets = self.model.config().desk_height_presets();
+        self.edit_focused_desktop(|d, view, spacing| match step {
+            Some(forward) => d.cycle_height(&presets, forward, view.1, spacing),
+            None => d.reset_height(),
+        })
+        .unwrap_or_else(|| Err("the focused pane is in no desktop".into()))
+        .map(|()| match step {
+            Some(_) => "pane height stepped".into(),
+            None => "pane heights shared equally".into(),
+        })
+    }
+
+    /// `wall.desk.full`: the focused pane's column at full width (`None`: toggle).
+    fn desk_full_verb(&mut self, on: Option<bool>) -> Result<String, String> {
+        self.edit_focused_desktop(|d, _, _| {
+            let now = d.columns.get(d.active).is_some_and(|c| c.full_width);
+            if on.is_none_or(|want| want != now) {
+                d.toggle_full_width();
+            }
+            d.columns.get(d.active).is_some_and(|c| c.full_width)
+        })
+        .unwrap_or_else(|| Err("the focused pane is in no desktop".into()))
+        .map(|full| {
+            if full {
+                "full width".into()
+            } else {
+                "its own width".into()
+            }
+        })
+    }
+
+    /// `wall.desk.display`: the focused pane's column tabbed or stacked (`None`: toggle).
+    fn desk_display_verb(&mut self, tabbed: Option<bool>) -> Result<String, String> {
+        use crate::desktop::Display;
+        match self.edit_focused_desktop(|d, _, _| {
+            let now = d.columns.get(d.active).map(|c| c.display);
+            let want = match tabbed {
+                Some(true) => Display::Tabbed,
+                Some(false) => Display::Normal,
+                None if now == Some(Display::Tabbed) => Display::Normal,
+                None => Display::Tabbed,
+            };
+            d.set_display(want);
+            want
+        }) {
+            None => Err("the focused pane is in no desktop".into()),
+            Some(Err(e)) => Err(e),
+            Some(Ok(Display::Tabbed)) => Ok("tabbed".into()),
+            Some(Ok(Display::Normal)) => Ok("stacked".into()),
+        }
+    }
+
     // ── Desktops on the canvas (desktops D2) ────────────────────────────────
 
     /// The spacing desktops lay their columns out with (`deskGap`, `deskPad`).
@@ -4450,6 +4688,9 @@ impl WallCore {
     /// [`Desktop::view_target`]: crate::desktop::Desktop::view_target
     fn desk_on_focus(&mut self, id: &str) -> bool {
         let Some(entered) = self.entered().map(str::to_owned) else {
+            // On the canvas the desktop still remembers its active pane (a tabbed column
+            // shows it); the camera is the canvas's.
+            self.desk_remember_focus(id);
             return false;
         };
         let Some(gid) = self.groups.group_of(id) else {
@@ -4630,7 +4871,6 @@ impl WallCore {
     /// `⌘↑` `⌘↓` past the end of a column: to the desktop above or below on the rows.
     /// Called by the in-desktop focus verb (D1) when the focused pane's column has nothing
     /// further that way. Whether it crossed.
-    #[allow(dead_code, reason = "D1's in-desktop verbs call it at a column's end")]
     pub(crate) fn desk_cross(&mut self, dir: crate::desktop::Vert) -> bool {
         let Some(gid) = self
             .model
@@ -4676,7 +4916,6 @@ impl WallCore {
     /// `⌘⇧↑` `⌘⇧↓` past the end of a column: the focused pane to the desktop above or
     /// below on the rows. Called by the in-desktop move verb (D1) when the pane can move
     /// no further in its column. Whether it moved.
-    #[allow(dead_code, reason = "D1's in-desktop verbs call it at a column's end")]
     pub(crate) fn desk_send(&mut self, dir: crate::desktop::Vert) -> bool {
         let Some(focused) = self.model.focused_id().map(str::to_owned) else {
             return false;
@@ -5752,14 +5991,24 @@ impl WallCore {
     /// below `at` in `at`'s column (a column of the two when `at` is in
     /// none); `right` (`⌘⇧D`) sets it as its own unit just right of `at`'s.
     fn land_split(&mut self, at: &str, id: &str, dir: SplitInsertDir) -> LandedAs {
+        if let Some(landed) = self.land_split_in_desktop(at, id, dir) {
+            return landed;
+        }
         match dir {
             SplitInsertDir::Down => {
                 let landed = match self.groups.group_of(at) {
                     Some(gid) => self
                         .with_groups(|g, host| g.insert_below(host, &gid, at, id))
                         .map(|()| gid),
+                    // A desktop of the two, `id` below `at` in its one column.
                     None => self.with_groups(|g, host| {
-                        g.create(host, &[at, id], CreateGroupOptions::default())
+                        let gid = g.create(host, &[at, id], CreateGroupOptions::default())?;
+                        g.edit_desktop(host, &gid, |d| {
+                            if d.focus(id) {
+                                d.consume_or_expel(crate::desktop::Side::Left);
+                            }
+                        })?;
+                        Ok::<_, crate::groups::GroupError>(gid)
                     }),
                 };
                 match landed {
@@ -5801,6 +6050,55 @@ impl WallCore {
                 self.place_on_rows(id, &SpawnRows::RightOf(at.to_owned()));
                 LandedAs::Canvas
             }
+        }
+    }
+
+    /// A split in a desktop (desktops D1): `right` (`⌘D`) opens `id` as a new column just
+    /// right of `at`'s, `down` (`⌘⇧D`) as a pane just below `at` in its column; either way
+    /// active, at the new column width. `None` when `at` is in no desktop.
+    fn land_split_in_desktop(
+        &mut self,
+        at: &str,
+        id: &str,
+        dir: SplitInsertDir,
+    ) -> Option<LandedAs> {
+        let gid = self.groups.group_of(at)?;
+        self.groups.desktop(&gid)?;
+        // Placed anywhere already (another desktop took it as it arrived): out of there first.
+        if let Some(was) = self.groups.group_of(id).filter(|g| *g != gid) {
+            let pane = id.to_owned();
+            let _ = self.with_groups(|g, host| g.edit_desktop(host, &was, |d| d.remove(&pane)));
+        }
+        let width = self.desk_new_width();
+        let (pane, target) = (id.to_owned(), at.to_owned());
+        let landed = self.with_groups(|g, host| {
+            g.edit_desktop(host, &gid, |d| {
+                d.remove(&pane);
+                let Some((c, p)) = d.find(&target) else {
+                    return false;
+                };
+                match dir {
+                    SplitInsertDir::Right => {
+                        d.add_column(pane.clone(), width, Some(c + 1), true);
+                    }
+                    SplitInsertDir::Down => d.add_pane(c, Some(p + 1), pane.clone(), true),
+                }
+                true
+            })
+        });
+        match landed {
+            Ok(true) => {
+                self.strips_due = true;
+                Some(LandedAs::Split {
+                    group_id: gid,
+                    at: at.to_owned(),
+                    axis: match dir {
+                        SplitInsertDir::Right => SplitAxis::Right,
+                        SplitInsertDir::Down => SplitAxis::Down,
+                    },
+                })
+            }
+            _ => None,
         }
     }
 
@@ -8506,8 +8804,8 @@ impl WallApi for WallCore {
                 .groups
                 .name_of(gid, &|id| self.model.shown_name(id))
                 .map_err(|e| e.to_string())?,
-            layout: g.layout.as_str().to_owned(),
-            columns: g.columns,
+            layout: g.layout_name().to_owned(),
+            columns: g.desk.columns.len(),
             gap: g.gap,
             bars: g.split.as_ref().map(|s| s.bars),
             members: g.members.clone(),
@@ -8655,6 +8953,42 @@ impl WallApi for WallCore {
 
     fn desk_leave(&mut self) -> Result<String, String> {
         WallCore::desk_leave(self)
+    }
+
+    fn desktops_on(&self) -> bool {
+        WallCore::desktops_on(self)
+    }
+
+    fn desk_entered(&self) -> Option<String> {
+        self.entered().map(str::to_owned)
+    }
+
+    fn desk_focus(&mut self, dir: &str) -> Result<Option<String>, String> {
+        WallCore::desk_focus_verb(self, dir)
+    }
+
+    fn desk_move(&mut self, dir: &str) -> Result<String, String> {
+        WallCore::desk_move_verb(self, dir)
+    }
+
+    fn desk_consume(&mut self, dir: &str) -> Result<String, String> {
+        WallCore::desk_consume_verb(self, dir)
+    }
+
+    fn desk_width(&mut self, forward: bool) -> Result<String, String> {
+        WallCore::desk_width_verb(self, forward)
+    }
+
+    fn desk_height(&mut self, step: Option<bool>) -> Result<String, String> {
+        WallCore::desk_height_verb(self, step)
+    }
+
+    fn desk_full(&mut self, on: Option<bool>) -> Result<String, String> {
+        WallCore::desk_full_verb(self, on)
+    }
+
+    fn desk_display(&mut self, tabbed: Option<bool>) -> Result<String, String> {
+        WallCore::desk_display_verb(self, tabbed)
     }
 
     fn desk_size(&mut self, size: Option<(f64, f64)>, id: Option<&str>) -> Result<String, String> {
