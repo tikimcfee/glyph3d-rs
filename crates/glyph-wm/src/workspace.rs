@@ -17,12 +17,19 @@ pub struct Workspace {
     pub world_origin: Vec3,
     /// Pluggable tiling layout engine (default: [`crate::strip::StripLayout`]).
     pub layout: Box<dyn LayoutEngine>,
-    /// Current horizontal strip scroll offset (workspace-local units).
+    /// Whether the user named it: named workspaces survive empty; unnamed empty inactive ones
+    /// that are not last on their output are removed (dynamic workspaces).
+    pub named: bool,
+    /// Current horizontal strip scroll offset: the view's left edge in strip coordinates.
+    /// Tiled windows are placed scrolled left by it.
     pub view_offset: f32,
     /// Target scroll offset for smooth camera interpolation.
     pub target_view_offset: f32,
-    /// Optional single window filling the output view (ignores struts).
+    /// Optional single window filling the output view (ignores struts) while it is the
+    /// workspace's active window.
     pub fullscreen_window: Option<WindowId>,
+    /// The target view offset saved on entering fullscreen, restored on leaving it.
+    pub saved_view_offset: Option<f32>,
     /// Floating windows layered above the tiled strip (front-most last).
     pub floating: Vec<WindowId>,
     /// Generic metadata tags (e.g. set by optional upper plugins without polluting WM core).
@@ -37,6 +44,7 @@ impl std::fmt::Debug for Workspace {
             .field("output", &self.output)
             .field("world_origin", &self.world_origin)
             .field("layout_mode", &self.layout.mode())
+            .field("named", &self.named)
             .field("view_offset", &self.view_offset)
             .field("fullscreen_window", &self.fullscreen_window)
             .field("floating", &self.floating)
@@ -60,9 +68,11 @@ impl Workspace {
             output,
             world_origin,
             layout,
+            named: false,
             view_offset: 0.0,
             target_view_offset: 0.0,
             fullscreen_window: None,
+            saved_view_offset: None,
             floating: Vec::new(),
             tags: BTreeMap::new(),
         }
@@ -71,5 +81,11 @@ impl Workspace {
     #[must_use]
     pub fn layout_mode(&self) -> LayoutMode {
         self.layout.mode()
+    }
+
+    /// No tiled and no floating windows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.layout.is_empty() && self.floating.is_empty()
     }
 }

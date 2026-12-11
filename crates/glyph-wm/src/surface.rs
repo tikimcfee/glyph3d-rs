@@ -97,6 +97,13 @@ pub struct Window {
     pub floating_rect: Option<Rect2D>,
     pub opacity: f32,
     pub takes_key_focus: bool,
+    /// False while the window is laid out but not drawn (an inactive tab of a tabbed column).
+    pub visible: bool,
+    /// Where the last layout put the window: strip coordinates for a tiled window, output-local
+    /// for a floating or presented-fullscreen one (top-left origin, `+Y` down).
+    pub local_rect: Rect2D,
+    /// The last configure sent, so a relayout only configures what changed.
+    pub configured: Option<WindowConfigure>,
 }
 
 impl Window {
@@ -126,6 +133,9 @@ impl Window {
             floating_rect: None,
             opacity: 1.0,
             takes_key_focus,
+            visible: true,
+            local_rect: Rect2D::ZERO,
+            configured: None,
         }
     }
 }

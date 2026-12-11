@@ -1,28 +1,954 @@
 //! Clean-room niri scrolling-strip layout engine implementing [`crate::layout::LayoutEngine`].
 //!
-//! Stage 0 stub: Lane A lifts and generalizes the unit-tested pure niri strip logic from
-//! `origin/wt/colm-d:crates/wall-core/src/desktop.rs` (built from `research/niri-layout-semantics-2026-12-11.md`).
+//! Generalized from our own clean-room `wall-core` desktop (`origin/wt/colm-d`), which was
+//! reimplemented from the paraphrased rules in `research/niri-layout-semantics-2026-12-11.md`
+//! (on `origin/wt/desk`). niri is GPL-3.0: no niri code is copied here.
+//!
+//! A [`StripLayout`] is an ordered strip of [`Column`]s; each column a stack of [`Pane`]s shown
+//! [`Display::Normal`] (stacked) or [`Display::Tabbed`]. A pane names its window by
+//! [`WindowId`] and never asks what it shows.
+//!
+//! Coordinates are *strip* coordinates: x right, y down, origin at the strip's top-left, which
+//! sits at the working area's top-left when the view offset is zero. Spacing: `pad` around the
+//! strip's edge, `gap` between columns and between panes. The working width is
+//! `view_w - 2 * pad`; a proportion `p` of it is `(work + gap) * p - gap` wide, so two halves (or
+//! three thirds) and the gaps between them fill the working width exactly, and a full-width
+//! column is the whole of it. Heights work the same way down a column.
 
 use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::geom::{Bounds3D, ClipBox, Rect2D, Transform3D};
 use crate::ids::WindowId;
 use crate::layout::{
-    Direction, FocusResult, LayoutEngine, LayoutHint, LayoutInput, LayoutMode, PlacedWindow, Side,
+    Centering, Direction, FocusResult, LayoutEngine, LayoutHint, LayoutInput, LayoutMode,
+    PlacedWindow, Side,
 };
 
+/// A column's width.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ColumnWidth {
+    /// A proportion of the view's working width (`0.5` = half).
+    Proportion(f32),
+    /// Fixed, in logical units.
+    Fixed(f32),
+}
+
+/// A pane's height in its column.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PaneHeight {
+    /// A share, by weight, of what the column has left after gaps and any fixed pane.
+    Auto(f32),
+    /// Fixed, in logical units. At most one pane of a column is fixed or preset.
+    Fixed(f32),
+    /// The `i`-th of [`StripLayout::height_presets`] (a proportion of the working height), so it
+    /// follows the view as it changes.
+    Preset(usize),
+}
+
+/// How a column shows its panes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Display {
+    /// Stacked top to bottom, every pane shown.
+    #[default]
+    Normal,
+    /// One pane (the active one) shown at the column's full height; the others are tabs.
+    Tabbed,
+}
+
+/// One pane of a column.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pane {
+    pub id: WindowId,
+    pub height: PaneHeight,
+}
+
+/// One column: a stack of panes, its width, and which pane is active (remembered per column).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Column {
+    pub panes: Vec<Pane>,
+    #[serde(default)]
+    pub active: usize,
+    pub width: ColumnWidth,
+    /// The width preset last stepped to, for cycling from it.
+    #[serde(default)]
+    pub preset: Option<usize>,
+    /// The column at the view's full working width, whatever `width` says.
+    #[serde(default)]
+    pub full_width: bool,
+    #[serde(default)]
+    pub display: Display,
+}
+
+impl Column {
+    /// A column of one pane, at `width`.
+    #[must_use]
+    pub fn of(id: WindowId, width: ColumnWidth) -> Self {
+        Self {
+            panes: vec![Pane {
+                id,
+                height: PaneHeight::Auto(1.0),
+            }],
+            active: 0,
+            width,
+            preset: None,
+            full_width: false,
+            display: Display::Normal,
+        }
+    }
+
+    /// The active pane's window.
+    #[must_use]
+    pub fn active_window(&self) -> Option<WindowId> {
+        self.panes.get(self.active).map(|p| p.id)
+    }
+}
+
+/// One pane placed in strip coordinates by [`StripLayout::place`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedPane {
+    pub id: WindowId,
+    pub rect: Rect2D,
+    /// False for a tabbed column's inactive tabs (drawn nowhere; they share the active tab's rect).
+    pub shown: bool,
+    /// For a tabbed column, `(active_tab, tab_count)`.
+    pub tab_info: Option<(usize, usize)>,
+}
+
+/// Where something dropped or inserted lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InsertPosition {
+    /// A new column at this index.
+    NewColumn(usize),
+    /// Into column `column`, at pane index `pane`.
+    InColumn { column: usize, pane: usize },
+}
+
+/// The width and height presets new strips cycle through: a third, a half, two thirds.
+pub const DEFAULT_PRESETS: [f32; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0];
+
+/// The width a new column gets when none is asked for: half the view.
+pub const DEFAULT_WIDTH: ColumnWidth = ColumnWidth::Proportion(0.5);
+
+/// Width of the drop hint drawn across a column boundary.
+pub const HINT_COLUMN_WIDTH: f32 = 300.0;
+/// Height of the drop hint drawn at a column's top or bottom.
+pub const HINT_EDGE_HEIGHT: f32 = 150.0;
+/// Height of the drop hint band drawn between two panes.
+pub const HINT_BETWEEN_HEIGHT: f32 = 300.0;
+
+/// The smallest a column or pane is laid out, in logical units.
+const MIN_SIZE: f32 = 1.0;
+
 /// Clean-room niri scrolling strip of stacked/tabbed columns.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StripLayout {
-    /// Stage 0 placeholder list; Lane A replaces this with full columns/panes/presets/view rules.
-    pub order: Vec<WindowId>,
-    pub active: Option<WindowId>,
+    #[serde(default)]
+    pub columns: Vec<Column>,
+    /// The active column's index.
+    #[serde(default)]
+    pub active: usize,
+    /// The column that was active before the current one was opened from it: removing the
+    /// current one goes back there.
+    #[serde(default)]
+    pub prev_on_removal: Option<usize>,
+    /// The column active before the last focus move ([`Centering::OnOverflow`] judges whether
+    /// it and the new one both fit).
+    #[serde(default)]
+    pub came_from: Option<usize>,
+    /// The width new columns open at.
+    #[serde(default = "default_width")]
+    pub default_width: ColumnWidth,
+    /// Width presets (proportions of the working width) for [`Self::cycle_width`].
+    #[serde(default = "default_presets")]
+    pub width_presets: Vec<f32>,
+    /// Height presets (proportions of the working height) [`PaneHeight::Preset`] indexes.
+    #[serde(default = "default_presets")]
+    pub height_presets: Vec<f32>,
+}
+
+const fn default_width() -> ColumnWidth {
+    DEFAULT_WIDTH
+}
+
+fn default_presets() -> Vec<f32> {
+    DEFAULT_PRESETS.to_vec()
+}
+
+impl Default for StripLayout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A proportion `p` of `work` with `gap`s between: `(work + gap) * p - gap`.
+fn share(work: f32, gap: f32, p: f32) -> f32 {
+    ((work + gap) * p - gap).max(MIN_SIZE)
+}
+
+/// The view's working extent: less `pad` at each side.
+fn work_of(view: f32, pad: f32) -> f32 {
+    (view - 2.0 * pad).max(MIN_SIZE)
+}
+
+/// A column's width against a working width `work`.
+fn column_width(col: &Column, work: f32, gap: f32) -> f32 {
+    if col.full_width {
+        return work;
+    }
+    match col.width {
+        ColumnWidth::Proportion(p) => share(work, gap, p),
+        ColumnWidth::Fixed(w) => w.max(MIN_SIZE),
+    }
+}
+
+/// Each pane's height down a stacked column of working height `work`: the one fixed (or preset)
+/// pane takes its height (at most what the column has), the `Auto` panes share the rest by
+/// weight. A second fixed or preset pane counts as `Auto(1.0)`. A lone pane takes the whole
+/// column, and a tabbed column gives every tab the whole column.
+fn pane_heights(col: &Column, work: f32, gap: f32, presets: &[f32]) -> Vec<f32> {
+    let n = col.panes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || col.display == Display::Tabbed {
+        return vec![work; n];
+    }
+    let avail = (work - gap * (n - 1) as f32).max(MIN_SIZE * n as f32);
+    let mut fixed_at = None;
+    let mut sizes: Vec<Option<f32>> = Vec::with_capacity(n);
+    for (i, pane) in col.panes.iter().enumerate() {
+        let set = match pane.height {
+            PaneHeight::Fixed(h) => Some(h),
+            PaneHeight::Preset(k) => presets.get(k).map(|p| share(work, gap, *p)),
+            PaneHeight::Auto(_) => None,
+        };
+        match set {
+            Some(h) if fixed_at.is_none() => {
+                fixed_at = Some(i);
+                let room = avail - MIN_SIZE * (n - 1) as f32;
+                sizes.push(Some(h.clamp(MIN_SIZE, room.max(MIN_SIZE))));
+            }
+            _ => sizes.push(None),
+        }
+    }
+    let taken: f32 = sizes.iter().flatten().sum();
+    let weight = |i: usize| match col.panes[i].height {
+        PaneHeight::Auto(w) if w > 0.0 => w,
+        _ => 1.0,
+    };
+    let total: f32 = (0..n).filter(|i| sizes[*i].is_none()).map(weight).sum();
+    let rest = (avail - taken).max(0.0);
+    (0..n)
+        .map(|i| sizes[i].unwrap_or_else(|| (rest * weight(i) / total.max(1e-6)).max(MIN_SIZE)))
+        .collect()
+}
+
+/// The next preset index: from `stored` by one with wraparound, else the first whose size (`px`)
+/// is more than `now + 1` (`forward`; the first when none is) or the last less than `now - 1`
+/// (else the last).
+fn step_preset(
+    stored: Option<usize>,
+    len: usize,
+    forward: bool,
+    now: f32,
+    px: impl Fn(usize) -> f32,
+) -> usize {
+    if let Some(i) = stored.filter(|i| *i < len) {
+        return if forward {
+            (i + 1) % len
+        } else {
+            (i + len - 1) % len
+        };
+    }
+    if forward {
+        (0..len).find(|&i| px(i) > now + 1.0).unwrap_or(0)
+    } else {
+        (0..len)
+            .rev()
+            .find(|&i| px(i) < now - 1.0)
+            .unwrap_or(len - 1)
+    }
+}
+
+/// Index and distance of the entry of `bounds` nearest `v` (the first on ties).
+fn nearest(bounds: &[f32], v: f32) -> (usize, f32) {
+    bounds
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (i, (v - b).abs()))
+        .fold((0, f32::INFINITY), |a, b| if b.1 < a.1 { b } else { a })
 }
 
 impl StripLayout {
+    /// An empty strip with the default width and presets.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            columns: Vec::new(),
+            active: 0,
+            prev_on_removal: None,
+            came_from: None,
+            default_width: DEFAULT_WIDTH,
+            width_presets: default_presets(),
+            height_presets: default_presets(),
+        }
+    }
+
+    /// Make column `c` active, remembering the one focus came from.
+    fn set_active(&mut self, c: usize) {
+        if c != self.active {
+            self.came_from = Some(self.active);
+            self.prev_on_removal = None;
+        }
+        self.active = c;
+    }
+
+    /// The column and pane index of `id`.
+    #[must_use]
+    pub fn find(&self, id: WindowId) -> Option<(usize, usize)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .find_map(|(c, col)| col.panes.iter().position(|p| p.id == id).map(|p| (c, p)))
+    }
+
+    /// The active column's active pane.
+    #[must_use]
+    pub fn active_pane(&self) -> Option<WindowId> {
+        self.columns.get(self.active)?.active_window()
+    }
+
+    // --- edits ---
+
+    /// A new column of `id` at `width`, at index `at` (default: right of the active column);
+    /// `activate` makes it the active column (remembering the one it was opened from). Its
+    /// index.
+    pub fn add_column(
+        &mut self,
+        id: WindowId,
+        width: ColumnWidth,
+        at: Option<usize>,
+        activate: bool,
+    ) -> usize {
+        let len = self.columns.len();
+        let idx = at
+            .unwrap_or(if len == 0 { 0 } else { self.active + 1 })
+            .min(len);
+        self.columns.insert(idx, Column::of(id, width));
+        if len == 0 {
+            self.active = 0;
+            self.prev_on_removal = None;
+            self.came_from = None;
+        } else if activate {
+            let from = if self.active >= idx {
+                self.active + 1
+            } else {
+                self.active
+            };
+            self.prev_on_removal = Some(from);
+            self.came_from = Some(from);
+            self.active = idx;
+        } else if idx <= self.active {
+            self.active += 1;
+            self.prev_on_removal = None;
+            self.came_from = None;
+        }
+        idx
+    }
+
+    /// `id` into column `column` at pane index `at` (default: the end); `activate` makes it the
+    /// column's active pane and the column the active one. With no such column, a new column at
+    /// the end.
+    pub fn add_pane(&mut self, column: usize, at: Option<usize>, id: WindowId, activate: bool) {
+        if column >= self.columns.len() {
+            self.add_column(id, self.default_width, Some(self.columns.len()), activate);
+            return;
+        }
+        let col = &mut self.columns[column];
+        let at = at.unwrap_or(col.panes.len()).min(col.panes.len());
+        col.panes.insert(
+            at,
+            Pane {
+                id,
+                height: PaneHeight::Auto(1.0),
+            },
+        );
+        if activate {
+            col.active = at;
+            self.set_active(column);
+        } else if at <= col.active && col.panes.len() > 1 {
+            col.active += 1;
+        }
+    }
+
+    /// Take `id` out; a column left empty goes. Whether it was here.
+    ///
+    /// The column's next pane becomes active (the previous one when it was the last). An active
+    /// column that goes gives way to the column it was opened from, else to the one now at its
+    /// index (its right neighbour), else to its left neighbour.
+    pub fn remove(&mut self, id: WindowId) -> bool {
+        let Some((c, p)) = self.find(id) else {
+            return false;
+        };
+        let col = &mut self.columns[c];
+        col.panes.remove(p);
+        if !col.panes.is_empty() {
+            if p < col.active || col.active >= col.panes.len() {
+                col.active = col.active.saturating_sub(1);
+            }
+            return true;
+        }
+        self.columns.remove(c);
+        let prev = self.prev_on_removal.take();
+        self.came_from = None;
+        if self.columns.is_empty() {
+            self.active = 0;
+        } else if c == self.active {
+            self.active = match prev {
+                Some(prev) if prev != c => {
+                    if prev > c {
+                        prev - 1
+                    } else {
+                        prev
+                    }
+                }
+                _ => c.min(self.columns.len() - 1),
+            };
+        } else if c < self.active {
+            self.active -= 1;
+        }
+        true
+    }
+
+    /// The active pane alone in its column joins the end of the column on `side`; one of several
+    /// leaves as a new column on `side` of its own, at its column's width. The pane stays active
+    /// either way. Whether anything moved.
+    pub fn consume_or_expel(&mut self, side: Side) -> bool {
+        let c = self.active;
+        let Some(col) = self.columns.get(c) else {
+            return false;
+        };
+        if col.panes.len() == 1 {
+            let target = match side {
+                Side::Left if c > 0 => c - 1,
+                Side::Right if c + 1 < self.columns.len() => c + 1,
+                _ => return false,
+            };
+            let mut pane = self.columns.remove(c).panes.remove(0);
+            pane.height = PaneHeight::Auto(1.0);
+            let target = if target > c { target - 1 } else { target };
+            let into = &mut self.columns[target];
+            into.panes.push(pane);
+            into.active = into.panes.len() - 1;
+            self.active = target;
+            self.prev_on_removal = None;
+            self.came_from = None;
+            return true;
+        }
+        let width = col.width;
+        let p = col.active;
+        let col = &mut self.columns[c];
+        let pane = col.panes.remove(p);
+        if col.active >= col.panes.len() {
+            col.active = col.panes.len() - 1;
+        }
+        let at = match side {
+            Side::Left => c,
+            Side::Right => c + 1,
+        };
+        self.columns.insert(at, Column::of(pane.id, width));
+        self.active = at;
+        self.prev_on_removal = None;
+        self.came_from = None;
+        true
+    }
+
+    /// The right neighbour's first pane joins the end of the active column (the neighbour goes
+    /// when that was its last). The active pane stays active. Whether anything moved.
+    pub fn consume_into_column(&mut self) -> bool {
+        let c = self.active;
+        if c + 1 >= self.columns.len() {
+            return false;
+        }
+        let right = &mut self.columns[c + 1];
+        let mut pane = right.panes.remove(0);
+        if right.panes.is_empty() {
+            self.columns.remove(c + 1);
+            self.came_from = None;
+        } else if right.active > 0 {
+            right.active -= 1;
+        }
+        pane.height = PaneHeight::Auto(1.0);
+        self.columns[c].panes.push(pane);
+        true
+    }
+
+    /// The active column's last pane leaves as a new column right of it, at its width. The active
+    /// column stays active. Whether anything moved.
+    pub fn expel_from_column(&mut self) -> bool {
+        let c = self.active;
+        let Some(col) = self.columns.get_mut(c) else {
+            return false;
+        };
+        if col.panes.len() < 2 {
+            return false;
+        }
+        let Some(pane) = col.panes.pop() else {
+            return false;
+        };
+        if col.active >= col.panes.len() {
+            col.active = col.panes.len() - 1;
+        }
+        let width = col.width;
+        self.columns.insert(c + 1, Column::of(pane.id, width));
+        self.came_from = None;
+        true
+    }
+
+    /// `id` alone in its own column: a pane of a stacked multi-pane column leaves as a new column
+    /// right of it, at its width, and becomes active (a tabbed column keeps it, as one tab is
+    /// shown whole anyway). Whether anything moved.
+    pub fn isolate(&mut self, id: WindowId) -> bool {
+        let Some((c, p)) = self.find(id) else {
+            return false;
+        };
+        let col = &mut self.columns[c];
+        if col.panes.len() < 2 || col.display == Display::Tabbed {
+            return false;
+        }
+        let pane = col.panes.remove(p);
+        if p < col.active || col.active >= col.panes.len() {
+            col.active = col.active.saturating_sub(1);
+        }
+        let width = col.width;
+        self.columns.insert(c + 1, Column::of(pane.id, width));
+        if self.active > c {
+            self.active += 1;
+        }
+        self.set_active(c + 1);
+        true
+    }
+
+    /// The active column one place to `side`; at the end, nothing (no wrap). Whether it moved.
+    pub fn move_column(&mut self, side: Side) -> bool {
+        let c = self.active;
+        let to = match side {
+            Side::Left if c > 0 => c - 1,
+            Side::Right if c + 1 < self.columns.len() => c + 1,
+            _ => return false,
+        };
+        self.columns.swap(c, to);
+        self.active = to;
+        self.prev_on_removal = None;
+        self.came_from = None;
+        true
+    }
+
+    /// The active column to index `to` (clamped to the last).
+    pub fn move_column_to(&mut self, to: usize) {
+        if self.columns.is_empty() {
+            return;
+        }
+        let to = to.min(self.columns.len() - 1);
+        let col = self.columns.remove(self.active);
+        self.columns.insert(to, col);
+        self.active = to;
+        self.prev_on_removal = None;
+        self.came_from = None;
+    }
+
+    /// The active pane one place up (`up`) or down in its column; at the end, nothing. Whether it
+    /// moved.
+    pub fn move_pane(&mut self, up: bool) -> bool {
+        let Some(col) = self.columns.get_mut(self.active) else {
+            return false;
+        };
+        let p = col.active;
+        let to = if up && p > 0 {
+            p - 1
+        } else if !up && p + 1 < col.panes.len() {
+            p + 1
+        } else {
+            return false;
+        };
+        col.panes.swap(p, to);
+        col.active = to;
+        true
+    }
+
+    /// `id` in at `at`, and active: a new column (at the default width) or into a column.
+    pub fn insert_at(&mut self, id: WindowId, at: InsertPosition) {
+        match at {
+            InsertPosition::NewColumn(i) => {
+                self.add_column(id, self.default_width, Some(i), true);
+            }
+            InsertPosition::InColumn { column, pane } => {
+                self.add_pane(column, Some(pane), id, true);
+            }
+        }
+    }
+
+    /// The active column stacked or tabbed.
+    pub fn set_display(&mut self, display: Display) {
+        if let Some(col) = self.columns.get_mut(self.active) {
+            col.display = display;
+        }
+    }
+
+    // --- focus ---
+
+    /// The column on `side` becomes active; at the end, nothing. Whether it moved.
+    pub fn focus_column(&mut self, side: Side) -> bool {
+        let to = match side {
+            Side::Left if self.active > 0 => self.active - 1,
+            Side::Right if self.active + 1 < self.columns.len() => self.active + 1,
+            _ => return false,
+        };
+        self.set_active(to);
+        true
+    }
+
+    /// The first column becomes active.
+    pub fn focus_column_first(&mut self) {
+        self.set_active(0);
+    }
+
+    /// The last column becomes active.
+    pub fn focus_column_last(&mut self) {
+        self.set_active(self.columns.len().saturating_sub(1));
+    }
+
+    /// The pane above (`up`) or below in the active column (the neighbouring tab, tabbed); at the
+    /// column's end, nothing (the WM crosses to the workspace above or below). Whether it moved.
+    pub fn focus_pane(&mut self, up: bool) -> bool {
+        let Some(col) = self.columns.get_mut(self.active) else {
+            return false;
+        };
+        if up && col.active > 0 {
+            col.active -= 1;
+        } else if !up && col.active + 1 < col.panes.len() {
+            col.active += 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// `id` and its column active. Whether it is here.
+    pub fn focus(&mut self, id: WindowId) -> bool {
+        let Some((c, p)) = self.find(id) else {
+            return false;
+        };
+        self.set_active(c);
+        self.columns[c].active = p;
+        true
+    }
+
+    // --- sizes ---
+
+    /// Step the active column's width through [`Self::width_presets`]: from a stored preset
+    /// index with wraparound, else to the first preset wider (`forward`) or last narrower than
+    /// now (1 unit tolerance), wrapping to the first (last) when none is. Clears full width.
+    /// Whether there was a column to size.
+    pub fn cycle_width(&mut self, forward: bool, view_w: f32, gap: f32, pad: f32) -> bool {
+        if self.width_presets.is_empty() {
+            return false;
+        }
+        let work = work_of(view_w, pad);
+        let Some(col) = self.columns.get(self.active) else {
+            return false;
+        };
+        let now = column_width(col, work, gap);
+        let presets = &self.width_presets;
+        let next = step_preset(col.preset, presets.len(), forward, now, |i| {
+            share(work, gap, presets[i])
+        });
+        let p = presets[next];
+        let col = &mut self.columns[self.active];
+        col.width = ColumnWidth::Proportion(p);
+        col.preset = Some(next);
+        col.full_width = false;
+        true
+    }
+
+    /// The active column's width; clears its preset and full width.
+    pub fn set_width(&mut self, width: ColumnWidth) {
+        if let Some(col) = self.columns.get_mut(self.active) {
+            col.width = width;
+            col.preset = None;
+            col.full_width = false;
+        }
+    }
+
+    /// Step the active pane's height through [`Self::height_presets`], as [`Self::cycle_width`]
+    /// does; the column's other panes become `Auto` weights in proportion to their heights now,
+    /// so only this one is set. Whether there was a pane to size.
+    pub fn cycle_height(&mut self, forward: bool, view_h: f32, gap: f32, pad: f32) -> bool {
+        if self.height_presets.is_empty() {
+            return false;
+        }
+        let work = work_of(view_h, pad);
+        let Some(col) = self.columns.get(self.active) else {
+            return false;
+        };
+        let heights = pane_heights(col, work, gap, &self.height_presets);
+        let p = col.active;
+        let stored = match col.panes[p].height {
+            PaneHeight::Preset(i) => Some(i),
+            _ => None,
+        };
+        let presets = &self.height_presets;
+        let next = step_preset(stored, presets.len(), forward, heights[p], |i| {
+            share(work, gap, presets[i])
+        });
+        let col = &mut self.columns[self.active];
+        for (i, pane) in col.panes.iter_mut().enumerate() {
+            pane.height = if i == p {
+                PaneHeight::Preset(next)
+            } else {
+                PaneHeight::Auto(heights[i].max(MIN_SIZE))
+            };
+        }
+        true
+    }
+
+    /// Every pane of the active column back to an equal `Auto` share.
+    pub fn reset_height(&mut self) {
+        if let Some(col) = self.columns.get_mut(self.active) {
+            for pane in &mut col.panes {
+                pane.height = PaneHeight::Auto(1.0);
+            }
+        }
+    }
+
+    // --- geometry ---
+
+    /// Each column's left edge and width (strip x) for a view `view_w` wide.
+    #[must_use]
+    pub fn column_spans(&self, view_w: f32, gap: f32, pad: f32) -> Vec<(f32, f32)> {
+        let work = work_of(view_w, pad);
+        let mut x = pad;
+        self.columns
+            .iter()
+            .map(|col| {
+                let w = column_width(col, work, gap);
+                let span = (x, w);
+                x += w + gap;
+                span
+            })
+            .collect()
+    }
+
+    /// Every pane's rect in strip coordinates for a view of `view` (w, h), with whether it is
+    /// drawn and its tab info: columns side by side from `pad`, `gap` apart; panes down each
+    /// column. A tabbed column's inactive panes come back `shown: false` with the active pane's
+    /// rect (they take no room).
+    #[must_use]
+    pub fn place(&self, view: (f32, f32), gap: f32, pad: f32) -> Vec<PlacedPane> {
+        let work_h = work_of(view.1, pad);
+        let mut out = Vec::new();
+        for (col, (x, w)) in self.columns.iter().zip(self.column_spans(view.0, gap, pad)) {
+            if col.display == Display::Tabbed {
+                let rect = Rect2D::new(x, pad, w, work_h);
+                let tabs = Some((col.active, col.panes.len()));
+                for (i, pane) in col.panes.iter().enumerate() {
+                    out.push(PlacedPane {
+                        id: pane.id,
+                        rect,
+                        shown: i == col.active,
+                        tab_info: tabs,
+                    });
+                }
+                continue;
+            }
+            let mut y = pad;
+            for (pane, h) in
+                col.panes
+                    .iter()
+                    .zip(pane_heights(col, work_h, gap, &self.height_presets))
+            {
+                out.push(PlacedPane {
+                    id: pane.id,
+                    rect: Rect2D::new(x, y, w, h),
+                    shown: true,
+                    tab_info: None,
+                });
+                y += h + gap;
+            }
+        }
+        out
+    }
+
+    /// The strip's whole width: every column, the gaps between, and `pad` at each end.
+    #[must_use]
+    pub fn strip_width(&self, view_w: f32, gap: f32, pad: f32) -> f32 {
+        self.column_spans(view_w, gap, pad)
+            .last()
+            .map_or(2.0 * pad, |(x, w)| x + w + pad)
+    }
+
+    /// Where the view's left edge goes (strip x) to show the active column by `centering`, from
+    /// the view's left edge `now`.
+    ///
+    /// Fit: a column as wide as the view (with `pad`) or wider is left-aligned; a narrower one
+    /// already in view (`min(pad, slack / 2)` clear of the edges) leaves the view where it is,
+    /// else the nearer edge is brought into view. Centring puts the column in the middle.
+    /// [`Centering::OnOverflow`] fits when the column focus came from ([`Self::came_from`]) and
+    /// the active one both fit in the view, else centres.
+    #[must_use]
+    pub fn view_x_target(
+        &self,
+        view_w: f32,
+        gap: f32,
+        pad: f32,
+        centering: Centering,
+        now: f32,
+    ) -> f32 {
+        let spans = self.column_spans(view_w, gap, pad);
+        let Some(&(x, w)) = spans.get(self.active) else {
+            return 0.0;
+        };
+        if w + 2.0 * pad >= view_w {
+            return x - pad;
+        }
+        let margin = pad.min((view_w - w) / 2.0);
+        let centre = x + w / 2.0 - view_w / 2.0;
+        let fit = || {
+            if x - margin >= now && x + w + margin <= now + view_w {
+                now
+            } else if x < now {
+                x - margin
+            } else {
+                x + w + margin - view_w
+            }
+        };
+        match centering {
+            Centering::Never => fit(),
+            Centering::Always => centre,
+            Centering::OnOverflow => {
+                let both_fit = self
+                    .came_from
+                    .filter(|&c| c != self.active)
+                    .and_then(|c| spans.get(c))
+                    .is_none_or(|&(cx, cw)| {
+                        let left = cx.min(x);
+                        let right = (cx + cw).max(x + w);
+                        right - left + 2.0 * margin <= view_w
+                    });
+                if both_fit {
+                    fit()
+                } else {
+                    centre
+                }
+            }
+        }
+    }
+
+    /// Where a window dropped at `point` (strip coordinates) would land, judged at the point plus
+    /// half a gap: the nearer of the nearest column boundary (a new column there) and, inside a
+    /// column, the nearest pane boundary (into that column there); boundaries between columns win
+    /// ties. Past either end of the strip, a new column at that end.
+    #[must_use]
+    pub fn insert_position(
+        &self,
+        point: Vec2,
+        view: (f32, f32),
+        gap: f32,
+        pad: f32,
+    ) -> InsertPosition {
+        let spans = self.column_spans(view.0, gap, pad);
+        if spans.is_empty() {
+            return InsertPosition::NewColumn(0);
+        }
+        let half = gap / 2.0;
+        let (px, py) = (point.x + half, point.y + half);
+        // Column boundaries sit mid-gap; judged at the point plus half a gap they fall on each
+        // column's left edge, and one gap past the last column's right edge. Pane boundaries
+        // likewise fall on each pane's top and one gap past the last's bottom.
+        let mut bounds: Vec<f32> = spans.iter().map(|(x, _)| *x).collect();
+        let (lx, lw) = spans[spans.len() - 1];
+        bounds.push(lx + lw + gap);
+        let (col_i, col_d) = nearest(&bounds, px);
+        let inside = spans
+            .iter()
+            .position(|&(x, w)| px >= x + half && px <= x + w + half);
+        let Some(c) = inside else {
+            return InsertPosition::NewColumn(col_i);
+        };
+        let col = &self.columns[c];
+        let rows = self.pane_boundaries(c, view.1, gap, pad);
+        let (pane_i, pane_d) = nearest(&rows, py);
+        if col_d <= pane_d {
+            InsertPosition::NewColumn(col_i)
+        } else {
+            let pane = if col.display == Display::Tabbed && pane_i > 0 {
+                col.panes.len()
+            } else {
+                pane_i
+            };
+            InsertPosition::InColumn { column: c, pane }
+        }
+    }
+
+    /// Column `c`'s pane boundaries (strip y), judged as [`Self::insert_position`] judges them:
+    /// each pane's top, then one gap past the last pane's bottom.
+    fn pane_boundaries(&self, c: usize, view_h: f32, gap: f32, pad: f32) -> Vec<f32> {
+        let col = &self.columns[c];
+        let work_h = work_of(view_h, pad);
+        let mut rows = vec![pad];
+        if col.display == Display::Tabbed {
+            rows.push(pad + work_h + gap);
+        } else {
+            let mut y = pad;
+            for h in pane_heights(col, work_h, gap, &self.height_presets) {
+                y += h + gap;
+                rows.push(y);
+            }
+        }
+        rows
+    }
+
+    /// The hint rect (strip coordinates) for a drop at `at`: a [`HINT_COLUMN_WIDTH`] strip across
+    /// a column boundary, a [`HINT_EDGE_HEIGHT`] strip at a column's top or bottom, a
+    /// [`HINT_BETWEEN_HEIGHT`] band across a boundary between panes.
+    #[must_use]
+    pub fn hint_rect(&self, at: InsertPosition, view: (f32, f32), gap: f32, pad: f32) -> Rect2D {
+        let work_h = work_of(view.1, pad);
+        let spans = self.column_spans(view.0, gap, pad);
+        match at {
+            InsertPosition::NewColumn(i) => {
+                let boundary = match spans.get(i) {
+                    Some(&(x, _)) => x - gap / 2.0,
+                    None => spans.last().map_or(pad, |&(x, w)| x + w + gap / 2.0),
+                };
+                Rect2D::new(
+                    boundary - HINT_COLUMN_WIDTH / 2.0,
+                    pad,
+                    HINT_COLUMN_WIDTH,
+                    work_h,
+                )
+            }
+            InsertPosition::InColumn { column, pane } => {
+                let Some(&(x, w)) = spans.get(column) else {
+                    return Rect2D::new(pad, pad, HINT_COLUMN_WIDTH, work_h);
+                };
+                let rows = self.pane_boundaries(column, view.1, gap, pad);
+                let top = pad;
+                let bottom = pad + work_h;
+                if pane == 0 {
+                    Rect2D::new(x, top, w, HINT_EDGE_HEIGHT.min(work_h))
+                } else if pane + 1 >= rows.len() {
+                    let h = HINT_EDGE_HEIGHT.min(work_h);
+                    Rect2D::new(x, bottom - h, w, h)
+                } else {
+                    let boundary = rows[pane] - gap / 2.0;
+                    let y0 = (boundary - HINT_BETWEEN_HEIGHT / 2.0).max(top);
+                    let y1 = (boundary + HINT_BETWEEN_HEIGHT / 2.0).min(bottom);
+                    Rect2D::new(x, y0, w, (y1 - y0).max(0.0))
+                }
+            }
+        }
     }
 }
 
@@ -32,109 +958,98 @@ impl LayoutEngine for StripLayout {
     }
 
     fn insert_window(&mut self, id: WindowId, near: Option<WindowId>, activate: bool) {
-        if self.order.contains(&id) {
+        if self.find(id).is_some() {
             if activate {
-                self.active = Some(id);
+                self.focus(id);
             }
             return;
         }
-        let pos = near
-            .and_then(|n| self.order.iter().position(|&w| w == n).map(|i| i + 1))
-            .unwrap_or(self.order.len());
-        self.order.insert(pos, id);
-        if activate || self.active.is_none() {
-            self.active = Some(id);
-        }
+        let at = near.and_then(|n| self.find(n)).map(|(c, _)| c + 1);
+        self.add_column(id, self.default_width, at, activate);
     }
 
     fn remove_window(&mut self, id: WindowId) -> bool {
-        let Some(idx) = self.order.iter().position(|&w| w == id) else {
-            return false;
-        };
-        self.order.remove(idx);
-        if self.active == Some(id) {
-            self.active = self
-                .order
-                .get(idx)
-                .or_else(|| idx.checked_sub(1).and_then(|i| self.order.get(i)))
-                .copied();
-        }
-        true
+        self.remove(id)
     }
 
     fn focus_window(&mut self, id: WindowId) -> bool {
-        if self.order.contains(&id) {
-            self.active = Some(id);
-            true
-        } else {
-            false
-        }
+        self.focus(id)
     }
 
     fn active_window(&self) -> Option<WindowId> {
-        self.active
+        self.active_pane()
     }
 
     fn focus_dir(&mut self, dir: Direction) -> FocusResult {
-        let Some(cur) = self.active else {
+        if self.columns.is_empty() {
             return FocusResult::Empty;
+        }
+        let moved = match dir {
+            Direction::Left => self.focus_column(Side::Left),
+            Direction::Right => self.focus_column(Side::Right),
+            Direction::Up => self.focus_pane(true),
+            Direction::Down => self.focus_pane(false),
         };
-        let Some(idx) = self.order.iter().position(|&w| w == cur) else {
-            return FocusResult::Empty;
-        };
-        match dir {
-            Direction::Left => {
-                if let Some(prev) = idx.checked_sub(1).and_then(|i| self.order.get(i)).copied() {
-                    self.active = Some(prev);
-                    FocusResult::Moved(prev)
-                } else {
-                    FocusResult::AtEdge(dir)
-                }
-            }
-            Direction::Right => {
-                if let Some(&next) = self.order.get(idx + 1) {
-                    self.active = Some(next);
-                    FocusResult::Moved(next)
-                } else {
-                    FocusResult::AtEdge(dir)
-                }
-            }
-            Direction::Up | Direction::Down => FocusResult::AtEdge(dir),
+        match (moved, self.active_pane()) {
+            (true, Some(id)) => FocusResult::Moved(id),
+            _ => FocusResult::AtEdge(dir),
         }
     }
 
     fn focus_first(&mut self) -> Option<WindowId> {
-        self.active = self.order.first().copied();
-        self.active
+        if self.columns.is_empty() {
+            return None;
+        }
+        self.focus_column_first();
+        self.active_pane()
     }
 
     fn focus_last(&mut self) -> Option<WindowId> {
-        self.active = self.order.last().copied();
-        self.active
+        if self.columns.is_empty() {
+            return None;
+        }
+        self.focus_column_last();
+        self.active_pane()
     }
 
-    fn move_dir(&mut self, _dir: Direction) -> bool {
-        false
+    fn move_dir(&mut self, dir: Direction) -> bool {
+        match dir {
+            Direction::Left => self.move_column(Side::Left),
+            Direction::Right => self.move_column(Side::Right),
+            Direction::Up => self.move_pane(true),
+            Direction::Down => self.move_pane(false),
+        }
     }
 
-    fn consume_or_expel(&mut self, _side: Side) -> bool {
-        false
+    fn consume_or_expel(&mut self, side: Side) -> bool {
+        Self::consume_or_expel(self, side)
     }
 
-    fn cycle_width_preset(&mut self, _forward: bool, _input: LayoutInput) -> bool {
-        false
+    fn cycle_width_preset(&mut self, forward: bool, input: LayoutInput) -> bool {
+        self.cycle_width(forward, input.working_area.width, input.gap, input.pad)
     }
 
-    fn cycle_height_preset(&mut self, _forward: bool, _input: LayoutInput) -> bool {
-        false
+    fn cycle_height_preset(&mut self, forward: bool, input: LayoutInput) -> bool {
+        self.cycle_height(forward, input.working_area.height, input.gap, input.pad)
     }
 
     fn toggle_full_width(&mut self) -> bool {
-        false
+        let Some(col) = self.columns.get_mut(self.active) else {
+            return false;
+        };
+        col.full_width = !col.full_width;
+        true
     }
 
     fn toggle_tabbed(&mut self) -> bool {
-        false
+        let Some(col) = self.columns.get_mut(self.active) else {
+            return false;
+        };
+        col.display = match col.display {
+            Display::Normal => Display::Tabbed,
+            Display::Tabbed => Display::Normal,
+        };
+        true
     }
 
     fn layout(
@@ -143,48 +1058,106 @@ impl LayoutEngine for StripLayout {
         workspace_origin: Vec3,
         depth_of: &dyn Fn(WindowId) -> f32,
     ) -> Vec<PlacedWindow> {
-        let work_w = (input.working_area.width - 2.0 * input.pad).max(1.0);
-        let work_h = (input.working_area.height - 2.0 * input.pad).max(1.0);
-        let col_w = ((work_w + input.gap) * 0.5 - input.gap).max(120.0);
-        let mut cursor_x = input.pad;
-        let mut out = Vec::with_capacity(self.order.len());
-        for &id in &self.order {
-            let local_rect = Rect2D::new(cursor_x, input.pad, col_w, work_h);
-            let pose = Transform3D::from_translation(Vec3::new(
-                workspace_origin.x + local_rect.x,
-                workspace_origin.y - local_rect.y,
-                workspace_origin.z,
-            ));
-            let bounds =
-                Bounds3D::volume(local_rect.width, local_rect.height, depth_of(id).max(0.0));
-            let clip = ClipBox::from_slab(pose, bounds);
-            out.push(PlacedWindow {
-                id,
-                local_rect,
-                pose,
-                bounds,
-                clip,
-                shown: true,
-                tab_info: None,
-            });
-            cursor_x += col_w + input.gap;
-        }
-        out
+        let view = (input.working_area.width, input.working_area.height);
+        self.place(view, input.gap, input.pad)
+            .into_iter()
+            .map(
+                |PlacedPane {
+                     id,
+                     rect: local_rect,
+                     shown,
+                     tab_info,
+                 }| {
+                    let pose = Transform3D::from_translation(Vec3::new(
+                        workspace_origin.x + local_rect.x,
+                        workspace_origin.y - local_rect.y,
+                        workspace_origin.z,
+                    ));
+                    let bounds = Bounds3D::volume(
+                        local_rect.width,
+                        local_rect.height,
+                        depth_of(id).max(0.0),
+                    );
+                    PlacedWindow {
+                        id,
+                        local_rect,
+                        pose,
+                        bounds,
+                        clip: ClipBox::from_slab(pose, bounds),
+                        shown,
+                        tab_info,
+                    }
+                },
+            )
+            .collect()
     }
 
-    fn view_target(&self, _input: LayoutInput, current_offset: f32) -> f32 {
-        current_offset
+    fn view_target(&self, input: LayoutInput, current_offset: f32) -> f32 {
+        self.view_x_target(
+            input.working_area.width,
+            input.gap,
+            input.pad,
+            input.centering,
+            current_offset,
+        )
     }
 
-    fn drag_hint(&self, _local_pt: Vec2, _input: LayoutInput) -> Option<LayoutHint> {
-        None
+    fn drag_hint(&self, local_pt: Vec2, input: LayoutInput) -> Option<LayoutHint> {
+        let view = (input.working_area.width, input.working_area.height);
+        let at = self.insert_position(local_pt, view, input.gap, input.pad);
+        let label = match at {
+            InsertPosition::NewColumn(i) => format!("new column {i}"),
+            InsertPosition::InColumn { column, pane } => format!("column {column}, pane {pane}"),
+        };
+        Some(LayoutHint {
+            local_rect: self.hint_rect(at, view, input.gap, input.pad),
+            label,
+        })
     }
 
-    fn drop_window(&mut self, _id: WindowId, _local_pt: Vec2, _input: LayoutInput) -> bool {
-        false
+    fn drop_window(&mut self, id: WindowId, local_pt: Vec2, input: LayoutInput) -> bool {
+        self.remove(id);
+        let view = (input.working_area.width, input.working_area.height);
+        let at = self.insert_position(local_pt, view, input.gap, input.pad);
+        self.insert_at(id, at);
+        true
     }
 
     fn windows(&self) -> Vec<WindowId> {
-        self.order.clone()
+        self.columns
+            .iter()
+            .flat_map(|c| c.panes.iter().map(|p| p.id))
+            .collect()
+    }
+
+    fn isolate_window(&mut self, id: WindowId) -> bool {
+        self.isolate(id)
+    }
+
+    fn save_state(&self) -> Option<serde_json::Value> {
+        serde_json::to_value(self).ok()
+    }
+
+    fn load_state(&mut self, state: &serde_json::Value) -> bool {
+        match serde_json::from_value::<Self>(state.clone()) {
+            Ok(mut loaded) => {
+                loaded.columns.retain(|c| !c.panes.is_empty());
+                if loaded.active >= loaded.columns.len() {
+                    loaded.active = loaded.columns.len().saturating_sub(1);
+                }
+                for col in &mut loaded.columns {
+                    if col.active >= col.panes.len() {
+                        col.active = col.panes.len().saturating_sub(1);
+                    }
+                }
+                *self = loaded;
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "strip_tests.rs"]
+mod tests;
