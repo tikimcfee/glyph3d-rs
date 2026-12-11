@@ -1218,7 +1218,16 @@ fn undo_and_redo_group_add_restores_non_owner_box_without_resize() {
     use wall_core::conn::Role;
 
     let mut wall = wall_with(&["own"]);
-    wall.terminal_appeared(TerminalAppeared::adopted("att", 100, 30).with_role(Role::Attach));
+    // Another device owns it (a vacant one the layout would take for the wall).
+    wall.terminal_appeared(
+        TerminalAppeared::adopted("att", 100, 30)
+            .with_role(Role::Attach)
+            .with_owner(Some(wall_core::conn::OwnerInfo {
+                conn: 7,
+                client: "rmuxai-input/handset".into(),
+                transient: false,
+            })),
+    );
     wall.set_history(Box::new(LinearHistory::new()));
     wall.drain_effects();
 
