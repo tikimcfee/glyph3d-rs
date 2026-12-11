@@ -9694,10 +9694,13 @@ impl WallCore {
                 .terminals
                 .keys()
                 .all(|k| layout.terminals.contains_key(k));
+        // The rows were reconciled (and laid out) for this record only with strips
+        // on and nothing fullscreen ([`Self::keep_arranged`]).
+        let rows_kept = self.model.config().strips && !self.fullscreen.active();
         let actor = match source {
             Source::System(why) => Actor::System(why.to_owned()),
             Source::Agent(who) => Actor::Agent(who.to_owned()),
-            _ if !same_terminals && !survivor_layout_changed(last, &layout) => {
+            _ if !same_terminals && !survivor_layout_changed(last, &layout, rows_kept) => {
                 Actor::System("terminals".into())
             }
             // A gesture or chord is a person's, open group or not: the
@@ -10109,8 +10112,14 @@ fn on_rows(layout: &LayoutProjection) -> Vec<&str> {
 }
 
 /// Whether `layout` changed surviving terminals or surviving groups beyond the
-/// automatic group cleanup/relayout triggered by closing terminal(s).
-fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) -> bool {
+/// automatic group cleanup/relayout triggered by closing terminal(s). `rows_kept`:
+/// the rows were reconciled and laid out for `after` (strips on, nothing
+/// fullscreen); otherwise they are left out, as on a wall without them.
+fn survivor_layout_changed(
+    before: &LayoutProjection,
+    after: &LayoutProjection,
+    rows_kept: bool,
+) -> bool {
     if before.clips != after.clips {
         return true;
     }
@@ -10172,12 +10181,14 @@ fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) 
     // the rows hold the same units in the same order (a closed terminal gone, a
     // column it dissolved handing its place to what is left of it), the survivors
     // on them moved by the reflow, not by anyone.
-    if rows_only_closed_up(before, after) {
-        for id in on_rows(after) {
-            auto_relayout_members.insert(id);
+    if rows_kept {
+        if rows_only_closed_up(before, after) {
+            for id in on_rows(after) {
+                auto_relayout_members.insert(id);
+            }
+        } else {
+            return true;
         }
-    } else {
-        return true;
     }
 
     // Any brand-new group that pulls in surviving terminals is a layout change.
