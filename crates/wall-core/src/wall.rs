@@ -10313,16 +10313,22 @@ impl Wall {
     /// [`crate::fullscreen::REFIT_SETTLE_MS`] ([`Self::tick`]), so a panel
     /// dragged or animating asks termd for one size, not one a frame. The
     /// redraw asked here starts the ticks that settle it.
-    pub fn set_ui_covers_left(&mut self, px: f64) {
+    ///
+    /// Returns whether the wall changed in a way that wants frames (a
+    /// fullscreen or maximize to settle beside the new cover): a host
+    /// drawing on demand schedules a redraw on it.
+    pub fn set_ui_covers_left(&mut self, px: f64) -> bool {
         let core = &mut self.router.context;
         let px = if px.is_finite() { px.max(0.0) } else { 0.0 };
         if (core.ui_covers_left - px).abs() < 0.5 {
-            return;
+            return false;
         }
         core.ui_covers_left = px;
         if core.fullscreen.active() {
             core.model.notify_changed();
+            return true;
         }
+        false
     }
 
     /// The rows and units as a reader sees them ([`crate::strips::StripsView`]): what

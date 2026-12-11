@@ -815,8 +815,8 @@ impl Panels {
     /// widget self-close plus `field_focus`). Returns `true` if [`Wall`]
     /// mutated and effects should be applied.
     pub fn sync_after_pass(&mut self, wall: &mut Wall, egui_wants_keyboard: bool) -> bool {
-        let mut mutated = false;
-        wall.set_ui_covers_left(self.kit_covers_left);
+        // A cover that moved under fullscreen wants frames to settle in.
+        let mut mutated = wall.set_ui_covers_left(self.kit_covers_left);
         if let Some(next) = self.pending_palette_open.take() {
             if wall.palette_open() != next {
                 wall.set_palette_open(next);
@@ -1630,6 +1630,45 @@ mod tests {
         assert!(
             last_delay >= std::time::Duration::from_secs(60 * 60 * 24),
             "settled canvas with hovered terminal and topbar must sleep idle, got repaint_delay={last_delay:?}"
+        );
+    }
+
+    /// The kit's cover changing under fullscreen is a change `sync_after_pass`
+    /// reports, so a wall drawing on demand redraws and the settle runs.
+    #[test]
+    fn a_kit_cover_change_under_fullscreen_is_reported_as_a_change() {
+        let ctx = egui::Context::default();
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let mut wall = test_wall();
+        let mut panels = Panels::new();
+        assert!(wall.run("wall.fullscreen on t1").text.starts_with("OK"));
+        let pass = |ctx: &egui::Context, time: f64, panels: &mut Panels, wall: &mut Wall| {
+            let described = wall.frame();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = crate::ui::headless_pass(ctx, raw, |ui| {
+                let _ = panels.show(ui.ctx(), wall, &described);
+            });
+            panels.sync_after_pass(wall, false)
+        };
+        assert!(
+            pass(&ctx, 1.0, &mut panels, &mut wall),
+            "the rail now covers the left"
+        );
+        assert!(panels.kit_covers_left > 0.0);
+        assert!(
+            wall.tick(0.016, 5_000.0),
+            "the next frame starts the fullscreen's settle"
+        );
+        assert!(
+            !pass(&ctx, 1.1, &mut panels, &mut wall),
+            "no change, no report"
         );
     }
 
