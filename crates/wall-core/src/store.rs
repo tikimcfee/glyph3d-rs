@@ -286,32 +286,45 @@ impl WallGroup {
 /// A [`WallGroup`] as read from disk, any layout a store has ever written.
 #[derive(Deserialize)]
 struct StoredGroup {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     layout: String,
+    #[serde(default = "default_group_gap")]
     gap: f64,
     #[serde(default, with = "serde_opt_point")]
     origin: Option<Point>,
-    members: Vec<String>,
     #[serde(default)]
-    split: Option<WallSplit>,
+    members: Vec<String>,
+    /// Read leniently: an old layout's split is only read for its panes'
+    /// order and then dropped, and a column's is made again on layout, so
+    /// one this build cannot read costs nothing but the old size.
+    #[serde(default)]
+    split: Option<serde_json::Value>,
     #[serde(default)]
     team: Option<String>,
     #[serde(default)]
     active: Option<String>,
 }
 
+fn default_group_gap() -> f64 {
+    2.0
+}
+
 impl From<StoredGroup> for WallGroup {
     fn from(raw: StoredGroup) -> WallGroup {
+        let split = raw
+            .split
+            .and_then(|v| serde_json::from_value::<WallSplit>(v).ok());
         let (layout, split, members) = match GroupLayout::parse(&raw.layout) {
-            Some(layout) => (layout, raw.split, raw.members),
+            Some(layout) => (layout, split, raw.members),
             // A layout from before columns: the members stack in the order
             // they read (a split's panes as its tree has them), packed again
             // from where they stand, so no one is resized by the load.
             None => {
                 let mut members = raw.members;
                 if raw.layout == "split" {
-                    if let Some(split) = raw.split.as_ref() {
+                    if let Some(split) = split.as_ref() {
                         let order = crate::split::leaves(&split.tree);
                         members.sort_by_key(|m| {
                             order.iter().position(|o| o == m).unwrap_or(usize::MAX)
@@ -684,6 +697,8 @@ struct StoreDocumentRef<'a> {
     shell: &'a crate::views::ShellState,
     #[serde(skip_serializing_if = "is_empty_strips")]
     strips: &'a crate::strips::StripsState,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    unnested: &'a BTreeMap<String, String>,
 }
 
 fn is_empty_strips(strips: &&crate::strips::StripsState) -> bool {
@@ -732,8 +747,11 @@ pub struct WallStore {
     strips: crate::strips::StripsState,
     /// Each group a store written before columns had nested, and the group
     /// it was nested in (read at load, never written): its column goes
-    /// right of its old parent's ([`Self::unnested_from`]).
+    /// right of its old parent's ([`Self::unnested_from`]). Kept in the
+    /// store until the rows have placed the column.
     unnested: BTreeMap<String, String>,
+    /// Stored groups that could not be read, and why: left out at load.
+    rejected_groups: Vec<(String, String)>,
 }
 
 impl WallStore {
@@ -788,9 +806,21 @@ impl WallStore {
             .map(|v| v.into_iter().collect())
             .unwrap_or_default();
 
-        let groups: BTreeMap<String, WallGroup> = field("groups")
-            .and_then(|v| serde_json::from_value::<BTreeMap<String, WallGroup>>(v.clone()).ok())
-            .unwrap_or_default();
+        // Each group on its own: one a store cannot read is left out and said
+        // ([`Self::rejected_groups`]), never the whole map with it. A group
+        // holding no terminal (an old container of nested groups) goes.
+        let raw_groups = field("groups").and_then(|v| v.as_object());
+        let mut groups: BTreeMap<String, WallGroup> = BTreeMap::new();
+        let mut rejected_groups = Vec::new();
+        for (gid, raw) in raw_groups.into_iter().flatten() {
+            match serde_json::from_value::<WallGroup>(raw.clone()) {
+                Ok(g) if !g.members.is_empty() => {
+                    groups.insert(gid.clone(), g);
+                }
+                Ok(_) => {}
+                Err(err) => rejected_groups.push((gid.clone(), err.to_string())),
+            }
+        }
 
         let sidebar = parse_sidebar(field("sidebar"));
         let status = parse_status_window(field("status"));
@@ -847,24 +877,46 @@ impl WallStore {
         // the load clears) becomes its own column, right of its old
         // parent's: now when the parent has a slot, else when the rows first
         // place it ([`Self::unnested_from`]).
-        let unnested: BTreeMap<String, String> = field("groups")
-            .and_then(|v| v.as_object())
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(gid, g)| {
-                        let parent = g.get("parent")?.as_str()?;
-                        (groups.contains_key(gid) && groups.contains_key(parent))
-                            .then(|| (gid.clone(), parent.to_string()))
-                    })
-                    .collect()
-            })
+        // A parent the load dropped (a container holding only groups) hands
+        // its children to its own parent, up the chain. The hints are kept
+        // in the store (`unnested`) until the rows have placed the column.
+        let raw_parent: BTreeMap<String, String> = raw_groups
+            .into_iter()
+            .flatten()
+            .filter_map(|(gid, g)| Some((gid.clone(), g.get("parent")?.as_str()?.to_string())))
+            .collect();
+        let mut unnested: BTreeMap<String, String> = field("unnested")
+            .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
             .unwrap_or_default();
-        for (child, parent) in &unnested {
-            if let (Some((r, i)), false) = (strips.find(parent), strips.holds(child)) {
-                let row = strips.rows[r].id.clone();
-                strips.insert(child, &row, i + 1);
+        for (child, parent) in &raw_parent {
+            let mut at = Some(parent.clone());
+            for _ in 0..=raw_parent.len() {
+                match at {
+                    Some(ref p) if !groups.contains_key(p) => at = raw_parent.get(p).cloned(),
+                    _ => break,
+                }
+            }
+            if let Some(p) = at.filter(|p| groups.contains_key(p) && p != child) {
+                unnested.entry(child.clone()).or_insert(p);
             }
         }
+        unnested.retain(|child, parent| groups.contains_key(child) && groups.contains_key(parent));
+        // Placed now when the parent has a slot, a chain in as many rounds
+        // as it is deep.
+        for _ in 0..=unnested.len() {
+            let mut placed = false;
+            for (child, parent) in &unnested {
+                if let (Some((r, i)), false) = (strips.find(parent), strips.holds(child)) {
+                    let row = strips.rows[r].id.clone();
+                    strips.insert(child, &row, i + 1);
+                    placed = true;
+                }
+            }
+            if !placed {
+                break;
+            }
+        }
+        unnested.retain(|child, _| !strips.holds(child));
 
         // Each clip on its own: one a store cannot read is left out and said
         // ([`Self::rejected_clips`]), never the whole map with it.
@@ -914,6 +966,7 @@ impl WallStore {
             shell,
             strips,
             unnested,
+            rejected_groups,
         };
         let _ = store.migrate_legacy_remote_shorthand_ids();
         store
@@ -967,6 +1020,7 @@ impl WallStore {
             clips: &self.clips,
             shell: &self.shell,
             strips: &self.strips,
+            unnested: &self.unnested,
         };
         let mut bytes =
             serde_json::to_vec_pretty(&doc).expect("WallStore document always serializes");
@@ -1483,9 +1537,16 @@ impl WallStore {
     /// Write the rows (a verb's change, a reconcile, or an undo), and persist.
     pub fn set_strips(&mut self, strips: crate::strips::StripsState) {
         if self.strips != strips {
+            // A once-nested column the rows now hold has used its hint.
+            self.unnested.retain(|child, _| !strips.holds(child));
             self.strips = strips;
             self.persist();
         }
+    }
+
+    /// Stored groups that could not be read, and why (left out at load).
+    pub fn rejected_groups(&self) -> &[(String, String)] {
+        &self.rejected_groups
     }
 
     // ── clips ────────────────────────────────────────────────────────────────
@@ -2771,6 +2832,96 @@ mod tests {
             s.strips().rows[0].slots,
             ["g-3", "g-1", "g-2", "x"],
             "the old nested group takes the slot right of its parent's"
+        );
+    }
+
+    /// A store from raw JSON, in memory, and the storage to reopen it from.
+    fn raw_store(doc: serde_json::Value) -> (WallStore, crate::model::MemoryStorage) {
+        let mem = crate::model::MemoryStorage::new();
+        mem.save("raw", &serde_json::to_vec(&doc).unwrap()).unwrap();
+        (WallStore::with_storage(Box::new(mem.clone()), "raw"), mem)
+    }
+
+    #[test]
+    fn one_unreadable_group_is_left_out_alone_and_an_old_split_is_read_leniently() {
+        let (s, _) = raw_store(serde_json::json!({
+            "groups": {
+                "g-1": { "name": "ok", "layout": "tile", "gap": 2.0, "members": ["a", "b"] },
+                "g-2": { "name": "bad", "layout": "tile", "gap": "wide", "members": ["c"] },
+                "g-3": { "layout": "freeform", "members": ["d", "e"],
+                         "split": { "w": "?", "tree": 7 } },
+                "g-4": { "name": "", "layout": "split", "gap": 2.0, "members": ["f", "g"],
+                         "split": { "nonsense": true } }
+            }
+        }));
+        let ids: Vec<&String> = s.groups().keys().collect();
+        assert_eq!(ids, ["g-1", "g-3", "g-4"]);
+        assert_eq!(s.groups()["g-3"].members, ["d", "e"]);
+        assert_eq!(s.groups()["g-4"].members, ["f", "g"]);
+        assert_eq!(s.rejected_groups().len(), 1);
+        assert_eq!(s.rejected_groups()[0].0, "g-2");
+    }
+
+    #[test]
+    fn an_old_parent_hint_lasts_until_the_rows_place_the_column() {
+        let doc = serde_json::json!({
+            "groups": {
+                "g-1": { "name": "", "layout": "tile", "gap": 2.0, "members": ["a"] },
+                "g-2": { "name": "", "layout": "tile", "gap": 2.0, "members": ["b"],
+                         "parent": "g-1" }
+            }
+        });
+        let (mut s, mem) = raw_store(doc);
+        assert_eq!(s.unnested_from("g-2"), Some("g-1"));
+        // A first session places g-1 but not g-2 (its terminal not back yet).
+        s.set_strips(crate::strips::StripsState {
+            rows: vec![crate::strips::StripRow {
+                id: "shells".into(),
+                slots: vec!["g-1".into()],
+            }],
+            ..Default::default()
+        });
+        let raw: serde_json::Value =
+            serde_json::from_slice(&mem.load("raw").unwrap().unwrap()).unwrap();
+        assert!(
+            raw["groups"]["g-2"].get("parent").is_none(),
+            "no parent written"
+        );
+        assert_eq!(
+            raw["unnested"]["g-2"], "g-1",
+            "the hint is kept in the store"
+        );
+        // Reopened (the parent is gone from the groups now), g-2 still lands
+        // right of g-1, and the hint is spent.
+        let mut again = WallStore::with_storage(Box::new(mem.clone()), "raw");
+        assert_eq!(again.strips().rows[0].slots, ["g-1", "g-2"]);
+        assert_eq!(again.unnested_from("g-2"), None);
+        again.set_name("a", "touch");
+        let raw: serde_json::Value =
+            serde_json::from_slice(&mem.load("raw").unwrap().unwrap()).unwrap();
+        assert!(raw.get("unnested").is_none());
+    }
+
+    #[test]
+    fn an_old_memberless_container_goes_and_a_chain_lands_in_order() {
+        let (s, _) = raw_store(serde_json::json!({
+            "groups": {
+                "g-1": { "name": "", "layout": "tile", "gap": 2.0, "members": ["c"],
+                         "parent": "g-5" },
+                "g-5": { "name": "", "layout": "tile", "gap": 2.0, "members": ["m"],
+                         "parent": "g-8" },
+                "g-8": { "name": "", "layout": "tile", "gap": 2.0, "members": [],
+                         "parent": "g-9" },
+                "g-9": { "name": "", "layout": "tile", "gap": 2.0, "members": ["r"] }
+            },
+            "strips": { "rows": [{ "id": "shells", "slots": ["g-9", "x"] }] }
+        }));
+        let ids: Vec<&String> = s.groups().keys().collect();
+        assert_eq!(ids, ["g-1", "g-5", "g-9"], "the memberless container went");
+        assert_eq!(
+            s.strips().rows[0].slots,
+            ["g-9", "g-5", "g-1", "x"],
+            "a chain lands child after parent, the container's child after its parent"
         );
     }
 
