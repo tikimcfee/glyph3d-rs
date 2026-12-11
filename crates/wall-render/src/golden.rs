@@ -271,6 +271,10 @@ fn build_scene(
     };
     let mut wall = Wall::in_memory(opts);
     wall.set_connected(true);
+    // These scenes hold the canvas's drawing (columns, labels, edges, clips,
+    // chips) at the spots each scene gives; none is about rows, so the rows
+    // (`strips`, on by default) do not lay them out.
+    run_ok(&mut wall, "wall.config strips false");
 
     let mut fixtures: Vec<TermFixture> = match scene {
         WallGoldenScene::Split => vec![
