@@ -1155,6 +1155,10 @@ struct WallCore {
     entered: Option<String>,
     /// Where the camera was on the canvas when a desktop was entered, for leaving.
     entered_from: Option<CameraPose>,
+    /// The desktops' view size last laid out for, in hundredths of a world unit, and when
+    /// a changed one is laid out (it waits to hold still, as fullscreen's refit does).
+    desk_view_key: Option<(i64, i64)>,
+    desk_view_at: Option<f64>,
     /// A pointer gesture is under way (as the pointer said after its last event):
     /// the rows wait for it to end before they are laid out again.
     pointer_busy: bool,
@@ -2071,6 +2075,8 @@ impl WallCore {
             strip_dropped: None,
             entered: None,
             entered_from: None,
+            desk_view_key: None,
+            desk_view_at: None,
             ui_covers: UiCovers::default(),
             window_hidden: false,
             durable_sizes: HashMap::new(),
@@ -4426,6 +4432,53 @@ impl WallCore {
         self.strips_due = true;
         if self.entered() == Some(gid) {
             self.desk_frame(gid);
+        }
+        self.model.notify_changed();
+    }
+
+    /// Per frame: when the desktops' view ([`desk_view`]: the viewport, the docks, the
+    /// kit's covers) changes, lay them out for it once it has held still for
+    /// [`crate::fullscreen::REFIT_SETTLE_MS`], so a panel dragged asks termd for one size,
+    /// not one a frame. Whether it is still waiting (frames wanted).
+    fn tick_desk_view(&mut self, now_ms: f64) -> bool {
+        if !self.desktops_on() {
+            return false;
+        }
+        let (w, h) = desk_view(&self.model, self.ui_covers);
+        let key = ((w * 100.0).round() as i64, (h * 100.0).round() as i64);
+        match self.desk_view_key {
+            None => self.desk_view_key = Some(key),
+            Some(was) if was != key => {
+                self.desk_view_key = Some(key);
+                self.desk_view_at = Some(now_ms + crate::fullscreen::REFIT_SETTLE_MS);
+            }
+            Some(_) => {}
+        }
+        match self.desk_view_at {
+            Some(at) if now_ms >= at => {
+                self.desk_view_at = None;
+                self.desk_view_changed();
+                self.record_layout("the view changed", Source::System("view"));
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// The canvas viewport, or what the UI covers of it, changed (settled): desktops that
+    /// fit the viewport lay out again for their new view, and the entered one stays framed
+    /// exactly (a jump: the view itself changed under the camera).
+    fn desk_view_changed(&mut self) {
+        if !self.desktops_on() {
+            return;
+        }
+        let _ = self.with_groups(|g, host| g.relayout_all(host));
+        self.strips_due = true;
+        if let Some(gid) = self.entered().map(str::to_owned) {
+            if let Some(pose) = self.desk_view_pose(&gid) {
+                self.model.camera_mut().set_pose(pose);
+            }
         }
         self.model.notify_changed();
     }
@@ -11363,7 +11416,8 @@ impl Wall {
             core.model.notify_changed();
             return true;
         }
-        false
+        // Desktops fit the view: they settle beside the new cover (`tick`).
+        core.desktops_on()
     }
 
     /// Last reported host UI edge covers ([`Self::set_ui_covers`]).
@@ -11532,8 +11586,10 @@ impl Wall {
         // the next frame is wanted to draw it.
         let refit_now = was_settling && !self.router.context.fullscreen.settling();
         let holding = self.router.context.tick_close_hold();
+        let desk_settling = self.router.context.tick_desk_view(now_ms);
         self.sync_pointer_flags();
         cam_moving
+            || desk_settling
             || self.pointer.gliding()
             || self.router.context.fullscreen.settling()
             || refit_now
