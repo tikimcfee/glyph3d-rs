@@ -1082,6 +1082,12 @@ struct WallCore {
     /// Each unit's terminals as of the last reconcile: a unit that goes hands its slot
     /// to what holds them next ([`crate::strips::Hints::members_before`]).
     strip_members: HashMap<String, Vec<String>>,
+    /// Where each unit's slot was at the last layout (top-left, world): the camera
+    /// follows the focused unit only when the rows moved its slot.
+    strip_spots: HashMap<String, Point>,
+    /// The unit a person just dropped into a slot by hand: the next layout moves
+    /// no camera for it.
+    strip_dropped: Option<String>,
     /// A pointer gesture is under way (as the pointer said after its last event):
     /// the rows wait for it to end before they are laid out again.
     pointer_busy: bool,
@@ -1973,6 +1979,8 @@ impl WallCore {
             strips_due: false,
             strip_members: HashMap::new(),
             pointer_busy: false,
+            strip_spots: HashMap::new(),
+            strip_dropped: None,
             ui_covers_left: 0.0,
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
@@ -3096,8 +3104,11 @@ impl WallCore {
 
     /// Move every unit on a row to its spot ([`crate::strips::layout`]); `units` are
     /// measured at the reading zoom. The first layout keeps the rows' origin where the
-    /// top-left of what is on them was. The camera moves with the focused terminal's
-    /// unit, so what a person reads stays where it was on screen. How many moved.
+    /// top-left of what is on them was. When the rows moved the focused terminal's
+    /// slot (a unit left of it came, went or grew; a keyboard move), or it got its
+    /// first slot, the camera goes with it (an ease in flight too), so what a person
+    /// reads stays where it was on screen; a unit put back in its own slot (a
+    /// cancelled drag) or dropped by hand moves no camera. How many moved.
     fn lay_strips(&mut self, units: &[WallUnit]) -> usize {
         let bands = self.strip_bands_of(units);
         if self.model.store().strips().origin.is_none() {
@@ -3108,9 +3119,31 @@ impl WallCore {
             }
         }
         let focused_unit = self.model.focused_id().map(|id| self.unit_of(id));
+        let dropped = self.strip_dropped.take();
         let mut moved = 0;
         let mut focused_shift = None;
-        for spot in crate::strips::spots(&bands) {
+        let spots = crate::strips::spots(&bands);
+        for spot in &spots {
+            if focused_unit.as_deref() != Some(spot.id.as_str())
+                || dropped.as_deref() == Some(spot.id.as_str())
+            {
+                continue;
+            }
+            // A unit that had a slot: how far its slot moved (none when it is only
+            // put back in it). One getting its first slot (new, or the session's
+            // first layout): how far it moved, so a framing of it follows it.
+            focused_shift = match self.strip_spots.get(&spot.id) {
+                Some(was) => Some((spot.top_left.x - was.x, spot.top_left.y - was.y)),
+                None => units.iter().find(|u| u.id == spot.id).map(|u| {
+                    (
+                        spot.top_left.x - u.rect.min_x,
+                        spot.top_left.y - u.rect.max_y,
+                    )
+                }),
+            };
+        }
+        self.strip_spots = spots.iter().map(|s| (s.id.clone(), s.top_left)).collect();
+        for spot in spots {
             let Some(unit) = units.iter().find(|u| u.id == spot.id) else {
                 continue;
             };
@@ -3133,16 +3166,12 @@ impl WallCore {
                 self.model.set_terminal_position(&spot.id, pos);
                 self.model.remember_position(&spot.id);
             }
-            if focused_unit.as_deref() == Some(spot.id.as_str()) {
-                focused_shift = Some((dx, dy));
-            }
             moved += 1;
         }
-        if let Some((dx, dy)) = focused_shift {
-            let z = self.model.camera().zoom();
-            // The camera goes where the unit went: `pan_by` takes screen px (x right,
-            // y down), the world is y up.
-            self.model.camera_mut().pan_by(dx * z, -dy * z);
+        if let Some((dx, dy)) = focused_shift.filter(|(dx, dy)| dx.abs() > 1e-6 || dy.abs() > 1e-6)
+        {
+            // The camera goes where the slot went, a framing ease in flight with it.
+            self.model.camera_mut().shift_by(dx, dy);
         }
         if moved > 0 {
             self.model.notify_changed();
@@ -4092,6 +4121,7 @@ impl WallCore {
         let Some(unit) = self.strip_drag_unit(id) else {
             return false;
         };
+        self.strip_dropped = Some(unit.clone());
         let units = self.unit_list(self.arrange_zoom());
         let bands = self.strip_bands_of(&units);
         let w = units
@@ -10084,8 +10114,11 @@ fn rows_only_closed_up(before: &LayoutProjection, after: &LayoutProjection) -> b
         .map(|r| (r.id.clone(), close_up(&r.slots)))
         .filter(|(_, slots)| !slots.is_empty())
         .collect();
-    let floating: Vec<String> =
-        close_up(&before.strips.floating.iter().cloned().collect::<Vec<_>>());
+    // Floating units have no order: compared as sets.
+    let floating: BTreeSet<String> =
+        close_up(&before.strips.floating.iter().cloned().collect::<Vec<_>>())
+            .into_iter()
+            .collect();
     closed == rows(&after.strips)
         && floating
             == after
@@ -10094,7 +10127,7 @@ fn rows_only_closed_up(before: &LayoutProjection, after: &LayoutProjection) -> b
                 .iter()
                 .filter(|id| !new_unit(id))
                 .cloned()
-                .collect::<Vec<_>>()
+                .collect::<BTreeSet<_>>()
 }
 
 /// Every terminal on `layout`'s rows: a lone one, or a member of a column on them.
@@ -12390,6 +12423,13 @@ impl Wall {
         }
         self.sync_pointer_flags();
         self.router.context.form_teams();
+        // A knob the rows hang on (the gap, strips back on) lays them out now, as
+        // the same change through `wall.config` does.
+        if self.router.context.strips_due {
+            self.router
+                .context
+                .record_layout("the config changed", Source::System("config"));
+        }
         changed
     }
 
