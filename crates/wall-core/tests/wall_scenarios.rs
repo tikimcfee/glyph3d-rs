@@ -13259,3 +13259,64 @@ fn wall_list_names_each_columns_layout() {
     assert!(text.contains("tabs, gap"), "{text}");
     assert!(!text.contains("freeform"), "{text}");
 }
+
+/// A double-click on a column's tab is two clicks on it: it shows that tab
+/// and does not frame the column.
+#[test]
+fn a_double_click_on_a_tab_shows_it_without_framing_the_column() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    h.run_ok(&format!("wall.group {} {} {}", ids[0], ids[1], ids[2]));
+    let gid = h.wall.groups().group_of(&ids[0]).unwrap();
+    h.run_ok(&format!("wall.column.tabs on {gid}"));
+    h.run_ok(&format!("wall.focus {}", ids[0]));
+    h.run_ok("wall.fit");
+    h.settle();
+    let tab = h.frame().groups.iter().find(|g| g.id == gid).unwrap().tabs[2].rect;
+    let pose = h.wall.camera().pose();
+    let at = rect_center(tab);
+    h.click_world(at, MODS_NONE);
+    let dbl = h.ptr(
+        h.screen_pt(at),
+        Some(Button::Left),
+        Buttons::NONE,
+        MODS_NONE,
+    );
+    h.wall.pointer_double_click(&dbl);
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(ids[2].as_str()), "the tab shows");
+    assert_eq!(h.wall.camera().pose(), pose, "the column is not framed");
+}
+
+/// Taking one of two out of a column into another dissolves the first: an
+/// Attach panel left alone in it gets its durable box back.
+#[test]
+fn a_column_dissolved_by_a_move_gives_its_lone_non_owner_its_box_back() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    let own = h.spawn();
+    h.run_ok(&format!("terminal.resize {own} 60 20"));
+    h.settle();
+    let other = h.spawn();
+    let att = "gx-lone-attach";
+    h.screens.insert(att.to_owned(), Screen::new(100, 30));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(Role::Attach));
+    h.wall.drain_effects();
+    h.run_ok(&format!("wall.group {own}"));
+    let g1 = h.wall.groups().group_of(&own).unwrap();
+    h.run_ok(&format!("wall.group.add {g1} {att}"));
+    assert!(
+        h.wall.model().terminal(att).unwrap().box_size().0 < 100,
+        "squeezed"
+    );
+    h.run_ok(&format!("wall.group {other}"));
+    let g2 = h.wall.groups().group_of(&other).unwrap();
+    h.run_ok(&format!("wall.group.add {g2} {own}"));
+    assert_eq!(
+        h.wall.groups().group(&g1),
+        None,
+        "g1, left with att, dissolved"
+    );
+    assert_eq!(h.wall.model().terminal(att).unwrap().box_size(), (100, 30));
+}

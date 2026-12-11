@@ -2287,6 +2287,10 @@ impl WallPointer {
             return;
         }
         match hit {
+            // A double-click on a tab or a team chip is two clicks on it.
+            Some(CanvasHit::GroupHeader { group })
+                if host.group_tab_at(world, &group).is_some()
+                    || host.team_chip_at(world, &group).is_some() => {}
             Some(CanvasHit::GroupHeader { group }) => {
                 host.run_command(&["wall.group.frame".to_owned(), group]);
             }

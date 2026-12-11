@@ -1451,9 +1451,24 @@ impl Groups {
         group: Group,
         touched: &[String],
     ) -> Result<(), GroupError> {
+        let before: Vec<(String, Vec<String>)> = self
+            .groups
+            .iter()
+            .filter(|(g, _)| g.as_str() != gid)
+            .map(|(g, x)| (g.clone(), x.members.clone()))
+            .collect();
         let taken = self.set_group_in_store(gid, group);
         for id in &taken {
             wall.restore_terminal_box(id);
+        }
+        // A column the steal left with one member dissolved: the one left is
+        // no column's any more and gets its own box back.
+        for (g, members) in before {
+            if !self.groups.contains_key(&g) {
+                for m in members.iter().filter(|m| !taken.contains(m)) {
+                    wall.restore_terminal_box(m);
+                }
+            }
         }
         self.relayout(wall, gid)?;
         for other in touched {
