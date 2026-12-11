@@ -18,6 +18,8 @@ const FLAG_TARGET_SRGB: u32 = 2u;
 const FLAG_TEXTURE_SRGB_VALUES: u32 = 4u;
 // Sampled texture RGB is already premultiplied by its alpha.
 const FLAG_PREMULTIPLIED: u32 = 8u;
+// Force sampled alpha to 1.0 (e.g. XRGB8888 surfaces whose unused alpha byte may be 0).
+const FLAG_FORCE_OPAQUE: u32 = 16u;
 
 struct Draw {
     view_proj: mat4x4<f32>,
@@ -112,8 +114,8 @@ fn fs_quad(in: VsOut) -> @location(0) vec4<f32> {
     var is_premul = false;
     if texel.x < tex_px.x && texel.y < tex_px.y {
         let s = textureSampleLevel(slab_tex, slab_samp, texel / tex_px, 0.0);
-        alpha = s.a;
-        is_premul = (flags & FLAG_PREMULTIPLIED) != 0u;
+        alpha = select(s.a, 1.0, (flags & FLAG_FORCE_OPAQUE) != 0u);
+        is_premul = (flags & FLAG_PREMULTIPLIED) != 0u && (flags & FLAG_FORCE_OPAQUE) == 0u;
         if (flags & FLAG_TEXTURE_SRGB_VALUES) != 0u {
             if is_premul && alpha > 1.0 / 1024.0 {
                 lin = srgb_to_linear3(clamp(s.rgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0))) * alpha;

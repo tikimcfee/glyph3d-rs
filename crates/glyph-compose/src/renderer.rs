@@ -28,8 +28,8 @@ use glyph_wm::{CameraProjection, WindowId};
 
 use crate::batch::{
     floor_grid, floor_model, hud_view_proj, push_ui_rects, slab_model, z, CellInstance,
-    DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE, FLAG_PREMULTIPLIED,
-    FLAG_TEXTURE_SRGB_VALUES,
+    DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE, FLAG_FORCE_OPAQUE,
+    FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
 };
 use crate::fonts::load_stage_font;
 use crate::frame::{ComposeFrame, WindowContent, WindowDraw};
@@ -153,7 +153,15 @@ struct TermCache {
 struct RegisteredTexture {
     view: wgpu::TextureView,
     encoding: TextureEncoding,
+    force_opaque: bool,
     bind_group: Option<wgpu::BindGroup>,
+}
+
+struct OwnedTexture {
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
 }
 
 /// The atlas's two Slug textures on the GPU and their bind group.
@@ -219,6 +227,7 @@ impl Plan {
 pub struct StageCompositor {
     target_format: wgpu::TextureFormat,
     textures: HashMap<u64, RegisteredTexture>,
+    owned_textures: HashMap<u64, OwnedTexture>,
     theme: ThemeTokens,
     floor_grid: bool,
     font: Option<StageFont>,
@@ -392,6 +401,7 @@ impl StageCompositor {
         let mut me = Self {
             target_format,
             textures: HashMap::new(),
+            owned_textures: HashMap::new(),
             theme: ThemeTokens::default(),
             floor_grid: true,
             font,
@@ -471,18 +481,130 @@ impl StageCompositor {
         view: wgpu::TextureView,
         encoding: TextureEncoding,
     ) {
+        self.owned_textures.remove(&id);
         self.textures.insert(
             id,
             RegisteredTexture {
                 view,
                 encoding,
+                force_opaque: false,
                 bind_group: None,
             },
         );
     }
 
+    /// Upload a CPU/SHM [`glyph_port::PixelFrame`] into an owned GPU texture registered under `id`.
+    ///
+    /// Wayland `ARGB8888`/`XRGB8888` frames map directly to `Bgra8UnormSrgb` with zero CPU
+    /// channel swizzling; `Xrgb8` sets `FLAG_FORCE_OPAQUE` in `stage_quad.wgsl`.
+    pub fn upload_pixel_frame(
+        &mut self,
+        gpu: &GpuContext,
+        id: u64,
+        frame: &glyph_port::PixelFrame,
+    ) -> bool {
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        if frame.width == 0 || frame.height == 0 || frame.width > max_dim || frame.height > max_dim
+        {
+            return false;
+        }
+        let min_stride = frame.width.saturating_mul(4);
+        if frame.stride < min_stride {
+            return false;
+        }
+        let needed = (frame.stride as usize).saturating_mul(frame.height as usize);
+        if frame.data.len() < needed {
+            return false;
+        }
+        let force_opaque = frame.format == glyph_port::PixelFormat::Xrgb8;
+        // Premultiplied translucent sRGB frames cannot use hardware `*UnormSrgb` decode
+        // because hardware computes `decode(c * a)` instead of `decode(c) * a`. Upload as
+        // linear `*Unorm` and let `stage_quad.wgsl` unpremultiply -> sRGB decode -> re-premultiply.
+        let use_shader_premul_srgb = frame.premultiplied && !force_opaque;
+        let (format, encoding) = match (frame.format, use_shader_premul_srgb) {
+            (glyph_port::PixelFormat::Rgba8, true) => {
+                (wgpu::TextureFormat::Rgba8Unorm, TextureEncoding::SrgbValues)
+            }
+            (glyph_port::PixelFormat::Bgra8 | glyph_port::PixelFormat::Xrgb8, true) => {
+                (wgpu::TextureFormat::Bgra8Unorm, TextureEncoding::SrgbValues)
+            }
+            (glyph_port::PixelFormat::Rgba8, false) => {
+                (wgpu::TextureFormat::Rgba8UnormSrgb, TextureEncoding::Linear)
+            }
+            (glyph_port::PixelFormat::Bgra8 | glyph_port::PixelFormat::Xrgb8, false) => {
+                (wgpu::TextureFormat::Bgra8UnormSrgb, TextureEncoding::Linear)
+            }
+        };
+        let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
+            o.width != frame.width || o.height != frame.height || o.format != format
+        });
+        if needs_alloc {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("glyph-compose uploaded pixel surface"),
+                size: wgpu::Extent3d {
+                    width: frame.width,
+                    height: frame.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.owned_textures.insert(
+                id,
+                OwnedTexture {
+                    texture,
+                    width: frame.width,
+                    height: frame.height,
+                    format,
+                },
+            );
+            self.textures.insert(
+                id,
+                RegisteredTexture {
+                    view,
+                    encoding,
+                    force_opaque,
+                    bind_group: None,
+                },
+            );
+        } else if let Some(reg) = self.textures.get_mut(&id) {
+            reg.encoding = encoding;
+            reg.force_opaque = force_opaque;
+        }
+
+        if let Some(owned) = self.owned_textures.get(&id) {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &owned.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &frame.data[..needed],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(frame.stride),
+                    rows_per_image: Some(frame.height),
+                },
+                wgpu::Extent3d {
+                    width: frame.width,
+                    height: frame.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
     /// Remove a previously registered texture view.
     pub fn unregister_texture(&mut self, id: u64) {
+        self.owned_textures.remove(&id);
         self.textures.remove(&id);
     }
 
@@ -929,6 +1051,9 @@ impl StageCompositor {
                     }
                     if *premultiplied {
                         q.add_flags(FLAG_PREMULTIPLIED);
+                    }
+                    if tex.force_opaque {
+                        q.add_flags(FLAG_FORCE_OPAQUE);
                     }
                     let qd = plan.push_draw(q);
                     plan.world.push(Cmd::Quad {

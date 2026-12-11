@@ -1,6 +1,7 @@
 //! Live `g3d-termd` terminal [`SurfaceProvider`] backed by `term-session` + `termd-client`,
 //! with graceful offline fallback when `g3d-termd` is not running.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use glyph_port::{
@@ -54,6 +55,16 @@ pub fn wire_mod_names(mods: Modifiers) -> Vec<String> {
     out
 }
 
+/// The W3C `code` sent to termd: the physical code, else the logical key (named keys share
+/// their names across both, e.g. `"Enter"`).
+#[must_use]
+pub fn wire_key_code(code: Option<&str>, key: &str) -> String {
+    match code {
+        Some(c) if !c.is_empty() => c.to_owned(),
+        _ => key.to_owned(),
+    }
+}
+
 /// Convert `glyph_port::MouseButton` to `termd_client::MouseButton`.
 #[must_use]
 fn wire_mouse_button(button: MouseButton) -> WireMouseButton {
@@ -87,6 +98,7 @@ pub struct TerminalHub {
     hub: Option<SessionHub>,
     next_spawn_idx: u64,
     cell_size: (f32, f32),
+    spawn_env: BTreeMap<String, String>,
 }
 
 impl TerminalHub {
@@ -118,6 +130,7 @@ impl TerminalHub {
             hub,
             next_spawn_idx: 1,
             cell_size: DEFAULT_CELL_SIZE,
+            spawn_env: BTreeMap::new(),
         }
     }
 
@@ -129,6 +142,7 @@ impl TerminalHub {
             hub: None,
             next_spawn_idx: 1,
             cell_size: DEFAULT_CELL_SIZE,
+            spawn_env: BTreeMap::new(),
         }
     }
 
@@ -237,6 +251,33 @@ impl TerminalHub {
         adopted
     }
 
+    /// Variables set in every terminal this hub spawns from now on (e.g. `WAYLAND_DISPLAY`
+    /// of the nested compositor, so GUI apps started in a stage terminal open in the stage).
+    pub fn set_spawn_env(&mut self, env: BTreeMap<String, String>) {
+        self.spawn_env = env;
+    }
+
+    #[must_use]
+    pub fn spawn_env(&self) -> &BTreeMap<String, String> {
+        &self.spawn_env
+    }
+
+    /// Spawn options for a new terminal: `command` (or the login shell) plus the spawn env.
+    #[must_use]
+    pub fn spawn_options(&self, id: String, command: Option<Vec<String>>) -> SpawnOptions {
+        let mut opts = SpawnOptions::shell(id, DEFAULT_COLS, DEFAULT_ROWS);
+        opts.argv = command.filter(|argv| !argv.is_empty());
+        if !self.spawn_env.is_empty() {
+            opts.env = Some(
+                self.spawn_env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Some(v.clone())))
+                    .collect(),
+            );
+        }
+        opts
+    }
+
     /// Spawn a new terminal in `g3d-termd` (or a local demo terminal when offline).
     pub fn spawn_terminal(
         &mut self,
@@ -261,8 +302,7 @@ impl TerminalHub {
             ));
         };
 
-        let mut opts = SpawnOptions::shell(term_id, DEFAULT_COLS, DEFAULT_ROWS);
-        opts.argv = command;
+        let opts = self.spawn_options(term_id, command);
         let session = hub
             .spawn(&opts)
             .map_err(|e| format!("g3d-termd spawn failed: {e}"))?;
@@ -429,14 +469,18 @@ impl TerminalProvider {
             TerminalBackend::Live(session) => match event {
                 SurfaceInput::Key {
                     key,
+                    code,
                     text,
                     pressed,
                     mods,
                 } => {
+                    // termd's key op names keys as the web does: `code` is the physical key,
+                    // `key` the logical one (kept on release, so Ctrl+<punct> and key-up
+                    // events stay exact).
                     let wire_key = Key {
                         handle: session.handle(),
-                        code: key.clone(),
-                        key: text.clone().unwrap_or(key),
+                        code: wire_key_code(code.as_deref(), &key),
+                        key,
                         mods: wire_mod_names(mods),
                         text: if pressed {
                             text.unwrap_or_default()
@@ -891,6 +935,7 @@ mod tests {
             surface: p.surface_id(),
             event: SurfaceInput::Key {
                 key: "KeyH".to_owned(),
+                code: Some("KeyH".to_owned()),
                 text: Some("h".to_owned()),
                 pressed: true,
                 mods: Modifiers::default(),
@@ -900,6 +945,29 @@ mod tests {
         assert!(after_key
             .iter()
             .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
+    }
+
+    #[test]
+    fn wire_key_code_prefers_physical_code() {
+        assert_eq!(wire_key_code(Some("BracketLeft"), "["), "BracketLeft");
+        assert_eq!(wire_key_code(None, "Enter"), "Enter");
+        assert_eq!(wire_key_code(Some(""), "Tab"), "Tab");
+    }
+
+    #[test]
+    fn spawn_options_carry_spawn_env() {
+        let mut hub = TerminalHub::offline("ns");
+        let bare = hub.spawn_options("t1".to_owned(), None);
+        assert!(bare.env.is_none());
+        let mut env = BTreeMap::new();
+        env.insert("WAYLAND_DISPLAY".to_owned(), "glyph-stage-1".to_owned());
+        hub.set_spawn_env(env);
+        let opts = hub.spawn_options("t2".to_owned(), Some(vec!["htop".to_owned()]));
+        assert_eq!(opts.argv, Some(vec!["htop".to_owned()]));
+        assert_eq!(
+            opts.env.expect("env")["WAYLAND_DISPLAY"],
+            Some("glyph-stage-1".to_owned())
+        );
     }
 
     #[test]

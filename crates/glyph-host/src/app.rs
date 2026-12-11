@@ -1,8 +1,9 @@
 //! `winit::application::ApplicationHandler` driving `WmState`, live `TerminalProvider`s,
-//! live 3D `Scene3DProvider`s, native `glyph-ui` HUD layer surfaces, Unix-socket `ControlPort`,
+//! live 3D `Scene3DProvider`s, nested Wayland / SHM `FrameRing` / remote pixel surfaces,
+//! native `glyph-ui` HUD layer surfaces and command palette, Unix-socket `ControlPort`,
 //! smooth camera/strip interpolation, and multi-output `StageCompositor::render`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,7 +17,7 @@ use glyph_port::{
     CompositorMessage, ControlCommand, ControlResponse, SurfaceInput, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_minimap, build_status_bar, build_title_bar, MinimapModel, MinimapWindow,
+    build_minimap, build_palette, build_status_bar, build_title_bar, MinimapModel, MinimapWindow,
     MinimapWorkspace, StatusBarModel, ThemeTokens, TitleBarModel, UiDrawList,
 };
 use glyph_wm::{
@@ -27,7 +28,7 @@ use term_cells::Screen;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{ModifiersState, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::WindowId as WinitWindowId;
 
 use crate::control_server::{handle_wm_control, ControlServer};
@@ -35,11 +36,39 @@ use crate::input::{
     apply_alt_orbit_drag, key_event_to_surface_input, match_wm_keybind, modifiers_from_winit,
     mouse_button_from_winit, HostKeyCommand, HudHitRegion, PointerRouter,
 };
-use crate::providers::{HostProvider, Scene3DProvider, TerminalHub};
+use crate::palette::{parse_palette_hit, CommandPalette, PaletteOutcome};
+use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
+use crate::providers::wayland::{
+    reap_spawned_wayland_apps, spawn_wayland_app_with_runtime, wayland_child_env_with_runtime,
+    WaylandRoute,
+};
+use crate::providers::{
+    spawn_remote_tty, ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts,
+    RemoteStreamProvider, Scene3DProvider, TerminalHub, WaylandManager, WaylandSurfaceProvider,
+};
 use crate::screens::{default_camera_for_viewport, ScreenSet};
 use crate::StageOptions;
 
 const CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
+/// Command palette card size (logical px) and its top offset as a fraction of output height.
+const PALETTE_SIZE: (f32, f32) = (560.0, 360.0);
+const PALETTE_TOP_FRACTION: f32 = 0.18;
+
+/// Centered rect of the command palette overlay on an output of `viewport` logical size.
+#[must_use]
+pub fn palette_rect(viewport: (f32, f32)) -> Rect2D {
+    let w = PALETTE_SIZE.0.min((viewport.0 - 40.0).max(1.0));
+    let h = PALETTE_SIZE.1.min((viewport.1 - 80.0).max(1.0));
+    let x = ((viewport.0 - w) * 0.5).max(0.0);
+    let y = (viewport.1 * PALETTE_TOP_FRACTION).min((viewport.1 - h).max(0.0));
+    Rect2D::new(x, y, w, h)
+}
+
+/// Split a `--stage-app` entry into argv (whitespace-separated; no shell quoting).
+#[must_use]
+pub fn launch_argv(spec: &str) -> Vec<String> {
+    spec.split_whitespace().map(str::to_owned).collect()
+}
 
 /// User events waking the `winit` event loop from background threads (zero polling).
 #[derive(Debug)]
@@ -69,6 +98,12 @@ pub struct StageApp {
     hud_hit_regions: HashMap<OutputId, Vec<HudHitRegion>>,
     window_titlebars: HashMap<WindowId, UiDrawList>,
     pointer_router: PointerRouter,
+    wayland: WaylandManager,
+    frame_ring: Option<FrameRingManager>,
+    palette: CommandPalette,
+    palette_layer: LayerSurfaceId,
+    /// Keys whose press the host consumed (WM binding or palette): their release is consumed too.
+    swallowed_keys: HashSet<KeyCode>,
     modifiers: ModifiersState,
     cursor_pos: HashMap<WinitWindowId, Vec2>,
     alt_orbit_drag: Option<(OutputId, Vec2)>,
@@ -87,6 +122,7 @@ impl StageApp {
     #[must_use]
     pub fn new(opts: StageOptions, proxy: EventLoopProxy<HostUserEvent>) -> Self {
         let now = Instant::now();
+        let palette = CommandPalette::new(opts.wm_mod);
         Self {
             opts,
             proxy,
@@ -102,6 +138,11 @@ impl StageApp {
             hud_hit_regions: HashMap::new(),
             window_titlebars: HashMap::new(),
             pointer_router: PointerRouter::new(),
+            wayland: WaylandManager::disabled(),
+            frame_ring: None,
+            palette,
+            palette_layer: LayerSurfaceId(u64::MAX),
+            swallowed_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
             cursor_pos: HashMap::new(),
             alt_orbit_drag: None,
@@ -180,9 +221,31 @@ impl StageApp {
             }
         }
 
+        // Bind the out-of-process SHM `FrameRing` SurfacePort.
+        let surface_sock = resolve_surface_socket(self.opts.surface_socket.as_deref());
+        match FrameRingManager::bind(surface_sock, self.make_wake_fn()) {
+            Ok(ring) => self.frame_ring = Some(ring),
+            Err(err) => log::warn!("glyph-host: SurfacePort unavailable: {err}"),
+        }
+
+        // Start the nested Wayland compositor before terminals so they inherit its display.
+        self.wayland = WaylandManager::start(
+            self.opts.wayland_display.as_deref(),
+            initial_size,
+            self.make_wake_fn(),
+        );
+        self.palette_layer = self.alloc_layer_id();
+
         // Connect to `g3d-termd` namespace (gracefully falls back offline if not running).
         let wake = self.make_wake_fn();
         let mut hub = TerminalHub::connect(self.opts.termd_ns.clone(), wake);
+        if let Some(display) = self.wayland.display() {
+            let runtime_dir = self.wayland.runtime_dir();
+            hub.set_spawn_env(wayland_child_env_with_runtime(
+                display,
+                runtime_dir.as_deref(),
+            ));
+        }
         let mut next_sid = self.next_surface_id;
         let initial_terms = hub.discover_or_spawn_initial(&mut || {
             let id = SurfaceId(next_sid);
@@ -206,7 +269,220 @@ impl StageApp {
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
         self.booted = true;
+
+        for spec in self.opts.launch_apps.clone() {
+            if let Err(err) = self.launch_wayland_app(&launch_argv(&spec)) {
+                log::warn!("glyph-host: --stage-app {spec:?} failed: {err}");
+            }
+        }
         Ok(())
+    }
+
+    fn launch_wayland_app(&self, argv: &[String]) -> Result<u32, String> {
+        let display = self
+            .wayland
+            .display()
+            .ok_or_else(|| "nested Wayland compositor is not running".to_owned())?;
+        let runtime_dir = self.wayland.runtime_dir();
+        let pid = spawn_wayland_app_with_runtime(argv, display, runtime_dir.as_deref())?;
+        log::info!("glyph-host: launched {argv:?} (pid {pid}) on WAYLAND_DISPLAY={display}");
+        Ok(pid)
+    }
+
+    fn spawn_remote_tty_window(
+        &mut self,
+        host: &str,
+        command: Option<Vec<String>>,
+        title: Option<String>,
+    ) -> Result<(WindowId, SurfaceId), String> {
+        let mut next_sid = self.next_surface_id;
+        let provider = {
+            let hub = self
+                .terminal_hub
+                .as_mut()
+                .ok_or_else(|| "terminal hub not initialized".to_owned())?;
+            spawn_remote_tty(
+                hub,
+                &mut || {
+                    let id = SurfaceId(next_sid);
+                    next_sid += 1;
+                    id
+                },
+                host,
+                command,
+                title,
+            )?
+        };
+        self.next_surface_id = next_sid;
+        self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None)
+            .ok_or_else(|| "no active workspace available to host remote tty".to_owned())
+    }
+
+    fn connect_remote_stream(
+        &mut self,
+        addr: &str,
+        title: Option<String>,
+    ) -> Result<(WindowId, SurfaceId), String> {
+        let sid = self.alloc_surface_id();
+        let tex_id = self.alloc_texture_id();
+        let provider =
+            RemoteStreamProvider::connect(sid, tex_id, addr, title, self.make_wake_fn())?;
+        self.register_provider_window(HostProvider::RemoteStream(Box::new(provider)), None)
+            .ok_or_else(|| "no active workspace available to host remote stream".to_owned())
+    }
+
+    fn list_ports(&self) -> serde_json::Value {
+        serde_json::json!({
+            "control_socket": self.opts.control_socket.as_ref().map(|p| p.display().to_string()),
+            "surface_socket": self
+                .frame_ring
+                .as_ref()
+                .map(|r| r.socket_path().display().to_string()),
+            "wayland_display": self.wayland.display(),
+            "termd_ns": self.opts.termd_ns,
+            "providers": ProviderCounts::count(self.providers.values()),
+        })
+    }
+
+    /// Route nested Wayland server events: new toplevels open windows, the rest reach their
+    /// provider.
+    fn drain_wayland_events(&mut self) -> bool {
+        let events = self.wayland.drain_events();
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            match self.wayland.route(ev) {
+                WaylandRoute::New { key, title, app_id } => {
+                    let sid = self.alloc_surface_id();
+                    let tex_id = self.alloc_texture_id();
+                    let provider = WaylandSurfaceProvider::new(
+                        sid,
+                        key,
+                        tex_id,
+                        title,
+                        app_id,
+                        self.wayland.epoch(),
+                    );
+                    if self
+                        .register_provider_window(HostProvider::Wayland(Box::new(provider)), None)
+                        .is_some()
+                    {
+                        self.wayland.bind(key, sid);
+                    } else {
+                        log::warn!("glyph-host: no workspace for wayland toplevel {key:?}");
+                        self.wayland
+                            .send(glyph_wayland::WaylandCommand::CloseToplevel { surface: key });
+                    }
+                }
+                WaylandRoute::Surface(sid, ev) => {
+                    if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
+                        w.handle_wayland_event(ev);
+                    }
+                }
+                WaylandRoute::Closed(sids) => {
+                    for sid in sids {
+                        if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
+                            w.mark_closed();
+                        }
+                    }
+                }
+                WaylandRoute::Ignore => {}
+            }
+        }
+        true
+    }
+
+    /// Route SurfacePort producer events: connections open windows, frames reach providers.
+    fn drain_frame_ring_events(&mut self) -> bool {
+        let events = match self.frame_ring.as_ref() {
+            Some(ring) => ring.drain_events(),
+            None => return false,
+        };
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            let Some(route) = self.frame_ring.as_mut().map(|r| r.route(ev)) else {
+                break;
+            };
+            match route {
+                RingRoute::New { port, meta } => {
+                    let sid = self.alloc_surface_id();
+                    let tex_id = self.alloc_texture_id();
+                    let provider = ExternalRingProvider::new(sid, port, tex_id, meta);
+                    if self
+                        .register_provider_window(
+                            HostProvider::ExternalRing(Box::new(provider)),
+                            None,
+                        )
+                        .is_some()
+                    {
+                        if let Some(ring) = self.frame_ring.as_mut() {
+                            ring.bind_surface(port, sid);
+                        }
+                    } else if let Some(ring) = self.frame_ring.as_ref() {
+                        ring.send(port, glyph_port::SurfacePortResponse::CloseRequested);
+                        ring.disconnect(port);
+                    }
+                }
+                RingRoute::Surface(sid, ev) => {
+                    if let Some(HostProvider::ExternalRing(r)) = self.providers.get_mut(&sid) {
+                        r.handle_ring_event(ev);
+                    }
+                }
+                RingRoute::Closed(sid) => {
+                    if let Some(HostProvider::ExternalRing(r)) = self.providers.get_mut(&sid) {
+                        r.mark_closed();
+                    }
+                }
+                RingRoute::Ignore => {}
+            }
+        }
+        true
+    }
+
+    fn flush_provider_outboxes(&mut self) {
+        let ring = self.frame_ring.as_ref();
+        for provider in self.providers.values_mut() {
+            provider.flush_outbox(&self.wayland, ring);
+        }
+    }
+
+    fn forget_port_surface(&mut self, sid: SurfaceId) {
+        self.wayland.forget(sid);
+        if let Some(ring) = self.frame_ring.as_mut() {
+            ring.forget(sid);
+        }
+    }
+
+    fn upload_provider_pixels(&mut self) -> bool {
+        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
+            return false;
+        };
+        let mut uploaded = false;
+        for provider in self.providers.values_mut() {
+            uploaded |= provider.upload_pixels(gpu, compositor);
+        }
+        uploaded
+    }
+
+    /// Act on a palette outcome; returns `true` when the event was the palette's.
+    fn apply_palette_outcome(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        output_id: OutputId,
+        outcome: PaletteOutcome,
+    ) {
+        match outcome {
+            PaletteOutcome::Execute(cmd) => {
+                self.dispatch_host_key_command(event_loop, output_id, cmd);
+            }
+            PaletteOutcome::Updated | PaletteOutcome::Closed => {
+                self.screens.mark_redraw_all();
+            }
+            PaletteOutcome::Ignored => {}
+        }
     }
 
     fn add_output_window(
@@ -449,6 +725,29 @@ impl StageApp {
         }
     }
 
+    /// Dispatch a `WmAction`, intercepting user close requests on live Wayland windows so
+    /// clients that refuse close (e.g. a "Save changes?" prompt) remain visible and interactive
+    /// until the client actually closes its toplevel.
+    fn dispatch_wm_action(&mut self, action: WmAction) {
+        let close_target = match action {
+            WmAction::CloseFocused => self.wm.seat.keyboard_focus,
+            WmAction::CloseWindow(w) => Some(w),
+            _ => None,
+        };
+        if let Some(win_id) = close_target {
+            if let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) {
+                if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
+                    if !w.is_closed() {
+                        w.request_graceful_close();
+                        self.flush_provider_outboxes();
+                        return;
+                    }
+                }
+            }
+        }
+        self.wm.dispatch(action);
+    }
+
     fn dispatch_host_key_command(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -457,7 +756,7 @@ impl StageApp {
     ) {
         match cmd {
             HostKeyCommand::Wm(action) => {
-                self.wm.dispatch(action);
+                self.dispatch_wm_action(action);
             }
             HostKeyCommand::SpawnTerminal => {
                 if let Err(err) = self.spawn_terminal(None, None) {
@@ -486,6 +785,14 @@ impl StageApp {
                     screen.reset_camera();
                 }
             }
+            HostKeyCommand::TogglePalette => {
+                self.palette.toggle();
+            }
+            HostKeyCommand::LaunchApp(argv) => {
+                if let Err(err) = self.launch_wayland_app(&argv) {
+                    log::warn!("glyph-host: launching {argv:?} failed: {err}");
+                }
+            }
         }
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
@@ -500,6 +807,29 @@ impl StageApp {
             return;
         }
         for item in pending {
+            if let ControlCommand::Dispatch { action } = &item.request.command {
+                let close_target = match action {
+                    WmAction::CloseFocused => self.wm.seat.keyboard_focus,
+                    WmAction::CloseWindow(w) => Some(*w),
+                    _ => None,
+                };
+                if let Some(win_id) = close_target {
+                    if let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) {
+                        if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
+                            if !w.is_closed() {
+                                w.request_graceful_close();
+                                self.flush_provider_outboxes();
+                                let req_id = item.request.id;
+                                item.respond(ControlResponse::ok(
+                                    req_id,
+                                    serde_json::json!({ "close_requested": win_id.0 }),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(resp) = handle_wm_control(&mut self.wm, &item.request) {
                 item.respond(resp);
                 continue;
@@ -529,6 +859,49 @@ impl StageApp {
                         PathBuf::from(path)
                     };
                     match self.spawn_repo_scene(dir, title) {
+                        Ok((win_id, sid)) => ControlResponse::ok(
+                            req_id,
+                            serde_json::json!({
+                                "window_id": win_id.0,
+                                "surface_id": sid.0,
+                            }),
+                        ),
+                        Err(e) => ControlResponse::err(req_id, e),
+                    }
+                }
+                ControlCommand::ListPorts => ControlResponse::ok(req_id, self.list_ports()),
+                ControlCommand::SpawnApp { argv, title } => {
+                    // Wayland clients name their own toplevels; `title` has no channel to them.
+                    if let Some(t) = title {
+                        log::debug!("glyph-host: SpawnApp title {t:?} not applied (client-owned)");
+                    }
+                    match self.launch_wayland_app(&argv) {
+                        Ok(pid) => ControlResponse::ok(
+                            req_id,
+                            serde_json::json!({
+                                "pid": pid,
+                                "wayland_display": self.wayland.display(),
+                            }),
+                        ),
+                        Err(e) => ControlResponse::err(req_id, e),
+                    }
+                }
+                ControlCommand::SpawnRemoteTty {
+                    host,
+                    command,
+                    title,
+                } => match self.spawn_remote_tty_window(&host, command, title) {
+                    Ok((win_id, sid)) => ControlResponse::ok(
+                        req_id,
+                        serde_json::json!({
+                            "window_id": win_id.0,
+                            "surface_id": sid.0,
+                        }),
+                    ),
+                    Err(e) => ControlResponse::err(req_id, e),
+                },
+                ControlCommand::ConnectRemoteStream { addr, title } => {
+                    match self.connect_remote_stream(&addr, title) {
                         Ok((win_id, sid)) => ControlResponse::ok(
                             req_id,
                             serde_json::json!({
@@ -608,7 +981,9 @@ impl StageApp {
         }
 
         for sid in unregistered {
+            self.forget_port_surface(sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
+                provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
                 if let Some(comp) = self.compositor.as_mut() {
                     provider.unregister_gpu(comp);
                 }
@@ -642,10 +1017,13 @@ impl StageApp {
                 WmEffect::CloseSurface { window, surface } => {
                     self.pointer_router.clear_window(window);
                     self.window_titlebars.remove(&window);
+                    self.forget_port_surface(surface);
                     if let Some(mut provider) = self.providers.remove(&surface) {
                         provider
                             .as_provider_mut()
                             .handle_message(CompositorMessage::CloseRequested { surface });
+                        // Deliver the close (and anything queued before it) before dropping.
+                        provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
                         if let Some(comp) = self.compositor.as_mut() {
                             provider.unregister_gpu(comp);
                             comp.forget_window(window);
@@ -659,6 +1037,7 @@ impl StageApp {
                     self.screens.mark_redraw_all();
                 }
                 WmEffect::FocusChanged { previous, current } => {
+                    let ring = self.frame_ring.as_ref();
                     if let Some(prev_win) = previous {
                         if let Some(prev_sid) = self.wm.windows.get(&prev_win).map(|w| w.surface) {
                             if let Some(p) = self.providers.get_mut(&prev_sid) {
@@ -667,6 +1046,8 @@ impl StageApp {
                                         surface: prev_sid,
                                         focused: false,
                                     });
+                                // Flush leave before enter so focus handoff is strictly ordered.
+                                p.flush_outbox(&self.wayland, ring);
                             }
                         }
                     }
@@ -678,6 +1059,7 @@ impl StageApp {
                                         surface: cur_sid,
                                         focused: true,
                                     });
+                                p.flush_outbox(&self.wayland, ring);
                             }
                         }
                     }
@@ -860,6 +1242,22 @@ impl StageApp {
                 UiDrawList::new(placed.rect.width, placed.rect.height)
             };
             built.push((placed.id, placed.rect, dl));
+        }
+
+        // Command palette: topmost overlay, centered on the active output.
+        let active_output = self
+            .wm
+            .seat
+            .active_output
+            .or_else(|| self.screens.output_ids().first().copied());
+        if self.palette.is_open() && active_output == Some(output_id) {
+            let rect = palette_rect(out.logical_size);
+            let dl = build_palette(
+                &self.palette.model(),
+                (rect.width, rect.height),
+                &self.theme,
+            );
+            built.push((self.palette_layer, rect, dl));
         }
         built
     }
@@ -1064,6 +1462,20 @@ impl StageApp {
         compositor.render(gpu, target, &compose_frame);
         gpu.queue.present(frame_tex);
         screen.needs_redraw = false;
+
+        // Pace nested Wayland clients at display refresh: complete their frame callbacks.
+        if self.wayland.is_active() {
+            let now_ms = self.wayland.now_ms();
+            let drawn: Vec<WindowId> = prepared.iter().map(|pw| pw.id).collect();
+            for win_id in drawn {
+                let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+                    continue;
+                };
+                if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
+                    w.frame_done(now_ms);
+                }
+            }
+        }
     }
 
     fn route_surface_events(&mut self, events: Vec<(SurfaceId, SurfaceInput)>) {
@@ -1092,14 +1504,31 @@ impl StageApp {
             .clamp(0.0, 0.1);
         self.last_tick = now;
 
+        reap_spawned_wayland_apps();
         self.drain_control_requests();
-        let providers_dirty = self.poll_providers(dt);
+        let wayland_events = self.drain_wayland_events();
+        let ring_events = self.drain_frame_ring_events();
+        let mut wayland_frame_requested = false;
+        for provider in self.providers.values_mut() {
+            if let HostProvider::Wayland(w) = provider {
+                wayland_frame_requested |= w.take_frame_requested();
+            }
+        }
+        let providers_dirty =
+            self.poll_providers(dt) || wayland_events || ring_events || wayland_frame_requested;
         self.drain_wm_effects();
         let animating = self.step_animations(dt);
+        self.flush_provider_outboxes();
         let offscreen_rendered = self.render_offscreen_providers();
+        let pixels_uploaded = self.upload_provider_pixels();
         let any_provider_animating = self.providers.values().any(HostProvider::is_animating);
 
-        if providers_dirty || animating || offscreen_rendered || any_provider_animating {
+        if providers_dirty
+            || animating
+            || offscreen_rendered
+            || pixels_uploaded
+            || any_provider_animating
+        {
             self.screens.mark_redraw_all();
         }
 
@@ -1177,7 +1606,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
+                self.swallowed_keys.clear();
                 self.alt_orbit_drag = None;
+                self.wayland.release_all_keys();
                 if let Some(leave) = self.pointer_router.clear_hover() {
                     self.route_surface_events(vec![leave]);
                 }
@@ -1196,6 +1627,11 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 if !text.is_empty() {
+                    if self.palette.is_open() {
+                        let outcome = self.palette.handle_text(&text);
+                        self.apply_palette_outcome(event_loop, output_id, outcome);
+                        return;
+                    }
                     if let Some(win_id) = self.wm.seat.keyboard_focus {
                         if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
                             self.route_surface_events(vec![(surface, SurfaceInput::Paste(text))]);
@@ -1209,6 +1645,12 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     if let Some((out_id, logical_size, scale)) =
                         self.screens.resize(gpu, window_id, new_size)
                     {
+                        self.wayland
+                            .send(glyph_wayland::WaylandCommand::SetOutputSize {
+                                width: logical_size.0.round().max(1.0) as u32,
+                                height: logical_size.1.round().max(1.0) as u32,
+                                scale: 1,
+                            });
                         self.wm.dispatch(WmAction::ResizeOutput {
                             output: out_id,
                             logical_size,
@@ -1251,19 +1693,42 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let mods = modifiers_from_winit(self.modifiers);
-                if event.state == ElementState::Pressed {
-                    if let PhysicalKey::Code(code) = event.physical_key {
-                        if let Some(cmd) = match_wm_keybind(code, mods) {
+                let pressed = event.state == ElementState::Pressed;
+                let code = match event.physical_key {
+                    PhysicalKey::Code(c) => Some(c),
+                    PhysicalKey::Unidentified(_) => None,
+                };
+                if !pressed && code.is_some_and(|c| self.swallowed_keys.remove(&c)) {
+                    return;
+                }
+                if pressed {
+                    if let Some(c) = code {
+                        if let Some(cmd) = match_wm_keybind(c, mods, self.opts.wm_mod) {
+                            self.swallowed_keys.insert(c);
+                            // Release any modifiers/keys held in the Wayland seat before a WM chord
+                            // runs so switching focus or opening the palette never latches Ctrl/Alt.
+                            self.wayland.release_all_keys();
                             self.dispatch_host_key_command(event_loop, output_id, cmd);
                             return;
                         }
                     }
                 }
 
+                let input = key_event_to_surface_input(&event, mods);
+                if self.palette.is_open() {
+                    if pressed {
+                        if let Some(c) = code {
+                            self.swallowed_keys.insert(c);
+                        }
+                        let outcome = self.palette.handle_key(&input);
+                        self.apply_palette_outcome(event_loop, output_id, outcome);
+                    }
+                    return;
+                }
+
                 // Forward to focused surface provider.
                 if let Some(win_id) = self.wm.seat.keyboard_focus {
                     if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
-                        let input = key_event_to_surface_input(&event, mods);
                         self.route_surface_events(vec![(surface, input)]);
                         self.screens.mark_redraw(output_id);
                     }
@@ -1280,6 +1745,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 let viewport = screen.logical_size;
                 let camera = screen.camera;
                 self.cursor_pos.insert(window_id, logical_pt);
+
+                if self.palette.is_open() {
+                    return;
+                }
 
                 if let Some((drag_out, prev_pt)) = self.alt_orbit_drag {
                     if drag_out == output_id {
@@ -1333,6 +1802,41 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     .copied()
                     .unwrap_or(Vec2::ZERO);
 
+                if self.palette.is_open() {
+                    if pressed && btn == glyph_port::MouseButton::Left {
+                        let palette_layer = self.palette_layer;
+                        let hit = self.hud_hit_regions.get(&output_id).and_then(|regions| {
+                            regions
+                                .iter()
+                                .find(|r| r.layer_id == palette_layer)
+                                .map(|r| {
+                                    (
+                                        r.rect.contains(logical_pt),
+                                        r.draw_list
+                                            .hit_test(
+                                                logical_pt.x - r.rect.x,
+                                                logical_pt.y - r.rect.y,
+                                            )
+                                            .map(str::to_owned),
+                                    )
+                                })
+                        });
+                        let outcome = match hit {
+                            Some((true, Some(id))) if parse_palette_hit(&id).is_some() => {
+                                self.palette.click_hit(&id)
+                            }
+                            Some((true, _)) | None => PaletteOutcome::Ignored,
+                            // A click outside the rendered card dismisses the palette.
+                            Some((false, _)) => {
+                                self.palette.close();
+                                PaletteOutcome::Closed
+                            }
+                        };
+                        self.apply_palette_outcome(event_loop, output_id, outcome);
+                    }
+                    return;
+                }
+
                 // Alt+left-drag orbits the 3D perspective stage camera.
                 if btn == glyph_port::MouseButton::Left && self.modifiers.alt_key() {
                     if pressed {
@@ -1375,13 +1879,16 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.wm.dispatch(WmAction::FocusWindow(win_id));
                 }
                 if let Some(action) = res.wm_action {
-                    self.wm.dispatch(action);
+                    self.dispatch_wm_action(action);
                 }
                 self.route_surface_events(res.surface_events);
                 self.drain_wm_effects();
                 self.screens.mark_redraw(output_id);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.palette.is_open() {
+                    return;
+                }
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x, y),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 24.0, p.y as f32 / 24.0),

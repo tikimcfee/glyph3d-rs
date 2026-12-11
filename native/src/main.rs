@@ -62,7 +62,7 @@ use glyph_text::atlas;
 const DEFAULT_LOG_FILTER: &str = "glyph3d_native=info,\
 glyph_text=info,glyph_config=info,glyph_gpu=info,\
 glyph_scene_data=info,glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,\
-glyph_wm=info,glyph_port=info,glyph_ui=info,glyph_compose=info,glyph_host=info,\
+glyph_wm=info,glyph_port=info,glyph_ui=info,glyph_compose=info,glyph_host=info,glyph_wayland=info,\
 wall_render=info,wall_agents=info,wall_ui=info,wall_app=info,\
 wgpu=info,naga=warn";
 
@@ -168,12 +168,24 @@ fn main() {
             namespace,
             repo_dir,
             control_socket,
+            surface_socket,
+            wayland_display,
+            launch_apps,
+            wm_mod,
             initial_perspective,
         } => {
+            let wm_mod = glyph_host::StageModKey::parse(&wm_mod).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
             let opts = glyph_host::StageOptions {
                 termd_ns: namespace,
                 repo_dir,
                 control_socket,
+                surface_socket,
+                wayland_display,
+                launch_apps,
+                wm_mod,
                 initial_perspective,
                 ..Default::default()
             };

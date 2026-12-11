@@ -66,11 +66,40 @@ pub enum MouseButton {
     Other(u16),
 }
 
+/// Pixel buffer format for CPU/SHM/remote surface uploads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PixelFormat {
+    /// 8-bit sRGB RGBA (`[R, G, B, A]`).
+    Rgba8,
+    /// 8-bit sRGB BGRA (`[B, G, R, A]`, matches Wayland `WL_SHM_FORMAT_ARGB8888` on LE).
+    Bgra8,
+    /// 8-bit sRGB BGRX (`[B, G, R, X]`, matches Wayland `WL_SHM_FORMAT_XRGB8888`, opaque alpha).
+    Xrgb8,
+}
+
+/// CPU-accessible pixel frame handed across `SurfaceProvider::take_pixel_frame` for GPU upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row (`>= width * 4`).
+    pub stride: u32,
+    pub format: PixelFormat,
+    /// Whether RGB channels are already premultiplied by alpha.
+    pub premultiplied: bool,
+    pub data: Vec<u8>,
+}
+
 /// Generic input event routed from the compositor to a surface provider.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SurfaceInput {
     Key {
+        /// Logical key name (W3C `KeyboardEvent.key`, e.g. `"a"`, `"Enter"`, `"["`).
         key: String,
+        /// Optional physical key code (W3C `KeyboardEvent.code`, e.g. `"KeyA"`, `"BracketLeft"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
         text: Option<String>,
         pressed: bool,
         mods: Modifiers,
@@ -177,6 +206,10 @@ pub trait SurfaceProvider: Send {
     fn external_texture(&self) -> Option<ExternalTextureDesc> {
         None
     }
+    /// Take the latest pending CPU/SHM pixel frame for upload into `StageCompositor`.
+    fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +298,7 @@ mod tests {
         let inputs = vec![
             SurfaceInput::Key {
                 key: "KeyA".to_owned(),
+                code: Some("KeyA".to_owned()),
                 text: Some("a".to_owned()),
                 pressed: true,
                 mods: Modifiers {

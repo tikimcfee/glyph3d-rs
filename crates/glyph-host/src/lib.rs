@@ -6,10 +6,33 @@
 pub mod app;
 pub mod control_server;
 pub mod input;
+pub mod palette;
 pub mod providers;
 pub mod screens;
 
 use std::path::PathBuf;
+
+/// Primary modifier chord for WM keybindings (`--stage-mod`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StageModKey {
+    /// `Super` / `⌘` (default on macOS and bare/non-clashing Linux desktops).
+    #[default]
+    Super,
+    /// `Ctrl+Alt` (avoids KDE/GNOME `Super+E`/`Super+P` host desktop interceptions).
+    CtrlAlt,
+}
+
+impl StageModKey {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "super" | "meta" | "cmd" | "logo" => Ok(Self::Super),
+            "ctrl-alt" | "ctrl+alt" | "ctrlalt" => Ok(Self::CtrlAlt),
+            other => Err(format!(
+                "invalid --stage-mod '{other}' (expected 'super' or 'ctrl-alt')"
+            )),
+        }
+    }
+}
 
 /// Startup configuration for `glyph3d-native --stage`.
 #[derive(Clone, Debug)]
@@ -20,6 +43,14 @@ pub struct StageOptions {
     pub repo_dir: Option<PathBuf>,
     /// Optional path for the Unix-socket `ControlPort` server.
     pub control_socket: Option<PathBuf>,
+    /// Optional path for the Unix-socket out-of-process SHM `SurfacePort` (`FrameRing`) server.
+    pub surface_socket: Option<PathBuf>,
+    /// Optional nested Wayland socket name (`None` = auto on Linux, `Some("none")` = disabled).
+    pub wayland_display: Option<String>,
+    /// Optional app commands to launch into the nested Wayland compositor on boot.
+    pub launch_apps: Vec<String>,
+    /// Primary WM modifier (`super` or `ctrl-alt` to avoid KDE `Super` clashes).
+    pub wm_mod: StageModKey,
     /// Start in perspective 3D mode instead of orthographic WM mode.
     pub initial_perspective: bool,
     /// Initial logical window size.
@@ -32,6 +63,10 @@ impl Default for StageOptions {
             termd_ns: "rs-stage".to_owned(),
             repo_dir: None,
             control_socket: None,
+            surface_socket: None,
+            wayland_display: None,
+            launch_apps: Vec::new(),
+            wm_mod: StageModKey::Super,
             initial_perspective: false,
             window_size: (1600, 1000),
         }

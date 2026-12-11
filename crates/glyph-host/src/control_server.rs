@@ -3,7 +3,7 @@
 //! Routes [`ControlRequest`]s into the host event loop via channel + wake callback,
 //! streams [`WmEvent`]s to `SubscribeEvents` clients, and cleans up its socket path on drop.
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -117,7 +117,15 @@ impl ControlServer {
                 socket_path.display()
             )
         })?;
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(format!(
+                "failed setting 0o600 permissions on control socket {}: {e}",
+                socket_path.display()
+            ));
+        }
         let bound_inode = std::fs::symlink_metadata(&socket_path)
             .ok()
             .map(|m| (m.dev(), m.ino()));
@@ -268,6 +276,68 @@ fn accept_loop(
     }
 }
 
+enum LineRead {
+    Line(String),
+    Eof,
+    Timeout,
+    TooLong,
+    Err,
+}
+
+fn read_line_persistent<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> LineRead {
+    loop {
+        if buf.len() > max_bytes {
+            buf.clear();
+            return LineRead::TooLong;
+        }
+        let avail = match reader.fill_buf() {
+            Ok(&[]) => {
+                if buf.is_empty() {
+                    return LineRead::Eof;
+                }
+                let raw = std::mem::take(buf);
+                return match String::from_utf8(raw) {
+                    Ok(s) => LineRead::Line(s),
+                    Err(_) => LineRead::Err,
+                };
+            }
+            Ok(slice) => slice,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return LineRead::Timeout;
+            }
+            Err(_) => return LineRead::Err,
+        };
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                buf.clear();
+                return LineRead::TooLong;
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            let raw = std::mem::take(buf);
+            return match String::from_utf8(raw) {
+                Ok(s) => LineRead::Line(s),
+                Err(_) => LineRead::Err,
+            };
+        }
+        let n = avail.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            reader.consume(n);
+            buf.clear();
+            return LineRead::TooLong;
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+}
+
 fn handle_client(
     mut stream: UnixStream,
     shutdown: Arc<AtomicBool>,
@@ -279,33 +349,25 @@ fn handle_client(
         return;
     };
     let mut reader = BufReader::new(read_stream);
-    let mut line = String::new();
+    let mut line_buf: Vec<u8> = Vec::new();
 
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        line.clear();
-        let read_res = reader
-            .by_ref()
-            .take((MAX_LINE_BYTES + 1) as u64)
-            .read_line(&mut line);
-        match read_res {
-            Ok(0) => break,
-            Ok(_) => {
-                if line.len() > MAX_LINE_BYTES {
-                    let _ = write_response(
-                        &mut stream,
-                        &ControlResponse::err(0, "control request exceeds maximum line length"),
-                    );
-                    break;
-                }
+        let line = match read_line_persistent(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+            LineRead::Line(s) => s,
+            LineRead::Eof => break,
+            LineRead::Timeout => continue,
+            LineRead::TooLong => {
+                let _ = write_response(
+                    &mut stream,
+                    &ControlResponse::err(0, "control request exceeds maximum line length"),
+                );
+                break;
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                continue;
-            }
-            Err(_) => break,
-        }
+            LineRead::Err => break,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -422,6 +484,10 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         }
         ControlCommand::SpawnTerminal { .. }
         | ControlCommand::SpawnRepoScene { .. }
+        | ControlCommand::ListPorts
+        | ControlCommand::SpawnApp { .. }
+        | ControlCommand::SpawnRemoteTty { .. }
+        | ControlCommand::ConnectRemoteStream { .. }
         | ControlCommand::SubscribeEvents => None,
     }
 }

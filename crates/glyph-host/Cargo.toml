@@ -9,6 +9,7 @@ glyph-wm = { path = "../glyph-wm" }
 glyph-port = { path = "../glyph-port" }
 glyph-ui = { path = "../glyph-ui" }
 glyph-compose = { path = "../glyph-compose" }
+glyph-wayland = { path = "../glyph-wayland" }
 glyph-config = { path = "../glyph-config", default-features = false }
 glyph-gpu = { path = "../glyph-gpu" }
 glyph-layout = { path = "../glyph-layout" }

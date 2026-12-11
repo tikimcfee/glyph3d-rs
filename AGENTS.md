@@ -207,9 +207,13 @@ The full map, with each crate's history and contracts, is
   - `glyph-compose`: multi-output 3D `wgpu` compositor (ortho/perspective camera,
     oriented `ClipBox`, Slug cells, `expect_px` quads, depth-isolated HUD pass;
     `wgpu` behind its `wgpu` feature). No winit, egui, termd or agents.
+  - `glyph-wayland`: pure-Rust nested Linux Wayland compositor server and XKB v1
+    keymap generator (`WaylandHost`, zero `libwayland`/`libxkbcommon`, std only;
+    non-Linux stub). Sits strictly behind `glyph-port` in `glyph-host`.
   - `glyph-host`: thin cross-platform `winit` + `wgpu` display host (`--stage`,
-    `ScreenSet`, live `g3d-termd` terminal and `glyph-engine` 3D Repo providers,
-    Unix-socket `ControlServer`). Under `windowed`; zero egui.
+    `ScreenSet`, live `g3d-termd` terminal, `glyph-engine` 3D Repo, nested
+    Wayland, SHM `FrameRing` and remote providers, Unix-socket `ControlServer`,
+    native `glyph-ui` command palette). Under `windowed`; zero egui.
 - `tools/`: check scripts, generators and the wall scripts (`wall-smoke*.sh`,
   `wall-relax.sh`, `wall-mode.sh`, `wall-perf.sh`, `wall-latency.sh`,
   `vt-diff.sh`, `wall-bundle.sh`, `wall-install.sh`, which is how a person gets

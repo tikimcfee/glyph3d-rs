@@ -1,0 +1,2766 @@
+//! Cross-platform out-of-process `SurfacePort` using a lock-free 3-slot SHM ring
+//! (`FREE / WRITING / READY / HELD`) + Unix-socket control channel.
+//!
+//! Producers allocate a private `0o600` ring file via [`FrameRingWriter`] (or the high-level
+//! [`SurfacePortClient`]) and signal frame availability over a newline-delimited JSON
+//! Unix socket hosted by [`SurfacePortServer`]. The 128-byte header carries immutable
+//! geometry (`0..32`) and an atomic-only `RingControl` block (`32..80`), while pixel slots
+//! are transferred via `pread`/`pwrite` and header loads are protected by a chaining `SIGBUS`
+//! guard so a truncated or hostile ring file can never crash or trigger UB in the compositor.
+
+use std::cell::{Cell, UnsafeCell};
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Once};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use glyph_wm::{SurfaceId, WindowConfigure};
+use memmap2::{MmapMut, MmapOptions};
+use serde::{Deserialize, Serialize};
+
+use crate::control::encode_line;
+use crate::surface::{PixelFormat, PixelFrame, SurfaceInput, SurfaceMeta, PROTOCOL_VERSION};
+
+/// Number of frame slots in a triple-buffered SHM frame ring.
+pub const RING_SLOTS: usize = 3;
+
+/// Maximum pixel dimensions accepted from an external ring producer.
+pub const MAX_RING_DIM: u32 = 4096;
+
+/// Magic bytes at the start of every SHM frame ring header (`"G3FR"`).
+pub const RING_MAGIC: [u8; 4] = *b"G3FR";
+
+/// SHM frame ring binary header version (v2: split immutable header + atomic-only control + per-slot serials).
+pub const RING_VERSION: u32 = 2;
+
+/// Fixed size of the SHM ring header in bytes.
+pub const RING_HEADER_BYTES: usize = 128;
+
+/// Byte offset of the atomic-only [`RingControl`] block inside the header.
+const RING_CONTROL_OFFSET: usize = 32;
+
+/// Maximum single JSON line accepted on the SurfacePort control socket (64 KiB).
+pub const MAX_SURFACE_PORT_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum concurrent external producers accepted by [`SurfacePortServer`].
+pub const MAX_CONCURRENT_PRODUCERS: usize = 32;
+
+const DEFAULT_SURFACE_ID_START: u64 = 1_000_000;
+const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(10);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(50);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_QUEUE_CAP: usize = 256;
+const MAX_QUEUED_CONTROL_EVENTS: usize = 4096;
+const MAX_SLOT_BYTES: u64 = (MAX_RING_DIM as u64) * (MAX_RING_DIM as u64) * 4;
+/// Maximum serial representable in `latest_packed` (`serial << 2 | slot`).
+const MAX_PACKED_SERIAL: u64 = u64::MAX >> 2;
+
+mod sigbus_guard {
+    use super::*;
+
+    static PAGE_SIZE: AtomicUsize = AtomicUsize::new(4096);
+    static INSTALL: Once = Once::new();
+
+    struct SavedAction(UnsafeCell<libc::sigaction>);
+    // SAFETY: written once inside `INSTALL.call_once` before installing our handler, then read-only.
+    unsafe impl Sync for SavedAction {}
+
+    static OLD_ACTION: SavedAction = SavedAction(UnsafeCell::new(
+        // SAFETY: all-zero `libc::sigaction` is a valid placeholder overwritten before read.
+        unsafe { std::mem::zeroed() },
+    ));
+
+    thread_local! {
+        static GUARD_LO: Cell<usize> = const { Cell::new(0) };
+        static GUARD_HI: Cell<usize> = const { Cell::new(0) };
+        static FAULTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn on_sigbus(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+        let addr = if info.is_null() {
+            0
+        } else {
+            // SAFETY: `info` was checked non-null and is a valid `siginfo_t` from `SA_SIGINFO`.
+            unsafe { (*info).si_addr() as usize }
+        };
+        let (lo, hi) = (GUARD_LO.with(|c| c.get()), GUARD_HI.with(|c| c.get()));
+        if lo != 0 && addr >= lo && addr < hi {
+            let ps = PAGE_SIZE.load(Ordering::Relaxed);
+            let page = addr & !(ps - 1);
+            // SAFETY: replaces only the faulting page inside the mapping guarded by this thread
+            // with an anonymous zeroed read-write page so atomic ops complete cleanly and we
+            // report an error immediately after returning.
+            let r = unsafe {
+                libc::mmap(
+                    page as *mut libc::c_void,
+                    ps,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if r as usize == page {
+                FAULTED.with(|c| c.set(true));
+                return;
+            }
+        }
+        // Not inside our guard: chain to previous handler or restore SIG_DFL/SIG_IGN.
+        // SAFETY: `OLD_ACTION` was initialized once in `install()` before this handler ran.
+        let old = unsafe { *OLD_ACTION.0.get() };
+        let handler = old.sa_sigaction;
+        if handler != libc::SIG_DFL && handler != libc::SIG_IGN {
+            if (old.sa_flags & libc::SA_SIGINFO) != 0 {
+                // SAFETY: previous action had `SA_SIGINFO`.
+                let prev: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                    unsafe { std::mem::transmute(handler) };
+                prev(sig, info, ctx);
+                return;
+            }
+            // SAFETY: previous action was a 1-arg signal handler.
+            let prev: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(handler) };
+            prev(sig);
+            return;
+        }
+        // SAFETY: restores the saved SIG_DFL/SIG_IGN disposition.
+        unsafe { libc::sigaction(sig, &old, std::ptr::null_mut()) };
+    }
+
+    pub(super) fn install() {
+        INSTALL.call_once(|| {
+            // SAFETY: `_SC_PAGESIZE` is a valid POSIX sysconf query.
+            let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if ps > 0 {
+                let ps_u = ps as usize;
+                if ps_u.is_power_of_two() && ps_u >= 4096 {
+                    PAGE_SIZE.store(ps_u, Ordering::Relaxed);
+                }
+            }
+            // SAFETY: zero-initialized `sigaction` with valid `sa_sigaction` and flags.
+            let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+            act.sa_sigaction = on_sigbus
+                as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
+                as usize;
+            act.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+            // SAFETY: `act` is a live `sigaction` struct; `OLD_ACTION` is written once here before returning.
+            unsafe {
+                libc::sigemptyset(&mut act.sa_mask);
+                libc::sigaction(libc::SIGBUS, &act, OLD_ACTION.0.get());
+            }
+        });
+    }
+
+    /// Execute `f` while guarding `[base, base + len)` against `SIGBUS`.
+    /// Returns `Err(())` if a `SIGBUS` faulted inside the guarded range.
+    pub(super) fn guard<T>(base: *const u8, len: usize, f: impl FnOnce() -> T) -> Result<T, ()> {
+        use std::sync::atomic::compiler_fence;
+        install();
+        let lo = base as usize;
+        let hi = lo.saturating_add(len);
+        // SAFETY: `GUARD_LO` is a thread-local `Cell`; volatile store keeps it visible to `on_sigbus`.
+        GUARD_LO.with(|c| unsafe { std::ptr::write_volatile(c.as_ptr(), lo) });
+        // SAFETY: `GUARD_HI` is a thread-local `Cell`; volatile store keeps it visible to `on_sigbus`.
+        GUARD_HI.with(|c| unsafe { std::ptr::write_volatile(c.as_ptr(), hi) });
+        // SAFETY: `FAULTED` is a thread-local `Cell`; volatile store resets the flag before guarded access.
+        FAULTED.with(|c| unsafe { std::ptr::write_volatile(c.as_ptr(), false) });
+        compiler_fence(Ordering::SeqCst);
+        let out = f();
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: `GUARD_LO` is a thread-local `Cell`; volatile store clears the guard range.
+        GUARD_LO.with(|c| unsafe { std::ptr::write_volatile(c.as_ptr(), 0) });
+        // SAFETY: `GUARD_HI` is a thread-local `Cell`; volatile store clears the guard range.
+        GUARD_HI.with(|c| unsafe { std::ptr::write_volatile(c.as_ptr(), 0) });
+        // SAFETY: `FAULTED` is a thread-local `Cell`; volatile load observes writes from `on_sigbus`.
+        if FAULTED.with(|c| unsafe { std::ptr::read_volatile(c.as_ptr()) }) {
+            Err(())
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+/// Lock-free state of one slot in the shared-memory ring.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingSlotState {
+    Free = 0,
+    Writing = 1,
+    Ready = 2,
+    Held = 3,
+}
+
+impl RingSlotState {
+    fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Free),
+            1 => Some(Self::Writing),
+            2 => Some(Self::Ready),
+            3 => Some(Self::Held),
+            _ => None,
+        }
+    }
+}
+
+/// Atomic-only shared-memory control block mapped at byte offset [`RING_CONTROL_OFFSET`].
+///
+/// Every field is an atomic integer (`UnsafeCell`-backed), so obtaining `&RingControl` over
+/// `MAP_SHARED` memory never aliases non-atomic bytes modified by another process.
+#[repr(C)]
+struct RingControl {
+    /// Atomically packed `(serial << 2) | (slot & 0x3)`. Zero means no frame published yet.
+    latest_packed: AtomicU64,
+    /// Per-slot monotonic frame serial written before transitioning the slot to `Ready`.
+    slot_serials: [AtomicU64; RING_SLOTS],
+    /// Per-slot lock-free state (`RingSlotState`).
+    slot_states: [AtomicU32; RING_SLOTS],
+    _pad: AtomicU32,
+}
+
+const _: () =
+    assert!(RING_CONTROL_OFFSET + std::mem::size_of::<RingControl>() <= RING_HEADER_BYTES);
+const _: () = assert!(RING_CONTROL_OFFSET.is_multiple_of(std::mem::align_of::<RingControl>()));
+
+fn pack_latest(serial: u64, slot: usize) -> u64 {
+    let clamped = serial.min(MAX_PACKED_SERIAL);
+    (clamped << 2) | ((slot as u64) & 0x3)
+}
+
+fn unpack_latest(packed: u64) -> Option<(u64, usize)> {
+    let serial = packed >> 2;
+    if serial == 0 {
+        return None;
+    }
+    let slot = (packed & 0x3) as usize;
+    (slot < RING_SLOTS).then_some((serial, slot))
+}
+
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` is always safe to call on Unix.
+    unsafe { libc::geteuid() }
+}
+
+/// Private `0o700` directory owned by the current user for ring files and default sockets.
+pub fn private_runtime_dir() -> Result<PathBuf, String> {
+    let uid = current_euid();
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        Some(base) => PathBuf::from(base).join("glyph-stage"),
+        None => PathBuf::from(format!("/tmp/glyph-stage-uid-{uid}")),
+    };
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed creating private runtime dir {}: {e}", dir.display()))?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed setting 0o700 permissions on {}: {e}", dir.display()))?;
+    }
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|e| format!("failed inspecting runtime dir {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing unsafe non-directory/symlink runtime dir {}",
+            dir.display()
+        ));
+    }
+    if meta.uid() != uid {
+        return Err(format!(
+            "refusing runtime dir {} owned by uid {} (expected {uid})",
+            dir.display(),
+            meta.uid()
+        ));
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed tightening permissions on {}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+fn verify_private_regular_file(path: &Path, fd_meta: &std::fs::Metadata) -> Result<(), String> {
+    if !fd_meta.file_type().is_file() {
+        return Err(format!(
+            "ring path {} is not a regular file",
+            path.display()
+        ));
+    }
+    let uid = current_euid();
+    if fd_meta.uid() != uid {
+        return Err(format!(
+            "refusing ring file {} owned by uid {} (expected {uid})",
+            path.display(),
+            fd_meta.uid()
+        ));
+    }
+    if fd_meta.nlink() != 1 {
+        return Err(format!(
+            "refusing ring file {} with unexpected link count {}",
+            path.display(),
+            fd_meta.nlink()
+        ));
+    }
+    if (fd_meta.permissions().mode() & 0o077) != 0 {
+        return Err(format!(
+            "refusing ring file {} with group/other permissions {:o}",
+            path.display(),
+            fd_meta.permissions().mode() & 0o777
+        ));
+    }
+    Ok(())
+}
+
+fn unlink_if_same_inode(path: &Path, expected: (u64, u64)) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if (meta.dev(), meta.ino()) == expected {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn encode_pixel_format(format: PixelFormat) -> u32 {
+    match format {
+        PixelFormat::Rgba8 => 0,
+        PixelFormat::Bgra8 => 1,
+        PixelFormat::Xrgb8 => 2,
+    }
+}
+
+fn decode_pixel_format(raw: u32) -> Result<PixelFormat, String> {
+    match raw {
+        0 => Ok(PixelFormat::Rgba8),
+        1 => Ok(PixelFormat::Bgra8),
+        2 => Ok(PixelFormat::Xrgb8),
+        other => Err(format!("unsupported ring pixel format code {other}")),
+    }
+}
+
+fn validate_dims(width: u32, height: u32) -> Result<(u32, u64, usize), String> {
+    if width == 0 || width > MAX_RING_DIM {
+        return Err(format!(
+            "ring width {width} out of range 1..={MAX_RING_DIM}"
+        ));
+    }
+    if height == 0 || height > MAX_RING_DIM {
+        return Err(format!(
+            "ring height {height} out of range 1..={MAX_RING_DIM}"
+        ));
+    }
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "ring stride overflow".to_owned())?;
+    let slot_bytes = u64::from(stride)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "ring slot_bytes overflow".to_owned())?;
+    let total_bytes = (RING_HEADER_BYTES as u64)
+        .checked_add(
+            slot_bytes
+                .checked_mul(RING_SLOTS as u64)
+                .ok_or_else(|| "ring total bytes overflow".to_owned())?,
+        )
+        .ok_or_else(|| "ring total bytes overflow".to_owned())?;
+    let total_usize =
+        usize::try_from(total_bytes).map_err(|_| "ring total bytes exceeds usize".to_owned())?;
+    Ok((stride, slot_bytes, total_usize))
+}
+
+/// Producer side of a lock-free 3-slot SHM pixel frame ring.
+///
+/// Maps only the 128-byte header page (for atomic `RingControl`) and writes pixel slots
+/// via `pwrite` (`FileExt::write_all_at`), eliminating `MAP_SHARED` pixel aliasing.
+pub struct FrameRingWriter {
+    path: PathBuf,
+    inode: (u64, u64),
+    file: File,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: PixelFormat,
+    slot_bytes: usize,
+    control_mmap: MmapMut,
+    next_slot: usize,
+    serial: u64,
+}
+
+impl FrameRingWriter {
+    /// Atomically create (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0o600`) a fresh 3-slot SHM
+    /// ring file at `path`.
+    pub fn create(
+        path: impl AsRef<Path>,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Result<Self, String> {
+        let path = path.as_ref().to_path_buf();
+        let (stride, slot_bytes_u64, total_bytes) = validate_dims(width, height)?;
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("failed creating ring file {}: {e}", path.display()))?;
+
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("failed stat on ring file {}: {e}", path.display()))?;
+        verify_private_regular_file(&path, &fd_meta)?;
+        let inode = (fd_meta.dev(), fd_meta.ino());
+
+        let init_res = (|| -> Result<MmapMut, String> {
+            file.set_len(total_bytes as u64)
+                .map_err(|e| format!("failed sizing ring file {}: {e}", path.display()))?;
+
+            let mut hdr_bytes = [0u8; RING_HEADER_BYTES];
+            hdr_bytes[0..4].copy_from_slice(&RING_MAGIC);
+            hdr_bytes[4..8].copy_from_slice(&RING_VERSION.to_ne_bytes());
+            hdr_bytes[8..12].copy_from_slice(&width.to_ne_bytes());
+            hdr_bytes[12..16].copy_from_slice(&height.to_ne_bytes());
+            hdr_bytes[16..20].copy_from_slice(&stride.to_ne_bytes());
+            hdr_bytes[20..24].copy_from_slice(&encode_pixel_format(format).to_ne_bytes());
+            hdr_bytes[24..32].copy_from_slice(&slot_bytes_u64.to_ne_bytes());
+            file.write_all(&hdr_bytes)
+                .map_err(|e| format!("failed writing ring header {}: {e}", path.display()))?;
+
+            // SAFETY: `file` is our freshly created `0o600` regular file sized to `total_bytes >= RING_HEADER_BYTES`.
+            // Only the 128-byte header is mapped, and after init only atomic fields inside `RingControl`
+            // (at offset `RING_CONTROL_OFFSET`) are accessed through the mapping.
+            let control_mmap = unsafe {
+                MmapOptions::new()
+                    .len(RING_HEADER_BYTES)
+                    .map_mut(&file)
+                    .map_err(|e| format!("failed mmap of ring control {}: {e}", path.display()))?
+            };
+            let ctrl_addr = control_mmap.as_ptr() as usize + RING_CONTROL_OFFSET;
+            if !ctrl_addr.is_multiple_of(std::mem::align_of::<RingControl>()) {
+                return Err("ring mmap control pointer is not aligned for RingControl".to_owned());
+            }
+            Ok(control_mmap)
+        })();
+
+        let control_mmap = match init_res {
+            Ok(m) => m,
+            Err(e) => {
+                unlink_if_same_inode(&path, inode);
+                return Err(e);
+            }
+        };
+
+        std::sync::atomic::fence(Ordering::Release);
+
+        Ok(Self {
+            path,
+            inode,
+            file,
+            width,
+            height,
+            stride,
+            format,
+            slot_bytes: slot_bytes_u64 as usize,
+            control_mmap,
+            next_slot: 0,
+            serial: 0,
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn inode(&self) -> (u64, u64) {
+        self.inode
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    #[must_use]
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    #[must_use]
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    #[must_use]
+    pub fn latest_serial(&self) -> u64 {
+        unpack_latest(self.control().latest_packed.load(Ordering::Acquire))
+            .map_or(0, |(serial, _)| serial)
+    }
+
+    #[must_use]
+    pub fn slot_state(&self, slot: usize) -> Option<RingSlotState> {
+        if slot >= RING_SLOTS {
+            return None;
+        }
+        RingSlotState::from_u32(self.control().slot_states[slot].load(Ordering::Acquire))
+    }
+
+    fn control(&self) -> &RingControl {
+        // SAFETY: `self.control_mmap` has length `RING_HEADER_BYTES`, `RING_CONTROL_OFFSET +
+        // size_of::<RingControl>() <= RING_HEADER_BYTES`, alignment was verified in `create()`,
+        // and `RingControl` contains exclusively `Atomic*` fields.
+        unsafe {
+            &*self
+                .control_mmap
+                .as_ptr()
+                .add(RING_CONTROL_OFFSET)
+                .cast::<RingControl>()
+        }
+    }
+
+    fn acquire_slot(&mut self) -> Result<usize, String> {
+        let ctrl = self.control();
+        for _ in 0..8 {
+            // Pass 1: claim any Free slot in round-robin order.
+            for i in 0..RING_SLOTS {
+                let idx = (self.next_slot + i) % RING_SLOTS;
+                if ctrl.slot_states[idx]
+                    .compare_exchange(
+                        RingSlotState::Free as u32,
+                        RingSlotState::Writing as u32,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.next_slot = (idx + 1) % RING_SLOTS;
+                    return Ok(idx);
+                }
+            }
+
+            // Pass 2: display-mode overwrite — reclaim a stale Ready slot that is not latest_slot
+            // so a slow consumer still sees an intact latest frame.
+            let latest = unpack_latest(ctrl.latest_packed.load(Ordering::Acquire))
+                .map_or(usize::MAX, |(_, slot)| slot);
+            for i in 0..RING_SLOTS {
+                let idx = (self.next_slot + i) % RING_SLOTS;
+                if idx == latest {
+                    continue;
+                }
+                if ctrl.slot_states[idx]
+                    .compare_exchange(
+                        RingSlotState::Ready as u32,
+                        RingSlotState::Writing as u32,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.next_slot = (idx + 1) % RING_SLOTS;
+                    return Ok(idx);
+                }
+            }
+
+            // Pass 3: if latest_slot is the only non-Held Ready slot, reclaim it.
+            if latest < RING_SLOTS
+                && ctrl.slot_states[latest]
+                    .compare_exchange(
+                        RingSlotState::Ready as u32,
+                        RingSlotState::Writing as u32,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                self.next_slot = (latest + 1) % RING_SLOTS;
+                return Ok(latest);
+            }
+
+            std::hint::spin_loop();
+        }
+        Err("all frame ring slots are currently held".to_owned())
+    }
+
+    /// Write one frame into an available slot and publish it lock-free.
+    ///
+    /// Returns `(slot_index, serial)`.
+    pub fn write_frame(&mut self, pixels: &[u8]) -> Result<(usize, u64), String> {
+        if pixels.len() != self.slot_bytes {
+            return Err(format!(
+                "pixel buffer size {} does not match ring slot size {}",
+                pixels.len(),
+                self.slot_bytes
+            ));
+        }
+
+        let slot = self.acquire_slot()?;
+        let offset = (RING_HEADER_BYTES + slot * self.slot_bytes) as u64;
+        if let Err(e) = self.file.write_all_at(pixels, offset) {
+            self.control().slot_states[slot].store(RingSlotState::Free as u32, Ordering::Release);
+            return Err(format!("failed writing ring slot {slot}: {e}"));
+        }
+
+        self.serial = self.serial.saturating_add(1).min(MAX_PACKED_SERIAL);
+        let serial = self.serial;
+        let ctrl = self.control();
+        ctrl.slot_serials[slot].store(serial, Ordering::Release);
+        ctrl.slot_states[slot].store(RingSlotState::Ready as u32, Ordering::Release);
+        ctrl.latest_packed
+            .store(pack_latest(serial, slot), Ordering::Release);
+        Ok((slot, serial))
+    }
+}
+
+/// Consumer side of a lock-free 3-slot SHM pixel frame ring.
+///
+/// Maps only the 128-byte header page (guarded against `SIGBUS`) for atomic `RingControl`,
+/// and reads pixel payloads via `pread` (`FileExt::read_exact_at`).
+pub struct FrameRingReader {
+    file: File,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: PixelFormat,
+    slot_bytes: usize,
+    control_mmap: MmapMut,
+    poisoned: AtomicBool,
+}
+
+impl FrameRingReader {
+    /// Open and validate an existing private regular SHM ring file at `path`.
+    ///
+    /// Uses `O_NOFOLLOW | O_NONBLOCK`, checks owner UID, link count `== 1`, mode `0o600`,
+    /// bad magic/version, oversized dimensions, invalid strides, and truncated files before mapping.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let file: File = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("failed opening ring file {}: {e}", path.display()))?;
+
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("failed fstat on ring file {}: {e}", path.display()))?;
+        verify_private_regular_file(path, &fd_meta)?;
+
+        let file_len = fd_meta.len();
+        if file_len < RING_HEADER_BYTES as u64 {
+            return Err(format!(
+                "ring file {} too small ({file_len} bytes, need at least {RING_HEADER_BYTES})",
+                path.display()
+            ));
+        }
+
+        let mut raw_hdr = [0u8; 32];
+        file.read_exact_at(&mut raw_hdr, 0)
+            .map_err(|e| format!("failed reading ring header {}: {e}", path.display()))?;
+
+        if raw_hdr[0..4] != RING_MAGIC {
+            return Err(format!(
+                "invalid ring magic in {} (expected {:?})",
+                path.display(),
+                RING_MAGIC
+            ));
+        }
+        let version = u32::from_ne_bytes(raw_hdr[4..8].try_into().unwrap_or([0; 4]));
+        if version != RING_VERSION {
+            return Err(format!(
+                "unsupported ring version {version} (expected {RING_VERSION})"
+            ));
+        }
+        let width = u32::from_ne_bytes(raw_hdr[8..12].try_into().unwrap_or([0; 4]));
+        let height = u32::from_ne_bytes(raw_hdr[12..16].try_into().unwrap_or([0; 4]));
+        let stride = u32::from_ne_bytes(raw_hdr[16..20].try_into().unwrap_or([0; 4]));
+        let format_raw = u32::from_ne_bytes(raw_hdr[20..24].try_into().unwrap_or([0; 4]));
+        let slot_bytes = u64::from_ne_bytes(raw_hdr[24..32].try_into().unwrap_or([0; 8]));
+
+        if width == 0 || width > MAX_RING_DIM || height == 0 || height > MAX_RING_DIM {
+            return Err(format!(
+                "ring dimensions {width}x{height} out of range 1..={MAX_RING_DIM}"
+            ));
+        }
+        let format = decode_pixel_format(format_raw)?;
+        let min_stride = width
+            .checked_mul(4)
+            .ok_or_else(|| "ring width*4 overflow".to_owned())?;
+        let max_stride = MAX_RING_DIM * 4;
+        if stride < min_stride || stride > max_stride {
+            return Err(format!(
+                "ring stride {stride} out of range {min_stride}..={max_stride}"
+            ));
+        }
+        let expected_slot_bytes = u64::from(stride)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| "ring slot_bytes overflow".to_owned())?;
+        if slot_bytes != expected_slot_bytes || slot_bytes > MAX_SLOT_BYTES {
+            return Err(format!(
+                "ring slot_bytes {slot_bytes} invalid (expected {expected_slot_bytes})"
+            ));
+        }
+        let expected_total = (RING_HEADER_BYTES as u64)
+            .checked_add(
+                slot_bytes
+                    .checked_mul(RING_SLOTS as u64)
+                    .ok_or_else(|| "ring total bytes overflow".to_owned())?,
+            )
+            .ok_or_else(|| "ring total bytes overflow".to_owned())?;
+        if file_len < expected_total {
+            return Err(format!(
+                "ring file {} truncated ({file_len} < {expected_total})",
+                path.display()
+            ));
+        }
+
+        sigbus_guard::install();
+        // SAFETY: `file` was verified via `fstat` to be a private regular file of length
+        // `>= expected_total >= RING_HEADER_BYTES`. Only the 128-byte header is mapped, and
+        // every access through it runs inside `with_control` (SIGBUS-guarded, atomic-only).
+        let control_mmap = unsafe {
+            MmapOptions::new()
+                .len(RING_HEADER_BYTES)
+                .map_mut(&file)
+                .map_err(|e| format!("failed mmap of ring control {}: {e}", path.display()))?
+        };
+        let ctrl_addr = control_mmap.as_ptr() as usize + RING_CONTROL_OFFSET;
+        if !ctrl_addr.is_multiple_of(std::mem::align_of::<RingControl>()) {
+            return Err("ring mmap control pointer is not aligned for RingControl".to_owned());
+        }
+
+        Ok(Self {
+            file,
+            width,
+            height,
+            stride,
+            format,
+            slot_bytes: slot_bytes as usize,
+            control_mmap,
+            poisoned: AtomicBool::new(false),
+        })
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    #[must_use]
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    #[must_use]
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    fn with_control<T>(&self, f: impl FnOnce(&RingControl) -> T) -> Result<T, String> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err("ring control header was truncated (SIGBUS)".to_owned());
+        }
+        let res = sigbus_guard::guard(self.control_mmap.as_ptr(), self.control_mmap.len(), || {
+            // SAFETY: `control_mmap` is `RING_HEADER_BYTES` long, aligned for `RingControl` at
+            // `RING_CONTROL_OFFSET`, contains only `Atomic*` fields, and runs inside `sigbus_guard`.
+            let ctrl = unsafe {
+                &*self
+                    .control_mmap
+                    .as_ptr()
+                    .add(RING_CONTROL_OFFSET)
+                    .cast::<RingControl>()
+            };
+            f(ctrl)
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(()) => {
+                self.poisoned.store(true, Ordering::Release);
+                Err("ring control header was truncated (SIGBUS)".to_owned())
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn latest_serial(&self) -> u64 {
+        self.with_control(|ctrl| {
+            unpack_latest(ctrl.latest_packed.load(Ordering::Acquire))
+                .map_or(0, |(serial, _)| serial)
+        })
+        .unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn latest_slot(&self) -> Option<usize> {
+        self.with_control(|ctrl| {
+            unpack_latest(ctrl.latest_packed.load(Ordering::Acquire)).map(|(_, slot)| slot)
+        })
+        .ok()
+        .flatten()
+    }
+
+    #[must_use]
+    pub fn slot_state(&self, slot: usize) -> Option<RingSlotState> {
+        if slot >= RING_SLOTS {
+            return None;
+        }
+        self.with_control(|ctrl| {
+            RingSlotState::from_u32(ctrl.slot_states[slot].load(Ordering::Acquire))
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn read_slot_bytes(&self, slot: usize) -> Result<Vec<u8>, String> {
+        let offset = (RING_HEADER_BYTES + slot * self.slot_bytes) as u64;
+        let mut data = vec![0u8; self.slot_bytes];
+        self.file
+            .read_exact_at(&mut data, offset)
+            .map_err(|e| format!("failed reading ring slot {slot} (possible truncation): {e}"))?;
+        Ok(data)
+    }
+
+    /// Acquire the latest ready slot (`Ready -> Held`), copy out the [`PixelFrame`] via `pread`,
+    /// read its exact per-slot serial, and release the slot (`Held -> Free`).
+    ///
+    /// Returns `Ok(None)` when no unread ready frame is available.
+    pub fn read_latest(&self) -> Result<Option<(PixelFrame, u64)>, String> {
+        self.read_latest_with_premultiplied(false)
+    }
+
+    /// Same as [`Self::read_latest`], tagging the returned [`PixelFrame`] with `premultiplied`.
+    pub fn read_latest_with_premultiplied(
+        &self,
+        premultiplied: bool,
+    ) -> Result<Option<(PixelFrame, u64)>, String> {
+        for _ in 0..8 {
+            let step = self.with_control(|ctrl| {
+                let packed = ctrl.latest_packed.load(Ordering::Acquire);
+                let Some((hint_serial, slot)) = unpack_latest(packed) else {
+                    return Ok(None);
+                };
+                match ctrl.slot_states[slot].compare_exchange(
+                    RingSlotState::Ready as u32,
+                    RingSlotState::Held as u32,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let actual_serial = ctrl.slot_serials[slot].load(Ordering::Acquire);
+                        Ok(Some((slot, actual_serial.max(hint_serial))))
+                    }
+                    Err(cur) if cur == RingSlotState::Free as u32 => {
+                        if ctrl.latest_packed.load(Ordering::Acquire) == packed {
+                            Ok(None)
+                        } else {
+                            Err(())
+                        }
+                    }
+                    Err(_) => Err(()),
+                }
+            })?;
+            let acquired = match step {
+                Ok(v) => v,
+                Err(()) => {
+                    std::hint::spin_loop();
+                    continue;
+                }
+            };
+            let Some((slot, actual_serial)) = acquired else {
+                return Ok(None);
+            };
+            let data_res = self.read_slot_bytes(slot);
+            let _ = self.with_control(|ctrl| {
+                ctrl.slot_states[slot].store(RingSlotState::Free as u32, Ordering::Release);
+            });
+            let data = data_res?;
+            return Ok(Some((
+                PixelFrame {
+                    width: self.width,
+                    height: self.height,
+                    stride: self.stride,
+                    format: self.format,
+                    premultiplied,
+                    data,
+                },
+                actual_serial,
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Acquire one specific `slot` if it is currently `Ready`, copy out its [`PixelFrame`] and
+    /// exact per-slot serial, and release it back to `Free`.
+    pub fn read_slot_with_serial(
+        &self,
+        slot: usize,
+        premultiplied: bool,
+    ) -> Result<Option<(PixelFrame, u64)>, String> {
+        if slot >= RING_SLOTS {
+            return Err(format!(
+                "ring slot {slot} out of bounds (max {})",
+                RING_SLOTS - 1
+            ));
+        }
+        let acquired = self.with_control(|ctrl| {
+            if ctrl.slot_states[slot]
+                .compare_exchange(
+                    RingSlotState::Ready as u32,
+                    RingSlotState::Held as u32,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                return None;
+            }
+            Some(ctrl.slot_serials[slot].load(Ordering::Acquire))
+        })?;
+        let Some(actual_serial) = acquired else {
+            return Ok(None);
+        };
+        let data_res = self.read_slot_bytes(slot);
+        let _ = self.with_control(|ctrl| {
+            ctrl.slot_states[slot].store(RingSlotState::Free as u32, Ordering::Release);
+        });
+        let data = data_res?;
+        Ok(Some((
+            PixelFrame {
+                width: self.width,
+                height: self.height,
+                stride: self.stride,
+                format: self.format,
+                premultiplied,
+                data,
+            },
+            actual_serial,
+        )))
+    }
+
+    /// Acquire one specific `slot` if it is currently `Ready`, copy out its [`PixelFrame`],
+    /// and release it back to `Free`.
+    pub fn read_slot(
+        &self,
+        slot: usize,
+        premultiplied: bool,
+    ) -> Result<Option<PixelFrame>, String> {
+        Ok(self
+            .read_slot_with_serial(slot, premultiplied)?
+            .map(|(frame, _)| frame))
+    }
+}
+
+/// Wire message sent by an external producer over the SurfacePort Unix socket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SurfacePortRequest {
+    Hello {
+        protocol_version: u32,
+        meta: SurfaceMeta,
+        ring_path: String,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+    },
+    ResizeRing {
+        ring_path: String,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+    },
+    FrameReady {
+        slot: usize,
+        serial: u64,
+        ack_configure: Option<u64>,
+    },
+    UpdateMeta {
+        title: Option<String>,
+        urgent: Option<bool>,
+    },
+    Bye,
+}
+
+/// Wire message sent by the compositor back to an external producer over the SurfacePort socket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SurfacePortResponse {
+    Welcome {
+        surface: SurfaceId,
+        protocol_version: u32,
+    },
+    Configure {
+        configure: WindowConfigure,
+    },
+    Focus {
+        focused: bool,
+    },
+    Input {
+        event: SurfaceInput,
+    },
+    CloseRequested,
+    Error {
+        message: String,
+    },
+}
+
+/// Events drained by `glyph-host` from [`SurfacePortServer`].
+#[derive(Clone, Debug)]
+pub enum ExternalSurfaceEvent {
+    Connected {
+        surface: SurfaceId,
+        meta: SurfaceMeta,
+    },
+    Frame {
+        surface: SurfaceId,
+        frame: PixelFrame,
+        serial: u64,
+        ack_configure: Option<u64>,
+    },
+    MetaUpdated {
+        surface: SurfaceId,
+        title: Option<String>,
+        urgent: Option<bool>,
+    },
+    Disconnected {
+        surface: SurfaceId,
+    },
+}
+
+enum QueuedExternal {
+    Event(ExternalSurfaceEvent),
+    FrameSlot(SurfaceId),
+}
+
+struct PendingExternalFrame {
+    frame: PixelFrame,
+    serial: u64,
+    ack_configure: Option<u64>,
+}
+
+/// Ordered event queue with latest-frame-wins coalescing per producer surface.
+#[derive(Default)]
+struct SurfaceEventQueue {
+    items: VecDeque<QueuedExternal>,
+    frames: HashMap<SurfaceId, PendingExternalFrame>,
+}
+
+impl SurfaceEventQueue {
+    fn push(&mut self, ev: ExternalSurfaceEvent) {
+        if let ExternalSurfaceEvent::Frame {
+            surface,
+            frame,
+            serial,
+            ack_configure,
+        } = ev
+        {
+            let prev = self.frames.insert(
+                surface,
+                PendingExternalFrame {
+                    frame,
+                    serial,
+                    ack_configure,
+                },
+            );
+            if let Some(old) = prev {
+                // Preserve an explicit configure ack if the newer frame did not carry one.
+                if let Some(cur) = self.frames.get_mut(&surface) {
+                    if cur.ack_configure.is_none() {
+                        cur.ack_configure = old.ack_configure;
+                    }
+                }
+                // Move FrameSlot to the back so intervening MetaUpdated stays ahead of the newer frame.
+                self.items
+                    .retain(|item| !matches!(item, QueuedExternal::FrameSlot(s) if *s == surface));
+            }
+            self.items.push_back(QueuedExternal::FrameSlot(surface));
+            return;
+        }
+        if let ExternalSurfaceEvent::Disconnected { surface } = &ev {
+            self.frames.remove(surface);
+        }
+        if self.items.len() >= MAX_QUEUED_CONTROL_EVENTS {
+            if let Some(pos) = self.items.iter().position(|item| {
+                matches!(
+                    item,
+                    QueuedExternal::Event(ExternalSurfaceEvent::MetaUpdated { .. })
+                )
+            }) {
+                self.items.remove(pos);
+            }
+        }
+        self.items.push_back(QueuedExternal::Event(ev));
+    }
+
+    fn pop_front(&mut self) -> Option<ExternalSurfaceEvent> {
+        while let Some(item) = self.items.pop_front() {
+            match item {
+                QueuedExternal::Event(ev) => return Some(ev),
+                QueuedExternal::FrameSlot(surface) => {
+                    if let Some(pf) = self.frames.remove(&surface) {
+                        return Some(ExternalSurfaceEvent::Frame {
+                            surface,
+                            frame: pf.frame,
+                            serial: pf.serial,
+                            ack_configure: pf.ack_configure,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn drain(&mut self) -> Vec<ExternalSurfaceEvent> {
+        let mut out = Vec::with_capacity(self.items.len());
+        while let Some(ev) = self.pop_front() {
+            out.push(ev);
+        }
+        out
+    }
+}
+
+/// Priority-aware bounded outbox to one producer (never lets `Input` floods drop `Configure`/`CloseRequested`).
+struct ClientOutbox {
+    queue: Mutex<(VecDeque<SurfacePortResponse>, bool)>,
+    cv: Condvar,
+    stream: UnixStream,
+}
+
+impl ClientOutbox {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            queue: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+            stream,
+        }
+    }
+
+    fn push(&self, msg: SurfacePortResponse) {
+        let is_input = matches!(msg, SurfacePortResponse::Input { .. });
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.1 {
+            return;
+        }
+        if guard.0.len() >= RESPONSE_QUEUE_CAP {
+            if is_input {
+                // Drop incoming input when the producer is backed up.
+                return;
+            }
+            // Control message (Configure/CloseRequested/Welcome): evict oldest Input if any.
+            if let Some(pos) = guard
+                .0
+                .iter()
+                .position(|m| matches!(m, SurfacePortResponse::Input { .. }))
+            {
+                guard.0.remove(pos);
+            } else if guard.0.len() >= RESPONSE_QUEUE_CAP * 2 {
+                return;
+            }
+        }
+        guard.0.push_back(msg);
+        self.cv.notify_one();
+    }
+
+    fn pop_blocking(&self) -> Option<SurfacePortResponse> {
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(msg) = guard.0.pop_front() {
+                return Some(msg);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Signal the writer thread to finish draining queued messages and then exit cleanly.
+    fn finish(&self) {
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+
+    /// Immediately shut down the socket and wake the writer thread (used by Drop / disconnect).
+    fn close(&self) {
+        self.finish();
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// Persistent line reader that preserves partial bytes across `WouldBlock`/`TimedOut` retries.
+enum LineRead {
+    Line(String),
+    Eof,
+    Timeout,
+    TooLong,
+    Err(std::io::Error),
+}
+
+fn read_line_persistent<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> LineRead {
+    loop {
+        if buf.len() > max_bytes {
+            buf.clear();
+            return LineRead::TooLong;
+        }
+        let avail = match reader.fill_buf() {
+            Ok(&[]) => {
+                if buf.is_empty() {
+                    return LineRead::Eof;
+                }
+                let raw = std::mem::take(buf);
+                return match String::from_utf8(raw) {
+                    Ok(s) => LineRead::Line(s),
+                    Err(e) => LineRead::Err(std::io::Error::new(ErrorKind::InvalidData, e)),
+                };
+            }
+            Ok(slice) => slice,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return LineRead::Timeout;
+            }
+            Err(e) => return LineRead::Err(e),
+        };
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                buf.clear();
+                return LineRead::TooLong;
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            let raw = std::mem::take(buf);
+            return match String::from_utf8(raw) {
+                Ok(s) => LineRead::Line(s),
+                Err(e) => LineRead::Err(std::io::Error::new(ErrorKind::InvalidData, e)),
+            };
+        }
+        let n = avail.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            reader.consume(n);
+            buf.clear();
+            return LineRead::TooLong;
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+}
+
+/// Unix-socket + SHM ring listener hosted by `glyph-host` (`--stage-surface-socket`).
+pub struct SurfacePortServer {
+    socket_path: PathBuf,
+    bound_inode: Option<(u64, u64)>,
+    shutdown: Arc<AtomicBool>,
+    events: Arc<(Mutex<SurfaceEventQueue>, Condvar)>,
+    clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>>,
+    client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl SurfacePortServer {
+    /// Bind the SurfacePort Unix socket at `socket_path` with `0o600` permissions.
+    ///
+    /// Allocates unique [`SurfaceId`]s starting from `1_000_000`.
+    pub fn bind(
+        socket_path: impl AsRef<Path>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String> {
+        Self::bind_with_id_start(socket_path, DEFAULT_SURFACE_ID_START, wake)
+    }
+
+    /// Bind the SurfacePort Unix socket at `socket_path`, allocating [`SurfaceId`]s starting
+    /// at `first_surface_id`.
+    pub fn bind_with_id_start(
+        socket_path: impl AsRef<Path>,
+        first_surface_id: u64,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        if let Some(parent) = socket_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed creating SurfacePort parent dir {}: {e}",
+                        parent.display()
+                    )
+                })?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |e| {
+                        format!(
+                            "failed securing SurfacePort parent dir {}: {e}",
+                            parent.display()
+                        )
+                    },
+                )?;
+            }
+        }
+
+        match std::fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to bind SurfacePort over symlink {}",
+                        socket_path.display()
+                    ));
+                }
+                if !meta.file_type().is_socket() {
+                    return Err(format!(
+                        "refusing to replace non-socket path at {}",
+                        socket_path.display()
+                    ));
+                }
+                match UnixStream::connect(&socket_path) {
+                    Ok(_) => {
+                        return Err(format!(
+                            "SurfacePort socket already has an active listener at {}",
+                            socket_path.display()
+                        ));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                        ) =>
+                    {
+                        std::fs::remove_file(&socket_path).map_err(|rm| {
+                            format!(
+                                "failed removing stale SurfacePort socket {}: {rm}",
+                                socket_path.display()
+                            )
+                        })?;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "refusing to unlink SurfacePort socket {} (probe error: {e})",
+                            socket_path.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed inspecting SurfacePort socket path {}: {e}",
+                    socket_path.display()
+                ));
+            }
+        }
+
+        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+            format!(
+                "failed binding SurfacePort socket {}: {e}",
+                socket_path.display()
+            )
+        })?;
+        if let Err(e) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            return Err(format!(
+                "failed setting 0o600 permissions on SurfacePort socket {}: {e}",
+                socket_path.display()
+            ));
+        }
+        let bound_inode = std::fs::symlink_metadata(&socket_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed setting SurfacePort listener nonblocking: {e}"))?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let next_surface_id = Arc::new(AtomicU64::new(first_surface_id));
+        let events = Arc::new((Mutex::new(SurfaceEventQueue::default()), Condvar::new()));
+        let clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let client_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let shutdown_bg = Arc::clone(&shutdown);
+        let events_bg = Arc::clone(&events);
+        let clients_bg = Arc::clone(&clients);
+        let threads_bg = Arc::clone(&client_threads);
+        let accept_thread = thread::Builder::new()
+            .name("glyph-port-surface-accept".to_owned())
+            .spawn(move || {
+                accept_loop(
+                    listener,
+                    shutdown_bg,
+                    active_clients,
+                    next_surface_id,
+                    events_bg,
+                    clients_bg,
+                    threads_bg,
+                    wake,
+                );
+            })
+            .map_err(|e| format!("failed spawning SurfacePort accept thread: {e}"))?;
+
+        Ok(Self {
+            socket_path,
+            bound_inode,
+            shutdown,
+            events,
+            clients,
+            client_threads,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Non-blockingly drain all pending external surface events (coalesced latest frame per surface).
+    pub fn drain_events(&self) -> Vec<ExternalSurfaceEvent> {
+        let mut q = self
+            .events
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.drain()
+    }
+
+    /// Wait up to `timeout` for the next [`ExternalSurfaceEvent`] (useful in dedicated loops and tests).
+    pub fn recv_event_timeout(&self, timeout: Duration) -> Option<ExternalSurfaceEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut q = self
+            .events
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(ev) = q.pop_front() {
+                return Some(ev);
+            }
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            let (guard, wait_res) = self
+                .events
+                .1
+                .wait_timeout(q, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q = guard;
+            if wait_res.timed_out() {
+                return q.pop_front();
+            }
+        }
+    }
+
+    /// Send a compositor message back to one connected external producer.
+    ///
+    /// Uses a priority-aware bounded queue so `Input` floods never evict `Configure` or `CloseRequested`.
+    pub fn send(&self, surface: SurfaceId, msg: SurfacePortResponse) {
+        let outbox = self
+            .clients
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&surface).cloned());
+        if let Some(outbox) = outbox {
+            outbox.push(msg);
+        }
+    }
+
+    /// Forcefully close one producer connection (e.g. after `CloseRequested` or failed window registration).
+    pub fn disconnect(&self, surface: SurfaceId) {
+        let outbox = self
+            .clients
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&surface));
+        if let Some(outbox) = outbox {
+            outbox.close();
+        }
+    }
+}
+
+impl Drop for SurfacePortServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Ok(mut clients) = self.clients.lock() {
+            for (_, outbox) in clients.drain() {
+                outbox.close();
+            }
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let handles: Vec<JoinHandle<()>> = self
+            .client_threads
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Some(expected) = self.bound_inode {
+            unlink_if_same_inode(&self.socket_path, expected);
+        }
+    }
+}
+
+fn push_surface_event(
+    events: &(Mutex<SurfaceEventQueue>, Condvar),
+    ev: ExternalSurfaceEvent,
+    wake: &(dyn Fn() + Send + Sync),
+) {
+    {
+        let mut q = events
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.push(ev);
+    }
+    wake();
+    events.1.notify_one();
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal accept loop passing shared server state handles"
+)]
+fn accept_loop(
+    listener: UnixListener,
+    shutdown: Arc<AtomicBool>,
+    active_clients: Arc<AtomicUsize>,
+    next_surface_id: Arc<AtomicU64>,
+    events: Arc<(Mutex<SurfaceEventQueue>, Condvar)>,
+    clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>>,
+    client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                // Reap finished client thread handles before spawning new ones.
+                if let Ok(mut handles) = client_threads.lock() {
+                    let mut i = 0;
+                    while i < handles.len() {
+                        if handles[i].is_finished() {
+                            let h = handles.swap_remove(i);
+                            let _ = h.join();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_PRODUCERS {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                    let mut s = stream;
+                    let _ = write_json_line(
+                        &mut s,
+                        &SurfacePortResponse::Error {
+                            message: "too many concurrent SurfacePort producers".to_owned(),
+                        },
+                    );
+                    continue;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+                let shutdown_c = Arc::clone(&shutdown);
+                let counter_c = Arc::clone(&active_clients);
+                let id_alloc_c = Arc::clone(&next_surface_id);
+                let events_c = Arc::clone(&events);
+                let clients_c = Arc::clone(&clients);
+                let wake_c = Arc::clone(&wake);
+                match thread::Builder::new()
+                    .name("glyph-port-surface-client".to_owned())
+                    .spawn(move || {
+                        handle_producer(
+                            stream, shutdown_c, id_alloc_c, events_c, clients_c, wake_c,
+                        );
+                        counter_c.fetch_sub(1, Ordering::AcqRel);
+                    }) {
+                    Ok(handle) => {
+                        if let Ok(mut handles) = client_threads.lock() {
+                            handles.push(handle);
+                        }
+                    }
+                    Err(_) => {
+                        active_clients.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL_SLEEP);
+            }
+            Err(_) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(ACCEPT_POLL_SLEEP);
+            }
+        }
+    }
+}
+
+fn open_validated_ring(
+    ring_path: &str,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Result<FrameRingReader, String> {
+    let reader = FrameRingReader::open(ring_path)?;
+    if reader.width() != width || reader.height() != height || reader.format() != format {
+        return Err(format!(
+            "ring header mismatch: file is {}x{} {:?}, request declared {}x{} {:?}",
+            reader.width(),
+            reader.height(),
+            reader.format(),
+            width,
+            height,
+            format
+        ));
+    }
+    Ok(reader)
+}
+
+fn handle_producer(
+    stream: UnixStream,
+    shutdown: Arc<AtomicBool>,
+    next_surface_id: Arc<AtomicU64>,
+    events: Arc<(Mutex<SurfaceEventQueue>, Condvar)>,
+    clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let Ok(mut write_stream) = stream.try_clone() else {
+        return;
+    };
+    let Ok(ctl_stream) = stream.try_clone() else {
+        return;
+    };
+    let outbox = Arc::new(ClientOutbox::new(ctl_stream));
+    let outbox_w = Arc::clone(&outbox);
+    let writer_handle = thread::Builder::new()
+        .name("glyph-port-surface-writer".to_owned())
+        .spawn(move || {
+            while let Some(msg) = outbox_w.pop_blocking() {
+                if write_json_line(&mut write_stream, &msg).is_err() {
+                    let _ = write_stream.shutdown(Shutdown::Both);
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    let mut reader = BufReader::new(stream);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut surface_id: Option<SurfaceId> = None;
+    let mut ring_reader: Option<FrameRingReader> = None;
+    let mut premultiplied = false;
+    let mut last_delivered_serial: u64 = 0;
+    let mut carried_ack: Option<u64> = None;
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if surface_id.is_none() && Instant::now() >= handshake_deadline {
+            outbox.push(SurfacePortResponse::Error {
+                message: "SurfacePort Hello handshake timed out".to_owned(),
+            });
+            break;
+        }
+        let line =
+            match read_line_persistent(&mut reader, &mut line_buf, MAX_SURFACE_PORT_LINE_BYTES) {
+                LineRead::Line(s) => s,
+                LineRead::Eof => break,
+                LineRead::Timeout => continue,
+                LineRead::TooLong => {
+                    outbox.push(SurfacePortResponse::Error {
+                        message: "SurfacePort request exceeds maximum line length".to_owned(),
+                    });
+                    break;
+                }
+                LineRead::Err(_) => break,
+            };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: SurfacePortRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(err) => {
+                outbox.push(SurfacePortResponse::Error {
+                    message: format!("invalid SurfacePort request: {err}"),
+                });
+                continue;
+            }
+        };
+
+        match req {
+            SurfacePortRequest::Hello {
+                protocol_version,
+                meta,
+                ring_path,
+                width,
+                height,
+                format,
+                premultiplied: premul,
+            } => {
+                if surface_id.is_some() {
+                    outbox.push(SurfacePortResponse::Error {
+                        message: "producer already completed Hello handshake".to_owned(),
+                    });
+                    continue;
+                }
+                if protocol_version != PROTOCOL_VERSION {
+                    outbox.push(SurfacePortResponse::Error {
+                        message: format!(
+                            "unsupported SurfacePort protocol_version {protocol_version} (expected {PROTOCOL_VERSION})"
+                        ),
+                    });
+                    break;
+                }
+                match open_validated_ring(&ring_path, width, height, format) {
+                    Ok(opened) => {
+                        let id = SurfaceId(next_surface_id.fetch_add(1, Ordering::Relaxed));
+                        if let Ok(mut map) = clients.lock() {
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            map.insert(id, Arc::clone(&outbox));
+                        }
+                        surface_id = Some(id);
+                        ring_reader = Some(opened);
+                        premultiplied = premul;
+                        last_delivered_serial = 0;
+                        outbox.push(SurfacePortResponse::Welcome {
+                            surface: id,
+                            protocol_version: PROTOCOL_VERSION,
+                        });
+                        push_surface_event(
+                            &events,
+                            ExternalSurfaceEvent::Connected { surface: id, meta },
+                            &*wake,
+                        );
+                    }
+                    Err(err) => {
+                        outbox.push(SurfacePortResponse::Error { message: err });
+                        break;
+                    }
+                }
+            }
+            SurfacePortRequest::ResizeRing {
+                ring_path,
+                width,
+                height,
+                format,
+                premultiplied: premul,
+            } => {
+                if surface_id.is_none() {
+                    outbox.push(SurfacePortResponse::Error {
+                        message: "ResizeRing received before Hello".to_owned(),
+                    });
+                    continue;
+                }
+                match open_validated_ring(&ring_path, width, height, format) {
+                    Ok(opened) => {
+                        ring_reader = Some(opened);
+                        premultiplied = premul;
+                        last_delivered_serial = 0;
+                    }
+                    Err(err) => {
+                        outbox.push(SurfacePortResponse::Error { message: err });
+                    }
+                }
+            }
+            SurfacePortRequest::FrameReady {
+                slot,
+                serial,
+                ack_configure,
+            } => {
+                let (Some(id), Some(ring)) = (surface_id, ring_reader.as_ref()) else {
+                    outbox.push(SurfacePortResponse::Error {
+                        message: "FrameReady received before Hello".to_owned(),
+                    });
+                    continue;
+                };
+                if slot >= RING_SLOTS {
+                    outbox.push(SurfacePortResponse::Error {
+                        message: format!("invalid FrameReady slot {slot}"),
+                    });
+                    continue;
+                }
+                let frame_res = match ring.read_slot_with_serial(slot, premultiplied) {
+                    Ok(Some((frame, actual_serial))) => Ok(Some((frame, actual_serial))),
+                    Ok(None) => ring.read_latest_with_premultiplied(premultiplied),
+                    Err(e) => Err(e),
+                };
+                match frame_res {
+                    Ok(Some((frame, actual_serial))) => {
+                        if actual_serial > last_delivered_serial {
+                            last_delivered_serial = actual_serial;
+                            // Attach explicit ack_configure when matched or carried forward from a coalesced frame.
+                            let matched_ack =
+                                (actual_serial == serial).then_some(ack_configure).flatten();
+                            let effective_ack = match (carried_ack.take(), matched_ack) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) => Some(a),
+                                (None, b) => b,
+                            };
+                            push_surface_event(
+                                &events,
+                                ExternalSurfaceEvent::Frame {
+                                    surface: id,
+                                    frame,
+                                    serial: actual_serial,
+                                    ack_configure: effective_ack,
+                                },
+                                &*wake,
+                            );
+                        } else if let Some(ack) = ack_configure {
+                            carried_ack = Some(carried_ack.map_or(ack, |prev| prev.max(ack)));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        outbox.push(SurfacePortResponse::Error { message: err });
+                    }
+                }
+            }
+            SurfacePortRequest::UpdateMeta { title, urgent } => {
+                let Some(id) = surface_id else {
+                    outbox.push(SurfacePortResponse::Error {
+                        message: "UpdateMeta received before Hello".to_owned(),
+                    });
+                    continue;
+                };
+                push_surface_event(
+                    &events,
+                    ExternalSurfaceEvent::MetaUpdated {
+                        surface: id,
+                        title,
+                        urgent,
+                    },
+                    &*wake,
+                );
+            }
+            SurfacePortRequest::Bye => {
+                break;
+            }
+        }
+    }
+
+    if let Some(id) = surface_id {
+        if let Ok(mut map) = clients.lock() {
+            map.remove(&id);
+        }
+        push_surface_event(
+            &events,
+            ExternalSurfaceEvent::Disconnected { surface: id },
+            &*wake,
+        );
+    }
+    // Let the writer thread flush any final queued Error/CloseRequested before closing the socket.
+    outbox.finish();
+    if let Some(handle) = writer_handle {
+        let _ = handle.join();
+    }
+    outbox.close();
+}
+
+fn write_json_line<T: Serialize>(stream: &mut UnixStream, value: &T) -> std::io::Result<()> {
+    let encoded = encode_line(value).map_err(std::io::Error::other)?;
+    stream.write_all(encoded.as_bytes())?;
+    stream.flush()
+}
+
+fn next_temp_ring_path() -> Result<PathBuf, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let dir = private_runtime_dir()?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    let nonce = hasher.finish();
+    Ok(dir.join(format!(
+        "glyph-ring-{}-{seq}-{nonce:016x}.shm",
+        std::process::id()
+    )))
+}
+
+/// Producer-side helper that connects to a [`SurfacePortServer`], manages its private `0o600`
+/// SHM ring file, publishes frames, handles resizes, and polls compositor responses.
+pub struct SurfacePortClient {
+    surface_id: SurfaceId,
+    writer: FrameRingWriter,
+    ring_path: PathBuf,
+    ring_inode: (u64, u64),
+    retired_rings: Vec<(PathBuf, (u64, u64))>,
+    premultiplied: bool,
+    stream: UnixStream,
+    responses_rx: mpsc::Receiver<SurfacePortResponse>,
+    disconnected: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    reader_thread: Option<JoinHandle<()>>,
+}
+
+impl SurfacePortClient {
+    /// Connect to `socket_path`, create an initial private SHM ring, complete the `Hello` /
+    /// `Welcome` handshake, and start a background reader for compositor responses.
+    pub fn connect(
+        socket_path: impl AsRef<Path>,
+        meta: SurfaceMeta,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+    ) -> Result<Self, String> {
+        let ring_path = next_temp_ring_path()?;
+        let writer = FrameRingWriter::create(&ring_path, width, height, format)?;
+        let ring_inode = writer.inode();
+
+        let connect_res = (|| -> Result<Self, String> {
+            let mut stream = UnixStream::connect(socket_path.as_ref()).map_err(|e| {
+                format!(
+                    "failed connecting to SurfacePort socket {}: {e}",
+                    socket_path.as_ref().display()
+                )
+            })?;
+            let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+            let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+
+            let hello = SurfacePortRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                meta,
+                ring_path: ring_path.to_string_lossy().into_owned(),
+                width,
+                height,
+                format,
+                premultiplied,
+            };
+            write_json_line(&mut stream, &hello)
+                .map_err(|e| format!("failed sending Hello: {e}"))?;
+
+            let read_stream = stream
+                .try_clone()
+                .map_err(|e| format!("failed cloning client socket: {e}"))?;
+            let mut buf_reader = BufReader::new(read_stream);
+            let mut line_buf = Vec::new();
+            let line = match read_line_persistent(
+                &mut buf_reader,
+                &mut line_buf,
+                MAX_SURFACE_PORT_LINE_BYTES,
+            ) {
+                LineRead::Line(s) => s,
+                LineRead::Eof => {
+                    return Err("SurfacePort server closed connection during Hello".to_owned())
+                }
+                LineRead::TooLong => {
+                    return Err("SurfacePort Welcome response exceeded line limit".to_owned())
+                }
+                LineRead::Timeout => {
+                    return Err("timed out waiting for SurfacePort Welcome response".to_owned())
+                }
+                LineRead::Err(e) => return Err(format!("failed reading Welcome response: {e}")),
+            };
+            let welcome: SurfacePortResponse = serde_json::from_str(line.trim())
+                .map_err(|e| format!("invalid Welcome response JSON: {e}"))?;
+            let surface_id = match welcome {
+                SurfacePortResponse::Welcome {
+                    surface,
+                    protocol_version,
+                } => {
+                    if protocol_version != PROTOCOL_VERSION {
+                        return Err(format!(
+                            "incompatible server protocol_version {protocol_version}"
+                        ));
+                    }
+                    surface
+                }
+                SurfacePortResponse::Error { message } => {
+                    return Err(format!("SurfacePort server rejected Hello: {message}"));
+                }
+                other => {
+                    return Err(format!(
+                        "unexpected response during Hello handshake: {other:?}"
+                    ));
+                }
+            };
+
+            let _ = buf_reader
+                .get_ref()
+                .set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+
+            let (responses_tx, responses_rx) = mpsc::channel::<SurfacePortResponse>();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let disconnected = Arc::new(AtomicBool::new(false));
+            let shutdown_bg = Arc::clone(&shutdown);
+            let disconnected_bg = Arc::clone(&disconnected);
+
+            let reader_thread = thread::Builder::new()
+                .name("glyph-port-client-reader".to_owned())
+                .spawn(move || {
+                    let mut resp_buf: Vec<u8> = Vec::new();
+                    loop {
+                        if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let resp_line = match read_line_persistent(
+                            &mut buf_reader,
+                            &mut resp_buf,
+                            MAX_SURFACE_PORT_LINE_BYTES,
+                        ) {
+                            LineRead::Line(s) => s,
+                            LineRead::Eof | LineRead::TooLong | LineRead::Err(_) => break,
+                            LineRead::Timeout => continue,
+                        };
+                        let trimmed = resp_line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(msg) = serde_json::from_str::<SurfacePortResponse>(trimmed) {
+                            if responses_tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    disconnected_bg.store(true, Ordering::Release);
+                })
+                .map_err(|e| format!("failed spawning SurfacePortClient reader thread: {e}"))?;
+
+            Ok(Self {
+                surface_id,
+                writer,
+                ring_path: ring_path.clone(),
+                ring_inode,
+                retired_rings: Vec::new(),
+                premultiplied,
+                stream,
+                responses_rx,
+                disconnected,
+                shutdown,
+                reader_thread: Some(reader_thread),
+            })
+        })();
+
+        if connect_res.is_err() {
+            unlink_if_same_inode(&ring_path, ring_inode);
+        }
+        connect_res
+    }
+
+    #[must_use]
+    pub fn surface_id(&self) -> SurfaceId {
+        self.surface_id
+    }
+
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.writer.width()
+    }
+
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.writer.height()
+    }
+
+    #[must_use]
+    pub fn format(&self) -> PixelFormat {
+        self.writer.format()
+    }
+
+    #[must_use]
+    pub fn ring_path(&self) -> &Path {
+        &self.ring_path
+    }
+
+    #[must_use]
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// Write `pixels` into the SHM ring and notify the compositor via `FrameReady`.
+    ///
+    /// Returns the published monotonic frame serial.
+    pub fn publish_frame(
+        &mut self,
+        pixels: &[u8],
+        ack_configure: Option<u64>,
+    ) -> Result<u64, String> {
+        let (slot, serial) = self.writer.write_frame(pixels)?;
+        write_json_line(
+            &mut self.stream,
+            &SurfacePortRequest::FrameReady {
+                slot,
+                serial,
+                ack_configure,
+            },
+        )
+        .map_err(|e| format!("failed sending FrameReady: {e}"))?;
+        Ok(serial)
+    }
+
+    /// Allocate a fresh private SHM ring with dimensions `width x height` and notify the compositor
+    /// via `ResizeRing`.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let new_path = next_temp_ring_path()?;
+        let format = self.writer.format();
+        let new_writer = FrameRingWriter::create(&new_path, width, height, format)?;
+        let new_inode = new_writer.inode();
+        if let Err(e) = write_json_line(
+            &mut self.stream,
+            &SurfacePortRequest::ResizeRing {
+                ring_path: new_path.to_string_lossy().into_owned(),
+                width,
+                height,
+                format,
+                premultiplied: self.premultiplied,
+            },
+        ) {
+            unlink_if_same_inode(&new_path, new_inode);
+            return Err(format!("failed sending ResizeRing: {e}"));
+        }
+
+        let old_path = std::mem::replace(&mut self.ring_path, new_path);
+        let old_inode = std::mem::replace(&mut self.ring_inode, new_inode);
+        self.writer = new_writer;
+        self.retired_rings.push((old_path, old_inode));
+        // Prune older retired paths while keeping the most recently replaced one alive briefly.
+        while self.retired_rings.len() > 2 {
+            let (expired_path, expired_inode) = self.retired_rings.remove(0);
+            unlink_if_same_inode(&expired_path, expired_inode);
+        }
+        Ok(())
+    }
+
+    /// Update dynamic surface metadata (`title`, `urgent`).
+    pub fn update_meta(
+        &mut self,
+        title: Option<String>,
+        urgent: Option<bool>,
+    ) -> Result<(), String> {
+        write_json_line(
+            &mut self.stream,
+            &SurfacePortRequest::UpdateMeta { title, urgent },
+        )
+        .map_err(|e| format!("failed sending UpdateMeta: {e}"))
+    }
+
+    /// Non-blockingly drain all queued [`SurfacePortResponse`]s from the compositor.
+    pub fn poll_responses(&mut self) -> Vec<SurfacePortResponse> {
+        let mut out = Vec::new();
+        while let Ok(msg) = self.responses_rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    /// Wait up to `timeout` for the next [`SurfacePortResponse`].
+    pub fn recv_response_timeout(&mut self, timeout: Duration) -> Option<SurfacePortResponse> {
+        self.responses_rx.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for SurfacePortClient {
+    fn drop(&mut self) {
+        let _ = write_json_line(&mut self.stream, &SurfacePortRequest::Bye);
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        unlink_if_same_inode(&self.ring_path, self.ring_inode);
+        for (old_path, old_inode) in self.retired_rings.drain(..) {
+            unlink_if_same_inode(&old_path, old_inode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use glyph_wm::{ConfigureSerial, WindowStateFlags};
+
+    use super::*;
+
+    fn temp_path(label: &str, ext: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from(format!(
+            "/tmp/glyph-port-test-{label}-{}-{n}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    fn solid_rgba(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+        let count = (w as usize) * (h as usize);
+        let mut out = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            out.extend_from_slice(&px);
+        }
+        out
+    }
+
+    #[test]
+    fn frame_ring_three_slot_wraparound_and_state_transitions() {
+        let path = temp_path("wrap", "shm");
+        let mut writer =
+            FrameRingWriter::create(&path, 8, 4, PixelFormat::Rgba8).expect("create ring");
+        let reader = FrameRingReader::open(&path).expect("open ring");
+
+        assert_eq!(reader.width(), 8);
+        assert_eq!(reader.height(), 4);
+        assert_eq!(reader.stride(), 32);
+        assert_eq!(reader.format(), PixelFormat::Rgba8);
+        assert!(reader.read_latest().expect("empty read").is_none());
+
+        for i in 0u8..7 {
+            let px = [i, i.wrapping_mul(10), 200u8.wrapping_sub(i), 255];
+            let expected = solid_rgba(8, 4, px);
+            let (slot, serial) = writer.write_frame(&expected).expect("write frame");
+            assert_eq!(slot, (i as usize) % RING_SLOTS);
+            assert_eq!(serial, u64::from(i) + 1);
+            assert_eq!(reader.slot_state(slot), Some(RingSlotState::Ready));
+
+            let (frame, read_serial) = reader
+                .read_latest()
+                .expect("read_latest")
+                .expect("frame present");
+            assert_eq!(read_serial, serial);
+            assert_eq!(frame.width, 8);
+            assert_eq!(frame.height, 4);
+            assert_eq!(frame.data, expected);
+            assert_eq!(reader.slot_state(slot), Some(RingSlotState::Free));
+            // Second read with no new frame returns None.
+            assert!(reader.read_latest().expect("re-read").is_none());
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn frame_ring_display_mode_overwrites_when_consumer_is_slow_or_holding_slot() {
+        let path = temp_path("display-mode", "shm");
+        let mut writer =
+            FrameRingWriter::create(&path, 4, 4, PixelFormat::Bgra8).expect("create ring");
+        let reader = FrameRingReader::open(&path).expect("open ring");
+
+        // Write 10 frames without any consumer reads: producer must never block,
+        // and consumer must observe frame 10 as latest.
+        for serial in 1u8..=10 {
+            let pixels = solid_rgba(4, 4, [serial, 2, 3, 255]);
+            let (_, s) = writer.write_frame(&pixels).expect("write");
+            assert_eq!(s, u64::from(serial));
+        }
+
+        let (latest, latest_serial) = reader
+            .read_latest()
+            .expect("read latest")
+            .expect("latest present");
+        assert_eq!(latest_serial, 10);
+        assert_eq!(latest.data, solid_rgba(4, 4, [10, 2, 3, 255]));
+        assert_eq!(latest.format, PixelFormat::Bgra8);
+
+        // Simulate consumer actively holding slot 0 while producer keeps writing frames.
+        let held_slot = 0usize;
+        reader
+            .with_control(|ctrl| {
+                ctrl.slot_states[held_slot].store(RingSlotState::Held as u32, Ordering::Release);
+            })
+            .expect("hold slot 0");
+        for serial in 11u8..=16 {
+            let pixels = solid_rgba(4, 4, [serial, 99, 7, 255]);
+            let (slot, _) = writer
+                .write_frame(&pixels)
+                .expect("write while slot 0 held");
+            assert_ne!(slot, held_slot, "producer must never overwrite a Held slot");
+        }
+        // Release held slot and verify latest frame is 16.
+        reader
+            .with_control(|ctrl| {
+                ctrl.slot_states[held_slot].store(RingSlotState::Free as u32, Ordering::Release);
+            })
+            .expect("release slot 0");
+        let (frame16, serial16) = reader
+            .read_latest()
+            .expect("read after hold")
+            .expect("frame 16 present");
+        assert_eq!(serial16, 16);
+        assert_eq!(frame16.data, solid_rgba(4, 4, [16, 99, 7, 255]));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn frame_ring_rejects_corrupt_header_oversized_dims_truncated_and_symlinks() {
+        // 1. Oversized dims rejected by writer
+        let bad_dim_path = temp_path("bad-dim", "shm");
+        assert!(FrameRingWriter::create(&bad_dim_path, 0, 10, PixelFormat::Rgba8).is_err());
+        assert!(
+            FrameRingWriter::create(&bad_dim_path, MAX_RING_DIM + 1, 10, PixelFormat::Rgba8)
+                .is_err()
+        );
+        assert!(
+            FrameRingWriter::create(&bad_dim_path, 10, MAX_RING_DIM + 1, PixelFormat::Rgba8)
+                .is_err()
+        );
+
+        // 2. Corrupt magic
+        let bad_magic = temp_path("bad-magic", "shm");
+        let _w = FrameRingWriter::create(&bad_magic, 4, 4, PixelFormat::Rgba8).expect("create");
+        let mut bytes = std::fs::read(&bad_magic).expect("read");
+        bytes[0..4].copy_from_slice(b"NOPE");
+        std::fs::write(&bad_magic, &bytes).expect("corrupt magic");
+        assert!(FrameRingReader::open(&bad_magic).is_err());
+
+        // 3. Corrupt oversized dimensions in header
+        let mut bytes = std::fs::read(&bad_magic).expect("read");
+        bytes[0..4].copy_from_slice(&RING_MAGIC);
+        bytes[8..12].copy_from_slice(&(MAX_RING_DIM + 1).to_ne_bytes());
+        std::fs::write(&bad_magic, &bytes).expect("corrupt width");
+        assert!(FrameRingReader::open(&bad_magic).is_err());
+
+        // 4. Truncated file
+        let trunc = temp_path("trunc", "shm");
+        let _w2 = FrameRingWriter::create(&trunc, 8, 8, PixelFormat::Rgba8).expect("create");
+        let f = OpenOptions::new().write(true).open(&trunc).expect("open");
+        f.set_len(RING_HEADER_BYTES as u64 + 10).expect("truncate");
+        assert!(FrameRingReader::open(&trunc).is_err());
+
+        // 5. Symlink rejection on both Reader and Writer
+        let real = temp_path("real", "shm");
+        let link = temp_path("link", "shm");
+        let _w3 = FrameRingWriter::create(&real, 4, 4, PixelFormat::Rgba8).expect("create real");
+        symlink(&real, &link).expect("create symlink");
+        assert!(
+            FrameRingReader::open(&link).is_err(),
+            "reader must reject symlink"
+        );
+        assert!(
+            FrameRingWriter::create(&link, 4, 4, PixelFormat::Rgba8).is_err(),
+            "writer must reject symlink"
+        );
+
+        let _ = std::fs::remove_file(&bad_magic);
+        let _ = std::fs::remove_file(&trunc);
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&real);
+    }
+
+    #[test]
+    fn surface_port_server_rejects_symlink_regular_file_and_active_socket() {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let reg = temp_path("reg-file", "txt");
+        std::fs::write(&reg, b"keep").expect("write");
+        assert!(SurfacePortServer::bind(&reg, Arc::clone(&wake)).is_err());
+        assert_eq!(std::fs::read(&reg).expect("still intact"), b"keep");
+
+        let link = temp_path("sock-link", "sock");
+        symlink(&reg, &link).expect("symlink");
+        assert!(SurfacePortServer::bind(&link, Arc::clone(&wake)).is_err());
+
+        let sock = temp_path("active", "sock");
+        let s1 = SurfacePortServer::bind(&sock, Arc::clone(&wake)).expect("bind s1");
+        let mode = std::fs::symlink_metadata(&sock)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(SurfacePortServer::bind(&sock, Arc::clone(&wake)).is_err());
+
+        drop(s1);
+        assert!(!sock.exists(), "socket path must be unlinked on Drop");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&reg);
+    }
+
+    #[test]
+    fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
+        let sock = temp_path("e2e", "sock");
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_bg = Arc::clone(&wake_count);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_bg.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let server = SurfacePortServer::bind(&sock, wake).expect("bind server");
+
+        let meta = SurfaceMeta {
+            title: "Plasma Test".to_owned(),
+            app_id: "glyph.test.plasma".to_owned(),
+            ..SurfaceMeta::default()
+        };
+        let mut client =
+            SurfacePortClient::connect(&sock, meta.clone(), 8, 6, PixelFormat::Rgba8, true)
+                .expect("connect client");
+        let initial_ring = client.ring_path().to_path_buf();
+        assert!(initial_ring.exists());
+
+        // 1. Server receives Connected event with matching SurfaceId.
+        let ev = server
+            .recv_event_timeout(Duration::from_secs(2))
+            .expect("Connected event");
+        let surface_id = match ev {
+            ExternalSurfaceEvent::Connected {
+                surface,
+                meta: recv_meta,
+            } => {
+                assert_eq!(surface, client.surface_id());
+                assert_eq!(recv_meta.title, "Plasma Test");
+                surface
+            }
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        // 2. Producer publishes a frame; server receives matching PixelFrame.
+        let px1 = solid_rgba(8, 6, [12, 34, 56, 255]);
+        let serial1 = client.publish_frame(&px1, None).expect("publish frame 1");
+        assert_eq!(serial1, 1);
+        match server
+            .recv_event_timeout(Duration::from_secs(2))
+            .expect("Frame 1 event")
+        {
+            ExternalSurfaceEvent::Frame {
+                surface,
+                frame,
+                serial,
+                ack_configure,
+            } => {
+                assert_eq!(surface, surface_id);
+                assert_eq!(serial, 1);
+                assert_eq!(ack_configure, None);
+                assert_eq!(frame.width, 8);
+                assert_eq!(frame.height, 6);
+                assert!(frame.premultiplied);
+                assert_eq!(frame.data, px1);
+            }
+            other => panic!("expected Frame 1, got {other:?}"),
+        }
+
+        // 3. Server sends Configure + Input to producer.
+        let cfg = WindowConfigure {
+            serial: ConfigureSerial(42),
+            width: 16.0,
+            height: 12.0,
+            depth: 0.0,
+            flags: WindowStateFlags::default(),
+        };
+        server.send(
+            surface_id,
+            SurfacePortResponse::Configure { configure: cfg },
+        );
+        server.send(
+            surface_id,
+            SurfacePortResponse::Input {
+                event: SurfaceInput::PointerMotion { x: 5.5, y: 7.25 },
+            },
+        );
+
+        let r1 = client
+            .recv_response_timeout(Duration::from_secs(2))
+            .expect("Configure response");
+        assert_eq!(r1, SurfacePortResponse::Configure { configure: cfg });
+        let r2 = client
+            .recv_response_timeout(Duration::from_secs(2))
+            .expect("Input response");
+        assert_eq!(
+            r2,
+            SurfacePortResponse::Input {
+                event: SurfaceInput::PointerMotion { x: 5.5, y: 7.25 }
+            }
+        );
+
+        // 4. Producer resizes ring, updates meta, and publishes acked frame.
+        client.resize(16, 12).expect("resize ring");
+        let resized_ring = client.ring_path().to_path_buf();
+        assert_ne!(resized_ring, initial_ring);
+        assert!(resized_ring.exists());
+
+        client
+            .update_meta(Some("Plasma Resized".to_owned()), Some(true))
+            .expect("update_meta");
+        match server
+            .recv_event_timeout(Duration::from_secs(2))
+            .expect("MetaUpdated event")
+        {
+            ExternalSurfaceEvent::MetaUpdated {
+                surface,
+                title,
+                urgent,
+            } => {
+                assert_eq!(surface, surface_id);
+                assert_eq!(title.as_deref(), Some("Plasma Resized"));
+                assert_eq!(urgent, Some(true));
+            }
+            other => panic!("expected MetaUpdated, got {other:?}"),
+        }
+
+        let px2 = solid_rgba(16, 12, [200, 100, 50, 255]);
+        client
+            .publish_frame(&px2, Some(42))
+            .expect("publish resized frame");
+        match server
+            .recv_event_timeout(Duration::from_secs(2))
+            .expect("Frame 2 event")
+        {
+            ExternalSurfaceEvent::Frame {
+                surface,
+                frame,
+                ack_configure,
+                ..
+            } => {
+                assert_eq!(surface, surface_id);
+                assert_eq!(ack_configure, Some(42));
+                assert_eq!(frame.width, 16);
+                assert_eq!(frame.height, 12);
+                assert_eq!(frame.data, px2);
+            }
+            other => panic!("expected Frame 2, got {other:?}"),
+        }
+
+        // 5. Dropping client sends Bye, removes its SHM ring files, and server emits Disconnected.
+        drop(client);
+        assert!(
+            !initial_ring.exists(),
+            "initial ring file must be cleaned up on Drop"
+        );
+        assert!(
+            !resized_ring.exists(),
+            "resized ring file must be cleaned up on Drop"
+        );
+
+        match server
+            .recv_event_timeout(Duration::from_secs(2))
+            .expect("Disconnected event")
+        {
+            ExternalSurfaceEvent::Disconnected { surface } => {
+                assert_eq!(surface, surface_id);
+            }
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
+
+        assert!(wake_count.load(Ordering::SeqCst) >= 5);
+
+        drop(server);
+        assert!(!sock.exists(), "server socket must be cleaned up on Drop");
+    }
+
+    #[test]
+    fn surface_port_server_rejects_symlink_ring_in_hello_and_supports_multiple_producers() {
+        let sock = temp_path("multi-sec", "sock");
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let server = SurfacePortServer::bind(&sock, wake).expect("bind server");
+
+        // Malicious client sends a symlink as ring_path in Hello -> server responds with Error.
+        let real_ring = temp_path("hello-real", "shm");
+        let link_ring = temp_path("hello-link", "shm");
+        let _w = FrameRingWriter::create(&real_ring, 4, 4, PixelFormat::Rgba8).expect("create");
+        symlink(&real_ring, &link_ring).expect("symlink");
+
+        let mut raw_stream = UnixStream::connect(&sock).expect("connect raw");
+        let bad_hello = SurfacePortRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            meta: SurfaceMeta::default(),
+            ring_path: link_ring.to_string_lossy().into_owned(),
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba8,
+            premultiplied: false,
+        };
+        write_json_line(&mut raw_stream, &bad_hello).expect("send bad hello");
+        let mut reader = BufReader::new(raw_stream);
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).expect("read error resp");
+        let resp: SurfacePortResponse =
+            serde_json::from_str(resp_line.trim()).expect("parse error resp");
+        assert!(
+            matches!(resp, SurfacePortResponse::Error { .. }),
+            "expected Error for symlink ring_path, got {resp:?}"
+        );
+        drop(reader);
+
+        // Two legitimate concurrent producers get unique SurfaceIds and stream independently.
+        let mut c1 = SurfacePortClient::connect(
+            &sock,
+            SurfaceMeta {
+                title: "Producer A".to_owned(),
+                ..SurfaceMeta::default()
+            },
+            4,
+            4,
+            PixelFormat::Rgba8,
+            false,
+        )
+        .expect("connect c1");
+        let mut c2 = SurfacePortClient::connect(
+            &sock,
+            SurfaceMeta {
+                title: "Producer B".to_owned(),
+                ..SurfaceMeta::default()
+            },
+            4,
+            4,
+            PixelFormat::Rgba8,
+            false,
+        )
+        .expect("connect c2");
+        assert_ne!(c1.surface_id(), c2.surface_id());
+
+        let px_a = solid_rgba(4, 4, [1, 2, 3, 255]);
+        let px_b = solid_rgba(4, 4, [4, 5, 6, 255]);
+        c1.publish_frame(&px_a, None).expect("pub a");
+        c2.publish_frame(&px_b, None).expect("pub b");
+
+        let mut seen_connected = 0usize;
+        let mut seen_frames = HashMap::new();
+        for _ in 0..4 {
+            match server
+                .recv_event_timeout(Duration::from_secs(2))
+                .expect("event")
+            {
+                ExternalSurfaceEvent::Connected { .. } => seen_connected += 1,
+                ExternalSurfaceEvent::Frame { surface, frame, .. } => {
+                    seen_frames.insert(surface, frame.data);
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(seen_connected, 2);
+        assert_eq!(seen_frames.get(&c1.surface_id()), Some(&px_a));
+        assert_eq!(seen_frames.get(&c2.surface_id()), Some(&px_b));
+
+        drop(c1);
+        drop(c2);
+        drop(server);
+        let _ = std::fs::remove_file(&link_ring);
+        let _ = std::fs::remove_file(&real_ring);
+    }
+
+    #[test]
+    fn frame_ring_reader_survives_ftruncate_to_zero_without_sigbus() {
+        let path = temp_path("sigbus-trunc", "shm");
+        let mut writer =
+            FrameRingWriter::create(&path, 8, 8, PixelFormat::Rgba8).expect("create ring");
+        let reader = FrameRingReader::open(&path).expect("open ring");
+
+        let px = solid_rgba(8, 8, [9, 8, 7, 255]);
+        writer.write_frame(&px).expect("write initial frame");
+
+        // Hostile producer truncates the ring file to 0 bytes after open().
+        let f = OpenOptions::new().write(true).open(&path).expect("open");
+        f.set_len(0).expect("truncate to 0");
+
+        let res = reader.read_latest();
+        assert!(
+            res.is_err(),
+            "reading from a truncated ring must return Err instead of SIGBUS, got {res:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn frame_ring_writer_refuses_preexisting_file_and_reader_rejects_world_readable() {
+        let path = temp_path("preexist", "shm");
+        std::fs::write(&path, b"pre-created").expect("pre-create");
+        assert!(
+            FrameRingWriter::create(&path, 4, 4, PixelFormat::Rgba8).is_err(),
+            "O_CREAT|O_EXCL must refuse pre-existing files"
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let loose = temp_path("loose-mode", "shm");
+        let _w = FrameRingWriter::create(&loose, 4, 4, PixelFormat::Rgba8).expect("create");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(
+            FrameRingReader::open(&loose).is_err(),
+            "reader must reject group/world-readable ring files"
+        );
+        let _ = std::fs::remove_file(&loose);
+    }
+
+    #[test]
+    fn persistent_line_reader_survives_mid_line_timeouts() {
+        use std::io::Read;
+        struct ChunkedTimeoutReader {
+            chunks: VecDeque<Result<Vec<u8>, ErrorKind>>,
+        }
+        impl Read for ChunkedTimeoutReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.chunks.pop_front() {
+                    Some(Ok(bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(kind)) => Err(std::io::Error::new(kind, "simulated timeout")),
+                    None => Ok(0),
+                }
+            }
+        }
+        let mut reader = BufReader::new(ChunkedTimeoutReader {
+            chunks: VecDeque::from([
+                Ok(b"{\"type\":".to_vec()),
+                Err(ErrorKind::WouldBlock),
+                Ok(b"\"bye\"}\n".to_vec()),
+            ]),
+        });
+        let mut buf = Vec::new();
+        assert!(matches!(
+            read_line_persistent(&mut reader, &mut buf, MAX_SURFACE_PORT_LINE_BYTES),
+            LineRead::Timeout
+        ));
+        match read_line_persistent(&mut reader, &mut buf, MAX_SURFACE_PORT_LINE_BYTES) {
+            LineRead::Line(s) => assert_eq!(s, "{\"type\":\"bye\"}\n"),
+            _ => panic!("expected complete line after timeout"),
+        }
+    }
+}

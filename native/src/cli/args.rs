@@ -75,6 +75,18 @@ pub struct Cli {
     /// Optional Unix socket path for `--stage`'s ControlPort JSON server
     #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
     pub stage_socket: Option<PathBuf>,
+    /// Optional Unix socket path for `--stage`'s out-of-process SHM SurfacePort (`FrameRing`) server
+    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
+    pub stage_surface_socket: Option<PathBuf>,
+    /// Nested Linux Wayland display socket name for `--stage` (`none` disables)
+    #[arg(long, value_name = "NAME", help_heading = HEADING_MODES)]
+    pub stage_wayland: Option<String>,
+    /// Launch a Wayland GUI app command inside `--stage`'s nested compositor (repeatable)
+    #[arg(long, value_name = "CMD", action = ArgAction::Append, help_heading = HEADING_MODES)]
+    pub stage_app: Vec<String>,
+    /// Primary WM modifier key for `--stage`: `super` (default) or `ctrl-alt` (KDE-safe)
+    #[arg(long, value_name = "MOD", help_heading = HEADING_MODES)]
+    pub stage_mod: Option<String>,
     /// Start `--stage` in 3D perspective camera mode instead of orthographic WM mode
     #[arg(long, help_heading = HEADING_MODES)]
     pub stage_perspective: bool,

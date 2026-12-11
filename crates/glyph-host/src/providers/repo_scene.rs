@@ -1,7 +1,6 @@
 //! Live 3D `glyph-engine` Repo [`SurfaceProvider`] rendering into an offscreen
 //! `Rgba8UnormSrgb` + `Depth32Float` render target registered with `glyph-compose`.
 
-use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::thread::{self, ThreadId};
@@ -148,7 +147,7 @@ pub struct Scene3DProvider {
     pending_ack: Option<ConfigureSerial>,
     commit_serial: u64,
     content_gen: u64,
-    held_fly_keys: HashSet<String>,
+    held_fly_keys: Vec<SceneKey>,
     pointer_pos: (f32, f32),
     drag_origin: Option<(f32, f32)>,
     drag_button: Option<MouseButton>,
@@ -242,7 +241,7 @@ impl Scene3DProvider {
             pending_ack: None,
             commit_serial: 0,
             content_gen: 1,
-            held_fly_keys: HashSet::new(),
+            held_fly_keys: Vec::new(),
             pointer_pos: (0.0, 0.0),
             drag_origin: None,
             drag_button: None,
@@ -288,7 +287,7 @@ impl Scene3DProvider {
             pending_ack: None,
             commit_serial: 0,
             content_gen: 1,
-            held_fly_keys: HashSet::new(),
+            held_fly_keys: Vec::new(),
             pointer_pos: (0.0, 0.0),
             drag_origin: None,
             drag_button: None,
@@ -382,12 +381,10 @@ impl Scene3DProvider {
     }
 
     fn release_all_fly_keys(&mut self) {
-        let held: Vec<String> = self.held_fly_keys.drain().collect();
+        let held: Vec<SceneKey> = std::mem::take(&mut self.held_fly_keys);
         let rt = self.runtime.get_mut();
-        for key in held {
-            if let Some(sk) = map_scene_key(&key) {
-                rt.scene.on_key(sk, false);
-            }
+        for sk in held {
+            rt.scene.on_key(sk, false);
         }
     }
 
@@ -395,18 +392,28 @@ impl Scene3DProvider {
         let scale = self.scale_factor;
         match event {
             SurfaceInput::Key {
-                key, pressed, mods, ..
+                key,
+                code,
+                pressed,
+                mods,
+                ..
             } => {
                 // Always deliver key releases so fly-camera keys never latch on focus loss.
                 if pressed && (mods.ctrl || mods.super_key) {
                     return;
                 }
-                if let Some(sk) = map_scene_key(&key) {
+                let mapped = code
+                    .as_deref()
+                    .and_then(map_scene_key)
+                    .or_else(|| map_scene_key(&key));
+                if let Some(sk) = mapped {
                     if is_fly_motion_key(sk) {
                         if pressed {
-                            self.held_fly_keys.insert(key);
+                            if !self.held_fly_keys.contains(&sk) {
+                                self.held_fly_keys.push(sk);
+                            }
                         } else {
-                            self.held_fly_keys.remove(&key);
+                            self.held_fly_keys.retain(|&k| k != sk);
                         }
                     }
                     self.runtime.get_mut().scene.on_key(sk, pressed);
@@ -708,6 +715,7 @@ mod tests {
             surface: SurfaceId(5),
             event: SurfaceInput::Key {
                 key: "KeyW".to_owned(),
+                code: Some("KeyW".to_owned()),
                 text: Some("w".to_owned()),
                 pressed: true,
                 mods: Modifiers::default(),
@@ -791,5 +799,70 @@ mod tests {
         assert_eq!(rec.clicks, vec![(120.0, 80.0)]);
         assert_eq!(rec.looks, vec![(25.0, 10.0)]);
         assert_eq!(rec.ticks, 1);
+    }
+
+    #[test]
+    fn fly_keys_track_physical_code_across_shift_release_and_non_latin() {
+        let log = Arc::new(Mutex::new(RecordedEvents::default()));
+        let scene = Box::new(SpyScene {
+            log: Arc::clone(&log),
+        });
+        let mut provider =
+            Scene3DProvider::from_scene_for_test(SurfaceId(6), 11, "test", scene, (320, 240));
+
+        // Press lowercase "w" with physical code "KeyW", then release uppercase "W" (Shift held).
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(6),
+            event: SurfaceInput::Key {
+                key: "w".to_owned(),
+                code: Some("KeyW".to_owned()),
+                text: Some("w".to_owned()),
+                pressed: true,
+                mods: Modifiers::default(),
+            },
+        });
+        assert!(provider.is_animating());
+
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(6),
+            event: SurfaceInput::Key {
+                key: "W".to_owned(),
+                code: Some("KeyW".to_owned()),
+                text: None,
+                pressed: false,
+                mods: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            },
+        });
+        // Clear one-shot dirty flag (no GPU render in unit test); held_fly_keys must now be empty.
+        provider.dirty = false;
+        assert!(
+            !provider.is_animating(),
+            "releasing W while Shift is held must unlatch KeyW"
+        );
+
+        // Non-Latin logical key with physical code "KeyA" still maps to SceneKey::A.
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(6),
+            event: SurfaceInput::Key {
+                key: "ф".to_owned(),
+                code: Some("KeyA".to_owned()),
+                text: Some("ф".to_owned()),
+                pressed: true,
+                mods: Modifiers::default(),
+            },
+        });
+        assert!(provider.is_animating());
+        let rec = log.lock().expect("lock");
+        assert_eq!(
+            rec.keys,
+            vec![
+                (SceneKey::W, true),
+                (SceneKey::W, false),
+                (SceneKey::A, true)
+            ]
+        );
     }
 }

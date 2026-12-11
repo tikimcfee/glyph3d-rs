@@ -30,6 +30,10 @@ pub enum CliCommand {
         namespace: String,
         repo_dir: Option<PathBuf>,
         control_socket: Option<PathBuf>,
+        surface_socket: Option<PathBuf>,
+        wayland_display: Option<String>,
+        launch_apps: Vec<String>,
+        wm_mod: String,
         initial_perspective: bool,
     },
     /// Open the wall's window. `pattern`: show the fixed test screen
@@ -201,12 +205,20 @@ impl Cli {
         if self.stage
             || self.stage_repo.is_some()
             || self.stage_socket.is_some()
+            || self.stage_surface_socket.is_some()
+            || self.stage_wayland.is_some()
+            || !self.stage_app.is_empty()
+            || self.stage_mod.is_some()
             || self.stage_perspective
         {
             return CliCommand::Stage {
                 namespace: self.stage_ns.clone(),
                 repo_dir: self.stage_repo.clone().or_else(|| self.load_repo.clone()),
                 control_socket: self.stage_socket.clone(),
+                surface_socket: self.stage_surface_socket.clone(),
+                wayland_display: self.stage_wayland.clone(),
+                launch_apps: self.stage_app.clone(),
+                wm_mod: self.stage_mod.clone().unwrap_or_else(|| "super".to_owned()),
                 initial_perspective: self.stage_perspective,
             };
         }

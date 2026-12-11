@@ -564,3 +564,57 @@ fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
         "volumetric depth=240 slab texture must survive its own ClipBox, got {c:?}"
     );
 }
+
+#[test]
+fn upload_pixel_frame_premultiplied_alpha_decodes_linearly_not_darkened() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    // 50% alpha white premultiplied in sRGB space: (1.0 * 0.5) => [128, 128, 128, 128].
+    // Correct linear blend over black is 0.5 linear (~188 sRGB), whereas hardware UnormSrgb
+    // decode of premultiplied bytes produces decode(0.5) = 0.214 linear (~128 sRGB).
+    let frame_px = glyph_port::PixelFrame {
+        width: 32,
+        height: 32,
+        stride: 32 * 4,
+        format: glyph_port::PixelFormat::Bgra8,
+        premultiplied: true,
+        data: [128u8, 128, 128, 128].repeat(32 * 32),
+    };
+    assert!(comp.upload_pixel_frame(&gpu, 101, &frame_px));
+
+    let slab = Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0));
+    let bounds = Bounds3D::flat(200.0, 200.0);
+    let windows = [WindowDraw {
+        id: WindowId(101),
+        transform: slab,
+        bounds,
+        clip: None,
+        focused: false,
+        urgent: false,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Texture {
+            texture_id: 101,
+            size_px: (32, 32),
+            expect_px: (32, 32),
+            premultiplied: true,
+        },
+    }];
+    let cam = ortho_camera();
+    let compose_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &windows,
+        hud_layers: &[],
+        drag_hint: None,
+    };
+    let buf = comp.render_to_rgba(&gpu, W, H, &compose_frame);
+    let (gx, gy) = slab_px(&cam, slab, Vec2::new(100.0, 100.0));
+    let c = pixel(&buf, gx, gy);
+    assert!(
+        c[0] >= 175 && c[0] <= 200 && c[1] >= 175 && c[2] >= 175,
+        "premultiplied 50%-alpha white over black must decode to ~188 sRGB (0.5 linear), got {c:?}"
+    );
+}

@@ -1,4 +1,4 @@
-//! Platform-unified `Super`/`⌘` WM keymap, winit key/button conversion, and ray-plane
+//! Platform-unified `Super`/`⌘` (or `Ctrl+Alt`) WM keymap, winit key/button conversion, and ray-plane
 //! pointer router with HUD-first hit-testing and guaranteed `PointerLeave` handoff.
 
 use std::collections::HashMap;
@@ -14,11 +14,13 @@ use glyph_wm::{
 use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+use crate::StageModKey;
+
 const ORBIT_SENSITIVITY_RAD_PER_PX: f32 = 0.0065;
 const MIN_PITCH_RAD: f32 = -1.45;
 const MAX_PITCH_RAD: f32 = 1.45;
 
-/// High-level host command matched by the platform-unified `Super`/`⌘` WM keymap.
+/// High-level host command matched by the WM keymap or chosen in the command palette.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostKeyCommand {
     Wm(WmAction),
@@ -26,6 +28,10 @@ pub enum HostKeyCommand {
     SpawnRepoScene,
     AddOutputWindow,
     ResetCamera,
+    /// Open or close the live command palette.
+    TogglePalette,
+    /// Launch an app into the nested Wayland compositor.
+    LaunchApp(Vec<String>),
 }
 
 /// Convert `winit::keyboard::ModifiersState` into `glyph_port::Modifiers`.
@@ -39,21 +45,37 @@ pub fn modifiers_from_winit(state: ModifiersState) -> Modifiers {
     }
 }
 
-/// Match a `Super`/`⌘` WM keybinding from a physical key code and current modifiers.
+/// Whether `mods` hold exactly the WM chord `wm_mod` (Shift is free; it selects variants).
+#[must_use]
+pub fn wm_chord_held(mods: Modifiers, wm_mod: StageModKey) -> bool {
+    match wm_mod {
+        StageModKey::Super => mods.super_key && !mods.ctrl && !mods.alt,
+        StageModKey::CtrlAlt => mods.ctrl && mods.alt && !mods.super_key,
+    }
+}
+
+/// Match a WM keybinding from a physical key code, current modifiers, and the configured
+/// WM chord (`Mod` = `Super`/`⌘`, or `Ctrl+Alt` where the desktop owns `Super`).
 ///
 /// Bindings follow clean-room niri ergonomics:
-/// - `⌘←/→/↑/↓`: focus neighbor; `⌘⇧←/→/↑/↓`: move window
-/// - `⌘[` / `⌘]`: consume or expel left/right
-/// - `⌘R` / `⌘⇧R`: cycle width preset forward / backward
-/// - `⌘F`: toggle full width; `⌘E`: toggle tabbed; `⌘↵`: toggle fullscreen
-/// - `⌘O`: toggle overview; `⌘⇧O`: open a second output window
-/// - `⌘3` or `⌘P`: toggle Ortho ↔ Perspective 3D
-/// - `⌘N`: spawn terminal; `⌘B`: spawn 3D Repo window; `⌘W`: close focused
-/// - `⌘1..9`: switch workspace (`⌘⇧3` reaches workspace 3 while unshifted `⌘3` toggles 3D)
-/// - `⌘0`: reset camera
+/// - `Mod+←/→/↑/↓`: focus neighbor; `Mod+Shift+←/→/↑/↓`: move window
+/// - `Mod+[` / `Mod+]`: consume or expel left/right
+/// - `Mod+R` / `Mod+Shift+R`: cycle width preset forward / backward
+/// - `Mod+F`: toggle full width; `Mod+↵`: toggle fullscreen
+/// - `Mod+T` or `Mod+E`: toggle tabbed (`T` stays clear of KDE's `Super+E`)
+/// - `Mod+O`: toggle overview; `Mod+Shift+O`: open a second output window
+/// - `Mod+3` or `Mod+P`: toggle Ortho ↔ Perspective 3D (`3` stays clear of KDE's `Super+P`)
+/// - `Mod+K` or `Mod+Space`: toggle the command palette
+/// - `Mod+N`: spawn terminal; `Mod+B`: spawn 3D Repo window; `Mod+W`: close focused
+/// - `Mod+1..9`: switch workspace (`Mod+Shift+3` reaches workspace 3 while `Mod+3` toggles 3D)
+/// - `Mod+0`: reset camera
 #[must_use]
-pub fn match_wm_keybind(code: KeyCode, mods: Modifiers) -> Option<HostKeyCommand> {
-    if !mods.super_key || mods.ctrl || mods.alt {
+pub fn match_wm_keybind(
+    code: KeyCode,
+    mods: Modifiers,
+    wm_mod: StageModKey,
+) -> Option<HostKeyCommand> {
+    if !wm_chord_held(mods, wm_mod) {
         return None;
     }
 
@@ -75,13 +97,15 @@ pub fn match_wm_keybind(code: KeyCode, mods: Modifiers) -> Option<HostKeyCommand
         (KeyCode::KeyR, true) => HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: false }),
 
         (KeyCode::KeyF, false) => HostKeyCommand::Wm(WmAction::ToggleFullWidth),
-        (KeyCode::KeyE, false) => HostKeyCommand::Wm(WmAction::ToggleTabbed),
+        (KeyCode::KeyT | KeyCode::KeyE, false) => HostKeyCommand::Wm(WmAction::ToggleTabbed),
         (KeyCode::Enter, false) => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
         (KeyCode::KeyO, false) => HostKeyCommand::Wm(WmAction::ToggleOverview),
         (KeyCode::KeyO, true) => HostKeyCommand::AddOutputWindow,
 
         (KeyCode::Digit3 | KeyCode::KeyP, false) => HostKeyCommand::Wm(WmAction::ToggleProjection),
         (KeyCode::Digit3, true) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(2)),
+
+        (KeyCode::KeyK | KeyCode::Space, false) => HostKeyCommand::TogglePalette,
 
         (KeyCode::KeyN, false) => HostKeyCommand::SpawnTerminal,
         (KeyCode::KeyB, false) => HostKeyCommand::SpawnRepoScene,
@@ -125,51 +149,108 @@ pub fn mouse_button_from_winit(btn: WinitMouseButton) -> MouseButton {
     }
 }
 
-/// Translate a `winit::event::KeyEvent` into a `SurfaceInput::Key` carrying W3C key naming.
+/// The W3C `KeyboardEvent.code` of a physical key (winit's `Super*` is the web's `Meta*`);
+/// `None` when winit could not identify the key.
 #[must_use]
-pub fn key_event_to_surface_input(ev: &KeyEvent, mods: Modifiers) -> SurfaceInput {
-    let key = match ev.physical_key {
-        PhysicalKey::Code(code) => match format!("{code:?}").as_str() {
+pub fn w3c_code_of(key: PhysicalKey) -> Option<String> {
+    match key {
+        PhysicalKey::Code(code) => Some(match format!("{code:?}").as_str() {
             "SuperLeft" => "MetaLeft".to_owned(),
             "SuperRight" => "MetaRight".to_owned(),
             other => other.to_owned(),
-        },
-        PhysicalKey::Unidentified(_) => match &ev.logical_key {
-            Key::Named(NamedKey::Space) => "Space".to_owned(),
-            Key::Named(NamedKey::Super) => "Meta".to_owned(),
-            Key::Named(named) => format!("{named:?}"),
-            Key::Character(c) => c.to_string(),
-            Key::Dead(_) => "Dead".to_owned(),
-            Key::Unidentified(_) => "Unidentified".to_owned(),
-        },
-    };
+        }),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
 
-    let pressed = ev.state == ElementState::Pressed;
-    let text = if pressed {
-        match &ev.logical_key {
-            Key::Named(NamedKey::Space) => Some(" ".to_owned()),
-            Key::Character(s) => ev
-                .text
-                .as_deref()
-                .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
-                .map(str::to_owned)
-                .or_else(|| {
-                    let s_str = s.as_str();
-                    (!s_str.is_empty() && !s_str.chars().any(char::is_control))
-                        .then(|| s_str.to_owned())
-                }),
-            _ => None,
-        }
-    } else {
-        None
-    };
+/// The W3C `KeyboardEvent.key` of a logical key (the space bar's key is `" "`).
+#[must_use]
+pub fn w3c_key_of(key: &Key) -> String {
+    match key {
+        Key::Named(NamedKey::Space) => " ".to_owned(),
+        Key::Named(NamedKey::Super) => "Meta".to_owned(),
+        Key::Named(named) => format!("{named:?}"),
+        Key::Character(c) => c.to_string(),
+        Key::Dead(_) => "Dead".to_owned(),
+        Key::Unidentified(_) => "Unidentified".to_owned(),
+    }
+}
 
+fn non_control_text(s: &str) -> Option<String> {
+    (!s.is_empty() && !s.chars().any(char::is_control)).then(|| s.to_owned())
+}
+
+/// What a press typed: the character without Control's change, never a control character.
+/// Named keys type nothing except the space bar.
+fn typed_text(logical: &Key, text: Option<&str>) -> Option<String> {
+    match logical {
+        Key::Named(NamedKey::Space) => Some(" ".to_owned()),
+        Key::Character(s) => text
+            .and_then(non_control_text)
+            .or_else(|| non_control_text(s)),
+        Key::Unidentified(_) => text.and_then(non_control_text),
+        _ => None,
+    }
+}
+
+/// A modifier key's own event carries its new state (winit can deliver the key before
+/// `ModifiersChanged`): the W3C `keydown` of Control has `ctrlKey`, its `keyup` does not.
+fn mods_for_key(
+    physical: PhysicalKey,
+    logical: &Key,
+    pressed: bool,
+    mut m: Modifiers,
+) -> Modifiers {
+    match (physical, logical) {
+        (PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight), _)
+        | (_, Key::Named(NamedKey::Shift)) => m.shift = pressed,
+        (PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight), _)
+        | (_, Key::Named(NamedKey::Control)) => m.ctrl = pressed,
+        (PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight), _)
+        | (_, Key::Named(NamedKey::Alt)) => m.alt = pressed,
+        (PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight), _)
+        | (_, Key::Named(NamedKey::Super | NamedKey::Meta)) => m.super_key = pressed,
+        _ => {}
+    }
+    m
+}
+
+/// Build a `SurfaceInput::Key` from a key event's parts: `key` is the W3C logical key
+/// (`"a"`, `"["`, `"Enter"`), `code` the W3C physical code (`"KeyA"`, `"BracketLeft"`), and
+/// `text` what a press typed. Releases keep the same logical `key`.
+#[must_use]
+pub fn key_parts_to_surface_input(
+    physical: PhysicalKey,
+    logical: &Key,
+    text: Option<&str>,
+    state: ElementState,
+    mods: Modifiers,
+) -> SurfaceInput {
+    let pressed = state == ElementState::Pressed;
+    let typed = typed_text(logical, text);
+    let key = match (logical, &typed) {
+        (Key::Unidentified(_), Some(t)) => t.clone(),
+        _ => w3c_key_of(logical),
+    };
     SurfaceInput::Key {
         key,
-        text,
+        code: w3c_code_of(physical),
+        text: if pressed { typed } else { None },
         pressed,
-        mods,
+        mods: mods_for_key(physical, logical, pressed, mods),
     }
+}
+
+/// Translate a `winit::event::KeyEvent` into a `SurfaceInput::Key` with W3C naming.
+#[must_use]
+pub fn key_event_to_surface_input(ev: &KeyEvent, mods: Modifiers) -> SurfaceInput {
+    key_parts_to_surface_input(
+        ev.physical_key,
+        &ev.logical_key,
+        ev.text.as_deref(),
+        ev.state,
+        mods,
+    )
 }
 
 /// Screen-space HUD layer entry retained for pointer hit-testing ahead of the 3D scene.
@@ -670,87 +751,262 @@ mod tests {
     #[test]
     fn wm_keymap_covers_all_niri_and_3d_bindings() {
         assert_eq!(
-            match_wm_keybind(KeyCode::ArrowLeft, super_only()),
+            match_wm_keybind(KeyCode::ArrowLeft, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::FocusDir(Direction::Left)))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::ArrowRight, super_shift()),
+            match_wm_keybind(KeyCode::ArrowRight, super_shift(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::MoveDir(Direction::Right)))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::BracketLeft, super_only()),
+            match_wm_keybind(KeyCode::BracketLeft, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Left)))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::BracketRight, super_only()),
+            match_wm_keybind(KeyCode::BracketRight, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Right)))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyR, super_only()),
+            match_wm_keybind(KeyCode::KeyR, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::CycleWidthPreset {
                 forward: true
             }))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyR, super_shift()),
+            match_wm_keybind(KeyCode::KeyR, super_shift(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::CycleWidthPreset {
                 forward: false
             }))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyF, super_only()),
+            match_wm_keybind(KeyCode::KeyF, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleFullWidth))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyE, super_only()),
+            match_wm_keybind(KeyCode::KeyE, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleTabbed))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::Enter, super_only()),
+            match_wm_keybind(KeyCode::Enter, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleFullscreen))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyO, super_only()),
+            match_wm_keybind(KeyCode::KeyO, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleOverview))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyO, super_shift()),
+            match_wm_keybind(KeyCode::KeyO, super_shift(), StageModKey::Super),
             Some(HostKeyCommand::AddOutputWindow)
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyP, super_only()),
+            match_wm_keybind(KeyCode::KeyP, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleProjection))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::Digit3, super_only()),
+            match_wm_keybind(KeyCode::Digit3, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleProjection))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyN, super_only()),
+            match_wm_keybind(KeyCode::KeyN, super_only(), StageModKey::Super),
             Some(HostKeyCommand::SpawnTerminal)
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyB, super_only()),
+            match_wm_keybind(KeyCode::KeyB, super_only(), StageModKey::Super),
             Some(HostKeyCommand::SpawnRepoScene)
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::KeyW, super_only()),
+            match_wm_keybind(KeyCode::KeyW, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::CloseFocused))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::Digit1, super_only()),
+            match_wm_keybind(KeyCode::Digit1, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(0)))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::Digit9, super_only()),
+            match_wm_keybind(KeyCode::Digit9, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(8)))
         );
         assert_eq!(
-            match_wm_keybind(KeyCode::Digit0, super_only()),
+            match_wm_keybind(KeyCode::Digit0, super_only(), StageModKey::Super),
             Some(HostKeyCommand::ResetCamera)
         );
         // Plain keys without Super are never intercepted as WM bindings.
-        assert_eq!(match_wm_keybind(KeyCode::KeyW, Modifiers::default()), None);
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyW, Modifiers::default(), StageModKey::Super),
+            None
+        );
+    }
+
+    #[test]
+    fn kde_safe_aliases_and_palette_binds() {
+        for wm_mod in [StageModKey::Super, StageModKey::CtrlAlt] {
+            let m = match wm_mod {
+                StageModKey::Super => super_only(),
+                StageModKey::CtrlAlt => Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            };
+            for code in [KeyCode::KeyT, KeyCode::KeyE] {
+                assert_eq!(
+                    match_wm_keybind(code, m, wm_mod),
+                    Some(HostKeyCommand::Wm(WmAction::ToggleTabbed)),
+                    "{code:?} under {wm_mod:?}"
+                );
+            }
+            for code in [KeyCode::Digit3, KeyCode::KeyP] {
+                assert_eq!(
+                    match_wm_keybind(code, m, wm_mod),
+                    Some(HostKeyCommand::Wm(WmAction::ToggleProjection))
+                );
+            }
+            for code in [KeyCode::KeyK, KeyCode::Space] {
+                assert_eq!(
+                    match_wm_keybind(code, m, wm_mod),
+                    Some(HostKeyCommand::TogglePalette)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_alt_mod_requires_exact_chord() {
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        let ctrl_alt_shift = Modifiers {
+            shift: true,
+            ..ctrl_alt
+        };
+        assert_eq!(
+            match_wm_keybind(KeyCode::ArrowLeft, ctrl_alt, StageModKey::CtrlAlt),
+            Some(HostKeyCommand::Wm(WmAction::FocusDir(Direction::Left)))
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::ArrowLeft, ctrl_alt_shift, StageModKey::CtrlAlt),
+            Some(HostKeyCommand::Wm(WmAction::MoveDir(Direction::Left)))
+        );
+        // Super alone does nothing under Ctrl+Alt, and Ctrl+Alt does nothing under Super.
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyN, super_only(), StageModKey::CtrlAlt),
+            None
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyN, ctrl_alt, StageModKey::Super),
+            None
+        );
+        // Ctrl alone, Alt alone, or Ctrl+Alt+Super never match Ctrl+Alt.
+        for m in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                super_key: true,
+                ..ctrl_alt
+            },
+        ] {
+            assert_eq!(
+                match_wm_keybind(KeyCode::KeyN, m, StageModKey::CtrlAlt),
+                None
+            );
+        }
+        assert!(wm_chord_held(ctrl_alt, StageModKey::CtrlAlt));
+        assert!(!wm_chord_held(ctrl_alt, StageModKey::Super));
+    }
+
+    #[test]
+    fn key_parts_carry_w3c_logical_key_and_physical_code() {
+        use winit::keyboard::SmolStr;
+
+        // Ctrl+[ : winit hands ESC as text; the logical key stays "[" on press and release.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let bracket = Key::Character(SmolStr::new("["));
+        let press = key_parts_to_surface_input(
+            PhysicalKey::Code(KeyCode::BracketLeft),
+            &bracket,
+            Some("\u{1b}"),
+            ElementState::Pressed,
+            ctrl,
+        );
+        assert_eq!(
+            press,
+            SurfaceInput::Key {
+                key: "[".to_owned(),
+                code: Some("BracketLeft".to_owned()),
+                text: Some("[".to_owned()),
+                pressed: true,
+                mods: ctrl,
+            }
+        );
+        let release = key_parts_to_surface_input(
+            PhysicalKey::Code(KeyCode::BracketLeft),
+            &bracket,
+            None,
+            ElementState::Released,
+            ctrl,
+        );
+        assert!(matches!(
+            release,
+            SurfaceInput::Key { ref key, text: None, pressed: false, .. } if key == "["
+        ));
+
+        let enter = key_parts_to_surface_input(
+            PhysicalKey::Code(KeyCode::Enter),
+            &Key::Named(NamedKey::Enter),
+            Some("\r"),
+            ElementState::Pressed,
+            Modifiers::default(),
+        );
+        assert!(matches!(
+            enter,
+            SurfaceInput::Key { ref key, ref code, text: None, .. }
+                if key == "Enter" && code.as_deref() == Some("Enter")
+        ));
+
+        let space = key_parts_to_surface_input(
+            PhysicalKey::Code(KeyCode::Space),
+            &Key::Named(NamedKey::Space),
+            Some(" "),
+            ElementState::Pressed,
+            Modifiers::default(),
+        );
+        assert!(matches!(
+            space,
+            SurfaceInput::Key { ref key, ref text, .. } if key == " " && text.as_deref() == Some(" ")
+        ));
+
+        // A modifier key's own press reports itself held; Super is the web's Meta.
+        let meta = key_parts_to_surface_input(
+            PhysicalKey::Code(KeyCode::SuperLeft),
+            &Key::Named(NamedKey::Super),
+            None,
+            ElementState::Pressed,
+            Modifiers::default(),
+        );
+        assert!(matches!(
+            meta,
+            SurfaceInput::Key { ref key, ref code, mods, .. }
+                if key == "Meta" && code.as_deref() == Some("MetaLeft") && mods.super_key
+        ));
+        let ctrl_up = key_parts_to_surface_input(
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            &Key::Named(NamedKey::Control),
+            None,
+            ElementState::Released,
+            ctrl,
+        );
+        assert!(matches!(ctrl_up, SurfaceInput::Key { mods, .. } if !mods.ctrl));
     }
 
     #[test]

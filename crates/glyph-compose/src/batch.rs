@@ -22,6 +22,8 @@ pub const FLAG_TARGET_SRGB: u32 = 2;
 pub const FLAG_TEXTURE_SRGB_VALUES: u32 = 4;
 /// Shader flag bit (`stage_quad.wgsl`): sampled texture RGB is already premultiplied by alpha.
 pub const FLAG_PREMULTIPLIED: u32 = 8;
+/// Shader flag bit (`stage_quad.wgsl`): force sampled alpha to `1.0` (e.g. Wayland `XRGB8888`).
+pub const FLAG_FORCE_OPAQUE: u32 = 16;
 
 /// `ShapeInstance::style[3]`: draw the rect as a procedural floor grid.
 pub const SHAPE_MODE_GRID: f32 = 1.0;

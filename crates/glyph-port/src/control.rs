@@ -30,6 +30,20 @@ pub enum ControlCommand {
         path: String,
         title: Option<String>,
     },
+    ListPorts,
+    SpawnApp {
+        argv: Vec<String>,
+        title: Option<String>,
+    },
+    SpawnRemoteTty {
+        host: String,
+        command: Option<Vec<String>>,
+        title: Option<String>,
+    },
+    ConnectRemoteStream {
+        addr: String,
+        title: Option<String>,
+    },
     SubscribeEvents,
 }
 
