@@ -666,6 +666,9 @@ pub struct WallModel {
     /// Vacant-looking terminals whose layout take termd refused: not asked again until their
     /// owner, role or connection changes (a refusal need not name an owner).
     layout_refused: HashSet<String>,
+    /// The window is hidden (minimised, occluded): fullscreen holds nothing meanwhile, so
+    /// another device has its size back while no one looks at the wall.
+    holds_paused: bool,
 }
 
 /// A fullscreen hold on a terminal ([`WallModel::push_fullscreen_resize`]).
@@ -676,14 +679,12 @@ enum FsHold {
     Asked { asked: (u32, u32), want: (u32, u32) },
     /// termd granted it: this wall is the lessee, and sizes it with plain resizes.
     Held,
-    /// Let go (released, or its connection dropped): termd's role still reads ours until
-    /// its event says otherwise, and nothing is resized as ours meanwhile. `granted` is
-    /// whether a non-owner role ends it (a take still out may yet be granted first);
-    /// `retake` is the size fullscreen wants it again at, asked once it has ended.
-    Releasing {
-        granted: bool,
-        retake: Option<(u32, u32)>,
-    },
+    /// Let go (released, or its connection or engine gone) while termd's role still reads
+    /// ours: nothing is resized as ours until termd's role says otherwise, which ends it.
+    /// `retake` is the size fullscreen wants it again at, asked once it has ended. (A hold
+    /// let go while the role reads another's is simply forgotten: whatever the wall sends
+    /// next on that connection, termd handles after the release.)
+    Releasing { retake: Option<(u32, u32)> },
     /// termd refused it, or another device took it back: letterboxed, not asked again until
     /// fullscreen lets it go.
     Refused,
@@ -742,6 +743,7 @@ impl WallModel {
             fs_holds: HashMap::new(),
             layout_takes: HashSet::new(),
             layout_refused: HashSet::new(),
+            holds_paused: false,
         }
     }
 
@@ -1095,6 +1097,11 @@ impl WallModel {
         }
         entry.owner = owner.clone();
         self.layout_refused.remove(id);
+        // termd says the wall owns it for good (a person took it, say): no hold is left to
+        // keep or let go, and it is sized as ours from now on.
+        if role_is_owner(entry.role) && owner.as_ref().is_some_and(|o| !o.transient) {
+            self.fs_holds.remove(id);
+        }
         if let Some(confirm) = self.pending_resize_confirm.as_mut() {
             if confirm.terminal_id == id {
                 match owner {
@@ -1177,8 +1184,10 @@ impl WallModel {
             return false;
         }
         // An answer to what the wall asked on its own (fullscreen's hold, the layout's take
-        // of a vacant terminal): letterbox, no prompt, and no asking again in a loop.
-        if let Some(hold) = self.fs_holds.get(id).copied() {
+        // of a vacant terminal): letterbox, no prompt, and no asking again in a loop. One a
+        // person asked for (a resize, a take) is answered as theirs below.
+        let persons = self.person_asked(id);
+        if let Some(hold) = self.fs_holds.get(id).copied().filter(|_| !persons) {
             self.pending_resizes.remove(id);
             self.deferred_resizes.remove(id);
             match hold {
@@ -1695,13 +1704,16 @@ impl WallModel {
                 self.set_box(id, cols, rows);
                 return;
             }
-            Some(FsHold::Refused) => return,
+            // Refused, and the wall has not come to own it since: letterboxed.
+            Some(FsHold::Refused) if !owner => return,
+            Some(FsHold::Refused) => {
+                self.fs_holds.remove(id);
+            }
             // The last hold has not ended yet: ask again once it has.
-            Some(FsHold::Releasing { granted, .. }) if owner || !granted => {
+            Some(FsHold::Releasing { .. }) if owner => {
                 self.fs_holds.insert(
                     id.to_owned(),
                     FsHold::Releasing {
-                        granted,
                         retake: Some((cols, rows)),
                     },
                 );
@@ -1714,7 +1726,7 @@ impl WallModel {
             Some(FsHold::Held) | None => {}
         }
         if !owner {
-            if can_hold {
+            if can_hold && !self.holds_paused {
                 self.ask_hold(id, cols, rows);
             }
             return;
@@ -1809,18 +1821,8 @@ impl WallModel {
             FsHold::Held if !ours => {
                 self.fs_holds.insert(id.to_owned(), FsHold::Refused);
             }
-            // The take, still out, was granted just before its release.
-            FsHold::Releasing { retake, .. } if ours => {
-                self.fs_holds.insert(
-                    id.to_owned(),
-                    FsHold::Releasing {
-                        granted: true,
-                        retake,
-                    },
-                );
-            }
             // Released: done, or asked again if fullscreen wants it back.
-            FsHold::Releasing { granted, retake } if granted => {
+            FsHold::Releasing { retake } if !ours => {
                 self.fs_holds.remove(id);
                 if let Some((cols, rows)) = retake {
                     if self
@@ -1845,29 +1847,24 @@ impl WallModel {
         let Some(hold) = self.fs_holds.get(id).copied() else {
             return false;
         };
+        let ours = self.terminals.get(id).is_some_and(TerminalEntry::is_owner);
         match hold {
             FsHold::Asked { .. } | FsHold::Held => {
-                let granted = hold == FsHold::Held;
-                self.fs_holds.insert(
-                    id.to_owned(),
-                    FsHold::Releasing {
-                        granted,
-                        retake: None,
-                    },
-                );
+                // Until termd's role says it is released, nothing goes out as ours.
+                if ours {
+                    self.fs_holds
+                        .insert(id.to_owned(), FsHold::Releasing { retake: None });
+                } else {
+                    self.fs_holds.remove(id);
+                }
                 self.pending_resizes.remove(id);
                 self.deferred_resizes.remove(id);
                 self.effects
                     .push(WallEffect::ReleaseTerminal { id: id.to_owned() });
             }
-            FsHold::Releasing { granted, .. } => {
-                self.fs_holds.insert(
-                    id.to_owned(),
-                    FsHold::Releasing {
-                        granted,
-                        retake: None,
-                    },
-                );
+            FsHold::Releasing { .. } => {
+                self.fs_holds
+                    .insert(id.to_owned(), FsHold::Releasing { retake: None });
             }
             FsHold::Refused => {
                 self.fs_holds.remove(id);
@@ -1890,18 +1887,36 @@ impl WallModel {
     }
 
     /// Whether a refusal on `id` would answer something the wall asked on its own
-    /// (fullscreen's hold, the layout's take), which needs no notice.
+    /// (fullscreen's hold, the layout's take), which needs no notice; one a person asked
+    /// for is said.
     pub fn asks_on_its_own(&self, id: &str) -> bool {
-        self.layout_takes.contains(id)
-            || matches!(
-                self.fs_holds.get(id),
-                Some(FsHold::Asked { .. } | FsHold::Held | FsHold::Releasing { .. })
-            )
+        !self.person_asked(id)
+            && (self.layout_takes.contains(id)
+                || matches!(
+                    self.fs_holds.get(id),
+                    Some(FsHold::Asked { .. } | FsHold::Held | FsHold::Releasing { .. })
+                ))
     }
 
-    /// Whether fullscreen holds `id` (asked or refused).
-    pub(crate) fn holds_fullscreen(&self, id: &str) -> bool {
-        self.fs_holds.contains_key(id)
+    /// Whether a person's ask on `id` (a resize, a take) is out.
+    fn person_asked(&self, id: &str) -> bool {
+        self.pending_resizes
+            .get(id)
+            .is_some_and(|asks| asks.iter().any(|p| p.user_initiated))
+    }
+
+    /// Whether fullscreen holds a lease on `id`, or is waiting on one (asked, granted, or
+    /// being let go), so its size comes back from termd, not from a resize.
+    pub(crate) fn holds_lease(&self, id: &str) -> bool {
+        matches!(
+            self.fs_holds.get(id),
+            Some(FsHold::Asked { .. } | FsHold::Held | FsHold::Releasing { .. })
+        )
+    }
+
+    /// Pause holds while the window is hidden ([`Self::push_fullscreen_resize`] asks none).
+    pub(crate) fn pause_holds(&mut self, paused: bool) {
+        self.holds_paused = paused;
     }
 
     /// The terminals fullscreen holds and has not let go of (asked, granted or refused).
@@ -2147,19 +2162,14 @@ impl WallModel {
         if !state.is_live() || new_engine {
             // A refusal, or a demotion, the old connection or engine gave is over too (an
             // upgrade demotes the lease before the connection drops; busy handing over).
-            let held = matches!(
-                self.fs_holds.get(id),
-                Some(FsHold::Asked { .. } | FsHold::Held | FsHold::Refused)
-            );
-            if held {
+            if let Some(hold) = self.fs_holds.get(id).copied() {
                 if is_owner {
-                    self.fs_holds.insert(
-                        id.to_owned(),
-                        FsHold::Releasing {
-                            granted: true,
-                            retake: None,
-                        },
-                    );
+                    let retake = match hold {
+                        FsHold::Releasing { retake } => retake,
+                        _ => None,
+                    };
+                    self.fs_holds
+                        .insert(id.to_owned(), FsHold::Releasing { retake });
                 } else {
                     self.fs_holds.remove(id);
                 }

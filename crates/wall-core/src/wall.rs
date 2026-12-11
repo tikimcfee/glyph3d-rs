@@ -1095,6 +1095,9 @@ struct WallCore {
     /// the canvas, in px, as the UI last drew it ([`Wall::set_ui_covers_left`]): framing
     /// keeps clear of it as it does of docked panels.
     ui_covers_left: f64,
+    /// The window is hidden (minimised, occluded, as the host says): fullscreen's holds
+    /// are let go meanwhile and asked again when it is shown ([`Wall::set_window_visible`]).
+    window_hidden: bool,
     /// Each terminal's durable size: what it appeared at or termd answered to
     /// the wall's own ask, never another viewer's take (`crate::history`).
     durable_sizes: HashMap<String, (u32, u32)>,
@@ -1393,7 +1396,7 @@ impl FullscreenHost for FullscreenBridge<'_> {
         // A held or unowned terminal gets its size back from termd when the hold goes
         // (`WallCore::with_fullscreen`): resizing it here would take it again.
         let owned = self.model.terminal(id).is_some_and(TerminalEntry::is_owner);
-        if owned && !self.model.holds_fullscreen(id) {
+        if owned && !self.model.holds_lease(id) {
             self.model.push_fullscreen_resize(id, cols, rows);
         }
     }
@@ -1991,6 +1994,7 @@ impl WallCore {
             strip_spots: HashMap::new(),
             strip_dropped: None,
             ui_covers_left: 0.0,
+            window_hidden: false,
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
             overview_saved_camera: None,
@@ -2136,8 +2140,9 @@ impl WallCore {
         // Fullscreen's holds end with the terminal's place in it: every terminal it no longer
         // shows is released here (exit, carry to another, a tab switched, a column changed),
         // so termd gives back the size and owner it had, before the boxes below settle.
+        // A hidden window holds nothing: another device has its size back meanwhile.
         for id in self.model.fullscreen_holds() {
-            if !now_in_fs.contains(&id) {
+            if !now_in_fs.contains(&id) || self.window_hidden {
                 self.model.release_fullscreen_hold(&id);
             }
         }
@@ -10403,6 +10408,26 @@ impl Wall {
             return true;
         }
         false
+    }
+
+    /// Whether the window can be seen (not minimised or occluded), as the host tracks it.
+    /// While it cannot, fullscreen holds nothing: every hold is released, so another
+    /// device has its size back meanwhile, and none is asked; shown again, fullscreen fits
+    /// its terminals afresh, asking its holds again. Returns whether it changed.
+    pub fn set_window_visible(&mut self, visible: bool) -> bool {
+        let core = &mut self.router.context;
+        if core.window_hidden != visible {
+            return false;
+        }
+        core.window_hidden = !visible;
+        core.model.pause_holds(!visible);
+        core.with_fullscreen(|fs, host| {
+            if visible {
+                fs.refit(host);
+            }
+        });
+        core.model.notify_changed();
+        true
     }
 
     /// The rows and units as a reader sees them ([`crate::strips::StripsView`]): what

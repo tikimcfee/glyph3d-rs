@@ -14774,3 +14774,185 @@ fn a_hold_ended_by_an_upgrade_in_the_order_termd_sends_is_asked_again() {
         "{asks:?}"
     );
 }
+
+// ── Hold confirm-pass fixes (rvh N1–N4, 2026-12-11) ──────────────────────────
+
+/// N1: a hold let go before termd granted it is just forgotten (whatever the wall sends
+/// next, termd handles after the release): fullscreen asks again, and the layout's own
+/// durable take is sized as ours afterwards.
+#[test]
+fn a_hold_let_go_before_its_grant_blocks_nothing_after() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(asks.len() == 2 && asks[1] == "release ag", "{asks:?}");
+    // termd: granted and released, which may reach the wall as no role change at all.
+    h.run_ok("wall.fullscreen on ag");
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].ends_with(" transient"),
+        "asked again: {asks:?}"
+    );
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    ownership_asks(&mut h);
+    // Into a column: the layout takes it for good, and resizes it as ours from then on.
+    h.run_ok(&format!("wall.group {t1} ag"));
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    let take = asks
+        .iter()
+        .find(|a| a.ends_with(" if_vacant"))
+        .expect("the layout's take");
+    let size: Vec<u32> = take
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .split('x')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    h.wall.terminal_role("ag", Role::Own);
+    h.wall.terminal_resized("ag", size[0], size[1]);
+    h.settle();
+    resizes_of(&mut h, "ag");
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group.add {gid} {t3}"));
+    h.settle();
+    assert!(!resizes_of(&mut h, "ag").is_empty(), "sized as ours");
+}
+
+/// N2 and N4 (a durable take during fullscreen): once termd says the wall owns it for
+/// good, no hold is left: fullscreen sizes it as ours and nothing is released on exit.
+#[test]
+fn a_terminal_the_wall_comes_to_own_is_sized_as_ours_and_not_released() {
+    use wall_core::conn::Role;
+    for refused_first in [true, false] {
+        let mut h = strips_on();
+        attach_terminal(&mut h, "ph", Some(handset_owner()));
+        h.settle();
+        ownership_asks(&mut h);
+        h.run_ok("wall.fullscreen on ph");
+        ownership_asks(&mut h);
+        grant_hold(&mut h, "ph", 150, 40);
+        if refused_first {
+            // The handset takes it back (Refused), then a person takes it on the wall.
+            h.wall.terminal_role("ph", Role::Attach);
+            h.wall.terminal_owner("ph", Some(handset_owner()));
+            h.wall.terminal_resized("ph", 60, 20);
+            h.settle();
+            h.wall.terminal_role("ph", Role::Own);
+        }
+        // termd: the wall owns it for good.
+        h.wall.terminal_owner(
+            "ph",
+            Some(OwnerInfo {
+                conn: 1,
+                client: "glyph3d-wall".into(),
+                transient: false,
+            }),
+        );
+        h.settle();
+        resizes_of(&mut h, "ph");
+        h.wall.set_viewport(1300.0, 800.0, 1.0);
+        h.settle();
+        assert!(
+            !resizes_of(&mut h, "ph").is_empty(),
+            "refused first: {refused_first}: sized as ours"
+        );
+        h.run_ok("wall.fullscreen off");
+        assert_eq!(
+            ownership_asks(&mut h),
+            Vec::<String>::new(),
+            "refused first: {refused_first}: the person's ownership is kept"
+        );
+    }
+}
+
+/// N4: a person's own refused take on a terminal whose hold was refused gets its prompt.
+#[test]
+fn a_persons_refused_take_on_a_held_terminal_gets_its_prompt() {
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    ownership_asks(&mut h);
+    h.wall
+        .terminal_resize_rejected("ag", wall_core::conn::ResizeRejectReason::ReadOnly);
+    h.run_ok("terminal.resize ag 90 20");
+    assert!(ownership_asks(&mut h)
+        .iter()
+        .any(|a| a == "take ag 90x20 if_vacant"));
+    assert!(!h.wall.model().asks_on_its_own("ag"), "the person's: said");
+    h.wall.terminal_resize_rejected(
+        "ag",
+        wall_core::conn::ResizeRejectReason::Owned(Some(handset_owner())),
+    );
+    assert!(
+        h.wall.model().pending_resize_confirm().is_some(),
+        "the prompt"
+    );
+}
+
+/// N3: while the window is hidden fullscreen holds nothing (the handset has its size
+/// back); shown again, it asks its hold again.
+#[test]
+fn a_hidden_window_lets_its_holds_go_and_asks_again_when_shown() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ph", Some(handset_owner()));
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ph");
+    ownership_asks(&mut h);
+    grant_hold(&mut h, "ph", 150, 40);
+    assert!(h.wall.set_window_visible(false));
+    h.settle();
+    assert_eq!(ownership_asks(&mut h), ["release ph"]);
+    h.wall.terminal_role("ph", Role::Attach);
+    h.wall.terminal_owner("ph", Some(handset_owner()));
+    h.wall.set_viewport(1300.0, 800.0, 1.0);
+    h.settle();
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "nothing while hidden"
+    );
+    assert!(h.wall.set_window_visible(true));
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].ends_with(" transient"),
+        "{asks:?}"
+    );
+}
+
+/// N2 without owner news (a termd without owner_meta): the role alone saying the wall owns
+/// it ends a refused hold, and fullscreen sizes it as ours.
+#[test]
+fn a_refused_hold_the_wall_comes_to_own_by_role_alone_is_sized_as_ours() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    ownership_asks(&mut h);
+    h.wall
+        .terminal_resize_rejected("ag", wall_core::conn::ResizeRejectReason::ReadOnly);
+    h.wall.terminal_role("ag", Role::Own);
+    h.settle();
+    resizes_of(&mut h, "ag");
+    h.wall.set_viewport(1300.0, 800.0, 1.0);
+    h.settle();
+    assert!(!resizes_of(&mut h, "ag").is_empty(), "sized as ours");
+}

@@ -1766,6 +1766,12 @@ impl App {
     /// visibility state (1 frame per active hub on window minimize/occlude; zero allocations when
     /// steady).
     pub(super) fn sync_panel_visibility(&mut self) {
+        // Fullscreen's holds follow the window as it really is (the agents feed may be kept
+        // on for a hidden window; a hold is not).
+        let seen = self.is_window_visible();
+        if let Some(wall) = &mut self.wall {
+            wall.set_window_visible(seen);
+        }
         let window_visible = self.agents_see_window();
         let (Some(wall), Some(Terminals::Live(sessions))) = (&self.wall, &mut self.terms) else {
             return;
