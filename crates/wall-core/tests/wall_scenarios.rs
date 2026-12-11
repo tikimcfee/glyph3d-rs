@@ -15882,3 +15882,97 @@ fn a_maximized_column_dissolved_by_a_remove_ends_its_maximize() {
     );
     assert!(elevated(&mut h).is_empty());
 }
+
+// ── Desktops batch (lane D3: DesktopView, overview, Wall list) ───────────────
+
+/// `Wall::desktops_view()` / `desktop_view(id)`, overview (`⌘O`), and the kit's
+/// Wall list (`Wall::shell()`) expose desktops in row order with their columns,
+/// panes, tabbed state, and waiting-agent attention.
+#[test]
+fn desktops_view_overview_and_wall_shell_reflect_desktops_and_panes() {
+    let mut h = strips_on();
+    let make_agent = |name: &str, status: &str| wall_core::bus::AgentRecord {
+        name: name.to_owned(),
+        host: Some("local".to_owned()),
+        live: true,
+        host_reachable: true,
+        status: Some(status.to_owned()),
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(
+        Some(wall_core::bus::AgentsSnapshot {
+            host: Some("local".to_owned()),
+            agents: vec![
+                make_agent("lead", "processing"),
+                make_agent("worker", "waiting"),
+            ],
+            ..Default::default()
+        }),
+        "",
+    );
+    for id in ["gx-lead", "gx-worker"] {
+        h.screens.insert(id.to_owned(), Screen::new(80, 24));
+        h.wall.terminal_appeared(TerminalAppeared::new(id, 80, 24));
+    }
+    let shell = h.spawn();
+    h.run_ok("wall.group gx-lead gx-worker");
+    let gid = h
+        .wall
+        .groups()
+        .ids()
+        .into_iter()
+        .next()
+        .expect("desktop id");
+    h.run_ok(&format!("wall.group.rename {gid} team"));
+    h.run_ok(&format!("wall.group.layout {gid} tabs"));
+    h.run_ok("wall.focus gx-lead");
+    h.pump();
+
+    let dv = h.wall.desktops_view();
+    assert_eq!(dv.rows.len(), 2, "two rows: host: and shells");
+    assert_eq!(dv.rows[0].id, "host:");
+    assert_eq!(dv.rows[1].id, "shells");
+    let team = h.wall.desktop_view(&gid).expect("team desktop");
+    assert_eq!(team.label, "team");
+    assert_eq!(team.pane_count, 2);
+    assert_eq!(team.columns.len(), 1);
+    assert!(team.columns[0].tabbed);
+    assert_eq!(team.columns[0].panes, vec!["gx-lead", "gx-worker"]);
+    assert!(
+        team.attention && team.columns[0].attention,
+        "waiting worker on inactive tab flags both desktop and column"
+    );
+
+    // Overview fits all desktops across rows, and clicking the desktop header picks & frames it.
+    h.run_ok("wall.overview on");
+    h.settle();
+    assert!(h.wall.in_overview());
+    let team_rect = h.wall.desktop_view(&gid).expect("team rect").rect;
+    h.click_world(rect_center(team_rect), MODS_NONE);
+    h.settle();
+    assert!(!h.wall.in_overview());
+    assert_eq!(
+        h.wall
+            .groups()
+            .group_of(h.wall.focused_id().expect("focused")),
+        Some(gid.clone())
+    );
+
+    // Kit's Wall list (`wall.view open wall`) lists desktops and their panes by row.
+    h.run_ok("wall.view open wall");
+    h.run_ok("wall.view.sort order");
+    let panel = h.wall.shell().and_then(|s| s.panel).expect("wall panel");
+    let ui_kit::PanelBody::List(list) = panel.body else {
+        panic!("expected Wall list view");
+    };
+    let sec_titles: Vec<&str> = list.sections.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(sec_titles, ["here", "shells"]);
+    let here = &list.sections[0];
+    assert_eq!(here.rows[0].id, format!("desktop:{gid}"));
+    assert_eq!(here.rows[0].title, "team");
+    assert_eq!(here.rows[0].depth, 0);
+    assert_eq!(here.rows[1].depth, 1);
+    assert_eq!(here.rows[2].depth, 1);
+    assert_eq!(here.rows[2].meta.as_deref(), Some("tab"));
+    let _ = shell;
+}

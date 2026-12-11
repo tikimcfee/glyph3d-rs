@@ -1,13 +1,14 @@
-//! The kit's minimap (`out/WALL-STRIPS-2026-12-11.md`): a small translucent panel
-//! in the bottom-right corner drawing [`StripsView`] (rows as bands, units as boxes
-//! with the focused unit lit and waiting-agent units dotted, and the visible viewport
-//! as an outline). Clicking a unit emits `wall.go <unit id>`; dragging the viewport
-//! outline emits `wall.pan <x> <y>`; clicking `×` emits `wall.config minimap false`.
+//! The kit's minimap (`out/WALL-DESKTOPS-2026-12-11.md`): a small translucent panel
+//! in the bottom-right corner drawing [`DesktopsView`] (rows as bands, desktops as
+//! containers with inner column slivers, the entered desktop lit, waiting-agent dots
+//! and amber slivers, and the visible viewport as an outline). Clicking a desktop emits
+//! `wall.go <desktop id>`; dragging the viewport outline emits `wall.pan <x> <y>`;
+//! clicking `×` emits `wall.config minimap false`.
 
 use ui_kit::{Rgba, Theme};
+use wall_core::desktop_view::{DesktopColumnView, DesktopView, DesktopsView};
 use wall_core::dock::UiCovers;
 use wall_core::geom::{Point, Rect};
-use wall_core::strips::StripsView;
 
 use crate::panels::{format_verb_line, layer};
 
@@ -23,7 +24,7 @@ const MAX_MAP_H: f32 = 136.0;
 /// Minimum available canvas width/height required to draw the minimap.
 const MIN_AVAIL_W: f32 = 96.0;
 const MIN_AVAIL_H: f32 = 68.0;
-/// World-space padding fraction added around `StripsView::bounds`.
+/// World-space padding fraction added around [`DesktopsView::bounds`].
 const BOUNDS_PAD_FRAC: f64 = 0.04;
 /// Minimum on-screen size of a drawn unit box so small units remain visible and clickable.
 const MIN_UNIT_W: f32 = 5.0;
@@ -99,7 +100,7 @@ impl MapTransform {
     }
 }
 
-/// Frozen mapping held across a viewport drag so expanding `StripsView::bounds`
+/// Frozen mapping held across a viewport drag so expanding [`DesktopsView::bounds`]
 /// never shifts the coordinate frame under the user's cursor.
 #[derive(Clone, Copy, Debug)]
 struct MinimapDrag {
@@ -109,7 +110,7 @@ struct MinimapDrag {
 
 /// Read-only inputs to [`show`].
 pub struct MinimapInput<'a> {
-    pub strips: &'a StripsView,
+    pub desktops: &'a DesktopsView,
     /// Canvas edges covered by the kit's chrome and docked panels (logical px).
     pub covered: UiCovers,
     /// Whether overview mode (`wall.overview`, `⌘O`) is active.
@@ -124,8 +125,10 @@ pub struct MinimapState {
     pub last_rect: Option<egui::Rect>,
     /// Hide (`×`) button rect drawn on the last pass.
     pub close_rect: Option<egui::Rect>,
-    /// Drawn unit rects `(unit_id, screen_rect)` from the last pass.
+    /// Drawn desktop rects `(desktop_id, screen_rect)` from the last pass.
     pub unit_rects: Vec<(String, egui::Rect)>,
+    /// Drawn column sliver rects `(desktop_id, sliver_rects)` from the last pass.
+    pub column_rects: Vec<(String, Vec<egui::Rect>)>,
     /// Drawn viewport outline rect from the last pass.
     pub viewport_rect: Option<egui::Rect>,
 }
@@ -137,27 +140,26 @@ impl MinimapState {
         self.last_rect = None;
         self.close_rect = None;
         self.unit_rects.clear();
+        self.column_rects.clear();
         self.viewport_rect = None;
     }
 }
 
-struct DrawnUnit<'a> {
-    id: &'a str,
-    label: &'a str,
+struct DrawnDesktop<'a> {
+    desktop: &'a DesktopView,
     row_label: Option<&'a str>,
-    group: bool,
-    focused: bool,
-    attention: bool,
     floating: bool,
     rect: egui::Rect,
+    slivers: Vec<egui::Rect>,
+    has_header_stripe: bool,
 }
 
 /// Draw the minimap in the bottom-right corner above the status bar and clear of
 /// `input.covered`. Returns `true` when the minimap was drawn.
-pub fn show(
+pub fn show<'a>(
     ctx: &egui::Context,
     theme: &Theme,
-    input: &MinimapInput<'_>,
+    input: &MinimapInput<'a>,
     state: &mut MinimapState,
     out: &mut Vec<String>,
 ) -> bool {
@@ -166,8 +168,7 @@ pub fn show(
         state.drag = None;
     }
 
-    let has_units =
-        input.strips.rows.iter().any(|r| !r.units.is_empty()) || !input.strips.floating.is_empty();
+    let has_desktops = !input.desktops.is_empty();
     let screen = ctx.content_rect();
     let covered = input
         .covered
@@ -183,14 +184,14 @@ pub fn show(
     let margin = theme.space.md;
     let avail_w = body.width() - margin * 2.0;
     let avail_h = body.height() - margin * 2.0;
-    if !has_units || avail_w < MIN_AVAIL_W || avail_h < MIN_AVAIL_H {
+    if !has_desktops || avail_w < MIN_AVAIL_W || avail_h < MIN_AVAIL_H {
         state.clear();
         return false;
     }
 
     let panel_w = MAX_PANEL_W.min(avail_w);
-    let bw = input.strips.bounds.width().max(1.0) as f32;
-    let bh = input.strips.bounds.height().max(1.0) as f32;
+    let bw = input.desktops.bounds.width().max(1.0) as f32;
+    let bh = input.desktops.bounds.height().max(1.0) as f32;
     let map_w = (panel_w - MAP_PAD * 2.0).max(16.0);
     let max_map_h = MAX_MAP_H.min((avail_h - HEADER_H - MAP_PAD * 2.0).max(16.0));
     let min_map_h = MIN_MAP_H.min(max_map_h);
@@ -207,39 +208,38 @@ pub fn show(
         egui::pos2(panel_rect.max.x - MAP_PAD, panel_rect.max.y - MAP_PAD),
     );
 
-    let base_transform = MapTransform::new(input.strips.bounds, map_rect);
+    let base_transform = MapTransform::new(input.desktops.bounds, map_rect);
     let transform = state.drag.map_or(base_transform, |d| d.transform);
 
-    let attention_count = input.strips.units().filter(|u| u.attention).count();
-    let mut drawn_units: Vec<DrawnUnit<'_>> = Vec::new();
-    for row in &input.strips.rows {
-        for u in &row.units {
-            drawn_units.push(DrawnUnit {
-                id: &u.id,
-                label: &u.label,
-                row_label: Some(&row.label),
-                group: u.group,
-                focused: u.focused,
-                attention: u.attention,
-                floating: false,
-                rect: clamp_unit_rect(transform.project_rect(u.rect), map_rect),
-            });
+    let attention_count = input.desktops.desktops().filter(|d| d.attention).count();
+    let any_entered = input.desktops.entered.is_some();
+    let mut drawn: Vec<DrawnDesktop<'a>> = Vec::new();
+    let push_desktop = |drawn: &mut Vec<DrawnDesktop<'a>>,
+                        d: &'a DesktopView,
+                        row_label: Option<&'a str>,
+                        floating: bool| {
+        let rect = clamp_unit_rect(transform.project_rect(d.rect), map_rect);
+        let has_header_stripe = d.group && rect.height() >= 8.0;
+        let slivers = project_column_slivers(rect, &d.columns, has_header_stripe);
+        drawn.push(DrawnDesktop {
+            desktop: d,
+            row_label,
+            floating,
+            rect,
+            slivers,
+            has_header_stripe,
+        });
+    };
+    for row in &input.desktops.rows {
+        for d in &row.desktops {
+            push_desktop(&mut drawn, d, Some(&row.label), false);
         }
     }
-    for u in &input.strips.floating {
-        drawn_units.push(DrawnUnit {
-            id: &u.id,
-            label: &u.label,
-            row_label: None,
-            group: u.group,
-            focused: u.focused,
-            attention: u.attention,
-            floating: true,
-            rect: clamp_unit_rect(transform.project_rect(u.rect), map_rect),
-        });
+    for d in &input.desktops.floating {
+        push_desktop(&mut drawn, d, None, true);
     }
 
-    let vp_rect = clamp_viewport_rect(transform.project_rect(input.strips.viewport), map_rect);
+    let vp_rect = clamp_viewport_rect(transform.project_rect(input.desktops.viewport), map_rect);
 
     let mut close_rect_out = None;
     egui::Area::new(egui::Id::new("kit_minimap"))
@@ -359,15 +359,15 @@ pub fn show(
                 .hovered()
                 .then(|| ctx.input(|i| i.pointer.hover_pos()))
                 .flatten();
-            let hovered_unit_idx = if state.drag.is_none() {
-                hover_pos.and_then(|pos| hit_unit(&drawn_units, pos))
+            let hovered_idx = if state.drag.is_none() {
+                hover_pos.and_then(|pos| hit_desktop(&drawn, pos))
             } else {
                 None
             };
 
             // 1. Row bands (one translucent horizontal band per non-empty row).
-            for row in &input.strips.rows {
-                let row_rects: Vec<Rect> = row.units.iter().map(|u| u.rect).collect();
+            for row in &input.desktops.rows {
+                let row_rects: Vec<Rect> = row.desktops.iter().map(|d| d.rect).collect();
                 if let Some(u_rect) = wall_core::layout::union_rect(&row_rects) {
                     let band = transform
                         .project_rect(u_rect)
@@ -385,52 +385,108 @@ pub fn show(
                 }
             }
 
-            // 2. Unit boxes (focused lit, attention dotted, groups with a slim header stripe).
-            for (idx, u) in drawn_units.iter().enumerate() {
-                let is_hovered = hovered_unit_idx == Some(idx);
-                let (fill, stroke) = if u.focused {
+            // 2. Desktop containers with inner column slivers, entered highlight, and
+            //    waiting-agent dots.
+            for (idx, item) in drawn.iter().enumerate() {
+                let d = item.desktop;
+                let is_hovered = hovered_idx == Some(idx);
+                let is_lit = d.entered || (!any_entered && d.focused);
+                let (fill, stroke) = if d.entered {
                     (
-                        c(theme.accent.with_alpha(88)),
+                        c(theme.accent.with_alpha(72)),
                         egui::Stroke::new(1.5, c(theme.accent)),
+                    )
+                } else if is_lit {
+                    (
+                        c(theme.accent.with_alpha(52)),
+                        egui::Stroke::new(1.25, c(theme.accent.with_alpha(225))),
                     )
                 } else if is_hovered {
                     (
                         c(theme.surface.selected.with_alpha(245)),
                         egui::Stroke::new(1.0, c(theme.text.secondary)),
                     )
-                } else if u.attention {
+                } else if d.attention {
                     (
-                        c(theme.surface.selected.with_alpha(235)),
+                        c(theme.surface.panel.with_alpha(235)),
                         egui::Stroke::new(1.0, c(theme.tone.warn.with_alpha(210))),
                     )
-                } else if u.floating {
+                } else if item.floating {
                     (
-                        c(theme.surface.selected.with_alpha(160)),
-                        egui::Stroke::new(1.0, c(theme.text.muted.with_alpha(180))),
+                        c(theme.surface.panel.with_alpha(175)),
+                        egui::Stroke::new(1.0, c(theme.text.muted.with_alpha(170))),
                     )
                 } else {
                     (
-                        c(theme.surface.selected.with_alpha(235)),
-                        egui::Stroke::new(1.0, c(theme.text.muted.with_alpha(170))),
+                        c(theme.surface.panel.with_alpha(230)),
+                        egui::Stroke::new(1.0, c(theme.border.strong.with_alpha(205))),
                     )
                 };
-                p.rect(u.rect, 1.5, fill, stroke, egui::StrokeKind::Inside);
-                if u.group && u.rect.height() >= 6.0 {
+                p.rect(item.rect, 1.5, fill, stroke, egui::StrokeKind::Inside);
+                if item.has_header_stripe {
                     let stripe = egui::Rect::from_min_max(
-                        egui::pos2(u.rect.min.x + 1.0, u.rect.min.y + 1.0),
-                        egui::pos2(u.rect.max.x - 1.0, (u.rect.min.y + 3.0).min(u.rect.max.y)),
+                        egui::pos2(item.rect.min.x + 1.0, item.rect.min.y + 1.0),
+                        egui::pos2(
+                            item.rect.max.x - 1.0,
+                            (item.rect.min.y + 2.8).min(item.rect.max.y),
+                        ),
                     );
-                    let stripe_ink = if u.focused {
-                        theme.accent.with_alpha(170)
+                    let stripe_ink = if d.entered {
+                        theme.accent.with_alpha(200)
+                    } else if is_lit {
+                        theme.accent.with_alpha(150)
                     } else {
-                        theme.border.strong.with_alpha(230)
+                        theme.border.strong.with_alpha(220)
                     };
                     p.rect_filled(stripe, 0.5, c(stripe_ink));
                 }
-                if u.attention {
+                for (col, sliver) in d.columns.iter().zip(&item.slivers) {
+                    let (s_fill, s_stroke) = if col.attention {
+                        (
+                            c(theme.tone.warn.with_alpha(130)),
+                            egui::Stroke::new(0.75, c(theme.tone.warn.with_alpha(220))),
+                        )
+                    } else if col.active && is_lit {
+                        (
+                            c(theme.accent.with_alpha(145)),
+                            egui::Stroke::new(0.75, c(theme.accent.with_alpha(230))),
+                        )
+                    } else if col.active && d.focused {
+                        (
+                            c(theme.accent.with_alpha(95)),
+                            egui::Stroke::new(0.5, c(theme.accent.with_alpha(180))),
+                        )
+                    } else {
+                        (
+                            c(theme.surface.selected.with_alpha(225)),
+                            egui::Stroke::new(0.5, c(theme.border.strong.with_alpha(165))),
+                        )
+                    };
+                    p.rect(*sliver, 1.0, s_fill, s_stroke, egui::StrokeKind::Inside);
+                    if col.tabbed && col.panes.len() > 1 && sliver.height() >= 6.0 {
+                        let cap = egui::Rect::from_min_max(
+                            sliver.min,
+                            egui::pos2(sliver.max.x, (sliver.min.y + 1.5).min(sliver.max.y)),
+                        );
+                        p.rect_filled(cap, 0.5, c(theme.text.secondary.with_alpha(180)));
+                    } else if !col.tabbed && col.panes.len() > 1 && sliver.height() >= 8.0 {
+                        let splits = col.panes.len().min(4);
+                        for k in 1..splits {
+                            let y = sliver.min.y + sliver.height() * (k as f32 / splits as f32);
+                            p.line_segment(
+                                [
+                                    egui::pos2(sliver.min.x + 0.5, y),
+                                    egui::pos2(sliver.max.x - 0.5, y),
+                                ],
+                                egui::Stroke::new(0.5, c(theme.surface.panel.with_alpha(190))),
+                            );
+                        }
+                    }
+                }
+                if d.attention {
                     let dot_center = egui::pos2(
-                        (u.rect.max.x - 1.0).clamp(map_rect.min.x + 4.0, map_rect.max.x - 4.0),
-                        (u.rect.min.y + 1.0).clamp(map_rect.min.y + 4.0, map_rect.max.y - 4.0),
+                        (item.rect.max.x - 1.0).clamp(map_rect.min.x + 4.0, map_rect.max.x - 4.0),
+                        (item.rect.min.y + 1.0).clamp(map_rect.min.y + 4.0, map_rect.max.y - 4.0),
                     );
                     p.circle_filled(dot_center, 4.0, c(theme.surface.panel));
                     p.circle_filled(dot_center, 2.8, c(theme.tone.warn));
@@ -455,14 +511,27 @@ pub fn show(
             // Cursor & hover tooltip.
             if dragging {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if let Some(idx) = hovered_unit_idx {
-                let u = &drawn_units[idx];
+            } else if let Some(idx) = hovered_idx {
+                let item = &drawn[idx];
+                let d = item.desktop;
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                let mut tip = u.label.to_owned();
-                if let Some(row_label) = u.row_label {
+                let mut tip = d.label.clone();
+                if let Some(row_label) = item.row_label {
                     tip.push_str(&format!(" · {row_label}"));
                 }
-                if u.attention {
+                if d.columns.len() > 1 {
+                    tip.push_str(&format!(
+                        " · {} cols, {} panes",
+                        d.columns.len(),
+                        d.pane_count
+                    ));
+                } else if d.pane_count > 1 {
+                    tip.push_str(&format!(" · {} panes", d.pane_count));
+                }
+                if d.entered {
+                    tip.push_str(" · entered");
+                }
+                if d.attention {
                     tip.push_str(" · waiting");
                 }
                 let _ = resp.clone().on_hover_text(tip);
@@ -479,7 +548,7 @@ pub fn show(
                 }) {
                     let p_world = base_transform.to_world(press);
                     let grab_offset = if vp_rect.expand(6.0).contains(press) {
-                        let vp = input.strips.viewport;
+                        let vp = input.desktops.viewport;
                         (
                             0.5 * (vp.min_x + vp.max_x) - p_world.x,
                             0.5 * (vp.min_y + vp.max_y) - p_world.y,
@@ -500,7 +569,7 @@ pub fn show(
                     let p_world = drag.transform.to_world(pos);
                     let tx = p_world.x + drag.grab_offset.0;
                     let ty = p_world.y + drag.grab_offset.1;
-                    let vp = input.strips.viewport;
+                    let vp = input.desktops.viewport;
                     let cur_cx = 0.5 * (vp.min_x + vp.max_x);
                     let cur_cy = 0.5 * (vp.min_y + vp.max_y);
                     if (tx - cur_cx).hypot(ty - cur_cy) > 1e-3 {
@@ -515,13 +584,13 @@ pub fn show(
             if resp.drag_stopped() {
                 state.drag = None;
             }
-            // Click a unit -> `wall.go <unit id>`; click empty space -> `wall.pan <x> <y>`.
+            // Click a desktop -> `wall.go <desktop id>`; click empty space -> `wall.pan <x> <y>`.
             if resp.clicked_by(egui::PointerButton::Primary) {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    if let Some(idx) = hit_unit(&drawn_units, pos) {
+                    if let Some(idx) = hit_desktop(&drawn, pos) {
                         out.push(format_verb_line(&[
                             "wall.go".into(),
-                            drawn_units[idx].id.to_owned(),
+                            drawn[idx].desktop.id.clone(),
                         ]));
                     } else {
                         let p_world = transform.to_world(pos);
@@ -540,12 +609,65 @@ pub fn show(
 
     state.last_rect = Some(panel_rect);
     state.close_rect = close_rect_out;
-    state.unit_rects = drawn_units
+    state.unit_rects = drawn
         .iter()
-        .map(|u| (u.id.to_owned(), u.rect))
+        .map(|item| (item.desktop.id.clone(), item.rect))
+        .collect();
+    state.column_rects = drawn
+        .iter()
+        .map(|item| (item.desktop.id.clone(), item.slivers.clone()))
         .collect();
     state.viewport_rect = Some(vp_rect);
     true
+}
+
+/// Lay out one horizontal sliver per column strictly inside `desktop_screen`,
+/// proportional to each column's world width with a 1 px gutter between adjacent columns.
+fn project_column_slivers(
+    desktop_screen: egui::Rect,
+    columns: &[DesktopColumnView],
+    has_header_stripe: bool,
+) -> Vec<egui::Rect> {
+    if columns.is_empty() {
+        return Vec::new();
+    }
+    let top_inset = if has_header_stripe { 3.5 } else { 1.5 };
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(desktop_screen.min.x + 1.5, desktop_screen.min.y + top_inset),
+        egui::pos2(desktop_screen.max.x - 1.5, desktop_screen.max.y - 1.5),
+    );
+    if inner.width() < 3.0 || inner.height() < 2.5 {
+        return Vec::new();
+    }
+    let n = columns.len();
+    let gap = if n > 1 && inner.width() >= (n as f32) * 3.0 {
+        1.0_f32
+    } else {
+        0.0
+    };
+    let usable_w = (inner.width() - gap * ((n - 1) as f32)).max(1.0);
+    let weights: Vec<f32> = columns
+        .iter()
+        .map(|col| (col.rect.width().max(0.0) as f32).max(1e-3))
+        .collect();
+    let total_w: f32 = weights.iter().sum::<f32>().max(1e-3);
+    let min_sw = (usable_w / (n as f32)).min(1.0);
+    let mut out = Vec::with_capacity(n);
+    let mut x = inner.min.x;
+    for (i, w) in weights.into_iter().enumerate() {
+        let remaining = (inner.max.x - x).max(0.0);
+        let sw = if i + 1 == n {
+            remaining
+        } else {
+            (usable_w * (w / total_w)).max(min_sw).min(remaining)
+        };
+        out.push(egui::Rect::from_min_max(
+            egui::pos2(x, inner.min.y),
+            egui::pos2((x + sw).min(inner.max.x), inner.max.y),
+        ));
+        x = (x + sw + gap).min(inner.max.x);
+    }
+    out
 }
 
 fn clamp_unit_rect(projected: egui::Rect, map_rect: egui::Rect) -> egui::Rect {
@@ -570,22 +692,52 @@ fn clamp_viewport_rect(projected: egui::Rect, map_rect: egui::Rect) -> egui::Rec
     clamp_unit_rect(projected, map_rect)
 }
 
-fn hit_unit(units: &[DrawnUnit<'_>], pos: egui::Pos2) -> Option<usize> {
-    units
+fn hit_desktop(desktops: &[DrawnDesktop<'_>], pos: egui::Pos2) -> Option<usize> {
+    desktops
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, u)| u.rect.expand(2.0).contains(pos))
+        .find(|(_, d)| d.rect.expand(2.0).contains(pos))
         .map(|(idx, _)| idx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wall_core::strips::{RowView, UnitView};
+    use wall_core::desktop_view::{DesktopColumnView, DesktopRowView, DesktopView, DesktopsView};
 
-    fn sample_strips() -> StripsView {
-        let u1 = UnitView {
+    fn single_col_desktop(
+        id: &str,
+        group: bool,
+        label: &str,
+        rect: Rect,
+        focused: bool,
+        attention: bool,
+    ) -> DesktopView {
+        DesktopView {
+            id: id.into(),
+            group,
+            label: label.into(),
+            rect,
+            columns: vec![DesktopColumnView {
+                rect,
+                panes: vec![id.into()],
+                active_pane: 0,
+                active: true,
+                tabbed: false,
+                full_width: false,
+                attention,
+            }],
+            active_column: 0,
+            pane_count: 1,
+            entered: false,
+            focused,
+            attention,
+        }
+    }
+
+    fn sample_strips() -> DesktopsView {
+        let u1 = DesktopView {
             id: "g1".into(),
             group: true,
             label: "team".into(),
@@ -595,35 +747,68 @@ mod tests {
                 max_x: 80.0,
                 max_y: 160.0,
             },
+            columns: vec![
+                DesktopColumnView {
+                    rect: Rect {
+                        min_x: 2.0,
+                        min_y: 102.0,
+                        max_x: 38.0,
+                        max_y: 158.0,
+                    },
+                    panes: vec!["t1".into(), "t2".into()],
+                    active_pane: 0,
+                    active: true,
+                    tabbed: false,
+                    full_width: false,
+                    attention: false,
+                },
+                DesktopColumnView {
+                    rect: Rect {
+                        min_x: 42.0,
+                        min_y: 102.0,
+                        max_x: 78.0,
+                        max_y: 158.0,
+                    },
+                    panes: vec!["t3".into()],
+                    active_pane: 0,
+                    active: false,
+                    tabbed: false,
+                    full_width: false,
+                    attention: false,
+                },
+            ],
+            active_column: 0,
+            pane_count: 3,
+            entered: false,
             focused: true,
             attention: false,
         };
-        let u2 = UnitView {
-            id: "gx-bot".into(),
-            group: false,
-            label: "bot".into(),
-            rect: Rect {
+        let u2 = single_col_desktop(
+            "gx-bot",
+            false,
+            "bot",
+            Rect {
                 min_x: 100.0,
                 min_y: 100.0,
                 max_x: 180.0,
                 max_y: 160.0,
             },
-            focused: false,
-            attention: true,
-        };
-        let u3 = UnitView {
-            id: "t3".into(),
-            group: false,
-            label: "shell".into(),
-            rect: Rect {
+            false,
+            true,
+        );
+        let u3 = single_col_desktop(
+            "t3",
+            false,
+            "shell",
+            Rect {
                 min_x: 0.0,
                 min_y: 0.0,
                 max_x: 90.0,
                 max_y: 50.0,
             },
-            focused: false,
-            attention: false,
-        };
+            false,
+            false,
+        );
         let viewport = Rect {
             min_x: -10.0,
             min_y: 80.0,
@@ -636,20 +821,21 @@ mod tests {
             max_x: 180.0,
             max_y: 180.0,
         };
-        StripsView {
+        DesktopsView {
             rows: vec![
-                RowView {
+                DesktopRowView {
                     id: "host:".into(),
                     label: "here".into(),
-                    units: vec![u1, u2],
+                    desktops: vec![u1, u2],
                 },
-                RowView {
+                DesktopRowView {
                     id: "shells".into(),
                     label: "shells".into(),
-                    units: vec![u3],
+                    desktops: vec![u3],
                 },
             ],
             floating: Vec::new(),
+            entered: None,
             viewport,
             bounds,
         }
@@ -659,7 +845,7 @@ mod tests {
         ctx: &egui::Context,
         time: f64,
         events: Vec<egui::Event>,
-        strips: &StripsView,
+        desktops: &DesktopsView,
         covered_left: f32,
         in_overview: bool,
         state: &mut MinimapState,
@@ -681,7 +867,7 @@ mod tests {
                 ui.ctx(),
                 &theme,
                 &MinimapInput {
-                    strips,
+                    desktops,
                     covered: UiCovers {
                         left: f64::from(covered_left),
                         right: 0.0,
@@ -701,11 +887,11 @@ mod tests {
         ctx: &egui::Context,
         time: f64,
         events: Vec<egui::Event>,
-        strips: &StripsView,
+        desktops: &DesktopsView,
         covered_left: f32,
         state: &mut MinimapState,
     ) -> (Vec<String>, bool, egui::FullOutput) {
-        run_pass_opts(ctx, time, events, strips, covered_left, false, state)
+        run_pass_opts(ctx, time, events, desktops, covered_left, false, state)
     }
 
     fn button_kind(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
@@ -885,7 +1071,7 @@ mod tests {
             &ctx,
             0.0,
             Vec::new(),
-            &StripsView::default(),
+            &DesktopsView::default(),
             48.0,
             &mut state,
         );
@@ -1053,21 +1239,21 @@ mod tests {
         // Leave exactly MIN_AVAIL_W so panel_w == MIN_AVAIL_W (96 px).
         let covered_left = 1400.0 - MIN_AVAIL_W - margin * 2.0;
         let mut strips = sample_strips();
-        // Add 11 more waiting units (12 total) to stress a 2-digit badge at minimum width.
+        // Add 11 more waiting desktops (12 total) to stress a 2-digit badge at minimum width.
         for i in 0..11 {
-            strips.rows[0].units.push(UnitView {
-                id: format!("gx-wait-{i}"),
-                group: false,
-                label: format!("w{i}"),
-                rect: Rect {
+            strips.rows[0].desktops.push(single_col_desktop(
+                &format!("gx-wait-{i}"),
+                false,
+                &format!("w{i}"),
+                Rect {
                     min_x: 200.0 + f64::from(i) * 40.0,
                     min_y: 100.0,
                     max_x: 230.0 + f64::from(i) * 40.0,
                     max_y: 150.0,
                 },
-                focused: false,
-                attention: true,
-            });
+                false,
+                true,
+            ));
         }
 
         let mut state = MinimapState::default();
@@ -1150,5 +1336,144 @@ mod tests {
             }
         });
         assert!(saw_full_overview, "wide minimap shows full OVERVIEW label");
+    }
+
+    #[test]
+    fn minimap_draws_column_slivers_entered_highlight_and_attention_column() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = crate::kit::configured_theme();
+        let accent = c(theme.accent);
+        let warn_stroke = c(theme.tone.warn.with_alpha(220));
+
+        // Build a 3-column desktop (1/3 + 2/3-ish widths, 3rd col waiting & tabbed) that is
+        // entered, plus a 1-column idle desktop.
+        let mut view = sample_strips();
+        view.entered = Some("g1".into());
+        let g1 = &mut view.rows[0].desktops[0];
+        g1.entered = true;
+        g1.attention = true;
+        g1.pane_count = 5;
+        g1.columns = vec![
+            DesktopColumnView {
+                rect: Rect {
+                    min_x: 2.0,
+                    min_y: 102.0,
+                    max_x: 22.0,
+                    max_y: 158.0,
+                },
+                panes: vec!["p1".into(), "p2".into()],
+                active_pane: 0,
+                active: true,
+                tabbed: false,
+                full_width: false,
+                attention: false,
+            },
+            DesktopColumnView {
+                rect: Rect {
+                    min_x: 24.0,
+                    min_y: 102.0,
+                    max_x: 64.0,
+                    max_y: 158.0,
+                },
+                panes: vec!["p3".into()],
+                active_pane: 0,
+                active: false,
+                tabbed: false,
+                full_width: false,
+                attention: false,
+            },
+            DesktopColumnView {
+                rect: Rect {
+                    min_x: 66.0,
+                    min_y: 102.0,
+                    max_x: 80.0,
+                    max_y: 158.0,
+                },
+                panes: vec!["p4".into(), "p5".into()],
+                active_pane: 0,
+                active: false,
+                tabbed: true,
+                full_width: false,
+                attention: true,
+            },
+        ];
+
+        let mut state = MinimapState::default();
+        let _ = run_pass(&ctx, 0.0, Vec::new(), &view, 48.0, &mut state);
+        let (_, shown, full) = run_pass(&ctx, 0.5, Vec::new(), &view, 48.0, &mut state);
+        assert!(shown);
+
+        let g1_rect = state
+            .unit_rects
+            .iter()
+            .find(|(id, _)| id == "g1")
+            .expect("g1 desktop rect")
+            .1;
+        let slivers = &state
+            .column_rects
+            .iter()
+            .find(|(id, _)| id == "g1")
+            .expect("g1 slivers")
+            .1;
+        assert_eq!(
+            slivers.len(),
+            3,
+            "three column slivers inside g1: {slivers:?}"
+        );
+        for s in slivers {
+            assert!(
+                s.min.x >= g1_rect.min.x
+                    && s.max.x <= g1_rect.max.x
+                    && s.min.y >= g1_rect.min.y
+                    && s.max.y <= g1_rect.max.y,
+                "sliver {s:?} must stay strictly inside desktop rect {g1_rect:?}"
+            );
+        }
+        assert!(
+            slivers[0].max.x < slivers[1].min.x && slivers[1].max.x < slivers[2].min.x,
+            "adjacent column slivers must have a visible gutter: {slivers:?}"
+        );
+        assert!(
+            slivers[1].width() > slivers[0].width() * 1.4,
+            "wider column (40 wu) must draw wider sliver than narrow column (20 wu): {slivers:?}"
+        );
+
+        let mut saw_entered_border = false;
+        let mut saw_warn_sliver = false;
+        let mut saw_warn_dot = false;
+        walk_shapes(&full.shapes, &mut |shape| match shape {
+            egui::epaint::Shape::Rect(r) => {
+                let is_g1 = (r.rect.min - g1_rect.min).length() < 0.5
+                    && (r.rect.max - g1_rect.max).length() < 0.5;
+                if is_g1 && r.stroke.color == accent {
+                    saw_entered_border = true;
+                }
+                let is_warn_col = (r.rect.min - slivers[2].min).length() < 0.5
+                    && (r.rect.max - slivers[2].max).length() < 0.5;
+                if is_warn_col && r.stroke.color == warn_stroke {
+                    saw_warn_sliver = true;
+                }
+            }
+            egui::epaint::Shape::Circle(cs)
+                if cs.fill == c(theme.tone.warn)
+                    && (cs.center - g1_rect.right_top()).length() < 8.0 =>
+            {
+                saw_warn_dot = true;
+            }
+            _ => {}
+        });
+        assert!(
+            saw_entered_border,
+            "entered desktop g1 must be bordered in accent"
+        );
+        assert!(
+            saw_warn_sliver,
+            "waiting column sliver 2 must be highlighted in warn"
+        );
+        assert!(
+            saw_warn_dot,
+            "waiting desktop g1 must show amber attention dot"
+        );
     }
 }

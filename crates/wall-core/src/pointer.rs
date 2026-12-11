@@ -828,6 +828,11 @@ pub trait PointerHost {
         None
     }
 
+    /// Whether group `group_id` is a desktop (desktops: a click on its header enters it).
+    fn is_desktop(&self, _group_id: &str) -> bool {
+        false
+    }
+
     /// Whether the wall's rows (`crate::strips`) take a drag of `id` (a terminal or a
     /// top-level group) at `world`: a unit's always while they are on; a column
     /// member's once it is off its own column (inside it, the column reorders).
@@ -2165,6 +2170,9 @@ impl WallPointer {
                     let mut cmd = vec!["wall.fleet.open".to_owned(), "tasks".to_owned()];
                     cmd.extend(task);
                     host.run_command(&cmd);
+                } else if host.is_desktop(&group) {
+                    // A click on a desktop's header enters it.
+                    host.run_command(&["wall.desk.enter".to_owned(), group]);
                 } else {
                     host.bring_group_to_front(&group);
                     let mut cmd = vec!["wall.select".to_owned()];

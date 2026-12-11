@@ -709,6 +709,7 @@ fn value_display(v: &Value) -> String {
 const NO_HISTORY: &str = "this wall keeps no layout history";
 
 const NO_STRIPS: &str = "this wall has no strips";
+const NO_DESKS: &str = "this wall has no desktops";
 
 pub trait WallApi {
     // ── Terminals, visibility, focus & framing ───────────────────────────
@@ -800,6 +801,32 @@ pub trait WallApi {
     /// `wall.strip.move <left|right|up|down>`: move the focused unit along the rows.
     fn strip_move(&mut self, _dir: &str) -> Result<String, String> {
         Err(NO_STRIPS.into())
+    }
+    /// `wall.desk.enter <id>`: enter a desktop (by its id or a pane's): the camera frames
+    /// its view; the desktop entered.
+    fn desk_enter(&mut self, _id: &str) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.leave`: back to the canvas.
+    fn desk_leave(&mut self) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.size <w> <h>|fit [id]` and `wall.desk.scale <f> [id]`: a desktop's own view
+    /// size (`None`: fit the viewport) and its drawn scale (default: the focused one's).
+    fn desk_size(
+        &mut self,
+        _size: Option<(f64, f64)>,
+        _id: Option<&str>,
+    ) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    fn desk_scale(&mut self, _scale: f64, _id: Option<&str>) -> Result<String, String> {
+        Err(NO_DESKS.into())
+    }
+    /// `wall.desk.send <desktop> [id]`: pane `id` (default: the focused one) into another
+    /// desktop as a new column.
+    fn desk_send_to(&mut self, _to: &str, _id: Option<&str>) -> Result<String, String> {
+        Err(NO_DESKS.into())
     }
     /// `wall.strip.consume <left|right> [id]`: terminal `id` (default: the focused
     /// one, else focused first) into the next column, or out of its own.
@@ -1832,6 +1859,86 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 format!("sorted: {n} row(s) changed order"),
                 Some(json!({ "rows": n })),
             ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.enter",
+        "<id>",
+        "Enter a desktop (by its id, or a pane's: its desktop, that pane active): the camera frames the desktop's view, with no resize (⌘1…⌘9, a click on its header)",
+        |args, wall| {
+            let Some(id) = args.first().filter(|a| !a.is_empty()) else {
+                return Err("name a desktop".into());
+            };
+            let said = wall.desk_enter(id)?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.size",
+        "<w> <h>|fit [desktop]",
+        "Give a desktop (default: the focused pane's) its own view size in world units, its columns laid out for it; fit: back to the canvas viewport's",
+        |args, wall| {
+            let (size, rest) = match args.first().map(String::as_str) {
+                Some("fit") => (None, &args[1..]),
+                Some(w) => {
+                    let parse = |v: Option<&String>, what: &str| -> Result<f64, String> {
+                        v.and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .ok_or_else(|| format!("wall.desk.size: {what} must be a number above 0"))
+                    };
+                    let w = parse(Some(&w.to_owned()), "w")?;
+                    let h = parse(args.get(1), "h")?;
+                    (Some((w, h)), args.get(2..).unwrap_or(&[]))
+                }
+                None => return Err("wall.desk.size takes <w> <h> or fit".into()),
+            };
+            let said = wall.desk_size(size, rest.first().map(String::as_str))?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.scale",
+        "<f> [desktop]",
+        "Draw a desktop (default: the focused pane's) larger or smaller than laid out (1 = as laid out); its panes keep their sizes",
+        |args, wall| {
+            let scale = args
+                .first()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| "wall.desk.scale: a number above 0".to_owned())?;
+            let said = wall.desk_scale(scale, args.get(1).map(String::as_str))?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.send",
+        "<desktop> [id]",
+        "Move a pane (default: the focused one) into another desktop, as a new column right of its active one; focus goes with it",
+        |args, wall| {
+            let Some(to) = args.first().filter(|a| !a.is_empty()) else {
+                return Err("name a desktop".into());
+            };
+            let said = wall.desk_send_to(to, args.get(1).map(String::as_str))?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.desk.leave",
+        "",
+        "Leave the entered desktop for the canvas, the camera back where it was (⌘Esc)",
+        |_args, wall| {
+            let said = wall.desk_leave()?;
+            Ok(CommandReply::ok(said, None))
         },
     );
 
@@ -5591,8 +5698,9 @@ mod tests {
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
         // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.column.width
-        // + wall.overview + wall.pan + wall.strip.{focus,move,consume,float,sort} + call + help.
-        assert_eq!(cmds.len(), 139);
+        // + wall.overview + wall.pan + wall.strip.{focus,move,consume,float,sort}
+        // + wall.desk.{enter,leave,send,size,scale} + call + help.
+        assert_eq!(cmds.len(), 144);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

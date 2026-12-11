@@ -25,6 +25,7 @@ pub mod commands;
 pub mod config;
 pub mod conn;
 pub mod desktop;
+pub mod desktop_view;
 pub mod dock;
 pub mod fleet;
 pub mod focus_publish;

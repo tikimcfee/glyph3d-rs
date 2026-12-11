@@ -486,6 +486,7 @@ mod tests {
             bus,
             terminals: &[],
             groups,
+            desktops: None,
             focused: None,
             termd: (Tone::Ok, "termd".into()),
             mode: None,
