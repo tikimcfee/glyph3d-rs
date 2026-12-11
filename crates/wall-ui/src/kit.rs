@@ -10,6 +10,7 @@ use ui_kit::{
     Action, ActivityBar, ActivityItem, Badge, Block, Detail, Fact, Icon, Intent, ListView, Modal,
     Panel, PanelBody, Rgba, Row, Section, Shell, StatusBar, StatusItem, Theme, Toast, Tone,
 };
+use wall_core::dock::UiCovers;
 
 use crate::panels::layer;
 use crate::panels::text::{clean_line, clean_text, MIN_WRAP_W};
@@ -159,15 +160,16 @@ fn wrapped(
 }
 
 /// Draw `shell` over the canvas; the verb lines it asks for go to `out`. Returns how
-/// far from the left edge the shell covers the canvas (the rail, and the side panel
-/// when one is open), in points, so the camera can frame what it shows beside them.
+/// far from each edge the shell covers the canvas (the rail and open side panel on the
+/// left, the status bar on the bottom), in points, so fullscreen, framing, reveal, and
+/// the minimap's viewport keep clear of them.
 pub fn show(
     ctx: &egui::Context,
     theme: &Theme,
     shell: &Shell,
     state: &mut KitState,
     out: &mut Vec<String>,
-) -> f32 {
+) -> UiCovers {
     let screen = ctx.content_rect();
     let status_h = theme.size.status_bar;
     let bar_w = rail_width(theme, &shell.activity);
@@ -182,9 +184,9 @@ pub fn show(
     if ctx.dragged_id() != Some(grip) && ctx.drag_stopped_id() != Some(grip) {
         state.panel_drag = None;
     }
-    let mut covered = bar_w;
+    let mut covered_left = bar_w;
     if let Some(panel) = &shell.panel {
-        covered =
+        covered_left =
             side_panel(ctx, theme, panel, body.min.x + bar_w, body, state, out) - screen.min.x;
     }
     status_bar(ctx, theme, &shell.status, screen, state, out);
@@ -195,7 +197,12 @@ pub fn show(
     // A field's buffer lives while its field is drawn (a page closed lets its text go).
     let drawn = std::mem::take(&mut state.drawn_fields);
     state.fields.retain(|id, _| drawn.contains(id));
-    covered
+    UiCovers {
+        left: f64::from(covered_left),
+        right: 0.0,
+        top: 0.0,
+        bottom: f64::from(status_h),
+    }
 }
 
 /// An area that is exactly `rect`: it takes the pointer there and nowhere else. Left to egui,
@@ -1870,7 +1877,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = Vec::new();
-            let mut got = 0.0;
+            let mut got = UiCovers::default();
             let _ = crate::ui::headless_pass(&ctx, raw, |ui| {
                 got = show(ui.ctx(), &theme, shell, state, &mut out);
             });
@@ -1879,10 +1886,26 @@ mod tests {
         let mut shell = ui_kit::gallery("list");
         shell.activity.wide = false;
         let mut panel = shell.panel.take().expect("the gallery's list has a panel");
-        assert_eq!(covered(&shell, &mut state), theme.size.activity_bar);
+        assert_eq!(
+            covered(&shell, &mut state),
+            UiCovers {
+                left: f64::from(theme.size.activity_bar),
+                right: 0.0,
+                top: 0.0,
+                bottom: f64::from(theme.size.status_bar),
+            }
+        );
         panel.width = Some(500);
         shell.panel = Some(panel);
-        assert_eq!(covered(&shell, &mut state), theme.size.activity_bar + 500.0);
+        assert_eq!(
+            covered(&shell, &mut state),
+            UiCovers {
+                left: f64::from(theme.size.activity_bar + 500.0),
+                right: 0.0,
+                top: 0.0,
+                bottom: f64::from(theme.size.status_bar),
+            }
+        );
     }
 
     #[test]

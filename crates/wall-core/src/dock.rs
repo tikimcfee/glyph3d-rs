@@ -342,6 +342,54 @@ pub struct EdgeWidths {
     pub right: f64,
 }
 
+/// How far the host's own chrome (the kit's rail, side panel, status bar, or
+/// any top/right bar) covers each edge of the canvas, in CSS pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiCovers {
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub bottom: f64,
+}
+
+impl UiCovers {
+    /// Replace non-finite or negative entries with `0.0`.
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        Self {
+            left: clean(self.left),
+            right: clean(self.right),
+            top: clean(self.top),
+            bottom: clean(self.bottom),
+        }
+    }
+
+    /// Clamp covers to a `(vw, vh)` viewport so opposing edges never cross.
+    pub fn clamp_to(self, vw: f64, vh: f64) -> Self {
+        let s = self.sanitized();
+        let vw = if vw.is_finite() { vw.max(0.0) } else { 0.0 };
+        let vh = if vh.is_finite() { vh.max(0.0) } else { 0.0 };
+        let left = s.left.min(vw);
+        let right = s.right.min((vw - left).max(0.0));
+        let top = s.top.min(vh);
+        let bottom = s.bottom.min((vh - top).max(0.0));
+        Self {
+            left,
+            right,
+            top,
+            bottom,
+        }
+    }
+
+    /// Whether every edge matches `other` within `eps` pixels.
+    pub fn approx_eq(self, other: Self, eps: f64) -> bool {
+        (self.left - other.left).abs() < eps
+            && (self.right - other.right).abs() < eps
+            && (self.top - other.top).abs() < eps
+            && (self.bottom - other.bottom).abs() < eps
+    }
+}
+
 impl EdgeWidths {
     fn add_on(&mut self, side: DockSide, width: f64) -> f64 {
         match side {
@@ -658,5 +706,47 @@ mod tests {
                 float_height: Some(400.0)
             }
         );
+    }
+
+    #[test]
+    fn ui_covers_sanitizes_clamps_and_compares_all_four_edges() {
+        let dirty = UiCovers {
+            left: f64::NAN,
+            right: -12.0,
+            top: f64::INFINITY,
+            bottom: 24.0,
+        };
+        assert_eq!(
+            dirty.sanitized(),
+            UiCovers {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 24.0,
+            }
+        );
+        let oversized = UiCovers {
+            left: 900.0,
+            right: 400.0,
+            top: 500.0,
+            bottom: 300.0,
+        };
+        assert_eq!(
+            oversized.clamp_to(1000.0, 600.0),
+            UiCovers {
+                left: 900.0,
+                right: 100.0,
+                top: 500.0,
+                bottom: 100.0,
+            }
+        );
+        let a = UiCovers {
+            left: 44.0,
+            right: 0.0,
+            top: 0.0,
+            bottom: 24.0,
+        };
+        assert!(a.approx_eq(UiCovers { bottom: 24.4, ..a }, 0.5));
+        assert!(!a.approx_eq(UiCovers { bottom: 25.0, ..a }, 0.5));
     }
 }

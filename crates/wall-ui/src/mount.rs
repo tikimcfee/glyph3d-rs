@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wall_core::dock::{
-    dock_layout, DockLayout, DockPanel, DockSide, DockState, PanelKind, PanelSize,
+    dock_layout, DockLayout, DockPanel, DockSide, DockState, PanelKind, PanelSize, UiCovers,
 };
 use wall_core::geom::Point;
 use wall_core::input::Platform;
@@ -65,9 +65,9 @@ pub struct Panels {
     pub minimap: crate::minimap::MinimapState,
     /// Whether the minimap was drawn on the last pass (drives [`Self::follows_camera`]).
     minimap_shown: bool,
-    /// How far from the left the kit's shell covered the canvas on the last pass, in
+    /// How far from each edge the kit's shell covered the canvas on the last pass, in
     /// points; handed to the wall after it ([`Self::sync_after_pass`]).
-    kit_covers_left: f64,
+    kit_covers: UiCovers,
     wall_dragging: bool,
     was_palette_open: bool,
     pending_palette_open: Option<bool>,
@@ -473,7 +473,7 @@ impl Panels {
         };
         // The shell (`uiShell`) takes the top bar's place, and the sidebar's.
         // It stays in fullscreen and maximize (2026-12-11), which keep clear
-        // of its rail and panel (`Wall::set_ui_covers_left`).
+        // of its rail, side panel, and status bar (`Wall::set_ui_covers`).
         let shell_on = wall.config().ui_shell;
         let shell = if shell_on { wall.shell() } else { None };
         let topbar_out = if shell_on {
@@ -771,14 +771,13 @@ impl Panels {
         self.settings_search_had_focus =
             settings_open && ctx.memory(|m| m.has_focus(egui::Id::new(SETTINGS_SEARCH_ID)));
 
-        self.kit_covers_left = 0.0;
+        self.kit_covers = UiCovers::default();
         self.minimap_shown = false;
         if let Some(shell) = &shell {
             let theme = self
                 .kit_theme
                 .get_or_insert_with(crate::kit::configured_theme);
-            self.kit_covers_left =
-                f64::from(crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out));
+            self.kit_covers = crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out);
             // The minimap shows the rows: not over fullscreen or maximize.
             if wall.config().minimap && !fullscreen {
                 let strips = wall.strips_view();
@@ -787,7 +786,12 @@ impl Panels {
                     theme,
                     &crate::minimap::MinimapInput {
                         strips: &strips,
-                        covered_left: self.kit_covers_left as f32,
+                        covered: UiCovers {
+                            left: self.kit_covers.left.max(dock.edges.left),
+                            right: self.kit_covers.right.max(dock.edges.right),
+                            top: self.kit_covers.top,
+                            bottom: self.kit_covers.bottom,
+                        },
                         in_overview: wall.in_overview(),
                     },
                     &mut self.minimap,
@@ -816,7 +820,7 @@ impl Panels {
     /// mutated and effects should be applied.
     pub fn sync_after_pass(&mut self, wall: &mut Wall, egui_wants_keyboard: bool) -> bool {
         // A cover that moved under fullscreen wants frames to settle in.
-        let mut mutated = wall.set_ui_covers_left(self.kit_covers_left);
+        let mut mutated = wall.set_ui_covers(self.kit_covers);
         if let Some(next) = self.pending_palette_open.take() {
             if wall.palette_open() != next {
                 wall.set_palette_open(next);
@@ -1659,9 +1663,10 @@ mod tests {
         };
         assert!(
             pass(&ctx, 1.0, &mut panels, &mut wall),
-            "the rail now covers the left"
+            "the rail and status bar now cover the canvas"
         );
-        assert!(panels.kit_covers_left > 0.0);
+        assert!(panels.kit_covers.left > 0.0);
+        assert!(panels.kit_covers.bottom > 0.0);
         assert!(
             wall.tick(0.016, 5_000.0),
             "the next frame starts the fullscreen's settle"
@@ -1670,6 +1675,86 @@ mod tests {
             !pass(&ctx, 1.1, &mut panels, &mut wall),
             "no change, no report"
         );
+    }
+
+    /// End-to-end mount test: the kit's bottom status bar height flows through
+    /// `kit::show` → `Panels::sync_after_pass` → `Wall::set_ui_covers`, so a
+    /// settled fullscreen terminal stays clear of the status bar (not cut off at
+    /// the bottom) and does not re-refit on idle frames.
+    #[test]
+    fn kit_status_bar_cover_flows_from_mount_to_fullscreen_refit() {
+        let ctx = egui::Context::default();
+        configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = crate::kit::configured_theme();
+        let status_h = f64::from(theme.size.status_bar);
+        let mut wall = test_wall();
+        wall.set_viewport(1400.0, 900.0, 1.0);
+        let mut panels = Panels::new();
+        assert!(wall.run("wall.fullscreen on t1").text.starts_with("OK"));
+
+        let run_ui = |ctx: &egui::Context, time: f64, panels: &mut Panels, wall: &mut Wall| {
+            let described = wall.frame();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = crate::ui::headless_pass(ctx, raw, |ui| {
+                let _ = panels.show(ui.ctx(), wall, &described);
+            });
+            panels.sync_after_pass(wall, false)
+        };
+
+        assert!(run_ui(&ctx, 1.0, &mut panels, &mut wall));
+        assert!((wall.ui_covers().bottom - status_h).abs() < 1e-6);
+
+        // Settle ticks past REFIT_SETTLE_MS and apply ResizeTerminal effects back to the wall.
+        let mut now_ms = 5_000.0;
+        let mut resize_count = 0usize;
+        for _ in 0..40 {
+            now_ms += 16.0;
+            wall.tick(0.016, now_ms);
+            for eff in wall.drain_effects() {
+                if let wall_core::model::WallEffect::ResizeTerminal { id, cols, rows, .. } = eff {
+                    resize_count += 1;
+                    wall.terminal_resized(&id, cols, rows);
+                }
+            }
+        }
+        assert!(resize_count >= 1, "fullscreen refitted for status bar");
+        let described = wall.frame();
+        let fb = described
+            .fullscreen_backdrop
+            .as_ref()
+            .expect("fullscreen backdrop");
+        assert!(
+            (fb.area.height - (900.0 - status_h)).abs() < 1e-6,
+            "fullscreen area height {} != {}",
+            fb.area.height,
+            900.0 - status_h
+        );
+        let t1_rect = wall.model().terminal_rect("t1").expect("t1 rect");
+        let sbox = wall.camera().to_screen_box(t1_rect);
+        assert!(
+            sbox.bottom <= 900.0 - status_h,
+            "fullscreen terminal bottom {:.1} must stay clear of status bar (<= {:.1})",
+            sbox.bottom,
+            900.0 - status_h
+        );
+
+        // Subsequent unchanged passes do not trigger another refit.
+        assert!(!run_ui(&ctx, 2.0, &mut panels, &mut wall));
+        now_ms += 500.0;
+        wall.tick(0.016, now_ms);
+        let extra_resizes = wall
+            .drain_effects()
+            .into_iter()
+            .filter(|e| matches!(e, wall_core::model::WallEffect::ResizeTerminal { .. }))
+            .count();
+        assert_eq!(extra_resizes, 0, "no per-frame refit once settled");
     }
 
     #[test]
@@ -1692,7 +1777,11 @@ mod tests {
         assert!(panels.any_open(&wall, &described_fs));
         let (_, shapes_fs) = run_pass_at(&ctx, 1.1, Vec::new(), &mut panels, &mut wall);
         assert!(shapes_fs > 0, "the shell stays in fullscreen");
-        assert!(panels.kit_covers_left > 0.0, "its rail covers the left");
+        assert!(panels.kit_covers.left > 0.0, "its rail covers the left");
+        assert!(
+            panels.kit_covers.bottom > 0.0,
+            "its status bar covers the bottom"
+        );
         assert!(wall.run("wall.fullscreen off").text.starts_with("OK"));
 
         // On the old layout, with no panel open, the topbar hides in fullscreen

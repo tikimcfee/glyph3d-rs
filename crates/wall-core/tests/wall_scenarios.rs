@@ -15026,3 +15026,324 @@ fn a_refusal_with_a_persons_ask_and_the_holds_take_out_ends_the_hold() {
         "no hold left waiting (nothing to release)"
     );
 }
+
+// ── Rows polish batch: UI top/bottom edge covers (lane C, 2026-12-11) ────────
+
+/// Fullscreen and maximize keep clear of bottom and top host UI covers (such as
+/// the kit's bottom status bar), refitting once after `REFIT_SETTLE_MS` when a
+/// cover changes while active (no per-frame refit).
+#[test]
+fn fullscreen_and_maximize_keep_clear_of_bottom_and_top_covers_and_settle_on_change() {
+    use wall_core::dock::UiCovers;
+
+    let mut h = strips_on();
+    let (vw, vh) = h.wall.camera().view();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok(&format!("wall.focus {t1}"));
+
+    assert!(!h.wall.set_ui_covers(UiCovers::default()));
+    h.run_ok("wall.fullscreen on");
+    h.settle();
+    let tall_rows = h.wall.terminal(&t1).expect("t1").rows;
+    let pad = h.wall.config().fullscreen_pad;
+
+    let resizes = |h: &mut Harness| {
+        h.wall
+            .drain_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                WallEffect::ResizeTerminal { id, cols, rows, .. } => Some((id, cols, rows)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    resizes(&mut h);
+
+    // Step the bottom cover across 10 frames (16 ms apart): reports change, settles
+    // without asking termd mid-change, then issues one resize after REFIT_SETTLE_MS.
+    for i in 1..=10 {
+        let changed = h.wall.set_ui_covers(UiCovers {
+            bottom: 12.0 * f64::from(i),
+            ..UiCovers::default()
+        });
+        assert!(
+            changed,
+            "bottom cover step {i} reports change in fullscreen"
+        );
+        h.now_ms += 16.0;
+        let animating = h.wall.tick(0.016, h.now_ms);
+        assert!(animating, "settle timer keeps ticks running");
+        assert_eq!(resizes(&mut h), [], "step {i}: no per-frame resize");
+    }
+    // Unchanged cover (within 0.5 px) does not trigger another change.
+    assert!(
+        !h.wall.set_ui_covers(UiCovers {
+            bottom: 120.2,
+            ..UiCovers::default()
+        }),
+        "sub-0.5px jitter ignored"
+    );
+    let mut asked = Vec::new();
+    for _ in 0..30 {
+        h.now_ms += 16.0;
+        h.wall.tick(0.016, h.now_ms);
+        for (id, cols, rows) in resizes(&mut h) {
+            asked.push((id.clone(), cols, rows));
+            h.screens
+                .insert(id.clone(), Screen::new(cols as u16, rows as u16));
+            h.wall.terminal_resized(&id, cols, rows);
+        }
+    }
+    assert_eq!(asked.len(), 1, "exactly one settled resize: {asked:?}");
+    assert_eq!(asked[0].0, t1);
+    assert!(
+        asked[0].2 < tall_rows,
+        "bottom cover 120px must shrink rows: {} < {tall_rows}",
+        asked[0].2
+    );
+    h.settle();
+
+    let sbox = |h: &Harness, id: &str, body_only: bool| {
+        let rect = if body_only {
+            h.wall.model().terminal_rect(id).expect("body rect")
+        } else {
+            h.wall.window_rect(id).expect("window rect")
+        };
+        h.wall.camera().to_screen_box(rect)
+    };
+    let fb = h
+        .frame()
+        .fullscreen_backdrop
+        .expect("fullscreen backdrop active");
+    assert!((fb.area.height - (vh - 120.0)).abs() < 1e-6);
+    let b1 = sbox(&h, &t1, true);
+    assert!(
+        b1.bottom <= vh - 120.0 - pad + 1.0,
+        "solo fullscreen bottom {:.1} must stay clear of 120px bottom cover (<= {:.1})",
+        b1.bottom,
+        vh - 120.0 - pad
+    );
+
+    // Add left + top + bottom covers together and settle.
+    let covers = UiCovers {
+        left: 44.0,
+        right: 0.0,
+        top: 40.0,
+        bottom: 80.0,
+    };
+    assert!(h.wall.set_ui_covers(covers));
+    h.settle();
+    let fb2 = h.frame().fullscreen_backdrop.expect("fullscreen backdrop");
+    assert!((fb2.area.left - 44.0).abs() < 1e-6);
+    assert!((fb2.area.top - 40.0).abs() < 1e-6);
+    assert!((fb2.area.width - (vw - 44.0)).abs() < 1e-6);
+    assert!((fb2.area.height - (vh - 40.0 - 80.0)).abs() < 1e-6);
+    let b2 = sbox(&h, &t1, true);
+    assert!(b2.left >= 44.0 + pad - 1.0, "left clear: {b2:?}");
+    assert!(b2.top >= 40.0 + pad - 1.0, "top clear: {b2:?}");
+    assert!(
+        b2.bottom <= vh - 80.0 - pad + 1.0,
+        "bottom clear: {b2:?} (vh={vh}, pad={pad})"
+    );
+
+    // Maximize the two-terminal column with the same covers: both windows stay clear.
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    h.run_ok("wall.maximize on");
+    h.settle();
+    let fb_max = h.frame().fullscreen_backdrop.expect("maximize backdrop");
+    assert!((fb_max.area.top - 40.0).abs() < 1e-6);
+    assert!((fb_max.area.height - (vh - 40.0 - 80.0)).abs() < 1e-6);
+    for id in [&t1, &t2] {
+        let w = sbox(&h, id, false);
+        assert!(w.left >= 44.0 - 1.0, "{id} left clear: {w:?}");
+        assert!(w.top >= 40.0 - 1.0, "{id} top clear: {w:?}");
+        assert!(
+            w.bottom <= vh - 80.0 + 1.0,
+            "{id} bottom clear of status bar: {w:?} (vh={vh})"
+        );
+    }
+}
+
+/// Framing (`wall.fit`, `wall.go`, `wall.overview`), `reveal` (focus follow), and the
+/// minimap's viewport (`StripsView.viewport` + `wall.pan`) all respect bottom and top
+/// host UI covers alongside left/right covers.
+#[test]
+fn fit_framing_overview_reveal_and_minimap_viewport_keep_clear_of_bottom_and_top_covers() {
+    use wall_core::dock::UiCovers;
+
+    let mut h = strips_on();
+    let (vw, vh) = h.wall.camera().view();
+    let make_agent = |name: &str| wall_core::bus::AgentRecord {
+        name: name.to_owned(),
+        host: Some("local".to_owned()),
+        live: true,
+        host_reachable: true,
+        status: Some("idle".to_owned()),
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(
+        Some(wall_core::bus::AgentsSnapshot {
+            host: Some("local".to_owned()),
+            agents: vec![make_agent("a1"), make_agent("a2")],
+            ..Default::default()
+        }),
+        "",
+    );
+    for id in ["gx-a1", "gx-a2"] {
+        h.screens.insert(id.to_owned(), Screen::new(80, 24));
+        h.wall.terminal_appeared(TerminalAppeared::new(id, 80, 24));
+    }
+    let s1 = h.spawn();
+    let s2 = h.spawn();
+    h.run_ok("wall.group gx-a1 gx-a2");
+    let gid = h.wall.groups().ids().into_iter().next().expect("group");
+    h.pump();
+
+    let covers = UiCovers {
+        left: 44.0,
+        right: 20.0,
+        top: 36.0,
+        bottom: 160.0,
+    };
+    h.wall.set_ui_covers(covers);
+    let area_cy = covers.top + (vh - covers.top - covers.bottom) * 0.5;
+    let area_cx = covers.left + (vw - covers.left - covers.right) * 0.5;
+
+    // 1. `wall.fit` fits every terminal inside [left, vw-right] × [top, vh-bottom] and
+    //    centres vertically in the uncovered area.
+    h.run_ok("wall.fit");
+    h.settle();
+    let mut min_top = f64::INFINITY;
+    let mut max_bottom = f64::NEG_INFINITY;
+    for id in ["gx-a1", "gx-a2", s1.as_str(), s2.as_str()] {
+        let win = h.wall.window_rect(id).expect("win rect");
+        let sb = h.wall.camera().to_screen_box(win);
+        assert!(sb.left >= covers.left - 1.0, "{id} left: {sb:?}");
+        assert!(sb.right <= vw - covers.right + 1.0, "{id} right: {sb:?}");
+        assert!(sb.top >= covers.top - 1.0, "{id} top: {sb:?}");
+        assert!(
+            sb.bottom <= vh - covers.bottom + 1.0,
+            "{id} bottom: {sb:?} (vh={vh})"
+        );
+        min_top = min_top.min(sb.top);
+        max_bottom = max_bottom.max(sb.bottom);
+    }
+    let fit_cy = 0.5 * (min_top + max_bottom);
+    assert!(
+        (fit_cy - area_cy).abs() < 2.0,
+        "wall.fit vertical center {fit_cy:.1} must match uncovered area center {area_cy:.1}"
+    );
+
+    // 2. `wall.go <unit>` frames both a lone terminal and a column inside the uncovered area.
+    h.run_ok(&format!("wall.go {s1}"));
+    h.settle();
+    let s1_box = h
+        .wall
+        .camera()
+        .to_screen_box(h.wall.window_rect(&s1).expect("s1 win"));
+    assert!(
+        ((s1_box.top + s1_box.bottom) * 0.5 - area_cy).abs() < 2.0,
+        "wall.go {s1} centered vertically in uncovered area: {s1_box:?} vs area_cy={area_cy}"
+    );
+    assert!(
+        ((s1_box.left + s1_box.right) * 0.5 - area_cx).abs() < 2.0,
+        "wall.go {s1} centered horizontally in uncovered area: {s1_box:?} vs area_cx={area_cx}"
+    );
+
+    h.run_ok(&format!("wall.go {gid}"));
+    h.settle();
+    let g_rect = h
+        .wall
+        .strips_view()
+        .units()
+        .find(|u| u.id == gid)
+        .expect("group unit")
+        .rect;
+    let g_box = h.wall.camera().to_screen_box(g_rect);
+    assert!(g_box.top >= covers.top - 1.0, "group top clear: {g_box:?}");
+    assert!(
+        g_box.bottom <= vh - covers.bottom + 1.0,
+        "group bottom clear: {g_box:?}"
+    );
+
+    // 3. `wall.overview on` keeps every unit across real rows inside the uncovered area
+    //    and inside `StripsView.viewport`.
+    h.run_ok("wall.overview on");
+    h.settle();
+    let ov = h.wall.strips_view();
+    assert_eq!(ov.rows.len(), 2, "two real rows in overview");
+    for u in ov.units() {
+        let sb = h.wall.camera().to_screen_box(u.rect);
+        assert!(sb.top >= covers.top - 1.0, "overview {} top: {sb:?}", u.id);
+        assert!(
+            sb.bottom <= vh - covers.bottom + 1.0,
+            "overview {} bottom: {sb:?}",
+            u.id
+        );
+        assert!(
+            u.rect.min_y >= ov.viewport.min_y - 1.0 && u.rect.max_y <= ov.viewport.max_y + 1.0,
+            "overview viewport {:?} must contain unit {} {:?}",
+            ov.viewport,
+            u.id,
+            u.rect
+        );
+    }
+    h.run_ok("wall.overview off");
+    h.settle();
+
+    // 4. `reveal` (focus follow) pans a terminal whose bottom is hidden under the bottom
+    //    cover back up into the clear area (and likewise for a top cover).
+    h.run_ok(&format!("wall.go {s2}"));
+    h.settle();
+    let s1_win = h.wall.window_rect(&s1).expect("s1 win");
+    let z = h.wall.camera().pose().zoom;
+    // Place camera so s1's bottom sits at `vh - 80` (inside the 160px bottom cover,
+    // which would have been inside `vh - 24` without bottom cover).
+    let wanted_bottom = vh - 80.0;
+    let cam_y = s1_win.min_y + (wanted_bottom - vh * 0.5) / z;
+    let cam_x = 0.5 * (s1_win.min_x + s1_win.max_x);
+    h.run_ok(&format!("wall.pan {cam_x:.3} {cam_y:.3}"));
+    // Double-check s1 starts clipped by the bottom cover.
+    let before_rev = h.wall.camera().to_screen_box(s1_win);
+    assert!(
+        before_rev.bottom > vh - covers.bottom,
+        "precondition: s1 bottom {:.1} under bottom cover (> {:.1})",
+        before_rev.bottom,
+        vh - covers.bottom
+    );
+    h.run_ok(&format!("wall.focus {s2}"));
+    h.run_ok("wall.strip.focus left");
+    assert_eq!(h.wall.focused_id(), Some(s1.as_str()));
+    h.settle();
+    let after_rev = h.wall.camera().to_screen_box(s1_win);
+    assert!(
+        after_rev.bottom <= vh - covers.bottom + 1.0,
+        "reveal must lift s1 above bottom cover: {:.1} <= {:.1}",
+        after_rev.bottom,
+        vh - covers.bottom
+    );
+    assert!(
+        after_rev.top >= covers.top - 1.0,
+        "reveal must keep s1 below top cover: {:.1} >= {:.1}",
+        after_rev.top,
+        covers.top
+    );
+
+    // 5. `StripsView.viewport` shrinks by all four covers, and `wall.pan` centers it exactly.
+    h.run_ok("wall.pan 123.5 -42.25");
+    let cam = h.wall.camera();
+    let vis = cam.visible_rect();
+    let zoom = cam.pose().zoom;
+    let vp = h.wall.strips_view().viewport;
+    assert!((vp.min_x - (vis.min_x + covers.left / zoom)).abs() < 1e-6);
+    assert!((vp.max_x - (vis.max_x - covers.right / zoom)).abs() < 1e-6);
+    assert!((vp.min_y - (vis.min_y + covers.bottom / zoom)).abs() < 1e-6);
+    assert!((vp.max_y - (vis.max_y - covers.top / zoom)).abs() < 1e-6);
+    let vp_cx = 0.5 * (vp.min_x + vp.max_x);
+    let vp_cy = 0.5 * (vp.min_y + vp.max_y);
+    assert!((vp_cx - 123.5).abs() < 1e-6, "vp_cx={vp_cx}, vp={vp:?}");
+    assert!((vp_cy - -42.25).abs() < 1e-6, "vp_cy={vp_cy}, vp={vp:?}");
+}
