@@ -238,7 +238,9 @@ impl LinearHistory {
             .terminals
             .iter()
             .any(|(id, t)| from.terminals.get(id).is_some_and(|was| was != t));
-        let rearranged = moved || from.groups != to.groups || from.clips != to.clips;
+        // The rows changing alone (a float, a slot that moved nothing yet) is a step too.
+        let rearranged =
+            moved || from.groups != to.groups || from.clips != to.clips || from.strips != to.strips;
         if rearranged && !(terminals_changed && by == sys_terminals) {
             self.note_as(by, what);
         }

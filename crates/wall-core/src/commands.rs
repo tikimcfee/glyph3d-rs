@@ -1797,9 +1797,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.strip.float",
         "[on|off|toggle] [id]",
-        "Take a terminal's group or the terminal (default: the focused one) off the rows (it stays where it is and nothing lays it out), or put it back on its row",
+        "Take a column (named by its id) or a terminal's unit (default: the focused one's) off the rows (it stays where it is and nothing lays it out), or put it back on its row",
         |args, wall| {
             let id = match args.get(1) {
+                Some(named) if wall.group_info(named).is_ok() => Some(named.clone()),
                 Some(named) => Some(terminal_ids(wall, std::slice::from_ref(named), 1)?.remove(0)),
                 None => None,
             };

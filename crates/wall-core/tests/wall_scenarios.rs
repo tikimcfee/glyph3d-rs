@@ -12184,15 +12184,20 @@ fn strips_focus_walks_the_rows_and_the_camera_follows_the_least() {
     // At the row's end, nothing further.
     h.run_ok("wall.strip.focus right");
     assert_eq!(h.wall.focused_id(), Some(t5));
-    // One already in view: the camera does not move.
-    h.run_ok("wall.strip.focus left");
+    // Every unit in view (a fit): stepping along the row moves no camera.
+    h.run_ok("wall.fit");
     h.settle();
     let pose = h.wall.camera().pose();
-    if in_view(&h, t5) {
-        h.run_ok("wall.strip.focus right");
-        h.settle();
-        assert_eq!(h.wall.camera().pose(), pose, "t5 was in view: no pan");
+    for id in [t1, t2, t3, t4, t5] {
+        assert!(in_view(&h, id), "{id} in view after the fit");
     }
+    h.run_ok("wall.strip.focus left");
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(t4));
+    h.run_ok("wall.strip.focus right");
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(t5));
+    assert_eq!(h.wall.camera().pose(), pose, "in view already: no pan");
     h.run_ok("wall.strip.focus first");
     assert_eq!(h.wall.focused_id(), Some(t1));
     h.run_ok("wall.strip.focus last");
@@ -12279,9 +12284,10 @@ fn strips_move_consume_float_and_sort_and_undo_puts_a_move_back() {
     assert_eq!(rows_of(&h), [ids_of(&[&gid, t3])]);
     h.run_ok("wall.strip.consume right");
     assert_eq!(h.wall.groups().group_of(t2), None, "t2 left the column");
-    let row = &rows_of(&h)[0];
-    let p2 = row.iter().position(|u| u == t2).expect("t2 on the row");
-    assert_eq!(row[p2 + 1], t3, "right of its old column: {row:?}");
+    // A column of one is no column: t1 stands alone in the column's slot, and t2
+    // is right of it.
+    assert_eq!(h.wall.groups().group_of(t1), None, "the column dissolved");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
 
     // Float: off the rows, and it stays where it is; back on, it has a slot again.
     h.run_ok(&format!("wall.focus {t3}"));
@@ -12295,15 +12301,7 @@ fn strips_move_consume_float_and_sort_and_undo_puts_a_move_back() {
     // Sort: names in order, once.
     h.run_ok(&format!("wall.rename {t1} zz"));
     h.run_ok("wall.strip.sort");
-    let row = &rows_of(&h)[0];
-    // t1 is still in the column it was in (one member now), named for it.
-    let t1_unit = h
-        .wall
-        .groups()
-        .group_of(t1)
-        .unwrap_or_else(|| t1.to_owned());
-    assert_eq!(row.last(), Some(&t1_unit), "zz sorts last: {row:?}");
-    assert_eq!(row.len(), 3);
+    assert_eq!(rows_of(&h), [ids_of(&[t2, t3, t1])], "zz sorts last");
 }
 
 /// Drag a title bar along the row: an insert hint shows where it would go, the drop
@@ -13209,4 +13207,281 @@ fn strip_focus_up_and_down_walks_a_tabs_columns_tabs() {
     h.settle();
     assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
     assert_eq!(shown(&mut h), std::slice::from_ref(&t1));
+}
+
+/// The options the scenario harness walls are made with, for a reopened store.
+fn harness_opts() -> WallOptions {
+    WallOptions {
+        platform: Platform::Mac,
+        geometry: CellGeometry {
+            stride: Point::new(0.6, 1.2),
+            padding: Point::new(0.4, 0.4),
+            scale_z: 1.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// The rows survive a restart: the terminals come back one at a time (as the app
+/// adopts them) into the slots they had, a person's row and a floating one
+/// included; a terminal really closed gives its slot up.
+#[test]
+fn strips_survive_a_restart_with_terminals_coming_back_one_at_a_time() {
+    let storage = SharedStorage::default();
+    let mut h = Harness::with_storage(storage.clone(), "test", harness_opts());
+    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4, t5] = [&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]].map(String::as_str);
+    h.run_ok(&format!("wall.focus {t3}"));
+    h.run_ok("wall.strip.move left");
+    h.run_ok(&format!("wall.focus {t4}"));
+    h.run_ok("wall.strip.move down");
+    h.run_ok(&format!("wall.strip.float on {t5}"));
+    let want = vec![ids_of(&[t1, t3, t2]), ids_of(&[t4])];
+    assert_eq!(rows_of(&h), want);
+    let at_before = positions_of(&h, &[t1, t2, t3, t4]);
+    let size = |id: &str| {
+        let t = h.wall.terminal(id).expect("terminal");
+        (t.cols, t.rows)
+    };
+    let sizes: Vec<(String, (u32, u32))> = [t1, t2, t5, t4, t3]
+        .iter()
+        .map(|id| ((*id).to_owned(), size(id)))
+        .collect();
+
+    let mut again = Harness::with_storage(storage.clone(), "test", harness_opts());
+    for (id, (cols, rows)) in &sizes {
+        again
+            .screens
+            .insert(id.clone(), Screen::new(*cols as u16, *rows as u16));
+        again
+            .wall
+            .terminal_appeared(TerminalAppeared::adopted(id, *cols, *rows));
+        again.pump();
+    }
+    again.settle();
+    assert_eq!(rows_of(&again), want, "each back in its slot");
+    for (a, b) in positions_of(&again, &[t1, t2, t3, t4])
+        .iter()
+        .zip(&at_before)
+    {
+        assert!(
+            (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6,
+            "where it was: {a:?} vs {b:?}"
+        );
+    }
+    assert!(again.wall.strips_view().floating.iter().any(|u| u.id == t5));
+
+    // Closed for good: its slot goes, and the row closes up.
+    again.run_ok(&format!("wall.close {t3}"));
+    again.wall.terminal_ended(t3);
+    again.pump();
+    assert!(!again.wall.store().strips().holds(t3));
+    assert_eq!(rows_of(&again)[0], ids_of(&[t1, t2]));
+}
+
+/// When the rows reflow (a unit left of the focused one grows, or the focused
+/// unit moves along its row), the camera goes with the focused unit: it stays
+/// where it was on screen.
+#[test]
+fn strips_keep_the_focused_unit_still_on_screen_when_the_rows_reflow() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    let [t1, _t2, t3] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
+    h.run_ok(&format!("wall.focus {t3}"));
+    h.settle();
+    let on_screen = |h: &Harness, id: &str| {
+        let r = h.wall.window_rect(id).expect("rect");
+        h.wall.camera().to_screen(Point::new(r.min_x, r.max_y))
+    };
+    let close = |a: Point, b: Point| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+    let before = on_screen(&h, t3);
+    let world_before = h.wall.terminal(t3).expect("t3").position;
+    h.run_ok(&format!("terminal.resize {t1} 140 40"));
+    h.wall.terminal_resized(t1, 140, 40);
+    h.pump();
+    h.settle();
+    assert_ne!(
+        h.wall.terminal(t3).expect("t3").position,
+        world_before,
+        "t1 grew: t3 moved right on its row"
+    );
+    let after = on_screen(&h, t3);
+    assert!(
+        close(before, after),
+        "t3 stays put on screen: {before:?} -> {after:?}"
+    );
+    // Moving the focused unit along the row: the camera goes with it.
+    h.run_ok("wall.strip.move left");
+    h.settle();
+    let moved = on_screen(&h, t3);
+    assert!(
+        close(after, moved),
+        "t3 stays put on screen: {after:?} -> {moved:?}"
+    );
+}
+
+/// A unit being dragged stays under the pointer while the rows would change (a
+/// terminal arriving): they are laid out when it is dropped. A strip drag that is
+/// cancelled puts the unit back in its slot.
+#[test]
+fn strips_hold_the_layout_while_a_unit_is_dragged_and_lay_out_on_drop_or_cancel() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let [t1, t2, _t3, t4] = [&ids[0], &ids[1], &ids[2], &ids[3]].map(String::as_str);
+    h.run_ok("wall.fit");
+    h.settle();
+    let bar = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t4)
+        .expect("bar")
+        .rect;
+    let r1 = h.wall.window_rect(t1).expect("t1");
+    let r2 = h.wall.window_rect(t2).expect("t2");
+    let from = rect_center(bar);
+    let to = Point::new((r1.max_x + r2.min_x) * 0.5, from.y);
+    let down = h.ptr(
+        h.screen_pt(from),
+        Some(Button::Left),
+        Buttons::LEFT,
+        MODS_NONE,
+    );
+    h.wall.pointer_down(&down, &h.screens);
+    let mid = Point::new((from.x + to.x) * 0.5, from.y);
+    let mv = h.ptr(h.screen_pt(mid), None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv, &h.screens);
+    let dragged = h.wall.terminal(t4).expect("t4").position;
+    h.screens.insert("t9".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("t9", 80, 24));
+    h.pump();
+    assert_eq!(
+        h.wall.terminal(t4).expect("t4").position,
+        dragged,
+        "t4 stays under the pointer"
+    );
+    let up = h.ptr(
+        h.screen_pt(to),
+        Some(Button::Left),
+        Buttons::NONE,
+        MODS_NONE,
+    );
+    h.wall.pointer_up(&up, &h.screens);
+    h.pump();
+    let row = &rows_of(&h)[0];
+    assert_eq!(row[..3], ids_of(&[t1, t4, t2]), "{row:?}");
+    assert!(row.iter().any(|u| u == "t9"), "t9 has its slot: {row:?}");
+    let r4 = h.wall.window_rect(t4).expect("t4");
+    assert!((r4.max_y - r1.max_y).abs() < 1e-6, "dropped and laid out");
+
+    // A drag cancelled (the window lost focus) mid-way: back in its slot.
+    let slot = h.wall.terminal(t2).expect("t2").position;
+    let bar = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t2)
+        .expect("bar")
+        .rect;
+    let from = rect_center(bar);
+    let down = h.ptr(
+        h.screen_pt(from),
+        Some(Button::Left),
+        Buttons::LEFT,
+        MODS_NONE,
+    );
+    h.wall.pointer_down(&down, &h.screens);
+    let away = Point::new(from.x + 3.0 * r1.width(), from.y - 2.0 * r1.height());
+    let mv = h.ptr(h.screen_pt(away), None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv, &h.screens);
+    assert_ne!(h.wall.terminal(t2).expect("t2").position, slot);
+    h.wall.blur();
+    h.pump();
+    let back = h.wall.terminal(t2).expect("t2").position;
+    assert!(
+        (back.x - slot.x).abs() < 1e-6 && (back.y - slot.y).abs() < 1e-6,
+        "back in its slot: {back:?} vs {slot:?}"
+    );
+}
+
+/// `⌘⇧D` (`wall.split right`) opens the new terminal right of the one split, on
+/// that one's row: an agent's row as much as the shells'; named, it is that one.
+#[test]
+fn strips_split_right_opens_beside_its_source_on_the_sources_row() {
+    let mut h = strips_on();
+    h.screens.insert("gx-lead".to_owned(), Screen::new(80, 24));
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("gx-lead", 80, 24));
+    h.pump();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    assert_eq!(
+        rows_of(&h),
+        [ids_of(&["gx-lead"]), ids_of(&[&t1, &t2])],
+        "the agent on this host's row, shells on theirs"
+    );
+    h.run_ok("wall.focus gx-lead");
+    let born = format!("t{}", h.next_id);
+    h.run_ok("wall.split right");
+    h.settle();
+    assert_eq!(rows_of(&h)[0], ids_of(&["gx-lead", &born]));
+    // Named: right of t1, though t2 has the focus.
+    h.run_ok(&format!("wall.focus {t2}"));
+    let born2 = format!("t{}", h.next_id);
+    h.run_ok(&format!("wall.split right {t1}"));
+    h.settle();
+    assert_eq!(rows_of(&h)[1], ids_of(&[&t1, &born2, &t2]));
+}
+
+/// The rows are laid out again when their spacing changes, and when they are
+/// turned back on after terminals were moved off their slots.
+#[test]
+fn strips_lay_out_again_when_the_gap_changes_or_they_come_back_on() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..2).map(|_| h.spawn()).collect();
+    let [t1, t2] = [&ids[0], &ids[1]].map(String::as_str);
+    let gap_now = |h: &Harness| {
+        h.wall.window_rect(t2).expect("t2").min_x - h.wall.window_rect(t1).expect("t1").max_x
+    };
+    h.run_ok("wall.config arrangeGap 36");
+    assert!((gap_now(&h) - 36.0).abs() < 1e-6, "gap {}", gap_now(&h));
+    let slot = h.wall.terminal(t2).expect("t2").position;
+    h.run_ok("wall.config strips false");
+    h.run_ok(&format!("terminal.move {t2} 120 -90"));
+    assert_ne!(h.wall.terminal(t2).expect("t2").position, slot);
+    h.run_ok("wall.config strips true");
+    assert_eq!(
+        h.wall.terminal(t2).expect("t2").position,
+        slot,
+        "back in its slot"
+    );
+}
+
+/// A terminal asked for at a point floats there, off the rows; a column floats by
+/// its id.
+#[test]
+fn strips_a_spawn_at_a_point_floats_there_and_a_column_floats_by_id() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    let [t1, t2, t3] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
+    let born = format!("t{}", h.next_id);
+    h.run_ok("wall.spawn 400 -600");
+    h.settle();
+    assert!(h.wall.strips_view().floating.iter().any(|u| u.id == born));
+    assert_eq!(
+        rows_of(&h),
+        [ids_of(&[t1, t2, t3])],
+        "the rows are as they were"
+    );
+    let r = h.wall.window_rect(&born).expect("born");
+    assert!(
+        (r.min_x - 400.0).abs() < 8.0 && (r.max_y + 600.0).abs() < 8.0,
+        "where it was asked for: {r:?}"
+    );
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().group_of(t1).expect("column");
+    h.run_ok(&format!("wall.strip.float on {gid}"));
+    assert!(h.wall.strips_view().floating.iter().any(|u| u.id == gid));
+    assert_eq!(rows_of(&h), [ids_of(&[t3])]);
 }
