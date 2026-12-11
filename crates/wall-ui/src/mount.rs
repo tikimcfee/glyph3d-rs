@@ -130,9 +130,10 @@ impl Panels {
 
     /// Whether any mounted chrome strip, panel, title-bar hold, or `termd` notice
     /// needs an `egui` pass on this frame.
-    pub fn any_open(&self, _wall: &Wall, described: &WallFrame) -> bool {
-        if described.fullscreen_backdrop.is_none() {
-            // The topbar and `termd` chip are always visible on the canvas outside fullscreen.
+    pub fn any_open(&self, wall: &Wall, described: &WallFrame) -> bool {
+        // The topbar and `termd` chip are always visible on the canvas outside
+        // fullscreen; the shell, in it too.
+        if described.fullscreen_backdrop.is_none() || wall.config().ui_shell {
             return true;
         }
         self.bar_buttons.is_holding()
@@ -471,12 +472,10 @@ impl Panels {
             _ => (None, false),
         };
         // The shell (`uiShell`) takes the top bar's place, and the sidebar's.
+        // It stays in fullscreen and maximize (2026-12-11), which keep clear
+        // of its rail and panel (`Wall::set_ui_covers_left`).
         let shell_on = wall.config().ui_shell;
-        let shell = if shell_on && !fullscreen {
-            wall.shell()
-        } else {
-            None
-        };
+        let shell = if shell_on { wall.shell() } else { None };
         let topbar_out = if shell_on {
             topbar::TopbarOutput::default()
         } else {
@@ -780,7 +779,8 @@ impl Panels {
                 .get_or_insert_with(crate::kit::configured_theme);
             self.kit_covers_left =
                 f64::from(crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out));
-            if wall.config().minimap {
+            // The minimap shows the rows: not over fullscreen or maximize.
+            if wall.config().minimap && !fullscreen {
                 let strips = wall.strips_view();
                 self.minimap_shown = crate::minimap::show(
                     ctx,
@@ -1647,13 +1647,25 @@ mod tests {
         let (_, shapes0) = run_pass_at(&ctx, 1.0, Vec::new(), &mut panels, &mut wall);
         assert!(shapes0 > 0, "topbar and termd chip should render on canvas");
 
-        // In solo fullscreen with no panel open, topbar hides and zero shapes are emitted.
+        // In fullscreen the shell (the kit's rail) stays, fullscreen beside it.
+        assert!(wall.run("wall.fullscreen on t1").text.starts_with("OK"));
+        let described_fs = wall.frame();
+        assert!(panels.any_open(&wall, &described_fs));
+        let (_, shapes_fs) = run_pass_at(&ctx, 1.1, Vec::new(), &mut panels, &mut wall);
+        assert!(shapes_fs > 0, "the shell stays in fullscreen");
+        assert!(panels.kit_covers_left > 0.0, "its rail covers the left");
+        assert!(wall.run("wall.fullscreen off").text.starts_with("OK"));
+
+        // On the old layout, with no panel open, the topbar hides in fullscreen
+        // and zero shapes are emitted.
+        let _ = wall.run("wall.config uiShell false");
         assert!(wall.run("wall.fullscreen on t1").text.starts_with("OK"));
         let described_fs = wall.frame();
         assert!(!panels.any_open(&wall, &described_fs));
-        let (_, shapes_fs) = run_pass_at(&ctx, 1.1, Vec::new(), &mut panels, &mut wall);
+        let (_, shapes_fs) = run_pass_at(&ctx, 1.15, Vec::new(), &mut panels, &mut wall);
         assert_eq!(shapes_fs, 0, "topbar should hide completely in fullscreen");
         assert!(wall.run("wall.fullscreen off").text.starts_with("OK"));
+        let _ = wall.run("wall.config uiShell true");
         let _ = wall.tick(5.0, 10_000.0);
 
         // Hovering t1's title bar exposes `bar_buttons` and holding `×` closes t1 after `close_hold_ms`.

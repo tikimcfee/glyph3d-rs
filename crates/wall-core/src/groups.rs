@@ -71,8 +71,9 @@ impl std::error::Error for GroupError {}
 /// How a group arranges its members (unified with [`crate::config::GroupLayout`]).
 pub use crate::config::GroupLayout;
 
-/// Direction along which [`Groups::can_split`] and [`Groups::insert_pane`] cut
-/// an existing pane (`'right' | 'down'`).
+/// Where `wall.split` puts a new terminal (`'right' | 'down'`): `down` below
+/// one in its column ([`Groups::insert_below`]), `right` as a column of its
+/// own to the right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SplitInsertDir {
     Right,

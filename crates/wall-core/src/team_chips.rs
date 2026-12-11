@@ -322,7 +322,10 @@ pub fn tab_layout(
     let mut x = left;
     for (id, name) in tabs {
         let w = if total <= avail { natural(name) } else { even };
-        let max_chars = ((w - 2.0 * px(CHIP_PAD_PX)) / char_w).floor().max(0.0) as usize;
+        // (A hair of slack: a tab as wide as its name holds the whole name.)
+        let max_chars = ((w - 2.0 * px(CHIP_PAD_PX)) / char_w + 1e-6)
+            .floor()
+            .max(0.0) as usize;
         let with_text = text_h * z >= CHIP_MIN_TEXT_PX
             && max_chars >= LABEL_MIN_CHARS.min(name.chars().count()).max(1);
         out.push(ColumnTab {
@@ -539,7 +542,24 @@ mod tests {
         assert_eq!(laid.iter().filter(|t| t.shown).count(), 1);
         assert!(laid[1].shown);
         assert_eq!(laid[1].label, "worker");
+        assert!(
+            laid.iter().all(|t| !t.label.is_empty()),
+            "a tab as wide as its name shows it: {laid:?}"
+        );
         assert!(laid[1].contains(laid[1].rect.centre()));
+    }
+
+    #[test]
+    fn a_tab_as_wide_as_its_name_keeps_the_whole_name() {
+        // A zoom and glyph width where the name's width, divided back by the
+        // glyph width, falls a hair under the name's length.
+        let room = ChipRoom {
+            char_unit: 0.55,
+            ..room(8.25)
+        };
+        let tabs = vec![("t1".to_string(), "lead".to_string())];
+        let laid = tab_layout(&room, &tabs, Some("t1"));
+        assert_eq!(laid[0].label, "lead");
     }
 
     #[test]

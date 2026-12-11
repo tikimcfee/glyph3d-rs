@@ -270,7 +270,7 @@ impl WallGroup {
     /// The member a `tabs` column draws: [`Self::active`] when it is a
     /// member and `shown(it)`, else the first member `shown` lets through.
     /// `None` for a stack, or when no member is shown. The one definition
-    /// of the shown tab: the store's [`WallStore::tab_hidden`] and
+    /// of the shown tab: the wall model's `tab_hidden` and
     /// [`crate::groups::Groups`] both ask it.
     pub fn shown_tab(&self, shown: impl Fn(&str) -> bool) -> Option<&str> {
         if self.layout != GroupLayout::Tabs {
