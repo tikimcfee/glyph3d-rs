@@ -39,6 +39,23 @@ pub struct WindowDraw<'a> {
     pub content: WindowContent<'a>,
 }
 
+impl WindowDraw<'_> {
+    /// Slab-local content rect (top-left origin, `+Y` down): the full slab below the title bar,
+    /// when there is one. The compositor draws `content` here; hosts map pointer hits with it.
+    #[must_use]
+    pub fn content_rect(&self) -> Rect2D {
+        let title_h = self
+            .title_bar
+            .map_or(0.0, |t| t.size.1.clamp(0.0, self.bounds.height));
+        Rect2D::new(
+            0.0,
+            title_h,
+            self.bounds.width,
+            (self.bounds.height - title_h).max(0.0),
+        )
+    }
+}
+
 /// One screen-space HUD/chrome layer surface drawn above the 3D world.
 pub struct HudLayerDraw<'a> {
     pub layer_id: LayerSurfaceId,

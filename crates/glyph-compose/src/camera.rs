@@ -126,3 +126,148 @@ impl StageCamera {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Quat;
+    use glyph_wm::{Bounds3D, Transform3D};
+
+    const VP: (f32, f32) = (1280.0, 800.0);
+
+    /// NDC -> top-left-origin logical pixel.
+    fn ndc_to_px(ndc: Vec3, vp: (f32, f32)) -> Vec2 {
+        Vec2::new((ndc.x + 1.0) * 0.5 * vp.0, (1.0 - ndc.y) * 0.5 * vp.1)
+    }
+
+    fn ortho() -> StageCamera {
+        StageCamera::default()
+    }
+
+    fn perspective() -> StageCamera {
+        StageCamera {
+            projection: CameraProjection::Perspective,
+            yaw: 0.35,
+            pitch: -0.25,
+            ..StageCamera::default()
+        }
+    }
+
+    #[test]
+    fn ortho_maps_world_units_to_logical_pixels_exactly() {
+        let cam = ortho();
+        let vp = cam.view_proj(VP);
+        // Default target (640, -400) puts world (0, 0) at the top-left pixel corner.
+        let tl = vp.project_point3(Vec3::ZERO);
+        assert!(
+            (tl.x + 1.0).abs() < 1e-6 && (tl.y - 1.0).abs() < 1e-6,
+            "{tl}"
+        );
+        let br = vp.project_point3(Vec3::new(1280.0, -800.0, 0.0));
+        assert!(
+            (br.x - 1.0).abs() < 1e-6 && (br.y + 1.0).abs() < 1e-6,
+            "{br}"
+        );
+        // Every whole world unit is one logical pixel: pixel centres land on half-units.
+        for (wx, wy) in [(0.5, -0.5), (100.5, -37.5), (1279.5, -799.5)] {
+            let px = ndc_to_px(vp.project_point3(Vec3::new(wx, wy, 0.0)), VP);
+            assert!((px - Vec2::new(wx, -wy)).length() < 1e-3, "{px}");
+        }
+        // Zoom 2 doubles the pixel span of a world unit about the target.
+        let z2 = StageCamera { zoom: 2.0, ..cam };
+        let a = ndc_to_px(
+            z2.view_proj(VP)
+                .project_point3(Vec3::new(640.0, -400.0, 0.0)),
+            VP,
+        );
+        let b = ndc_to_px(
+            z2.view_proj(VP)
+                .project_point3(Vec3::new(650.0, -400.0, 0.0)),
+            VP,
+        );
+        assert!((a - Vec2::new(640.0, 400.0)).length() < 1e-3);
+        assert!((b.x - a.x - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ortho_depth_is_reverse_z_toward_the_viewer() {
+        let vp = ortho().view_proj(VP);
+        let back = vp.project_point3(Vec3::new(0.0, 0.0, DEFAULT_Z_MIN)).z;
+        let mid = vp.project_point3(Vec3::new(0.0, 0.0, 0.0)).z;
+        let front = vp.project_point3(Vec3::new(0.0, 0.0, DEFAULT_Z_MAX)).z;
+        assert!(
+            back.abs() < 1e-6 && (front - 1.0).abs() < 1e-6,
+            "{back} {front}"
+        );
+        assert!(back < mid && mid < front);
+    }
+
+    #[test]
+    fn perspective_depth_is_reverse_z_and_orders_by_distance() {
+        let cam = perspective();
+        let vp = cam.view_proj(VP);
+        let eye = cam.eye_position();
+        let fwd = (cam.target - eye).normalize();
+        let depth = |d: f32| vp.project_point3(eye + fwd * d).z;
+        assert!(
+            (depth(cam.near) - 1.0).abs() < 1e-4,
+            "near {}",
+            depth(cam.near)
+        );
+        assert!(depth(cam.far).abs() < 1e-4, "far {}", depth(cam.far));
+        let (d_near, d_target, d_far) = (depth(200.0), depth(cam.distance), depth(5000.0));
+        assert!(
+            d_near > d_target && d_target > d_far,
+            "{d_near} {d_target} {d_far}"
+        );
+        assert!(d_target > 0.0 && d_target < 1.0);
+        // The target sits at the viewport centre.
+        let c = ndc_to_px(vp.project_point3(cam.target), VP);
+        assert!((c - Vec2::new(640.0, 400.0)).length() < 1e-2, "{c}");
+    }
+
+    /// Project a slab's local point to the screen, cast `screen_ray` back through that pixel,
+    /// and land on the same local point.
+    fn assert_round_trip(cam: &StageCamera, slab: Transform3D, bounds: Bounds3D) {
+        let vp = cam.view_proj(VP);
+        for local in [
+            Vec2::new(120.0, 80.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(390.0, 290.0),
+        ] {
+            let world = slab.transform_point(Vec3::new(local.x, -local.y, 0.0));
+            let px = ndc_to_px(vp.project_point3(world), VP);
+            let ray = cam.screen_ray(px, VP);
+            let (t, hit) = ray.intersect_slab_front(slab, bounds).unwrap_or_else(|| {
+                panic!("{:?}: ray through {px} missed the slab", cam.projection)
+            });
+            assert!(t > 0.0);
+            assert!(
+                (hit - local).length() < 0.05,
+                "{:?}: {local} -> px {px} -> {hit}",
+                cam.projection
+            );
+        }
+        // A pixel well off the slab misses it.
+        assert!(cam
+            .screen_ray(Vec2::new(2.0, 790.0), VP)
+            .intersect_slab_front(slab, bounds)
+            .is_none());
+    }
+
+    #[test]
+    fn screen_ray_round_trips_onto_a_slab_in_ortho() {
+        let slab = Transform3D::from_translation(Vec3::new(300.0, -200.0, 0.0));
+        assert_round_trip(&ortho(), slab, Bounds3D::flat(400.0, 300.0));
+    }
+
+    #[test]
+    fn screen_ray_round_trips_onto_a_rotated_slab_in_perspective() {
+        let slab = Transform3D {
+            translation: Vec3::new(450.0, -250.0, 40.0),
+            rotation: Quat::from_rotation_y(-0.3),
+            scale: 1.0,
+        };
+        assert_round_trip(&perspective(), slab, Bounds3D::flat(400.0, 300.0));
+    }
+}
