@@ -1740,6 +1740,16 @@ impl App {
         )
     }
 
+    /// Whether the window is shown at all: not minimised (nor zero-sized), whether or not
+    /// other windows cover it.
+    fn is_window_shown(&self) -> bool {
+        !self.win.is_minimized_or_zero()
+            && !self
+                .gfx
+                .as_ref()
+                .is_some_and(|g| g.window.is_minimized() == Some(true))
+    }
+
     /// Whether the agents feed takes the window as visible: it is, or
     /// `GLYPH_WALL_VISIBILITY=always` says to act as if it were.
     fn agents_see_window(&self) -> bool {
@@ -1766,11 +1776,20 @@ impl App {
     /// visibility state (1 frame per active hub on window minimize/occlude; zero allocations when
     /// steady).
     pub(super) fn sync_panel_visibility(&mut self) {
-        // Fullscreen's holds follow the window as it really is (the agents feed may be kept
-        // on for a hidden window; a hold is not).
-        let seen = self.is_window_visible();
-        if let Some(wall) = &mut self.wall {
-            wall.set_window_visible(seen);
+        // Fullscreen's holds follow whether the window is shown at all: minimised or hidden
+        // lets them go, a window merely covered by others does not (no release and take
+        // again each time windows overlap). What that changes goes out now: this runs after
+        // the effects were applied, and an idle minimised wall may wait on nothing else.
+        let shown = self.is_window_shown();
+        if self
+            .wall
+            .as_mut()
+            .is_some_and(|wall| wall.set_window_visible(shown))
+        {
+            self.apply_effects();
+            if shown {
+                self.redraw();
+            }
         }
         let window_visible = self.agents_see_window();
         let (Some(wall), Some(Terminals::Live(sessions))) = (&self.wall, &mut self.terms) else {

@@ -14956,3 +14956,73 @@ fn a_refused_hold_the_wall_comes_to_own_by_role_alone_is_sized_as_ours() {
     h.settle();
     assert!(!resizes_of(&mut h, "ag").is_empty(), "sized as ours");
 }
+
+// ── Hold second-confirm fixes (rvh C2, C3, 2026-12-11) ───────────────────────
+
+/// C2: a refit outside fullscreen's own pass while the window is hidden (a column's
+/// relayout) records a size to take again; termd's release event must not then ask it
+/// while the window is still hidden.
+#[test]
+fn a_hidden_window_asks_no_hold_when_its_release_lands() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ph", Some(handset_owner()));
+    h.run_ok(&format!("wall.group {t1} ph"));
+    h.settle();
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    ownership_asks(&mut h);
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    ownership_asks(&mut h);
+    grant_hold(&mut h, "ph", 150, 40);
+    assert!(h.wall.set_window_visible(false));
+    assert_eq!(ownership_asks(&mut h), ["release ph"]);
+    // The column changes while hidden (its gap: every cell is refit, outside fullscreen's
+    // own pass), and termd's release event lands before any other pass.
+    h.run_ok(&format!("wall.group.gap {gid} 6"));
+    h.wall.terminal_role("ph", Role::Attach);
+    h.wall.terminal_owner("ph", Some(handset_owner()));
+    h.settle();
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "not while hidden"
+    );
+    assert!(h.wall.set_window_visible(true));
+    h.settle();
+    assert!(
+        ownership_asks(&mut h)
+            .iter()
+            .any(|a| a.starts_with("take ph ")),
+        "asked when shown"
+    );
+}
+
+/// C3: a refusal while both a person's ask and the hold's take are out leaves the hold
+/// refused (whichever it answered), not waiting on a take that may be gone.
+#[test]
+fn a_refusal_with_a_persons_ask_and_the_holds_take_out_ends_the_hold() {
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    assert_eq!(ownership_asks(&mut h).len(), 1, "the hold's take");
+    h.run_ok("terminal.resize ag 90 20");
+    ownership_asks(&mut h);
+    h.wall.terminal_resize_rejected(
+        "ag",
+        wall_core::conn::ResizeRejectReason::Owned(Some(handset_owner())),
+    );
+    assert!(
+        h.wall.model().pending_resize_confirm().is_some(),
+        "the person's prompt"
+    );
+    h.run_ok("wall.fullscreen off");
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "no hold left waiting (nothing to release)"
+    );
+}

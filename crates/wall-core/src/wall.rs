@@ -1095,7 +1095,7 @@ struct WallCore {
     /// the canvas, in px, as the UI last drew it ([`Wall::set_ui_covers_left`]): framing
     /// keeps clear of it as it does of docked panels.
     ui_covers_left: f64,
-    /// The window is hidden (minimised, occluded, as the host says): fullscreen's holds
+    /// The window is not shown (minimised, hidden, as the host says): fullscreen's holds
     /// are let go meanwhile and asked again when it is shown ([`Wall::set_window_visible`]).
     window_hidden: bool,
     /// Each terminal's durable size: what it appeared at or termd answered to
@@ -10410,8 +10410,9 @@ impl Wall {
         false
     }
 
-    /// Whether the window can be seen (not minimised or occluded), as the host tracks it.
-    /// While it cannot, fullscreen holds nothing: every hold is released, so another
+    /// Whether the window is shown (not minimised or hidden; one merely covered by other
+    /// windows still is), as the host tracks it. While it is not, fullscreen holds
+    /// nothing: every hold is released, so another
     /// device has its size back meanwhile, and none is asked; shown again, fullscreen fits
     /// its terminals afresh, asking its holds again. Returns whether it changed.
     pub fn set_window_visible(&mut self, visible: bool) -> bool {

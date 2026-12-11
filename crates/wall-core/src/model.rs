@@ -666,7 +666,7 @@ pub struct WallModel {
     /// Vacant-looking terminals whose layout take termd refused: not asked again until their
     /// owner, role or connection changes (a refusal need not name an owner).
     layout_refused: HashSet<String>,
-    /// The window is hidden (minimised, occluded): fullscreen holds nothing meanwhile, so
+    /// The window is not shown (minimised, hidden): fullscreen holds nothing meanwhile, so
     /// another device has its size back while no one looks at the wall.
     holds_paused: bool,
 }
@@ -1187,6 +1187,11 @@ impl WallModel {
         // of a vacant terminal): letterbox, no prompt, and no asking again in a loop. One a
         // person asked for (a resize, a take) is answered as theirs below.
         let persons = self.person_asked(id);
+        // A person's ask and the hold's take both out: whichever this answers, the hold
+        // is not left waiting on a take that may be gone (letterboxed, as refused).
+        if persons && matches!(self.fs_holds.get(id), Some(FsHold::Asked { .. })) {
+            self.fs_holds.insert(id.to_owned(), FsHold::Refused);
+        }
         if let Some(hold) = self.fs_holds.get(id).copied().filter(|_| !persons) {
             self.pending_resizes.remove(id);
             self.deferred_resizes.remove(id);
@@ -1711,6 +1716,11 @@ impl WallModel {
             }
             // The last hold has not ended yet: ask again once it has.
             Some(FsHold::Releasing { .. }) if owner => {
+                // While the window is hidden nothing is held: the box stays the canvas's
+                // and the window's return fits (and asks) it afresh.
+                if self.holds_paused {
+                    return;
+                }
                 self.fs_holds.insert(
                     id.to_owned(),
                     FsHold::Releasing {
@@ -1824,7 +1834,8 @@ impl WallModel {
             // Released: done, or asked again if fullscreen wants it back.
             FsHold::Releasing { retake } if !ours => {
                 self.fs_holds.remove(id);
-                if let Some((cols, rows)) = retake {
+                // Hidden meanwhile: the window's return asks it (fullscreen refits then).
+                if let Some((cols, rows)) = retake.filter(|_| !self.holds_paused) {
                     if self
                         .terminals
                         .get(id)
