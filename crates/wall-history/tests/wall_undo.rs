@@ -1419,3 +1419,25 @@ fn a_close_dissolving_a_column_while_the_rows_wait_is_a_barrier() {
         );
     }
 }
+
+/// Floating units have no order: a close that dissolves one floating column into
+/// a lone terminal is still the barrier alone.
+#[test]
+fn with_rows_a_close_dissolving_a_floating_column_is_a_barrier() {
+    let mut wall = rows_wall(&["t1", "t2", "t3", "t4"]);
+    ok(&mut wall, "wall.group t1 t2");
+    ok(&mut wall, "wall.group t3 t4");
+    let g1 = wall.groups().group_of("t1").unwrap();
+    let g2 = wall.groups().group_of("t3").unwrap();
+    ok(&mut wall, &format!("wall.strip.float on {g1}"));
+    ok(&mut wall, &format!("wall.strip.float on {g2}"));
+    ok(&mut wall, "wall.close t2");
+    wall.terminal_ended("t2");
+    let floating = &wall.store().strips().floating;
+    assert!(
+        floating.contains("t1") && floating.contains(&g2),
+        "{floating:?}"
+    );
+    let whats = person_whats(&mut wall);
+    assert!(!whats.iter().any(|w| w == "wall.close t2"), "{whats:?}");
+}

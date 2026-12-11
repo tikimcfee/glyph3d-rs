@@ -13938,6 +13938,85 @@ fn a_panel_dragged_while_maximized_refits_once_it_settles() {
     );
 }
 
+/// The camera follows the focused unit only when the rows moved its slot: a
+/// focused unit put back in its own slot by a cancelled drag moves no camera, and
+/// a framing ease in flight (the new terminal `⌘⇧D` focuses) is not cut short by
+/// the layout that follows.
+#[test]
+fn strips_move_no_camera_for_a_unit_put_back_and_keep_a_framing_ease() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
+    let [t1, t2, _t3] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
+    h.run_ok("wall.fit");
+    h.settle();
+    h.run_ok(&format!("wall.focus {t2}"));
+    let pose = h.wall.camera().pose();
+    let slot = h.wall.terminal(t2).expect("t2").position;
+    let bar = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t2)
+        .expect("bar")
+        .rect;
+    let from = rect_center(bar);
+    let r = h.wall.window_rect(t2).expect("t2");
+    let away = Point::new(from.x + 1.5 * r.width(), from.y - 1.5 * r.height());
+    let down = h.ptr(
+        h.screen_pt(from),
+        Some(Button::Left),
+        Buttons::LEFT,
+        MODS_NONE,
+    );
+    h.wall.pointer_down(&down, &h.screens);
+    let mv = h.ptr(h.screen_pt(away), None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv, &h.screens);
+    h.wall.blur();
+    h.pump();
+    h.settle();
+    let back = h.wall.terminal(t2).expect("t2").position;
+    assert!((back.x - slot.x).abs() < 1e-6 && (back.y - slot.y).abs() < 1e-6);
+    assert_eq!(
+        h.wall.camera().pose(),
+        pose,
+        "the camera stays where it was"
+    );
+
+    // ⌘⇧D on t1: the new terminal is framed, though the layout moved it after.
+    h.run_ok(&format!("wall.focus {t1}"));
+    let born = format!("t{}", h.next_id);
+    h.run_ok("wall.split right");
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(born.as_str()));
+    let r = h.wall.window_rect(&born).expect("born");
+    let cam = h.wall.camera().pose();
+    assert!(
+        (cam.x - r.centre().x).abs() < 1.0,
+        "the new terminal is framed: camera x {} vs its centre {}",
+        cam.x,
+        r.centre().x
+    );
+}
+
+/// A live config edit of a knob the rows hang on lays them out at once.
+#[test]
+fn strips_lay_out_on_a_live_config_edit_of_the_gap() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..2).map(|_| h.spawn()).collect();
+    let [t1, t2] = [&ids[0], &ids[1]].map(String::as_str);
+    let delta = wall_core::live_config::WallConfigDelta {
+        knobs_set: vec![(
+            "arrangeGap".to_owned(),
+            wall_core::settings::KnobValue::Number(36.0),
+        )],
+        ..Default::default()
+    };
+    let changed = h.wall.apply_live_config_delta(&delta);
+    assert_eq!(changed, ["arrangeGap"]);
+    let gap = h.wall.window_rect(t2).expect("t2").min_x - h.wall.window_rect(t1).expect("t1").max_x;
+    assert!((gap - 36.0).abs() < 1e-6, "gap {gap}");
+}
+
 /// Closing the shown tab of a maximized tabs column of three: the tab shown
 /// in its place has its canvas size saved before the refit, so when it is
 /// hidden again (a tab switch) it gets that size back, not the fullscreen one.

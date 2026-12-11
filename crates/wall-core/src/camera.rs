@@ -358,6 +358,22 @@ impl WallCamera {
         }
     }
 
+    /// Shift the camera by a world delta `(dx, dy)`, as what it shows moved by it:
+    /// the pose, a framing ease's target and a wheel glide's anchor all go along,
+    /// so an ease in flight carries on to the same place on what it frames.
+    pub fn shift_by(&mut self, dx: f64, dy: f64) {
+        self.pose.x += dx;
+        self.pose.y += dy;
+        if let Some(target) = &mut self.target {
+            target.x += dx;
+            target.y += dy;
+        }
+        if let Some(glide) = &mut self.wheel {
+            glide.world.x += dx;
+            glide.world.y += dy;
+        }
+    }
+
     /// Place the camera centre directly at `(x, y)` in world space, cancelling
     /// any active ease or wheel glide.
     pub fn move_to(&mut self, x: f64, y: f64) {
