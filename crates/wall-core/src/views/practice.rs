@@ -1411,6 +1411,7 @@ mod tests {
             bus: &bus,
             terminals: &[],
             groups: &groups,
+            desktops: None,
             focused: None,
             termd: (Tone::Ok, String::new()),
             mode: None,
