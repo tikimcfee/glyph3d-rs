@@ -4400,6 +4400,36 @@ impl WallCore {
         self.desk_frame(gid);
     }
 
+    /// The desktop `id` names (a desktop's id, or a pane's: its desktop), default the
+    /// focused pane's.
+    fn desk_named(&self, id: Option<&str>) -> Result<String, String> {
+        let id = match id {
+            Some(id) => id.to_owned(),
+            None => self
+                .model
+                .focused_id()
+                .map(str::to_owned)
+                .ok_or_else(|| "no pane is focused".to_owned())?,
+        };
+        if self.groups.desktop(&id).is_some() {
+            return Ok(id);
+        }
+        self.groups
+            .group_of(&id)
+            .filter(|g| self.groups.desktop(g).is_some())
+            .ok_or_else(|| format!("no desktop '{id}'"))
+    }
+
+    /// Desktop `gid` changed its view (size, scale): the rows lay out again, and when it
+    /// is the one entered, the camera frames its view again.
+    fn desk_reframe(&mut self, gid: &str) {
+        self.strips_due = true;
+        if self.entered() == Some(gid) {
+            self.desk_frame(gid);
+        }
+        self.model.notify_changed();
+    }
+
     /// The width a pane arriving in a desktop as a new column gets.
     fn desk_new_width(&self) -> crate::desktop::Width {
         crate::desktop::Width::Proportion(0.5)
@@ -8112,6 +8142,25 @@ impl WallApi for WallCore {
         WallCore::desk_leave(self)
     }
 
+    fn desk_size(&mut self, size: Option<(f64, f64)>, id: Option<&str>) -> Result<String, String> {
+        let gid = WallCore::desk_named(self, id)?;
+        self.with_groups(|g, host| g.edit_desktop(host, &gid, |d| d.size = size))
+            .map_err(|e| e.to_string())?;
+        WallCore::desk_reframe(self, &gid);
+        Ok(match size {
+            Some((w, h)) => format!("{gid} is {w} x {h}"),
+            None => format!("{gid} fits the viewport"),
+        })
+    }
+
+    fn desk_scale(&mut self, scale: f64, id: Option<&str>) -> Result<String, String> {
+        let gid = WallCore::desk_named(self, id)?;
+        self.with_groups(|g, host| g.edit_desktop(host, &gid, |d| d.scale = scale))
+            .map_err(|e| e.to_string())?;
+        WallCore::desk_reframe(self, &gid);
+        Ok(format!("{gid} drawn at {scale}"))
+    }
+
     fn desk_send_to(&mut self, to: &str, id: Option<&str>) -> Result<String, String> {
         let pane = id
             .map(str::to_owned)
@@ -10125,6 +10174,10 @@ impl PointerHost for PointerBridge<'_, '_> {
 
     fn strip_takes(&self, id: &str, world: Point) -> bool {
         self.router.context.strip_takes(id, world)
+    }
+
+    fn is_desktop(&self, group_id: &str) -> bool {
+        self.router.context.groups.desktop(group_id).is_some()
     }
 
     fn strip_drop(&mut self, id: &str, world: Point) -> Option<DropPreview> {
