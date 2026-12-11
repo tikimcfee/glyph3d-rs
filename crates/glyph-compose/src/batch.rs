@@ -1,0 +1,555 @@
+//! CPU-side GPU records and builders for `glyph-compose` (no `wgpu`).
+//!
+//! Everything here is plain data the renderer uploads verbatim: the per-draw uniform
+//! ([`DrawUniform`], one 256-byte slot per draw), instanced SDF shapes ([`ShapeInstance`],
+//! `stage_shapes.wgsl`) and instanced fills/Slug glyphs ([`CellInstance`], `stage_cells.wgsl`),
+//! plus the builders that turn a `glyph-ui` draw list, a text run or a terminal [`Screen`]
+//! into them. Keeping these off the GPU side makes them unit-testable and lets
+//! `--no-default-features` builds share them.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use glyph_font::{FamilyId, FontAtlas, BLANK_SLOT};
+use glyph_ui::{UiDrawList, UiRect};
+use glyph_wm::{ClipBox, Transform3D};
+use term_cells::{attrs, CursorShape, Screen};
+
+/// Shader flag bit: the draw's oriented clip box is active.
+pub const FLAG_CLIP: u32 = 1;
+/// Shader flag bit: the colour target is an sRGB format (shaders output linear).
+pub const FLAG_TARGET_SRGB: u32 = 2;
+/// Shader flag bit (`stage_quad.wgsl`): the texture stores sRGB-encoded values in a non-sRGB format.
+pub const FLAG_TEXTURE_SRGB_VALUES: u32 = 4;
+
+/// `ShapeInstance::style[3]`: draw the rect as a procedural floor grid.
+pub const SHAPE_MODE_GRID: f32 = 1.0;
+
+/// `CellInstance::kind`: solid fill (panel, cell background, cursor, style line).
+pub const KIND_FILL: u32 = 0;
+/// `CellInstance::kind`: one Slug glyph from the font atlas.
+pub const KIND_GLYPH: u32 = 1;
+
+/// Local-z layers of one window slab (local units toward the viewer; larger = nearer).
+pub mod z {
+    /// The window's backing panel.
+    pub const PANEL: f32 = 0.0;
+    /// Window content (terminal grid, texture, UI list, placeholder card).
+    pub const CONTENT: f32 = 0.2;
+    /// The native title bar.
+    pub const TITLE: f32 = 0.6;
+    /// The focus/urgent border frame, above everything on the slab.
+    pub const FRAME: f32 = 0.9;
+    /// Terminal sub-layers inside [`CONTENT`].
+    pub const TERM_PANEL: f32 = 0.0;
+    pub const TERM_FILL: f32 = 0.02;
+    pub const TERM_CURSOR: f32 = 0.03;
+    pub const TERM_LINES: f32 = 0.035;
+    pub const TERM_INK: f32 = 0.04;
+    /// Scale applied to `UiRect::z` / `UiText::z` sub-layer biases.
+    pub const UI_SCALE: f32 = 0.1;
+    /// Extra bias lifting text above rects of the same `z`.
+    pub const UI_TEXT_BIAS: f32 = 0.004;
+}
+
+/// Per-draw uniform shared by all three stage shaders (one dynamic-offset slot per draw).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct DrawUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub model: [[f32; 4]; 4],
+    pub clip_box: [[f32; 4]; 4],
+    /// Draw-specific rect (quad: slab rect; cells: grid origin in `xy`).
+    pub rect: [f32; 4],
+    /// Draw-specific values (quad: `tex_px`, `expect_px`; cells: px per grid unit).
+    pub aux: [f32; 4],
+    /// Draw-specific colour (quad: margin panel colour, sRGB).
+    pub color: [f32; 4],
+    /// `x`: opacity, `y`: local z base, `z`: flag bits as `f32`, `w`: unused.
+    pub params: [f32; 4],
+}
+
+/// Size in bytes of one [`DrawUniform`] (the dynamic-offset stride before device alignment).
+pub const DRAW_UNIFORM_SIZE: u64 = std::mem::size_of::<DrawUniform>() as u64;
+
+impl DrawUniform {
+    /// A draw with `view_proj` and `model`, the given clip box (if any), opacity and z base.
+    #[must_use]
+    pub fn new(
+        view_proj: Mat4,
+        model: Mat4,
+        clip: Option<&ClipBox>,
+        opacity: f32,
+        z_base: f32,
+        target_srgb: bool,
+    ) -> Self {
+        let mut flags = 0;
+        if clip.is_some() {
+            flags |= FLAG_CLIP;
+        }
+        if target_srgb {
+            flags |= FLAG_TARGET_SRGB;
+        }
+        Self {
+            view_proj: view_proj.to_cols_array_2d(),
+            model: model.to_cols_array_2d(),
+            clip_box: clip.map_or(Mat4::IDENTITY.to_cols_array_2d(), ClipBox::to_cols_array_2d),
+            rect: [0.0; 4],
+            aux: [1.0, 1.0, 0.0, 0.0],
+            color: [0.0; 4],
+            params: [opacity, z_base, flags as f32, 0.0],
+        }
+    }
+
+    /// Flag bits carried in `params.z`.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        self.params[2] as u32
+    }
+
+    /// Set extra flag bits.
+    pub fn add_flags(&mut self, bits: u32) {
+        self.params[2] = (self.flags() | bits) as f32;
+    }
+}
+
+/// One instanced SDF rounded/bordered rect (`stage_shapes.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ShapeInstance {
+    /// `[x, y, w, h]` in surface-local px (top-left origin, `+Y` down).
+    pub rect: [f32; 4],
+    /// sRGB RGBA fill.
+    pub fill: [f32; 4],
+    /// sRGB RGBA border.
+    pub border: [f32; 4],
+    /// `[border_width, radius, local_z, mode]` (mode `0` rect, [`SHAPE_MODE_GRID`] grid).
+    pub style: [f32; 4],
+    /// Corner mask: `0` = all; bits `1=BL, 2=BR, 4=TR, 8=TL`.
+    pub corners: u32,
+}
+
+impl ShapeInstance {
+    /// A rect with fill, border, radius and local z.
+    #[must_use]
+    pub fn new(
+        rect: [f32; 4],
+        fill: [f32; 4],
+        border: [f32; 4],
+        border_width: f32,
+        radius: f32,
+        z: f32,
+    ) -> Self {
+        Self {
+            rect,
+            fill,
+            border,
+            style: [border_width, radius, z, 0.0],
+            corners: 0,
+        }
+    }
+
+    /// Convert a `glyph-ui` rect, offset by `(dx, dy)` and lifted by `z_base`.
+    #[must_use]
+    pub fn from_ui(r: &UiRect, dx: f32, dy: f32, z_base: f32) -> Self {
+        let [x, y, w, h] = r.rect;
+        Self {
+            rect: [x + dx, y + dy, w, h],
+            fill: r.fill,
+            border: r.border,
+            style: [r.border_width, r.radius, z_base + r.z * z::UI_SCALE, 0.0],
+            corners: r.corners,
+        }
+    }
+}
+
+/// One instanced fill or Slug glyph (`stage_cells.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct CellInstance {
+    /// `[x, y, w, h]` in grid units (top-left origin, `+Y` down).
+    pub rect: [f32; 4],
+    /// Atlas slot for glyphs (`0` for fills).
+    pub slot: u32,
+    /// sRGB RGBA8 colour, red in the low byte (`term_cells::rgba` packing).
+    pub color: u32,
+    /// [`KIND_FILL`] or [`KIND_GLYPH`].
+    pub kind: u32,
+    /// Local z bias.
+    pub z: f32,
+}
+
+impl CellInstance {
+    #[must_use]
+    pub const fn fill(rect: [f32; 4], color: u32, z: f32) -> Self {
+        Self {
+            rect,
+            slot: 0,
+            color,
+            kind: KIND_FILL,
+            z,
+        }
+    }
+
+    #[must_use]
+    pub const fn glyph(rect: [f32; 4], slot: u32, color: u32, z: f32) -> Self {
+        Self {
+            rect,
+            slot,
+            color,
+            kind: KIND_GLYPH,
+            z,
+        }
+    }
+}
+
+/// Pack a `[0, 1]` sRGB RGBA float colour into `term_cells::rgba` layout.
+#[must_use]
+pub fn pack_rgba(c: [f32; 4]) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    term_cells::rgba(q(c[0]), q(c[1]), q(c[2]), q(c[3]))
+}
+
+/// Model matrix of a window slab whose surface-local content is top-left origin, `+Y` down:
+/// local `(x, y, z)` lands at slab point `(x, -y, z)` (`Transform3D` is `+Y` up).
+#[must_use]
+pub fn slab_model(transform: Transform3D) -> Mat4 {
+    transform.to_mat4() * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0))
+}
+
+/// Screen-space HUD projection for a logical viewport: `(x, y)` px, top-left origin, `+Y` down,
+/// to NDC; local z maps to reverse-Z depth `0.5 + z / 8000` (larger = nearer).
+#[must_use]
+pub fn hud_view_proj(viewport: (f32, f32)) -> Mat4 {
+    let w = viewport.0.max(1.0);
+    let h = viewport.1.max(1.0);
+    Mat4::from_cols(
+        glam::Vec4::new(2.0 / w, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, -2.0 / h, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, 1.0 / 8000.0, 0.0),
+        glam::Vec4::new(-1.0, 1.0, 0.5, 1.0),
+    )
+}
+
+/// Append a `glyph-ui` list's rects (offset by `(dx, dy)`) to `out`.
+pub fn push_ui_rects(
+    list: &UiDrawList,
+    dx: f32,
+    dy: f32,
+    z_base: f32,
+    out: &mut Vec<ShapeInstance>,
+) {
+    out.extend(
+        list.rects
+            .iter()
+            .map(|r| ShapeInstance::from_ui(r, dx, dy, z_base)),
+    );
+}
+
+/// The font a compositor draws text and terminals with: an atlas and its active family.
+pub struct StageFont {
+    pub atlas: FontAtlas,
+    pub family: FamilyId,
+    /// Cell aspect (advance / line height) of `family`.
+    pub aspect: f32,
+    /// Underline `(top, thickness)` and strike `(top, thickness)` in cell units from the top.
+    pub underline: (f32, f32),
+    pub strike: (f32, f32),
+}
+
+impl StageFont {
+    /// Wrap a loaded atlas, reading the metrics of `family`.
+    #[must_use]
+    pub fn new(atlas: FontAtlas, family: FamilyId) -> Self {
+        let m = atlas.family_metrics(family);
+        let aspect = if m.aspect.is_finite() && m.aspect > 0.0 {
+            m.aspect
+        } else {
+            0.6
+        };
+        let (underline, strike) = match m.lines {
+            Some(l) => (
+                (
+                    (1.0 - l.underline_y - 0.5 * l.thickness).clamp(0.0, 1.0),
+                    l.thickness.max(0.04),
+                ),
+                (
+                    (1.0 - l.strike_y - 0.5 * l.strike_thickness).clamp(0.0, 1.0),
+                    l.strike_thickness.max(0.04),
+                ),
+            ),
+            None => ((0.9, 0.06), (0.55, 0.06)),
+        };
+        Self {
+            atlas,
+            family,
+            aspect,
+            underline,
+            strike,
+        }
+    }
+
+    /// Advance of one monospace column at `font_px` line height.
+    #[must_use]
+    pub fn advance(&self, font_px: f32) -> f32 {
+        font_px * self.aspect
+    }
+
+    /// Width in px of `text` at `font_px` (one column per scalar).
+    #[must_use]
+    pub fn measure(&self, text: &str, font_px: f32) -> f32 {
+        text.chars().count() as f32 * self.advance(font_px)
+    }
+
+    /// Append Slug glyph instances for a text run with its top-left at `(x, y)` px, in grid
+    /// units of one px. Characters past `max_width` are dropped. Returns the glyph count.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a text run's full placement: position, size, colour, clip width and layer"
+    )]
+    pub fn push_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        font_px: f32,
+        color: [f32; 4],
+        max_width: Option<f32>,
+        z: f32,
+        out: &mut Vec<CellInstance>,
+    ) -> usize {
+        if font_px <= 0.0 {
+            return 0;
+        }
+        let adv = self.advance(font_px);
+        let color = pack_rgba(color);
+        let mut pen = 0.0;
+        let mut n = 0;
+        for ch in text.chars() {
+            if max_width.is_some_and(|m| pen + adv > m + 0.01) {
+                break;
+            }
+            if !ch.is_whitespace() && !ch.is_control() {
+                let slot = self.atlas.glyph(self.family, glyph_font::Face::Regular, ch);
+                if slot != BLANK_SLOT {
+                    out.push(CellInstance::glyph(
+                        [x + pen, y, adv, font_px],
+                        slot,
+                        color,
+                        z,
+                    ));
+                    n += 1;
+                }
+            }
+            pen += adv;
+        }
+        n
+    }
+
+    /// Append all texts of a `glyph-ui` list, offset by `(dx, dy)` and lifted by `z_base`.
+    pub fn push_ui_texts(
+        &mut self,
+        list: &UiDrawList,
+        dx: f32,
+        dy: f32,
+        z_base: f32,
+        out: &mut Vec<CellInstance>,
+    ) {
+        for t in &list.texts {
+            self.push_text(
+                &t.text,
+                t.pos[0] + dx,
+                t.pos[1] + dy,
+                t.font_px,
+                t.color,
+                t.max_width,
+                z_base + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
+                out,
+            );
+        }
+    }
+
+    /// Build a terminal's instances in grid units (one unit = one cell): panel, cell fills,
+    /// cursor, underline/strike lines and Slug ink. Depends only on `screen` and
+    /// `cursor_visible`, so a caller can cache it on `screen.generation`.
+    pub fn build_terminal(
+        &mut self,
+        screen: &Screen,
+        cursor_visible: bool,
+        out: &mut Vec<CellInstance>,
+    ) {
+        let cols = usize::from(screen.cols);
+        let rows = usize::from(screen.rows);
+        out.push(CellInstance::fill(
+            [0.0, 0.0, cols as f32, rows as f32],
+            screen.default_bg | 0xFF00_0000,
+            z::TERM_PANEL,
+        ));
+
+        let cursor = screen.cursor;
+        let show_cursor = cursor_visible
+            && cursor.visible
+            && usize::from(cursor.col) < cols
+            && usize::from(cursor.row) < rows;
+        let cursor_color = if screen.cursor_color >> 24 != 0 {
+            screen.cursor_color
+        } else {
+            screen.default_fg | 0xFF00_0000
+        };
+        if show_cursor {
+            let (cx, cy) = (f32::from(cursor.col), f32::from(cursor.row));
+            let rect = match cursor.shape {
+                CursorShape::Block => [cx, cy, 1.0, 1.0],
+                CursorShape::Bar => [cx, cy, 0.12, 1.0],
+                CursorShape::Underline => [cx, cy + 0.88, 1.0, 0.12],
+            };
+            out.push(CellInstance::fill(rect, cursor_color, z::TERM_CURSOR));
+        }
+
+        for row in 0..rows {
+            let cells = screen
+                .cells
+                .get(row * cols..(row + 1) * cols)
+                .unwrap_or(&[]);
+            for (col, cell) in cells.iter().enumerate() {
+                let (x, y) = (col as f32, row as f32);
+                let span = f32::from(cell.width.max(1));
+                if cell.bg >> 24 != 0 {
+                    out.push(CellInstance::fill([x, y, span, 1.0], cell.bg, z::TERM_FILL));
+                }
+                if cell.width == 0 {
+                    continue;
+                }
+                let mut fg = cell.fg;
+                if cell.attrs & attrs::DIM != 0 {
+                    let a = (fg >> 24) / 2;
+                    fg = (fg & 0x00FF_FFFF) | (a << 24);
+                }
+                if show_cursor
+                    && cursor.shape == CursorShape::Block
+                    && usize::from(cursor.col) == col
+                    && usize::from(cursor.row) == row
+                {
+                    // Ink under a block cursor reads inverted.
+                    fg = screen.default_bg | 0xFF00_0000;
+                }
+                if attrs::underline(cell.attrs) != attrs::UNDERLINE_NONE {
+                    let color = if cell.attrs & attrs::UNDERLINE_COLOR != 0 {
+                        cell.ul
+                    } else {
+                        fg
+                    };
+                    let (top, h) = self.underline;
+                    out.push(CellInstance::fill(
+                        [x, y + top, span, h],
+                        color,
+                        z::TERM_LINES,
+                    ));
+                }
+                if cell.attrs & attrs::STRIKE != 0 {
+                    let (top, h) = self.strike;
+                    out.push(CellInstance::fill([x, y + top, span, h], fg, z::TERM_LINES));
+                }
+                if cell.attrs & attrs::CONCEAL != 0 {
+                    continue;
+                }
+                let resolved = self.atlas.resolve_cell(self.family, screen, cell);
+                if resolved.slot != BLANK_SLOT {
+                    let w = f32::from(resolved.span_cols.max(1));
+                    out.push(CellInstance::glyph(
+                        [x, y, w, 1.0],
+                        resolved.slot,
+                        fg,
+                        z::TERM_INK,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Subtle perspective floor: one plane on the local XY plane of [`floor_model`] drawn by
+/// `stage_shapes.wgsl`'s grid mode (procedural lines every `spacing`, `line` units wide).
+#[must_use]
+pub fn floor_grid(half_extent: f32, spacing: f32, line: f32, color: [f32; 4]) -> ShapeInstance {
+    ShapeInstance {
+        rect: [
+            -half_extent,
+            -half_extent,
+            2.0 * half_extent,
+            2.0 * half_extent,
+        ],
+        fill: color,
+        border: [0.0; 4],
+        style: [line, spacing.max(1.0), 0.0, SHAPE_MODE_GRID],
+        corners: 0,
+    }
+}
+
+/// Model placing [`floor_grid`]'s local XY plane on the world plane `y = floor_y`, centred on
+/// `(center_x, center_z)` (local `+Y` down maps to world `+Z`).
+#[must_use]
+pub fn floor_model(center_x: f32, floor_y: f32, center_z: f32) -> Mat4 {
+    Mat4::from_translation(Vec3::new(center_x, floor_y, center_z))
+        * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_uniform_is_one_256_byte_slot() {
+        assert_eq!(DRAW_UNIFORM_SIZE, 256);
+        assert_eq!(std::mem::size_of::<ShapeInstance>(), 68);
+        assert_eq!(std::mem::size_of::<CellInstance>(), 32);
+    }
+
+    #[test]
+    fn slab_model_flips_local_y_down_onto_slab_y_up() {
+        let t = Transform3D::from_translation(Vec3::new(100.0, 50.0, 0.0));
+        let m = slab_model(t);
+        // Local (10, 20) px, 20 px down from the top-left, lands 20 units below the anchor.
+        let p = m.transform_point3(Vec3::new(10.0, 20.0, 0.0));
+        assert!((p - Vec3::new(110.0, 30.0, 0.0)).length() < 1e-4, "{p}");
+        // Local +Z stays toward the viewer.
+        let q = m.transform_point3(Vec3::new(0.0, 0.0, 1.0));
+        assert!((q.z - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hud_projection_maps_top_left_px_to_ndc_corners() {
+        let vp = hud_view_proj((800.0, 600.0));
+        let tl = vp.project_point3(Vec3::ZERO);
+        let br = vp.project_point3(Vec3::new(800.0, 600.0, 0.0));
+        assert!((tl - Vec3::new(-1.0, 1.0, 0.5)).length() < 1e-6, "{tl}");
+        assert!((br - Vec3::new(1.0, -1.0, 0.5)).length() < 1e-6, "{br}");
+        // Larger local z is nearer under reverse-Z.
+        assert!(vp.project_point3(Vec3::new(0.0, 0.0, 1.0)).z > tl.z);
+    }
+
+    #[test]
+    fn pack_rgba_matches_term_cells_layout() {
+        assert_eq!(pack_rgba([1.0, 0.0, 0.0, 1.0]), term_cells::rgb(255, 0, 0));
+        assert_eq!(
+            pack_rgba([0.0, 0.5, 1.0, 0.0]),
+            term_cells::rgba(0, 128, 255, 0)
+        );
+    }
+
+    #[test]
+    fn ui_rect_offsets_and_scales_z() {
+        let r = UiRect {
+            rect: [1.0, 2.0, 3.0, 4.0],
+            fill: [1.0; 4],
+            border: [0.0; 4],
+            border_width: 1.0,
+            radius: 2.0,
+            corners: 8,
+            z: 2.0,
+        };
+        let s = ShapeInstance::from_ui(&r, 10.0, 20.0, 0.6);
+        assert_eq!(s.rect, [11.0, 22.0, 3.0, 4.0]);
+        assert!((s.style[2] - (0.6 + 2.0 * z::UI_SCALE)).abs() < 1e-6);
+        assert_eq!(s.corners, 8);
+    }
+}
