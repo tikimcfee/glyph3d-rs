@@ -1176,7 +1176,11 @@ impl TerminalSession {
         if opts.transient && !opts.recall {
             self.shared.caller_lease.store(true, Ordering::Release);
         }
-        self.hub.termd_handle().take_with(self.handle, opts)
+        let reply = self.hub.termd_handle().take_with(self.handle, opts);
+        if reply.is_err() && opts.transient && !opts.recall {
+            self.shared.caller_lease.store(false, Ordering::Release);
+        }
+        reply
     }
 
     /// Sends `release` synchronously; clears armed recall/durable ownership via `WorkerControl`
@@ -3737,6 +3741,10 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
             } => {
                 if let Err(e) = termd.take_with(handle, &opts) {
                     log::debug!("terminal {id}: take was refused: {e}");
+                    // A refused hold leaves no lease of the caller's to keep.
+                    if opts.transient && !opts.recall {
+                        shared.caller_lease.store(false, Ordering::Release);
+                    }
                     if opts.recall
                         && matches!(
                             e.code(),

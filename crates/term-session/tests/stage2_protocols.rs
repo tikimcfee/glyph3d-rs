@@ -4546,3 +4546,113 @@ fn a_caller_asked_lease_is_released_by_the_caller_alone() {
     drop(sessions);
     let _ = server.join();
 }
+
+/// A refused caller's take leaves no lease of the caller's: a lease termd grants the
+/// session afterwards some other way is cached for a recall as before.
+#[test]
+fn a_refused_caller_take_leaves_the_session_recalling_other_leases() {
+    let scratch = ScratchDir::new("callerref");
+    let sock_path = scratch.socket("termd-cr.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_frame(&mut s, &mut dec).unwrap();
+        send_welcome_1_10(&mut s, "cr-inst", 1, 10);
+        while let Some(f) = read_frame(&mut s, &mut dec) {
+            if f.ty != ty::REQUEST {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            let req = v["req"].as_u64().unwrap();
+            match v["op"].as_str().unwrap_or("") {
+                "subscribe" => {
+                    send_reply(
+                        &mut s,
+                        req,
+                        serde_json::json!({
+                            "handle": 1, "role": "attach", "seq": 1, "cols": 80, "rows": 24,
+                            "generation": 1, "created_at": 1
+                        }),
+                    );
+                    send_state(
+                        &mut s,
+                        1,
+                        1,
+                        1,
+                        1,
+                        80,
+                        24,
+                        "ag",
+                        None,
+                        10,
+                        Role::Attach,
+                        false,
+                        None,
+                        false,
+                        None,
+                    );
+                    send_repaint(&mut s, 1, 80, 24, b"VACANT");
+                }
+                "take" => {
+                    send_reply_err(&mut s, req, &WireError::new("busy", "handing over"));
+                    // A lease reaching the session some other way (granted at subscribe
+                    // elsewhere, say): the session's to recall.
+                    send_state(
+                        &mut s,
+                        1,
+                        2,
+                        1,
+                        1,
+                        120,
+                        40,
+                        "ag",
+                        Some(&OwnerInfo {
+                            conn: 10,
+                            client: "wall".into(),
+                            transient: true,
+                        }),
+                        10,
+                        Role::Own,
+                        true,
+                        Some("lease-other"),
+                        false,
+                        Some("take"),
+                    );
+                }
+                "status_follow" => send_reply(&mut s, req, serde_json::json!({"interval_ms": 500})),
+                _ => send_reply(&mut s, req, serde_json::json!({})),
+            }
+        }
+    });
+
+    let wake = Arc::new(WakeSignal::default());
+    let mut sessions = Sessions::open_with(
+        &Target::socket(&sock_path),
+        HubOptions::default(),
+        wake.waker(),
+    )
+    .unwrap();
+    sessions.adopt("ag").unwrap();
+    assert!(wake.wait_until(Duration::from_secs(10), || {
+        let _ = sessions.pump();
+        sessions.role("ag") == Some(Role::Attach)
+    }));
+    sessions.take(
+        "ag",
+        TakeOptions {
+            size: Some((120, 40)),
+            if_vacant: false,
+            transient: true,
+            lease: None,
+            recall: false,
+        },
+    );
+    assert!(wake.wait_until(Duration::from_secs(10), || {
+        let _ = sessions.pump();
+        sessions.is_transient_owner("ag") && sessions.cached_lease("ag").is_some()
+    }));
+    drop(sessions);
+    let _ = server.join();
+}
