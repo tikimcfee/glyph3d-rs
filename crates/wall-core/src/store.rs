@@ -307,8 +307,9 @@ struct StoredGroup {
     active: Option<String>,
 }
 
+/// A group a store wrote without its gap gets the wall's default one.
 fn default_group_gap() -> f64 {
-    2.0
+    crate::config::WallConfig::default().group_gap
 }
 
 impl From<StoredGroup> for WallGroup {
@@ -2154,6 +2155,31 @@ fn rekey_split_node(node: &mut SplitNode, old_id: &str, new_id: &str) -> bool {
 mod tests {
     use super::*;
     use crate::split::SplitDir;
+
+    /// Every copy of the group spacing defaults is the wall's own
+    /// ([`crate::config::WallConfig`]): a group a store wrote without its gap, the
+    /// group, pointer and agent-view configs' defaults (rvr #8).
+    #[test]
+    fn group_spacing_defaults_are_the_walls() {
+        let wall = crate::config::WallConfig::default();
+        let read: WallGroup =
+            serde_json::from_value(serde_json::json!({ "layout": "stack", "members": ["a", "b"] }))
+                .expect("a stored group");
+        assert_eq!(read.gap, wall.group_gap);
+        let groups = crate::groups::GroupConfig::default();
+        assert_eq!(
+            (groups.group_gap, groups.group_pad),
+            (wall.group_gap, wall.group_pad)
+        );
+        assert_eq!(
+            crate::pointer::PointerConfig::default().group_pad,
+            wall.group_pad
+        );
+        assert_eq!(
+            crate::agent_views::AgentViewsConfig::default().group_gap,
+            wall.group_gap
+        );
+    }
 
     struct ScratchDir(PathBuf);
 

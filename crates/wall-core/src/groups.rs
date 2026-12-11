@@ -114,9 +114,9 @@ pub use crate::store::WallGroup as Group;
 pub struct GroupConfig {
     /// Default layout for newly created groups (`groupLayout`: `'tile'`).
     pub group_layout: GroupLayout,
-    /// Default world-unit gap between tiled members (`groupGap`: `2.0`).
+    /// Default world-unit gap between tiled members (`groupGap`).
     pub group_gap: f64,
-    /// World-unit padding around shown member footprints for the group backdrop (`groupPad`: `3.0`).
+    /// World-unit padding around shown member footprints for the group backdrop (`groupPad`).
     pub group_pad: f64,
     /// World-unit gap between neighbouring panes in a split (`splitGap`: `0.5`).
     pub split_gap: f64,
@@ -140,15 +140,9 @@ impl From<&crate::config::WallConfig> for GroupConfig {
 }
 
 impl Default for GroupConfig {
+    /// The wall's defaults ([`crate::config::WallConfig`], their one home).
     fn default() -> GroupConfig {
-        GroupConfig {
-            group_layout: GroupLayout::Stack,
-            group_gap: 2.0,
-            group_pad: 3.0,
-            split_gap: 0.5,
-            split_bar_rows: 1.25,
-            split_bars: true,
-        }
+        GroupConfig::from(&crate::config::WallConfig::default())
     }
 }
 
@@ -2492,9 +2486,10 @@ mod tests {
 
     #[test]
     fn stacking_equal_terminals_one_above_the_other_moves_and_resizes_no_one() {
+        let gap = GroupConfig::default().group_gap;
         let (mut wall, mut groups) = FakeSplitWall::new(&[
             ("a", 80, 24, 0.0, 0.0),
-            ("b", 80, 24, 0.0, -(24.0 * SY + 2.0 * PAD + 1.5 * SY + 2.0)),
+            ("b", 80, 24, 0.0, -(24.0 * SY + 2.0 * PAD + 1.5 * SY + gap)),
         ]);
         let b0 = wall.terminals["b"].position;
         groups

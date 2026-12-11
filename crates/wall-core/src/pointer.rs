@@ -378,7 +378,7 @@ impl Default for PointerConfig {
         Self {
             snap: true,
             grid: GridSpec::new(4.0, 5, 6.0),
-            group_pad: 3.0,
+            group_pad: crate::config::WallConfig::default().group_pad,
             click_repeat_ms: 500.0,
             zoom_keys: ZoomKeys::DEFAULT,
             scroll_multiplier: 1.0,
