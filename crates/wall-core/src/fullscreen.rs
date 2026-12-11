@@ -308,6 +308,12 @@ pub trait FullscreenHost {
     /// Re-layout group `gid` on the canvas after fullscreen exits (`WallGroups.relayout`).
     fn relayout_group(&mut self, _gid: &str) {}
 
+    /// Whether [`Self::relayout_group`] sizes group `gid`'s members (so leaving gives them
+    /// no saved grid first): a split's or tile's here; every group on the wall (a desktop).
+    fn lays_out_group(&self, gid: &str) -> bool {
+        self.group(gid).is_some_and(|g| g.split.is_some())
+    }
+
     /// Notify listeners that wall state changed (`TerminalWall._emit`).
     fn emit(&mut self) {}
 
@@ -905,12 +911,10 @@ impl WallFullscreen {
 
         host.set_saved_fullscreen(None);
         host.quench_wheel();
-        // A split's or tile's members are sized by the relayout below: giving
-        // each its saved grid first would ask termd for a size it leaves at
-        // once (a flash, and after a font change the wrong one).
-        let relaid = gid
-            .as_deref()
-            .filter(|g| host.group(g).is_some_and(|grp| grp.split.is_some()));
+        // A desktop's members are sized by the relayout below: giving each its
+        // saved grid first would ask termd for a size it leaves at once (a flash,
+        // and after a font change the wrong one).
+        let relaid = gid.as_deref().filter(|g| host.lays_out_group(g));
         restore_state_sized_by(host, &s, None, relaid);
         host.apply_canvas(&[]);
         if let Some(ref g) = gid {

@@ -1370,6 +1370,10 @@ struct FullscreenBridge<'a> {
 }
 
 impl FullscreenHost for FullscreenBridge<'_> {
+    fn lays_out_group(&self, gid: &str) -> bool {
+        self.groups.group(gid).is_some()
+    }
+
     fn platform(&self) -> Platform {
         self.platform
     }

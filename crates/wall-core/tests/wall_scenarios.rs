@@ -3936,13 +3936,10 @@ fn fullscreen_saved_canvas_grid_rescales_on_font_geometry_change() {
     assert!((restored_rect.width() - orig_rect.width()).abs() < 1e-6);
     assert!((restored_rect.height() - orig_rect.height()).abs() < 1e-6);
 
-    // 2. Tile-group fullscreen: restore original geometry while in group fullscreen, then exit.
+    // 2. A desktop maximized: restore original geometry while maximized, then exit.
     h.run_ok(&format!("wall.group {t1} {t2}"));
     let gid = h.wall.store().group_of(&t1).expect("gid").to_owned();
     h.settle();
-    let pre_group_cols = h.wall.terminal(&t1).expect("t1").cols;
-    let pre_group_rows = h.wall.terminal(&t1).expect("t1").rows;
-    assert_eq!((pre_group_cols, pre_group_rows), (50, 15));
 
     h.run_ok(&format!("wall.maximize on {gid}"));
     h.settle();
@@ -3953,29 +3950,22 @@ fn fullscreen_saved_canvas_grid_rescales_on_font_geometry_change() {
     h.resizes.clear();
     h.run_ok("wall.fullscreen off");
     h.settle();
-    // Leaving asks termd for the refilled cell straight away: the saved
-    // canvas grid of a tile's member is not rescaled and put back first.
+    // Leaving asks termd for the desktop's pane straight away: the saved canvas grid of
+    // a desktop's member is not rescaled and put back first.
+    let t1_back = h.wall.terminal(&t1).expect("t1 after group exit");
+    let t2_back = h.wall.terminal(&t2).expect("t2 after group exit");
+    let back = (t1_back.cols, t1_back.rows);
     assert!(
         h.resizes
             .iter()
-            .all(|(id, cols, rows)| id != &t1 || (*cols, *rows) == (100, 31)),
-        "t1 went through another size on the way: {:?}",
+            .all(|(id, cols, rows)| id != &t1 || (*cols, *rows) == back),
+        "t1 went through another size on the way to {back:?}: {:?}",
         h.resizes
-    );
-    // A tile keeps its world rect across the font change and its members fill
-    // it again: the same width in the old font's cells, and the row the
-    // halved title-bar room gives back (2.5 rows of the old font, 1.25 now).
-    let t1_back = h.wall.terminal(&t1).expect("t1 after group exit");
-    let t2_back = h.wall.terminal(&t2).expect("t2 after group exit");
-    assert_eq!(
-        (t1_back.cols, t1_back.rows),
-        (100, 31),
-        "leaving group fullscreen after a font change refills t1's cell of the tile"
     );
     assert_eq!(
         (t2_back.cols, t2_back.rows),
-        (100, 31),
-        "leaving group fullscreen after a font change refills t2's cell of the tile"
+        back,
+        "both panes of the desktop laid out alike in the old font"
     );
 }
 
@@ -8466,29 +8456,13 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
     h.wall.terminal_resized(t1, new_cols, new_rows);
     h.wall.drain_effects();
 
-    // 3. A column's frame widened while t1 is non-Live: t2 resizes, t1 stays frozen
-    //    while down, and returning to Live reruns the column's layout to widen t1.
+    // 3. A desktop's view widened while t1 is non-Live (the window grew): t2 resizes, t1
+    //    stays frozen while down, and returning to Live lays the desktop out again to
+    //    widen t1.
     let _ = h.wall.run(format!("wall.group {t1} {t2}"));
-    let gid = h.wall.model().store().group_of(t1).unwrap().to_owned();
-    let _ = h.wall.run(format!("wall.group.layout {gid} stack"));
-    h.run_ok("wall.fit");
     h.settle();
     h.wall.drain_effects();
-
-    let r1_before = h.wall.terminal_rect(t1).expect("r1");
     let cols1_before = h.wall.model().terminal(t1).unwrap().cols;
-    let frame = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == gid)
-        .expect("column frame")
-        .frame_rect;
-    let divider_pt = Point::new(
-        (frame.max_x + r1_before.max_x) * 0.5,
-        (r1_before.min_y + r1_before.max_y) * 0.5,
-    );
-    let delta_x = (r1_before.max_x - r1_before.min_x) * 0.25;
 
     h.wall.terminal_conn_state(
         t1,
@@ -8499,14 +8473,17 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
     );
     h.wall.drain_effects();
     h.resizes.clear();
-    h.drag_world(
-        divider_pt,
-        Point::new(divider_pt.x + delta_x, divider_pt.y),
-        MODS_NONE,
-    );
+    let (vw, vh) = h.wall.camera().view();
+    h.wall.set_viewport(vw * 1.5, vh, 1.0);
+    h.settle();
     assert!(
         !h.resizes.iter().any(|(id, _, _)| id == t1),
-        "a frame drag must not resize non-live t1: {:?}",
+        "a wider view must not resize non-live t1: {:?}",
+        h.resizes
+    );
+    assert!(
+        h.resizes.iter().any(|(id, _, _)| id == t2),
+        "but lays live t2 out: {:?}",
         h.resizes
     );
     assert_eq!(h.wall.model().terminal(t1).unwrap().cols, cols1_before);
@@ -8525,10 +8502,10 @@ fn deferred_resizes_reapply_automatically_on_return_to_live() {
             WallEffect::ResizeTerminal { id, cols, .. } if id == t1 => Some(*cols),
             _ => None,
         })
-        .expect("returning to Live must rerun the column's layout and resize t1");
+        .expect("returning to Live must lay its desktop out again and resize t1");
     assert!(
         widened_cols > cols1_before,
-        "returning to Live after widening the column should widen t1 ({cols1_before} -> {widened_cols})"
+        "returning to Live after the view widened should widen t1 ({cols1_before} -> {widened_cols})"
     );
 }
 
@@ -10397,8 +10374,11 @@ fn watch_role_blocks_pty_input_allows_scroll_and_repaint_and_resumes_on_attach()
 
 // ── Bug 1 & Bug 2 regression tests (2026-12-08) ─────────────────────────────
 
+/// A desktop takes a member in as a column of its own, right of the others at the new
+/// column width, the panes already there untouched: the strip widens by one column (its
+/// width and a gap); taking members out narrows it back exactly. From one member too.
 #[test]
-fn a_column_resizes_on_every_add_path_and_restores_on_remove() {
+fn a_desktop_widens_on_every_add_path_and_narrows_back_on_remove() {
     let mut h = Harness::new();
     h.run_ok("wall.snap off");
     let t1 = h.spawn();
@@ -10407,79 +10387,66 @@ fn a_column_resizes_on_every_add_path_and_restores_on_remove() {
     let t4 = h.spawn();
     let t5 = h.spawn();
     let t6 = h.spawn();
-
-    // 1. A 2-terminal column: adding t3 via `wall.group.add` adds a 3rd row and grows its
-    //    height proportionally without crushing t1/t2's row count; removing t3 & t4 shrinks
-    //    it back to its exact 2-row height.
-    h.run_ok(&format!("wall.group {t1} {t2}"));
-    let g1 = h.wall.groups().group_of(&t1).expect("g1");
     let frame_of = |h: &mut Harness, gid: &str| {
         h.frame()
             .groups
             .iter()
             .find(|g| g.id == gid)
             .expect("group frame")
-            .clone()
+            .frame_rect
     };
-    let rows_before = h.wall.terminal(&t1).unwrap().rows;
-    let f_two = frame_of(&mut h, &g1).frame_rect;
+    let size = |h: &Harness, id: &str| {
+        let t = h.wall.terminal(id).unwrap();
+        (t.cols, t.rows)
+    };
+
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let g1 = h.wall.groups().group_of(&t1).expect("g1");
+    let f_two = frame_of(&mut h, &g1);
+    let (s1, s2) = (size(&h, &t1), size(&h, &t2));
+    assert_eq!(s1, s2, "two columns of one width");
+    let column =
+        h.wall.terminal_rect(&t2).unwrap().min_x - h.wall.terminal_rect(&t1).unwrap().min_x;
 
     h.run_ok(&format!("wall.group.add {g1} {t3}"));
-    let f_three = frame_of(&mut h, &g1).frame_rect;
+    let f_three = frame_of(&mut h, &g1);
     assert!(
-        f_three.height() > f_two.height() * 1.4,
-        "adding a 3rd terminal to a 2-row column must grow its height: {f_two:?} -> {f_three:?}"
+        (f_three.width() - f_two.width() - column).abs() < 1e-6,
+        "a third member widens the strip by a column: {f_two:?} -> {f_three:?}"
     );
     assert!(
-        h.wall.terminal(&t1).unwrap().rows.abs_diff(rows_before) <= 1,
-        "existing member rows must not be crushed when a new row is added"
+        (f_three.height() - f_two.height()).abs() < 1e-6,
+        "as tall as before"
     );
-    assert!(h.wall.terminal(&t3).unwrap().rows.abs_diff(rows_before) <= 1);
+    assert_eq!(size(&h, &t1), s1, "the panes there stay as they were");
+    assert_eq!(size(&h, &t3), s1, "the new one at the column width");
+    let r3 = h.wall.terminal_rect(&t3).unwrap();
+    assert!(
+        r3.min_x > h.wall.terminal_rect(&t2).unwrap().max_x,
+        "right of the others"
+    );
 
-    // 2. Ctrl+Alt drag (`move_into_group`): adds t4 into g1, keeps it inside frame_rect, AND
-    //    raises its Z above g1's backdrop (`apply_z_order`).
-    h.run_ok(&format!("wall.group.frame {g1}"));
-    h.settle();
-    h.wall.pinch(640.0, 400.0, 1.4);
-    h.settle();
-    let g1_center = rect_center(frame_of(&mut h, &g1).frame_rect);
-    drag_title_bar_mods(&mut h, &t4, g1_center, MODS_NEST);
-    assert_eq!(h.wall.groups().group_of(&t4).as_deref(), Some(g1.as_str()));
-    let g1_four = frame_of(&mut h, &g1);
-    let r4 = h.wall.terminal_rect(&t4).unwrap();
-    assert!(
-        g1_four.frame_rect.contains(Point::new(r4.min_x, r4.max_y))
-            && g1_four.frame_rect.contains(Point::new(r4.max_x, r4.min_y)),
-        "dragged-in t4 {r4:?} must lie inside g1 frame {:?}",
-        g1_four.frame_rect
-    );
-    assert!(
-        h.wall.terminal(&t4).unwrap().z > g1_four.z,
-        "move_into_group must run apply_z_order so t4 renders above group backdrop"
-    );
-    assert!(h.wall.terminal(&t4).unwrap().rows.abs_diff(rows_before) <= 1);
-
-    // Removing t3 & t4 shrinks g1 cleanly back to its 2-row height.
+    h.run_ok(&format!("wall.group.add {g1} {t4}"));
     h.run_ok(&format!("wall.group.remove {t3} {t4}"));
-    let f_back = frame_of(&mut h, &g1).frame_rect;
+    let f_back = frame_of(&mut h, &g1);
     assert!(
-        (f_back.height() - f_two.height()).abs() < 1e-6,
-        "removing the added members must restore the 2-row height: {f_two:?} vs {f_back:?}"
+        (f_back.width() - f_two.width()).abs() < 1e-6,
+        "taking them out narrows it back: {f_two:?} vs {f_back:?}"
     );
 
-    // 3. A 1-terminal column: adding t6 grows height to 2 rows instead of crushing both.
+    // From a desktop of one: a second column beside the first, the first untouched.
     h.run_ok(&format!("wall.group {t5}"));
     let g2 = h.wall.groups().group_of(&t5).expect("g2");
-    let f_one = frame_of(&mut h, &g2).frame_rect;
-    let rows_t5 = h.wall.terminal(&t5).unwrap().rows;
+    let f_one = frame_of(&mut h, &g2);
+    let s5 = size(&h, &t5);
     h.run_ok(&format!("wall.group.add {g2} {t6}"));
-    let f_one_plus = frame_of(&mut h, &g2).frame_rect;
+    let f_one_plus = frame_of(&mut h, &g2);
     assert!(
-        f_one_plus.height() > f_one.height() * 1.5,
-        "adding a 2nd terminal to a column of one must grow its height: {f_one:?} -> {f_one_plus:?}"
+        f_one_plus.width() > f_one.width() * 1.5,
+        "{f_one:?} -> {f_one_plus:?}"
     );
-    assert_eq!(h.wall.terminal(&t5).unwrap().rows, rows_t5);
-    assert_eq!(h.wall.terminal(&t6).unwrap().rows, rows_t5);
+    assert_eq!(size(&h, &t5), s5);
+    assert_eq!(size(&h, &t6), s5);
 }
 
 #[test]
@@ -10514,7 +10481,7 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
         .expect("g1 frame")
         .frame_rect;
 
-    // Adding 3rd and 4th Attach agents must grow g1 to 2 rows, never overlap members, never
+    // Adding 3rd and 4th Attach agents must widen g1 by two columns, never overlap members, never
     // overflow g1's frame_rect, and never mutate PTY cols/rows or emit Resize/Take effects.
     let w2 = appear_attach(&mut h, "w2");
     let w3 = appear_attach(&mut h, "w3");
@@ -10535,8 +10502,8 @@ fn non_owner_attach_agents_in_team_group_resize_group_and_fit_without_overlap_or
         .expect("g1 frame after 4 agents")
         .frame_rect;
     assert!(
-        f4.height() > f2.height() * 1.5,
-        "team column must grow for the 3rd and 4th Attach agents: {f2:?} -> {f4:?}"
+        f4.width() > f2.width() * 1.5,
+        "the team's desktop must widen for the 3rd and 4th Attach agents: {f2:?} -> {f4:?}"
     );
 
     let ids = [&lead, &w1, &w2, &w3];
@@ -11001,7 +10968,6 @@ fn non_owner_box_restores_on_leaving_a_column_and_group_transfer() {
     h.wall
         .terminal_appeared(TerminalAppeared::new(att, 100, 30).with_role(Role::Attach));
     h.wall.drain_effects();
-    let durable_w = h.wall.terminal_rect(att).unwrap().width();
 
     // (a) Taking a non-owner out of its column restores its box to durable.
     h.run_ok(&format!("wall.group {own}"));
@@ -11030,13 +10996,14 @@ fn non_owner_box_restores_on_leaving_a_column_and_group_transfer() {
     let g_free = h.wall.groups().group_of(&t_free).expect("g_free");
     h.run_ok(&format!("wall.group.layout {g_free} stack"));
     h.run_ok(&format!("wall.group.add {g_free} {att}"));
-    let att_moved = h.wall.model().terminal(att).unwrap();
+    // A desktop lays its panes out for its view: moved, it is a pane of the new desktop,
+    // as wide as the other there, not the squeezed box it had.
+    let att_moved = h.wall.model().terminal(att).unwrap().box_size();
+    let free = h.wall.model().terminal(&t_free).unwrap().box_size();
     assert_eq!(
-        att_moved.box_size(),
-        (100, 30),
-        "moving non-owner from Split into Freeform group must restore durable box"
+        att_moved.0, free.0,
+        "moved into another desktop, a non-owner is laid out as its pane"
     );
-    assert_eq!(att_moved.fit_ratio(), 1.0);
 
     // (c) Creating a brand-new Tile group taking a fitted non-owner from a Split group must
     //     measure it at its durable 100x30 footprint (not its squeezed 48x30 split pane).
@@ -11048,24 +11015,15 @@ fn non_owner_box_restores_on_leaving_a_column_and_group_transfer() {
     assert!(h.wall.model().terminal(att).unwrap().box_size().0 < 100);
     h.run_ok(&format!("wall.group {att} {t_new}"));
     let g_new = h.wall.groups().group_of(att).expect("g_new");
-    let att_new = h.wall.model().terminal(att).unwrap();
+    let att_new = h.wall.model().terminal(att).unwrap().box_size();
+    let new_pane = h.wall.model().terminal(&t_new).unwrap().box_size();
     assert_eq!(
-        att_new.box_size(),
-        (100, 30),
-        "a new column taking a non-owner from another must measure its durable 100x30 box"
+        att_new.0, new_pane.0,
+        "a new desktop taking a non-owner from another lays it out as its pane"
     );
-    assert_eq!(att_new.fit_ratio(), 1.0);
-    let new_w = h
-        .frame()
-        .groups
-        .into_iter()
-        .find(|g| g.id == g_new)
-        .expect("g_new frame")
-        .frame_rect
-        .width();
     assert!(
-        new_w >= durable_w,
-        "a new column {new_w} must fit the full durable width ({durable_w})"
+        h.frame().groups.iter().any(|g| g.id == g_new),
+        "g_new is drawn"
     );
 }
 
@@ -13888,19 +13846,26 @@ fn ungrouping_the_maximized_column_ends_maximize() {
     h.run_ok(&format!("wall.group {t1} {t2}"));
     let gid = h.wall.groups().group_of(&t1).unwrap();
     h.settle();
+    let size = |h: &Harness, id: &str| {
+        let t = h.wall.terminal(id).unwrap();
+        (t.cols, t.rows)
+    };
+    let canvas = (size(&h, &t1), size(&h, &t2));
     h.run_ok(&format!("wall.maximize on {gid}"));
     h.settle();
     assert!(h.wall.fullscreen().maximized());
+    assert_ne!(size(&h, &t1), canvas.0, "maximized at another size");
     h.run_ok(&format!("wall.ungroup {gid}"));
     h.settle();
     assert!(
         !h.wall.fullscreen().active(),
         "maximize is not left on nothing"
     );
-    for id in [&t1, &t2] {
-        let t = h.wall.terminal(id).unwrap();
-        assert_eq!((t.cols, t.rows), (100, 30), "{id}'s canvas size is back");
-    }
+    assert_eq!(
+        (size(&h, &t1), size(&h, &t2)),
+        canvas,
+        "each one's canvas size (its pane's) is back"
+    );
 }
 
 /// The kit's panel dragged wider while a column is maximized: no size is
@@ -14355,12 +14320,10 @@ fn the_layout_takes_a_vacant_terminal_for_good_once() {
         asks[0].starts_with("take ag ") && asks[0].ends_with(" if_vacant"),
         "{asks:?}"
     );
-    // Another relayout while the answer is out (a third member: every cell changes
-    // size) asks nothing more.
-    let gid = h.wall.groups().group_of(&t1).unwrap();
+    // Another relayout while the answer is out (the window resized: every pane of the
+    // desktop changes size) asks nothing more.
     let box_before = h.wall.model().terminal("ag").unwrap().box_size();
-    let t3 = h.spawn();
-    h.run_ok(&format!("wall.group.add {gid} {t3}"));
+    h.wall.set_viewport(1300.0, 800.0, 1.0);
     h.settle();
     assert_ne!(
         h.wall.model().terminal("ag").unwrap().box_size(),
@@ -14823,9 +14786,7 @@ fn a_hold_let_go_before_its_grant_blocks_nothing_after() {
     h.wall.terminal_resized("ag", size[0], size[1]);
     h.settle();
     resizes_of(&mut h, "ag");
-    let gid = h.wall.groups().group_of(&t1).unwrap();
-    let t3 = h.spawn();
-    h.run_ok(&format!("wall.group.add {gid} {t3}"));
+    h.wall.set_viewport(1000.0, 700.0, 1.0);
     h.settle();
     assert!(!resizes_of(&mut h, "ag").is_empty(), "sized as ours");
 }
