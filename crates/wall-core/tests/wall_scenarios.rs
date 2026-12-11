@@ -14086,3 +14086,33 @@ fn cycling_onto_a_tabs_column_lands_on_its_shown_tab() {
     }
     assert_eq!(h.wall.focused_id(), Some("t2"), "the shown tab");
 }
+
+/// A new terminal the rows place away from where it landed: its framing ease
+/// lands on its slot, and the view does not jump on the frame it arrives.
+#[test]
+fn strips_a_new_terminal_placed_by_the_rows_is_framed_without_a_jump() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let t1 = ids[0].as_str();
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.run_ok("wall.go 1");
+    h.settle();
+    let before = h.wall.camera().pose();
+    let born = format!("t{}", h.next_id);
+    h.run_ok("wall.spawn");
+    assert_eq!(rows_of(&h)[0][..2], ids_of(&[t1, &born]), "right of t1");
+    let now = h.wall.camera().pose();
+    assert!(
+        (now.x - before.x).abs() < 1e-6 && (now.y - before.y).abs() < 1e-6,
+        "no jump on arrival: {before:?} -> {now:?}"
+    );
+    h.settle();
+    let r = h.wall.window_rect(&born).expect("born");
+    let cam = h.wall.camera().pose();
+    assert!(
+        (cam.x - r.centre().x).abs() < 1.0,
+        "framed on its slot: camera x {} vs its centre {}",
+        cam.x,
+        r.centre().x
+    );
+}

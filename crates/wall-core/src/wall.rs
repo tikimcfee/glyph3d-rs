@@ -3133,11 +3133,12 @@ impl WallCore {
             // put back in it). One getting its first slot (new, or the session's
             // first layout): how far it moved, so a framing of it follows it.
             focused_shift = match self.strip_spots.get(&spot.id) {
-                Some(was) => Some((spot.top_left.x - was.x, spot.top_left.y - was.y)),
+                Some(was) => Some((spot.top_left.x - was.x, spot.top_left.y - was.y, false)),
                 None => units.iter().find(|u| u.id == spot.id).map(|u| {
                     (
                         spot.top_left.x - u.rect.min_x,
                         spot.top_left.y - u.rect.max_y,
+                        true,
                     )
                 }),
             };
@@ -3168,10 +3169,16 @@ impl WallCore {
             }
             moved += 1;
         }
-        if let Some((dx, dy)) = focused_shift.filter(|(dx, dy)| dx.abs() > 1e-6 || dy.abs() > 1e-6)
+        if let Some((dx, dy, first)) =
+            focused_shift.filter(|(dx, dy, _)| dx.abs() > 1e-6 || dy.abs() > 1e-6)
         {
-            // The camera goes where the slot went, a framing ease in flight with it.
-            self.model.camera_mut().shift_by(dx, dy);
+            let cam = self.model.camera_mut();
+            // A unit getting its first slot was never seen where it landed: a framing
+            // of it in flight just lands on its slot, the view does not jump. Else
+            // the camera goes where the slot went, an ease in flight with it.
+            if !(first && cam.shift_target_by(dx, dy)) {
+                cam.shift_by(dx, dy);
+            }
         }
         if moved > 0 {
             self.model.notify_changed();

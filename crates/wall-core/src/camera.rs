@@ -374,6 +374,18 @@ impl WallCamera {
         }
     }
 
+    /// Shift only a framing ease's target by a world delta `(dx, dy)`, leaving the
+    /// pose where it is: what the ease frames moved before it was seen. Whether an
+    /// ease was in flight.
+    pub fn shift_target_by(&mut self, dx: f64, dy: f64) -> bool {
+        let Some(target) = &mut self.target else {
+            return false;
+        };
+        target.x += dx;
+        target.y += dy;
+        true
+    }
+
     /// Place the camera centre directly at `(x, y)` in world space, cancelling
     /// any active ease or wheel glide.
     pub fn move_to(&mut self, x: f64, y: f64) {
