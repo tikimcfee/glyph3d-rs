@@ -25,8 +25,8 @@ from those rules and copies no niri code.
 |---|---|
 | `⌘←` `⌘→` | previous / next column (the view follows) |
 | `⌘↑` `⌘↓` | pane above / below; past a column's end, the desktop above / below |
-| `⌘⇧D` | split right: a new terminal as a new column right of this one |
-| `⌘D` | split down: a new terminal below this one in its column |
+| `⌘D` | split right: a new terminal as a new column right of this one |
+| `⌘⇧D` | split down: a new terminal below this one in its column |
 | `⌘[` `⌘]` | consume or expel: a lone pane joins the column beside; a stacked one leaves as its own |
 | `⌘⇧←` `⌘⇧→` | move the column; `⌘⇧↑` `⌘⇧↓` move the pane, then to the desktop above / below |
 | `⌘R` `⌘⇧R` | column width presets; with `⌥`, pane height presets |
@@ -45,14 +45,19 @@ on another desktop it moves there.
   the wall doesn't own.
 - Rows of loose terminals on the canvas go: see call 1.
 
-## Calls
-1. **Every terminal lives in a desktop**; a terminal on its own is a one-pane desktop.
-   Recommended: yes. One kind of thing on the canvas, one set of keys.
-2. **Migration**: today's groups become desktops with each member as its own column (half width,
-   so two show at a time), rather than one tall stack. Recommended: own columns.
-3. **Desktops sized to the viewport**, so the window's size sets pane sizes and entering never
-   resizes. Recommended: yes. The cost: resizing the window resizes every desktop's terminals.
-4. **`⌘↑` `⌘↓` cross to the desktop above / below** at a column's end. Recommended: yes.
+## Decided (2026-12-11)
+1. **Every terminal lives in a desktop**; a terminal on its own is a one-pane desktop. Panes hold
+   *content*: terminals now, other viewers later under the same rules. Nothing in the model is
+   terminal-only.
+2. **Migration**: the running wall's groups become desktops, each member its own column at half
+   width; grouping UX (drag, split, move between) grows from that end state.
+3. **Desktops fit the viewport by default**, so entering never resizes, but nothing is locked: a
+   desktop can be scaled (drawn larger or smaller) and resized (its own pixel size), for two big
+   reading panes or a dense dashboard alike.
+4. **`⌘↑` `⌘↓` cross to the desktop above / below** at a column's end.
+5. `⌘D` splits right, `⌘⇧D` splits down (defaults; configurable).
+6. **The look is config**: desktops get backgrounds their panes rest on, padding between panes
+   and around them, softer corner radii.
 
 ## Stages
 1. The desktop interior in `wall-core`: columns, panes, widths, heights, insert and remove,
