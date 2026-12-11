@@ -13206,3 +13206,56 @@ fn tab_switches_and_layout_changes_while_maximized_keep_canvas_sizes() {
     let after: Vec<(u32, u32)> = [&t1, &t2, &t3].iter().map(|id| size(&h, id)).collect();
     assert_eq!(after, canvas, "stack and tabs while maximized");
 }
+
+/// ⌘O then ⌘F: maximize leaves the overview (rvg-5).
+#[test]
+fn maximize_from_the_overview_leaves_it() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let _t2 = h.spawn();
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.key_press("o", "KeyO", MODS_META);
+    h.settle();
+    assert!(h.wall.in_overview());
+    h.key_press("f", "KeyF", MODS_META);
+    h.settle();
+    assert!(h.wall.fullscreen().active());
+    assert!(!h.wall.in_overview(), "maximize leaves the overview");
+}
+
+/// A fullscreen adopted at boot focuses nothing: ⌘↵ still leaves it (rvg-12).
+#[test]
+fn fullscreen_toggle_leaves_an_adopted_fullscreen_with_nothing_focused() {
+    let storage = SharedStorage::default();
+    {
+        let mut h1 = Harness::with_storage(storage.clone(), "fs-boot", WallOptions::default());
+        let t1 = h1.spawn();
+        h1.run_ok(&format!("wall.fullscreen on {t1}"));
+        assert!(h1.wall.fullscreen().active());
+    }
+    let mut h = Harness::with_storage(storage, "fs-boot", WallOptions::default());
+    h.wall.set_live_terminals(&["t1"]);
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", 80, 24));
+    h.pump();
+    assert!(h.wall.fullscreen().active(), "adopted");
+    assert_eq!(h.wall.focused_id(), None);
+    h.key_press("Enter", "Enter", MODS_META);
+    h.settle();
+    assert!(!h.wall.fullscreen().active(), "⌘↵ leaves it");
+}
+
+/// `wall.list` names a column's layout (rvg-14).
+#[test]
+fn wall_list_names_each_columns_layout() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    h.run_ok(&format!("wall.group {} {}", ids[0], ids[1]));
+    h.run_ok(&format!("wall.group {} {}", ids[2], ids[3]));
+    let g2 = h.wall.groups().group_of(&ids[2]).unwrap();
+    h.run_ok(&format!("wall.group.layout {g2} tabs"));
+    let text = h.wall.run("wall.list").text;
+    assert!(text.contains("stack, gap"), "{text}");
+    assert!(text.contains("tabs, gap"), "{text}");
+    assert!(!text.contains("freeform"), "{text}");
+}

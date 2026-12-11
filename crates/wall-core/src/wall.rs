@@ -7244,6 +7244,7 @@ impl WallApi for WallCore {
     }
 
     fn maximize_enter(&mut self, id: &str) -> Result<bool, String> {
+        self.overview_exit(false);
         Ok(self.with_fullscreen(|fs, host| fs.enter_column(host, id)))
     }
 

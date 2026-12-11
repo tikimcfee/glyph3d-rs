@@ -1345,11 +1345,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             let mut out = Vec::new();
             for g in &s.groups {
                 let name_json = serde_json::to_string(&g.name).unwrap_or_default();
-                let desc = if g.layout == "tile" {
-                    format!("tile {} cols, gap {}", g.columns, fmt_num(g.gap))
-                } else {
-                    "freeform".to_string()
-                };
+                let desc = format!("{}, gap {}", g.layout, fmt_num(g.gap));
                 out.push(format!("{} {name_json} {desc}", g.id));
                 for id in &g.members {
                     if let Some(t) = s.terminals.iter().find(|x| &x.id == id) {
@@ -1585,13 +1581,24 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     named.unwrap_or_default()
                 ));
             }
+            let fs = wall.fullscreen_info();
+            // Fullscreen on with nothing named: the toggle leaves it, focused
+            // or not (a fullscreen adopted at boot focuses nothing).
             let id = match named {
                 Some(name) => terminal_ids(wall, &[name.to_string()], 1)?.remove(0),
-                None => wall.focused_id().ok_or_else(|| {
-                    "nothing focused to put fullscreen: focus one, or name a terminal".to_string()
-                })?,
+                None => match wall.focused_id() {
+                    Some(id) => id,
+                    None if what == "toggle" && fs.active && !fs.maximized => {
+                        fs.id.clone().unwrap_or_default()
+                    }
+                    None => {
+                        return Err(
+                            "nothing focused to put fullscreen: focus one, or name a terminal"
+                                .into(),
+                        )
+                    }
+                },
             };
-            let fs = wall.fullscreen_info();
             let on_it = fs.active && !fs.maximized && (named.is_none() || fs.id.as_deref() == Some(&id));
             if what == "toggle" && on_it {
                 // Back to the column it was maximized from, else the canvas.
