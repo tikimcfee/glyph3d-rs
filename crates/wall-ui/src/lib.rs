@@ -5,6 +5,7 @@
 //! Depends on no shell (`app`, `window`, `script`, keys, sessions) and no engine.
 
 pub mod kit;
+pub mod minimap;
 pub mod mount;
 pub mod panels;
 #[cfg(test)]
