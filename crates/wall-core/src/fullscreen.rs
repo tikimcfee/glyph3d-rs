@@ -1410,13 +1410,17 @@ impl WallFullscreen {
             .and_then(|st| st.saved.as_ref()?.get(&shown[0]).copied());
         let mut first_size: Option<GridSize> = None;
         let mut new_sizes = Vec::with_capacity(orig.len());
-        for item in &orig {
-            let cols = MIN_FULLSCREEN_SIZE.cols.max(
-                (((item.w0 * kx - item.frame.x) / stride.x + EDGE_EPS).floor()).max(0.0) as u32,
-            );
-            let rows = MIN_FULLSCREEN_SIZE.rows.max(
-                (((item.h0 * ky - item.frame.y) / stride.y + EDGE_EPS).floor()).max(0.0) as u32,
-            );
+        // A regular grid: every cell of a column is the column's width and every cell of a
+        // row the row's height, so a member that joined at another size (no canvas size of
+        // the column's saved for it) comes out like the rest, not ragged.
+        for (idx, item) in orig.iter().enumerate() {
+            let (w0, h0) = (col_w0[idx % cols_count], row_h0[idx / cols_count]);
+            let cols = MIN_FULLSCREEN_SIZE
+                .cols
+                .max((((w0 * kx - item.frame.x) / stride.x + EDGE_EPS).floor()).max(0.0) as u32);
+            let rows = MIN_FULLSCREEN_SIZE
+                .rows
+                .max((((h0 * ky - item.frame.y) / stride.y + EDGE_EPS).floor()).max(0.0) as u32);
             if cols != item.grid.cols || rows != item.grid.rows {
                 host.resize_terminal(&item.id, cols, rows);
             }

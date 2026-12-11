@@ -15347,3 +15347,132 @@ fn fit_framing_overview_reveal_and_minimap_viewport_keep_clear_of_bottom_and_top
     assert!((vp_cx - 123.5).abs() < 1e-6, "vp_cx={vp_cx}, vp={vp:?}");
     assert!((vp_cy - -42.25).abs() < 1e-6, "vp_cy={vp_cy}, vp={vp:?}");
 }
+
+/// The terminals fullscreen shows, by id.
+fn elevated(h: &mut Harness) -> Vec<String> {
+    let f = h.frame();
+    let mut ids: Vec<String> = f
+        .terminals
+        .iter()
+        .filter(|t| t.fullscreen)
+        .map(|t| t.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A member added to a maximized column (`wall.group.add`, the group API every join uses)
+/// comes out as wide as the column, not at its own width: a terminal of the wall's is
+/// resized to it, another device's is held at it (the transient take asks the column's
+/// width), and both are shown.
+#[test]
+fn a_member_added_to_a_maximized_column_comes_out_as_wide_as_the_column() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let narrow = h.spawn();
+    h.run_ok(&format!("terminal.resize {narrow} 50 12"));
+    attach_terminal(&mut h, "ag", None);
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.settle();
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    ownership_asks(&mut h);
+    let width = h.wall.terminal(&t1).unwrap().cols;
+
+    h.run_ok(&format!("wall.group.add {gid} {narrow}"));
+    h.settle();
+    assert_eq!(
+        h.wall.terminal(&narrow).unwrap().cols,
+        width,
+        "the wall's own"
+    );
+    assert_eq!(h.wall.terminal(&t2).unwrap().cols, width);
+
+    h.run_ok(&format!("wall.group.add {gid} ag"));
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert_eq!(asks.len(), 1, "one take: {asks:?}");
+    assert!(
+        asks[0].starts_with(&format!("take ag {width}x")) && asks[0].ends_with(" transient"),
+        "another device's, held at the column's width {width}: {asks:?}"
+    );
+    let mut all = vec![t1, t2, narrow, "ag".to_owned()];
+    all.sort();
+    assert_eq!(elevated(&mut h), all);
+}
+
+/// `⌘D` in a maximized column joins it without leaving the maximize: the new terminal
+/// is shown as wide as the rest, and a hold on another device's member stays held (no
+/// release and take again, so that device never gets its size back in between).
+#[test]
+fn a_split_into_a_maximized_column_keeps_its_holds() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ph", Some(handset_owner()));
+    h.run_ok(&format!("wall.group {t1} ph"));
+    h.settle();
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    assert_eq!(ownership_asks(&mut h).len(), 1, "the hold's take");
+    grant_hold(&mut h, "ph", 105, 14);
+    h.settle();
+    h.run_ok(&format!("wall.focus {t1}"));
+
+    h.key_press("d", "KeyD", MODS_META);
+    h.settle();
+    let new = h.wall.focused_id().unwrap().to_owned();
+    assert_ne!(new, t1);
+    assert_eq!(
+        h.wall.groups().group_of(&new).as_deref(),
+        Some(gid.as_str())
+    );
+    assert_eq!(
+        h.wall.fullscreen().group_id(),
+        Some(gid.as_str()),
+        "still maximized"
+    );
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "the hold stays held"
+    );
+    let width = h.wall.terminal(&t1).unwrap().cols;
+    assert_eq!(h.wall.terminal(&new).unwrap().cols, width);
+    assert_eq!(h.wall.terminal("ph").unwrap().cols, width);
+    assert_eq!(elevated(&mut h).len(), 3);
+}
+
+/// A team growing while its column is maximized: the new member joins at the column's
+/// width and is shown.
+#[test]
+fn a_team_growing_while_maximized_joins_at_the_columns_width() {
+    let mut h = Harness::new();
+    let fleet = [("lead", ""), ("w1", "lead"), ("w2", "lead")];
+    h.wall.set_bus_snapshot(Some(team_fleet(&fleet)), "");
+    h.pump();
+    for name in ["lead", "w1"] {
+        appear_agent(&mut h, name);
+    }
+    let gid = team_group(&h, "lead").expect("lead's team");
+    h.settle();
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    let width = h.wall.terminal("gx-lead").unwrap().cols;
+
+    h.screens.insert("gx-w2".to_owned(), Screen::new(60, 20));
+    h.wall
+        .terminal_appeared(TerminalAppeared::new("gx-w2", 60, 20).with_title("w2"));
+    h.pump();
+    h.settle();
+    assert_eq!(
+        h.wall.groups().group(&gid).unwrap().members.len(),
+        3,
+        "w2 joined"
+    );
+    assert_eq!(h.wall.fullscreen().group_id(), Some(gid.as_str()));
+    assert_eq!(h.wall.terminal("gx-w2").unwrap().cols, width);
+    assert_eq!(elevated(&mut h).len(), 3);
+}
