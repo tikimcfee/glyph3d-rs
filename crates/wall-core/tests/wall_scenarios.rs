@@ -99,6 +99,8 @@ struct Harness {
     scrolls: Vec<(String, i32)>,
     scroll_lives: Vec<String>,
     resizes: Vec<(String, u32, u32)>,
+    /// The takes and releases the wall asked of termd (unanswered: a test plays termd).
+    ownership: Vec<String>,
     kills: Vec<String>,
     cursors: Vec<CursorIcon>,
     knobs_changed: Vec<String>,
@@ -143,6 +145,7 @@ impl Harness {
             scrolls: Vec::new(),
             scroll_lives: Vec::new(),
             resizes: Vec::new(),
+            ownership: Vec::new(),
             kills: Vec::new(),
             cursors: Vec::new(),
             knobs_changed: Vec::new(),
@@ -199,6 +202,22 @@ impl Harness {
                             screen.resize(cols as u16, rows as u16);
                         }
                         self.wall.terminal_resized(&id, cols, rows);
+                    }
+                    WallEffect::TakeTerminal {
+                        id,
+                        cols,
+                        rows,
+                        if_vacant,
+                        transient,
+                    } => {
+                        self.ownership.push(format!(
+                            "take {id} {cols}x{rows}{}{}",
+                            if transient { " transient" } else { "" },
+                            if if_vacant { " if_vacant" } else { "" }
+                        ));
+                    }
+                    WallEffect::ReleaseTerminal { id } => {
+                        self.ownership.push(format!("release {id}"));
                     }
                     WallEffect::KillTerminal { id } => {
                         self.kills.push(id.clone());
@@ -9413,18 +9432,16 @@ fn foreign_resize_preserves_durable_box_zero_relayout_zero_history_and_owner_bad
     assert!(badge.owner_transient);
     assert!(badge.can_take);
 
-    // Vacant Attach shows "48×28 · shared"; Watch sets can_take=false; Own hides the badge.
+    // Vacant Attach wears none (nobody holds its size); Watch sets can_take=false; Own
+    // hides the badge.
     assert!(h.wall.terminal_owner(t1, None));
-    let bar_shared = h
+    let bar_vacant = h
         .frame()
         .title_bars
         .into_iter()
         .find(|b| b.terminal_id == t1)
         .unwrap();
-    assert_eq!(
-        bar_shared.owner_badge.as_ref().map(|b| b.text.as_str()),
-        Some("48×28 · shared")
-    );
+    assert_eq!(bar_vacant.owner_badge, None);
     assert!(h.wall.terminal_role(t1, Role::Watch));
     let bar_watch = h
         .frame()
@@ -14114,5 +14131,319 @@ fn strips_a_new_terminal_placed_by_the_rows_is_framed_without_a_jump() {
         "framed on its slot: camera x {} vs its centre {}",
         cam.x,
         r.centre().x
+    );
+}
+
+// ── Fullscreen holds and the wall owning vacant terminals (2026-12-11) ───────
+
+use wall_core::conn::OwnerInfo;
+
+/// An `Attach` terminal on the wall, as `agent spawn` leaves one: nobody owns it
+/// (vacant) unless `owner` says who does.
+fn attach_terminal(h: &mut Harness, id: &str, owner: Option<OwnerInfo>) {
+    use wall_core::conn::Role;
+    h.screens.insert(id.to_owned(), Screen::new(80, 24));
+    h.wall.terminal_appeared(
+        TerminalAppeared::new(id, 80, 24)
+            .with_role(Role::Attach)
+            .with_owner(owner),
+    );
+    h.pump();
+}
+
+fn handset_owner() -> OwnerInfo {
+    OwnerInfo {
+        conn: 7,
+        client: "rmuxai-input/handset".into(),
+        transient: false,
+    }
+}
+
+/// The takes and releases the wall asked of termd since the last call.
+fn ownership_asks(h: &mut Harness) -> Vec<String> {
+    h.pump();
+    std::mem::take(&mut h.ownership)
+}
+
+/// termd granting the wall's transient take: the wall owns it for now, at that size.
+fn grant_hold(h: &mut Harness, id: &str, cols: u32, rows: u32) {
+    use wall_core::conn::Role;
+    h.wall.terminal_role(id, Role::Own);
+    h.wall.terminal_owner(
+        id,
+        Some(OwnerInfo {
+            conn: 1,
+            client: "glyph3d-wall".into(),
+            transient: true,
+        }),
+    );
+    h.wall.terminal_resized(id, cols, rows);
+    h.pump();
+}
+
+#[test]
+fn fullscreen_holds_a_vacant_terminal_and_gives_it_back() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ag", None);
+    let _ = t1;
+    h.settle();
+    ownership_asks(&mut h);
+    let before = h.wall.model().terminal("ag").unwrap().clone();
+    assert!(
+        h.frame()
+            .title_bars
+            .iter()
+            .all(|b| b.terminal_id != "ag" || b.owner_badge.is_none()),
+        "a vacant terminal wears no badge"
+    );
+
+    h.run_ok("wall.fullscreen on ag");
+    let asks = ownership_asks(&mut h);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert!(
+        asks[0].starts_with("take ag ") && asks[0].ends_with(" transient"),
+        "a hold, not a durable take nor an if_vacant one: {asks:?}"
+    );
+    let size: Vec<u32> = asks[0]
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .split('x')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    grant_hold(&mut h, "ag", size[0], size[1]);
+    let frame = h.frame();
+    let tf = frame.terminals.iter().find(|t| t.id == "ag").unwrap();
+    assert_eq!((tf.pty_cols, tf.pty_rows), (size[0], size[1]));
+    assert!(!tf.is_letterboxed(), "it fills the view");
+
+    h.run_ok("wall.fullscreen off");
+    assert_eq!(ownership_asks(&mut h), ["release ag"]);
+    // termd gives the size back and the wall is a viewer again.
+    h.wall.terminal_role("ag", Role::Attach);
+    h.wall.terminal_owner("ag", None);
+    h.wall.terminal_resized("ag", before.cols, before.rows);
+    h.settle();
+    let after = h.wall.model().terminal("ag").unwrap();
+    assert_eq!(after.pty_size(), before.pty_size());
+    assert_eq!(after.durable_size(), before.durable_size());
+    assert_eq!(after.box_size(), before.box_size());
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new());
+}
+
+#[test]
+fn fullscreen_holds_a_terminal_another_device_owns_and_gives_it_back() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ph", Some(handset_owner()));
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ph");
+    let asks = ownership_asks(&mut h);
+    assert!(
+        asks.len() == 1 && asks[0].ends_with(" transient"),
+        "a hold over the handset's size (termd keeps it to give back): {asks:?}"
+    );
+    grant_hold(&mut h, "ph", 150, 40);
+    h.run_ok("wall.fullscreen off");
+    assert_eq!(ownership_asks(&mut h), ["release ph"]);
+    // termd reinstates the handset at its size.
+    h.wall.terminal_role("ph", Role::Attach);
+    h.wall.terminal_owner("ph", Some(handset_owner()));
+    h.wall.terminal_resized("ph", 80, 24);
+    h.settle();
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new(), "no take back");
+    let badge = h
+        .frame()
+        .title_bars
+        .into_iter()
+        .find(|b| b.terminal_id == "ph")
+        .and_then(|b| b.owner_badge)
+        .expect("the handset's badge");
+    assert!(badge.text.ends_with("· handset"), "{}", badge.text);
+}
+
+#[test]
+fn a_refused_hold_letterboxes_and_is_not_asked_again() {
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    let durable = h.wall.model().terminal("ag").unwrap().durable_size();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+    // termd refuses (an upgrade handing over: busy).
+    h.wall
+        .terminal_resize_rejected("ag", wall_core::conn::ResizeRejectReason::ReadOnly);
+    h.settle();
+    assert_eq!(h.wall.model().terminal("ag").unwrap().box_size(), durable);
+    assert!(
+        h.wall.model().pending_resize_confirm().is_none(),
+        "no prompt"
+    );
+    // A refit (the window resized) does not ask again.
+    h.wall.set_viewport(1300.0, 800.0, 1.0);
+    h.settle();
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new());
+    h.run_ok("wall.fullscreen off");
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "nothing to release"
+    );
+    // A new fullscreen asks again.
+    h.run_ok("wall.fullscreen on ag");
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+}
+
+#[test]
+fn a_hold_moves_with_fullscreen_to_the_next_terminal() {
+    let mut h = strips_on();
+    attach_terminal(&mut h, "a1", None);
+    attach_terminal(&mut h, "a2", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on a1");
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+    grant_hold(&mut h, "a1", 150, 40);
+    h.run_ok("wall.focus a2");
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert!(asks.contains(&"release a1".to_string()), "{asks:?}");
+    assert!(
+        asks.iter()
+            .any(|a| a.starts_with("take a2 ") && a.ends_with(" transient")),
+        "{asks:?}"
+    );
+}
+
+#[test]
+fn a_hold_another_device_takes_back_is_not_fought_for() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    ownership_asks(&mut h);
+    grant_hold(&mut h, "ag", 150, 40);
+    // The handset takes it durably: termd hands it over.
+    h.wall.terminal_role("ag", Role::Attach);
+    h.wall.terminal_owner("ag", Some(handset_owner()));
+    h.wall.terminal_resized("ag", 60, 20);
+    h.settle();
+    h.wall.set_viewport(1300.0, 800.0, 1.0);
+    h.settle();
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new(), "no take back");
+    h.run_ok("wall.fullscreen off");
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new(), "nothing held");
+}
+
+#[test]
+fn the_layout_takes_a_vacant_terminal_for_good_once() {
+    use wall_core::conn::Role;
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok(&format!("wall.group {t1} ag"));
+    h.settle();
+    let asks = ownership_asks(&mut h);
+    assert_eq!(asks.len(), 1, "{asks:?}");
+    assert!(
+        asks[0].starts_with("take ag ") && asks[0].ends_with(" if_vacant"),
+        "{asks:?}"
+    );
+    // Another relayout while the answer is out (a third member: every cell changes
+    // size) asks nothing more.
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    let box_before = h.wall.model().terminal("ag").unwrap().box_size();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group.add {gid} {t3}"));
+    h.settle();
+    assert_ne!(
+        h.wall.model().terminal("ag").unwrap().box_size(),
+        box_before,
+        "the relayout reached it"
+    );
+    assert_eq!(ownership_asks(&mut h), Vec::<String>::new());
+    // Granted: the wall owns it and sizes it from then on, durably.
+    let size: Vec<u32> = asks[0]
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .split('x')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    h.wall.terminal_role("ag", Role::Own);
+    h.wall.terminal_resized("ag", size[0], size[1]);
+    h.settle();
+    // (Granted at the size asked; the wall then gives it the column's cell now.)
+    let entry = h.wall.model().terminal("ag").unwrap();
+    assert_eq!(
+        entry.durable_size(),
+        entry.box_size(),
+        "its own size, no letterbox"
+    );
+    assert_eq!(entry.pty_size(), entry.box_size());
+    assert!(h
+        .frame()
+        .title_bars
+        .iter()
+        .all(|b| b.terminal_id != "ag" || b.owner_badge.is_none()));
+}
+
+#[test]
+fn a_refused_layout_take_letterboxes_without_a_prompt() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok(&format!("wall.group {t1} ag"));
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+    // The handset got there first.
+    h.wall.terminal_resize_rejected(
+        "ag",
+        wall_core::conn::ResizeRejectReason::Owned(Some(handset_owner())),
+    );
+    h.settle();
+    assert!(
+        h.wall.model().pending_resize_confirm().is_none(),
+        "no prompt"
+    );
+    assert_eq!(
+        h.wall.model().terminal("ag").unwrap().owner.as_ref(),
+        Some(&handset_owner())
+    );
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.group.layout {gid} tabs"));
+    h.run_ok(&format!("wall.group.layout {gid} stack"));
+    h.settle();
+    assert_eq!(
+        ownership_asks(&mut h),
+        Vec::<String>::new(),
+        "owned: letterboxed, not asked again"
+    );
+}
+
+#[test]
+fn leaving_before_a_hold_is_granted_only_releases_it() {
+    let mut h = strips_on();
+    attach_terminal(&mut h, "ag", None);
+    h.settle();
+    ownership_asks(&mut h);
+    h.run_ok("wall.fullscreen on ag");
+    assert_eq!(ownership_asks(&mut h).len(), 1);
+    // termd has not answered yet.
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    assert_eq!(
+        ownership_asks(&mut h),
+        ["release ag"],
+        "no take to give it back"
     );
 }

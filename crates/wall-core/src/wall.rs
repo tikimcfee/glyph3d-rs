@@ -591,8 +591,8 @@ pub struct TitleBarFrame {
     pub role: Role,
     /// Active PTY owner metadata from `g3d-termd` (`None` when vacant/unknown).
     pub owner: Option<OwnerInfo>,
-    /// Compact non-owner ownership badge (`"48×28 · device"` / `"127×40 · shared"`), present
-    /// when `conn_state.is_live() && role != Role::Own`.
+    /// Compact non-owner ownership badge (`"48×28 · device"` / `"127×40 · read-only"`), present
+    /// when another device holds a live panel's size, or it is read-only ([`PanelOwnerBadge::for_panel`]).
     pub owner_badge: Option<PanelOwnerBadge>,
     /// `false` when the terminal's name has been handed off to its map label.
     pub text_visible: bool,
@@ -1206,10 +1206,10 @@ impl WallHost for GroupsBridge<'_> {
             .terminal(id)
             .is_some_and(|entry| !entry.is_owner())
         {
-            // Passive group layout fits non-owner (`Attach`/`Watch`) panels inside their
-            // assigned visual box (letterboxed via `fit_ratio()`) without touching live PTY
-            // `(cols, rows)` or durable size and without emitting `ResizeTerminal`/`TakeTerminal`.
-            self.model.set_terminal_box_size(id, cols, rows);
+            // Passive group layout takes a vacant terminal for good (the wall owns what
+            // nobody owns) and otherwise fits a non-owner (`Attach`/`Watch`) panel inside its
+            // assigned visual box (letterboxed via `fit_ratio()`) without touching its PTY.
+            self.model.push_layout_resize(id, cols, rows);
         } else {
             self.model.push_effect(WallEffect::ResizeTerminal {
                 id: id.to_owned(),
@@ -1387,6 +1387,15 @@ impl FullscreenHost for FullscreenBridge<'_> {
 
     fn resize_terminal(&mut self, id: &str, cols: u32, rows: u32) {
         self.model.push_fullscreen_resize(id, cols, rows);
+    }
+
+    fn give_back_size(&mut self, id: &str, cols: u32, rows: u32) {
+        // A held or unowned terminal gets its size back from termd when the hold goes
+        // (`WallCore::with_fullscreen`): resizing it here would take it again.
+        let owned = self.model.terminal(id).is_some_and(TerminalEntry::is_owner);
+        if owned && !self.model.holds_fullscreen(id) {
+            self.model.push_fullscreen_resize(id, cols, rows);
+        }
     }
 
     fn set_terminal_position(&mut self, id: &str, pos: Point) {
@@ -2122,6 +2131,14 @@ impl WallCore {
                 } else {
                     self.carried_fullscreen_user_resize.remove(id);
                 }
+            }
+        }
+        // Fullscreen's holds end with the terminal's place in it: every terminal it no longer
+        // shows is released here (exit, carry to another, a tab switched, a column changed),
+        // so termd gives back the size and owner it had, before the boxes below settle.
+        for id in self.model.fullscreen_holds() {
+            if !now_in_fs.contains(&id) {
+                self.model.release_fullscreen_hold(&id);
             }
         }
         // Any terminal leaving fullscreen:

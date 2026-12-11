@@ -40,13 +40,15 @@ pub fn client_display_label(client: &str) -> &str {
 }
 
 /// Compact title-bar ownership badge projected onto [`crate::wall::TitleBarFrame`]
-/// whenever a `Live` panel is not owned by this wall (`role != Role::Own`).
+/// when another device holds a `Live` panel's size (its owner is known), and on a
+/// read-only (`Watch`) panel. A vacant panel wears none: the wall takes it the first time
+/// it sizes it, and fullscreen holds it for as long as it fills the view.
 ///
 /// Computed purely in `wall-core` so every frontend (`wall-render`, Makepad, etc.)
-/// shows identical copy (`"48×28 · device"`, `"127×40 · shared"`) and Take hit semantics.
+/// shows identical copy (`"48×28 · device"`, `"127×40 · read-only"`) and Take hit semantics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelOwnerBadge {
-    /// Formatted badge text (e.g. `"48×28 · device"` or `"127×40 · shared"`).
+    /// Formatted badge text (e.g. `"48×28 · device"` or `"127×40 · device · read-only"`).
     pub text: String,
     /// Active live PTY dimensions rendered inside the panel.
     pub pty_cols: u32,
@@ -74,6 +76,10 @@ impl PanelOwnerBadge {
         if !live || role_is_owner(role) {
             return None;
         }
+        // Nobody holds its size: nothing to say ("shared" said only that).
+        if role == Role::Attach && owner.is_none() {
+            return None;
+        }
         let owner_label = owner
             .map(|o| client_display_label(&o.client))
             .filter(|s| !s.is_empty())
@@ -86,7 +92,7 @@ impl PanelOwnerBadge {
                 None => format!("{pty_cols}×{pty_rows} · read-only"),
             }
         } else {
-            let suffix = owner_label.as_deref().unwrap_or("shared");
+            let suffix = owner_label.as_deref().unwrap_or("another viewer");
             format!("{pty_cols}×{pty_rows} · {suffix}")
         };
         Some(Self {
@@ -963,12 +969,11 @@ mod tests {
         assert!(badge.can_take);
         assert!(!badge.read_only);
 
-        let vacant = PanelOwnerBadge::for_panel(true, Role::Attach, 127, 40, None).expect("shared");
-        assert_eq!(vacant.text, "127×40 · shared");
-        assert_eq!(vacant.owner_label, None);
-        assert!(!vacant.owner_transient);
-        assert!(vacant.can_take);
-        assert!(!vacant.read_only);
+        // A vacant panel wears no badge: the wall owns what nobody owns.
+        assert_eq!(
+            PanelOwnerBadge::for_panel(true, Role::Attach, 127, 40, None),
+            None
+        );
 
         let watch = PanelOwnerBadge::for_panel(true, Role::Watch, 127, 40, Some(&phone))
             .expect("watch badge");

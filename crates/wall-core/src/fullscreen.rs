@@ -237,6 +237,14 @@ pub trait FullscreenHost {
     /// Resize terminal `id` to `cols` × `rows` (`terminal.resize`).
     fn resize_terminal(&mut self, id: &str, cols: u32, rows: u32);
 
+    /// Give terminal `id` back its canvas size `cols` × `rows` as fullscreen lets it go.
+    /// A host whose fullscreen holds terminals it does not own gives those back by
+    /// releasing the hold instead (termd restores the size from before it), and never
+    /// takes one to resize it.
+    fn give_back_size(&mut self, id: &str, cols: u32, rows: u32) {
+        self.resize_terminal(id, cols, rows);
+    }
+
     /// Set terminal `id`'s world-space grid origin directly.
     fn set_terminal_position(&mut self, id: &str, pos: Point);
 
@@ -1518,7 +1526,7 @@ fn give_back_one(host: &mut impl FullscreenHost, id: &str, sv: SavedCanvasPane, 
         return;
     };
     if resize && (grid.cols != sv.cols || grid.rows != sv.rows) {
-        host.resize_terminal(id, sv.cols, sv.rows);
+        host.give_back_size(id, sv.cols, sv.rows);
     }
     host.set_terminal_position(id, Point::new(sv.x, sv.y));
 }

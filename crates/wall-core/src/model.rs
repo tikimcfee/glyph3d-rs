@@ -654,6 +654,24 @@ pub struct WallModel {
     /// Pending 2-step `"Owned by <device> · Take & resize?"` confirmation when the user attempts
     /// to resize an actively owned non-owner panel (or when an `if_vacant: true` take is refused).
     pending_resize_confirm: Option<ResizeTakeConfirm>,
+    /// Fullscreen's temporary holds on terminals it sizes but does not own: a `take` with
+    /// `transient: true` asked of termd (released when fullscreen lets the terminal go, so
+    /// termd gives back the size, and any owner, from before), or refused (letterboxed, not
+    /// asked again until fullscreen lets go). Taken and released only through fullscreen
+    /// ([`Self::push_fullscreen_resize`], [`Self::release_fullscreen_hold`]).
+    fs_holds: HashMap<String, FsHold>,
+    /// Vacant terminals the layout asked termd to let this wall own (`take` with
+    /// `if_vacant: true`), while the answer is out ([`Self::push_layout_resize`]).
+    layout_takes: HashSet<String>,
+}
+
+/// A fullscreen hold on a terminal ([`WallModel::push_fullscreen_resize`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FsHold {
+    /// A transient `take` was asked (granted or still out).
+    Asked,
+    /// termd refused it: the terminal is letterboxed until fullscreen lets it go.
+    Refused,
 }
 
 impl WallModel {
@@ -706,6 +724,8 @@ impl WallModel {
             pending_resizes: HashMap::new(),
             deferred_resizes: HashMap::new(),
             pending_resize_confirm: None,
+            fs_holds: HashMap::new(),
+            layout_takes: HashSet::new(),
         }
     }
 
@@ -1000,7 +1020,15 @@ impl WallModel {
         if entry.role == role {
             return false;
         }
+        let was_owner = role_is_owner(entry.role);
         entry.role = role;
+        // The layout's take, whichever way it went, is answered.
+        self.layout_takes.remove(id);
+        // A hold another device took back (a durable take displaces a lease) is not asked
+        // again while fullscreen keeps the terminal: that would fight it for the size.
+        if was_owner && !role_is_owner(role) && self.fs_holds.get(id) == Some(&FsHold::Asked) {
+            self.fs_holds.insert(id.to_owned(), FsHold::Refused);
+        }
         if !role_is_owner(role) {
             self.deferred_resizes.remove(id);
             let had_unconfirmed_preview = self
@@ -1129,6 +1157,32 @@ impl WallModel {
     pub fn reject_terminal_resize(&mut self, id: &str, reason: ResizeRejectReason) -> bool {
         if !self.terminals.contains_key(id) {
             return false;
+        }
+        // A take the wall asked on its own (fullscreen's hold, the layout's take of a
+        // vacant terminal) that termd refused: letterbox, no prompt, and never ask again
+        // in a loop (a refused hold waits for fullscreen to let go; a refused layout take
+        // learns the owner, so the next layout letterboxes).
+        let held = self.fs_holds.get(id) == Some(&FsHold::Asked);
+        let laid = self.layout_takes.remove(id);
+        if held || laid {
+            if held {
+                self.fs_holds.insert(id.to_owned(), FsHold::Refused);
+            }
+            self.pending_resizes.remove(id);
+            self.deferred_resizes.remove(id);
+            if let Some(entry) = self.terminals.get_mut(id) {
+                if let ResizeRejectReason::Owned(owner) = &reason {
+                    if owner.is_some() {
+                        entry.owner = owner.clone();
+                    }
+                }
+                if held {
+                    entry.box_cols = entry.durable_cols;
+                    entry.box_rows = entry.durable_rows;
+                }
+            }
+            self.emit_change();
+            return true;
         }
         if matches!(reason, ResizeRejectReason::TooLarge) {
             let remaining = if let Some(asks) = self.pending_resizes.get_mut(id) {
@@ -1580,10 +1634,44 @@ impl WallModel {
 
     /// Queue a [`WallEffect::ResizeTerminal`] on behalf of fullscreen (refit or restore):
     /// updates ONLY `box_{cols, rows}` while keeping live PTY `(cols, rows)` read-only and
-    /// `durable_{cols, rows}` untouched. Non-owner panels (`Attach` / `Watch`) are never resized.
+    /// `durable_{cols, rows}` untouched.
+    ///
+    /// A live `Attach` terminal this wall does not own is sized through a temporary hold
+    /// instead: a `take` with `transient: true` at `cols × rows` (termd keeps the size, and any
+    /// owner, it had before, to give back on [`Self::release_fullscreen_hold`]). One termd
+    /// refused stays letterboxed and is not asked again; a `Watch` one is never sized.
     pub fn push_fullscreen_resize(&mut self, id: &str, cols: u32, rows: u32) {
         if let Some(entry) = self.terminals.get(id) {
             if !entry.is_owner() {
+                let holds = entry.role == Role::Attach
+                    && entry.conn_state.is_live()
+                    && self.fs_holds.get(id) != Some(&FsHold::Refused);
+                if holds {
+                    self.push_pending_resize(
+                        id,
+                        PendingResize {
+                            cols,
+                            rows,
+                            fullscreen: true,
+                            user_initiated: false,
+                        },
+                    );
+                    if let Some(entry) = self.terminals.get_mut(id) {
+                        if (entry.box_cols, entry.box_rows) != (cols, rows) {
+                            entry.box_cols = cols;
+                            entry.box_rows = rows;
+                            self.dirty = true;
+                        }
+                    }
+                    self.fs_holds.insert(id.to_owned(), FsHold::Asked);
+                    self.effects.push(WallEffect::TakeTerminal {
+                        id: id.to_owned(),
+                        cols,
+                        rows,
+                        if_vacant: false,
+                        transient: true,
+                    });
+                }
                 return;
             }
             if !entry.conn_state.is_live() {
@@ -1614,6 +1702,76 @@ impl WallModel {
             rows,
             take: false,
         });
+    }
+
+    /// Let go of fullscreen's hold on `id`, if it has one: a hold termd granted (or may still
+    /// grant) is released, and termd gives back the size, and the owner, from before the
+    /// hold; a refused one is just forgotten. The box goes back to the canvas size at once,
+    /// and asks still out for the hold are dropped. Returns whether there was a hold.
+    pub(crate) fn release_fullscreen_hold(&mut self, id: &str) -> bool {
+        let Some(hold) = self.fs_holds.remove(id) else {
+            return false;
+        };
+        if hold == FsHold::Asked {
+            self.pending_resizes.remove(id);
+            self.deferred_resizes.remove(id);
+            self.effects
+                .push(WallEffect::ReleaseTerminal { id: id.to_owned() });
+        }
+        if let Some(entry) = self.terminals.get_mut(id) {
+            if (entry.box_cols, entry.box_rows) != (entry.durable_cols, entry.durable_rows) {
+                entry.box_cols = entry.durable_cols;
+                entry.box_rows = entry.durable_rows;
+                self.dirty = true;
+            }
+        }
+        true
+    }
+
+    /// Whether fullscreen holds `id` (asked or refused).
+    pub(crate) fn holds_fullscreen(&self, id: &str) -> bool {
+        self.fs_holds.contains_key(id)
+    }
+
+    /// The terminals fullscreen holds (asked or refused).
+    pub(crate) fn fullscreen_holds(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.fs_holds.keys().cloned().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Size `id` for the layout (a column's relayout) when this wall may not own it: a live
+    /// `Attach` terminal nobody owns is taken for good (`take` with `if_vacant: true`), so
+    /// the wall owns what nobody owns and the layout resizes it from then on; one another
+    /// device owns, or a take already out, is letterboxed in the box (its PTY untouched).
+    pub(crate) fn push_layout_resize(&mut self, id: &str, cols: u32, rows: u32) {
+        let Some(entry) = self.terminals.get(id) else {
+            return;
+        };
+        let vacant = entry.role == Role::Attach
+            && entry.conn_state.is_live()
+            && entry.owner.is_none()
+            && !self.layout_takes.contains(id);
+        if vacant {
+            self.push_pending_resize(
+                id,
+                PendingResize {
+                    cols,
+                    rows,
+                    fullscreen: false,
+                    user_initiated: false,
+                },
+            );
+            self.layout_takes.insert(id.to_owned());
+            self.effects.push(WallEffect::TakeTerminal {
+                id: id.to_owned(),
+                cols,
+                rows,
+                if_vacant: true,
+                transient: false,
+            });
+        }
+        self.set_terminal_box_size(id, cols, rows);
     }
 
     /// Drains any `(cols, rows)` resize deferred while terminal `id` was non-`Live`.
@@ -2050,6 +2208,9 @@ impl WallModel {
     pub(crate) fn unmount_terminal_raw(&mut self, id: &str) -> (bool, bool) {
         self.pending_resizes.remove(id);
         self.deferred_resizes.remove(id);
+        // A hold or take on a terminal that is gone ends with it (termd drops its lease).
+        self.fs_holds.remove(id);
+        self.layout_takes.remove(id);
         if self
             .pending_resize_confirm
             .as_ref()
