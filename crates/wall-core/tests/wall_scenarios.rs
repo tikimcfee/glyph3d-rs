@@ -12967,3 +12967,43 @@ fn strip_focus_up_and_down_walks_a_tabs_columns_tabs() {
     assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
     assert_eq!(shown(&mut h), std::slice::from_ref(&t1));
 }
+
+// ── Columns fix round (lane B, 2026-12-11) ───────────────────────────────────
+
+/// Fullscreen and maximize keep clear of the window's UI on the left (the
+/// kit's rail and panel), and follow it when it changes while they are on.
+#[test]
+fn fullscreen_and_maximize_keep_clear_of_the_ui_on_the_real_wall() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.wall.set_ui_covers_left(0.0);
+    h.run_ok("wall.fullscreen on");
+    h.settle();
+    let wide = h.wall.terminal(&t1).unwrap().cols;
+    let left_px = |h: &Harness, id: &str| {
+        let r = h.wall.model().terminal_rect(id).unwrap();
+        h.screen_pt(Point::new(r.min_x, r.max_y)).x
+    };
+    // The panel opens while fullscreen is on: it refits beside it at once.
+    h.wall.set_ui_covers_left(400.0);
+    h.settle();
+    assert!(
+        h.wall.terminal(&t1).unwrap().cols < wide,
+        "re-wrapped narrower"
+    );
+    assert!(
+        left_px(&h, &t1) >= 400.0 - 1.0,
+        "beside the panel: {}",
+        left_px(&h, &t1)
+    );
+    h.run_ok("wall.fullscreen off");
+    h.settle();
+    h.run_ok("wall.maximize on");
+    h.settle();
+    for id in [&t1, &t2] {
+        assert!(left_px(&h, id) >= 400.0 - 1.0, "{id} beside the panel");
+    }
+}

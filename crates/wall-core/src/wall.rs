@@ -1286,6 +1286,8 @@ struct FullscreenBridge<'a> {
     quench_wheel: &'a mut bool,
     cancel_scroll: &'a mut bool,
     relayout_gids: Vec<String>,
+    /// What the window's UI covers of the canvas's left, px.
+    ui_covers_left: f64,
 }
 
 impl FullscreenHost for FullscreenBridge<'_> {
@@ -1299,6 +1301,10 @@ impl FullscreenHost for FullscreenBridge<'_> {
 
     fn dock_state(&self) -> DockState {
         dock_state_from_store(self.model.store())
+    }
+
+    fn ui_covers_left(&self) -> f64 {
+        self.ui_covers_left
     }
 
     fn viewport_size(&self) -> Size {
@@ -1440,6 +1446,7 @@ struct ReadFullscreenView<'a> {
     groups: &'a Groups,
     names: &'a WallNames,
     platform: Platform,
+    ui_covers_left: f64,
 }
 
 impl FullscreenHost for ReadFullscreenView<'_> {
@@ -1453,6 +1460,10 @@ impl FullscreenHost for ReadFullscreenView<'_> {
 
     fn dock_state(&self) -> DockState {
         dock_state_from_store(self.model.store())
+    }
+
+    fn ui_covers_left(&self) -> f64 {
+        self.ui_covers_left
     }
 
     fn viewport_size(&self) -> Size {
@@ -1958,6 +1969,7 @@ impl WallCore {
             groups: &self.groups,
             names: &self.names,
             platform: self.platform,
+            ui_covers_left: self.ui_covers_left,
         }
     }
 
@@ -2063,6 +2075,7 @@ impl WallCore {
             quench_wheel: &mut self.pending_quench_wheel,
             cancel_scroll: &mut self.pending_cancel_scroll,
             relayout_gids: Vec::new(),
+            ui_covers_left: self.ui_covers_left,
         };
         let out = f(&mut self.fullscreen, &mut bridge);
         let relayout_gids = bridge.relayout_gids;
@@ -2141,6 +2154,7 @@ impl WallCore {
                     quench_wheel: &mut self.pending_quench_wheel,
                     cancel_scroll: &mut self.pending_cancel_scroll,
                     relayout_gids: Vec::new(),
+                    ui_covers_left: self.ui_covers_left,
                 };
                 self.fullscreen.refit(&mut bridge);
                 relayout_gids.extend(bridge.relayout_gids);
@@ -10075,8 +10089,22 @@ impl Wall {
     /// How far from the left edge the window's UI covers the canvas, in px (the kit's
     /// rail and open side panel), as it drew it last: framing (`wall.fit`, `wall.go`,
     /// a focus that frames) centres what it shows in the canvas beside it.
+    ///
+    /// Fullscreen and maximize keep clear of it too: a change refits them at
+    /// once (no settle wait, so a wall drawing only on demand follows).
     pub fn set_ui_covers_left(&mut self, px: f64) {
-        self.router.context.ui_covers_left = if px.is_finite() { px.max(0.0) } else { 0.0 };
+        let core = &mut self.router.context;
+        let px = if px.is_finite() { px.max(0.0) } else { 0.0 };
+        if (core.ui_covers_left - px).abs() < 0.5 {
+            return;
+        }
+        core.ui_covers_left = px;
+        if core.fullscreen.active() {
+            core.with_fullscreen(|fs, host| {
+                fs.refit(host);
+            });
+            core.model.notify_changed();
+        }
     }
 
     /// The rows and units as a reader sees them ([`crate::strips::StripsView`]): what
