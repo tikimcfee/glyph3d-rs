@@ -340,8 +340,8 @@ pub fn show(
                         p.rect(
                             band,
                             2.5,
-                            c(theme.surface.raised.with_alpha(150)),
-                            egui::Stroke::new(0.75, c(theme.border.subtle.with_alpha(150))),
+                            c(theme.surface.raised.with_alpha(195)),
+                            egui::Stroke::new(0.75, c(theme.border.strong.with_alpha(125))),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -353,28 +353,28 @@ pub fn show(
                 let is_hovered = hovered_unit_idx == Some(idx);
                 let (fill, stroke) = if u.focused {
                     (
-                        c(theme.accent.with_alpha(84)),
+                        c(theme.accent.with_alpha(88)),
                         egui::Stroke::new(1.5, c(theme.accent)),
                     )
                 } else if is_hovered {
                     (
-                        c(theme.surface.selected.with_alpha(235)),
+                        c(theme.surface.selected.with_alpha(245)),
                         egui::Stroke::new(1.0, c(theme.text.secondary)),
                     )
                 } else if u.attention {
                     (
-                        c(theme.surface.selected.with_alpha(215)),
-                        egui::Stroke::new(1.0, c(theme.tone.warn.with_alpha(200))),
+                        c(theme.surface.selected.with_alpha(235)),
+                        egui::Stroke::new(1.0, c(theme.tone.warn.with_alpha(210))),
                     )
                 } else if u.floating {
                     (
-                        c(theme.surface.selected.with_alpha(150)),
-                        egui::Stroke::new(1.0, c(theme.text.muted.with_alpha(175))),
+                        c(theme.surface.selected.with_alpha(160)),
+                        egui::Stroke::new(1.0, c(theme.text.muted.with_alpha(180))),
                     )
                 } else {
                     (
-                        c(theme.surface.selected.with_alpha(210)),
-                        egui::Stroke::new(1.0, c(theme.border.strong.with_alpha(225))),
+                        c(theme.surface.selected.with_alpha(235)),
+                        egui::Stroke::new(1.0, c(theme.text.muted.with_alpha(170))),
                     )
                 };
                 p.rect(u.rect, 1.5, fill, stroke, egui::StrokeKind::Inside);
