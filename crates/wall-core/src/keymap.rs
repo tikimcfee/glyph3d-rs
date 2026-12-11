@@ -838,8 +838,18 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
         ),
         g(
             SectionId::Groups,
-            "drag a group header".into(),
-            "move every member".into(),
+            "drag a column's header".into(),
+            "to another slot on the rows (a bar shows where); off every row, it floats".into(),
+        ),
+        g(
+            SectionId::Groups,
+            "drag a lone terminal's title bar".into(),
+            "to another slot on the rows; off every row, it floats".into(),
+        ),
+        g(
+            SectionId::Groups,
+            "click a tab in a column's header".into(),
+            "show that terminal (a tabs column shows one at a time)".into(),
         ),
         // The grouping key (2026-12-04): held at release, the only
         // drop that changes what holds what; a plain drag moves or
@@ -851,48 +861,23 @@ fn gestures_with_zoom_label(platform: Platform, zoom_label: &str) -> Vec<Gesture
         ),
         g(
             SectionId::Groups,
-            format!("{nest}+drop a group header on a group"),
-            "nest the group there (its header lights while the key is held)".into(),
+            format!("{nest}+drop a terminal on a column"),
+            "move the terminal into that column (its header lights while the key is held)".into(),
         ),
         g(
             SectionId::Groups,
-            format!("{nest}+drop a nested group's header outside"),
-            "unnest it, out where it lands (dropped plainly it goes back to its cell)".into(),
+            format!("{nest}+drop a terminal outside its column"),
+            "take it out of its column (one left alone is a lone terminal again)".into(),
         ),
         g(
             SectionId::Groups,
-            format!("{nest}+drop a terminal on a group"),
-            "move the terminal into that group (its header lights while the key is held)".into(),
+            "drag a column's outer border".into(),
+            "resize the whole column; every member re-wraps".into(),
         ),
         g(
             SectionId::Groups,
-            format!("{nest}+drop a terminal outside its group"),
-            "take it out of its group (tile, split or freeform)".into(),
-        ),
-        g(
-            SectionId::Splits,
-            "drag the gap between panes".into(),
-            "move the cut; both sides re-wrap".into(),
-        ),
-        g(
-            SectionId::Splits,
-            "drag a split's outer border".into(),
-            "resize the whole split; every pane re-wraps".into(),
-        ),
-        g(
-            SectionId::Splits,
-            "drag a pane's title bar".into(),
-            "rearrange: drop it on a pane to trade places, near its edge to dock beside it".into(),
-        ),
-        g(
-            SectionId::Splits,
-            format!("{alt}-drag a pane"),
-            "move the whole split".into(),
-        ),
-        g(
-            SectionId::Groups,
-            "drag a tiled member's title bar".into(),
-            "move it to another tile (the others shift along)".into(),
+            "drag a stacked member's title bar".into(),
+            "move it to another cell in its column (the others shift along)".into(),
         ),
         g(
             SectionId::Canvas,
@@ -1686,15 +1671,31 @@ mod tests {
     const DEFAULT_ZOOM_KEYS: &str = "ctrl alt meta";
 
     #[test]
-    fn the_help_lists_the_nest_combo_for_each_platform() {
+    fn the_help_describes_columns_and_strips_and_nothing_retired() {
+        let listed = gestures(Platform::Mac, DEFAULT_ZOOM_KEYS).unwrap();
+        let text: Vec<String> = listed
+            .iter()
+            .map(|g| format!("{} — {}", g.how, g.does).to_lowercase())
+            .collect();
+        for gone in ["nest", "split", "pane", "freeform", "tile"] {
+            assert!(
+                text.iter().all(|t| !t.contains(gone)),
+                "a retired '{gone}' is still described: {text:#?}"
+            );
+        }
+        for here in ["a tab", "slot on the rows", "it floats"] {
+            assert!(text.iter().any(|t| t.contains(here)), "'{here}' described");
+        }
+    }
+
+    #[test]
+    fn the_help_lists_the_grouping_combo_for_each_platform() {
         for (platform, combo) in [(Platform::Mac, "⌃⌥"), (Platform::Other, "Ctrl+Alt")] {
             let listed = gestures(platform, DEFAULT_ZOOM_KEYS).unwrap();
             for does in [
                 "the grouping key",
-                "nest the group",
-                "unnest it",
-                "move the terminal into that group",
-                "take it out of its group",
+                "move the terminal into that column",
+                "take it out of its column",
             ] {
                 let line = listed
                     .iter()
