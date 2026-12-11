@@ -13320,3 +13320,29 @@ fn a_column_dissolved_by_a_move_gives_its_lone_non_owner_its_box_back() {
     );
     assert_eq!(h.wall.model().terminal(att).unwrap().box_size(), (100, 30));
 }
+
+/// A lone terminal switched from fullscreen to maximize comes back maximized
+/// after a restart, and says so with its own chord.
+#[test]
+fn a_lone_terminals_maximize_survives_a_restart_and_says_so() {
+    let storage = SharedStorage::default();
+    {
+        let mut h1 = Harness::with_storage(storage.clone(), "solo-max", WallOptions::default());
+        let t1 = h1.spawn();
+        h1.run_ok(&format!("wall.focus {t1}"));
+        h1.run_ok("wall.fullscreen on");
+        h1.run_ok("wall.maximize on");
+        assert!(h1.wall.fullscreen().maximized());
+    }
+    let mut h = Harness::with_storage(storage, "solo-max", WallOptions::default());
+    h.wall.set_live_terminals(&["t1"]);
+    h.wall
+        .terminal_appeared(TerminalAppeared::adopted("t1", 80, 24));
+    h.pump();
+    assert!(h.wall.fullscreen().maximized(), "back maximized");
+    let notice = h.frame().notice.unwrap_or_default();
+    assert!(
+        notice.starts_with("maximized:") && (notice.contains("⌘⇧↵") || notice.contains("Shift+↵")),
+        "{notice}"
+    );
+}

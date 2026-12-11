@@ -592,6 +592,8 @@ impl WallFullscreen {
             if let Some(s) = self.state.as_mut() {
                 s.return_group = opts.return_group;
                 s.solo_override = Some(opts.solo_override);
+                // Kept: a restart comes back to the same mode.
+                host.set_saved_fullscreen(Some(s.clone()));
             }
             self.refit(host);
             return true;
@@ -1127,9 +1129,13 @@ impl WallFullscreen {
         host.apply_canvas(&elevated);
         self.refit(host);
         let name = host.terminal_name(id);
-        let chord = chord_label(host.platform(), &["↵"], false);
+        let (what, chord) = if self.maximized() {
+            ("maximized", chord_label(host.platform(), &["↵"], true))
+        } else {
+            ("fullscreen", chord_label(host.platform(), &["↵"], false))
+        };
         host.notify(format!(
-            "fullscreen: {name} — {chord} shows the whole wall again"
+            "{what}: {name} — {chord} shows the whole wall again"
         ));
         host.emit();
     }
