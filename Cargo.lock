@@ -1826,6 +1826,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-compose"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "glyph-engine",
+ "glyph-font",
+ "glyph-gpu",
+ "glyph-port",
+ "glyph-scene-graph",
+ "glyph-ui",
+ "glyph-wm",
+ "log",
+ "naga",
+ "pollster",
+ "term-cells",
+ "wgpu",
+]
+
+[[package]]
 name = "glyph-config"
 version = "0.1.0"
 dependencies = [
@@ -1912,6 +1932,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-host"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "glyph-compose",
+ "glyph-config",
+ "glyph-engine",
+ "glyph-font",
+ "glyph-gpu",
+ "glyph-layout",
+ "glyph-port",
+ "glyph-text",
+ "glyph-ui",
+ "glyph-wm",
+ "log",
+ "pollster",
+ "serde",
+ "serde_json",
+ "term-cells",
+ "term-session",
+ "termd-client",
+ "tracing",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "glyph-layout"
 version = "0.1.0"
 dependencies = [
@@ -1937,6 +1984,17 @@ dependencies = [
  "glyph-config",
  "glyph-scene-data",
  "glyph-scene-graph",
+]
+
+[[package]]
+name = "glyph-port"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "glyph-wm",
+ "serde",
+ "serde_json",
+ "term-cells",
 ]
 
 [[package]]
@@ -1976,10 +2034,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-ui"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
+ "ui-kit",
+]
+
+[[package]]
 name = "glyph-vt"
 version = "0.1.0"
 dependencies = [
  "term-cells",
+]
+
+[[package]]
+name = "glyph-wm"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2004,6 +2081,7 @@ dependencies = [
  "glyph-field-derived",
  "glyph-font",
  "glyph-gpu",
+ "glyph-host",
  "glyph-layout",
  "glyph-library",
  "glyph-scene-data",

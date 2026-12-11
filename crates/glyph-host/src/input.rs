@@ -492,6 +492,12 @@ fn resolve_hit(
 /// Interpret standard `glyph-ui` HUD hit box ids into [`WmAction`]s.
 #[must_use]
 pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
+    if hit_id == "toggle_projection" {
+        return Some(WmAction::ToggleProjection);
+    }
+    if hit_id == "toggle_overview" {
+        return Some(WmAction::ToggleOverview);
+    }
     if let Some(rest) = hit_id.strip_prefix("ws:") {
         let id = rest.parse::<u64>().ok()?;
         return Some(WmAction::SwitchWorkspace(WorkspaceId(id)));
@@ -499,6 +505,14 @@ pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
     if let Some(rest) = hit_id.strip_prefix("minimap:ws:") {
         let id = rest.parse::<u64>().ok()?;
         return Some(WmAction::SwitchWorkspace(WorkspaceId(id)));
+    }
+    if let Some(rest) = hit_id.strip_prefix("minimap:win:") {
+        let id = rest.parse::<u64>().ok()?;
+        return Some(WmAction::FocusWindow(WindowId(id)));
+    }
+    if let Some(rest) = hit_id.strip_prefix("tab:") {
+        let id = rest.parse::<u64>().ok()?;
+        return Some(WmAction::FocusWindow(WindowId(id)));
     }
     if let Some(rest) = hit_id.strip_prefix("close:") {
         let id = rest.parse::<u64>().ok()?;
@@ -699,9 +713,20 @@ mod tests {
         ));
 
         // 3. Move onto top status bar workspace pill -> HUD wins and emits PointerLeave for s2!
+        let ws_hit_id = format!("ws:{}", ws_id.0);
+        let ws_hb = hud[0]
+            .draw_list
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == ws_hit_id)
+            .expect("status bar must emit ws:<id> hitbox");
+        let ws_center = Vec2::new(
+            ws_hb.rect[0] + ws_hb.rect[2] * 0.5,
+            ws_hb.rect[1] + ws_hb.rect[3] * 0.5,
+        );
         let m_hud = router.route_motion(
             out_id,
-            Vec2::new(18.0, 12.0),
+            ws_center,
             viewport,
             &cam,
             &wm,
@@ -709,13 +734,13 @@ mod tests {
             theme.titlebar_height,
         );
         assert_eq!(m_hud.owner, Some(HoverOwner::HudLayer(LayerSurfaceId(99))));
-        assert_eq!(m_hud.hud_hit_box, Some(format!("ws:{}", ws_id.0)));
+        assert_eq!(m_hud.hud_hit_box, Some(ws_hit_id));
         assert_eq!(m_hud.surface_events, vec![(s2, SurfaceInput::PointerLeave)]);
 
         // 4. Clicking the workspace pill produces SwitchWorkspace action.
         let click = router.route_button(
             out_id,
-            Vec2::new(18.0, 12.0),
+            ws_center,
             viewport,
             &cam,
             &wm,
@@ -725,6 +750,22 @@ mod tests {
             true,
         );
         assert_eq!(click.wm_action, Some(WmAction::SwitchWorkspace(ws_id)));
+        assert_eq!(
+            parse_hud_hit_action("toggle_projection"),
+            Some(WmAction::ToggleProjection)
+        );
+        assert_eq!(
+            parse_hud_hit_action("toggle_overview"),
+            Some(WmAction::ToggleOverview)
+        );
+        assert_eq!(
+            parse_hud_hit_action("minimap:win:7"),
+            Some(WmAction::FocusWindow(WindowId(7)))
+        );
+        assert_eq!(
+            parse_hud_hit_action("tab:9"),
+            Some(WmAction::FocusWindow(WindowId(9)))
+        );
     }
 
     #[test]
