@@ -61,7 +61,7 @@ pub struct Panels {
     /// The UI kit's theme (read once from the settings) and its egui state.
     kit_theme: Option<ui_kit::Theme>,
     pub kit: crate::kit::KitState,
-    /// The kit's minimap state (bottom-right corner, draws `Wall::strips_view()`).
+    /// The kit's minimap state (bottom-right corner, draws `Wall::desktops_view()`).
     pub minimap: crate::minimap::MinimapState,
     /// Whether the minimap was drawn on the last pass (drives [`Self::follows_camera`]).
     minimap_shown: bool,
@@ -778,7 +778,7 @@ impl Panels {
                 .kit_theme
                 .get_or_insert_with(crate::kit::configured_theme);
             self.kit_covers = crate::kit::show(ctx, theme, shell, &mut self.kit, &mut out);
-            // The minimap shows the rows: not over fullscreen or maximize.
+            // The minimap shows the desktops: not over fullscreen or maximize.
             if wall.config().minimap && !fullscreen {
                 let covered = UiCovers {
                     left: self.kit_covers.left.max(dock.edges.left),
@@ -786,12 +786,12 @@ impl Panels {
                     top: self.kit_covers.top,
                     bottom: self.kit_covers.bottom,
                 };
-                let strips = wall.strips_view_with_covers(covered);
+                let desktops = wall.desktops_view_with_covers(covered);
                 self.minimap_shown = crate::minimap::show(
                     ctx,
                     theme,
                     &crate::minimap::MinimapInput {
-                        strips: &strips,
+                        desktops: &desktops,
                         covered,
                         in_overview: wall.in_overview(),
                     },

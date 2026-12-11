@@ -16,6 +16,7 @@ use ui_kit::{
     Toolbar,
 };
 
+use crate::desktop_view::{DesktopView, DesktopsView};
 use crate::fleet::{FleetPanelData, FleetTab, FleetWork};
 use crate::sidebar::{bus_hosts, resolve_agent_on_wall, AgentStatus, BusAgent, BusSnapshot};
 
@@ -409,6 +410,9 @@ pub struct ShellInput<'a> {
     pub bus: &'a BusSnapshot,
     pub terminals: &'a [ShellTerminal],
     pub groups: &'a HashMap<String, String>,
+    /// Read-only desktop layout view (`Wall::desktops_view`) for the Wall list; when
+    /// `None`, falls back to grouping terminals by `ShellTerminal::group`.
+    pub desktops: Option<&'a DesktopsView>,
     pub focused: Option<&'a str>,
     /// The termd status mark, its tone and text (`status::chip_look`).
     pub termd: (Tone, String),
@@ -800,9 +804,207 @@ pub fn agent_detail(input: &ShellInput<'_>, target: &str) -> Option<Detail> {
     })
 }
 
-/// The Wall view: what is on the wall, one section a group (then what's in none). A terminal
-/// that shows an agent is the agent's row (its state, what it's doing, approve and deny); a
-/// shell is a shell. Sorted by attention, what needs a person comes first in its own section.
+fn terminal_pane_row(
+    t: &ShellTerminal,
+    agent: Option<&BusAgent>,
+    focused: Option<&str>,
+    inactive_tab: bool,
+) -> Row {
+    let mut row = match agent {
+        Some(a) => agent_row(a, Some(&t.id)),
+        None => Row {
+            id: t.id.clone(),
+            icon: Some(Icon::Terminals),
+            title: t.name.clone(),
+            subtitle: t.attached.clone(),
+            actions: vec![if t.hidden {
+                Action::new("show", "Show", verb(["wall.show", &t.id])).icon(Icon::Reveal)
+            } else {
+                Action::new("hide", "Hide", verb(["wall.hide", &t.id])).icon(Icon::Close)
+            }],
+            open: Some(verb(["wall.reveal", &t.id])),
+            ..Row::default()
+        },
+    };
+    row.selected = focused == Some(t.id.as_str());
+    if t.hidden {
+        row.meta = Some("hidden".to_owned());
+    } else if inactive_tab && row.meta.is_none() {
+        row.meta = Some("tab".to_owned());
+    }
+    row
+}
+
+fn desktop_summary_meta(d: &DesktopView) -> Option<String> {
+    let cols = d.columns.len();
+    let panes = d.pane_count;
+    if cols > 1 {
+        if panes == cols {
+            Some(format!("{cols} cols"))
+        } else {
+            Some(format!("{cols} cols · {panes}"))
+        }
+    } else if panes > 1 {
+        if d.columns.first().is_some_and(|c| c.tabbed) {
+            Some(format!("{panes} tabs"))
+        } else {
+            Some(format!("{panes} panes"))
+        }
+    } else {
+        None
+    }
+}
+
+fn desktop_header_row(d: &DesktopView) -> Row {
+    Row {
+        id: format!("desktop:{}", d.id),
+        dot: if d.attention {
+            Some(Tone::Warn)
+        } else if d.entered {
+            Some(Tone::Accent)
+        } else {
+            None
+        },
+        icon: Some(Icon::Wall),
+        title: d.label.clone(),
+        badge: d.entered.then(|| Badge::new("entered", Tone::Accent)),
+        meta: desktop_summary_meta(d),
+        open: Some(verb(["wall.go", &d.id])),
+        selected: d.entered,
+        depth: 0,
+        ..Row::default()
+    }
+}
+
+fn wall_list_desktops(
+    input: &ShellInput<'_>,
+    desktops: &DesktopsView,
+    agent_of: &HashMap<String, BusAgent>,
+    f: &str,
+) -> Vec<Section> {
+    let state = input.state;
+    let term_by_id: HashMap<&str, &ShellTerminal> =
+        input.terminals.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut needs = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut sections = Vec::new();
+
+    let mut emit_row = |sec_id: String, sec_title: String, list: &[DesktopView]| {
+        let mut rows = Vec::new();
+        let mut desktop_count = 0usize;
+        for d in list {
+            let desktop_matches = !f.is_empty()
+                && (d.label.to_lowercase().contains(f) || d.id.to_lowercase().contains(f));
+            let mut kept_panes: Vec<Row> = Vec::new();
+            for col in &d.columns {
+                for (pane_idx, pid) in col.panes.iter().enumerate() {
+                    let Some(&t) = term_by_id.get(pid.as_str()) else {
+                        continue;
+                    };
+                    seen.insert(t.id.as_str());
+                    let agent = agent_of.get(&t.id);
+                    let shown = f.is_empty()
+                        || desktop_matches
+                        || t.name.to_lowercase().contains(f)
+                        || t.id.to_lowercase().contains(f)
+                        || agent.is_some_and(|a| matches_filter(a, f));
+                    if !shown {
+                        continue;
+                    }
+                    let row = terminal_pane_row(
+                        t,
+                        agent,
+                        input.focused,
+                        col.tabbed && pane_idx != col.active_pane,
+                    );
+                    if state.sort == AgentSort::Attention
+                        && agent.is_some_and(|a| needs_you(a.status))
+                    {
+                        needs.push(row);
+                        continue;
+                    }
+                    kept_panes.push(row);
+                }
+            }
+            if kept_panes.is_empty() {
+                continue;
+            }
+            desktop_count += 1;
+            let flat_single = d.pane_count == 1
+                && d.columns.len() <= 1
+                && kept_panes.len() == 1
+                && (!d.group || d.label == kept_panes[0].title);
+            if flat_single {
+                let mut row = kept_panes.pop().expect("single kept pane");
+                if d.entered {
+                    if row.badge.is_none() {
+                        row.badge = Some(Badge::new("entered", Tone::Accent));
+                    } else if row.meta.is_none() {
+                        row.meta = Some("entered".to_owned());
+                    }
+                }
+                rows.push(row);
+            } else {
+                rows.push(desktop_header_row(d));
+                for mut p in kept_panes {
+                    p.depth = 1;
+                    rows.push(p);
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let mut sec = section(state, &sec_id, &sec_title, rows);
+            sec.count = Some(desktop_count);
+            sections.push(sec);
+        }
+    };
+
+    for r in &desktops.rows {
+        emit_row(format!("row:{}", r.id), r.label.clone(), &r.desktops);
+    }
+    if !desktops.floating.is_empty() {
+        let (sec_id, sec_title) = if desktops.rows.is_empty() {
+            ("desktops".to_owned(), "Desktops".to_owned())
+        } else {
+            ("row:floating".to_owned(), "Floating".to_owned())
+        };
+        emit_row(sec_id, sec_title, &desktops.floating);
+    }
+
+    let mut hidden_rows = Vec::new();
+    for t in input.terminals {
+        if seen.contains(t.id.as_str()) {
+            continue;
+        }
+        let agent = agent_of.get(&t.id);
+        let shown = f.is_empty()
+            || t.name.to_lowercase().contains(f)
+            || t.id.to_lowercase().contains(f)
+            || agent.is_some_and(|a| matches_filter(a, f));
+        if !shown {
+            continue;
+        }
+        let row = terminal_pane_row(t, agent, input.focused, false);
+        if state.sort == AgentSort::Attention && agent.is_some_and(|a| needs_you(a.status)) {
+            needs.push(row);
+        } else {
+            hidden_rows.push(row);
+        }
+    }
+    if !hidden_rows.is_empty() {
+        sections.push(section(state, "hidden", "Hidden", hidden_rows));
+    }
+
+    if !needs.is_empty() {
+        sections.insert(0, section(state, "needs-you", "Needs you", needs));
+    }
+    sections
+}
+
+/// The Wall view: what is on the wall, showing desktops and their panes by row (or
+/// grouped by `ShellTerminal::group` when no [`DesktopsView`] is supplied). A terminal
+/// that shows an agent is the agent's row (its state, what it's doing, approve and deny);
+/// a shell is a shell. Sorted by attention, what needs a person comes first in its own section.
 pub fn wall_list(input: &ShellInput<'_>) -> ListView {
     let state = input.state;
     let f = state.filter.trim().to_lowercase();
@@ -811,64 +1013,50 @@ pub fn wall_list(input: &ShellInput<'_>) -> ListView {
         .flat_map(|(_, agents)| agents)
         .filter_map(|(a, on)| on.map(|id| (id, a)))
         .collect();
-    let mut needs = Vec::new();
-    let mut by_group: Vec<(String, Vec<Row>)> = Vec::new();
-    for t in input.terminals {
-        let agent = agent_of.get(&t.id);
-        let shown = f.is_empty()
-            || t.name.to_lowercase().contains(&f)
-            || t.id.to_lowercase().contains(&f)
-            || agent.is_some_and(|a| matches_filter(a, &f));
-        if !shown {
-            continue;
+    let sections = if let Some(desktops) = input.desktops {
+        wall_list_desktops(input, desktops, &agent_of, &f)
+    } else {
+        let mut needs = Vec::new();
+        let mut by_group: Vec<(String, Vec<Row>)> = Vec::new();
+        for t in input.terminals {
+            let agent = agent_of.get(&t.id);
+            let shown = f.is_empty()
+                || t.name.to_lowercase().contains(&f)
+                || t.id.to_lowercase().contains(&f)
+                || agent.is_some_and(|a| matches_filter(a, &f));
+            if !shown {
+                continue;
+            }
+            let row = terminal_pane_row(t, agent, input.focused, false);
+            if state.sort == AgentSort::Attention && agent.is_some_and(|a| needs_you(a.status)) {
+                needs.push(row);
+                continue;
+            }
+            let key = t.group.clone().unwrap_or_default();
+            match by_group.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, rows)) => rows.push(row),
+                None => by_group.push((key, vec![row])),
+            }
         }
-        let mut row = match agent {
-            Some(a) => agent_row(a, Some(&t.id)),
-            None => Row {
-                id: t.id.clone(),
-                icon: Some(Icon::Terminals),
-                title: t.name.clone(),
-                subtitle: t.attached.clone(),
-                actions: vec![if t.hidden {
-                    Action::new("show", "Show", verb(["wall.show", &t.id])).icon(Icon::Reveal)
-                } else {
-                    Action::new("hide", "Hide", verb(["wall.hide", &t.id])).icon(Icon::Close)
-                }],
-                open: Some(verb(["wall.reveal", &t.id])),
-                ..Row::default()
-            },
-        };
-        row.selected = input.focused == Some(t.id.as_str());
-        if t.hidden {
-            row.meta = Some("hidden".to_owned());
+        by_group.sort_by_key(|(k, _)| k.is_empty());
+        let mut sections = Vec::new();
+        if !needs.is_empty() {
+            sections.push(section(state, "needs-you", "Needs you", needs));
         }
-        if state.sort == AgentSort::Attention && agent.is_some_and(|a| needs_you(a.status)) {
-            needs.push(row);
-            continue;
-        }
-        let key = t.group.clone().unwrap_or_default();
-        match by_group.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, rows)) => rows.push(row),
-            None => by_group.push((key, vec![row])),
-        }
-    }
-    by_group.sort_by_key(|(k, _)| k.is_empty());
-    let mut sections = Vec::new();
-    if !needs.is_empty() {
-        sections.push(section(state, "needs-you", "Needs you", needs));
-    }
-    sections.extend(by_group.into_iter().map(|(key, rows)| {
-        let title = if key.is_empty() {
-            "No group".to_owned()
-        } else {
-            input
-                .groups
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| key.clone())
-        };
-        section(state, &format!("group:{key}"), &title, rows)
-    }));
+        sections.extend(by_group.into_iter().map(|(key, rows)| {
+            let title = if key.is_empty() {
+                "No group".to_owned()
+            } else {
+                input
+                    .groups
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| key.clone())
+            };
+            section(state, &format!("group:{key}"), &title, rows)
+        }));
+        sections
+    };
     ListView {
         toolbar: Toolbar {
             search: Some(SearchField {
@@ -1366,6 +1554,7 @@ mod tests {
             bus,
             terminals,
             groups,
+            desktops: None,
             focused: None,
             termd: (Tone::Ok, "termd 3".into()),
             mode: None,
@@ -1958,5 +2147,168 @@ mod tests {
         assert_eq!(short_model("claude-fable-5-2"), "fable 5.2");
         assert_eq!(short_model("gemini-4-neon"), "gemini neon");
         assert_eq!(short_model("agy"), "agy");
+    }
+
+    #[test]
+    fn wall_list_shows_desktops_with_nested_panes_entered_badge_filter_and_hidden() {
+        use crate::desktop_view::{DesktopColumnView, DesktopRowView, DesktopView, DesktopsView};
+        use crate::geom::Rect;
+
+        let bus = bus();
+        let groups = HashMap::from([("g-1".to_owned(), "leads".to_owned())]);
+        let terminals = [
+            ShellTerminal {
+                id: "gx-lead".into(),
+                name: "lead".into(),
+                group: Some("g-1".into()),
+                ..ShellTerminal::default()
+            },
+            ShellTerminal {
+                id: "gx-ui".into(),
+                name: "ui".into(),
+                group: Some("g-1".into()),
+                ..ShellTerminal::default()
+            },
+            ShellTerminal {
+                id: "t1".into(),
+                name: "zsh".into(),
+                ..ShellTerminal::default()
+            },
+            ShellTerminal {
+                id: "t2".into(),
+                name: "hidden-log".into(),
+                hidden: true,
+                ..ShellTerminal::default()
+            },
+        ];
+        let r = Rect {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 100.0,
+            max_y: 60.0,
+        };
+        let desktops = DesktopsView {
+            rows: vec![
+                DesktopRowView {
+                    id: "host:".into(),
+                    label: "here".into(),
+                    desktops: vec![DesktopView {
+                        id: "g-1".into(),
+                        group: true,
+                        label: "leads".into(),
+                        rect: r,
+                        columns: vec![
+                            DesktopColumnView {
+                                rect: r,
+                                panes: vec!["gx-lead".into()],
+                                active_pane: 0,
+                                active: true,
+                                tabbed: false,
+                                full_width: false,
+                                attention: false,
+                            },
+                            DesktopColumnView {
+                                rect: r,
+                                panes: vec!["gx-ui".into()],
+                                active_pane: 0,
+                                active: false,
+                                tabbed: true,
+                                full_width: false,
+                                attention: true,
+                            },
+                        ],
+                        active_column: 0,
+                        pane_count: 2,
+                        entered: true,
+                        focused: true,
+                        attention: true,
+                    }],
+                },
+                DesktopRowView {
+                    id: "shells".into(),
+                    label: "shells".into(),
+                    desktops: vec![DesktopView {
+                        id: "t1".into(),
+                        group: false,
+                        label: "zsh".into(),
+                        rect: r,
+                        columns: vec![DesktopColumnView {
+                            rect: r,
+                            panes: vec!["t1".into()],
+                            active_pane: 0,
+                            active: true,
+                            tabbed: false,
+                            full_width: false,
+                            attention: false,
+                        }],
+                        active_column: 0,
+                        pane_count: 1,
+                        entered: false,
+                        focused: false,
+                        attention: false,
+                    }],
+                },
+            ],
+            floating: Vec::new(),
+            entered: Some("g-1".into()),
+            viewport: r,
+            bounds: r,
+        };
+
+        // Attention sort: `ui` bubbles to Needs you; `leads` desktop stays at depth 0
+        // with `lead` nested at depth 1; 1-pane `zsh` stays flat at depth 0; hidden
+        // terminal stays reachable in Hidden.
+        let mut state = ShellState::default();
+        let mut inp = input(&state, &bus, &terminals, &groups);
+        inp.desktops = Some(&desktops);
+        let list = wall_list(&inp);
+        let sec_titles: Vec<&str> = list.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(sec_titles, ["Needs you", "here", "shells", "Hidden"]);
+        assert_eq!(list.sections[0].rows[0].title, "ui");
+
+        let here = &list.sections[1];
+        assert_eq!(here.count, Some(1), "1 desktop in `here` row");
+        assert_eq!(here.rows.len(), 2, "desktop header + 1 remaining pane");
+        assert_eq!(here.rows[0].id, "desktop:g-1");
+        assert_eq!(here.rows[0].title, "leads");
+        assert_eq!(here.rows[0].depth, 0);
+        assert_eq!(here.rows[0].open, Some(Intent::verb(["wall.go", "g-1"])));
+        assert_eq!(
+            here.rows[0].badge,
+            Some(Badge::new("entered", Tone::Accent))
+        );
+        assert_eq!(here.rows[0].meta.as_deref(), Some("2 cols"));
+        assert_eq!(here.rows[0].dot, Some(Tone::Warn));
+        assert_eq!(here.rows[1].title, "lead");
+        assert_eq!(here.rows[1].depth, 1);
+
+        let shells = &list.sections[2];
+        assert_eq!(shells.rows.len(), 1, "1-pane unnamed desktop renders flat");
+        assert_eq!(shells.rows[0].title, "zsh");
+        assert_eq!(shells.rows[0].depth, 0);
+
+        let hidden = &list.sections[3];
+        assert_eq!(hidden.rows[0].title, "hidden-log");
+        assert_eq!(hidden.rows[0].meta.as_deref(), Some("hidden"));
+
+        // Order sort: both panes sit nested under `leads` in column order.
+        state.sort = AgentSort::Order;
+        let mut inp = input(&state, &bus, &terminals, &groups);
+        inp.desktops = Some(&desktops);
+        let ordered = wall_list(&inp);
+        let here_rows: Vec<(&str, u8)> = ordered.sections[0]
+            .rows
+            .iter()
+            .map(|r| (r.title.as_str(), r.depth))
+            .collect();
+        assert_eq!(here_rows, [("leads", 0), ("lead", 1), ("ui", 1)]);
+
+        // Filter matching desktop title shows the desktop and all of its panes.
+        state.filter = "leads".into();
+        let mut inp = input(&state, &bus, &terminals, &groups);
+        inp.desktops = Some(&desktops);
+        let filtered = wall_list(&inp);
+        assert_eq!(filtered.sections.len(), 1);
+        assert_eq!(filtered.sections[0].rows.len(), 3);
     }
 }
