@@ -12024,6 +12024,42 @@ fn rows_of(h: &Harness) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The rows with each desktop shown by its panes, column by column, top to bottom
+/// (`t1+t2` for a desktop of two): a one-pane desktop reads as its terminal.
+fn pane_rows(h: &Harness) -> Vec<Vec<String>> {
+    rows_of(h)
+        .into_iter()
+        .map(|row| row.into_iter().map(|d| panes_of(h, &d)).collect())
+        .collect()
+}
+
+/// Desktop `gid`'s panes, column by column, joined by `+`.
+fn panes_of(h: &Harness, gid: &str) -> String {
+    h.wall
+        .groups()
+        .desktop(gid)
+        .map(|d| d.pane_ids().cloned().collect::<Vec<_>>().join("+"))
+        .unwrap_or_else(|| gid.to_owned())
+}
+
+/// The desktop pane `id` is in.
+fn desk_of(h: &Harness, id: &str) -> String {
+    h.wall.groups().group_of(id).expect("in a desktop")
+}
+
+/// Each unit's box on the rows (a desktop's whole strip), by its first pane.
+fn unit_rect_of(h: &Harness, pane: &str) -> Rect {
+    let gid = desk_of(h, pane);
+    h.wall
+        .strips_view()
+        .rows
+        .iter()
+        .flat_map(|r| r.units.iter())
+        .find(|u| u.id == gid)
+        .expect("a unit on the rows")
+        .rect
+}
+
 fn ids_of(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -12088,37 +12124,36 @@ fn strips_place_a_new_unit_right_of_focus_and_move_only_whats_right_of_it() {
     let mut h = strips_on();
     let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
     let [t1, t2, t3, t4] = [&ids[0], &ids[1], &ids[2], &ids[3]].map(String::as_str);
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3, t4])]);
+    // Each a desktop of its own, on one row.
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, t3, t4])]);
     let gap = h.wall.config().arrange_gap;
-    let rects = window_rects(&h);
-    let rect = |id: &str| rects.iter().find(|(t, _)| t == id).expect("rect").1;
     for pair in [t1, t2, t3, t4].windows(2) {
-        let (a, b) = (rect(pair[0]), rect(pair[1]));
+        let (a, b) = (unit_rect_of(&h, pair[0]), unit_rect_of(&h, pair[1]));
         assert!(
             (a.max_y - b.max_y).abs() < 1e-6,
             "tops aligned: {a:?} {b:?}"
         );
         assert!(
-            b.min_x >= a.max_x + gap - 1e-6,
+            (b.min_x - (a.max_x + gap)).abs() < 1e-6,
             "{} then {}, a gap apart: {a:?} {b:?}",
             pair[0],
             pair[1]
         );
     }
 
-    // A new terminal with t2 focused goes right of t2: t1 and t2 stay, t3 and t4
-    // move right by its width and a gap, and nothing moves up or down.
+    // A new terminal with t2 focused is a desktop right of t2's: t1 and t2 stay, t3
+    // and t4 move right by its width and a gap, and nothing moves up or down.
     h.run_ok(&format!("wall.focus {t2}"));
     let before = positions_of(&h, &[t1, t2, t3, t4]);
     let t5 = h.spawn();
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, &t5, t3, t4])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, &t5, t3, t4])]);
     let after = positions_of(&h, &[t1, t2, t3, t4]);
     assert_eq!(
         after[..2],
         before[..2],
         "left of the new one, nothing moves"
     );
-    let w5 = h.wall.window_rect(&t5).expect("t5").width();
+    let w5 = unit_rect_of(&h, &t5).width();
     for i in 2..4 {
         assert!(
             (after[i].x - before[i].x - (w5 + gap)).abs() < 1e-6,
@@ -12141,16 +12176,18 @@ fn strips_place_a_new_unit_right_of_focus_and_move_only_whats_right_of_it() {
     h.settle();
     assert!(
         (h.wall.camera().zoom() - zoom).abs() > 1e-6,
-        "framing t1 zoomed"
+        "entering t1's desktop zoomed"
     );
     h.run_ok("wall.arrange");
     assert_eq!(positions_of(&h, &[t1, t2, &t5, t3, t4]), once);
 
-    // ⌘3 is the third unit on the row.
+    // ⌘3 enters the third desktop on the row.
     h.run_ok("wall.go 3");
     assert_eq!(h.wall.focused_id(), Some(t5.as_str()));
+    h.run_ok("wall.desk.leave");
 
-    // A terminal nobody asked for lands right of the focused one; the camera stays.
+    // On the canvas, a terminal nobody asked for is a desktop right of the focused
+    // one's; the camera stays.
     h.settle();
     let pose = h.wall.camera().pose();
     h.wall
@@ -12159,19 +12196,19 @@ fn strips_place_a_new_unit_right_of_focus_and_move_only_whats_right_of_it() {
     h.settle();
     assert_eq!(h.wall.camera().pose(), pose, "the camera stays put");
     assert_eq!(h.wall.focused_id(), Some(t5.as_str()));
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, &t5, "t9", t3, t4])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, &t5, "t9", t3, t4])]);
 
     // Closing one closes the gap.
     let t3_at = h.wall.terminal(t3).expect("t3").position;
     h.run_ok("wall.close t9");
     h.pump();
     assert!(h.wall.terminal(t3).expect("t3").position.x < t3_at.x);
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, &t5, t3, t4])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, &t5, t3, t4])]);
 }
 
-/// `wall.strip.focus`: left and right along the row, first and last, up and down
-/// inside a column and on to the next row; the camera pans the least it must and
-/// keeps clear of the UI on the left.
+/// `wall.strip.focus`: left and right along the row of desktops, first and last, up
+/// and down to the next row; the camera pans the least it must and keeps clear of the
+/// UI on the left.
 #[test]
 fn strips_focus_walks_the_rows_and_the_camera_follows_the_least() {
     let mut h = strips_on();
@@ -12218,35 +12255,24 @@ fn strips_focus_walks_the_rows_and_the_camera_follows_the_least() {
     h.run_ok("wall.strip.focus last");
     assert_eq!(h.wall.focused_id(), Some(t5));
 
-    // A column: t1 and t2 grouped. Down goes from t1 to t2, then to the row below
-    // (t5's, moved there), and up comes back into the column.
-    h.run_ok(&format!("wall.group {t1} {t2}"));
-    let gid = h.wall.groups().group_of(t1).expect("grouped");
-    assert_eq!(rows_of(&h), [ids_of(&[&gid, t3, t4, t5])]);
+    // Two rows of desktops: t5's moved below. Down goes to the row below, up comes
+    // back to the desktop nearest across.
     h.run_ok(&format!("wall.focus {t5}"));
     h.run_ok("wall.strip.move down");
-    assert_eq!(rows_of(&h), [ids_of(&[&gid, t3, t4]), ids_of(&[t5])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, t3, t4]), ids_of(&[t5])]);
     h.run_ok(&format!("wall.focus {t1}"));
     h.run_ok("wall.strip.focus down");
-    assert_eq!(h.wall.focused_id(), Some(t2), "down the column");
-    h.run_ok("wall.strip.focus down");
-    assert_eq!(h.wall.focused_id(), Some(t5), "past its end, the row below");
+    assert_eq!(h.wall.focused_id(), Some(t5), "the row below");
     h.run_ok("wall.strip.focus up");
-    assert_eq!(
-        h.wall.focused_id(),
-        Some(t2),
-        "back up, where it was in the column"
-    );
-    h.run_ok("wall.strip.focus up");
-    assert_eq!(h.wall.focused_id(), Some(t1));
+    assert_eq!(h.wall.focused_id(), Some(t1), "back up, nearest across");
 
-    // ⌘→ and ⌘↓ are the strip verbs.
+    // ⌘→ and ⌘End are the strip verbs on the canvas.
     let mods = Mods {
         meta: true,
         ..MODS_NONE
     };
     h.key_press("ArrowRight", "ArrowRight", mods);
-    assert_eq!(h.wall.focused_id(), Some(t3));
+    assert_eq!(h.wall.focused_id(), Some(t2));
     h.key_press("End", "End", mods);
     assert_eq!(h.wall.focused_id(), Some(t4));
 
@@ -12259,9 +12285,9 @@ fn strips_focus_walks_the_rows_and_the_camera_follows_the_least() {
     assert!(h.wall.run("wall.strip.focus first").is_err());
 }
 
-/// `wall.strip.move`, consume and expel, float, sort; and undo puts a move back.
+/// `wall.strip.move`, float, sort, of desktops on the canvas; and undo puts a move back.
 #[test]
-fn strips_move_consume_float_and_sort_and_undo_puts_a_move_back() {
+fn strips_move_float_and_sort_desktops_and_undo_puts_a_move_back() {
     let mut h = strips_on();
     h.wall.set_history(Box::<StackUndo>::default());
     let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
@@ -12270,53 +12296,41 @@ fn strips_move_consume_float_and_sort_and_undo_puts_a_move_back() {
 
     h.run_ok(&format!("wall.focus {t1}"));
     h.run_ok("wall.strip.move right");
-    assert_eq!(rows_of(&h), [ids_of(&[t2, t1, t3])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t2, t1, t3])]);
     let moved = positions_of(&h, &[t1, t2, t3]);
     assert!(moved[0].x > moved[1].x, "t1 now right of t2");
     h.run_ok("wall.undo");
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, t3])]);
     assert_eq!(positions_of(&h, &[t1, t2, t3]), at_first);
 
     // Down past the last row makes a row; up brings it back.
     h.run_ok(&format!("wall.focus {t3}"));
     h.run_ok("wall.strip.move down");
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2]), ids_of(&[t3])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2]), ids_of(&[t3])]);
     assert!(h.wall.terminal(t3).expect("t3").position.y < at_first[0].y);
     assert_eq!(h.wall.strips_view().rows[1].id, "row:1");
     // Up again, it lands in the slot over where it stands: row:1 starts at the
     // rows' left edge, so first.
     h.run_ok("wall.strip.move up");
-    assert_eq!(rows_of(&h), [ids_of(&[t3, t1, t2])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t3, t1, t2])]);
     h.run_ok("wall.strip.move right");
     h.run_ok("wall.strip.move right");
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
-
-    // Consume: t2 joins t1's column; expel: out again, beside it.
-    h.run_ok(&format!("wall.focus {t2}"));
-    h.run_ok("wall.strip.consume left");
-    let gid = h.wall.groups().group_of(t2).expect("t2 joined a column");
-    assert_eq!(h.wall.groups().group_of(t1).as_deref(), Some(gid.as_str()));
-    assert_eq!(rows_of(&h), [ids_of(&[&gid, t3])]);
-    h.run_ok("wall.strip.consume right");
-    assert_eq!(h.wall.groups().group_of(t2), None, "t2 left the column");
-    // A column of one is no column: t1 stands alone in the column's slot, and t2
-    // is right of it.
-    assert_eq!(h.wall.groups().group_of(t1), None, "the column dissolved");
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, t3])]);
 
     // Float: off the rows, and it stays where it is; back on, it has a slot again.
     h.run_ok(&format!("wall.focus {t3}"));
     h.run_ok("wall.strip.float");
+    let d3 = desk_of(&h, t3);
     let view = h.wall.strips_view();
-    assert!(view.floating.iter().any(|u| u.id == t3));
-    assert!(view.rows.iter().all(|r| r.units.iter().all(|u| u.id != t3)));
+    assert!(view.floating.iter().any(|u| u.id == d3));
+    assert!(view.rows.iter().all(|r| r.units.iter().all(|u| u.id != d3)));
     h.run_ok("wall.strip.float off");
-    assert!(rows_of(&h)[0].iter().any(|u| u == t3));
+    assert!(pane_rows(&h)[0].iter().any(|u| u == t3));
 
     // Sort: names in order, once.
     h.run_ok(&format!("wall.rename {t1} zz"));
     h.run_ok("wall.strip.sort");
-    assert_eq!(rows_of(&h), [ids_of(&[t2, t3, t1])], "zz sorts last");
+    assert_eq!(pane_rows(&h), [ids_of(&[t2, t3, t1])], "zz sorts last");
 }
 
 /// Drag a title bar along the row: an insert hint shows where it would go, the drop
@@ -12368,7 +12382,7 @@ fn strips_drag_a_unit_to_a_new_slot_with_a_hint_or_off_the_rows_to_float() {
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
     assert!(h.frame().drop_preview.is_none());
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, t2, t3])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t4, t2, t3])]);
     let r4 = h.wall.window_rect(t4).expect("t4");
     assert!(
         (r4.max_y - r1.max_y).abs() < 1e-6,
@@ -12380,8 +12394,11 @@ fn strips_drag_a_unit_to_a_new_slot_with_a_hint_or_off_the_rows_to_float() {
     let to = Point::new(from.x, r1.min_y - 4.0 * r1.height());
     h.drag_world(from, to, MODS_NONE);
     let view = h.wall.strips_view();
-    assert!(view.floating.iter().any(|u| u.id == t3), "t3 floats");
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, t2])]);
+    assert!(
+        view.floating.iter().any(|u| u.id == desk_of(&h, t3)),
+        "t3's desktop floats"
+    );
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t4, t2])]);
     let r3 = h.wall.window_rect(t3).expect("t3");
     assert!(
         r3.max_y < r1.min_y,
@@ -12405,7 +12422,7 @@ fn strips_wait_out_fullscreen_and_persist_in_the_store() {
     let mut h = Harness::with_storage(storage.clone(), "test", opts());
     let ids: Vec<String> = (0..3).map(|_| h.spawn()).collect();
     let [t1, t2, t3] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
-    assert_eq!(rows_of(&h), [ids_of(&[t1, t2, t3])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t1, t2, t3])]);
     h.run_ok(&format!("wall.focus {t3}"));
     h.run_ok(&format!("wall.fullscreen on {t3}"));
     let before = positions_of(&h, &[t1, t2]);
@@ -12421,12 +12438,14 @@ fn strips_wait_out_fullscreen_and_persist_in_the_store() {
         "out of fullscreen, the move shows"
     );
 
+    // The store keeps the rows of desktops.
+    let [d1, d2, d3] = [t1, t2, t3].map(|t| desk_of(&h, t));
     let again = Harness::with_storage(storage, "test", opts());
     let view = again.wall.strips_view();
     assert!(view.rows.is_empty(), "no terminals yet: no units");
     let rows = again.wall.store().strips().rows.clone();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].slots, ids_of(&[t1, t3, t2]));
+    assert_eq!(rows[0].slots, [d1, d3, d2]);
 }
 
 /// The kit's rail and side panel cover the canvas's left edge: fitting (and every
@@ -12485,7 +12504,10 @@ fn wall_go_by_unit_id_focuses_and_frames_group_or_terminal() {
         view.rows.len() == 1 && view.floating.is_empty(),
         "expected 1 real row and no floating fallback, got {view:?}"
     );
-    assert_eq!(rows_of(&h), vec![vec![gid.clone(), t3.clone(), "2".into()]]);
+    assert_eq!(
+        pane_rows(&h),
+        vec![vec![gid.clone(), t3.clone(), "2".into()]]
+    );
 
     // Go to the lone terminal by id.
     let reply = h.wall.run(format!("wall.go {t3}"));
@@ -12527,7 +12549,10 @@ fn wall_go_by_unit_id_focuses_and_frames_group_or_terminal() {
     h.wall.terminal_appeared(TerminalAppeared::new("3", 80, 24));
     h.run_ok(&format!("wall.group.add {gid} 3"));
     h.pump();
-    assert_eq!(rows_of(&h), vec![vec![gid.clone(), t3.clone(), "2".into()]]);
+    assert_eq!(
+        pane_rows(&h),
+        vec![vec![gid.clone(), t3.clone(), "2".into()]]
+    );
     let reply = h.wall.run("wall.go 3");
     assert!(!reply.is_err(), "{}", reply.text);
     assert_eq!(
@@ -13250,7 +13275,7 @@ fn strips_survive_a_restart_with_terminals_coming_back_one_at_a_time() {
     h.run_ok("wall.strip.move down");
     h.run_ok(&format!("wall.strip.float on {t5}"));
     let want = vec![ids_of(&[t1, t3, t2]), ids_of(&[t4])];
-    assert_eq!(rows_of(&h), want);
+    assert_eq!(pane_rows(&h), want);
     let at_before = positions_of(&h, &[t1, t2, t3, t4]);
     let size = |id: &str| {
         let t = h.wall.terminal(id).expect("terminal");
@@ -13272,7 +13297,7 @@ fn strips_survive_a_restart_with_terminals_coming_back_one_at_a_time() {
         again.pump();
     }
     again.settle();
-    assert_eq!(rows_of(&again), want, "each back in its slot");
+    assert_eq!(pane_rows(&again), want, "each back in its slot");
     for (a, b) in positions_of(&again, &[t1, t2, t3, t4])
         .iter()
         .zip(&at_before)
@@ -13282,18 +13307,20 @@ fn strips_survive_a_restart_with_terminals_coming_back_one_at_a_time() {
             "where it was: {a:?} vs {b:?}"
         );
     }
-    assert!(again.wall.strips_view().floating.iter().any(|u| u.id == t5));
+    let d5 = desk_of(&again, t5);
+    assert!(again.wall.strips_view().floating.iter().any(|u| u.id == d5));
 
-    // Closed for good: its slot goes, and the row closes up.
+    // Closed for good: its desktop's slot goes, and the row closes up.
+    let d3 = desk_of(&again, t3);
     again.run_ok(&format!("wall.close {t3}"));
     again.wall.terminal_ended(t3);
     again.pump();
-    assert!(!again.wall.store().strips().holds(t3));
-    assert_eq!(rows_of(&again)[0], ids_of(&[t1, t2]));
+    assert!(!again.wall.store().strips().holds(&d3));
+    assert_eq!(pane_rows(&again)[0], ids_of(&[t1, t2]));
 }
 
-/// When the rows reflow (a unit left of the focused one grows, or the focused
-/// unit moves along its row), the camera goes with the focused unit: it stays
+/// When the rows reflow (a desktop left of the focused one grows, or the focused
+/// one moves along its row), the camera goes with the focused desktop: it stays
 /// where it was on screen.
 #[test]
 fn strips_keep_the_focused_unit_still_on_screen_when_the_rows_reflow() {
@@ -13309,14 +13336,16 @@ fn strips_keep_the_focused_unit_still_on_screen_when_the_rows_reflow() {
     let close = |a: Point, b: Point| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
     let before = on_screen(&h, t3);
     let world_before = h.wall.terminal(t3).expect("t3").position;
-    h.run_ok(&format!("terminal.resize {t1} 140 40"));
-    h.wall.terminal_resized(t1, 140, 40);
+    // t1's desktop grows (a view of its own, wider than the viewport's).
+    let d1 = desk_of(&h, t1);
+    let w = unit_rect_of(&h, t1).width();
+    h.run_ok(&format!("wall.desk.size {} 40 {d1}", w * 1.5));
     h.pump();
     h.settle();
     assert_ne!(
         h.wall.terminal(t3).expect("t3").position,
         world_before,
-        "t1 grew: t3 moved right on its row"
+        "t1's desktop grew: t3 moved right on its row"
     );
     let after = on_screen(&h, t3);
     assert!(
@@ -13382,7 +13411,7 @@ fn strips_hold_the_layout_while_a_unit_is_dragged_and_lay_out_on_drop_or_cancel(
     );
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
-    let row = &rows_of(&h)[0];
+    let row = &pane_rows(&h)[0];
     assert_eq!(row[..3], ids_of(&[t1, t4, t2]), "{row:?}");
     assert!(row.iter().any(|u| u == "t9"), "t9 has its slot: {row:?}");
     let r4 = h.wall.window_rect(t4).expect("t4");
@@ -13430,7 +13459,7 @@ fn strips_split_right_opens_beside_its_source_on_the_sources_row() {
     let t1 = h.spawn();
     let t2 = h.spawn();
     assert_eq!(
-        rows_of(&h),
+        pane_rows(&h),
         [ids_of(&["gx-lead"]), ids_of(&[&t1, &t2])],
         "the agent on this host's row, shells on theirs"
     );
@@ -13438,13 +13467,13 @@ fn strips_split_right_opens_beside_its_source_on_the_sources_row() {
     let born = format!("t{}", h.next_id);
     h.run_ok("wall.split right");
     h.settle();
-    assert_eq!(rows_of(&h)[0], ids_of(&["gx-lead", &born]));
+    assert_eq!(pane_rows(&h)[0], ids_of(&["gx-lead", &born]));
     // Named: right of t1, though t2 has the focus.
     h.run_ok(&format!("wall.focus {t2}"));
     let born2 = format!("t{}", h.next_id);
     h.run_ok(&format!("wall.split right {t1}"));
     h.settle();
-    assert_eq!(rows_of(&h)[1], ids_of(&[&t1, &born2, &t2]));
+    assert_eq!(pane_rows(&h)[1], ids_of(&[&t1, &born2, &t2]));
 }
 
 /// The rows are laid out again when their spacing changes, and when they are
@@ -13454,14 +13483,14 @@ fn strips_lay_out_again_when_the_gap_changes_or_they_come_back_on() {
     let mut h = strips_on();
     let ids: Vec<String> = (0..2).map(|_| h.spawn()).collect();
     let [t1, t2] = [&ids[0], &ids[1]].map(String::as_str);
-    let gap_now = |h: &Harness| {
-        h.wall.window_rect(t2).expect("t2").min_x - h.wall.window_rect(t1).expect("t1").max_x
-    };
+    let gap_now = |h: &Harness| unit_rect_of(h, t2).min_x - unit_rect_of(h, t1).max_x;
     h.run_ok("wall.config arrangeGap 36");
     assert!((gap_now(&h) - 36.0).abs() < 1e-6, "gap {}", gap_now(&h));
     let slot = h.wall.terminal(t2).expect("t2").position;
     h.run_ok("wall.config strips false");
-    h.run_ok(&format!("terminal.move {t2} 120 -90"));
+    // Free on the canvas, t2's desktop moves where it is put.
+    let d2 = desk_of(&h, t2);
+    h.run_ok(&format!("wall.group.move {d2} 120 -90"));
     assert_ne!(h.wall.terminal(t2).expect("t2").position, slot);
     h.run_ok("wall.config strips true");
     assert_eq!(
@@ -13481,9 +13510,17 @@ fn strips_a_spawn_at_a_point_floats_there_and_a_column_floats_by_id() {
     let born = format!("t{}", h.next_id);
     h.run_ok("wall.spawn 400 -600");
     h.settle();
-    assert!(h.wall.strips_view().floating.iter().any(|u| u.id == born));
+    let born_desk = desk_of(&h, &born);
+    assert!(
+        h.wall
+            .strips_view()
+            .floating
+            .iter()
+            .any(|u| u.id == born_desk),
+        "its desktop floats"
+    );
     assert_eq!(
-        rows_of(&h),
+        pane_rows(&h),
         [ids_of(&[t1, t2, t3])],
         "the rows are as they were"
     );
@@ -13496,7 +13533,7 @@ fn strips_a_spawn_at_a_point_floats_there_and_a_column_floats_by_id() {
     let gid = h.wall.groups().group_of(t1).expect("column");
     h.run_ok(&format!("wall.strip.float on {gid}"));
     assert!(h.wall.strips_view().floating.iter().any(|u| u.id == gid));
-    assert_eq!(rows_of(&h), [ids_of(&[t3])]);
+    assert_eq!(pane_rows(&h), [ids_of(&[t3])]);
 }
 
 // ── Columns fix round (lane B, 2026-12-11) ───────────────────────────────────
@@ -14028,7 +14065,7 @@ fn strips_lay_out_on_a_live_config_edit_of_the_gap() {
     };
     let changed = h.wall.apply_live_config_delta(&delta);
     assert_eq!(changed, ["arrangeGap"]);
-    let gap = h.wall.window_rect(t2).expect("t2").min_x - h.wall.window_rect(t1).expect("t1").max_x;
+    let gap = unit_rect_of(&h, t2).min_x - unit_rect_of(&h, t1).max_x;
     assert!((gap - 36.0).abs() < 1e-6, "gap {gap}");
 }
 
@@ -14110,12 +14147,13 @@ fn strips_a_new_terminal_placed_by_the_rows_is_framed_without_a_jump() {
     let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
     let t1 = ids[0].as_str();
     h.run_ok(&format!("wall.focus {t1}"));
-    h.run_ok("wall.go 1");
+    // Framed on the canvas (not entered: inside a desktop a spawn is a column).
+    h.run_ok(&format!("wall.reveal {t1}"));
     h.settle();
     let before = h.wall.camera().pose();
     let born = format!("t{}", h.next_id);
     h.run_ok("wall.spawn");
-    assert_eq!(rows_of(&h)[0][..2], ids_of(&[t1, &born]), "right of t1");
+    assert_eq!(pane_rows(&h)[0][..2], ids_of(&[t1, &born]), "right of t1");
     let now = h.wall.camera().pose();
     assert!(
         (now.x - before.x).abs() < 1e-6 && (now.y - before.y).abs() < 1e-6,
@@ -15526,12 +15564,11 @@ fn strips_rows_stand_the_row_gap_apart() {
     let [t1, t2] = [&ids[0], &ids[1]].map(String::as_str);
     h.run_ok(&format!("wall.focus {t2}"));
     h.run_ok("wall.strip.move down");
-    assert_eq!(rows_of(&h), [ids_of(&[t1]), ids_of(&[t2])]);
-    let between = |h: &Harness| {
-        h.wall.window_rect(t1).expect("t1").min_y - h.wall.window_rect(t2).expect("t2").max_y
-    };
-    // Measured at the reading zoom, where a title bar may be a little taller than
-    // at the camera's: the gap is the knob's to within that, and moves with it.
+    assert_eq!(pane_rows(&h), [ids_of(&[t1]), ids_of(&[t2])]);
+    // Between the desktops' boxes, measured at the camera's zoom, where a header may be a
+    // little shorter than at the reading zoom the rows are laid out at: the gap is the
+    // knob's to within that, and moves with it.
+    let between = |h: &Harness| unit_rect_of(h, t1).min_y - unit_rect_of(h, t2).max_y;
     let gap = h.wall.config().arrange_row_gap;
     let at_default = between(&h);
     assert!((at_default - gap).abs() < 0.5, "{at_default} vs {gap}");

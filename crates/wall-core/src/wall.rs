@@ -1142,6 +1142,9 @@ struct WallCore {
     entered: Option<String>,
     /// Where the camera was on the canvas when a desktop was entered, for leaving.
     entered_from: Option<CameraPose>,
+    /// A terminal framed before the layout placed it ([`WallCore::frame_terminal`]),
+    /// framed again once it has.
+    frame_after_layout: Option<String>,
     /// A pointer gesture is under way (as the pointer said after its last event):
     /// the rows wait for it to end before they are laid out again.
     pointer_busy: bool,
@@ -2104,6 +2107,7 @@ impl WallCore {
             strip_dropped: None,
             entered: None,
             entered_from: None,
+            frame_after_layout: None,
             ui_covers: UiCovers::default(),
             window_hidden: false,
             durable_sizes: HashMap::new(),
@@ -2942,6 +2946,16 @@ impl WallCore {
     }
 
     fn frame_terminal(&mut self, id: &str) -> bool {
+        let framed = self.frame_terminal_now(id);
+        // Desktops place it at the next layout (a new pane, a desktop the rows move):
+        // framed again then, where it lands.
+        if framed && self.desktops_on() {
+            self.frame_after_layout = Some(id.to_owned());
+        }
+        framed
+    }
+
+    fn frame_terminal_now(&mut self, id: &str) -> bool {
         let Some(target) = self.frame_target(id) else {
             return false;
         };
@@ -4518,6 +4532,21 @@ impl WallCore {
         }
     }
 
+    /// A terminal framed before the layout placed it: framed again where it landed (the
+    /// ease turns towards it, no jump); in the entered desktop, its view follows instead.
+    fn frame_where_it_landed(&mut self) {
+        let Some(id) = self.frame_after_layout.take() else {
+            return;
+        };
+        if self.model.terminal(&id).is_none() || self.fullscreen.active() {
+            return;
+        }
+        if self.desk_on_focus(&id) {
+            return;
+        }
+        self.frame_terminal_now(&id);
+    }
+
     /// Whether the wall keeps every terminal in a desktop.
     fn desktops_on(&self) -> bool {
         self.model.config().strips
@@ -4574,9 +4603,24 @@ impl WallCore {
                         })
                     })
                     .is_ok(),
-                None => self
-                    .with_groups(|g, host| g.create_desktop(host, &pane))
-                    .is_ok(),
+                None => match self.with_groups(|g, host| g.create_desktop(host, &pane)) {
+                    Ok(gid) => {
+                        // Its desktop takes over what the rows held for it: a slot (one a
+                        // split or a lead asked for), or floating (a spawn at a point).
+                        let mut state = self.model.store().strips().clone();
+                        if state.floating.remove(&pane) {
+                            state.floating.insert(gid);
+                            self.model.store_mut().set_strips(state);
+                        } else if let Some((r, i)) = state.find(&pane) {
+                            let row = state.rows[r].id.clone();
+                            state.insert(&gid, &row, i);
+                            state.remove(&pane);
+                            self.model.store_mut().set_strips(state);
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                },
             };
             if placed {
                 self.strips_due = true;
@@ -10898,6 +10942,7 @@ impl WallCore {
     fn record_layout(&mut self, what: &str, source: Source<'_>) {
         self.adopt_loose_terminals();
         self.keep_arranged();
+        self.frame_where_it_landed();
         if self.history.is_none() {
             return;
         }
