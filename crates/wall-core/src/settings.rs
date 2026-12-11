@@ -694,6 +694,67 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
+        "deskGap",
+        KnobDef {
+            section: "canvas",
+            label: "Desktop gap",
+            summary: "The room a desktop leaves between its columns and between their panes.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: Some(100.0),
+                step: Some(0.5),
+                whole: false,
+                unit: None,
+            },
+            description: "World units at reading zoom, between two columns side by side and between two panes of a column.",
+        },
+    ),
+    (
+        "deskPad",
+        KnobDef {
+            section: "canvas",
+            label: "Desktop padding",
+            summary: "The room a desktop leaves around its columns.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: Some(100.0),
+                step: Some(0.5),
+                whole: false,
+                unit: None,
+            },
+            description: "World units at reading zoom, between a desktop's edge and its columns.",
+        },
+    ),
+    (
+        "deskNewWidth",
+        KnobDef {
+            section: "canvas",
+            label: "New column width",
+            summary: "The share of a desktop's view a newly opened column takes.",
+            kind: KnobKind::Number {
+                min: None,
+                above: Some(0.0),
+                max: Some(1.0),
+                step: Some(0.05),
+                whole: false,
+                unit: None,
+            },
+            description: "A fraction in (0, 1]: 0.5 opens a column at half the view, two of them filling it.",
+        },
+    ),
+    (
+        "deskHeights",
+        KnobDef {
+            section: "canvas",
+            label: "Pane height presets",
+            summary: "Shares of a desktop's view height cycled when resizing a pane (⌘⌥R / ⌘⌥⇧R).",
+            kind: KnobKind::Text { parser: TextParser::ColumnWidths },
+            description: "Comma-separated fractions in (0, 1], such as 0.333,0.5,0.667. The other panes of the column share what is left.",
+        },
+    ),
+    (
         "minimap",
         KnobDef {
             section: "canvas",
@@ -2146,6 +2207,10 @@ mod tests {
                     "arrangeGap",
                     "arrangeRowGap",
                     "columnWidths",
+                    "deskGap",
+                    "deskPad",
+                    "deskNewWidth",
+                    "deskHeights",
                     "minimap",
                 ],
             ),
@@ -2215,7 +2280,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 69);
+        assert_eq!(all.len(), 73);
     }
 
     #[test]
@@ -2243,14 +2308,14 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 66);
+        assert_eq!(v.matched, 70);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
             vec![
                 ("terminals", 8),
                 ("text", 9),
-                ("canvas", 15),
+                ("canvas", 19),
                 ("groups", 6),
                 ("fullscreen", 3),
                 ("selection", 6),

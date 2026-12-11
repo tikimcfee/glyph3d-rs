@@ -152,6 +152,7 @@ fn a_partial_undo_never_puts_a_terminal_in_two_groups() {
     // The reviewer's case: the agent moves b from g1 to g2, a person drags f
     // into g2, the agent moves again. Undo restores a whole layout only.
     let group = |members: &[&str]| WallGroup {
+        desk: Default::default(),
         name: "g".into(),
         layout: GroupLayout::Stack,
         columns: 0,

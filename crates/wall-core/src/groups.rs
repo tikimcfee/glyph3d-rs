@@ -343,7 +343,10 @@ impl Groups {
     }
 
     /// Hydrate `Groups` from persisted `WallStore` group entries.
-    pub fn from_map(groups: HashMap<String, Group>) -> Groups {
+    pub fn from_map(mut groups: HashMap<String, Group>) -> Groups {
+        for group in groups.values_mut() {
+            group.sync_desk();
+        }
         Groups {
             groups,
             group_z: HashMap::new(),
@@ -567,6 +570,7 @@ impl Groups {
         let name = options.name.unwrap_or_default().trim().to_string();
         let gap = options.gap.unwrap_or(cfg.group_gap);
         let mut group = Group {
+            desk: Default::default(),
             team: None,
             name,
             layout,
@@ -1334,6 +1338,8 @@ impl Groups {
                 all_taken.extend(taken);
             }
         }
+        let mut group = group;
+        group.sync_desk();
         self.groups.insert(gid.to_string(), group);
         all_taken
     }
@@ -1362,6 +1368,7 @@ impl Groups {
         // geometry), so the next `relayout` sees the previous row count and
         // resizes `split.h` cleanly when rows drop.
         group.members.retain(|id| !drop_ids.contains(id));
+        group.sync_desk();
         self.prune_empty(gid);
     }
 

@@ -376,6 +376,10 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "arrangeGap",
     "arrangeRowGap",
     "columnWidths",
+    "deskGap",
+    "deskPad",
+    "deskNewWidth",
+    "deskHeights",
     "minimap",
     "menuHint",
     "uiShell",
@@ -502,6 +506,15 @@ pub struct WallConfig {
     /// Comma-separated width presets as fractions of the view at reading zoom
     /// (`wall.column.width next|prev`, `⌘R` / `⌘⇧R`).
     pub column_widths: String,
+    /// World gap a desktop keeps between its columns and between the panes of a column
+    /// ([`crate::desktop::Spacing::gap`]).
+    pub desk_gap: f64,
+    /// World room a desktop keeps around its columns ([`crate::desktop::Spacing::pad`]).
+    pub desk_pad: f64,
+    /// The width a column opened in a desktop gets, as a share of its view.
+    pub desk_new_width: f64,
+    /// Comma-separated pane height presets as shares of a desktop's view height (`⌘⌥R`).
+    pub desk_heights: String,
     /// Show the kit's minimap in the bottom-right corner of the canvas.
     pub minimap: bool,
     /// Whether the drafting-paper grid is drawn on the canvas.
@@ -598,6 +611,10 @@ impl Default for WallConfig {
             arrange_gap: 6.0,
             arrange_row_gap: 18.0,
             column_widths: COLUMN_WIDTHS_DEFAULT.to_string(),
+            desk_gap: 1.5,
+            desk_pad: 1.5,
+            desk_new_width: 0.5,
+            desk_heights: COLUMN_WIDTHS_DEFAULT.to_string(),
             minimap: true,
             grid_show: true,
             grid_minor: 4.0,
@@ -655,6 +672,22 @@ impl WallConfig {
             .or_else(|_| parse_column_widths(COLUMN_WIDTHS_DEFAULT))
             .expect("the default columnWidths parses")
             .0
+    }
+
+    /// Parsed `deskHeights` presets in ascending order, falling back to the default.
+    pub fn desk_height_presets(&self) -> Vec<f64> {
+        parse_column_widths(&self.desk_heights)
+            .or_else(|_| parse_column_widths(COLUMN_WIDTHS_DEFAULT))
+            .expect("the default presets parse")
+            .0
+    }
+
+    /// A desktop's spacing ([`crate::desktop::Spacing`]): `deskGap` and `deskPad`.
+    pub fn desk_spacing(&self) -> crate::desktop::Spacing {
+        crate::desktop::Spacing {
+            gap: self.desk_gap,
+            pad: self.desk_pad,
+        }
     }
 
     /// Read a knob's current value by its camelCase JS key name.
@@ -716,6 +749,10 @@ impl WallConfig {
             "arrangeGap" => KnobValue::Number(self.arrange_gap),
             "arrangeRowGap" => KnobValue::Number(self.arrange_row_gap),
             "columnWidths" => KnobValue::Text(self.column_widths.clone()),
+            "deskGap" => KnobValue::Number(self.desk_gap),
+            "deskPad" => KnobValue::Number(self.desk_pad),
+            "deskNewWidth" => KnobValue::Number(self.desk_new_width),
+            "deskHeights" => KnobValue::Text(self.desk_heights.clone()),
             "minimap" => KnobValue::Bool(self.minimap),
             "menuHint" => KnobValue::Bool(self.menu_hint),
             "uiShell" => KnobValue::Bool(self.ui_shell),
@@ -854,6 +891,10 @@ impl WallConfig {
             "arrangeGap" => self.arrange_gap = num(checked),
             "arrangeRowGap" => self.arrange_row_gap = num(checked),
             "columnWidths" => self.column_widths = text(checked).to_string(),
+            "deskGap" => self.desk_gap = num(checked),
+            "deskPad" => self.desk_pad = num(checked),
+            "deskNewWidth" => self.desk_new_width = num(checked),
+            "deskHeights" => self.desk_heights = text(checked).to_string(),
             "minimap" => self.minimap = flag(checked),
             "menuHint" => self.menu_hint = flag(checked),
             "uiShell" => self.ui_shell = flag(checked),
@@ -919,8 +960,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 69);
-        assert_eq!(KNOBS.len(), 69);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 73);
+        assert_eq!(KNOBS.len(), 73);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }
