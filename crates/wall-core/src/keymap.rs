@@ -1459,10 +1459,6 @@ pub fn resolve_chord_action(
     }
 }
 
-fn is_global_nav_code(code: &str) -> bool {
-    matches!(code, "BracketLeft" | "BracketRight")
-}
-
 fn is_context_menu_key(event: &KeyEvent) -> bool {
     if is_chord(event) {
         return false;
@@ -1519,17 +1515,8 @@ pub fn decide_key(event: &KeyEvent, ctx: &KeyContext<'_>) -> KeyDecision {
                 release_close_hold: false,
             };
         }
-        if is_chord(event) && is_global_nav_code(&event.code) {
-            if let Some(chord) = chord_for(event, mode) {
-                if let Some(action) = chord.action {
-                    return KeyDecision::Chord {
-                        command: resolve_chord_action(action, ctx, event.repeat),
-                        blur_field,
-                        release_close_hold: false,
-                    };
-                }
-            }
-        }
+        // Every ⌘ chord, ⌘[ ⌘] included (they move terminals between columns
+        // now), is the field's while one has the keys.
         return KeyDecision::Pass {
             release_close_hold: false,
         };
@@ -1983,16 +1970,21 @@ mod tests {
             field_focus: FieldFocus::PanelControl,
             ..ctx.clone()
         };
+        // In a field, ⌘] is the field's: it no longer moves terminals between columns.
+        let ran_before = ran.len();
         let kd_in_panel = apply(&bracket_right, &panel_ctx, &mut ran);
         assert_eq!(
             kd_in_panel,
-            KeyDecision::Chord {
-                command: Some(verb(["wall.strip.consume", "right"])),
-                blur_field: true,
+            KeyDecision::Pass {
                 release_close_hold: false,
             }
         );
-        assert_eq!(ran.last(), Some(&verb(["wall.strip.consume", "right"])));
+        let input_ctx = KeyContext {
+            field_focus: FieldFocus::Input,
+            ..ctx.clone()
+        };
+        assert!(!apply(&chord_key("BracketLeft", false), &input_ctx, &mut ran).claimed());
+        assert_eq!(ran.len(), ran_before, "nothing ran from a field");
 
         let ctrl_in_panel = apply(&ctrl_key("BracketLeft", true), &panel_ctx, &mut ran);
         assert_eq!(

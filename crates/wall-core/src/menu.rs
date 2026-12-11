@@ -1052,6 +1052,14 @@ fn group_items(gid: &str, state: &MenuState, platform: Platform) -> Vec<MenuItem
             Some(chord_label(platform, &["↵"], true)),
         ));
     }
+    if state.config.strips {
+        items.push(action(
+            "strip-float",
+            "float, or back on its row",
+            verb(["wall.strip.float", "toggle", gid]),
+            None,
+        ));
+    }
 
     items.push(MenuItem::Rename {
         id: "rename".to_owned(),
@@ -1406,6 +1414,16 @@ mod tests {
             verb_of(&on_term, "strip-float"),
             ["wall.strip.float", "toggle", "t1"]
         );
+        let gid = snap.groups[0].id.clone();
+        let group = MenuTarget::Group { id: gid.clone() };
+        let on_group = menu_items(&group, &snap, &cfg, Platform::Mac);
+        assert_eq!(
+            verb_of(&on_group, "strip-float"),
+            ["wall.strip.float", "toggle", gid.as_str()]
+        );
+        snap.config.strips = false;
+        let off_group = menu_items(&group, &snap, &cfg, Platform::Mac);
+        assert!(!non_sep_ids(&off_group).contains(&"strip-float"));
     }
 
     fn snap_fixture() -> MenuState {

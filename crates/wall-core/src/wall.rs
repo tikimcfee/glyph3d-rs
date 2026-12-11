@@ -834,6 +834,20 @@ struct PendingSpawn {
     /// false for a remote agent's terminal the fleet attaches on its own
     /// ([`Wall::auto_attach_terminal`]), which joins the wall where it lands.
     take_focus: bool,
+    /// How it meets the rows when it lands ([`WallCore::place_on_rows`]).
+    rows: SpawnRows,
+}
+
+/// How a terminal a person asked for meets the rows (`crate::strips`) when it lands.
+#[derive(Clone, Debug, PartialEq)]
+enum SpawnRows {
+    /// The rows' own rule: right of the focused unit, of its spawner's, or at its
+    /// row's end.
+    Auto,
+    /// Asked for at a point: it floats there, off the rows.
+    Float,
+    /// Right of this terminal's unit, on that unit's row.
+    RightOf(String),
 }
 
 /// An agent a person started from the wall, waiting for its terminal ([`WallCore::agent_new`]).
@@ -1068,6 +1082,9 @@ struct WallCore {
     /// Each unit's terminals as of the last reconcile: a unit that goes hands its slot
     /// to what holds them next ([`crate::strips::Hints::members_before`]).
     strip_members: HashMap<String, Vec<String>>,
+    /// A pointer gesture is under way (as the pointer said after its last event):
+    /// the rows wait for it to end before they are laid out again.
+    pointer_busy: bool,
     /// How far from the left edge the window's UI (the kit's rail and side panel) covers
     /// the canvas, in px, as the UI last drew it ([`Wall::set_ui_covers_left`]): framing
     /// keeps clear of it as it does of docked panels.
@@ -1955,6 +1972,7 @@ impl WallCore {
             strips_laid: None,
             strips_due: false,
             strip_members: HashMap::new(),
+            pointer_busy: false,
             ui_covers_left: 0.0,
             durable_sizes: HashMap::new(),
             carried_fullscreen_user_resize: HashSet::new(),
@@ -2855,10 +2873,12 @@ impl WallCore {
     }
 
     /// Whether `id` names a unit on the wall, shown or not: a column, or a
-    /// terminal in none.
+    /// terminal in none, mounted or still kept by the store (one that has not come
+    /// back yet after a restart or a reconnect keeps its slot until it is forgotten).
     fn unit_exists(&self, id: &str) -> bool {
         self.groups.group(id).is_some()
-            || (self.model.terminal(id).is_some() && self.groups.group_of(id).is_none())
+            || ((self.model.terminal(id).is_some() || self.model.store().knows_terminal(id))
+                && self.groups.group_of(id).is_none())
     }
 
     /// Every shown unit with its outer box (frame and header, or window, title bar
@@ -3120,7 +3140,9 @@ impl WallCore {
         }
         if let Some((dx, dy)) = focused_shift {
             let z = self.model.camera().zoom();
-            self.model.camera_mut().pan_by(-dx * z, dy * z);
+            // The camera goes where the unit went: `pan_by` takes screen px (x right,
+            // y down), the world is y up.
+            self.model.camera_mut().pan_by(dx * z, -dy * z);
         }
         if moved > 0 {
             self.model.notify_changed();
@@ -3151,6 +3173,11 @@ impl WallCore {
         }
         let units = self.unit_list(self.arrange_zoom());
         self.reconcile_strips(&units);
+        // A unit being dragged stays under the pointer: the rows are laid out when
+        // the gesture ends (dropped or cancelled).
+        if self.pointer_busy {
+            return;
+        }
         let due = std::mem::take(&mut self.strips_due);
         if !due && self.strips_laid.as_ref() == Some(&self.strips_key(&units)) {
             return;
@@ -3225,7 +3252,7 @@ impl WallCore {
         self.focus_and_frame_unit(&id, is_group)
     }
 
-    /// Go to unit `id` (a group id or a shown terminal id): focus and frame it.
+    /// Go to unit `id` (a group id or a lone shown terminal id): focus and frame it.
     fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
         if self.groups.group(id).is_some() {
             if self.unit_members(id).is_empty() {
@@ -3233,7 +3260,7 @@ impl WallCore {
             }
             return self.focus_and_frame_unit(id, true);
         }
-        if self.model.is_shown(id) {
+        if self.model.is_shown(id) && self.groups.group_of(id).is_none() {
             return self.focus_and_frame_unit(id, false);
         }
         Err(format!("no unit '{id}'"))
@@ -3751,6 +3778,33 @@ impl WallCore {
         Ok((unit, r, i))
     }
 
+    /// Give terminal `id`, just landed, its place on the rows as it was asked for
+    /// ([`SpawnRows`]): floating, or right of another terminal's unit on that unit's
+    /// row. Left to the rows' own rule otherwise, or when `id` joined a column, or
+    /// the other unit is on no row.
+    fn place_on_rows(&mut self, id: &str, how: &SpawnRows) {
+        if self.groups.group_of(id).is_some() {
+            return;
+        }
+        let mut state = self.model.store().strips().clone();
+        match how {
+            SpawnRows::Auto => return,
+            SpawnRows::Float => {
+                state.remove(id);
+                state.floating.insert(id.to_owned());
+            }
+            SpawnRows::RightOf(of) => {
+                let unit = self.unit_of(of);
+                let Some((r, i)) = state.find(&unit) else {
+                    return;
+                };
+                let row = state.rows[r].id.clone();
+                state.insert(id, &row, i + 1);
+            }
+        }
+        self.set_strips(state);
+    }
+
     /// Write `state` as the rows and lay them out at the next layout.
     fn set_strips(&mut self, state: crate::strips::StripsState) {
         self.model.store_mut().set_strips(state);
@@ -3941,7 +3995,12 @@ impl WallCore {
             .map(str::to_owned)
             .or_else(|| self.model.focused_id().map(str::to_owned))
             .ok_or_else(|| "no terminal is focused".to_owned())?;
-        let unit = self.unit_of(&focused);
+        // A column's id names the column; a terminal's, the unit it is in.
+        let unit = if self.groups.group(&focused).is_some() {
+            focused.clone()
+        } else {
+            self.unit_of(&focused)
+        };
         let mut state = self.model.store().strips().clone();
         let floats = state.floating.contains(&unit) || state.find(&unit).is_none();
         let on = match mode {
@@ -4273,6 +4332,7 @@ impl WallCore {
                 attach_target: attach_agent_target,
                 open_agent_view,
                 take_focus: true,
+                rows: SpawnRows::Auto,
             },
         ));
         let (cols, rows) = self.new_terminal_cells();
@@ -4518,6 +4578,7 @@ impl WallCore {
             window_top_left: Some(at),
             zoom_when_asked,
             take_focus,
+            rows,
             ..
         }) = pending
         {
@@ -4538,6 +4599,7 @@ impl WallCore {
             self.model.remember_position(&id);
             let owned = id.clone();
             let _ = self.with_groups(|g, host| g.relayout_of(host, &owned));
+            self.place_on_rows(&id, &rows);
             // The camera goes where focus goes: a person who moved on keeps their view.
             if take_focus {
                 self.frame_terminal(&id);
@@ -4595,6 +4657,9 @@ impl WallCore {
                         .place_body(id, Point::new(unit.max_x + gap, unit.max_y - bar));
                     self.model.remember_position(id);
                 }
+                // On the rows too: right of `at`'s unit, on its row (an agent's
+                // row as much as the shells').
+                self.place_on_rows(id, &SpawnRows::RightOf(at.to_owned()));
                 LandedAs::Canvas
             }
         }
@@ -5551,6 +5616,11 @@ impl WallCore {
         }
         if matches!(key, "focusPublish" | "focusForBot") {
             self.focus_epoch += 1;
+        }
+        // The rows' spacing changed, or they were turned back on: lay them out
+        // again even though no unit changed.
+        if matches!(key, "arrangeGap" | "arrangeBy" | "strips") {
+            self.strips_due = true;
         }
         if key == "selectionWordChars" {
             let word_chars = self.model.config().selection_word_chars.clone();
@@ -7108,6 +7178,12 @@ impl WallApi for WallCore {
             attach_target: None,
             open_agent_view: false,
             take_focus: true,
+            // One asked for at a point stays there, off the rows.
+            rows: if at.is_some() {
+                SpawnRows::Float
+            } else {
+                SpawnRows::Auto
+            },
         });
         self.model.push_effect(WallEffect::SpawnTerminal {
             request,
@@ -7483,6 +7559,7 @@ impl WallApi for WallCore {
             attach_target: None,
             open_agent_view: false,
             take_focus: true,
+            rows: SpawnRows::Auto,
         });
         self.model.push_effect(WallEffect::SpawnTerminal {
             request,
@@ -8134,15 +8211,18 @@ impl WallApi for WallCore {
             .fullscreen
             .state()
             .map_or_else(|| self.model.camera().zoom(), |s| s.camera.zoom);
-        let window_top_left = match &request.place {
-            crate::new_agent::AgentPlace::At(p) => Some(*p),
+        let (window_top_left, rows) = match &request.place {
+            crate::new_agent::AgentPlace::At(p) => (Some(*p), SpawnRows::Float),
             crate::new_agent::AgentPlace::Beside(of) => {
                 let r = self
                     .canvas_window_rect(of, zoom)
                     .ok_or_else(|| format!("no terminal '{of}' to start beside"))?;
-                Some(Point::new(r.max_x + crate::layout::FLOW_GAP, r.max_y))
+                (
+                    Some(Point::new(r.max_x + crate::layout::FLOW_GAP, r.max_y)),
+                    SpawnRows::RightOf(of.clone()),
+                )
             }
-            crate::new_agent::AgentPlace::Anywhere => None,
+            crate::new_agent::AgentPlace::Anywhere => (None, SpawnRows::Auto),
         };
         self.expected_agents.push(ExpectedAgent {
             id: id.clone(),
@@ -8153,6 +8233,7 @@ impl WallApi for WallCore {
                 attach_target: None,
                 open_agent_view: false,
                 take_focus: true,
+                rows,
             },
             focused_when_asked: self.model.focused_id().map(str::to_owned),
             form: None,
@@ -8283,6 +8364,7 @@ impl WallApi for WallCore {
             attach_target: Some(canonical_target),
             open_agent_view: false,
             take_focus: true,
+            rows: SpawnRows::Auto,
         });
         if self.agents_extra_connected {
             if let Some(ref ln) = local_name {
@@ -8815,6 +8897,7 @@ fn register_terminal_commands(router: &mut CommandRouter<WallCore>) {
                 attach_target: None,
                 open_agent_view: false,
                 take_focus: true,
+                rows: SpawnRows::Auto,
             });
             core.model.push_effect(WallEffect::SpawnTerminal {
                 request,
@@ -9702,8 +9785,13 @@ impl WallCore {
             crate::clips::sweep(&mut clips);
         }
         self.model.store_mut().set_clips(clips);
-        // The rows go back whole; the next layout drops what the wall no longer has.
-        self.model.store_mut().set_strips(to.strips.clone());
+        // The rows go back as `to` had them; a unit `to` does not know (newer than
+        // it) keeps its place, and the next layout drops what the wall no longer has.
+        let rows = {
+            let known_to = |id: &str| to.terminals.contains_key(id) || to.groups.contains_key(id);
+            crate::strips::keep_unknown(&to.strips, self.model.store().strips(), &known_to)
+        };
+        self.model.store_mut().set_strips(rows);
         self.strips_due = true;
 
         for (id, t) in &to.terminals {
@@ -9819,11 +9907,14 @@ impl WallCore {
     /// and the groups holding them (those [`Self::apply_layout`] keeps).
     fn known_part(now: &LayoutProjection, step: &LayoutProjection) -> LayoutProjection {
         let (terminals, groups) = Self::known_split(now, step);
+        let strips = crate::strips::only_known(&now.strips, &|id| {
+            terminals.contains_key(id) || groups.contains_key(id)
+        });
         LayoutProjection {
             terminals,
             groups,
             clips: now.clips.clone(),
-            strips: now.strips.clone(),
+            strips,
         }
     }
 
@@ -9853,6 +9944,9 @@ impl WallCore {
                 *t = names_only(t);
             }
         }
+        part.strips = crate::strips::only_known(&part.strips, &|id| {
+            part.terminals.contains_key(id) || part.groups.contains_key(id)
+        });
         part
     }
 
@@ -9916,6 +10010,7 @@ impl WallCore {
                 kept.then(|| (gid.clone(), g))
             })
             .collect();
+        // The rows as recorded: `step_part` keeps of them what both sides know.
         LayoutProjection {
             terminals,
             groups,
@@ -9935,6 +10030,82 @@ fn names_only(t: &TermLayout) -> TermLayout {
         name: t.name.clone(),
         hidden: t.hidden,
     }
+}
+
+/// Whether `after`'s rows are `before`'s less what closed and plus what came: each
+/// unit `after` no longer has goes, a column that went hands its place to its
+/// members now standing alone, a unit of terminals `before` did not have is left
+/// out, and nothing else moved between or along the rows.
+fn rows_only_closed_up(before: &LayoutProjection, after: &LayoutProjection) -> bool {
+    let lone = |id: &str| {
+        after.terminals.contains_key(id)
+            && !after
+                .groups
+                .values()
+                .any(|g| g.members.iter().any(|m| m == id))
+    };
+    let unit = |id: &str| after.groups.contains_key(id) || lone(id);
+    let heirs = |id: &str| -> Vec<String> {
+        if unit(id) {
+            return vec![id.to_owned()];
+        }
+        before
+            .groups
+            .get(id)
+            .map(|g| g.members.iter().filter(|m| lone(m)).cloned().collect())
+            .unwrap_or_default()
+    };
+    let close_up =
+        |ids: &[String]| -> Vec<String> { ids.iter().flat_map(|id| heirs(id)).collect() };
+    let new_unit = |id: &str| match after.groups.get(id) {
+        Some(g) => {
+            !before.groups.contains_key(id)
+                && g.members.iter().all(|m| !before.terminals.contains_key(m))
+        }
+        None => !before.terminals.contains_key(id),
+    };
+    let rows = |s: &crate::strips::StripsState| -> Vec<(String, Vec<String>)> {
+        s.rows
+            .iter()
+            .map(|r| {
+                let slots = r.slots.iter().filter(|id| !new_unit(id)).cloned().collect();
+                (r.id.clone(), slots)
+            })
+            .filter(|(_, slots): &(String, Vec<String>)| !slots.is_empty())
+            .collect()
+    };
+    let closed: Vec<(String, Vec<String>)> = before
+        .strips
+        .rows
+        .iter()
+        .map(|r| (r.id.clone(), close_up(&r.slots)))
+        .filter(|(_, slots)| !slots.is_empty())
+        .collect();
+    let floating: Vec<String> =
+        close_up(&before.strips.floating.iter().cloned().collect::<Vec<_>>());
+    closed == rows(&after.strips)
+        && floating
+            == after
+                .strips
+                .floating
+                .iter()
+                .filter(|id| !new_unit(id))
+                .cloned()
+                .collect::<Vec<_>>()
+}
+
+/// Every terminal on `layout`'s rows: a lone one, or a member of a column on them.
+fn on_rows(layout: &LayoutProjection) -> Vec<&str> {
+    layout
+        .strips
+        .rows
+        .iter()
+        .flat_map(|r| r.slots.iter())
+        .flat_map(|id| match layout.groups.get(id) {
+            Some(g) => g.members.iter().map(String::as_str).collect::<Vec<_>>(),
+            None => vec![id.as_str()],
+        })
+        .collect()
 }
 
 /// Whether `layout` changed surviving terminals or surviving groups beyond the
@@ -9995,6 +10166,18 @@ fn survivor_layout_changed(before: &LayoutProjection, after: &LayoutProjection) 
                 auto_relayout_members.insert(m.as_str());
             }
         }
+    }
+
+    // The rows closing up around what closed move their units on their own: when
+    // the rows hold the same units in the same order (a closed terminal gone, a
+    // column it dissolved handing its place to what is left of it), the survivors
+    // on them moved by the reflow, not by anyone.
+    if rows_only_closed_up(before, after) {
+        for id in on_rows(after) {
+            auto_relayout_members.insert(id);
+        }
+    } else {
+        return true;
     }
 
     // Any brand-new group that pulls in surviving terminals is a layout change.
@@ -10097,6 +10280,7 @@ impl Wall {
     }
 
     fn sync_pointer_flags(&mut self) {
+        self.router.context.pointer_busy = self.pointer.busy();
         if self.router.context.pending_quench_wheel {
             self.router.context.pending_quench_wheel = false;
             self.pointer.quench_wheel(self.router.context.now_ms);
@@ -10457,6 +10641,9 @@ impl Wall {
             };
             self.pointer.cancel_active(&mut bridge);
         }
+        // A strip drag cancelled puts its unit back in its slot.
+        self.router.context.pointer_busy = self.pointer.busy();
+        self.router.context.strips_due = true;
         // A gesture put back is a step like any (the layout may have been
         // recorded mid-gesture).
         self.router
@@ -10511,6 +10698,9 @@ impl Wall {
             };
             self.pointer.on_cancel(&mut bridge, event);
         }
+        // A strip drag cancelled puts its unit back in its slot.
+        self.router.context.pointer_busy = self.pointer.busy();
+        self.router.context.strips_due = true;
         self.router
             .context
             .record_layout("pointer gesture cancelled", Source::Input);

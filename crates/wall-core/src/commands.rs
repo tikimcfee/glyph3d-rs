@@ -1804,9 +1804,10 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.strip.float",
         "[on|off|toggle] [id]",
-        "Take a terminal's group or the terminal (default: the focused one) off the rows (it stays where it is and nothing lays it out), or put it back on its row",
+        "Take a column (named by its id) or a terminal's unit (default: the focused one's) off the rows (it stays where it is and nothing lays it out), or put it back on its row",
         |args, wall| {
             let id = match args.get(1) {
+                Some(named) if wall.group_info(named).is_ok() => Some(named.clone()),
                 Some(named) => Some(terminal_ids(wall, std::slice::from_ref(named), 1)?.remove(0)),
                 None => None,
             };
@@ -1833,26 +1834,30 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.go",
         "<n|unit>",
-        "Focus and frame the nth group or loose terminal (reading order, ⌘1…⌘9), or the unit with that id",
+        "Focus and frame the unit with that id, or the nth group or loose terminal (reading order, ⌘1…⌘9)",
         |args, wall| {
             let Some(arg) = args.first().filter(|a| !a.is_empty()) else {
                 return Err("wall.go: expected a number from 1 or a unit id".to_owned());
             };
-            if let Ok(n) = arg.parse::<usize>() {
-                if n == 0 {
-                    return Err("wall.go: expected a number from 1".to_owned());
-                }
-                let id = wall.go_to_unit(n)?;
-                return Ok(CommandReply::ok(
+            match wall.go_to_unit_id(arg) {
+                Ok(id) => Ok(CommandReply::ok(
                     format!("went to {id}"),
-                    Some(json!({ "id": id, "n": n })),
-                ));
+                    Some(json!({ "id": id })),
+                )),
+                Err(id_err) => {
+                    if let Ok(n) = arg.parse::<usize>() {
+                        if n == 0 {
+                            return Err("wall.go: expected a number from 1".to_owned());
+                        }
+                        let id = wall.go_to_unit(n)?;
+                        return Ok(CommandReply::ok(
+                            format!("went to {id}"),
+                            Some(json!({ "id": id, "n": n })),
+                        ));
+                    }
+                    Err(id_err)
+                }
             }
-            let id = wall.go_to_unit_id(arg)?;
-            Ok(CommandReply::ok(
-                format!("went to {id}"),
-                Some(json!({ "id": id })),
-            ))
         },
     );
 

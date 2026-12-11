@@ -250,39 +250,68 @@ pub fn show(
                 egui::StrokeKind::Inside,
             );
             // Header strip: title + optional waiting count + hide button.
-            let title = if input.in_overview { "OVERVIEW" } else { "MAP" };
-            let title_ink = if input.in_overview {
-                theme.accent
-            } else {
-                theme.text.muted
-            };
-            let title_galley = p.layout_no_wrap(title.to_owned(), medium(9.5), c(title_ink));
-            let title_pos = egui::pos2(
-                header_rect.min.x + MAP_PAD + 1.0,
-                header_rect.center().y - title_galley.size().y * 0.5,
-            );
-            let after_title_x = title_pos.x + title_galley.size().x;
-            p.galley(title_pos, title_galley, c(title_ink));
-            if attention_count > 0 {
-                let dot_x = after_title_x + 8.0;
-                p.circle_filled(
-                    egui::pos2(dot_x, header_rect.center().y),
-                    2.6,
-                    c(theme.tone.warn),
-                );
-                p.text(
-                    egui::pos2(dot_x + 5.0, header_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    attention_count.to_string(),
-                    medium(9.5),
-                    c(theme.tone.warn),
-                );
-            }
             let close_rect = egui::Rect::from_center_size(
                 egui::pos2(header_rect.max.x - 11.0, header_rect.center().y),
                 egui::vec2(16.0, 16.0),
             );
             close_rect_out = Some(close_rect);
+            let title_x = header_rect.min.x + MAP_PAD + 1.0;
+            let content_max_x = close_rect.min.x - 4.0;
+            let title_ink = if input.in_overview {
+                theme.accent
+            } else {
+                theme.text.muted
+            };
+            const BADGE_GAP: f32 = 8.0;
+            const BADGE_DOT_R: f32 = 2.6;
+            const BADGE_TEXT_OFFSET: f32 = 5.0;
+            let count_galley = (attention_count > 0).then(|| {
+                p.layout_no_wrap(attention_count.to_string(), medium(9.5), c(theme.tone.warn))
+            });
+            let badge_w = count_galley
+                .as_ref()
+                .map_or(0.0, |g| BADGE_GAP + BADGE_TEXT_OFFSET + g.size().x);
+            let mut title_galley = p.layout_no_wrap(
+                if input.in_overview { "OVERVIEW" } else { "MAP" }.to_owned(),
+                medium(9.5),
+                c(title_ink),
+            );
+            if input.in_overview && title_x + title_galley.size().x + badge_w > content_max_x {
+                title_galley = p.layout_no_wrap("OVR".to_owned(), medium(9.5), c(title_ink));
+            }
+            let title_pos = egui::pos2(
+                title_x,
+                header_rect.center().y - title_galley.size().y * 0.5,
+            );
+            let after_title_x = title_pos.x + title_galley.size().x;
+            let header_left_clip = egui::Rect::from_min_max(
+                header_rect.min,
+                egui::pos2(content_max_x.max(header_rect.min.x), header_rect.max.y),
+            );
+            let lp = p.with_clip_rect(header_left_clip);
+            lp.galley(title_pos, title_galley, c(title_ink));
+            if let Some(count_galley) = count_galley {
+                let dot_x = after_title_x + BADGE_GAP;
+                let text_x = dot_x + BADGE_TEXT_OFFSET;
+                if text_x + count_galley.size().x <= content_max_x {
+                    lp.circle_filled(
+                        egui::pos2(dot_x, header_rect.center().y),
+                        BADGE_DOT_R,
+                        c(theme.tone.warn),
+                    );
+                    lp.galley(
+                        egui::pos2(text_x, header_rect.center().y - count_galley.size().y * 0.5),
+                        count_galley,
+                        c(theme.tone.warn),
+                    );
+                } else if dot_x + BADGE_DOT_R <= content_max_x {
+                    lp.circle_filled(
+                        egui::pos2(dot_x, header_rect.center().y),
+                        BADGE_DOT_R,
+                        c(theme.tone.warn),
+                    );
+                }
+            }
             let close_resp = ui
                 .interact(
                     close_rect,
@@ -401,7 +430,8 @@ pub fn show(
             }
 
             // 3. Viewport outline (drawn on top so it stays readable over dense rows).
-            let dragging = state.drag.is_some() || resp.dragged();
+            let dragging = (state.drag.is_some() && !resp.drag_stopped())
+                || resp.dragged_by(egui::PointerButton::Primary);
             let vp_fill = if dragging {
                 c(theme.text.primary.with_alpha(32))
             } else {
@@ -617,12 +647,13 @@ mod tests {
         }
     }
 
-    fn run_pass(
+    fn run_pass_opts(
         ctx: &egui::Context,
         time: f64,
         events: Vec<egui::Event>,
         strips: &StripsView,
         covered_left: f32,
+        in_overview: bool,
         state: &mut MinimapState,
     ) -> (Vec<String>, bool, egui::FullOutput) {
         let theme = crate::kit::configured_theme();
@@ -644,7 +675,7 @@ mod tests {
                 &MinimapInput {
                     strips,
                     covered_left,
-                    in_overview: false,
+                    in_overview,
                 },
                 state,
                 &mut out,
@@ -653,12 +684,45 @@ mod tests {
         (out, shown, full)
     }
 
-    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    fn run_pass(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        strips: &StripsView,
+        covered_left: f32,
+        state: &mut MinimapState,
+    ) -> (Vec<String>, bool, egui::FullOutput) {
+        run_pass_opts(ctx, time, events, strips, covered_left, false, state)
+    }
+
+    fn button_kind(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button,
             pressed,
             modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        button_kind(pos, egui::PointerButton::Primary, pressed)
+    }
+
+    fn walk_shapes<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        f: &mut impl FnMut(&'a egui::epaint::Shape),
+    ) {
+        fn visit<'a>(shape: &'a egui::epaint::Shape, f: &mut impl FnMut(&'a egui::epaint::Shape)) {
+            if let egui::epaint::Shape::Vec(children) = shape {
+                for ch in children {
+                    visit(ch, f);
+                }
+            } else {
+                f(shape);
+            }
+        }
+        for cs in shapes {
+            visit(&cs.shape, f);
         }
     }
 
@@ -814,5 +878,264 @@ mod tests {
         );
         assert!(!shown);
         assert!(state.last_rect.is_none());
+    }
+
+    #[test]
+    fn secondary_and_middle_drags_do_not_highlight_or_grab_or_pan() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = crate::kit::configured_theme();
+        let accent = c(theme.accent);
+        let strips = sample_strips();
+        let mut state = MinimapState::default();
+
+        for t in [0.0, 0.05] {
+            let (_, shown, _) = run_pass(&ctx, t, Vec::new(), &strips, 308.0, &mut state);
+            assert!(shown);
+        }
+        let vp_rect = state.viewport_rect.expect("viewport rect");
+        let vp_center = vp_rect.center();
+        let drag_to = vp_center + egui::vec2(24.0, 16.0);
+
+        let vp_is_accent = |full: &egui::FullOutput| -> bool {
+            let mut found = false;
+            walk_shapes(&full.shapes, &mut |shape| {
+                if let egui::epaint::Shape::Rect(r) = shape {
+                    let close = (r.rect.min - vp_rect.min).length() < 0.5
+                        && (r.rect.max - vp_rect.max).length() < 0.5;
+                    if close && r.stroke.color == accent {
+                        found = true;
+                    }
+                }
+            });
+            found
+        };
+
+        let mut t = 0.1;
+        for btn in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let _ = run_pass(
+                &ctx,
+                t,
+                vec![egui::Event::PointerMoved(vp_center)],
+                &strips,
+                308.0,
+                &mut state,
+            );
+            t += 0.05;
+            let (v_down, _, f_down) = run_pass(
+                &ctx,
+                t,
+                vec![button_kind(vp_center, btn, true)],
+                &strips,
+                308.0,
+                &mut state,
+            );
+            assert!(v_down.is_empty(), "{btn:?} down must not emit verbs");
+            assert_ne!(
+                f_down.platform_output.cursor_icon,
+                egui::CursorIcon::Grabbing,
+                "{btn:?} press must not set Grabbing cursor"
+            );
+            assert!(
+                !vp_is_accent(&f_down),
+                "{btn:?} press must not highlight viewport outline"
+            );
+            t += 0.05;
+            let (v_move, _, f_move) = run_pass(
+                &ctx,
+                t,
+                vec![egui::Event::PointerMoved(drag_to)],
+                &strips,
+                308.0,
+                &mut state,
+            );
+            assert!(v_move.is_empty(), "{btn:?} drag must not emit wall.pan");
+            assert_ne!(
+                f_move.platform_output.cursor_icon,
+                egui::CursorIcon::Grabbing,
+                "{btn:?} drag must not set Grabbing cursor"
+            );
+            assert!(
+                !vp_is_accent(&f_move),
+                "{btn:?} drag must not highlight viewport outline"
+            );
+            t += 0.05;
+            let _ = run_pass(
+                &ctx,
+                t,
+                vec![button_kind(drag_to, btn, false)],
+                &strips,
+                308.0,
+                &mut state,
+            );
+            t += 0.05;
+        }
+
+        // Countercheck: a Primary drag DOES set Grabbing, highlights viewport outline, and pans.
+        let _ = run_pass(
+            &ctx,
+            t,
+            vec![egui::Event::PointerMoved(vp_center)],
+            &strips,
+            308.0,
+            &mut state,
+        );
+        t += 0.05;
+        let _ = run_pass(
+            &ctx,
+            t,
+            vec![button(vp_center, true)],
+            &strips,
+            308.0,
+            &mut state,
+        );
+        t += 0.05;
+        let (v_primary, _, f_primary) = run_pass(
+            &ctx,
+            t,
+            vec![egui::Event::PointerMoved(drag_to)],
+            &strips,
+            308.0,
+            &mut state,
+        );
+        assert_eq!(
+            f_primary.platform_output.cursor_icon,
+            egui::CursorIcon::Grabbing,
+            "primary drag must set Grabbing cursor"
+        );
+        assert!(
+            vp_is_accent(&f_primary),
+            "primary drag must highlight viewport outline with accent"
+        );
+        assert!(
+            v_primary.iter().any(|v| v.starts_with("wall.pan ")),
+            "primary drag must emit wall.pan"
+        );
+        t += 0.05;
+        let (_, _, f_up) = run_pass(
+            &ctx,
+            t,
+            vec![button(drag_to, false)],
+            &strips,
+            308.0,
+            &mut state,
+        );
+        assert_ne!(
+            f_up.platform_output.cursor_icon,
+            egui::CursorIcon::Grabbing,
+            "releasing primary drag clears Grabbing cursor"
+        );
+        assert!(
+            !vp_is_accent(&f_up),
+            "releasing primary drag clears viewport accent highlight"
+        );
+    }
+
+    #[test]
+    fn narrow_overview_header_with_waiting_badge_never_overlaps_close_button() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_wall_context(&ctx, &glyph_config::settings().wall);
+        let theme = crate::kit::configured_theme();
+        let margin = theme.space.md;
+        // Leave exactly MIN_AVAIL_W so panel_w == MIN_AVAIL_W (96 px).
+        let covered_left = 1400.0 - MIN_AVAIL_W - margin * 2.0;
+        let mut strips = sample_strips();
+        // Add 11 more waiting units (12 total) to stress a 2-digit badge at minimum width.
+        for i in 0..11 {
+            strips.rows[0].units.push(UnitView {
+                id: format!("gx-wait-{i}"),
+                group: false,
+                label: format!("w{i}"),
+                rect: Rect {
+                    min_x: 200.0 + f64::from(i) * 40.0,
+                    min_y: 100.0,
+                    max_x: 230.0 + f64::from(i) * 40.0,
+                    max_y: 150.0,
+                },
+                focused: false,
+                attention: true,
+            });
+        }
+
+        let mut state = MinimapState::default();
+        // Pass 0 is egui's area sizing pass; pass 1 paints the header shapes.
+        let _ = run_pass_opts(
+            &ctx,
+            0.0,
+            Vec::new(),
+            &strips,
+            covered_left,
+            true,
+            &mut state,
+        );
+        let (_, shown, full) = run_pass_opts(
+            &ctx,
+            0.05,
+            Vec::new(),
+            &strips,
+            covered_left,
+            true,
+            &mut state,
+        );
+        assert!(shown, "minimap draws at minimum available width");
+        let panel = state.last_rect.expect("panel rect");
+        assert!(
+            (panel.width() - MIN_AVAIL_W).abs() < 1e-3,
+            "expected panel_w == {MIN_AVAIL_W}, got {}",
+            panel.width()
+        );
+        let header_rect = egui::Rect::from_min_size(panel.min, egui::vec2(panel.width(), HEADER_H));
+        let close_rect = state.close_rect.expect("close rect");
+        let close_glyph = GLYPH_CLOSE.to_string();
+
+        let mut saw_title = false;
+        let mut saw_count = false;
+        let mut saw_dot = false;
+        walk_shapes(&full.shapes, &mut |shape| match shape {
+            egui::epaint::Shape::Text(ts) if header_rect.contains(ts.pos) => {
+                let text = ts.galley.text();
+                if text == close_glyph {
+                    return;
+                }
+                let right = ts.pos.x + ts.galley.size().x;
+                assert!(
+                    right < close_rect.min.x,
+                    "header text {text:?} right edge {right:.1} overlaps close_rect.min.x {:.1}",
+                    close_rect.min.x
+                );
+                if text == "OVR" || text == "OVERVIEW" {
+                    saw_title = true;
+                } else if text == "12" {
+                    saw_count = true;
+                }
+            }
+            egui::epaint::Shape::Circle(cs) if header_rect.contains(cs.center) => {
+                let right = cs.center.x + cs.radius;
+                assert!(
+                    right < close_rect.min.x,
+                    "header badge dot right edge {right:.1} overlaps close_rect.min.x {:.1}",
+                    close_rect.min.x
+                );
+                saw_dot = true;
+            }
+            _ => {}
+        });
+        assert!(saw_title, "narrow overview header must paint title");
+        assert!(saw_dot, "narrow overview header must paint attention dot");
+        assert!(saw_count, "narrow overview header must paint waiting count");
+
+        // At wide width, full "OVERVIEW" still renders alongside the waiting count.
+        let (_, shown_wide, full_wide) =
+            run_pass_opts(&ctx, 0.05, Vec::new(), &strips, 308.0, true, &mut state);
+        assert!(shown_wide);
+        let mut saw_full_overview = false;
+        walk_shapes(&full_wide.shapes, &mut |shape| {
+            if let egui::epaint::Shape::Text(ts) = shape {
+                if ts.galley.text() == "OVERVIEW" {
+                    saw_full_overview = true;
+                }
+            }
+        });
+        assert!(saw_full_overview, "wide minimap shows full OVERVIEW label");
     }
 }
