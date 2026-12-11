@@ -911,15 +911,31 @@ struct WallUnit {
     rect: Rect,
 }
 
-/// Rows stand this many unit gaps apart (`arrangeGap`).
-const ROW_GAP_GAPS: f64 = 4.0;
-
 /// How far in from the view's edges (beside the UI) [`WallCore::reveal`] keeps what it
 /// brings into view, in px.
 const REVEAL_MARGIN_PX: f64 = 24.0;
 
 /// How wide the insert hint is drawn while a unit is dragged along the rows, in px.
 const INSERT_HINT_PX: f64 = 6.0;
+
+/// How much of a column's width, on each side, still drops a dragged terminal into
+/// a slot beside the column rather than into it.
+const JOIN_SIDE: f64 = 0.2;
+
+/// Where a drag lands on the rows ([`WallCore::strip_drop_target`]).
+enum StripDrop {
+    /// Into column `gid` before its member at `at` of `members` (`None`: last), the
+    /// hint drawn at `hint`.
+    Join {
+        gid: String,
+        at: Option<usize>,
+        hint: Rect,
+    },
+    /// Into row `row` at store slot `at`.
+    Slot { row: String, at: usize, hint: Rect },
+    /// Off every row: it floats where it is.
+    Float,
+}
 
 struct WallCore {
     model: WallModel,
@@ -3072,8 +3088,8 @@ impl WallCore {
 
     /// The gap between two units on a row, and between two rows.
     fn strip_gaps(&self) -> (f64, f64) {
-        let gap = self.model.config().arrange_gap;
-        (gap, gap * ROW_GAP_GAPS)
+        let cfg = self.model.config();
+        (cfg.arrange_gap, cfg.arrange_row_gap)
     }
 
     /// Where the rows sit (their origin, kept in the store once set) and their units'
@@ -3872,6 +3888,33 @@ impl WallCore {
         self.model.notify_changed();
     }
 
+    /// On the rows, terminals taken out of a column (`(terminal, column)`) go right
+    /// beside it, in the order given: the counterpart of joining it. One out of a
+    /// floating column floats; a column that dissolved leaves its slot to all its
+    /// members ([`crate::strips::reconcile`]).
+    fn beside_their_columns(&mut self, columns: &[(String, String)]) {
+        if !self.model.config().strips || columns.is_empty() {
+            return;
+        }
+        let mut state = self.model.store().strips().clone();
+        let before = state.clone();
+        for (id, gid) in columns.iter().rev() {
+            if self.groups.group(gid).is_none() || self.groups.group_of(id).is_some() {
+                continue;
+            }
+            if let Some((r, i)) = state.find(gid) {
+                let row = state.rows[r].id.clone();
+                state.insert(id, &row, i + 1);
+            } else if state.floating.contains(gid) {
+                state.remove(id);
+                state.floating.insert(id.clone());
+            }
+        }
+        if state != before {
+            self.set_strips(state);
+        }
+    }
+
     /// The slot a unit centred at `x` takes on row `row_id`, among its other units.
     fn slot_by_x(&self, row_id: &str, unit: &str, x: f64) -> usize {
         let bands = self.strip_bands();
@@ -4125,62 +4168,181 @@ impl WallCore {
         Some(id.to_owned())
     }
 
-    /// The insert hint for dropping unit `id` at `world`: a bar in the gap it would
-    /// take, or `None` off every row (it would float).
-    fn strip_drop_hint(&self, id: &str, world: Point) -> Option<DropPreview> {
-        let unit = self.strip_drag_unit(id)?;
-        let units = self.unit_list(self.arrange_zoom());
-        let bands = self.strip_bands_of(&units);
-        let w = units
-            .iter()
-            .find(|u| u.id == unit)
-            .map_or(0.0, |u| u.rect.width());
-        let (gap, row_gap) = self.strip_gaps();
-        let (row, slot) = crate::strips::slot_at(&bands, &unit, world, w * 0.5, row_gap * 0.5)?;
-        let band = bands.iter().find(|b| b.id == row)?;
-        let zoom = self.model.camera().zoom().max(1e-9);
-        let bar = (INSERT_HINT_PX / zoom).max(gap * 0.25);
-        Some(DropPreview {
-            rect: crate::strips::insert_hint(band, &unit, slot, gap, bar),
-            ok: true,
-        })
-    }
-
-    /// Drop unit `id` at `world`: into the slot under it, or off every row (it
-    /// floats where it is). Whether it was a unit the rows take.
-    fn strip_drop(&mut self, id: &str, world: Point) -> bool {
-        let Some(unit) = self.strip_drag_unit(id) else {
+    /// Whether the rows take a drag of `id` (a title bar, a header) at `world`: a
+    /// unit's always (strips on, not in fullscreen); a column member's once it is off
+    /// its own column (inside it, the drag reorders the column).
+    fn strip_takes(&self, id: &str, world: Point) -> bool {
+        if self.strip_drag_unit(id).is_some() {
+            return true;
+        }
+        if !self.model.config().strips || self.fullscreen.active() {
+            return false;
+        }
+        let Some(gid) = self.groups.group_of(id) else {
             return false;
         };
-        self.strip_dropped = Some(unit.clone());
+        let zoom = self.model.camera().zoom().max(1e-9);
+        let view = self.read_groups_view();
+        self.groups
+            .box_rect(&view, &gid, zoom, None)
+            .ok()
+            .flatten()
+            .is_none_or(|own| !own.contains(world))
+    }
+
+    /// Where a drag of `id` released at `world` lands on the rows, or `None` when
+    /// the rows don't take it ([`Self::strip_takes`]). A terminal over a column,
+    /// away from its sides, joins it ([`JOIN_SIDE`]); anywhere else in reach of a
+    /// row it takes a slot; off every row it floats.
+    fn strip_drop_target(&self, id: &str, world: Point) -> Option<StripDrop> {
+        if !self.strip_takes(id, world) {
+            return None;
+        }
+        let zoom = self.model.camera().zoom().max(1e-9);
+        if self.groups.group(id).is_none() {
+            if let Some(join) = self.join_target(id, world, zoom) {
+                return Some(join);
+            }
+        }
         let units = self.unit_list(self.arrange_zoom());
         let bands = self.strip_bands_of(&units);
         let w = units
             .iter()
-            .find(|u| u.id == unit)
-            .map_or(0.0, |u| u.rect.width());
-        let (_, row_gap) = self.strip_gaps();
-        let mut state = self.model.store().strips().clone();
-        match crate::strips::slot_at(&bands, &unit, world, w * 0.5, row_gap * 0.5) {
-            Some((row, slot)) => {
-                // `slot` counts shown units; the store's row may hold hidden ones too.
-                let x = bands
-                    .iter()
-                    .find(|b| b.id == row)
-                    .and_then(|b| {
-                        b.units
-                            .iter()
-                            .filter(|(u, _)| *u != unit)
-                            .nth(slot)
-                            .map(|(_, r)| r.centre().x - 1e-3)
+            .find(|u| u.id == id)
+            .map(|u| u.rect.width())
+            .or_else(|| self.window_rect(id).map(|r| r.width()))
+            .unwrap_or(0.0);
+        let (gap, row_gap) = self.strip_gaps();
+        let Some((row, slot)) = crate::strips::slot_at(&bands, id, world, w * 0.5, row_gap * 0.5)
+        else {
+            return Some(StripDrop::Float);
+        };
+        let band = bands.iter().find(|b| b.id == row)?;
+        let bar = (INSERT_HINT_PX / zoom).max(gap * 0.25);
+        let hint = crate::strips::insert_hint(band, id, slot, gap, bar);
+        // `slot` counts shown units; the store's row may hold hidden ones too.
+        let x = band
+            .units
+            .iter()
+            .filter(|(u, _)| u != id)
+            .nth(slot)
+            .map_or(f64::INFINITY, |(_, r)| r.centre().x - 1e-3);
+        let at = self.slot_by_x(&row, id, x);
+        Some(StripDrop::Slot { row, at, hint })
+    }
+
+    /// The column terminal `id` dragged to `world` would join: the column whose box
+    /// holds `world` away from its sides (not `id`'s own), before the member whose
+    /// middle is below `world` (a tabs column: as a tab, its header lit).
+    fn join_target(&self, id: &str, world: Point, zoom: f64) -> Option<StripDrop> {
+        let own = self.groups.group_of(id);
+        let view = self.read_groups_view();
+        let gid = self.groups.ids().into_iter().find(|gid| {
+            own.as_deref() != Some(gid.as_str())
+                && self
+                    .groups
+                    .box_rect(&view, gid, zoom, None)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| {
+                        let side = b.width() * JOIN_SIDE;
+                        b.contains(world) && world.x > b.min_x + side && world.x < b.max_x - side
                     })
-                    .unwrap_or(f64::INFINITY);
-                let at = self.slot_by_x(&row, &unit, x);
-                state.insert(&unit, &row, at);
+        })?;
+        let group = self.groups.group(&gid)?;
+        let frame = self.groups.frame_rect(&view, &gid, zoom, None).ok()??;
+        let bar = INSERT_HINT_PX / zoom;
+        if group.layout == crate::config::GroupLayout::Tabs {
+            let hint = self.groups.header_rect(&view, &gid, zoom, None).ok()??;
+            return Some(StripDrop::Join {
+                gid,
+                at: None,
+                hint,
+            });
+        }
+        let shown = self.groups.shown_members(&view, &gid).ok()?;
+        let rects: Vec<Rect> = shown
+            .iter()
+            .filter_map(|m| self.window_rect_at_zoom(m, zoom))
+            .collect();
+        if rects.len() != shown.len() || rects.is_empty() {
+            return None;
+        }
+        // y grows up: insert before the first member whose middle is below `world`.
+        let i = rects
+            .iter()
+            .position(|r| r.centre().y < world.y)
+            .unwrap_or(rects.len());
+        let y = match (i.checked_sub(1).map(|j| rects[j]), rects.get(i)) {
+            (Some(above), Some(below)) => (above.min_y + below.max_y) * 0.5,
+            (None, Some(first)) => first.max_y,
+            (Some(last), None) => last.min_y,
+            (None, None) => return None,
+        };
+        let hint = Rect {
+            min_x: frame.min_x,
+            max_x: frame.max_x,
+            min_y: y - bar * 0.5,
+            max_y: y + bar * 0.5,
+        };
+        let at = shown
+            .get(i)
+            .and_then(|m| group.members.iter().position(|x| x == m));
+        Some(StripDrop::Join { gid, at, hint })
+    }
+
+    /// The insert hint for dropping `id` at `world`: a bar in the gap it would take
+    /// or between the column members it would go between, a tabs column's header;
+    /// `None` off every row (it would float) or when the rows don't take the drag.
+    fn strip_drop_hint(&self, id: &str, world: Point) -> Option<DropPreview> {
+        match self.strip_drop_target(id, world)? {
+            StripDrop::Join { hint, .. } | StripDrop::Slot { hint, .. } => Some(DropPreview {
+                rect: hint,
+                ok: true,
+            }),
+            StripDrop::Float => None,
+        }
+    }
+
+    /// Drop `id` at `world` ([`Self::strip_drop_target`]): into the column or slot
+    /// under it, or off every row (it floats where it is); a column member dragged
+    /// off its column leaves it. Whether the rows took it.
+    fn strip_drop(&mut self, id: &str, world: Point) -> bool {
+        let Some(target) = self.strip_drop_target(id, world) else {
+            return false;
+        };
+        let member = self.groups.group(id).is_none() && self.groups.group_of(id).is_some();
+        if let StripDrop::Join { gid, at, .. } = &target {
+            let owned = id.to_owned();
+            if let Err(err) =
+                self.with_groups(|g, host| g.add_at(host, gid, &[owned.as_str()], *at))
+            {
+                self.notify(&format!("couldn't move {id} into {gid}: {}", err.message()));
+                return true;
             }
-            None => {
-                state.remove(&unit);
-                state.floating.insert(unit);
+            self.strip_dropped = Some(gid.clone());
+            self.apply_z_order();
+            let mut state = self.model.store().strips().clone();
+            state.remove(id);
+            self.set_strips(state);
+            return true;
+        }
+        if member {
+            let owned = id.to_owned();
+            if let Err(err) = self.with_groups(|g, host| g.remove(host, &[owned.as_str()])) {
+                self.notify(&format!("couldn't take {id} out: {}", err.message()));
+                return true;
+            }
+            self.model.remember_position(id);
+            self.apply_z_order();
+        }
+        self.strip_dropped = Some(id.to_owned());
+        let mut state = self.model.store().strips().clone();
+        match target {
+            StripDrop::Slot { row, at, .. } => state.insert(id, &row, at),
+            StripDrop::Float | StripDrop::Join { .. } => {
+                state.remove(id);
+                state.floating.insert(id.to_owned());
             }
         }
         self.set_strips(state);
@@ -5695,7 +5857,7 @@ impl WallCore {
         }
         // The rows' spacing changed, or they were turned back on: lay them out
         // again even though no unit changed.
-        if matches!(key, "arrangeGap" | "arrangeBy" | "strips") {
+        if matches!(key, "arrangeGap" | "arrangeRowGap" | "arrangeBy" | "strips") {
             self.strips_due = true;
         }
         if key == "selectionWordChars" {
@@ -7461,8 +7623,13 @@ impl WallApi for WallCore {
     }
 
     fn group_remove(&mut self, ids: &[String]) -> Result<(), String> {
+        let columns: Vec<(String, String)> = ids
+            .iter()
+            .filter_map(|id| Some((id.clone(), self.groups.group_of(id)?)))
+            .collect();
         self.with_groups(|g, host| g.remove(host, ids))
             .map_err(|e| e.to_string())?;
+        self.beside_their_columns(&columns);
         self.apply_z_order();
         self.model.notify_changed();
         Ok(())
@@ -7539,12 +7706,17 @@ impl WallApi for WallCore {
         WallCore::strip_move(self, dir)
     }
 
-    fn strip_consume(&mut self, dir: &str) -> Result<String, String> {
+    fn strip_consume(&mut self, dir: &str, id: Option<&str>) -> Result<String, String> {
         let right = match dir {
             "left" => false,
             "right" => true,
             other => return Err(format!("consume takes left or right, not '{other}'")),
         };
+        if let Some(id) = id {
+            if !self.focus(Some(id), false) {
+                return Err(format!("no terminal '{id}'"));
+            }
+        }
         WallCore::strip_consume(self, right)
     }
 
@@ -9563,6 +9735,10 @@ impl PointerHost for PointerBridge<'_, '_> {
         })
     }
 
+    fn strip_takes(&self, id: &str, world: Point) -> bool {
+        self.router.context.strip_takes(id, world)
+    }
+
     fn strip_drop(&mut self, id: &str, world: Point) -> Option<DropPreview> {
         self.router.context.strip_drop_hint(id, world)
     }
@@ -9926,7 +10102,12 @@ impl WallCore {
         for id in restore_non_owners {
             self.model.restore_box_to_durable(&id);
         }
-        let _ = self.with_groups(|g, host| g.relayout_all(host));
+        // A terminal the step takes out of a column gets its own title bar back.
+        let _ = self.with_groups(|g, host| {
+            let laid = g.relayout_all(host);
+            g.sync_bars(host);
+            laid
+        });
         self.apply_z_order();
         self.model.notify_changed();
         // Whatever the wall made of it (a relayout, a size not yet answered) is

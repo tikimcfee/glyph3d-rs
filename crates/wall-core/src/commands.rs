@@ -801,8 +801,9 @@ pub trait WallApi {
     fn strip_move(&mut self, _dir: &str) -> Result<String, String> {
         Err(NO_STRIPS.into())
     }
-    /// `wall.strip.consume <left|right>`: into the next column, or out of its own.
-    fn strip_consume(&mut self, _dir: &str) -> Result<String, String> {
+    /// `wall.strip.consume <left|right> [id]`: terminal `id` (default: the focused
+    /// one, else focused first) into the next column, or out of its own.
+    fn strip_consume(&mut self, _dir: &str, _id: Option<&str>) -> Result<String, String> {
         Err(NO_STRIPS.into())
     }
     /// `wall.strip.float [on|off|toggle] [id]`: a terminal's unit (default: the
@@ -1791,11 +1792,15 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.strip.consume",
-        "<left|right>",
-        "The focused terminal joins the column that way, or, in a column with others, leaves it for a column of its own on that side (strips off: focus the next or previous pane)",
+        "<left|right> [id]",
+        "A terminal (default: the focused one; a named one is focused first) joins the column that way, or, in a column with others, leaves it for a column of its own on that side (strips off: focus the next or previous pane)",
         |args, wall| {
             let dir = args.first().map_or("", String::as_str);
-            let said = wall.strip_consume(dir)?;
+            let id = match args.get(1) {
+                Some(named) => Some(terminal_ids(wall, std::slice::from_ref(named), 1)?.remove(0)),
+                None => None,
+            };
+            let said = wall.strip_consume(dir, id.as_deref())?;
             Ok(CommandReply::ok(said, None))
         },
     );

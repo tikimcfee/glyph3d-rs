@@ -654,7 +654,7 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         KnobDef {
             section: "canvas",
             label: "Arrange gap",
-            summary: "The room arranging leaves between groups and terminals.",
+            summary: "The room the rows leave between groups and terminals.",
             kind: KnobKind::Number {
                 min: Some(0.0),
                 above: None,
@@ -663,7 +663,24 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
                 whole: false,
                 unit: None,
             },
-            description: "World units between two groups or loose terminals wall.arrange places side by side or one above the other; sections are four gaps apart.",
+            description: "World units between two groups or loose terminals side by side on a row.",
+        },
+    ),
+    (
+        "arrangeRowGap",
+        KnobDef {
+            section: "canvas",
+            label: "Row gap",
+            summary: "The room the rows leave between one row and the next.",
+            kind: KnobKind::Number {
+                min: Some(0.0),
+                above: None,
+                max: Some(400.0),
+                step: Some(1.0),
+                whole: false,
+                unit: None,
+            },
+            description: "World units between the bottom of one row and the top of the next.",
         },
     ),
     (
@@ -2127,6 +2144,7 @@ mod tests {
                     "strips",
                     "arrangeBy",
                     "arrangeGap",
+                    "arrangeRowGap",
                     "columnWidths",
                     "minimap",
                 ],

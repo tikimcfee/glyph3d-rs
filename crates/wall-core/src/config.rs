@@ -374,6 +374,7 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "strips",
     "arrangeBy",
     "arrangeGap",
+    "arrangeRowGap",
     "columnWidths",
     "minimap",
     "menuHint",
@@ -494,9 +495,10 @@ pub struct WallConfig {
     pub strips: bool,
     /// What `wall.arrange` gathers into sections ([`crate::arrange::ArrangeBy`]).
     pub arrange_by: crate::arrange::ArrangeBy,
-    /// World gap `wall.arrange` keeps between two groups or terminals (four of it
-    /// between sections).
+    /// World gap the rows keep between two units (groups or terminals) on a row.
     pub arrange_gap: f64,
+    /// World gap the rows keep between one row and the next.
+    pub arrange_row_gap: f64,
     /// Comma-separated width presets as fractions of the view at reading zoom
     /// (`wall.column.width next|prev`, `⌘R` / `⌘⇧R`).
     pub column_widths: String,
@@ -569,8 +571,8 @@ impl Default for WallConfig {
             clip_spacing: 6.0,
             clip_tie_every: 120.0,
             group_layout: GroupLayout::Stack,
-            group_gap: 2.0,
-            group_pad: 3.0,
+            group_gap: 1.0,
+            group_pad: 1.5,
             split_gap: 0.5,
             split_bar_rows: 1.25,
             split_bars: true,
@@ -593,7 +595,8 @@ impl Default for WallConfig {
             render_loop: RenderLoop::Demand,
             strips: true,
             arrange_by: crate::arrange::ArrangeBy::Host,
-            arrange_gap: 12.0,
+            arrange_gap: 6.0,
+            arrange_row_gap: 18.0,
             column_widths: COLUMN_WIDTHS_DEFAULT.to_string(),
             minimap: true,
             grid_show: true,
@@ -711,6 +714,7 @@ impl WallConfig {
             "strips" => KnobValue::Bool(self.strips),
             "arrangeBy" => KnobValue::Text(self.arrange_by.as_str().to_string()),
             "arrangeGap" => KnobValue::Number(self.arrange_gap),
+            "arrangeRowGap" => KnobValue::Number(self.arrange_row_gap),
             "columnWidths" => KnobValue::Text(self.column_widths.clone()),
             "minimap" => KnobValue::Bool(self.minimap),
             "menuHint" => KnobValue::Bool(self.menu_hint),
@@ -848,6 +852,7 @@ impl WallConfig {
                     .expect("checked arrangeBy option")
             }
             "arrangeGap" => self.arrange_gap = num(checked),
+            "arrangeRowGap" => self.arrange_row_gap = num(checked),
             "columnWidths" => self.column_widths = text(checked).to_string(),
             "minimap" => self.minimap = flag(checked),
             "menuHint" => self.menu_hint = flag(checked),

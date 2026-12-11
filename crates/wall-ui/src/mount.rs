@@ -1444,6 +1444,21 @@ fn build_menu_state(wall: &Wall, snap: &WallSnapshot, described: &WallFrame) -> 
         wall_core::menu::MenuTarget::Canvas { .. } => wall.clip_menu_at(m.world),
         _ => None,
     });
+    // Each unit's neighbours on its row, for "join … on the left/right".
+    let rows = if snap.config.strips {
+        wall.strips_view().rows
+    } else {
+        Vec::new()
+    };
+    let beside = |id: &str| -> [Option<String>; 2] {
+        rows.iter()
+            .find_map(|row| {
+                let i = row.units.iter().position(|u| u.id == id)?;
+                let at = |j: Option<usize>| j.and_then(|j| row.units.get(j)).map(|u| u.id.clone());
+                Some([at(i.checked_sub(1)), at(Some(i + 1))])
+            })
+            .unwrap_or_default()
+    };
     MenuState {
         clip_here,
         focused_id: snap.focused_id.clone(),
@@ -1477,6 +1492,7 @@ fn build_menu_state(wall: &Wall, snap: &WallSnapshot, described: &WallFrame) -> 
                     open: av.open,
                     side: av.side,
                 }),
+                beside: beside(&t.id),
             })
             .collect(),
         groups: snap

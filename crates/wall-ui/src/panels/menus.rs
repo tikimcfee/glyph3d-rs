@@ -91,6 +91,7 @@ mod tests {
                 group: None,
                 selected: true,
                 agent_view: None,
+                beside: [None, None],
             }],
             groups: vec![MenuGroup {
                 id: "g1".to_owned(),
