@@ -4430,6 +4430,72 @@ impl WallCore {
         self.model.notify_changed();
     }
 
+    /// Whether the wall keeps every terminal in a desktop.
+    fn desktops_on(&self) -> bool {
+        self.model.config().strips
+    }
+
+    /// The terminal whose agent spawned terminal `id` (a team's lead), if any.
+    fn spawner_of(&self, id: &str) -> Option<String> {
+        self.graph_view()
+            .edges
+            .iter()
+            .filter(|e| e.kind == crate::graph::EdgeKind::Spawn)
+            .find(|e| e.to_terminal.as_deref() == Some(id))
+            .and_then(|e| e.from_terminal.clone())
+    }
+
+    /// Every terminal lives in a desktop (desktops D2): one that arrived in none goes, in
+    /// order, as a new column right of its lead in the lead's desktop (a team's agent); as
+    /// a new column right of the active one in the entered desktop; else into a desktop of
+    /// its own, which takes over the row slot it had ([`crate::strips::reconcile`]).
+    fn adopt_loose_terminals(&mut self) {
+        if !self.desktops_on() || self.fullscreen.active() {
+            return;
+        }
+        let loose: Vec<String> = self
+            .model
+            .order()
+            .iter()
+            .filter(|id| self.groups.group_of(id).is_none())
+            .cloned()
+            .collect();
+        for id in loose {
+            let width = self.desk_new_width();
+            let lead = self
+                .spawner_of(&id)
+                .and_then(|lead| Some((self.groups.group_of(&lead)?, lead)))
+                .filter(|(g, _)| self.groups.desktop(g).is_some());
+            let into = match lead {
+                Some((gid, lead)) => {
+                    let at = self
+                        .groups
+                        .desktop(&gid)
+                        .and_then(|d| d.find(&lead))
+                        .map(|(c, _)| c + 1);
+                    Some((gid, at))
+                }
+                None => self.entered().map(|g| (g.to_owned(), None)),
+            };
+            let pane = id.clone();
+            let placed = match into {
+                Some((gid, at)) => self
+                    .with_groups(|g, host| {
+                        g.edit_desktop(host, &gid, |d| {
+                            d.add_column(pane.clone(), width, at, true);
+                        })
+                    })
+                    .is_ok(),
+                None => self
+                    .with_groups(|g, host| g.create_desktop(host, &pane))
+                    .is_ok(),
+            };
+            if placed {
+                self.strips_due = true;
+            }
+        }
+    }
+
     /// The width a pane arriving in a desktop as a new column gets.
     fn desk_new_width(&self) -> crate::desktop::Width {
         crate::desktop::Width::Proportion(0.5)
@@ -10627,6 +10693,7 @@ impl WallCore {
     /// `source`'s maker; a change no one made (termd answering, a terminal
     /// coming or going, an undo settling) is kept, never undone on its own.
     fn record_layout(&mut self, what: &str, source: Source<'_>) {
+        self.adopt_loose_terminals();
         self.keep_arranged();
         if self.history.is_none() {
             return;
