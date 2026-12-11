@@ -10297,8 +10297,11 @@ impl Wall {
     /// rail and open side panel), as it drew it last: framing (`wall.fit`, `wall.go`,
     /// a focus that frames) centres what it shows in the canvas beside it.
     ///
-    /// Fullscreen and maximize keep clear of it too: a change refits them at
-    /// once (no settle wait, so a wall drawing only on demand follows).
+    /// Fullscreen and maximize keep clear of it too, refitting as a window or
+    /// dock change does: once it has held still for
+    /// [`crate::fullscreen::REFIT_SETTLE_MS`] ([`Self::tick`]), so a panel
+    /// dragged or animating asks termd for one size, not one a frame. The
+    /// redraw asked here starts the ticks that settle it.
     pub fn set_ui_covers_left(&mut self, px: f64) {
         let core = &mut self.router.context;
         let px = if px.is_finite() { px.max(0.0) } else { 0.0 };
@@ -10307,9 +10310,6 @@ impl Wall {
         }
         core.ui_covers_left = px;
         if core.fullscreen.active() {
-            core.with_fullscreen(|fs, host| {
-                fs.refit(host);
-            });
             core.model.notify_changed();
         }
     }
@@ -10431,12 +10431,20 @@ impl Wall {
             };
             self.pointer.step(&mut bridge, dt_secs);
         }
+        let was_settling = self.router.context.fullscreen.settling();
         self.router.context.with_fullscreen(|fs, host| {
             fs.tick(host, now_ms);
         });
+        // A settle that refit this frame has just started the camera's ease:
+        // the next frame is wanted to draw it.
+        let refit_now = was_settling && !self.router.context.fullscreen.settling();
         let holding = self.router.context.tick_close_hold();
         self.sync_pointer_flags();
-        cam_moving || self.pointer.gliding() || self.router.context.fullscreen.settling() || holding
+        cam_moving
+            || self.pointer.gliding()
+            || self.router.context.fullscreen.settling()
+            || refit_now
+            || holding
     }
 
     /// Update the measured monospace character advances used to size title bars,

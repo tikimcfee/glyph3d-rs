@@ -13887,3 +13887,53 @@ fn ungrouping_the_maximized_column_ends_maximize() {
         assert_eq!((t.cols, t.rows), (100, 30), "{id}'s canvas size is back");
     }
 }
+
+/// The kit's panel dragged wider while a column is maximized: no size is
+/// asked while it moves, one per member once it holds still (as a window
+/// or dock change refits).
+#[test]
+fn a_panel_dragged_while_maximized_refits_once_it_settles() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    let resizes = |h: &mut Harness| {
+        h.wall
+            .drain_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                WallEffect::ResizeTerminal { id, cols, .. } => Some((id, cols)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    resizes(&mut h);
+    let before = h.wall.terminal(&t1).unwrap().cols;
+    // Twenty frames of a drag, 16 ms apart.
+    for i in 0..20 {
+        h.wall.set_ui_covers_left(200.0 + 20.0 * f64::from(i));
+        h.now_ms += 16.0;
+        let animating = h.wall.tick(0.016, h.now_ms);
+        assert!(animating, "a settle in wait keeps frames coming");
+        assert_eq!(resizes(&mut h), [], "frame {i}: nothing asked mid-drag");
+    }
+    // Held still: frames until the settle has run (termd not answering).
+    let mut asked = Vec::new();
+    for _ in 0..30 {
+        h.now_ms += 16.0;
+        h.wall.tick(0.016, h.now_ms);
+        asked.extend(resizes(&mut h));
+    }
+    let mut ids: Vec<&str> = asked.iter().map(|(id, _)| id.as_str()).collect();
+    ids.sort_unstable();
+    let mut want = vec![t1.as_str(), t2.as_str()];
+    want.sort_unstable();
+    assert_eq!(ids, want, "one ask per member once it settles: {asked:?}");
+    assert!(
+        asked.iter().all(|(_, cols)| *cols < before),
+        "narrower: {asked:?}"
+    );
+}
