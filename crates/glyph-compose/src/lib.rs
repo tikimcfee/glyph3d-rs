@@ -85,6 +85,15 @@ pub mod shaders {
             assert_eq!(shapes.len(), 8, "{shapes:?}");
             assert_eq!(shapes, fields(super::STAGE_QUAD_WGSL));
             assert_eq!(shapes, fields(super::STAGE_CELLS_WGSL));
+            // Pin Rust-side field offsets to match WGSL struct Draw.
+            use crate::batch::DrawUniform;
+            assert_eq!(std::mem::offset_of!(DrawUniform, view_proj), 0);
+            assert_eq!(std::mem::offset_of!(DrawUniform, model), 64);
+            assert_eq!(std::mem::offset_of!(DrawUniform, clip_box), 128);
+            assert_eq!(std::mem::offset_of!(DrawUniform, rect), 192);
+            assert_eq!(std::mem::offset_of!(DrawUniform, aux), 208);
+            assert_eq!(std::mem::offset_of!(DrawUniform, color), 224);
+            assert_eq!(std::mem::offset_of!(DrawUniform, params), 240);
         }
     }
 }

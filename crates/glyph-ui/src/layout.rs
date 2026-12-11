@@ -363,7 +363,13 @@ fn distribute_fill(remaining: f32, items: &[FillItem]) -> Vec<f32> {
             .filter(|(i, _)| !frozen[*i])
             .map(|(_, it)| it.weight)
             .sum();
-        if total_weight <= 0.0 {
+        if !total_weight.is_finite() || total_weight <= 0.0 {
+            for (i, item) in items.iter().enumerate() {
+                if !frozen[i] {
+                    results[i] = clamp_axis(0.0, item.min, item.max);
+                    frozen[i] = true;
+                }
+            }
             break;
         }
 
@@ -380,37 +386,52 @@ fn distribute_fill(remaining: f32, items: &[FillItem]) -> Vec<f32> {
         }
 
         if total_violation.abs() <= 1e-5 {
-            let any_violated = active
-                .iter()
-                .any(|&(_, raw, clamped)| (clamped - raw).abs() > 1e-5);
-            if !any_violated {
+            let mut froze_any = false;
+            for &(i, raw, clamped) in &active {
+                if (clamped - raw).abs() > 1e-5 {
+                    results[i] = clamped;
+                    frozen[i] = true;
+                    rem = (rem - clamped).max(0.0);
+                    froze_any = true;
+                }
+            }
+            if !froze_any {
                 for (i, _, clamped) in active {
                     results[i] = clamped;
                 }
                 break;
             }
-            for (i, raw, clamped) in active {
-                if (clamped - raw).abs() > 1e-5 {
-                    results[i] = clamped;
-                    frozen[i] = true;
-                    rem = (rem - clamped).max(0.0);
-                }
-            }
         } else if total_violation > 0.0 {
-            for (i, raw, clamped) in active {
+            let mut froze_any = false;
+            for &(i, raw, clamped) in &active {
                 if clamped > raw + 1e-5 {
                     results[i] = clamped;
                     frozen[i] = true;
                     rem = (rem - clamped).max(0.0);
+                    froze_any = true;
                 }
             }
+            if !froze_any {
+                for (i, _, clamped) in active {
+                    results[i] = clamped;
+                }
+                break;
+            }
         } else {
-            for (i, raw, clamped) in active {
+            let mut froze_any = false;
+            for &(i, raw, clamped) in &active {
                 if clamped < raw - 1e-5 {
                     results[i] = clamped;
                     frozen[i] = true;
                     rem = (rem - clamped).max(0.0);
+                    froze_any = true;
                 }
+            }
+            if !froze_any {
+                for (i, _, clamped) in active {
+                    results[i] = clamped;
+                }
+                break;
             }
         }
     }
@@ -1051,5 +1072,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn distribute_fill_terminates_on_sub_epsilon_violations_and_overflow_weights() {
+        // 10 items each 5e-6 below min_width -> total violation 5e-5 > 1e-5, individual delta <= 1e-5.
+        let children: Vec<LayoutNode> = (0..10)
+            .map(|i| {
+                LayoutNode::new(format!("c{i}")).with_walk(Walk {
+                    width: Size::Fill { weight: 1.0 },
+                    height: Size::Fixed(20.0),
+                    min_width: 10.000_005,
+                    ..Walk::default()
+                })
+            })
+            .collect();
+        let root = LayoutNode::new("root")
+            .with_flow(Flow::Row)
+            .with_walk(Walk::fill())
+            .with_children(children);
+        let solved = solve_layout(&root, (100.0, 20.0));
+        assert_eq!(solved.len(), 11);
+        for item in &solved[1..] {
+            assert!(item.rect[2].is_finite() && item.rect[2] >= 10.0);
+        }
+
+        // Huge finite weights whose sum overflows to infinity must not panic or spin.
+        let overflow_root = LayoutNode::new("overflow")
+            .with_flow(Flow::Row)
+            .with_walk(Walk::fill())
+            .with_children(vec![
+                LayoutNode::new("a").with_walk(Walk {
+                    width: Size::Fill { weight: f32::MAX },
+                    height: Size::Fixed(10.0),
+                    min_width: 5.0,
+                    ..Walk::default()
+                }),
+                LayoutNode::new("b").with_walk(Walk {
+                    width: Size::Fill { weight: f32::MAX },
+                    height: Size::Fixed(10.0),
+                    min_width: 5.0,
+                    ..Walk::default()
+                }),
+            ]);
+        let solved2 = solve_layout(&overflow_root, (100.0, 10.0));
+        assert_eq!(solved2.len(), 3);
     }
 }

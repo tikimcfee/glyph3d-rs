@@ -156,10 +156,17 @@ impl Serialize for Transform3D {
 impl<'de> Deserialize<'de> for Transform3D {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let w = Transform3DWire::deserialize(deserializer)?;
+        let raw_q = Quat::from_array(w.rotation);
+        let rotation = if raw_q.is_finite() && raw_q.length_squared() > 1e-12 {
+            raw_q.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let scale = if w.scale.is_finite() { w.scale } else { 1.0 };
         Ok(Self {
             translation: Vec3::from_array(w.translation),
-            rotation: Quat::from_array(w.rotation).normalize(),
-            scale: w.scale,
+            rotation,
+            scale,
         })
     }
 }
@@ -206,22 +213,38 @@ pub struct ClipBox {
 
 impl ClipBox {
     /// Build a clip box covering a slab anchored at top-left-front `transform` with `bounds`:
-    /// local X in `[0, width]`, local Y in `[-height, 0]`, local Z in `[-depth, 0]`.
-    /// For flat surfaces (`depth == 0`), a generous Z half-extent is used so front/back sub-layers
-    /// remain unclipped in Z while X and Y clip tightly.
+    /// local X in `[0, width]`, local Y in `[-height, 0]`, local Z in `[-depth - back_pad, +16]`.
+    /// Both flat and volumetric slabs receive a front `+Z` margin so compositor sub-layers
+    /// (content, titlebar, focus frame) on the front face are never clipped out.
     #[must_use]
     pub fn from_slab(transform: Transform3D, bounds: Bounds3D) -> Self {
+        if !transform.scale.is_finite() || transform.scale.abs() < 1e-6 {
+            // Degenerate zero-scale transform: map every world point outside [-1, 1]^3 without
+            // inverting a singular matrix.
+            return Self {
+                world_to_unit: Mat4::from_cols(
+                    glam::Vec4::ZERO,
+                    glam::Vec4::ZERO,
+                    glam::Vec4::ZERO,
+                    glam::Vec4::new(2.0, 2.0, 2.0, 1.0),
+                ),
+            };
+        }
+        const FRONT_Z_PAD: f32 = 16.0;
+        let depth = bounds.depth.max(0.0);
+        let back_z = if depth > 1e-4 {
+            -(depth + 1.0)
+        } else {
+            -FRONT_Z_PAD
+        };
+        let front_z = FRONT_Z_PAD;
         let hx = (bounds.width * 0.5).max(1e-4);
         let hy = (bounds.height * 0.5).max(1e-4);
-        let hz = if bounds.depth > 1e-4 {
-            bounds.depth * 0.5
-        } else {
-            16.0
-        };
+        let hz = ((front_z - back_z) * 0.5).max(1e-4);
         let local_center = Vec3::new(
             bounds.width * 0.5,
             -bounds.height * 0.5,
-            -bounds.depth * 0.5,
+            (front_z + back_z) * 0.5,
         );
         let box_to_world = transform.to_mat4()
             * Mat4::from_translation(local_center)
@@ -272,6 +295,9 @@ impl Ray3D {
         transform: Transform3D,
         bounds: Bounds3D,
     ) -> Option<(f32, Vec2)> {
+        if !transform.scale.is_finite() || transform.scale.abs() < 1e-6 {
+            return None;
+        }
         let local_origin = transform.inverse_transform_point(self.origin);
         let local_dir = transform.inverse_transform_dir(self.dir);
         if local_dir.z.abs() < 1e-6 {

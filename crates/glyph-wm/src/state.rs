@@ -224,6 +224,26 @@ impl WmState {
 
     // --- outputs, workspaces ---
 
+    /// World-space top-left anchor of `output`'s active workspace row (without `working_area`
+    /// inset or `view_offset`), so a display host can frame the output consistently.
+    #[must_use]
+    pub fn active_output_anchor(&self, output: OutputId) -> Option<Vec3> {
+        let out = self.outputs.get(&output)?;
+        let ws = self.workspaces.get(&out.active_workspace)?;
+        let input = self.layout_input(output);
+        Some(self.output_anchor(ws, input))
+    }
+
+    /// Return the tab sibling window IDs if `window` sits in a tabbed column with 2+ panes.
+    #[must_use]
+    pub fn tab_siblings(&self, window: WindowId) -> Vec<WindowId> {
+        self.window_workspace
+            .get(&window)
+            .and_then(|ws| self.workspaces.get(ws))
+            .map(|ws| ws.layout.tab_siblings(window))
+            .unwrap_or_default()
+    }
+
     /// Add a display output with one initial scrolling-strip workspace.
     pub fn add_output(
         &mut self,
@@ -234,7 +254,7 @@ impl WmState {
         let out_id = OutputId(self.alloc_id());
         let ws_id = WorkspaceId(self.alloc_id());
         let ws = Workspace::new(ws_id, "1", out_id, Vec3::ZERO, Box::new(StripLayout::new()));
-        let output = Output::new(out_id, name, logical_size, scale_factor, ws_id);
+        let output = Output::new(out_id, name, logical_size, scale_factor.max(0.25), ws_id);
         self.workspaces.insert(ws_id, ws);
         self.outputs.insert(out_id, output);
         if self.seat.active_output.is_none() {
@@ -242,6 +262,103 @@ impl WmState {
         }
         self.relayout_all();
         (out_id, ws_id)
+    }
+
+    /// Remove an output cleanly, migrating non-empty workspaces to a surviving output (or
+    /// closing all of its windows when it was the last output) and dropping its layer surfaces.
+    pub fn remove_output(&mut self, output: OutputId) -> bool {
+        let Some(removed_out) = self.outputs.remove(&output) else {
+            return false;
+        };
+        self.working_areas.remove(&output);
+
+        // Drop all layer surfaces belonging to this output.
+        let removed_layers: Vec<LayerSurfaceId> = self
+            .layers
+            .iter()
+            .filter_map(|(&id, ls)| (ls.output == output).then_some(id))
+            .collect();
+        for lid in removed_layers {
+            self.layers.remove(&lid);
+            if self.seat.keyboard_layer == Some(lid) {
+                self.seat.keyboard_layer = None;
+            }
+            if self.seat.pointer_hover == Some(HitTarget::Layer(lid)) {
+                self.seat.pointer_hover = None;
+            }
+            if self.seat.pointer_capture == Some(HitTarget::Layer(lid)) {
+                self.seat.pointer_capture = None;
+            }
+        }
+
+        let target_out = self.outputs.keys().next().copied();
+        if let Some(target_id) = target_out {
+            // Migrate non-empty workspaces before target_out's trailing empty workspace.
+            for ws_id in removed_out.workspaces {
+                let is_empty = self
+                    .workspaces
+                    .get(&ws_id)
+                    .is_none_or(|ws| ws.layout.is_empty() && ws.floating.is_empty());
+                if is_empty {
+                    self.workspaces.remove(&ws_id);
+                    continue;
+                }
+                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                    ws.output = target_id;
+                }
+                if let Some(target) = self.outputs.get_mut(&target_id) {
+                    let pos = target.workspaces.len().saturating_sub(1);
+                    target.workspaces.insert(pos, ws_id);
+                }
+            }
+            if self.seat.active_output == Some(output) {
+                self.seat.active_output = Some(target_id);
+            }
+            self.normalize_workspaces(target_id);
+        } else {
+            // Last output removed: close all windows and drop all workspaces cleanly.
+            for ws_id in removed_out.workspaces {
+                let win_ids: Vec<WindowId> = self
+                    .workspaces
+                    .get(&ws_id)
+                    .map(|ws| {
+                        let mut ids = ws.layout.windows();
+                        ids.extend(ws.floating.iter().copied());
+                        ids
+                    })
+                    .unwrap_or_default();
+                for wid in win_ids {
+                    self.window_workspace.remove(&wid);
+                    if let Some(win) = self.windows.remove(&wid) {
+                        self.surface_window.remove(&win.surface);
+                        self.effects.push(WmEffect::CloseSurface {
+                            window: wid,
+                            surface: win.surface,
+                        });
+                    }
+                    self.seat.focus_history.retain(|&w| w != wid);
+                }
+                self.workspaces.remove(&ws_id);
+            }
+            self.seat.active_output = None;
+            self.set_focus(None);
+        }
+
+        if let Some(focused) = self.seat.keyboard_focus {
+            if !self.windows.contains_key(&focused) {
+                let next_focus = target_out
+                    .and_then(|o| self.outputs.get(&o))
+                    .and_then(|o| self.workspaces.get(&o.active_workspace))
+                    .and_then(|ws| {
+                        ws.layout
+                            .active_window()
+                            .or_else(|| ws.floating.last().copied())
+                    });
+                self.set_focus(next_focus);
+            }
+        }
+        self.relayout_all();
+        true
     }
 
     fn new_workspace(&mut self, output: OutputId, name: String, named: bool) -> WorkspaceId {
@@ -401,11 +518,17 @@ impl WmState {
             return false;
         };
         if let Some(serial) = ack_configure {
-            if serial >= win.acked_serial {
-                win.acked_serial = serial;
-            }
-            if win.pending_configure.is_some_and(|c| c.serial <= serial) {
-                win.pending_configure = None;
+            let max_valid = win
+                .configured
+                .map(|c| c.serial)
+                .unwrap_or(ConfigureSerial(0));
+            if serial <= max_valid {
+                if serial >= win.acked_serial {
+                    win.acked_serial = serial;
+                }
+                if win.pending_configure.is_some_and(|c| c.serial <= serial) {
+                    win.pending_configure = None;
+                }
             }
         }
         win.committed_size = committed_size;
@@ -919,6 +1042,9 @@ impl WmState {
                     self.after_output_change(output);
                 }
             }
+            WmAction::RemoveOutput(output) => {
+                self.remove_output(output);
+            }
             WmAction::DropWindow {
                 window,
                 workspace,
@@ -1059,6 +1185,11 @@ impl WmState {
         self.window_workspace.insert(id, to);
         if let Some(from) = from.filter(|&f| f != to) {
             self.update_view_target(from);
+            if let Some(from_out) = self.workspaces.get(&from).map(|w| w.output) {
+                if from_out != output {
+                    self.normalize_workspaces(from_out);
+                }
+            }
         }
         if !self.is_active_workspace(to) {
             self.switch_workspace(to);
@@ -1129,11 +1260,12 @@ impl WmState {
         let Some(out) = self.outputs.get(&output) else {
             return (Rect2D::ZERO, Vec::new());
         };
-        let matching: Vec<&LayerSurface> = self
+        let mut matching: Vec<&LayerSurface> = self
             .layers
             .values()
             .filter(|ls| ls.output == output)
             .collect();
+        matching.sort_by_key(|ls| (ls.layer, ls.id));
         arrange_layers(out.logical_size, &matching)
     }
 
@@ -1240,7 +1372,13 @@ impl WmState {
                 let (cw, ch) = win.constraints.clamp_size(p.bounds.width, p.bounds.height);
                 win.pose = p.pose;
                 win.bounds = Bounds3D::volume(cw, ch, p.bounds.depth);
-                win.clip = Some(ClipBox::from_slab(win.pose, win.bounds));
+                // Clip to the layout slot so oversized min-width constraints never bleed over neighbors.
+                let clip_bounds = Bounds3D::volume(
+                    p.bounds.width.min(cw),
+                    p.bounds.height.min(ch),
+                    p.bounds.depth,
+                );
+                win.clip = Some(ClipBox::from_slab(win.pose, clip_bounds));
                 win.visible = p.shown;
                 win.local_rect = p.local_rect;
                 win.flags.focused = focus == Some(p.id);

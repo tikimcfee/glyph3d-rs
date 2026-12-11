@@ -28,7 +28,8 @@ use glyph_wm::{CameraProjection, WindowId};
 
 use crate::batch::{
     floor_grid, floor_model, hud_view_proj, push_ui_rects, slab_model, z, CellInstance,
-    DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE, FLAG_TEXTURE_SRGB_VALUES,
+    DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE, FLAG_PREMULTIPLIED,
+    FLAG_TEXTURE_SRGB_VALUES,
 };
 use crate::fonts::load_stage_font;
 use crate::frame::{ComposeFrame, WindowContent, WindowDraw};
@@ -822,7 +823,7 @@ impl StageCompositor {
 
         // Backing panel, content shapes and title-bar rects.
         let panel_fill = match &w.content {
-            WindowContent::Terminal { screen, .. } => unpack_rgba(screen.default_bg),
+            WindowContent::Terminal { screen, .. } => unpack_rgba(screen.default_bg | 0xFF00_0000),
             _ => theme.bg_panel.0,
         };
         let radius = theme.radius_md;
@@ -910,6 +911,7 @@ impl StageCompositor {
                 texture_id,
                 size_px,
                 expect_px,
+                premultiplied,
             } => {
                 if let Some(tex) = self.textures.get(texture_id) {
                     let mut q = base;
@@ -924,6 +926,9 @@ impl StageCompositor {
                     q.params[1] = z::CONTENT + 0.01;
                     if tex.encoding == TextureEncoding::SrgbValues {
                         q.add_flags(FLAG_TEXTURE_SRGB_VALUES);
+                    }
+                    if *premultiplied {
+                        q.add_flags(FLAG_PREMULTIPLIED);
                     }
                     let qd = plan.push_draw(q);
                     plan.world.push(Cmd::Quad {

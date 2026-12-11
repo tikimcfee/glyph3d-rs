@@ -198,9 +198,13 @@ impl Cli {
                 .then_some(self.wall_extra_ns.as_slice()),
             &self.wall_ns,
         );
-        if self.stage {
+        if self.stage
+            || self.stage_repo.is_some()
+            || self.stage_socket.is_some()
+            || self.stage_perspective
+        {
             return CliCommand::Stage {
-                namespace: self.wall_ns.clone(),
+                namespace: self.stage_ns.clone(),
                 repo_dir: self.stage_repo.clone().or_else(|| self.load_repo.clone()),
                 control_socket: self.stage_socket.clone(),
                 initial_perspective: self.stage_perspective,

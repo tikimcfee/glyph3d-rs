@@ -25,7 +25,7 @@ use glyph_wm::{
 };
 use term_cells::Screen;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::WindowId as WinitWindowId;
@@ -39,8 +39,6 @@ use crate::providers::{HostProvider, Scene3DProvider, TerminalHub};
 use crate::screens::{default_camera_for_viewport, ScreenSet};
 use crate::StageOptions;
 
-const STRIP_LERP_RATE: f32 = 14.0;
-const STRIP_EPS: f32 = 0.25;
 const CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
 
 /// User events waking the `winit` event loop from background threads (zero polling).
@@ -69,6 +67,7 @@ pub struct StageApp {
     control_server: Option<ControlServer>,
     output_huds: HashMap<OutputId, OutputHudIds>,
     hud_hit_regions: HashMap<OutputId, Vec<HudHitRegion>>,
+    window_titlebars: HashMap<WindowId, UiDrawList>,
     pointer_router: PointerRouter,
     modifiers: ModifiersState,
     cursor_pos: HashMap<WinitWindowId, Vec2>,
@@ -101,6 +100,7 @@ impl StageApp {
             control_server: None,
             output_huds: HashMap::new(),
             hud_hit_regions: HashMap::new(),
+            window_titlebars: HashMap::new(),
             pointer_router: PointerRouter::new(),
             modifiers: ModifiersState::empty(),
             cursor_pos: HashMap::new(),
@@ -230,14 +230,21 @@ impl StageApp {
         initial_cam.projection = self.wm.projection;
 
         let gpu_ref = self.gpu.as_ref().ok_or("GPU context not initialized")?;
-        let (_win_id, actual_logical, scale_factor, _format) = self.screens.open_output(
+        let (_win_id, actual_logical, scale_factor, _format) = match self.screens.open_output(
             event_loop,
             gpu_ref,
             out_id,
             &title,
             logical_size,
             initial_cam,
-        )?;
+        ) {
+            Ok(opened) => opened,
+            Err(err) => {
+                self.wm.dispatch(WmAction::RemoveOutput(out_id));
+                self.drain_wm_effects();
+                return Err(err);
+            }
+        };
 
         if let Some(screen) = self.screens.get_mut(out_id) {
             let mut cam = default_camera_for_viewport(actual_logical);
@@ -421,10 +428,25 @@ impl StageApp {
             .compositor
             .as_mut()
             .ok_or_else(|| "StageCompositor not initialized".to_owned())?;
-        let provider =
+        let scale_factor = self
+            .wm
+            .seat
+            .active_output
+            .and_then(|o| self.screens.get(o))
+            .map_or(1.0, |s| s.scale_factor);
+        let mut provider =
             Scene3DProvider::open_repo(gpu, compositor, sid, tex_id, &dir, title, (800, 600))?;
-        self.register_provider_window(HostProvider::Scene3D(Box::new(provider)), None)
-            .ok_or_else(|| "no active workspace available to host 3D Repo window".to_owned())
+        provider.set_scale_factor(scale_factor);
+        if let Some(win_and_sid) =
+            self.register_provider_window(HostProvider::Scene3D(Box::new(provider)), None)
+        {
+            Ok(win_and_sid)
+        } else {
+            if let Some(comp) = self.compositor.as_mut() {
+                comp.unregister_texture(tex_id);
+            }
+            Err("no active workspace available to host 3D Repo window".to_owned())
+        }
     }
 
     fn dispatch_host_key_command(
@@ -604,8 +626,13 @@ impl StageApp {
         for effect in effects {
             match effect {
                 WmEffect::ConfigureWindow {
-                    surface, configure, ..
+                    surface,
+                    mut configure,
+                    ..
                 } => {
+                    if !configure.flags.fullscreen {
+                        configure.height = (configure.height - self.theme.titlebar_height).max(1.0);
+                    }
                     if let Some(provider) = self.providers.get_mut(&surface) {
                         provider
                             .as_provider_mut()
@@ -613,13 +640,18 @@ impl StageApp {
                     }
                 }
                 WmEffect::CloseSurface { window, surface } => {
+                    self.pointer_router.clear_window(window);
+                    self.window_titlebars.remove(&window);
                     if let Some(mut provider) = self.providers.remove(&surface) {
                         provider
                             .as_provider_mut()
                             .handle_message(CompositorMessage::CloseRequested { surface });
                         if let Some(comp) = self.compositor.as_mut() {
                             provider.unregister_gpu(comp);
+                            comp.forget_window(window);
                         }
+                    } else if let Some(comp) = self.compositor.as_mut() {
+                        comp.forget_window(window);
                     }
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::WindowClosed { window });
@@ -686,45 +718,30 @@ impl StageApp {
     }
 
     fn step_animations(&mut self, dt_secs: f32) -> bool {
-        let mut animating = false;
         let dt = dt_secs.clamp(0.0, 0.1);
-        let alpha = 1.0 - (-STRIP_LERP_RATE * dt).exp();
-
-        // Smooth workspace horizontal strip offset interpolation.
-        for ws in self.wm.workspaces.values_mut() {
-            let diff = ws.target_view_offset - ws.view_offset;
-            if diff.abs() <= STRIP_EPS {
-                if diff != 0.0 {
-                    ws.view_offset = ws.target_view_offset;
-                    animating = true;
-                }
-            } else {
-                ws.view_offset += diff * alpha;
-                animating = true;
-            }
+        // `WmState::tick` is the single owner of workspace `view_offset` easing and re-placement.
+        let mut animating = self.wm.tick(dt);
+        if animating {
+            self.drain_wm_effects();
         }
 
-        // Sync each output's target camera with active workspace strip offset and overview state.
+        // Sync each output's target camera to the active workspace's output anchor (never adding
+        // `view_offset`, which `WmState` already applies to window poses, and never shifting Y by
+        // `bar_height`).
         let output_ids = self.screens.output_ids();
         for out_id in output_ids {
-            if let Some(out) = self.wm.outputs.get(&out_id) {
-                let ws_offset = self
-                    .wm
-                    .workspaces
-                    .get(&out.active_workspace)
-                    .map_or(0.0, |ws| ws.view_offset);
-                let ws_origin = self
-                    .wm
-                    .workspaces
-                    .get(&out.active_workspace)
-                    .map_or(glam::Vec3::ZERO, |ws| ws.world_origin);
+            if let (Some(out), Some(anchor)) = (
+                self.wm.outputs.get(&out_id),
+                self.wm.active_output_anchor(out_id),
+            ) {
                 let overview = out.overview;
                 let proj = self.wm.projection;
                 if let Some(screen) = self.screens.get_mut(out_id) {
                     screen.target_camera.projection = proj;
                     screen.target_camera.zoom = if overview { 0.55 } else { 1.0 };
-                    screen.target_camera.target.x = ws_offset + screen.logical_size.0 * 0.5;
-                    screen.target_camera.target.y = ws_origin.y - screen.logical_size.1 * 0.5;
+                    screen.target_camera.target.x = anchor.x + screen.logical_size.0 * 0.5;
+                    screen.target_camera.target.y = anchor.y - screen.logical_size.1 * 0.5;
+                    screen.target_camera.target.z = anchor.z;
                     if screen.step_camera(dt) {
                         animating = true;
                     }
@@ -802,10 +819,10 @@ impl StageApp {
                         Some(MinimapWindow {
                             window_id: wid.0,
                             rect: [
-                                w.pose.translation.x,
-                                -w.pose.translation.y,
-                                w.bounds.width,
-                                w.bounds.height,
+                                w.local_rect.x,
+                                w.local_rect.y,
+                                w.local_rect.width,
+                                w.local_rect.height,
                             ],
                             focused: w.flags.focused,
                             urgent: w.flags.urgent,
@@ -828,6 +845,9 @@ impl StageApp {
 
         let mut built = Vec::with_capacity(placed_layers.len());
         for placed in placed_layers {
+            if !matches!(placed.layer, LayerZ::Top | LayerZ::Overlay) {
+                continue;
+            }
             let dl = if hud_ids.is_some_and(|ids| ids.status_bar == placed.id) {
                 build_status_bar(&status_model, placed.rect.width, &self.theme)
             } else if hud_ids.is_some_and(|ids| ids.minimap == placed.id) {
@@ -845,6 +865,12 @@ impl StageApp {
     }
 
     fn render_output(&mut self, output_id: OutputId) {
+        if self.screens.get(output_id).is_some_and(|s| {
+            let sz = s.window.inner_size();
+            sz.width == 0 || sz.height == 0
+        }) {
+            return;
+        }
         let built_huds = self.build_hud_for_output(output_id);
         let hit_regions: Vec<HudHitRegion> = built_huds
             .iter()
@@ -878,6 +904,7 @@ impl StageApp {
             clip: Option<glyph_wm::ClipBox>,
             focused: bool,
             urgent: bool,
+            fullscreen: bool,
             opacity: f32,
             title_bar: UiDrawList,
             screen: Option<(Arc<Screen>, (f32, f32))>,
@@ -899,15 +926,28 @@ impl StageApp {
                 let Some(win) = self.wm.windows.get(&win_id) else {
                     continue;
                 };
+                if !win.visible {
+                    continue;
+                }
+                let tabs: Vec<(u64, String, bool)> = self
+                    .wm
+                    .tab_siblings(win.id)
+                    .into_iter()
+                    .filter_map(|tid| {
+                        let tw = self.wm.windows.get(&tid)?;
+                        Some((tid.0, tw.title.clone(), tid == win.id))
+                    })
+                    .collect();
                 let title_model = TitleBarModel {
                     window_id: win.id.0,
                     title: win.title.clone(),
                     app_id: win.app_id.clone(),
                     focused: win.flags.focused,
                     urgent: win.flags.urgent,
-                    tabs: Vec::new(),
+                    tabs,
                 };
                 let title_bar = build_title_bar(&title_model, win.bounds.width, &self.theme);
+                self.window_titlebars.insert(win.id, title_bar.clone());
                 let (screen, texture) = match self.providers.get(&win.surface) {
                     Some(slot) => {
                         let s = slot.as_provider().cell_screen().zip(slot.cell_size());
@@ -923,6 +963,7 @@ impl StageApp {
                     clip: win.clip,
                     focused: win.flags.focused,
                     urgent: win.flags.urgent,
+                    fullscreen: win.flags.fullscreen,
                     opacity: win.opacity,
                     title_bar,
                     screen,
@@ -946,6 +987,7 @@ impl StageApp {
                         texture_id: tex.texture_id,
                         size_px: (tex.width, tex.height),
                         expect_px: tex.expect_px,
+                        premultiplied: tex.premultiplied,
                     }
                 } else {
                     WindowContent::Placeholder {
@@ -961,7 +1003,7 @@ impl StageApp {
                     focused: pw.focused,
                     urgent: pw.urgent,
                     opacity: pw.opacity,
-                    title_bar: Some(&pw.title_bar),
+                    title_bar: (!pw.fullscreen).then_some(&pw.title_bar),
                     content,
                 }
             })
@@ -1107,10 +1149,11 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 if let Some(closed_out) = self.screens.close_window(window_id) {
                     self.hud_hit_regions.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
-                    self.wm.outputs.remove(&closed_out);
-                    if self.wm.seat.active_output == Some(closed_out) {
-                        self.wm.seat.active_output = self.wm.outputs.keys().next().copied();
+                    if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed_out) {
+                        self.alt_orbit_drag = None;
                     }
+                    self.wm.dispatch(WmAction::RemoveOutput(closed_out));
+                    self.drain_wm_effects();
                 }
                 self.cursor_pos.remove(&window_id);
                 if self.screens.is_empty() {
@@ -1119,6 +1162,47 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
             WindowEvent::Focused(true) => {
                 self.wm.seat.active_output = Some(output_id);
+                if let Some(win_id) = self.wm.seat.keyboard_focus {
+                    if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
+                        if let Some(provider) = self.providers.get_mut(&surface) {
+                            provider
+                                .as_provider_mut()
+                                .handle_message(CompositorMessage::Focus {
+                                    surface,
+                                    focused: true,
+                                });
+                        }
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
+                self.alt_orbit_drag = None;
+                if let Some(leave) = self.pointer_router.clear_hover() {
+                    self.route_surface_events(vec![leave]);
+                }
+                if let Some(win_id) = self.wm.seat.keyboard_focus {
+                    if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
+                        if let Some(provider) = self.providers.get_mut(&surface) {
+                            provider
+                                .as_provider_mut()
+                                .handle_message(CompositorMessage::Focus {
+                                    surface,
+                                    focused: false,
+                                });
+                        }
+                    }
+                }
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if !text.is_empty() {
+                    if let Some(win_id) = self.wm.seat.keyboard_focus {
+                        if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
+                            self.route_surface_events(vec![(surface, SurfaceInput::Paste(text))]);
+                            self.screens.mark_redraw(output_id);
+                        }
+                    }
+                }
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_ref() {
@@ -1130,6 +1214,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             logical_size,
                             scale_factor: scale,
                         });
+                        for provider in self.providers.values_mut() {
+                            provider.set_scale_factor(scale);
+                        }
                         self.drain_wm_effects();
                     }
                 }
@@ -1152,6 +1239,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             logical_size,
                             scale_factor: scale,
                         });
+                        for provider in self.providers.values_mut() {
+                            provider.set_scale_factor(scale);
+                        }
                         self.drain_wm_effects();
                     }
                 }
@@ -1197,9 +1287,13 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                         self.alt_orbit_drag = Some((output_id, logical_pt));
                         if let Some(scr) = self.screens.get_mut(output_id) {
                             apply_alt_orbit_drag(&mut scr.target_camera, delta);
-                            self.wm.projection = CameraProjection::Perspective;
                             scr.needs_redraw = true;
                             scr.window.request_redraw();
+                        }
+                        if self.wm.projection != CameraProjection::Perspective {
+                            self.wm
+                                .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+                            self.drain_wm_effects();
                         }
                         return;
                     }
@@ -1247,7 +1341,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     } else if self.alt_orbit_drag.take().is_some() {
                         return;
                     }
-                } else if !pressed && self.alt_orbit_drag.take().is_some() {
+                } else if !pressed
+                    && btn == glyph_port::MouseButton::Left
+                    && self.alt_orbit_drag.take().is_some()
+                {
                     return;
                 }
 
@@ -1269,6 +1366,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     &camera,
                     &self.wm,
                     &hud,
+                    &self.window_titlebars,
                     self.theme.titlebar_height,
                     btn,
                     pressed,

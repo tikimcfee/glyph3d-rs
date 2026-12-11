@@ -349,10 +349,20 @@ impl StripLayout {
             self.prev_on_removal = Some(from);
             self.came_from = Some(from);
             self.active = idx;
-        } else if idx <= self.active {
-            self.active += 1;
-            self.prev_on_removal = None;
-            self.came_from = None;
+        } else if !activate {
+            if idx <= self.active {
+                self.active += 1;
+            }
+            if let Some(prev) = &mut self.prev_on_removal {
+                if idx <= *prev {
+                    *prev += 1;
+                }
+            }
+            if let Some(cf) = &mut self.came_from {
+                if idx <= *cf {
+                    *cf += 1;
+                }
+            }
         }
         idx
     }
@@ -407,16 +417,25 @@ impl StripLayout {
         } else if c == self.active {
             self.active = match prev {
                 Some(prev) if prev != c => {
-                    if prev > c {
-                        prev - 1
+                    let target = if prev > c { prev - 1 } else { prev };
+                    if target < self.columns.len() {
+                        target
                     } else {
-                        prev
+                        c.min(self.columns.len() - 1)
                     }
                 }
                 _ => c.min(self.columns.len() - 1),
             };
-        } else if c < self.active {
-            self.active -= 1;
+        } else {
+            if c < self.active {
+                self.active -= 1;
+            }
+            self.prev_on_removal = match prev {
+                Some(p) if p == c => None,
+                Some(p) if p > c && p - 1 < self.columns.len() => Some(p - 1),
+                Some(p) if p < self.columns.len() => Some(p),
+                _ => None,
+            };
         }
         true
     }
@@ -474,8 +493,14 @@ impl StripLayout {
         let right = &mut self.columns[c + 1];
         let mut pane = right.panes.remove(0);
         if right.panes.is_empty() {
-            self.columns.remove(c + 1);
+            let removed = c + 1;
+            self.columns.remove(removed);
             self.came_from = None;
+            self.prev_on_removal = match self.prev_on_removal {
+                Some(p) if p == removed => None,
+                Some(p) if p > removed => Some(p - 1),
+                other => other,
+            };
         } else if right.active > 0 {
             right.active -= 1;
         }
@@ -501,8 +526,14 @@ impl StripLayout {
             col.active = col.panes.len() - 1;
         }
         let width = col.width;
-        self.columns.insert(c + 1, Column::of(pane.id, width));
+        let inserted = c + 1;
+        self.columns.insert(inserted, Column::of(pane.id, width));
         self.came_from = None;
+        if let Some(p) = &mut self.prev_on_removal {
+            if inserted <= *p {
+                *p += 1;
+            }
+        }
         true
     }
 
@@ -1115,6 +1146,29 @@ impl LayoutEngine for StripLayout {
         })
     }
 
+    fn drag_hint_for(
+        &self,
+        dragged: WindowId,
+        local_pt: Vec2,
+        input: LayoutInput,
+    ) -> Option<LayoutHint> {
+        let mut preview = self.clone();
+        preview.remove(dragged);
+        preview.drag_hint(local_pt, input)
+    }
+
+    fn tab_siblings(&self, id: WindowId) -> Vec<WindowId> {
+        let Some((c, _)) = self.find(id) else {
+            return Vec::new();
+        };
+        let col = &self.columns[c];
+        if col.display == Display::Tabbed && col.panes.len() > 1 {
+            col.panes.iter().map(|p| p.id).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn drop_window(&mut self, id: WindowId, local_pt: Vec2, input: LayoutInput) -> bool {
         self.remove(id);
         let view = (input.working_area.width, input.working_area.height);
@@ -1145,10 +1199,14 @@ impl LayoutEngine for StripLayout {
                 if loaded.active >= loaded.columns.len() {
                     loaded.active = loaded.columns.len().saturating_sub(1);
                 }
+                loaded.prev_on_removal =
+                    loaded.prev_on_removal.filter(|&p| p < loaded.columns.len());
+                loaded.came_from = loaded.came_from.filter(|&p| p < loaded.columns.len());
                 for col in &mut loaded.columns {
                     if col.active >= col.panes.len() {
                         col.active = col.panes.len().saturating_sub(1);
                     }
+                    col.preset = col.preset.filter(|&p| p < loaded.width_presets.len());
                 }
                 *self = loaded;
                 true

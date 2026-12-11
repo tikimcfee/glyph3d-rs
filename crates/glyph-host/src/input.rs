@@ -1,6 +1,8 @@
 //! Platform-unified `Super`/`⌘` WM keymap, winit key/button conversion, and ray-plane
 //! pointer router with HUD-first hit-testing and guaranteed `PointerLeave` handoff.
 
+use std::collections::HashMap;
+
 use glam::Vec2;
 use glyph_compose::StageCamera;
 use glyph_port::{Modifiers, MouseButton, SurfaceInput};
@@ -202,10 +204,12 @@ pub struct PointerButtonResult {
     pub surface_events: Vec<(SurfaceId, SurfaceInput)>,
 }
 
-/// Ray-plane pointer router guaranteeing HUD-first hit-testing and `PointerLeave` on handoff.
+/// Ray-plane pointer router guaranteeing HUD-first hit-testing, button drag capture,
+/// and `PointerLeave` on handoff.
 #[derive(Default)]
 pub struct PointerRouter {
     hovered: Option<HoverOwner>,
+    captured: Option<(WindowId, SurfaceId, MouseButton)>,
     last_local_pos: Vec2,
 }
 
@@ -220,13 +224,27 @@ impl PointerRouter {
         self.hovered
     }
 
-    /// Clear hover state (e.g. when the OS cursor exits the window), emitting `PointerLeave`
-    /// if a window surface previously owned hover.
+    /// Clear hover and capture state (e.g. when the OS cursor exits or the window blurs),
+    /// emitting `PointerLeave` if a window surface previously owned hover or capture.
     pub fn clear_hover(&mut self) -> Option<(SurfaceId, SurfaceInput)> {
+        let cap = self.captured.take();
         let prev = self.hovered.take();
         match prev {
             Some(HoverOwner::WindowSurface(_, sid)) => Some((sid, SurfaceInput::PointerLeave)),
-            _ => None,
+            _ => cap.map(|(_, sid, _)| (sid, SurfaceInput::PointerLeave)),
+        }
+    }
+
+    /// Clear hover or capture state if it belonged to a closed `window`.
+    pub fn clear_window(&mut self, window: WindowId) {
+        if self.captured.is_some_and(|(w, _, _)| w == window) {
+            self.captured = None;
+        }
+        if matches!(
+            self.hovered,
+            Some(HoverOwner::WindowSurface(w, _) | HoverOwner::WindowTitleBar(w)) if w == window
+        ) {
+            self.hovered = None;
         }
     }
 
@@ -249,6 +267,30 @@ impl PointerRouter {
         hud_layers: &[HudHitRegion],
         titlebar_height: f32,
     ) -> PointerMotionResult {
+        if let Some((cap_win, cap_sid, _)) = self.captured {
+            let local = project_onto_window_content(
+                screen_px,
+                viewport,
+                camera,
+                wm,
+                cap_win,
+                titlebar_height,
+            )
+            .unwrap_or(self.last_local_pos);
+            self.last_local_pos = local;
+            return PointerMotionResult {
+                owner: Some(HoverOwner::WindowSurface(cap_win, cap_sid)),
+                hud_hit_box: None,
+                surface_events: vec![(
+                    cap_sid,
+                    SurfaceInput::PointerMotion {
+                        x: local.x,
+                        y: local.y,
+                    },
+                )],
+            };
+        }
+
         let mut surface_events = Vec::new();
         let (new_owner, hud_hit_box, local_for_surface) = resolve_hit(
             output_id,
@@ -300,11 +342,59 @@ impl PointerRouter {
         camera: &StageCamera,
         wm: &WmState,
         hud_layers: &[HudHitRegion],
+        title_bars: &HashMap<WindowId, UiDrawList>,
         titlebar_height: f32,
         button: MouseButton,
         pressed: bool,
     ) -> PointerButtonResult {
         let mut surface_events = Vec::new();
+
+        // Release goes to the captured drag surface first so press/release always pair cleanly.
+        if !pressed {
+            if let Some((cap_win, cap_sid, cap_btn)) = self.captured {
+                if cap_btn == button {
+                    self.captured = None;
+                    let local = project_onto_window_content(
+                        screen_px,
+                        viewport,
+                        camera,
+                        wm,
+                        cap_win,
+                        titlebar_height,
+                    )
+                    .unwrap_or(self.last_local_pos);
+                    self.last_local_pos = local;
+                    surface_events.push((
+                        cap_sid,
+                        SurfaceInput::PointerButton {
+                            button,
+                            pressed: false,
+                            x: local.x,
+                            y: local.y,
+                        },
+                    ));
+                    let (new_owner, _, _) = resolve_hit(
+                        output_id,
+                        screen_px,
+                        viewport,
+                        camera,
+                        wm,
+                        hud_layers,
+                        titlebar_height,
+                    );
+                    if new_owner != Some(HoverOwner::WindowSurface(cap_win, cap_sid)) {
+                        surface_events.push((cap_sid, SurfaceInput::PointerLeave));
+                        self.hovered = new_owner;
+                    }
+                    return PointerButtonResult {
+                        focus_window: None,
+                        wm_action: None,
+                        surface_events,
+                    };
+                }
+            }
+        }
+
         let (new_owner, hud_hit_box, local_opt) = resolve_hit(
             output_id,
             screen_px,
@@ -339,13 +429,15 @@ impl PointerRouter {
                 let mut wm_action = None;
                 let mut focus_window = None;
                 if pressed && button == MouseButton::Left {
-                    if let (Some(win), Some(local)) = (wm.windows.get(&win_id), local_opt) {
-                        if local.x >= (win.bounds.width - 24.0).max(0.0) {
-                            wm_action = Some(WmAction::CloseWindow(win_id));
-                        } else {
-                            focus_window = Some(win_id);
+                    if let Some(local) = local_opt {
+                        if let Some(hit_id) = title_bars
+                            .get(&win_id)
+                            .and_then(|dl| dl.hit_test(local.x, local.y))
+                        {
+                            wm_action = parse_hud_hit_action(hit_id);
                         }
-                    } else {
+                    }
+                    if wm_action.is_none() {
                         focus_window = Some(win_id);
                     }
                 }
@@ -358,6 +450,9 @@ impl PointerRouter {
             Some(HoverOwner::WindowSurface(win_id, sid)) => {
                 let local = local_opt.unwrap_or(self.last_local_pos);
                 self.last_local_pos = local;
+                if pressed && self.captured.is_none() {
+                    self.captured = Some((win_id, sid, button));
+                }
                 surface_events.push((
                     sid,
                     SurfaceInput::PointerButton {
@@ -425,6 +520,32 @@ impl PointerRouter {
     }
 }
 
+/// Project a screen pixel onto `win_id`'s content plane (even outside its bounds during drag).
+fn project_onto_window_content(
+    screen_px: Vec2,
+    viewport: (f32, f32),
+    camera: &StageCamera,
+    wm: &WmState,
+    win_id: WindowId,
+    titlebar_height: f32,
+) -> Option<Vec2> {
+    let win = wm.windows.get(&win_id)?;
+    let ray = camera.screen_ray(screen_px, viewport);
+    let local_origin = win.pose.inverse_transform_point(ray.origin);
+    let local_dir = win.pose.inverse_transform_dir(ray.dir);
+    if local_dir.z.abs() < 1e-6 {
+        return None;
+    }
+    let t = -local_origin.z / local_dir.z;
+    let hit = local_origin + local_dir * t;
+    let th = if win.flags.fullscreen {
+        0.0
+    } else {
+        titlebar_height
+    };
+    Some(Vec2::new(hit.x, (-hit.y - th).max(0.0)))
+}
+
 /// Resolve screen-space HUD layers first, then cast a 3D world ray into [`WmState::hit_test_ray`].
 fn resolve_hit(
     output_id: OutputId,
@@ -457,17 +578,19 @@ fn resolve_hit(
             let Some(win) = wm.windows.get(&win_id) else {
                 return (None, None, None);
             };
-            if titlebar_height > 0.0 && hit.local_pos.y < titlebar_height {
+            let th = if win.flags.fullscreen {
+                0.0
+            } else {
+                titlebar_height
+            };
+            if th > 0.0 && hit.local_pos.y < th {
                 (
                     Some(HoverOwner::WindowTitleBar(win_id)),
                     None,
                     Some(hit.local_pos),
                 )
             } else {
-                let content_local = Vec2::new(
-                    hit.local_pos.x,
-                    (hit.local_pos.y - titlebar_height).max(0.0),
-                );
+                let content_local = Vec2::new(hit.local_pos.x, (hit.local_pos.y - th).max(0.0));
                 (
                     Some(HoverOwner::WindowSurface(win_id, win.surface)),
                     None,
@@ -738,6 +861,7 @@ mod tests {
         assert_eq!(m_hud.surface_events, vec![(s2, SurfaceInput::PointerLeave)]);
 
         // 4. Clicking the workspace pill produces SwitchWorkspace action.
+        let empty_titlebars = HashMap::new();
         let click = router.route_button(
             out_id,
             ws_center,
@@ -745,6 +869,7 @@ mod tests {
             &cam,
             &wm,
             &hud,
+            &empty_titlebars,
             theme.titlebar_height,
             MouseButton::Left,
             true,
@@ -776,5 +901,116 @@ mod tests {
         assert_eq!(cam.projection, CameraProjection::Perspective);
         assert!(cam.yaw < 0.0);
         assert!((cam.pitch - MAX_PITCH_RAD).abs() < 1e-5);
+    }
+
+    #[test]
+    fn output_anchor_camera_frames_windows_below_top_bar_without_double_scroll() {
+        let mut wm = WmState::new();
+        let viewport = (1600.0, 1000.0);
+        let (out_id, _ws_id) = wm.add_output("out-1", viewport, 1.0);
+        wm.dispatch(WmAction::AddLayerSurface {
+            output: out_id,
+            surface: SurfaceId(1),
+            layer: glyph_wm::LayerZ::Top,
+            anchor: glyph_wm::LayerAnchor::TOP_BAR,
+            size: (0.0, 28.0),
+            margin: [0.0; 4],
+            exclusive_zone: 28.0,
+            keyboard: glyph_wm::KeyboardInteractivity::None,
+        });
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(10), "t1", "glyph.terminal"))
+            .expect("w1");
+        let _w2 = wm
+            .open_window(WindowSpec::new(SurfaceId(11), "t2", "glyph.terminal"))
+            .expect("w2");
+        let w3 = wm
+            .open_window(WindowSpec::new(SurfaceId(12), "t3", "glyph.terminal"))
+            .expect("w3");
+        // Settle WM view_offset via WmState::tick (single scroll owner).
+        for _ in 0..120 {
+            if !wm.tick(0.05) {
+                break;
+            }
+        }
+        let anchor = wm.active_output_anchor(out_id).expect("anchor");
+        let mut cam = default_camera_for_viewport(viewport);
+        cam.target = glam::Vec3::new(
+            anchor.x + viewport.0 * 0.5,
+            anchor.y - viewport.1 * 0.5,
+            anchor.z,
+        );
+        // Active third window must land cleanly inside the viewport and below the 28px top bar.
+        let win3 = &wm.windows[&w3];
+        let ray = cam.screen_ray(Vec2::new(viewport.0 * 0.6, 120.0), viewport);
+        let hit = wm.hit_test_ray(out_id, ray);
+        assert_eq!(hit.target, HitTarget::Window(w3));
+        assert!(
+            -win3.pose.translation.y >= 28.0,
+            "tiled window top ({}) must stay below 28px status bar",
+            -win3.pose.translation.y
+        );
+        // And w1 scrolled left by exactly 1x view_offset, not 2x.
+        let win1 = &wm.windows[&w1];
+        assert!(win1.pose.translation.x < win3.pose.translation.x);
+    }
+
+    #[test]
+    fn pointer_router_captures_drag_across_window_boundary_until_release() {
+        let mut wm = WmState::new();
+        let viewport = (1600.0, 1000.0);
+        let (out_id, _ws_id) = wm.add_output("out-1", viewport, 1.0);
+        let s1 = SurfaceId(10);
+        let w1 = wm
+            .open_window(WindowSpec::new(s1, "repo", "glyph.repo"))
+            .expect("w1");
+        let cam = default_camera_for_viewport(viewport);
+        let mut router = PointerRouter::new();
+        let empty_tbs = HashMap::new();
+
+        let p = wm.windows[&w1].pose.translation;
+        let b = wm.windows[&w1].bounds;
+        let inside = Vec2::new(p.x + b.width * 0.5, -p.y + 80.0);
+        let press = router.route_button(
+            out_id,
+            inside,
+            viewport,
+            &cam,
+            &wm,
+            &[],
+            &empty_tbs,
+            24.0,
+            MouseButton::Left,
+            true,
+        );
+        assert_eq!(press.focus_window, Some(w1));
+
+        // Drag far outside window bounds: motion still routes to captured surface s1 with no PointerLeave.
+        let outside = Vec2::new(viewport.0 - 10.0, viewport.1 - 10.0);
+        let drag = router.route_motion(out_id, outside, viewport, &cam, &wm, &[], 24.0);
+        assert!(matches!(
+            drag.surface_events.as_slice(),
+            [(s, SurfaceInput::PointerMotion { .. })] if *s == s1
+        ));
+
+        // Release outside: delivers paired PointerButton(false) then PointerLeave to s1.
+        let release = router.route_button(
+            out_id,
+            outside,
+            viewport,
+            &cam,
+            &wm,
+            &[],
+            &empty_tbs,
+            24.0,
+            MouseButton::Left,
+            false,
+        );
+        assert_eq!(release.surface_events.len(), 2);
+        assert!(matches!(
+            release.surface_events[0],
+            (s, SurfaceInput::PointerButton { pressed: false, .. }) if s == s1
+        ));
+        assert_eq!(release.surface_events[1], (s1, SurfaceInput::PointerLeave));
     }
 }

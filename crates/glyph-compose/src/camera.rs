@@ -52,12 +52,10 @@ impl StageCamera {
     /// Compute the perspective camera eye position in world space.
     #[must_use]
     pub fn eye_position(&self) -> Vec3 {
-        let cos_p = self.pitch.cos();
-        let offset = Vec3::new(
-            self.yaw.sin() * cos_p,
-            -self.pitch.sin(),
-            self.yaw.cos() * cos_p,
-        ) * self.distance.max(10.0);
+        let pitch = self.pitch.clamp(-1.55, 1.55);
+        let cos_p = pitch.cos();
+        let offset = Vec3::new(self.yaw.sin() * cos_p, -pitch.sin(), self.yaw.cos() * cos_p)
+            * self.distance.max(10.0);
         self.target + offset
     }
 
@@ -68,8 +66,9 @@ impl StageCamera {
         let vp_h = viewport.1.max(1.0);
         match self.projection {
             CameraProjection::Ortho => {
-                let sx = 2.0 * self.zoom / vp_w;
-                let sy = 2.0 * self.zoom / vp_h;
+                let zoom = self.zoom.max(1e-4);
+                let sx = 2.0 * zoom / vp_w;
+                let sy = 2.0 * zoom / vp_h;
                 let z_span = (DEFAULT_Z_MAX - DEFAULT_Z_MIN).max(1.0);
                 let sz = 1.0 / z_span;
                 let tx = -self.target.x * sx;
@@ -87,7 +86,8 @@ impl StageCamera {
                 let view = glam::camera::rh::view::look_at_mat4(eye, self.target, Vec3::Y);
                 let aspect = vp_w / vp_h;
                 // Reverse-Z finite perspective (near -> 1.0, far -> 0.0) for WebGPU [0, 1] depth.
-                let f = 1.0 / (self.fov_y * 0.5).tan();
+                let fov_y = self.fov_y.clamp(0.05, 3.0);
+                let f = 1.0 / (fov_y * 0.5).tan();
                 let near = self.near.max(0.1);
                 let far = self.far.max(near + 1.0);
                 let c = near / (far - near);

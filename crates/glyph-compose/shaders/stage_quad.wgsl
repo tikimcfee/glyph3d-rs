@@ -16,6 +16,8 @@ const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
 // The texture holds sRGB-encoded values in a non-sRGB format (decode after sampling).
 const FLAG_TEXTURE_SRGB_VALUES: u32 = 4u;
+// Sampled texture RGB is already premultiplied by its alpha.
+const FLAG_PREMULTIPLIED: u32 = 8u;
 
 struct Draw {
     view_proj: mat4x4<f32>,
@@ -104,28 +106,39 @@ fn fs_quad(in: VsOut) -> @location(0) vec4<f32> {
     // Texel this fragment shows when the slab maps 1:1 onto expect_px texels.
     let texel = in.uv * expect_px;
 
+    let opacity = clamp(draw.params.x, 0.0, 1.0);
     var lin: vec3<f32>;
     var alpha: f32;
+    var is_premul = false;
     if texel.x < tex_px.x && texel.y < tex_px.y {
         let s = textureSampleLevel(slab_tex, slab_samp, texel / tex_px, 0.0);
-        // Sampled colour (linear unless the texture stores sRGB-encoded values).
-        lin = s.rgb;
-        if (flags & FLAG_TEXTURE_SRGB_VALUES) != 0u {
-            lin = srgb_to_linear3(s.rgb);
-        }
         alpha = s.a;
+        is_premul = (flags & FLAG_PREMULTIPLIED) != 0u;
+        if (flags & FLAG_TEXTURE_SRGB_VALUES) != 0u {
+            if is_premul && alpha > 1.0 / 1024.0 {
+                lin = srgb_to_linear3(clamp(s.rgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0))) * alpha;
+            } else {
+                lin = srgb_to_linear3(s.rgb);
+            }
+        } else {
+            lin = s.rgb;
+        }
     } else {
         lin = srgb_to_linear3(draw.color.rgb);
         alpha = draw.color.a;
     }
 
-    var rgb = lin;
-    if (flags & FLAG_TARGET_SRGB) == 0u {
-        rgb = linear_to_srgb3(lin);
-    }
-    let a = alpha * clamp(draw.params.x, 0.0, 1.0);
+    let a = alpha * opacity;
     if a <= 1.0 / 1024.0 {
         discard;
     }
-    return vec4<f32>(rgb * a, a);
+    if (flags & FLAG_TARGET_SRGB) == 0u {
+        let straight = select(lin, clamp(lin / max(alpha, 1.0 / 1024.0), vec3<f32>(0.0), vec3<f32>(1.0)), is_premul);
+        let srgb = linear_to_srgb3(straight);
+        return vec4<f32>(srgb * a, a);
+    }
+    if is_premul {
+        return vec4<f32>(lin * opacity, a);
+    }
+    return vec4<f32>(lin * a, a);
 }

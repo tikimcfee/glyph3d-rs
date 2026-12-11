@@ -127,7 +127,21 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     ) -> Vec<PlacedWindow>;
     fn view_target(&self, input: LayoutInput, current_offset: f32) -> f32;
     fn drag_hint(&self, local_pt: Vec2, input: LayoutInput) -> Option<LayoutHint>;
+    /// Compute the drag drop hint as if `dragged` were already removed from the layout,
+    /// matching [`LayoutEngine::drop_window`] exactly.
+    fn drag_hint_for(
+        &self,
+        _dragged: WindowId,
+        local_pt: Vec2,
+        input: LayoutInput,
+    ) -> Option<LayoutHint> {
+        self.drag_hint(local_pt, input)
+    }
     fn drop_window(&mut self, id: WindowId, local_pt: Vec2, input: LayoutInput) -> bool;
+    /// If `id` belongs to a tabbed group with 2+ panes, return all sibling window IDs in tab order.
+    fn tab_siblings(&self, _id: WindowId) -> Vec<WindowId> {
+        Vec::new()
+    }
     fn windows(&self) -> Vec<WindowId>;
     fn is_empty(&self) -> bool {
         self.windows().is_empty()

@@ -152,13 +152,13 @@ pub fn arrange_layers(
 
         if ls.exclusive_zone > 0.0 {
             if ls.anchor.top && !ls.anchor.bottom {
-                top += ls.exclusive_zone + mt + mb;
+                top += ls.exclusive_zone + mt;
             } else if ls.anchor.bottom && !ls.anchor.top {
-                bottom += ls.exclusive_zone + mt + mb;
+                bottom += ls.exclusive_zone + mb;
             } else if ls.anchor.left && !ls.anchor.right {
-                left += ls.exclusive_zone + ml + mr;
+                left += ls.exclusive_zone + ml;
             } else if ls.anchor.right && !ls.anchor.left {
-                right += ls.exclusive_zone + ml + mr;
+                right += ls.exclusive_zone + mr;
             }
         }
     }

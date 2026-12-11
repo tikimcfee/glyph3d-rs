@@ -70,4 +70,11 @@ impl HostProvider {
             Self::Scene3D(s) => s.is_animating(),
         }
     }
+
+    /// Update the display DPI scale factor for offscreen GPU render targets.
+    pub fn set_scale_factor(&mut self, scale_factor: f32) {
+        if let Self::Scene3D(s) = self {
+            s.set_scale_factor(scale_factor);
+        }
+    }
 }

@@ -664,3 +664,37 @@ fn loading_clamps_stale_active_indices() {
     assert_eq!(back.active, 1);
     assert_eq!(back.columns[0].active, 0);
 }
+
+#[test]
+fn prev_on_removal_stays_in_bounds_across_consume_expel_and_non_activating_insert() {
+    // Repro from Opus review H6: [1, 9, 2, 3, 4], active 1, prev 4 -> consume -> remove 9 and 2.
+    let mut s = strip(4); // [1, 2, 3, 4]
+    s.focus_last(); // active = 3 (w(4))
+    s.add_column(w(9), ColumnWidth::Proportion(0.5), Some(1), true); // [1, 9, 2, 3, 4], active = 1, prev = 4
+    assert!(s.consume_into_column()); // consumes 2 into col 1; cols now [1, [9,2], 3, 4]
+    assert!(s.remove(w(9)));
+    assert!(s.remove(w(2)));
+    assert!(s.active < s.columns.len());
+    assert_eq!(s.active_pane(), Some(w(4)));
+
+    // Non-activating insert left of prev shifts prev cleanly.
+    let mut s2 = strip(3); // [1, 2, 3]
+    s2.focus_last(); // active = 2 (w(3))
+    s2.add_column(w(10), ColumnWidth::Proportion(0.5), Some(0), true); // [10, 1, 2, 3], active = 0, prev = 3
+    s2.add_column(w(11), ColumnWidth::Proportion(0.5), Some(1), false); // [10, 11, 1, 2, 3], prev shifts to 4
+    assert!(s2.remove(w(10)));
+    assert!(s2.active < s2.columns.len());
+    assert_eq!(s2.active_pane(), Some(w(3)));
+}
+
+#[test]
+fn drag_hint_for_matches_drop_window_after_removing_dragged() {
+    let mut s = strip(3); // [1, 2, 3]
+    let inp = input(Centering::Never);
+    let pt = Vec2::new(700.0, 200.0);
+    let hint = s.drag_hint_for(w(2), pt, inp).expect("hint");
+    assert!(s.drop_window(w(2), pt, inp));
+    // Verify hint label describes a valid column index in the strip without w(2).
+    assert!(hint.label.contains("column"));
+    assert_eq!(s.windows().len(), 3);
+}

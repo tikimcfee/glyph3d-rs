@@ -71,6 +71,7 @@ pub enum WmAction {
         logical_size: (f32, f32),
         scale_factor: f32,
     },
+    RemoveOutput(OutputId),
     DropWindow {
         window: WindowId,
         workspace: WorkspaceId,

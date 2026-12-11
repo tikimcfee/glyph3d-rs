@@ -167,9 +167,9 @@ impl Scene3DProvider {
         initial_px: (u32, u32),
     ) -> Result<Self, String> {
         let repo_dir = dir.as_ref().to_path_buf();
-        if !repo_dir.exists() {
+        if !repo_dir.is_dir() {
             return Err(format!(
-                "repo scene directory does not exist: {}",
+                "repo scene path is not a directory: {}",
                 repo_dir.display()
             ));
         }
@@ -196,8 +196,13 @@ impl Scene3DProvider {
         let load = SceneLoad::of(gpu);
         let mut scene =
             build_scene_with_options(&load, &choice, CameraMode::Fly, SceneCullOptions::default());
-        let w = initial_px.0.clamp(MIN_SCENE_PX, MAX_SCENE_PX);
-        let h = initial_px.1.clamp(MIN_SCENE_PX, MAX_SCENE_PX);
+        let max_dim = gpu
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_SCENE_PX);
+        let w = initial_px.0.clamp(MIN_SCENE_PX, max_dim);
+        let h = initial_px.1.clamp(MIN_SCENE_PX, max_dim);
         scene.set_viewport(w, h);
 
         let renderer = scene.make_renderer(gpu, SCENE_COLOR_FORMAT);
@@ -307,7 +312,7 @@ impl Scene3DProvider {
 
     #[must_use]
     pub fn is_animating(&self) -> bool {
-        self.dirty || !self.held_fly_keys.is_empty()
+        self.visible && (self.dirty || !self.held_fly_keys.is_empty())
     }
 
     /// Resize the offscreen render target if `Configure` changed dimensions, render `GlyphScene`
@@ -326,7 +331,15 @@ impl Scene3DProvider {
             return false;
         }
 
-        let (w, h) = self.desired_px;
+        let max_dim = gpu
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_SCENE_PX);
+        let (w, h) = (
+            self.desired_px.0.clamp(MIN_SCENE_PX, max_dim),
+            self.desired_px.1.clamp(MIN_SCENE_PX, max_dim),
+        );
         let rt = self.runtime.get_mut();
 
         if needs_resize || rt.target.is_none() {
@@ -493,7 +506,7 @@ impl SurfaceProvider for Scene3DProvider {
             }
         }
 
-        if self.pending_ack.is_some() || self.dirty {
+        if self.pending_ack.is_some() || (self.visible && self.dirty) {
             self.commit_serial += 1;
             let logical = (
                 self.desired_px.0 as f32 / self.scale_factor.max(0.25),

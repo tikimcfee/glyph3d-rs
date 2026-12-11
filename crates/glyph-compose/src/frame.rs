@@ -19,6 +19,7 @@ pub enum WindowContent<'a> {
         texture_id: u64,
         size_px: (u32, u32),
         expect_px: (u32, u32),
+        premultiplied: bool,
     },
     /// Native `glyph-ui` draw list rendered in-world on the window slab.
     Ui(&'a UiDrawList),

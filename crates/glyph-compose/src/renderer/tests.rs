@@ -233,6 +233,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
                 size_px: (64, 64),
                 // The slab shows 120x100 texels: the 64x64 texture covers its top-left only.
                 expect_px: (120, 100),
+                premultiplied: false,
             },
         },
     ];
@@ -504,4 +505,62 @@ fn gpu_oriented_clip_box_clips_a_card_in_ortho_and_perspective() {
             }
         }
     }
+}
+
+#[test]
+fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let view = green_texture(&gpu);
+    comp.register_texture(99, view);
+
+    let slab = Transform3D::from_translation(Vec3::new(100.0, -80.0, 0.0));
+    let bounds = Bounds3D::volume(240.0, 200.0, 240.0);
+    let clip = ClipBox::from_slab(slab, bounds);
+    let theme = ThemeTokens::default();
+    let title = glyph_ui::build_title_bar(
+        &glyph_ui::TitleBarModel {
+            window_id: 99,
+            title: "repo-3d".to_owned(),
+            app_id: "glyph.repo".to_owned(),
+            focused: true,
+            urgent: false,
+            tabs: Vec::new(),
+        },
+        bounds.width,
+        &theme,
+    );
+
+    let windows = [WindowDraw {
+        id: WindowId(99),
+        transform: slab,
+        bounds,
+        clip: Some(clip),
+        focused: true,
+        urgent: false,
+        opacity: 1.0,
+        title_bar: Some(&title),
+        content: WindowContent::Texture {
+            texture_id: 99,
+            size_px: (64, 64),
+            expect_px: (64, 64),
+            premultiplied: false,
+        },
+    }];
+    let cam = ortho_camera();
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &windows,
+        hud_layers: &[],
+        drag_hint: None,
+    };
+    let buf = comp.render_to_rgba(&gpu, W, H, &frame);
+    let (gx, gy) = slab_px(&cam, slab, Vec2::new(40.0, 48.0));
+    let c = pixel(&buf, gx, gy);
+    assert!(
+        c[1] > 180 && c[0] < 60 && c[2] < 60,
+        "volumetric depth=240 slab texture must survive its own ClipBox, got {c:?}"
+    );
 }

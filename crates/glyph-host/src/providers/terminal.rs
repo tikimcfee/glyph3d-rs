@@ -18,6 +18,8 @@ use term_session::{
 pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 18.0);
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 6;
+const MAX_COLS: u16 = 1024;
+const MAX_ROWS: u16 = 512;
 const DEFAULT_COLS: u16 = 100;
 const DEFAULT_ROWS: u16 = 32;
 
@@ -26,9 +28,10 @@ const DEFAULT_ROWS: u16 = 32;
 pub fn configure_to_cells(width: f32, height: f32, cell_size: (f32, f32)) -> (u16, u16) {
     let cw = cell_size.0.max(1.0);
     let ch = cell_size.1.max(1.0);
-    let cols = ((width / cw).floor() as i64).clamp(i64::from(MIN_COLS), i64::from(u16::MAX)) as u16;
-    let rows =
-        ((height / ch).floor() as i64).clamp(i64::from(MIN_ROWS), i64::from(u16::MAX)) as u16;
+    let w = if width.is_finite() { width } else { 0.0 };
+    let h = if height.is_finite() { height } else { 0.0 };
+    let cols = ((w / cw).floor() as i64).clamp(i64::from(MIN_COLS), i64::from(MAX_COLS)) as u16;
+    let rows = ((h / ch).floor() as i64).clamp(i64::from(MIN_ROWS), i64::from(MAX_ROWS)) as u16;
     (cols, rows)
 }
 
@@ -243,7 +246,7 @@ impl TerminalHub {
     ) -> Result<TerminalProvider, String> {
         let idx = self.next_spawn_idx;
         self.next_spawn_idx += 1;
-        let term_id = format!("stage-{idx}");
+        let term_id = format!("stage-{}-{idx}", std::process::id());
         let sid = alloc_surface();
 
         let Some(hub) = self.hub.as_ref() else {
@@ -293,7 +296,9 @@ pub struct TerminalProvider {
     commit_serial: u64,
     content_gen: u64,
     pending_ack: Option<ConfigureSerial>,
-    last_requested_cells: (u16, u16),
+    desired_cells: (u16, u16),
+    last_sent_cells: (u16, u16),
+    scroll_accum: f32,
     focused: bool,
     mouse_pressed: Option<MouseButton>,
     unregistered: bool,
@@ -337,7 +342,9 @@ impl TerminalProvider {
             commit_serial: 0,
             content_gen: 1,
             pending_ack: None,
-            last_requested_cells: initial_cells,
+            desired_cells: initial_cells,
+            last_sent_cells: initial_cells,
+            scroll_accum: 0.0,
             focused: false,
             mouse_pressed: None,
             unregistered: false,
@@ -384,7 +391,9 @@ impl TerminalProvider {
             commit_serial: 0,
             content_gen: 1,
             pending_ack: None,
-            last_requested_cells: (cols, rows),
+            desired_cells: (cols, rows),
+            last_sent_cells: (cols, rows),
+            scroll_accum: 0.0,
             focused: false,
             mouse_pressed: None,
             unregistered: false,
@@ -488,12 +497,21 @@ impl TerminalProvider {
                 }
                 SurfaceInput::PointerLeave => {
                     self.mouse_pressed = None;
+                    self.scroll_accum = 0.0;
                 }
                 SurfaceInput::Scroll { dy, .. } => {
-                    let lines = dy.round() as i32;
+                    if !dy.is_finite() || dy == 0.0 {
+                        return;
+                    }
+                    if self.scroll_accum != 0.0 && self.scroll_accum.signum() != dy.signum() {
+                        self.scroll_accum = 0.0;
+                    }
+                    self.scroll_accum += dy;
+                    let lines = self.scroll_accum.trunc() as i32;
                     if lines == 0 {
                         return;
                     }
+                    self.scroll_accum -= lines as f32;
                     if session.modes().alt_screen || session.modes().mouse != MouseTracking::Off {
                         let button = if lines > 0 {
                             WireMouseButton::WheelUp
@@ -662,12 +680,15 @@ impl SurfaceProvider for TerminalProvider {
                 let (cols, rows) =
                     configure_to_cells(configure.width, configure.height, self.cell_size);
                 self.pending_ack = Some(configure.serial);
+                self.desired_cells = (cols, rows);
 
-                if (cols, rows) != self.last_requested_cells {
-                    self.last_requested_cells = (cols, rows);
+                if (cols, rows) != self.last_sent_cells {
                     match &mut self.backend {
                         TerminalBackend::Live(session) => match session.role() {
-                            Role::Own => session.send_resize(cols, rows),
+                            Role::Own => {
+                                session.send_resize(cols, rows);
+                                self.last_sent_cells = (cols, rows);
+                            }
                             Role::Attach => {
                                 // Negotiate transient resize lease only when focused or actively
                                 // resizing so passive adoption never steals another client's size.
@@ -676,6 +697,7 @@ impl SurfaceProvider for TerminalProvider {
                                     || self.focused
                                 {
                                     session.send_take_and_resize(cols, rows);
+                                    self.last_sent_cells = (cols, rows);
                                 }
                             }
                             Role::Watch => {}
@@ -689,6 +711,7 @@ impl SurfaceProvider for TerminalProvider {
                             screen.resize(cols, rows);
                             paint_offline_demo_screen(screen, namespace, input_line);
                             *dirty = true;
+                            self.last_sent_cells = (cols, rows);
                         }
                     }
                 }
@@ -700,6 +723,15 @@ impl SurfaceProvider for TerminalProvider {
             }
             CompositorMessage::Focus { focused, .. } => {
                 self.focused = focused;
+                if focused && self.desired_cells != self.last_sent_cells {
+                    if let TerminalBackend::Live(session) = &mut self.backend {
+                        if matches!(session.role(), Role::Attach) {
+                            let (cols, rows) = self.desired_cells;
+                            session.send_take_and_resize(cols, rows);
+                            self.last_sent_cells = (cols, rows);
+                        }
+                    }
+                }
             }
             CompositorMessage::Input { event, .. } => {
                 self.handle_input(event);

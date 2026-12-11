@@ -3,10 +3,11 @@
 //! Routes [`ControlRequest`]s into the host event loop via channel + wake callback,
 //! streams [`WmEvent`]s to `SubscribeEvents` clients, and cleans up its socket path on drop.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -18,6 +19,11 @@ use glyph_port::{
 use glyph_wm::WmState;
 
 const REQUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(500);
+const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(15);
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const SUB_QUEUE_CAP: usize = 256;
+const MAX_CONCURRENT_CLIENTS: usize = 32;
 
 /// One decoded [`ControlRequest`] awaiting execution on the host event loop.
 pub struct PendingControlRequest {
@@ -35,9 +41,10 @@ impl PendingControlRequest {
 /// Threaded Unix-socket `ControlPort` server with automatic socket cleanup on drop.
 pub struct ControlServer {
     socket_path: PathBuf,
+    bound_inode: Option<(u64, u64)>,
     shutdown: Arc<AtomicBool>,
     requests_rx: mpsc::Receiver<PendingControlRequest>,
-    subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
+    subscribers: Arc<Mutex<Vec<mpsc::SyncSender<String>>>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -49,17 +56,59 @@ impl ControlServer {
     ) -> Result<Self, String> {
         let socket_path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     format!(
                         "failed creating control socket parent dir {}: {e}",
                         parent.display()
                     )
                 })?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
+        match std::fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(format!(
+                        "refusing to replace non-socket path at {}",
+                        socket_path.display()
+                    ));
+                }
+                match UnixStream::connect(&socket_path) {
+                    Ok(_) => {
+                        return Err(format!(
+                            "control socket already has an active listener at {}",
+                            socket_path.display()
+                        ));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                        ) =>
+                    {
+                        std::fs::remove_file(&socket_path).map_err(|rm| {
+                            format!(
+                                "failed removing stale control socket {}: {rm}",
+                                socket_path.display()
+                            )
+                        })?;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "refusing to unlink control socket {} (probe error: {e})",
+                            socket_path.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed inspecting control socket path {}: {e}",
+                    socket_path.display()
+                ));
+            }
         }
 
         let listener = UnixListener::bind(&socket_path).map_err(|e| {
@@ -68,17 +117,33 @@ impl ControlServer {
                 socket_path.display()
             )
         })?;
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        let bound_inode = std::fs::symlink_metadata(&socket_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed setting control listener nonblocking: {e}"))?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new(AtomicUsize::new(0));
         let (requests_tx, requests_rx) = mpsc::channel::<PendingControlRequest>();
-        let subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let subscribers: Arc<Mutex<Vec<mpsc::SyncSender<String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
 
         let shutdown_bg = Arc::clone(&shutdown);
         let subs_bg = Arc::clone(&subscribers);
         let accept_thread = thread::Builder::new()
             .name("glyph-host-control-accept".to_owned())
             .spawn(move || {
-                accept_loop(listener, shutdown_bg, requests_tx, subs_bg, wake);
+                accept_loop(
+                    listener,
+                    shutdown_bg,
+                    active_clients,
+                    requests_tx,
+                    subs_bg,
+                    wake,
+                );
             })
             .map_err(|e| format!("failed spawning control accept thread: {e}"))?;
 
@@ -89,6 +154,7 @@ impl ControlServer {
 
         Ok(Self {
             socket_path,
+            bound_inode,
             shutdown,
             requests_rx,
             subscribers,
@@ -115,7 +181,7 @@ impl ControlServer {
         self.requests_rx.recv()
     }
 
-    /// Broadcast one [`WmEvent`] to all active `SubscribeEvents` clients, pruning closed streams.
+    /// Broadcast one [`WmEvent`] to all active `SubscribeEvents` clients, pruning closed or full streams.
     pub fn broadcast_event(&self, event: &WmEvent) {
         let Ok(line) = encode_line(event) else {
             return;
@@ -123,7 +189,7 @@ impl ControlServer {
         let Ok(mut subs) = self.subscribers.lock() else {
             return;
         };
-        subs.retain(|tx| tx.send(line.clone()).is_ok());
+        subs.retain(|tx| tx.try_send(line.clone()).is_ok());
     }
 }
 
@@ -134,41 +200,71 @@ impl Drop for ControlServer {
         if let Ok(mut subs) = self.subscribers.lock() {
             subs.clear();
         }
-        // Wake the blocking `accept()` call without polling/sleeping.
-        let _ = UnixStream::connect(&self.socket_path);
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(expected) = self.bound_inode {
+            if let Ok(meta) = std::fs::symlink_metadata(&self.socket_path) {
+                if (meta.dev(), meta.ino()) == expected {
+                    let _ = std::fs::remove_file(&self.socket_path);
+                }
+            }
+        }
     }
 }
 
 fn accept_loop(
     listener: UnixListener,
     shutdown: Arc<AtomicBool>,
+    active_clients: Arc<AtomicUsize>,
     requests_tx: mpsc::Sender<PendingControlRequest>,
-    subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
+    subscribers: Arc<Mutex<Vec<mpsc::SyncSender<String>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
-    for incoming in listener.incoming() {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let Ok(stream) = incoming else {
-            if shutdown.load(Ordering::Acquire) {
-                break;
+    while !shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                    let mut s = stream;
+                    let _ = write_response(
+                        &mut s,
+                        &ControlResponse::err(0, "too many concurrent control clients"),
+                    );
+                    continue;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+                let req_tx = requests_tx.clone();
+                let subs = Arc::clone(&subscribers);
+                let wake_client = Arc::clone(&wake);
+                let shutdown_client = Arc::clone(&shutdown);
+                let clients_counter = Arc::clone(&active_clients);
+                if thread::Builder::new()
+                    .name("glyph-host-control-client".to_owned())
+                    .spawn(move || {
+                        handle_client(stream, shutdown_client, req_tx, subs, wake_client);
+                        clients_counter.fetch_sub(1, Ordering::AcqRel);
+                    })
+                    .is_err()
+                {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                }
             }
-            continue;
-        };
-        let req_tx = requests_tx.clone();
-        let subs = Arc::clone(&subscribers);
-        let wake_client = Arc::clone(&wake);
-        let shutdown_client = Arc::clone(&shutdown);
-        let _ = thread::Builder::new()
-            .name("glyph-host-control-client".to_owned())
-            .spawn(move || {
-                handle_client(stream, shutdown_client, req_tx, subs, wake_client);
-            });
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL_SLEEP);
+            }
+            Err(_) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(ACCEPT_POLL_SLEEP);
+            }
+        }
     }
 }
 
@@ -176,7 +272,7 @@ fn handle_client(
     mut stream: UnixStream,
     shutdown: Arc<AtomicBool>,
     requests_tx: mpsc::Sender<PendingControlRequest>,
-    subscribers: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
+    subscribers: Arc<Mutex<Vec<mpsc::SyncSender<String>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let Ok(read_stream) = stream.try_clone() else {
@@ -190,9 +286,25 @@ fn handle_client(
             break;
         }
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let read_res = reader
+            .by_ref()
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_line(&mut line);
+        match read_res {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.len() > MAX_LINE_BYTES {
+                    let _ = write_response(
+                        &mut stream,
+                        &ControlResponse::err(0, "control request exceeds maximum line length"),
+                    );
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(_) => break,
         }
         if line.trim().is_empty() {
             continue;
@@ -220,16 +332,31 @@ fn handle_client(
             if write_response(&mut stream, &ack).is_err() {
                 break;
             }
-            let (ev_tx, ev_rx) = mpsc::channel::<String>();
-            if let Ok(mut guard) = subscribers.lock() {
-                guard.push(ev_tx);
-            }
-            while let Ok(ev_line) = ev_rx.recv() {
+            let (ev_tx, ev_rx) = mpsc::sync_channel::<String>(SUB_QUEUE_CAP);
+            {
+                let Ok(mut guard) = subscribers.lock() else {
+                    break;
+                };
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if stream.write_all(ev_line.as_bytes()).is_err() || stream.flush().is_err() {
+                guard.push(ev_tx);
+            }
+            // Drop our Arc<Mutex<Vec<...>>> before waiting so ControlServer::drop closes ev_rx cleanly.
+            drop(subscribers);
+            loop {
+                if shutdown.load(Ordering::Acquire) {
                     break;
+                }
+                match ev_rx.recv_timeout(CLIENT_IO_TIMEOUT) {
+                    Ok(ev_line) => {
+                        if stream.write_all(ev_line.as_bytes()).is_err() || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             break;
@@ -477,5 +604,41 @@ mod tests {
             "socket path {} must be removed on Drop",
             sock_path.display()
         );
+    }
+
+    #[test]
+    fn bind_refuses_regular_file_and_active_socket_and_enforces_0600_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "glyph-host-ctrl-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reg = dir.join("not-a-socket.txt");
+        std::fs::write(&reg, b"keep me").expect("write");
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        assert!(
+            ControlServer::bind(&reg, Arc::clone(&wake)).is_err(),
+            "must refuse to overwrite a regular file"
+        );
+        assert_eq!(std::fs::read(&reg).expect("still there"), b"keep me");
+
+        let sock = dir.join("live.sock");
+        let s1 = ControlServer::bind(&sock, Arc::clone(&wake)).expect("bind s1");
+        let mode = std::fs::symlink_metadata(&sock)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "socket must be 0600");
+        assert!(
+            ControlServer::bind(&sock, Arc::clone(&wake)).is_err(),
+            "must refuse to steal an active socket"
+        );
+        drop(s1);
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

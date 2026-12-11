@@ -728,3 +728,104 @@ fn the_snapshot_round_trips_through_v1_json_and_keeps_the_strip_structure() {
     assert!(wb.focused);
     close(wb.local_rect.height, 580.0);
 }
+
+#[test]
+fn clip_box_for_volumetric_slab_keeps_front_sublayers_inside() {
+    let pose = Transform3D::from_translation(Vec3::new(20.0, -30.0, 0.0));
+    let bounds = Bounds3D::volume(400.0, 300.0, 240.0);
+    let clip = ClipBox::from_slab(pose, bounds);
+    // Front content/title/frame sublayers at +0.21..+0.9 and deep interior at -200 must be inside.
+    assert!(clip.contains_world(Vec3::new(200.0, -150.0, 0.0)));
+    assert!(clip.contains_world(Vec3::new(200.0, -150.0, 0.21)));
+    assert!(clip.contains_world(Vec3::new(200.0, -150.0, 0.9)));
+    assert!(clip.contains_world(Vec3::new(200.0, -150.0, -200.0)));
+    // Outside XY or deeper than -depth must be rejected.
+    assert!(!clip.contains_world(Vec3::new(500.0, -150.0, 0.0)));
+    assert!(!clip.contains_world(Vec3::new(200.0, -150.0, -260.0)));
+}
+
+#[test]
+fn degenerate_zero_scale_slab_never_hits_or_panics() {
+    let pose = Transform3D {
+        translation: Vec3::new(5000.0, 5000.0, 0.0),
+        rotation: Quat::IDENTITY,
+        scale: 0.0,
+    };
+    let bounds = Bounds3D::flat(200.0, 200.0);
+    let clip = ClipBox::from_slab(pose, bounds);
+    assert!(!clip.contains_world(Vec3::ZERO));
+    let ray = Ray3D::new(Vec3::new(0.0, 0.0, 100.0), Vec3::NEG_Z);
+    assert!(ray.intersect_slab_front(pose, bounds).is_none());
+}
+
+#[test]
+fn remove_output_migrates_workspaces_drops_layers_and_cleans_up_last_output() {
+    let (mut s, o1, _w1) = wm();
+    let a = open(&mut s, 10);
+    let (o2, w2) = s.add_output("DP-2", (1280.0, 720.0), 1.0);
+    let mut spec = WindowSpec::new(SurfaceId(20), "b", "app");
+    spec.workspace = Some(w2);
+    let b = s.open_window(spec).expect("open on o2");
+    s.add_layer_surface(
+        o2,
+        SurfaceId(99),
+        LayerZ::Top,
+        LayerAnchor::TOP_BAR,
+        (0.0, 28.0),
+        [0.0; 4],
+        28.0,
+        KeyboardInteractivity::None,
+    );
+    s.drain_effects();
+
+    // Closing o2 migrates w2 (with b) onto o1 and drops o2's layers.
+    s.dispatch(WmAction::RemoveOutput(o2));
+    assert!(!s.outputs.contains_key(&o2));
+    assert!(s.layers.values().all(|l| l.output != o2));
+    assert_eq!(s.workspaces[&w2].output, o1);
+    assert!(s.windows.contains_key(&a));
+    assert!(s.windows.contains_key(&b));
+
+    // Closing the final output closes all remaining windows and emits CloseSurface.
+    s.drain_effects();
+    s.dispatch(WmAction::RemoveOutput(o1));
+    let effs = s.drain_effects();
+    assert!(s.outputs.is_empty());
+    assert!(s.workspaces.is_empty());
+    assert!(s.windows.is_empty());
+    assert!(effs
+        .iter()
+        .any(|e| matches!(e, WmEffect::CloseSurface { window, .. } if *window == a)));
+    assert!(effs
+        .iter()
+        .any(|e| matches!(e, WmEffect::CloseSurface { window, .. } if *window == b)));
+}
+
+#[test]
+fn layers_for_output_sorts_by_layer_z_band() {
+    let (mut s, o, _) = wm();
+    let overlay = s.add_layer_surface(
+        o,
+        SurfaceId(100),
+        LayerZ::Overlay,
+        LayerAnchor::CENTER,
+        (200.0, 100.0),
+        [0.0; 4],
+        0.0,
+        KeyboardInteractivity::Exclusive,
+    );
+    let top = s.add_layer_surface(
+        o,
+        SurfaceId(101),
+        LayerZ::Top,
+        LayerAnchor::TOP_BAR,
+        (0.0, 28.0),
+        [0.0; 4],
+        28.0,
+        KeyboardInteractivity::None,
+    );
+    let (_, placed) = s.layers_for_output(o);
+    assert_eq!(placed.len(), 2);
+    assert_eq!(placed[0].id, top.expect("top layer"));
+    assert_eq!(placed[1].id, overlay.expect("overlay layer"));
+}

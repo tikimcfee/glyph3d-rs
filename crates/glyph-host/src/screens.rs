@@ -40,8 +40,9 @@ impl OutputScreen {
 
     /// Reconfigure the surface and rebuild its `Depth32Float` view to match `(width, height)`.
     pub fn reconfigure(&mut self, gpu: &GpuContext, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(&gpu.device, &self.config);
@@ -226,9 +227,10 @@ impl ScreenSet {
         let output_id = *self.by_window.get(&window_id)?;
         let screen = self.screens.get_mut(&output_id)?;
         screen.scale_factor = (scale_factor as f32).max(0.25);
-        let w = new_size.width.max(1);
-        let h = new_size.height.max(1);
-        screen.reconfigure(gpu, w, h);
+        if new_size.width == 0 || new_size.height == 0 {
+            return None;
+        }
+        screen.reconfigure(gpu, new_size.width, new_size.height);
         Some((output_id, screen.logical_size, screen.scale_factor))
     }
 

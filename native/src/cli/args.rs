@@ -65,6 +65,10 @@ pub struct Cli {
     /// Open the 3D-by-default window manager & compositor (`glyph-host` / `--stage`)
     #[arg(long, help_heading = HEADING_MODES)]
     pub stage: bool,
+    /// `g3d-termd` namespace used by `--stage` (defaults to isolated `rs-stage` so it never
+    /// touches a live `rs-wall` session unless explicitly opted in)
+    #[arg(long, value_name = "NAME", default_value = "rs-stage", help_heading = HEADING_MODES)]
+    pub stage_ns: String,
     /// Repository directory to open as a live 3D `glyph-engine` Repo window inside `--stage`
     #[arg(long, value_name = "DIR", help_heading = HEADING_MODES)]
     pub stage_repo: Option<PathBuf>,
