@@ -2842,6 +2842,82 @@ impl WallCore {
         units
     }
 
+    /// What the strips look like, for a reader (the minimap, the overview): the rows by
+    /// section in arrange order, each unit's world box at the camera's zoom, and the
+    /// part of the world in view beside the UI. Built fresh on each call.
+    fn strips_view(&self) -> crate::strips::StripsView {
+        use crate::strips::{RowView, StripsView, UnitView};
+        let cam = self.model.camera();
+        let zoom = cam.zoom();
+        let by = self.model.config().arrange_by;
+        let focused = self.model.focused_id().map(str::to_owned);
+        let units = self.arrange_units(by, zoom);
+        let plain: Vec<arrange::Unit> = units.iter().map(|(u, _, _)| u.clone()).collect();
+        let mut rows: Vec<RowView> = Vec::new();
+        for unit in arrange::order(&plain) {
+            let Some((_, rect, group)) = units.iter().find(|(u, _, _)| u.id == unit.id) else {
+                continue;
+            };
+            let (row_id, row_label) = match &unit.section {
+                (0, _) if by == ArrangeBy::Host => ("host:".to_owned(), "here".to_owned()),
+                (1, h) => (format!("host:{h}"), h.clone()),
+                (2, _) => ("shells".to_owned(), "shells".to_owned()),
+                _ => ("row:0".to_owned(), "all".to_owned()),
+            };
+            let is_focused = focused.as_deref().is_some_and(|f| {
+                f == unit.id
+                    || (*group && {
+                        let mut g = self.groups.group_of(f);
+                        let mut hit = false;
+                        while let Some(gid) = g {
+                            if gid == unit.id {
+                                hit = true;
+                                break;
+                            }
+                            g = self.groups.group(&gid).and_then(|grp| grp.parent.clone());
+                        }
+                        hit
+                    })
+            });
+            let label = if *group {
+                self.groups
+                    .name_of(&unit.id, &|id| self.model.shown_name(id))
+                    .unwrap_or_else(|_| unit.id.clone())
+            } else {
+                self.model.name_of(&unit.id)
+            };
+            let view = UnitView {
+                id: unit.id.clone(),
+                group: *group,
+                label,
+                rect: *rect,
+                focused: is_focused,
+                attention: false,
+            };
+            match rows.iter_mut().find(|r| r.id == row_id) {
+                Some(row) => row.units.push(view),
+                None => rows.push(RowView {
+                    id: row_id,
+                    label: row_label,
+                    units: vec![view],
+                }),
+            }
+        }
+        let mut viewport = cam.visible_rect();
+        if zoom > 0.0 {
+            viewport.min_x = (viewport.min_x + self.ui_covers_left / zoom).min(viewport.max_x);
+        }
+        let mut all: Vec<Rect> = units.iter().map(|(_, r, _)| *r).collect();
+        all.push(viewport);
+        let bounds = crate::layout::union_rect(&all).unwrap_or(viewport);
+        StripsView {
+            rows,
+            floating: Vec::new(),
+            viewport,
+            bounds,
+        }
+    }
+
     /// The first shown terminal of group `gid` in pane order, or of the first of its
     /// nested groups that has one: a team's lead.
     fn first_shown_member(&self, gid: &str) -> Option<String> {
@@ -9028,6 +9104,12 @@ impl Wall {
     /// a focus that frames) centres what it shows in the canvas beside it.
     pub fn set_ui_covers_left(&mut self, px: f64) {
         self.router.context.ui_covers_left = if px.is_finite() { px.max(0.0) } else { 0.0 };
+    }
+
+    /// The rows and units as a reader sees them ([`crate::strips::StripsView`]): what
+    /// the kit's minimap and the overview draw. Read-only, built on each call.
+    pub fn strips_view(&self) -> crate::strips::StripsView {
+        self.router.context.strips_view()
     }
 
     /// Update the logical viewport size in px and display scale factor.

@@ -55,6 +55,7 @@ pub mod snap;
 pub mod split;
 pub mod status;
 pub mod store;
+pub mod strips;
 pub mod team_chips;
 pub mod teams;
 pub mod views;
