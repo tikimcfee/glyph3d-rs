@@ -1,9 +1,13 @@
 //! `glyph-host` — thin cross-platform OS display host (`winit` + `wgpu`) wiring
-//! `glyph-wm`, `glyph-port`, `glyph-ui`, and `glyph-compose`.
-//!
-//! Stage 0 skeleton: Lane D builds multi-window `ScreenSet`, live `TerminalProvider`
-//! (`term-session` + `g3d-termd`), live `Scene3DProvider` (`glyph-engine` Repo view),
-//! Unix-socket `ControlPort` server, and ray-plane input routing.
+//! `glyph-wm`, `glyph-port`, `glyph-ui`, and `glyph-compose` with live terminal
+//! (`term-session` + `g3d-termd`) and 3D Repo (`glyph-engine`) surface providers,
+//! a Unix-socket `ControlPort` server, and ray-plane input routing.
+
+pub mod app;
+pub mod control_server;
+pub mod input;
+pub mod providers;
+pub mod screens;
 
 use std::path::PathBuf;
 
@@ -42,5 +46,5 @@ pub fn run_stage(opts: StageOptions) -> Result<(), String> {
         opts.repo_dir,
         opts.control_socket
     );
-    Err("glyph-host event loop pending Lane D implementation".to_owned())
+    app::run_stage_app(opts)
 }

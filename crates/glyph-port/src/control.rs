@@ -110,3 +110,222 @@ pub fn decode_request(line: &str) -> Result<ControlRequest, serde_json::Error> {
 pub fn decode_response(line: &str) -> Result<ControlResponse, serde_json::Error> {
     serde_json::from_str(line.trim())
 }
+
+#[cfg(test)]
+mod tests {
+    use glyph_wm::{
+        CameraProjection, Direction, KeyboardInteractivity, LayerAnchor, LayerZ, OutputId, Side,
+        SurfaceId, WindowId, WmAction, WorkspaceId,
+    };
+
+    use super::*;
+
+    #[test]
+    fn control_version_is_v1() {
+        assert_eq!(CONTROL_VERSION, 1);
+    }
+
+    #[test]
+    fn control_requests_roundtrip_all_variants() {
+        let cases = vec![
+            ControlRequest {
+                id: 1,
+                command: ControlCommand::Ping,
+            },
+            ControlRequest {
+                id: 2,
+                command: ControlCommand::Snapshot,
+            },
+            ControlRequest {
+                id: 3,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::FocusDir(Direction::Right),
+                },
+            },
+            ControlRequest {
+                id: 4,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::ConsumeOrExpel(Side::Left),
+                },
+            },
+            ControlRequest {
+                id: 5,
+                command: ControlCommand::Dispatch {
+                    action: WmAction::AddLayerSurface {
+                        output: OutputId(1),
+                        surface: SurfaceId(9),
+                        layer: LayerZ::Top,
+                        anchor: LayerAnchor::TOP_BAR,
+                        size: (0.0, 28.0),
+                        margin: [0.0; 4],
+                        exclusive_zone: 28.0,
+                        keyboard: KeyboardInteractivity::None,
+                    },
+                },
+            },
+            ControlRequest {
+                id: 6,
+                command: ControlCommand::SpawnTerminal {
+                    title: Some("shell\nwith\nnewlines".to_owned()),
+                    command: Some(vec![
+                        "/bin/sh".to_owned(),
+                        "-lc".to_owned(),
+                        "ls".to_owned(),
+                    ]),
+                },
+            },
+            ControlRequest {
+                id: 7,
+                command: ControlCommand::SpawnTerminal {
+                    title: None,
+                    command: None,
+                },
+            },
+            ControlRequest {
+                id: 8,
+                command: ControlCommand::SpawnRepoScene {
+                    path: "/workspace/repo".to_owned(),
+                    title: Some("Repo 3D".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 9,
+                command: ControlCommand::SubscribeEvents,
+            },
+        ];
+
+        for req in cases {
+            let line = encode_line(&req).expect("encode ControlRequest");
+            assert!(line.ends_with('\n'), "encoded line must end with LF");
+            assert_eq!(
+                line.matches('\n').count(),
+                1,
+                "NDJSON line must contain exactly one trailing newline: {line:?}"
+            );
+            let decoded = decode_request(&line).expect("decode ControlRequest");
+            assert_eq!(decoded, req);
+        }
+    }
+
+    #[test]
+    fn control_response_ok_and_err_omit_none_fields() {
+        let ok = ControlResponse::ok(42, serde_json::json!({"pong": true, "version": 1}));
+        let ok_line = encode_line(&ok).expect("encode ok response");
+        assert!(ok_line.ends_with('\n'));
+        assert!(
+            !ok_line.contains("\"error\""),
+            "ok response must omit error"
+        );
+        assert_eq!(decode_response(&ok_line).expect("decode ok"), ok);
+
+        let err = ControlResponse::err(43, "unknown command");
+        let err_line = encode_line(&err).expect("encode err response");
+        assert!(err_line.ends_with('\n'));
+        assert!(
+            !err_line.contains("\"result\""),
+            "err response must omit result"
+        );
+        assert_eq!(decode_response(&err_line).expect("decode err"), err);
+    }
+
+    #[test]
+    fn wm_event_all_variants_roundtrip_and_wire_tags() {
+        let events = vec![
+            (
+                "window_opened",
+                WmEvent::WindowOpened {
+                    window: WindowId(7),
+                    title: "term-1".to_owned(),
+                },
+            ),
+            (
+                "window_closed",
+                WmEvent::WindowClosed {
+                    window: WindowId(7),
+                },
+            ),
+            (
+                "focus_changed",
+                WmEvent::FocusChanged {
+                    window: Some(WindowId(8)),
+                },
+            ),
+            ("focus_changed", WmEvent::FocusChanged { window: None }),
+            (
+                "workspace_changed",
+                WmEvent::WorkspaceChanged {
+                    output: OutputId(1),
+                    workspace: WorkspaceId(2),
+                },
+            ),
+            (
+                "projection_changed",
+                WmEvent::ProjectionChanged {
+                    output: OutputId(1),
+                    projection: CameraProjection::Perspective,
+                },
+            ),
+            (
+                "overview_changed",
+                WmEvent::OverviewChanged {
+                    output: OutputId(1),
+                    overview: true,
+                },
+            ),
+        ];
+
+        for (tag, ev) in events {
+            let line = encode_line(&ev).expect("encode WmEvent");
+            assert!(line.ends_with('\n'));
+            assert!(
+                line.contains(&format!("\"event\":\"{tag}\"")),
+                "expected event tag {tag} in {line}"
+            );
+            let parsed: WmEvent = serde_json::from_str(line.trim()).expect("decode WmEvent");
+            assert_eq!(parsed, ev);
+        }
+    }
+
+    #[test]
+    fn decode_trims_crlf_and_rejects_malformed_or_empty_lines() {
+        let req = ControlRequest {
+            id: 99,
+            command: ControlCommand::Ping,
+        };
+        let mut wire = encode_line(&req).expect("encode");
+        wire.pop();
+        wire.push_str("\r\n");
+        let padded = format!("   {wire}   ");
+        assert_eq!(decode_request(&padded).expect("decode CRLF"), req);
+
+        assert!(decode_request("").is_err());
+        assert!(decode_request("   \r\n").is_err());
+        assert!(decode_request("{not valid json}").is_err());
+        assert!(decode_request("{\"id\":1,\"command\":{\"type\":\"nope\"}}").is_err());
+
+        assert!(decode_response("").is_err());
+        assert!(decode_response("{\"id\":1}").is_err());
+    }
+
+    #[test]
+    fn multi_line_ndjson_stream_framing() {
+        let r1 = ControlRequest {
+            id: 1,
+            command: ControlCommand::Ping,
+        };
+        let r2 = ControlRequest {
+            id: 2,
+            command: ControlCommand::Snapshot,
+        };
+        let stream = format!(
+            "{}{}",
+            encode_line(&r1).expect("r1"),
+            encode_line(&r2).expect("r2")
+        );
+        let decoded: Vec<ControlRequest> = stream
+            .lines()
+            .map(|l| decode_request(l).expect("decode stream line"))
+            .collect();
+        assert_eq!(decoded, vec![r1, r2]);
+    }
+}

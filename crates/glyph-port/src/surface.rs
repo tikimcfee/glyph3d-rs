@@ -178,3 +178,250 @@ pub trait SurfaceProvider: Send {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use glyph_wm::{
+        ConfigureSerial, SizeConstraints, SurfaceId, WindowConfigure, WindowStateFlags,
+    };
+
+    use super::*;
+
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn protocol_version_and_defaults() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        let meta = SurfaceMeta::default();
+        assert_eq!(meta.kind, ContentKind::ExternalTexture);
+        assert_eq!(meta.initial_depth, 0.0);
+        assert!(meta.takes_key_focus);
+        assert!(meta.title.is_empty());
+
+        let mods = Modifiers::default();
+        assert!(!mods.shift && !mods.ctrl && !mods.alt && !mods.super_key);
+    }
+
+    #[test]
+    fn surface_message_all_variants_roundtrip() {
+        let messages = vec![
+            SurfaceMessage::Register {
+                surface: SurfaceId(10),
+                meta: SurfaceMeta {
+                    title: "bash".to_owned(),
+                    app_id: "glyph.terminal".to_owned(),
+                    kind: ContentKind::CellGrid,
+                    constraints: SizeConstraints {
+                        min_width: 180.0,
+                        min_height: 108.0,
+                        max_width: Some(3840.0),
+                        max_height: Some(2160.0),
+                        step_x: Some(9.0),
+                        step_y: Some(18.0),
+                        aspect_ratio: None,
+                    },
+                    initial_depth: 0.0,
+                    takes_key_focus: true,
+                },
+            },
+            SurfaceMessage::Commit {
+                surface: SurfaceId(10),
+                serial: 5,
+                ack_configure: Some(ConfigureSerial(3)),
+                committed_size: (720.0, 432.0),
+                content_gen: 12,
+            },
+            SurfaceMessage::Commit {
+                surface: SurfaceId(11),
+                serial: 6,
+                ack_configure: None,
+                committed_size: (800.0, 600.0),
+                content_gen: 1,
+            },
+            SurfaceMessage::UpdateMeta {
+                surface: SurfaceId(10),
+                title: Some("vim Cargo.toml".to_owned()),
+                urgent: Some(true),
+                constraints: None,
+            },
+            SurfaceMessage::RequestFocus {
+                surface: SurfaceId(10),
+            },
+            SurfaceMessage::Unregister {
+                surface: SurfaceId(10),
+            },
+        ];
+
+        for msg in messages {
+            let json = serde_json::to_string(&msg).expect("serialize SurfaceMessage");
+            let parsed: SurfaceMessage =
+                serde_json::from_str(&json).expect("deserialize SurfaceMessage");
+            assert_eq!(parsed, msg);
+        }
+    }
+
+    #[test]
+    fn compositor_message_and_surface_input_all_variants_roundtrip() {
+        let inputs = vec![
+            SurfaceInput::Key {
+                key: "KeyA".to_owned(),
+                text: Some("a".to_owned()),
+                pressed: true,
+                mods: Modifiers {
+                    shift: false,
+                    ctrl: true,
+                    alt: false,
+                    super_key: false,
+                },
+            },
+            SurfaceInput::PointerMotion { x: 123.5, y: 45.25 },
+            SurfaceInput::PointerLeave,
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 10.0,
+                y: 20.0,
+            },
+            SurfaceInput::PointerButton {
+                button: MouseButton::Right,
+                pressed: false,
+                x: 10.0,
+                y: 20.0,
+            },
+            SurfaceInput::PointerButton {
+                button: MouseButton::Middle,
+                pressed: true,
+                x: 10.0,
+                y: 20.0,
+            },
+            SurfaceInput::PointerButton {
+                button: MouseButton::Other(4),
+                pressed: true,
+                x: 10.0,
+                y: 20.0,
+            },
+            SurfaceInput::Scroll {
+                dx: 0.0,
+                dy: -3.0,
+                x: 50.0,
+                y: 60.0,
+            },
+            SurfaceInput::Paste("hello\nworld".to_owned()),
+        ];
+
+        let mut msgs = vec![
+            CompositorMessage::Configure {
+                surface: SurfaceId(4),
+                configure: WindowConfigure {
+                    serial: ConfigureSerial(7),
+                    width: 1024.0,
+                    height: 768.0,
+                    depth: 240.0,
+                    flags: WindowStateFlags {
+                        focused: true,
+                        maximized: false,
+                        fullscreen: false,
+                        floating: false,
+                        urgent: false,
+                        resizing: true,
+                    },
+                },
+            },
+            CompositorMessage::Visibility {
+                surface: SurfaceId(4),
+                visible: false,
+            },
+            CompositorMessage::Focus {
+                surface: SurfaceId(4),
+                focused: true,
+            },
+            CompositorMessage::CloseRequested {
+                surface: SurfaceId(4),
+            },
+        ];
+        for event in inputs {
+            msgs.push(CompositorMessage::Input {
+                surface: SurfaceId(4),
+                event,
+            });
+        }
+
+        for msg in msgs {
+            let json = serde_json::to_string(&msg).expect("serialize CompositorMessage");
+            let parsed: CompositorMessage =
+                serde_json::from_str(&json).expect("deserialize CompositorMessage");
+            assert_eq!(parsed, msg);
+        }
+    }
+
+    #[test]
+    fn content_kind_and_external_texture_desc_roundtrip() {
+        for kind in [
+            ContentKind::CellGrid,
+            ContentKind::Scene3D,
+            ContentKind::UiTree,
+            ContentKind::ExternalTexture,
+        ] {
+            let json = serde_json::to_string(&kind).expect("serialize ContentKind");
+            let parsed: ContentKind = serde_json::from_str(&json).expect("deserialize ContentKind");
+            assert_eq!(parsed, kind);
+        }
+
+        let desc = ExternalTextureDesc {
+            texture_id: 77,
+            width: 1600,
+            height: 1000,
+            expect_px: (1600, 1000),
+            premultiplied: true,
+        };
+        let json = serde_json::to_string(&desc).expect("serialize ExternalTextureDesc");
+        let parsed: ExternalTextureDesc =
+            serde_json::from_str(&json).expect("deserialize ExternalTextureDesc");
+        assert_eq!(parsed, desc);
+    }
+
+    #[test]
+    fn surface_provider_trait_defaults_and_send_bound() {
+        struct DummyProvider {
+            id: SurfaceId,
+            meta: SurfaceMeta,
+            received: Vec<CompositorMessage>,
+        }
+
+        impl SurfaceProvider for DummyProvider {
+            fn surface_id(&self) -> SurfaceId {
+                self.id
+            }
+
+            fn meta(&self) -> &SurfaceMeta {
+                &self.meta
+            }
+
+            fn poll(&mut self, _dt_secs: f32) -> Vec<SurfaceMessage> {
+                Vec::new()
+            }
+
+            fn handle_message(&mut self, msg: CompositorMessage) {
+                self.received.push(msg);
+            }
+        }
+
+        assert_send::<DummyProvider>();
+        assert_send::<Box<dyn SurfaceProvider>>();
+
+        let mut p = DummyProvider {
+            id: SurfaceId(1),
+            meta: SurfaceMeta::default(),
+            received: Vec::new(),
+        };
+        assert_eq!(p.surface_id(), SurfaceId(1));
+        assert!(p.cell_screen().is_none());
+        assert!(p.external_texture().is_none());
+        assert!(p.poll(0.016).is_empty());
+        p.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(1),
+            focused: true,
+        });
+        assert_eq!(p.received.len(), 1);
+    }
+}
