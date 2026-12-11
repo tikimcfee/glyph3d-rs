@@ -15170,7 +15170,11 @@ fn strips_drag_a_terminal_into_a_column_and_back_out() {
     assert_eq!(h.wall.groups().group_of(t3), None);
     assert!(h.wall.strips_view().floating.iter().any(|u| u.id == t3));
     assert_eq!(rows_of(&h), [ids_of(&[t1, t4, t2])]);
-    assert!(h.wall.window_rect(t3).expect("t3").max_y < r1.min_y);
+    let w3 = h.wall.window_rect(t3).expect("t3");
+    assert!(
+        w3.max_y < r1.min_y - 2.0 * r1.height(),
+        "t3 floats where it was dropped, not where its tile was: {w3:?}"
+    );
 }
 
 /// A tabs column takes a dragged terminal as a tab: the hint is its header.

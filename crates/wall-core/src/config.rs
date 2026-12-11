@@ -919,8 +919,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 68);
-        assert_eq!(KNOBS.len(), 68);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 69);
+        assert_eq!(KNOBS.len(), 69);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

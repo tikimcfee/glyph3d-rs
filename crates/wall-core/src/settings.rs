@@ -2215,7 +2215,7 @@ mod tests {
         let mut config: Vec<&str> = WALL_CONFIG_KEYS.to_vec();
         config.sort_unstable();
         assert_eq!(all, config);
-        assert_eq!(all.len(), 68);
+        assert_eq!(all.len(), 69);
     }
 
     #[test]
@@ -2243,14 +2243,14 @@ mod tests {
         assert_eq!(v.shown, Some("terminals"));
         assert_eq!(keys(&v), in_section("terminals"));
         assert_eq!(selected(&v), vec!["terminals"]);
-        assert_eq!(v.matched, 65);
+        assert_eq!(v.matched, 66);
         // Each section's count is its settings, less the ones not shown.
         assert_eq!(
             counts(&v),
             vec![
                 ("terminals", 8),
                 ("text", 9),
-                ("canvas", 14),
+                ("canvas", 15),
                 ("groups", 6),
                 ("fullscreen", 3),
                 ("selection", 6),
