@@ -915,6 +915,42 @@ struct WallUnit {
 /// brings into view, in px.
 const REVEAL_MARGIN_PX: f64 = 24.0;
 
+/// The reading zoom: a terminal line at [`FRAME_MAX_LINE_PX`] on screen. Rows and desktops
+/// are laid out at it, and entering a desktop frames it at it.
+pub(crate) fn reading_zoom(model: &WallModel) -> f64 {
+    let line = model.geometry().stride.y;
+    if line > 0.0 {
+        FRAME_MAX_LINE_PX / line
+    } else {
+        1.0
+    }
+}
+
+/// What of the viewport docked panels and the kit's UI (`ui_covers`) cover, px.
+pub(crate) fn dock_edges_of(model: &WallModel, ui_covers: UiCovers) -> UiCovers {
+    let docked = dock_layout(&dock_state_from_store(model.store())).edges;
+    let covers = ui_covers.sanitized();
+    UiCovers {
+        left: docked.left.max(covers.left),
+        right: docked.right.max(covers.right),
+        top: covers.top,
+        bottom: covers.bottom,
+    }
+}
+
+/// A desktop's view (w, h) in world units: the viewport beside docked panels and the kit's
+/// covers, at the reading zoom ([`reading_zoom`]). A desktop without a size of its own lays
+/// its columns out for it, so entering one frames it exactly, with no resize.
+pub(crate) fn desk_view(model: &WallModel, ui_covers: UiCovers) -> (f64, f64) {
+    let (vw, vh) = model.camera().view();
+    let edges = dock_edges_of(model, ui_covers).clamp_to(vw, vh);
+    let zoom = reading_zoom(model).max(1e-9);
+    (
+        (vw - edges.left - edges.right).max(1.0) / zoom,
+        (vh - edges.top - edges.bottom).max(1.0) / zoom,
+    )
+}
+
 /// How wide the insert hint is drawn while a unit is dragged along the rows, in px.
 const INSERT_HINT_PX: f64 = 6.0;
 
@@ -2803,14 +2839,7 @@ impl WallCore {
     }
 
     fn dock_edges_with(&self, ui_covers: UiCovers) -> UiCovers {
-        let docked = dock_layout(&dock_state_from_store(self.model.store())).edges;
-        let covers = ui_covers.sanitized();
-        UiCovers {
-            left: docked.left.max(covers.left),
-            right: docked.right.max(covers.right),
-            top: covers.top,
-            bottom: covers.bottom,
-        }
+        dock_edges_of(&self.model, ui_covers)
     }
 
     fn dock_edges(&self) -> UiCovers {
@@ -3258,12 +3287,7 @@ impl WallCore {
     /// one that frames a terminal for reading (a row [`FRAME_MAX_LINE_PX`] tall), so an
     /// arrangement does not hang on how far out the camera was when it was made.
     fn arrange_zoom(&self) -> f64 {
-        let line = self.model.geometry().stride.y;
-        if line > 0.0 {
-            FRAME_MAX_LINE_PX / line
-        } else {
-            1.0
-        }
+        reading_zoom(&self.model)
     }
 
     /// With strips on, keep the rows in step with the wall and laid out: the one place
