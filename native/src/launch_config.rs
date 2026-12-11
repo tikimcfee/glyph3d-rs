@@ -1076,6 +1076,12 @@ snap = true
             vec![user_path.clone(), launch_path.clone()]
         );
 
+        // A retired knob in `[wall.knobs]` loads (dropped), not refused.
+        let retired_path = dir.join("retired-knob.toml");
+        std::fs::write(&retired_path, "[wall.knobs]\ngroupNestDepth = 3\n").unwrap();
+        let loaded_retired = load_layered_from_paths(None, Some(&retired_path), true).unwrap();
+        assert!(!loaded_retired.runtime.knobs.contains_key("groupNestDepth"));
+
         // Unknown knob in `[wall.knobs]` is rejected naming the key.
         let bad_path = dir.join("bad-knob.toml");
         std::fs::write(&bad_path, "[wall.knobs]\nbogus_setting = 1\n").unwrap();

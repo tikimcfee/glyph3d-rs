@@ -663,8 +663,9 @@ const RENAMED_SETTINGS_KEYS: &[(&str, &str, &str)] = &[
 ];
 
 /// Settings keys retired since a launch_config.toml may have been written:
-/// (section, key). One still in a file is dropped before the merge, so the
-/// file loads instead of being refused as an unknown field.
+/// (section, key). One still in a file, in the section or in its `knobs`
+/// table (`[wall.knobs]`), is dropped before the merge, so the file loads
+/// instead of being refused as an unknown field or knob.
 const RETIRED_SETTINGS_KEYS: &[(&str, &str)] = &[
     // 2026-12-11: groups are one-level columns, nothing nests.
     ("wall", "group_nest_depth"),
@@ -675,6 +676,9 @@ fn rename_old_keys(overrides: &mut toml::Table) {
     for (section, key) in RETIRED_SETTINGS_KEYS {
         if let Some(toml::Value::Table(t)) = overrides.get_mut(*section) {
             t.remove(*key);
+            if let Some(toml::Value::Table(knobs)) = t.get_mut("knobs") {
+                knobs.remove(*key);
+            }
         }
     }
     for (section, old, new) in RENAMED_SETTINGS_KEYS {
@@ -741,6 +745,14 @@ mod tests {
         for key in ["group_nest_depth", "groupNestDepth"] {
             let over: toml::Table = toml::from_str(&format!("[wall]\n{key} = 5\n")).unwrap();
             assert!(Settings::with_overrides(over).is_ok(), "{key}");
+            let over: toml::Table =
+                toml::from_str(&format!("[wall.knobs]\n{key} = 5\nsnap = false\n")).unwrap();
+            let s = Settings::with_overrides(over).unwrap();
+            assert!(
+                !s.wall.knobs.contains_key(key),
+                "[wall.knobs] {key} dropped"
+            );
+            assert!(s.wall.knobs.contains_key("snap"), "the rest kept");
         }
     }
 
