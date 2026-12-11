@@ -1,11 +1,12 @@
-//! Binary split-pane tree for terminal groups (ports `wall/splitTree.js`).
+//! Binary split-pane tree a column lays its cells out with (first ported
+//! from `wall/splitTree.js`).
 //!
-//! Decides how a split group partitions a world-space rectangle into terminal
-//! panes separated by gaps, how panes are inserted, removed, swapped, docked
-//! or built from tiled group members, what minimum room a tree requires, where
-//! dividers sit and how dragging or minimum-size fitting moves their ratios,
-//! which pane sits next to another in each cardinal direction, and whether a
-//! tree matches a group's member list.
+//! Decides how a tree partitions a world-space rectangle into panes separated
+//! by gaps, how panes are inserted or removed, how a column's members become
+//! an even tree, what minimum room a tree requires and how minimum-size
+//! fitting moves its ratios, which pane sits next to another in each cardinal
+//! direction, and whether a tree matches a member list. (Split groups, their
+//! dividers and pane drags went with columns, 2026-12-11.)
 //!
 //! Trees are immutable values: every structural or ratio update returns a new
 //! [`SplitNode`]. Coordinates follow [`crate::geom::Rect`]: world units with
@@ -17,11 +18,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::geom::{Point, Rect};
-
-/// Share of a pane's width or height from an edge within which a pointer drop
-/// docks beside the pane rather than swapping with its centre (`DOCK_EDGE`).
-pub const DOCK_EDGE: f64 = 0.25;
+use crate::geom::Rect;
 
 /// Error returned when a split-tree operation violates an invariant or gets an
 /// invalid path, terminal id, or member list.
@@ -97,63 +94,6 @@ impl Direction {
             ))),
         }
     }
-}
-
-/// Where a pointer drop over a pane lands (`'left' | 'right' | 'up' | 'down' | 'center'`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DropZone {
-    Left,
-    Right,
-    Up,
-    Down,
-    Center,
-}
-
-impl DropZone {
-    /// Docking direction when the drop lands near an edge, or `None` for [`DropZone::Center`].
-    pub const fn direction(self) -> Option<Direction> {
-        match self {
-            DropZone::Left => Some(Direction::Left),
-            DropZone::Right => Some(Direction::Right),
-            DropZone::Up => Some(Direction::Up),
-            DropZone::Down => Some(Direction::Down),
-            DropZone::Center => None,
-        }
-    }
-}
-
-/// Which child of a branch a path step selects (`'a' | 'b'`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BranchSide {
-    A,
-    B,
-}
-
-impl BranchSide {
-    const fn as_str(self) -> &'static str {
-        match self {
-            BranchSide::A => "a",
-            BranchSide::B => "b",
-        }
-    }
-}
-
-/// Path from the root of a [`SplitNode`] to a descendant node (`('a'|'b')[]`).
-pub type SplitPath = Vec<BranchSide>;
-
-/// Axis along which a divider moves (`'x'` for upright row dividers, `'y'` for level col dividers).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Axis {
-    X,
-    Y,
-}
-
-/// A divider gap between the two halves of a branch node.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Divider {
-    pub path: SplitPath,
-    pub axis: Axis,
-    pub band: Rect,
 }
 
 /// Binary tree of split panes (`SplitLeaf | SplitBranch`).
@@ -352,88 +292,6 @@ pub fn remove(tree: &SplitNode, id: &str) -> Option<SplitNode> {
     }
 }
 
-/// Swap leaves `a` and `b` in `tree` (each takes the other's pane while all
-/// cuts and ratios stay unchanged).
-pub fn swap(tree: &SplitNode, a: &str, b: &str) -> SplitNode {
-    match tree {
-        SplitNode::Leaf { id } => {
-            if id == a {
-                SplitNode::leaf(b)
-            } else if id == b {
-                SplitNode::leaf(a)
-            } else {
-                tree.clone()
-            }
-        }
-        SplitNode::Branch {
-            dir,
-            ratio,
-            a: left,
-            b: right,
-        } => SplitNode::branch(*dir, *ratio, swap(left, a, b), swap(right, a, b)),
-    }
-}
-
-const fn dock_spec(side: Direction) -> (SplitDir, InsertSide) {
-    match side {
-        Direction::Left => (SplitDir::Row, InsertSide::Before),
-        Direction::Right => (SplitDir::Row, InsertSide::After),
-        Direction::Up => (SplitDir::Col, InsertSide::Before),
-        Direction::Down => (SplitDir::Col, InsertSide::After),
-    }
-}
-
-/// Remove leaf `id` from its current pane (giving its sibling the room) and
-/// dock it beside leaf `at` on `side` by cutting `at`'s pane in two.
-pub fn dock(
-    tree: &SplitNode,
-    id: &str,
-    at: &str,
-    side: Direction,
-) -> Result<SplitNode, SplitError> {
-    if id == at {
-        return Err(SplitError::new("a pane cannot dock beside itself"));
-    }
-    let rest = remove(tree, id);
-    let Some(rest) = rest else {
-        return Err(SplitError::new(format!(
-            "no panes '{id}' and '{at}' to dock"
-        )));
-    };
-    if !leaves(&rest).iter().any(|leaf| leaf == at) {
-        return Err(SplitError::new(format!(
-            "no panes '{id}' and '{at}' to dock"
-        )));
-    }
-    let (dir, insert_side) = dock_spec(side);
-    Ok(insert(&rest, at, id, dir, insert_side))
-}
-
-/// Where a drop at point `point` over pane rectangle `rect` lands: on the
-/// nearest edge when strictly within [`DOCK_EDGE`] of that edge, else
-/// [`DropZone::Center`] (swap).
-pub fn drop_zone(rect: Rect, point: Point) -> DropZone {
-    let fx = (point.x - rect.min_x) / (rect.max_x - rect.min_x).max(1e-9);
-    let fy = (rect.max_y - point.y) / (rect.max_y - rect.min_y).max(1e-9);
-    let near = [
-        (DropZone::Left, fx),
-        (DropZone::Right, 1.0 - fx),
-        (DropZone::Up, fy),
-        (DropZone::Down, 1.0 - fy),
-    ];
-    let mut best = near[0];
-    for candidate in near {
-        if candidate.1 < best.1 {
-            best = candidate;
-        }
-    }
-    if best.1 < DOCK_EDGE {
-        best.0
-    } else {
-        DropZone::Center
-    }
-}
-
 /// Build an even split tree from `ids` arranged in rows of `columns` panes,
 /// each child taking `1 / n` of its chain (what a tiled group becomes as a split).
 pub fn from_members<S: AsRef<str>>(ids: &[S], columns: usize) -> Result<SplitNode, SplitError> {
@@ -550,228 +408,6 @@ where
                 },
             }
         }
-    }
-}
-
-fn format_path(path: &[BranchSide]) -> String {
-    path.iter()
-        .map(|step| step.as_str())
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-fn node_at<'a>(tree: &'a SplitNode, path: &[BranchSide]) -> Result<&'a SplitNode, SplitError> {
-    let mut current = tree;
-    for step in path {
-        match current {
-            SplitNode::Leaf { .. } => {
-                return Err(SplitError::new(format!(
-                    "no split node at {}",
-                    format_path(path)
-                )));
-            }
-            SplitNode::Branch { a, b, .. } => {
-                current = match step {
-                    BranchSide::A => a,
-                    BranchSide::B => b,
-                };
-            }
-        }
-    }
-    Ok(current)
-}
-
-fn rect_at(
-    tree: &SplitNode,
-    rect: Rect,
-    gap: f64,
-    path: &[BranchSide],
-) -> Result<Rect, SplitError> {
-    let mut current = tree;
-    let mut current_rect = rect;
-    for step in path {
-        match current {
-            SplitNode::Leaf { .. } => {
-                return Err(SplitError::new(format!(
-                    "no split node at {}",
-                    format_path(path)
-                )));
-            }
-            SplitNode::Branch { dir, ratio, a, b } => {
-                let (rect_a, rect_b) = branch_halves(*dir, *ratio, current_rect, gap);
-                match step {
-                    BranchSide::A => {
-                        current_rect = rect_a;
-                        current = a;
-                    }
-                    BranchSide::B => {
-                        current_rect = rect_b;
-                        current = b;
-                    }
-                }
-            }
-        }
-    }
-    Ok(current_rect)
-}
-
-fn collect_dividers(
-    tree: &SplitNode,
-    rect: Rect,
-    gap: f64,
-    path: &mut SplitPath,
-    out: &mut Vec<Divider>,
-) {
-    let SplitNode::Branch { dir, ratio, a, b } = tree else {
-        return;
-    };
-    let (rect_a, rect_b) = branch_halves(*dir, *ratio, rect, gap);
-    let divider = match dir {
-        SplitDir::Row => Divider {
-            path: path.clone(),
-            axis: Axis::X,
-            band: Rect {
-                min_x: rect_a.max_x,
-                max_x: rect_b.min_x,
-                min_y: rect.min_y,
-                max_y: rect.max_y,
-            },
-        },
-        SplitDir::Col => Divider {
-            path: path.clone(),
-            axis: Axis::Y,
-            band: Rect {
-                min_x: rect.min_x,
-                max_x: rect.max_x,
-                min_y: rect_b.max_y,
-                max_y: rect_a.min_y,
-            },
-        },
-    };
-    out.push(divider);
-
-    path.push(BranchSide::A);
-    collect_dividers(a, rect_a, gap, path, out);
-    path.pop();
-
-    path.push(BranchSide::B);
-    collect_dividers(b, rect_b, gap, path, out);
-    path.pop();
-}
-
-/// Find the divider under `point`, widened across its thin gap by `tol` world
-/// units. Checks deepest paths first so a nested divider wins where it meets
-/// its parent's.
-pub fn divider_at(
-    tree: &SplitNode,
-    rect: Rect,
-    gap: f64,
-    point: Point,
-    tol: f64,
-) -> Option<Divider> {
-    let mut all = Vec::new();
-    let mut path = Vec::new();
-    collect_dividers(tree, rect, gap, &mut path, &mut all);
-    all.sort_by_key(|divider| std::cmp::Reverse(divider.path.len()));
-
-    for divider in all {
-        let band = divider.band;
-        let across = match divider.axis {
-            Axis::X => point.x >= band.min_x - tol && point.x <= band.max_x + tol,
-            Axis::Y => point.y >= band.min_y - tol && point.y <= band.max_y + tol,
-        };
-        let along = match divider.axis {
-            Axis::X => point.y >= band.min_y && point.y <= band.max_y,
-            Axis::Y => point.x >= band.min_x && point.x <= band.max_x,
-        };
-        if across && along {
-            return Some(divider);
-        }
-    }
-    None
-}
-
-/// Return `tree` with the branch at `path` given `ratio`.
-pub fn set_ratio(
-    tree: &SplitNode,
-    path: &[BranchSide],
-    ratio: f64,
-) -> Result<SplitNode, SplitError> {
-    let Some((first, rest)) = path.split_first() else {
-        return match tree {
-            SplitNode::Leaf { .. } => Err(SplitError::new("a pane has no divider")),
-            SplitNode::Branch { dir, a, b, .. } => {
-                Ok(SplitNode::branch(*dir, ratio, (**a).clone(), (**b).clone()))
-            }
-        };
-    };
-    match tree {
-        SplitNode::Leaf { .. } => Err(SplitError::new(format!(
-            "no split node at {}",
-            format_path(path)
-        ))),
-        SplitNode::Branch {
-            dir,
-            ratio: current_ratio,
-            a,
-            b,
-        } => match first {
-            BranchSide::A => Ok(SplitNode::branch(
-                *dir,
-                *current_ratio,
-                set_ratio(a, rest, ratio)?,
-                (**b).clone(),
-            )),
-            BranchSide::B => Ok(SplitNode::branch(
-                *dir,
-                *current_ratio,
-                (**a).clone(),
-                set_ratio(b, rest, ratio)?,
-            )),
-        },
-    }
-}
-
-/// Ratio the branch at `path` takes when its divider's centre is dragged to
-/// `coord` (`x` for a row, `y` for a col), clamped so both halves retain at
-/// least `min_pane`. When the rectangle cannot hold both minimums (`lo > hi`),
-/// the branch keeps its existing ratio.
-pub fn ratio_for<F>(
-    tree: &SplitNode,
-    rect: Rect,
-    gap: f64,
-    path: &[BranchSide],
-    coord: f64,
-    mut min_pane: F,
-) -> Result<f64, SplitError>
-where
-    F: FnMut(&str) -> Size,
-{
-    let node = node_at(tree, path)?;
-    let SplitNode::Branch { dir, ratio, a, b } = node else {
-        return Err(SplitError::new("a pane has no divider"));
-    };
-    let node_rect = rect_at(tree, rect, gap, path)?;
-    let size_a = min_size_inner(a, &mut min_pane, gap);
-    let size_b = min_size_inner(b, &mut min_pane, gap);
-    let is_row = *dir == SplitDir::Row;
-    let room = (if is_row {
-        node_rect.max_x - node_rect.min_x - gap
-    } else {
-        node_rect.max_y - node_rect.min_y - gap
-    })
-    .max(1e-9);
-    let share = if is_row {
-        coord - gap / 2.0 - node_rect.min_x
-    } else {
-        node_rect.max_y - coord - gap / 2.0
-    };
-    let lo = (if is_row { size_a.w } else { size_a.h }) / room;
-    let hi = 1.0 - (if is_row { size_b.w } else { size_b.h }) / room;
-    if lo > hi {
-        Ok(*ratio)
-    } else {
-        Ok(hi.min(lo.max(share / room)))
     }
 }
 
@@ -945,14 +581,6 @@ mod tests {
         }
     }
 
-    fn assert_close(actual: f64, expected: f64) {
-        let diff = (actual - expected).abs();
-        assert!(
-            diff < 5e-3,
-            "expected {actual} to be close to {expected} (diff {diff})"
-        );
-    }
-
     #[test]
     fn insert_cuts_pane_remove_promotes_sibling_leaves_read_in_order() {
         let mut tree = SplitNode::leaf("a");
@@ -1048,65 +676,6 @@ mod tests {
     }
 
     #[test]
-    fn divider_hit_in_widened_gap_deepest_first_and_drags_within_minimums() {
-        let tree = SplitNode::branch(
-            SplitDir::Row,
-            0.5,
-            SplitNode::leaf("a"),
-            SplitNode::branch(
-                SplitDir::Col,
-                0.5,
-                SplitNode::leaf("b"),
-                SplitNode::leaf("c"),
-            ),
-        );
-        let bounds = rect(0.0, 101.0, -61.0, 0.0);
-
-        assert_eq!(
-            divider_at(&tree, bounds, 1.0, Point::new(50.5, -10.0), 0.0)
-                .unwrap()
-                .path,
-            Vec::<BranchSide>::new()
-        );
-        assert_eq!(
-            divider_at(&tree, bounds, 1.0, Point::new(49.8, -10.0), 0.5)
-                .unwrap()
-                .path,
-            Vec::<BranchSide>::new()
-        );
-        let nested = divider_at(&tree, bounds, 1.0, Point::new(70.0, -30.5), 0.0).unwrap();
-        assert_eq!(nested.path, vec![BranchSide::B]);
-        assert_eq!(nested.axis, Axis::Y);
-        assert_eq!(
-            divider_at(&tree, bounds, 1.0, Point::new(20.0, -20.0), 0.5),
-            None
-        );
-
-        let min = |_: &str| Size::new(20.0, 10.0);
-        assert_close(ratio_for(&tree, bounds, 1.0, &[], 30.5, min).unwrap(), 0.3);
-        assert_close(
-            ratio_for(&tree, bounds, 1.0, &[], 5.0, min).unwrap(),
-            20.0 / 100.0,
-        );
-        assert_close(
-            ratio_for(&tree, bounds, 1.0, &[], 99.0, min).unwrap(),
-            80.0 / 100.0,
-        );
-
-        let updated = set_ratio(&tree, &[BranchSide::B], 0.25).unwrap();
-        let SplitNode::Branch { b, .. } = updated else {
-            panic!("expected root branch");
-        };
-        let SplitNode::Branch { ratio, .. } = *b else {
-            panic!("expected child branch b");
-        };
-        assert_eq!(ratio, 0.25);
-
-        let err = set_ratio(&SplitNode::leaf("a"), &[], 0.3).unwrap_err();
-        assert!(err.message().contains("no divider"), "got: {err}");
-    }
-
-    #[test]
     fn neighbors_in_four_directions_nearest_overlapping() {
         let tree = SplitNode::branch(
             SplitDir::Row,
@@ -1163,107 +732,6 @@ mod tests {
     }
 
     #[test]
-    fn swap_dock_and_drop_zone_rearrange_panes() {
-        let tree = SplitNode::branch(
-            SplitDir::Row,
-            0.3,
-            SplitNode::leaf("a"),
-            SplitNode::branch(
-                SplitDir::Col,
-                0.5,
-                SplitNode::leaf("b"),
-                SplitNode::leaf("c"),
-            ),
-        );
-
-        assert_eq!(
-            swap(&tree, "a", "c"),
-            SplitNode::branch(
-                SplitDir::Row,
-                0.3,
-                SplitNode::leaf("c"),
-                SplitNode::branch(
-                    SplitDir::Col,
-                    0.5,
-                    SplitNode::leaf("b"),
-                    SplitNode::leaf("a"),
-                ),
-            )
-        );
-
-        assert_eq!(
-            dock(&tree, "a", "c", Direction::Down).unwrap(),
-            SplitNode::branch(
-                SplitDir::Col,
-                0.5,
-                SplitNode::leaf("b"),
-                SplitNode::branch(
-                    SplitDir::Col,
-                    0.5,
-                    SplitNode::leaf("c"),
-                    SplitNode::leaf("a"),
-                ),
-            )
-        );
-        assert_eq!(
-            dock(&tree, "c", "a", Direction::Left).unwrap(),
-            SplitNode::branch(
-                SplitDir::Row,
-                0.3,
-                SplitNode::branch(
-                    SplitDir::Row,
-                    0.5,
-                    SplitNode::leaf("c"),
-                    SplitNode::leaf("a"),
-                ),
-                SplitNode::leaf("b"),
-            )
-        );
-
-        let docked_up = dock(&tree, "b", "a", Direction::Up).unwrap();
-        let SplitNode::Branch { a: first_child, .. } = docked_up else {
-            panic!("expected root branch");
-        };
-        assert_eq!(
-            *first_child,
-            SplitNode::branch(
-                SplitDir::Col,
-                0.5,
-                SplitNode::leaf("b"),
-                SplitNode::leaf("a"),
-            )
-        );
-
-        let self_err = dock(&tree, "a", "a", Direction::Left).unwrap_err();
-        assert!(self_err.message().contains("itself"), "got: {self_err}");
-
-        let missing_err = dock(&tree, "a", "z", Direction::Left).unwrap_err();
-        assert!(
-            missing_err.message().contains("no panes"),
-            "got: {missing_err}"
-        );
-
-        let pane_rect = rect(0.0, 100.0, -100.0, 0.0);
-        assert_eq!(
-            drop_zone(pane_rect, Point::new(50.0, -50.0)),
-            DropZone::Center
-        );
-        assert_eq!(
-            drop_zone(pane_rect, Point::new(10.0, -50.0)),
-            DropZone::Left
-        );
-        assert_eq!(
-            drop_zone(pane_rect, Point::new(90.0, -40.0)),
-            DropZone::Right
-        );
-        assert_eq!(drop_zone(pane_rect, Point::new(40.0, -5.0)), DropZone::Up);
-        assert_eq!(
-            drop_zone(pane_rect, Point::new(60.0, -95.0)),
-            DropZone::Down
-        );
-    }
-
-    #[test]
     fn fit_ratios_clamps_dividers_to_pane_minimums_and_keeps_ratio_when_unachievable() {
         let tree = SplitNode::branch(
             SplitDir::Row,
@@ -1317,52 +785,6 @@ mod tests {
                 Size::new(20.0, 10.0)
             }),
             tight
-        );
-    }
-
-    #[test]
-    fn divider_at_prefers_nested_divider_at_junction_and_errors_cover_edge_cases() {
-        let tree = SplitNode::branch(
-            SplitDir::Row,
-            0.5,
-            SplitNode::leaf("a"),
-            SplitNode::branch(
-                SplitDir::Col,
-                0.5,
-                SplitNode::leaf("b"),
-                SplitNode::leaf("c"),
-            ),
-        );
-        let bounds = rect(0.0, 101.0, -61.0, 0.0);
-
-        // At (51.0, -30.5) the child 'b' divider meets the root divider; deepest wins.
-        let hit = divider_at(&tree, bounds, 1.0, Point::new(51.0, -30.5), 0.0).unwrap();
-        assert_eq!(hit.path, vec![BranchSide::B]);
-        assert_eq!(hit.axis, Axis::Y);
-
-        assert_eq!(DOCK_EDGE, 0.25);
-        assert_eq!(
-            drop_zone(rect(0.0, 100.0, -100.0, 0.0), Point::new(25.0, -50.0)),
-            DropZone::Center
-        );
-        assert_eq!(
-            drop_zone(rect(0.0, 100.0, -100.0, 0.0), Point::new(24.999, -50.0)),
-            DropZone::Left
-        );
-
-        let dup = SplitNode::branch(
-            SplitDir::Row,
-            0.5,
-            SplitNode::leaf("a"),
-            SplitNode::leaf("a"),
-        );
-        let dup_err = check_tree(&dup, &["a", "a"]).unwrap_err();
-        assert!(dup_err.message().contains("twice"), "got: {dup_err}");
-
-        let empty_err = from_members::<&str>(&[], 2).unwrap_err();
-        assert!(
-            empty_err.message().contains("at least one terminal"),
-            "got: {empty_err}"
         );
     }
 }

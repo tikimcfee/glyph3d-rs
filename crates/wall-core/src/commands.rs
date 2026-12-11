@@ -54,21 +54,6 @@ fn js_round(x: f64) -> f64 {
     }
 }
 
-fn int_arg(raw: Option<&String>, what: &str) -> Result<i64, String> {
-    let disp = raw.map_or("undefined", String::as_str);
-    let trimmed = disp.trim();
-    if trimmed.is_empty() {
-        return Ok(0);
-    }
-    let n: f64 = trimmed
-        .parse()
-        .map_err(|_| format!("{what} takes a whole number, not '{disp}'"))?;
-    if !n.is_finite() || n.fract() != 0.0 {
-        return Err(format!("{what} takes a whole number, not '{disp}'"));
-    }
-    Ok(n as i64)
-}
-
 fn num_arg(raw: Option<&String>, what: &str) -> Result<f64, String> {
     let Some(s) = raw else {
         return Err(format!("{what} takes a number, not 'undefined'"));

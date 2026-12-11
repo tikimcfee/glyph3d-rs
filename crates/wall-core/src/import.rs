@@ -702,7 +702,6 @@ fn import_groups(
         store.set_group(
             gid,
             WallGroup {
-                parent: None,
                 team: None,
                 name,
                 layout,

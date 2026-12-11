@@ -1241,9 +1241,6 @@ pub struct KeyContext<'a> {
     pub focused_has_selection: bool,
     /// Group id containing the focused terminal (`wall.groups.groupOf(focusedId)`), if any.
     pub focused_group: Option<&'a str>,
-    /// True when the focused terminal belongs to a `split` or `tile` group
-    /// (`wall.groups.splits(id) || wall.groups.tiles(id)`).
-    pub focused_in_split_or_tile: bool,
     /// True when the wall's multi-terminal selection set is non-empty (`wall.selection.size > 0`).
     pub has_wall_selection: bool,
     /// Current value of the `optionAsAlt` knob, read per key event.
@@ -2434,7 +2431,6 @@ mod tests {
         let grouped_ctx = KeyContext {
             focused_id: Some("t1"),
             focused_group: Some("g-1"),
-            focused_in_split_or_tile: true,
             has_wall_selection: true,
             ..KeyContext::default()
         };

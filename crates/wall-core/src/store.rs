@@ -256,10 +256,6 @@ pub struct WallGroup {
     /// layout from `members` ([`crate::groups`]).
     #[serde(default)]
     pub split: Option<WallSplit>,
-    /// Always `None` since columns are one level deep (2026-12-11); kept so
-    /// an older wall reading this store sees its groups unnested.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
     /// The agent (`name@host`) whose team this group is, when agent teams
     /// formed it (`wall.agents.teams`, 2026-12-04).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,16 +289,12 @@ struct StoredGroup {
     name: String,
     #[serde(default)]
     layout: String,
-    #[serde(default)]
-    columns: usize,
     gap: f64,
     #[serde(default, with = "serde_opt_point")]
     origin: Option<Point>,
     members: Vec<String>,
     #[serde(default)]
     split: Option<WallSplit>,
-    #[serde(default)]
-    parent: Option<String>,
     #[serde(default)]
     team: Option<String>,
     #[serde(default)]
@@ -337,7 +329,6 @@ impl From<StoredGroup> for WallGroup {
             origin: raw.origin,
             members,
             split,
-            parent: None,
             team: raw.team,
             active: raw.active,
         }
@@ -739,6 +730,10 @@ pub struct WallStore {
     shell: crate::views::ShellState,
     /// The wall's rows and the units off them (`wall.strip.*`, 2026-12-11).
     strips: crate::strips::StripsState,
+    /// Each group a store written before columns had nested, and the group
+    /// it was nested in (read at load, never written): its column goes
+    /// right of its old parent's ([`Self::unnested_from`]).
+    unnested: BTreeMap<String, String>,
 }
 
 impl WallStore {
@@ -844,9 +839,32 @@ impl WallStore {
             .unwrap_or_default();
 
         // A store that cannot be read as rows has none: every unit is placed anew.
-        let strips: crate::strips::StripsState = field("strips")
+        let mut strips: crate::strips::StripsState = field("strips")
             .and_then(|v| serde_json::from_value::<crate::strips::StripsState>(v.clone()).ok())
             .unwrap_or_default();
+
+        // A group a store written before columns nested (its `parent`, which
+        // the load clears) becomes its own column, right of its old
+        // parent's: now when the parent has a slot, else when the rows first
+        // place it ([`Self::unnested_from`]).
+        let unnested: BTreeMap<String, String> = field("groups")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(gid, g)| {
+                        let parent = g.get("parent")?.as_str()?;
+                        (groups.contains_key(gid) && groups.contains_key(parent))
+                            .then(|| (gid.clone(), parent.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (child, parent) in &unnested {
+            if let (Some((r, i)), false) = (strips.find(parent), strips.holds(child)) {
+                let row = strips.rows[r].id.clone();
+                strips.insert(child, &row, i + 1);
+            }
+        }
 
         // Each clip on its own: one a store cannot read is left out and said
         // ([`Self::rejected_clips`]), never the whole map with it.
@@ -895,6 +913,7 @@ impl WallStore {
             rejected_clips,
             shell,
             strips,
+            unnested,
         };
         let _ = store.migrate_legacy_remote_shorthand_ids();
         store
@@ -1365,26 +1384,15 @@ impl WallStore {
                 }
             }
         }
-        // Only prune groups actually touched by `old_id`/`new_id` that now hold neither remaining
-        // members nor any nested child group (`parent == Some(gid)`). When a group is pruned,
-        // lift any child to `removed.parent`, clean up `sidebar.collapsed`, and clear `fullscreen`
-        // if its `group_id` pointed at the pruned group (H6).
+        // Only prune groups actually touched by `old_id`/`new_id` that now hold no member.
+        // When a group is pruned, clean up `sidebar.collapsed`, and clear `fullscreen` if its
+        // `group_id` pointed at the pruned group (H6).
         for gid in touched_groups {
-            let has_children = self
-                .groups
-                .values()
-                .any(|g| g.parent.as_deref() == Some(gid.as_str()));
             let is_empty = self.groups.get(&gid).is_some_and(|g| g.members.is_empty());
-            if !is_empty || has_children {
+            if !is_empty {
                 continue;
             }
-            if let Some(removed) = self.groups.remove(&gid) {
-                let lifted_parent = removed.parent;
-                for group in self.groups.values_mut() {
-                    if group.parent.as_deref() == Some(gid.as_str()) {
-                        group.parent = lifted_parent.clone();
-                    }
-                }
+            if self.groups.remove(&gid).is_some() {
                 self.uncollapse_in_memory(&gid);
                 if self
                     .fullscreen
@@ -1460,6 +1468,12 @@ impl WallStore {
     }
 
     // ── strips ───────────────────────────────────────────────────────────────
+
+    /// The group `gid` was nested in when a store written before columns was
+    /// loaded, if it was: its column's place is right of that group's.
+    pub fn unnested_from(&self, gid: &str) -> Option<&str> {
+        self.unnested.get(gid).map(String::as_str)
+    }
 
     /// The rows and the units off them ([`crate::strips`]).
     pub fn strips(&self) -> &crate::strips::StripsState {
@@ -2086,7 +2100,6 @@ mod tests {
 
     fn make_group(members: &[&str]) -> WallGroup {
         WallGroup {
-            parent: None,
             team: None,
             active: None,
             name: String::new(),
@@ -2399,7 +2412,6 @@ mod tests {
         s.set_group(
             "g-1",
             WallGroup {
-                parent: None,
                 team: None,
                 active: None,
                 name: "pair".to_string(),
@@ -2675,6 +2687,93 @@ mod tests {
         assert_eq!(old.dock_widths(), DOCK_WIDTHS);
     }
 
+    /// A store as a wall before columns wrote it: a tile, a split, a
+    /// freeform and a nested tile group, with or without rows.
+    fn old_store(strips: Option<serde_json::Value>) -> WallStore {
+        let split_tree = serde_json::json!({
+            "dir": "row", "ratio": 0.5,
+            "a": { "id": "s2" },
+            "b": { "dir": "col", "ratio": 0.5, "a": { "id": "s3" }, "b": { "id": "s1" } }
+        });
+        let mut doc = serde_json::json!({
+            "groups": {
+                "g-1": { "name": "team", "layout": "tile", "columns": 2, "gap": 2.0,
+                         "origin": { "x": 0.0, "y": 0.0 }, "members": ["t1", "t2"],
+                         "split": { "w": 100.0, "h": 50.0, "bars": true,
+                                    "tree": { "dir": "row", "ratio": 0.5, "a": { "id": "t1" }, "b": { "id": "t2" } } },
+                         "team": "lead@host" },
+                "g-2": { "name": "", "layout": "tile", "columns": 1, "gap": 2.0,
+                         "members": ["t3", "t4"], "parent": "g-1" },
+                "g-3": { "name": "", "layout": "split", "columns": 2, "gap": 2.0,
+                         "origin": { "x": 300.0, "y": 0.0 }, "members": ["s1", "s2", "s3"],
+                         "split": { "w": 100.0, "h": 50.0, "bars": true, "tree": split_tree } },
+                "g-4": { "name": "loose", "layout": "freeform", "columns": 2, "gap": 2.0,
+                         "members": ["f1", "f2"] }
+            }
+        });
+        if let Some(strips) = strips {
+            doc["strips"] = strips;
+        }
+        let mem = crate::model::MemoryStorage::new();
+        mem.save("old", &serde_json::to_vec(&doc).unwrap()).unwrap();
+        WallStore::with_storage(Box::new(mem), "old")
+    }
+
+    #[test]
+    fn an_old_stores_groups_load_as_one_level_stacks_every_id_kept() {
+        let s = old_store(None);
+        let groups = s.groups();
+        assert_eq!(
+            groups.keys().cloned().collect::<Vec<_>>(),
+            ["g-1", "g-2", "g-3", "g-4"],
+            "every group kept"
+        );
+        for g in groups.values() {
+            assert_eq!(g.layout, GroupLayout::Stack);
+            assert_eq!(g.columns, 1);
+        }
+        assert_eq!(groups["g-1"].members, ["t1", "t2"]);
+        assert_eq!(groups["g-1"].team.as_deref(), Some("lead@host"));
+        assert_eq!(
+            groups["g-1"].split, None,
+            "packed again from where they stand"
+        );
+        assert_eq!(groups["g-2"].members, ["t3", "t4"]);
+        assert_eq!(
+            groups["g-3"].members,
+            ["s2", "s3", "s1"],
+            "a split's members in its panes' order"
+        );
+        assert_eq!(groups["g-4"].members, ["f1", "f2"]);
+        assert_eq!(s.unnested_from("g-2"), Some("g-1"));
+        assert_eq!(s.unnested_from("g-1"), None);
+
+        // Written back, it reads the same, and the nesting is not written.
+        let mem = crate::model::MemoryStorage::new();
+        let mut copy = WallStore::with_storage(Box::new(mem.clone()), "copy");
+        for (gid, g) in groups {
+            copy.set_group(gid, g.clone());
+        }
+        let raw: serde_json::Value =
+            serde_json::from_slice(&mem.load("copy").unwrap().unwrap()).unwrap();
+        assert!(raw["groups"]["g-2"].get("parent").is_none());
+        assert_eq!(raw["groups"]["g-2"]["layout"], "stack");
+        let again = WallStore::with_storage(Box::new(mem), "copy");
+        assert_eq!(again.groups(), groups);
+    }
+
+    #[test]
+    fn a_nested_group_goes_right_of_its_old_parent_on_the_rows() {
+        let s = old_store(Some(serde_json::json!({
+            "rows": [{ "id": "host:", "slots": ["g-3", "g-1", "x"] }]
+        })));
+        assert_eq!(
+            s.strips().rows[0].slots,
+            ["g-3", "g-1", "g-2", "x"],
+            "the old nested group takes the slot right of its parent's"
+        );
+    }
+
     #[test]
     fn unavailable_storage_falls_back_in_memory_without_panicking() {
         struct BlockedStorage;
@@ -2763,7 +2862,6 @@ mod tests {
                         SplitNode::leaf(peer),
                     ),
                 }),
-                parent: None,
                 team: Some("lead@peer-a".into()),
             },
         );
@@ -2831,7 +2929,6 @@ mod tests {
                         SplitNode::leaf(new),
                     ),
                 }),
-                parent: None,
                 team: None,
             },
         );
@@ -2886,7 +2983,6 @@ mod tests {
                         SplitNode::leaf(peer_manual),
                     ),
                 }),
-                parent: None,
                 team: None,
             },
         );
@@ -2911,7 +3007,6 @@ mod tests {
                         SplitNode::leaf(peer_team),
                     ),
                 }),
-                parent: None,
                 team: Some("lead@peer-a".into()),
             },
         );
@@ -2963,7 +3058,6 @@ mod tests {
                 origin: None,
                 members: vec![old.to_owned()],
                 split: None,
-                parent: None,
                 team: None,
                 active: None,
             },
@@ -2989,7 +3083,6 @@ mod tests {
                         SplitNode::leaf(other),
                     ),
                 }),
-                parent: None,
                 team: None,
             },
         );
@@ -3046,46 +3139,34 @@ mod tests {
     }
 
     #[test]
-    fn rekey_preserves_memberless_nested_parent_and_cleans_pruned_collapsed_and_fullscreen() {
-        // H6 regression: mirrors a live store with nested parent/child groups (memberless
-        // container `g-parent` -> `g-child`, and `g-touched-parent` whose sole direct member
-        // rekeys out while `g-touched-child` still has `parent: Some("g-touched-parent")`), plus
-        // a genuinely empty leaf group `g-loser` that is collapsed and fullscreened.
-        let dir = ScratchDir::new("h6-nested");
+    fn rekey_prunes_only_a_touched_emptied_group_and_cleans_collapsed_and_fullscreen() {
+        // H6 regression: a group the rekey empties is pruned (its sidebar fold and a
+        // fullscreen naming it cleaned up); an untouched memberless one stays.
+        let dir = ScratchDir::new("h6-rekey");
         let mut s = WallStore::open(&dir.0, "h6");
-        let make_group = |name: &str, members: Vec<&str>, parent: Option<&str>| WallGroup {
+        let make_group = |name: &str, members: Vec<&str>| WallGroup {
             name: name.into(),
             layout: GroupLayout::Stack,
-            columns: 2,
+            columns: 1,
             gap: 1.0,
             origin: Some(Point::new(0.0, 0.0)),
             members: members.into_iter().map(str::to_owned).collect(),
             split: None,
-            parent: parent.map(str::to_owned),
             team: None,
             active: None,
         };
-        s.set_group("g-parent", make_group("Outer", vec![], None));
-        s.set_group("g-child", make_group("Inner", vec!["t9"], Some("g-parent")));
-        s.set_group(
-            "g-touched-parent",
-            make_group("TouchedOuter", vec!["t-old"], None),
-        );
-        s.set_group(
-            "g-touched-child",
-            make_group("TouchedInner", vec!["t10"], Some("g-touched-parent")),
-        );
+        s.set_group("g-idle", make_group("Idle", vec![]));
         s.set_group(
             "g-manual",
-            make_group("Manual", vec!["peer-a/agents/agent-a"], None),
+            make_group("Manual", vec!["peer-a/agents/agent-a"]),
         );
-        s.set_group("g-loser", make_group("Loser", vec!["t-lose"], None));
+        s.set_group("g-loser", make_group("Loser", vec!["t-lose"]));
         s.set_group(
             "g-winner",
-            make_group("Winner", vec!["peer-a/agents/agent-b"], None),
+            make_group("Winner", vec!["peer-a/agents/agent-b"]),
         );
         s.set_sidebar(SidebarPatch {
-            collapsed: Some(vec!["g-parent".into(), "g-loser".into()]),
+            collapsed: Some(vec!["g-idle".into(), "g-loser".into()]),
             ..SidebarPatch::default()
         });
         s.set_fullscreen(Some(FullscreenState {
@@ -3102,33 +3183,13 @@ mod tests {
             zoom_scale: None,
         }));
 
-        assert!(s.rekey_terminal("t-old", "peer-a/agents/agent-a"));
-        // Unrelated memberless parent `g-parent` and touched parent `g-touched-parent` (still
-        // referenced by child groups) MUST survive intact with parent links preserved!
-        assert!(
-            s.groups().contains_key("g-parent"),
-            "H6: unrelated memberless parent container must never be deleted"
-        );
-        assert_eq!(
-            s.groups().get("g-child").and_then(|g| g.parent.as_deref()),
-            Some("g-parent")
-        );
-        assert!(
-            s.groups().contains_key("g-touched-parent"),
-            "H6: touched parent container with living child group must never be deleted"
-        );
-        assert_eq!(
-            s.groups()
-                .get("g-touched-child")
-                .and_then(|g| g.parent.as_deref()),
-            Some("g-touched-parent")
-        );
-
-        // Touching and emptying leaf group `g-loser` (no remaining members, no children) MUST
-        // prune `g-loser`, clean `sidebar.collapsed`, and clear `fullscreen.group_id`.
         assert!(s.rekey_terminal("t-lose", "peer-a/agents/agent-b"));
+        assert!(
+            s.groups().contains_key("g-idle"),
+            "an untouched group stays"
+        );
         assert!(!s.groups().contains_key("g-loser"));
-        assert_eq!(s.sidebar().collapsed, vec!["g-parent".to_owned()]);
+        assert_eq!(s.sidebar().collapsed, vec!["g-idle".to_owned()]);
         assert!(
             s.fullscreen().is_none(),
             "H6: fullscreen pointing at pruned group must be cleared"

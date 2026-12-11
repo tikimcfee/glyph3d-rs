@@ -1,33 +1,19 @@
-//! Terminal group model — tiling, freeform and split layouts — ported from
-//! `wall/WallGroups.js` (model half, without Three.js `GroupFrame` meshes or
-//! relay transport).
+//! Terminal groups as columns (the strips batch, 2026-12-11; first ported
+//! from `wall/WallGroups.js`, model half, without Three.js `GroupFrame`
+//! meshes or relay transport).
 //!
-//! A group gathers terminals under an optional name, an ordered member list,
-//! and one of three layouts:
-//! - [`GroupLayout::Tile`]: fills one world-space rectangle with an even grid
-//!   of shown members, rows of `columns` cells `gap` apart (the last row's
-//!   cells spread across its width), each member re-wrapped in whole cells to
-//!   fill its own (2026-12-03; before, members packed at their own sizes and
-//!   left holes). A tile is a split whose tree is that grid
-//!   ([`crate::split::from_members`]), made again on every layout: its rect,
-//!   its frame resize and its fill are a split's, and it has no dividers.
-//! - [`GroupLayout::Freeform`]: leaves each member at its own canvas spot while
-//!   moving them together when the group's header is dragged.
-//! - [`GroupLayout::Split`]: partitions one world-space rectangle into binary
-//!   panes ([`crate::split`]), re-wrapping each shown member in whole character
-//!   cells inside its pane below optional title-bar room.
+//! A group is a column, one level deep: an optional name and an ordered
+//! member list, shown one of two ways ([`GroupLayout`]):
+//! - `stack`: its shown members top to bottom, filling one world-space
+//!   rectangle in even cells `gap` apart, each member re-wrapped in whole
+//!   character cells to fill its own below optional title-bar room;
+//! - `tabs`: one member shown ([`Group::shown_tab`]), filling the column's
+//!   one cell; the others are not laid out and keep their spots and sizes.
 //!
-//! A tile group can hold other groups (2026-12-03, `wall.group.nest`): each
-//! nested group takes one cell of its parent's grid, after the parent's own
-//! shown members, in creation order, and fills it as a tile or split fills
-//! its rect, its frame and header inside the cell. Laying out any group lays
-//! out its outermost one, cells first, then each nested group in its cell, so
-//! nesting goes as deep as `groupNestDepth` allows with no other limit. A
-//! nested group is still a flat entry in the store, linked by
-//! [`Group::parent`]; deleting one lifts what it held one level up. A
-//! group's header dragged onto another group's frame nests it there, and a
-//! nested group's header drags it out of its cell (dropped on no group it
-//! is unnested where it lands; [`Groups::drop_group`]).
+//! A column is a split whose tree is that stack ([`crate::split::from_members`],
+//! one column wide), made again on every layout: its rect, its frame resize
+//! and its fill are a split's, and it has no dividers. A column left with one
+//! member or none dissolves.
 //!
 //! Host queries and side effects (terminal bounds, cell counts, cell stride,
 //! visibility, resizing, placing a body, remembering positions, title-bar room)
@@ -98,13 +84,6 @@ impl SplitInsertDir {
         match self {
             SplitInsertDir::Right => "right",
             SplitInsertDir::Down => "down",
-        }
-    }
-
-    const fn split_dir(self) -> SplitDir {
-        match self {
-            SplitInsertDir::Right => SplitDir::Row,
-            SplitInsertDir::Down => SplitDir::Col,
         }
     }
 }
@@ -318,8 +297,6 @@ pub struct GroupDrag {
     pub members: Vec<(String, Point)>,
     pub origin: Option<Point>,
     pub delta: Option<Point>,
-    /// The groups nested in it and where each started: they move with it.
-    pub nested: Vec<(String, Point)>,
 }
 
 /// Preview and target index for a dragged tiled member (`tileDrop`).
@@ -367,9 +344,6 @@ pub struct Groups {
     groups: HashMap<String, Group>,
     group_z: HashMap<String, f64>,
     fit_memo: HashMap<String, FitMemo>,
-    /// Groups that held a group since deleted, whose cells are laid out again
-    /// at the end of the change ([`Groups::relayout_stale`]).
-    stale: Vec<String>,
 }
 
 impl Groups {
@@ -378,17 +352,12 @@ impl Groups {
         Groups::default()
     }
 
-    /// Hydrate `Groups` from persisted `WallStore` group entries (columns,
-    /// one level deep: a `parent` an older store left is cleared).
-    pub fn from_map(mut groups: HashMap<String, Group>) -> Groups {
-        for group in groups.values_mut() {
-            group.parent = None;
-        }
+    /// Hydrate `Groups` from persisted `WallStore` group entries.
+    pub fn from_map(groups: HashMap<String, Group>) -> Groups {
         Groups {
             groups,
             group_z: HashMap::new(),
             fit_memo: HashMap::new(),
-            stale: Vec::new(),
         }
     }
 
@@ -454,13 +423,10 @@ impl Groups {
     }
 
     /// Display name of group `gid`: its custom name when non-empty, else named
-    /// for its first shown terminal and how many other cells are shown in it,
-    /// nested groups included (`"planner +3"`, or `"planner"` alone; 2026-12-08);
-    /// `shown_name` names a terminal, `None` when it is gone or hidden. A group
-    /// whose terminals are all out of sight is named for its first nested group
-    /// that has a name to give (`lead_name`, counted once), and one with
-    /// nothing shown is `"group N"`. A team's group carries its lead's name as
-    /// its custom name.
+    /// for its first shown terminal and how many others are shown in it
+    /// (`"planner +3"`, or `"planner"` alone; 2026-12-08); `shown_name` names a
+    /// terminal, `None` when it is gone or hidden. One with nothing shown is
+    /// `"group N"`. A team's group carries its lead's name as its custom name.
     pub fn name_of(
         &self,
         gid: &str,
@@ -475,40 +441,13 @@ impl Groups {
             .iter()
             .filter_map(|id| shown_name(id))
             .collect();
-        let children: Vec<String> = self
-            .children(gid)
-            .iter()
-            .filter_map(|child| self.lead_name(child, shown_name))
-            .collect();
-        let shown = terminals.len() + children.len();
-        let Some(first) = terminals.first().or(children.first()) else {
+        let shown = terminals.len();
+        let Some(first) = terminals.first() else {
             return Ok(format!("group {}", group_numeral(gid)));
         };
         Ok(match shown {
             1 => first.clone(),
             n => format!("{first} +{}", n - 1),
-        })
-    }
-
-    /// The name a nested group lends its parent's: its custom name, else its
-    /// first shown terminal's, else its first nested group's; `None` when
-    /// nothing in it is shown. No count: the parent counts the group as one cell.
-    fn lead_name(&self, gid: &str, shown_name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        let group = self.groups.get(gid)?;
-        let shown = group
-            .members
-            .iter()
-            .find_map(|id| shown_name(id))
-            // Bounded: `from_map` and `nest` keep chains acyclic.
-            .or_else(|| {
-                self.children(gid)
-                    .iter()
-                    .find_map(|child| self.lead_name(child, shown_name))
-            })?;
-        Some(if group.name.is_empty() {
-            shown
-        } else {
-            group.name.clone()
         })
     }
 
@@ -549,103 +488,24 @@ impl Groups {
             .map(str::to_owned)
     }
 
-    /// The group `gid` is nested in, if any.
-    pub fn parent_of(&self, gid: &str) -> Option<&str> {
-        self.groups.get(gid)?.parent.as_deref()
-    }
-
-    /// The groups nested directly in `gid`, in creation order.
-    pub fn children(&self, gid: &str) -> Vec<String> {
-        self.ids()
-            .into_iter()
-            .filter(|g| self.parent_of(g) == Some(gid))
-            .collect()
-    }
-
-    /// The outermost group holding `gid` (`gid` itself when it is not nested).
-    pub fn root_of(&self, gid: &str) -> String {
-        let mut at = gid.to_string();
-        // Bounded: `from_map` and `nest` keep chains acyclic.
-        for _ in 0..=self.groups.len() {
-            match self.parent_of(&at) {
-                Some(p) => at = p.to_string(),
-                None => break,
-            }
-        }
-        at
-    }
-
-    /// How many groups hold `gid`: 0 when it is not nested.
-    pub fn nest_level(&self, gid: &str) -> usize {
-        let mut level = 0;
-        let mut at = gid;
-        while let Some(p) = self.parent_of(at) {
-            level += 1;
-            at = p;
-            if level > self.groups.len() {
-                break;
-            }
-        }
-        level
-    }
-
-    /// `gid` and every group nested in it, outermost first.
-    pub fn subtree(&self, gid: &str) -> Vec<String> {
-        let mut out = vec![gid.to_string()];
-        let mut i = 0;
-        while i < out.len() {
-            let kids = self.children(&out[i]);
-            out.extend(kids);
-            i += 1;
-        }
-        out
-    }
-
-    /// How many levels of groups `gid` makes, itself included.
-    fn nest_height(&self, gid: &str) -> usize {
-        1 + self
-            .children(gid)
-            .iter()
-            .map(|c| self.nest_height(c))
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Whether `gid`, or a group nested in it, has a shown member.
+    /// Whether `gid` has a shown member.
     pub fn has_shown<W: WallHost>(&self, wall: &W, gid: &str) -> bool {
-        self.subtree(gid).iter().any(|g| {
-            self.groups
-                .get(g)
-                .is_some_and(|group| group.members.iter().any(|id| wall.is_shown(id)))
-        })
+        self.groups
+            .get(gid)
+            .is_some_and(|group| group.members.iter().any(|id| wall.is_shown(id)))
     }
 
-    /// The cells group `gid` lays out: its shown members, then the groups
-    /// nested in it that show anything, in creation order.
-    pub fn cells<W: WallHost>(&self, wall: &W, gid: &str) -> Result<Vec<String>, GroupError> {
-        let mut cells = self.shown_members(wall, gid)?;
-        cells.extend(
-            self.children(gid)
-                .into_iter()
-                .filter(|child| self.has_shown(wall, child)),
-        );
-        Ok(cells)
-    }
-
-    /// Whether a shown member of `gid`, or of a group nested in it, has an
-    /// agent view open to make room for.
+    /// Whether a shown member of `gid` has an agent view open to make room for.
     fn viewing<W: WallHost>(&self, wall: &W, gid: &str) -> bool {
-        self.subtree(gid).iter().any(|g| {
-            self.groups.get(g).is_some_and(|group| {
-                group
-                    .members
-                    .iter()
-                    .filter(|id| wall.is_shown(id))
-                    .any(|id| {
-                        let inset = wall.agent_inset(id);
-                        inset.left + inset.right + inset.top + inset.bottom > 0.0
-                    })
-            })
+        self.groups.get(gid).is_some_and(|group| {
+            group
+                .members
+                .iter()
+                .filter(|id| wall.is_shown(id))
+                .any(|id| {
+                    let inset = wall.agent_inset(id);
+                    inset.left + inset.right + inset.top + inset.bottom > 0.0
+                })
         })
     }
 
@@ -717,7 +577,6 @@ impl Groups {
         let name = options.name.unwrap_or_default().trim().to_string();
         let gap = options.gap.unwrap_or(cfg.group_gap);
         let mut group = Group {
-            parent: None,
             team: None,
             name,
             layout,
@@ -837,7 +696,6 @@ impl Groups {
                 wall.restore_terminal_box(id);
             }
         }
-        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
@@ -1198,31 +1056,17 @@ impl Groups {
     /// Begin a header drag on group `gid`, recording every member's starting
     /// position and the group's origin.
     pub fn drag_start<W: WallHost>(&self, wall: &W, gid: &str) -> Result<GroupDrag, GroupError> {
-        // The groups nested in it move with it; a nested group dragged by its
-        // header comes out of its cell (where it lands is
-        // [`Groups::drop_group`]'s).
         let group = self.get(gid)?;
-        let mut members = Vec::with_capacity(group.members.len());
-        let mut nested = Vec::new();
-        for (i, g) in self.subtree(gid).iter().enumerate() {
-            let Some(held) = self.groups.get(g) else {
-                continue;
-            };
-            for id in &held.members {
-                if let Some(term) = wall.terminal(id) {
-                    members.push((id.clone(), term.position));
-                }
-            }
-            if let (true, Some(origin)) = (i > 0, held.origin) {
-                nested.push((g.clone(), origin));
-            }
-        }
+        let members = group
+            .members
+            .iter()
+            .filter_map(|id| Some((id.clone(), wall.terminal(id)?.position)))
+            .collect();
         Ok(GroupDrag {
             gid: gid.to_string(),
             members,
             origin: group.origin,
             delta: None,
-            nested,
         })
     }
 
@@ -1238,11 +1082,6 @@ impl Groups {
         drag.delta = Some(Point::new(dx, dy));
         if let (Some(orig), Some(group)) = (drag.origin, self.groups.get_mut(&drag.gid)) {
             group.origin = Some(Point::new(orig.x + dx, orig.y + dy));
-        }
-        for (g, orig) in &drag.nested {
-            if let Some(group) = self.groups.get_mut(g) {
-                group.origin = Some(Point::new(orig.x + dx, orig.y + dy));
-            }
         }
     }
 
@@ -1262,13 +1101,6 @@ impl Groups {
             _ => group.origin,
         };
         self.set_group_in_store(&drag.gid, Group { origin, ..group });
-        if let Some(delta) = drag.delta {
-            for (g, orig) in &drag.nested {
-                if let Some(group) = self.groups.get_mut(g) {
-                    group.origin = Some(Point::new(orig.x + delta.x, orig.y + delta.y));
-                }
-            }
-        }
     }
 
     /// Where tiled member `id` dragged by its title bar would drop right now:
@@ -1490,33 +1322,11 @@ impl Groups {
         all_taken
     }
 
-    /// Delete `gid`, lifting the groups nested in it one level up, then its
-    /// parent too if that is left holding nothing.
+    /// Delete `gid` from the model.
     fn delete_group_from_store(&mut self, gid: &str) {
-        let parent = self.groups.get(gid).and_then(|g| g.parent.clone());
         self.groups.remove(gid);
         self.fit_memo.remove(gid);
         self.group_z.remove(gid);
-        for group in self.groups.values_mut() {
-            if group.parent.as_deref() == Some(gid) {
-                group.parent = parent.clone();
-            }
-        }
-        if let Some(parent) = parent {
-            self.stale.push(parent.clone());
-            self.prune_empty(&parent);
-        }
-    }
-
-    /// Lay out again each group that lost a nested group during the change
-    /// just made (its cell would stay empty), if it is still there.
-    pub fn relayout_stale<W: WallHost>(&mut self, wall: &mut W) -> Result<(), GroupError> {
-        for gid in std::mem::take(&mut self.stale) {
-            if self.groups.contains_key(&gid) {
-                self.relayout(wall, &gid)?;
-            }
-        }
-        Ok(())
     }
 
     /// Dissolve `gid` when it is left with one member or none: a column of
@@ -1643,14 +1453,13 @@ impl Groups {
                 self.relayout(wall, other)?;
             }
         }
-        self.relayout_stale(wall)?;
         self.sync_bars(wall);
         Ok(())
     }
 
     // ── split internals ──────────────────────────────────────────────────────
 
-    fn split_rect_of<W: WallHost>(&self, wall: &W, group: &Group) -> Option<Rect> {
+    fn split_rect_of<W: WallHost>(&self, _wall: &W, group: &Group) -> Option<Rect> {
         let origin = group.origin?;
         let split = group.split.as_ref()?;
         Some(Rect::from_top_left(origin.x, origin.y, split.w, split.h))
@@ -2189,12 +1998,6 @@ mod tests {
                 min_y: g.position.y - (g.rows as f64) * SY - 2.0 * PAD,
                 max_y: g.position.y,
             }
-        }
-
-        fn forget(&mut self, groups: &mut Groups, id: &str) {
-            self.remembered.remove(id);
-            self.hidden.remove(id);
-            groups.forget_terminal(id);
         }
     }
 
@@ -2876,19 +2679,5 @@ mod tests {
             groups.name_of(&gid, &without(&["a", "b", "c"])).unwrap(),
             "group 1"
         );
-    }
-
-    #[test]
-    fn a_stored_parent_is_cleared_on_load_every_group_kept() {
-        let (_wall, groups, gid) = three_stacked();
-        let mut map = groups.as_map().clone();
-        let mut nested = map[&gid].clone();
-        nested.members = vec!["d".into()];
-        nested.parent = Some(gid.clone());
-        map.insert("g-2".into(), nested);
-        let loaded = Groups::from_map(map);
-        assert_eq!(loaded.ids(), ["g-1", "g-2"]);
-        assert_eq!(loaded.parent_of("g-2"), None);
-        assert_eq!(loaded.group_of("d").as_deref(), Some("g-2"));
     }
 }

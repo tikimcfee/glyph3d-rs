@@ -1576,11 +1576,6 @@ fn drag_title_bar_mods(h: &mut Harness, id: &str, to: Point, move_mods: Mods) {
     h.settle();
 }
 
-/// Drag `id`'s title bar to `to` (world) plainly, with no modifiers.
-fn drag_title_bar(h: &mut Harness, id: &str, to: Point) {
-    drag_title_bar_mods(h, id, to, MODS_NONE);
-}
-
 /// Two groups of two, side by side: a tile (t1, t2) and g2 in `g2_layout`
 /// (t3, t4), framed close enough that a title bar is taller than the edge
 /// grip. Returns the ids and the two gids.
@@ -7343,11 +7338,6 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
         ["gx-ui", "gx-ui-helper"]
     );
     assert_eq!(
-        groups.parent_of(&ui_g),
-        None,
-        "a sub-team is a column of its own"
-    );
-    assert_eq!(
         team_group(&h, "lead"),
         None,
         "lead's own terminal alone (its sub-team beside it) makes no column"
@@ -9005,7 +8995,6 @@ fn remote_agent_joins_its_team_column_by_default_and_release_dissolves_it() {
         h.wall.groups().group(&sub_gid).unwrap().members,
         [remote_sub_id, remote_leaf_id]
     );
-    assert_eq!(h.wall.groups().parent_of(&sub_gid), None);
     assert_eq!(h.wall.groups().group_of(lead_id), None);
 
     // Even when `remote_leaf_id` holds a dismissible `[exited]` card, `release_terminal`
@@ -12893,4 +12882,88 @@ fn column_width_presets_cycle_and_resize_lone_terminal_and_group_members() {
     h.click_world(Point::new(-9999.0, -9999.0), MODS_NONE);
     assert!(h.wall.focused_id().is_none());
     assert!(h.wall.run("wall.column.width next").is_err());
+}
+
+/// A store from before columns, its nested team on the wall again: every
+/// group comes back a column (stacked, parents cleared), and the rows place
+/// the once-nested column right after its old parent's.
+#[test]
+fn an_old_stores_nested_group_comes_back_a_column_right_of_its_old_parent() {
+    let storage = SharedStorage::default();
+    let doc = serde_json::json!({
+        "positions": {
+            "t1": { "x": 0.0, "y": 0.0 }, "t2": { "x": 0.0, "y": -40.0 },
+            "t3": { "x": 600.0, "y": 0.0 }, "t4": { "x": 600.0, "y": -40.0 },
+            "t5": { "x": 300.0, "y": 0.0 }
+        },
+        "groups": {
+            "g-1": { "name": "team", "layout": "tile", "columns": 2, "gap": 2.0,
+                     "members": ["t1", "t2"] },
+            "g-2": { "name": "sub", "layout": "tile", "columns": 1, "gap": 2.0,
+                     "members": ["t3", "t4"], "parent": "g-1" }
+        }
+    });
+    storage
+        .save("old-store", &serde_json::to_vec(&doc).unwrap())
+        .unwrap();
+    let mut h = Harness::with_storage(storage, "old-store", WallOptions::default());
+    h.wall.set_live_terminals(&["t1", "t2", "t3", "t4", "t5"]);
+    // t5 comes back before the once-nested group's terminals: placed by
+    // arrival alone, g-2 would land after it.
+    for id in ["t1", "t2", "t5", "t3", "t4"] {
+        h.screens.insert(id.to_owned(), Screen::new(80, 24));
+        h.wall
+            .terminal_appeared(TerminalAppeared::adopted(id, 80, 24));
+    }
+    h.pump();
+    h.settle();
+
+    assert_eq!(h.wall.groups().ids(), ["g-1", "g-2"]);
+    for gid in ["g-1", "g-2"] {
+        let g = h.wall.groups().group(gid).unwrap();
+        assert_eq!(g.layout, GroupLayout::Stack);
+    }
+    let row: Vec<String> = h.wall.strips_view().rows[0]
+        .units
+        .iter()
+        .map(|u| u.id.clone())
+        .collect();
+    let at = |id: &str| row.iter().position(|u| u == id).expect("on the row");
+    assert_eq!(at("g-2"), at("g-1") + 1, "{row:?}");
+}
+
+/// ⌘↓ / ⌘↑ (`wall.strip.focus down|up`) walk a column's members first, a tabs
+/// column's hidden tabs included: the focus shows the tab it lands on.
+#[test]
+fn strip_focus_up_and_down_walks_a_tabs_columns_tabs() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2} {t3}"));
+    let gid = h.wall.groups().group_of(&t1).expect("column");
+    h.run_ok(&format!("wall.group.layout {gid} tabs"));
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.settle();
+    let shown = |h: &mut Harness| -> Vec<String> {
+        h.frame().terminals.iter().map(|t| t.id.clone()).collect()
+    };
+    assert_eq!(shown(&mut h), std::slice::from_ref(&t1));
+
+    h.key_press("ArrowDown", "ArrowDown", MODS_META);
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
+    assert_eq!(
+        shown(&mut h),
+        std::slice::from_ref(&t2),
+        "the tab focus landed on is shown"
+    );
+    h.key_press("ArrowDown", "ArrowDown", MODS_META);
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(t3.as_str()));
+    h.key_press("ArrowUp", "ArrowUp", MODS_META);
+    h.key_press("ArrowUp", "ArrowUp", MODS_META);
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
+    assert_eq!(shown(&mut h), std::slice::from_ref(&t1));
 }

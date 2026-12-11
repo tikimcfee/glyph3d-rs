@@ -19,13 +19,12 @@ use wall_core::layout::{
 };
 use wall_core::pointer::{
     cell_at_point, held_button, mods_of, program_gets, Buttons, CanvasHit, CellPoint, CursorIcon,
-    DropPreview, FullscreenState, GestureKind, MouseAction, MouseTracking, PointerConfig,
-    PointerEvent, PointerHost, ProgramMouseButton, SelectionMode, SplitEdge, TerminalMouseEvent,
-    WallPointer, WheelEvent, MIN_SIZE,
+    FullscreenState, GestureKind, MouseAction, MouseTracking, PointerConfig, PointerEvent,
+    PointerHost, ProgramMouseButton, SelectionMode, SplitEdge, TerminalMouseEvent, WallPointer,
+    WheelEvent, MIN_SIZE,
 };
 use wall_core::scroll::{DeltaMode, STREAM_IDLE_MS};
 use wall_core::selection::{screen_from_lines, TerminalSelection};
-use wall_core::split::{Axis, BranchSide};
 
 // ── Unified stand-in wall & terminal test double ────────────────────────────
 
@@ -129,9 +128,7 @@ struct StandInWall {
     panned: Vec<(f64, f64)>,
     zoomed: Vec<f64>,
     group_moves: Vec<Point>,
-    divider_drags: Vec<(String, Vec<BranchSide>, f64)>,
     split_resizes: Vec<(String, Rect)>,
-    pane_drops: Vec<(String, Point)>,
     remembered_positions: Vec<String>,
     fit_all_count: usize,
 }
@@ -166,9 +163,7 @@ impl StandInWall {
             panned: Vec::new(),
             zoomed: Vec::new(),
             group_moves: Vec::new(),
-            divider_drags: Vec::new(),
             split_resizes: Vec::new(),
-            pane_drops: Vec::new(),
             remembered_positions: Vec::new(),
             fit_all_count: 0,
         }
@@ -368,7 +363,7 @@ impl PointerHost for StandInWall {
         self.tiled_members.contains(id)
     }
 
-    fn is_split_member(&self, id: &str) -> bool {
+    fn resizes_with_group(&self, id: &str) -> bool {
         self.split_members.contains_key(id)
     }
 
@@ -501,22 +496,6 @@ impl PointerHost for StandInWall {
 
     fn group_drag_to(&mut self, _group_id: &str, dx: f64, dy: f64) {
         self.group_moves.push(Point::new(dx, dy));
-    }
-
-    fn pane_drop(&mut self, _id: &str, world: Point) -> Option<DropPreview> {
-        Some(DropPreview {
-            rect: Rect::new(world.x, world.y - 10.0, world.x + 20.0, world.y),
-            ok: true,
-        })
-    }
-
-    fn drop_pane(&mut self, id: &str, world: Point) {
-        self.pane_drops.push((id.to_owned(), world));
-    }
-
-    fn drag_divider(&mut self, group_id: &str, path: &[BranchSide], coord: f64) {
-        self.divider_drags
-            .push((group_id.to_owned(), path.to_vec(), coord));
     }
 
     fn resize_split(&mut self, group_id: &str, rect: Rect) {
@@ -2253,7 +2232,7 @@ fn double_click_on_program_body_belongs_to_program_and_wheel_scroll_carries_cell
 // ── 5. Split divider, outer split resize, split pane rearrange & map label ──
 
 #[test]
-fn split_divider_outer_border_pane_rearrange_and_map_label_gestures() {
+fn column_outer_border_and_map_label_gestures() {
     let mut wall = StandInWall::new(4.0);
     let mut term = MockTerminal::new(40, 20, Point::new(1.0, 2.0));
     term.edge_tol = 0.5;
@@ -2266,39 +2245,7 @@ fn split_divider_outer_border_pane_rearrange_and_map_label_gestures() {
         .insert("split-1".to_owned(), Rect::new(0.0, -40.0, 80.0, 0.0));
     let mut pointer = WallPointer::new();
 
-    // 1) Divider drag moves along its axis once past DRAG_SLOP_PX.
-    wall.forced_hit = Some(CanvasHit::Divider {
-        group: "split-1".to_owned(),
-        path: vec![BranchSide::A],
-        axis: Axis::X,
-    });
-    pointer.on_down(&mut wall, &PointerEvent::default());
-    pointer.on_move(
-        &mut wall,
-        &PointerEvent {
-            x: 2.0,
-            y: 0.0,
-            buttons: Buttons::LEFT,
-            ..PointerEvent::default()
-        },
-    );
-    assert!(wall.divider_drags.is_empty());
-    pointer.on_move(
-        &mut wall,
-        &PointerEvent {
-            x: 40.0,
-            y: 0.0,
-            buttons: Buttons::LEFT,
-            ..PointerEvent::default()
-        },
-    );
-    assert_eq!(
-        wall.divider_drags,
-        vec![("split-1".to_owned(), vec![BranchSide::A], 10.0)]
-    );
-    pointer.on_up(&mut wall, &PointerEvent::default());
-
-    // 2) Outer split border drag snaps dragged edge to grid (and Ctrl inverts).
+    // 1) A column's outer border drag snaps the dragged edge to grid (and Ctrl inverts).
     let right_edge = edges_at(Rect::new(0.0, -40.0, 80.0, 0.0), 80.0, -10.0, 0.5).unwrap();
     wall.forced_hit = Some(CanvasHit::Terminal {
         id: "p1".to_owned(),
@@ -2331,38 +2278,7 @@ fn split_divider_outer_border_pane_rearrange_and_map_label_gestures() {
     );
     pointer.on_up(&mut wall, &PointerEvent::default());
 
-    // 3) Split pane title-bar drag updates drop_preview and commits drop_pane on release.
-    wall.forced_hit = Some(CanvasHit::Terminal {
-        id: "p1".to_owned(),
-        part: HitPart::Title,
-    });
-    pointer.on_down(&mut wall, &PointerEvent::default());
-    assert_eq!(pointer.active_gesture(), Some(GestureKind::Pane));
-    pointer.on_move(
-        &mut wall,
-        &PointerEvent {
-            x: 20.0,
-            y: -12.0,
-            buttons: Buttons::LEFT,
-            ..PointerEvent::default()
-        },
-    );
-    assert!(pointer.drop_preview().is_some());
-    pointer.on_up(
-        &mut wall,
-        &PointerEvent {
-            x: 20.0,
-            y: -12.0,
-            buttons: Buttons::NONE,
-            ..PointerEvent::default()
-        },
-    );
-    assert_eq!(
-        wall.pane_drops,
-        vec![("p1".to_owned(), Point::new(5.0, 3.0))]
-    );
-
-    // 4) Map label click focuses AND frames; map label drag moves the terminal.
+    // 2) Map label click focuses AND frames; map label drag moves the terminal.
     wall.forced_hit = None;
     wall.focus_calls.clear();
     pointer.press_label(&mut wall, "p1", &PointerEvent::default());

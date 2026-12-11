@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 
 use crate::chord::chord_label;
-use crate::config::{GroupLayout, WallConfig};
+use crate::config::WallConfig;
 use crate::dock::{dock_layout, DockPanel, DockState};
 use crate::geom::{Point, Rect};
 use crate::input::Platform;
@@ -371,12 +371,6 @@ impl WallFullscreen {
         } else {
             None
         }
-    }
-
-    /// Layout of the active fullscreen group, else `None`.
-    pub fn group_layout(&self, host: &impl FullscreenHost) -> Option<GroupLayout> {
-        let gid = self.group_id()?;
-        Some(host.group(gid)?.layout)
     }
 
     /// Identifier surfaced in `snapshot().fullscreen`: group id or solo terminal id, else `None`.
@@ -1533,9 +1527,10 @@ fn js_round_i64(value: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::GroupLayout;
     use crate::layout::{z_stack_layout, ZStackOptions, FULLSCREEN_Z};
     use crate::store::PanelSide;
-    use crate::store::{SidebarPatch, Storage, WallSplit};
+    use crate::store::{SidebarPatch, Storage};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io;
@@ -1815,7 +1810,7 @@ mod tests {
         fn apply_canvas(&mut self, elevated_ids: &[String]) {
             let scale_fn = |id: &str| self.terminals.get(id).map_or(2.0, |g| g.scale_z);
             let group_fn = |id: &str| self.store.group_of(id).map(str::to_owned);
-            let parent_fn = |gid: &str| self.store.group(gid).and_then(|g| g.parent.clone());
+            let parent_fn = |_: &str| None;
             let stack = z_stack_layout(
                 &self.z_order,
                 ZStackOptions {
@@ -2142,7 +2137,6 @@ mod tests {
         wall.store.set_group(
             "g-1",
             WallGroup {
-                parent: None,
                 team: None,
                 active: None,
                 name: String::new(),
@@ -2306,7 +2300,6 @@ mod tests {
         wall.store.set_group(
             "g-1",
             WallGroup {
-                parent: None,
                 team: None,
                 active: None,
                 name: "ops".to_owned(),

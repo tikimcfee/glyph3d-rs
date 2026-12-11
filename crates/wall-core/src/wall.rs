@@ -93,7 +93,7 @@ use crate::selection::TerminalSelection;
 use crate::settings::{KnobInput, KnobValue};
 use crate::sidebar::{AgentStatus, SidebarMode};
 use crate::snap::{grid_levels, snap_step, snap_to, GridLevels, GridSpec};
-use crate::split::{self, BranchSide, Direction, PaneMap};
+use crate::split::{self, Direction, PaneMap};
 use crate::status::{self, StatusNotice, TermdStatus};
 use crate::store::{
     AgentViewState, FullscreenMode, FullscreenState, HelpPanelPatch, HelpPanelState,
@@ -1395,11 +1395,9 @@ impl FullscreenHost for FullscreenBridge<'_> {
 
     fn apply_canvas(&mut self, elevated_ids: &[String]) {
         let groups_ref = &*self.groups;
-        let depths = self.model.apply_z_order_with(
-            elevated_ids,
-            |id| groups_ref.group_of(id),
-            |gid| groups_ref.parent_of(gid).map(str::to_owned),
-        );
+        let depths =
+            self.model
+                .apply_z_order_with(elevated_ids, |id| groups_ref.group_of(id), |_| None);
         self.groups.set_depths(depths);
     }
 
@@ -1436,7 +1434,7 @@ impl FullscreenHost for FullscreenBridge<'_> {
     }
 }
 
-/// Read-only `FullscreenHost` view used for pure queries (`elevated_ids`, `has`, `group_layout`).
+/// Read-only `FullscreenHost` view used for pure queries (`elevated_ids`, `has`).
 struct ReadFullscreenView<'a> {
     model: &'a WallModel,
     groups: &'a Groups,
@@ -2184,11 +2182,9 @@ impl WallCore {
     fn apply_z_order(&mut self) {
         let elevated = self.fullscreen.elevated_ids(&self.read_fs_view());
         let groups_ref = &self.groups;
-        let depths = self.model.apply_z_order_with(
-            &elevated,
-            |id| groups_ref.group_of(id),
-            |gid| groups_ref.parent_of(gid).map(str::to_owned),
-        );
+        let depths =
+            self.model
+                .apply_z_order_with(&elevated, |id| groups_ref.group_of(id), |_| None);
         self.groups.set_depths(depths);
     }
 
@@ -2693,19 +2689,15 @@ impl WallCore {
         true
     }
 
-    /// Focus the terminal `dir` steps along `from`'s column (negative is up),
-    /// in member order, a `tabs` column's hidden tabs included: the focus
-    /// shows that tab, and fullscreen or maximize carry to it. Returns the
-    /// terminal focused, or `None` when `from` is in no column or the step
-    /// goes past its end (the caller, `wall.strip.focus up|down`, then
-    /// moves on to the row above or below).
-    pub(crate) fn column_step(&mut self, from: &str, dir: isize) -> Option<String> {
+    /// The terminal `dir` steps along `from`'s column (negative is up), in
+    /// member order, a `tabs` column's hidden tabs included (focusing it
+    /// shows its tab, and carries fullscreen or maximize to it); `None` when
+    /// `from` is in no column or the step goes past its end, where
+    /// `wall.strip.focus up|down` moves on to the row above or below.
+    fn column_step(&self, from: &str, dir: isize) -> Option<String> {
         let gid = self.groups.group_of(from)?;
-        let to = self
-            .groups
-            .column_step(&self.read_groups_view(), &gid, from, dir)?;
-        self.focus(Some(&to), false);
-        Some(to)
+        self.groups
+            .column_step(&self.read_groups_view(), &gid, from, dir)
     }
 
     /// The `(cols, rows)` every new terminal is asked for: the
@@ -2829,36 +2821,22 @@ impl WallCore {
 
     // ── units and strips (`wall.strip.*`, [`crate::strips`], 2026-12-11) ─────────
 
-    /// Every shown terminal unit `gid` holds: its own in pane order, then each nested
-    /// group's in turn.
+    /// Every shown terminal column `gid` holds, top to bottom (a tabs
+    /// column's shown tab).
     fn unit_members(&self, gid: &str) -> Vec<String> {
-        let mut out = self.group_pane_order(gid);
-        for child in self.groups.children(gid) {
-            out.extend(self.unit_members(&child));
-        }
-        out
+        self.group_pane_order(gid)
     }
 
-    /// The unit terminal `id` is in: its top-level group, or itself.
+    /// The unit terminal `id` is in: its column, or itself.
     fn unit_of(&self, id: &str) -> String {
-        let mut unit = self.groups.group_of(id);
-        while let Some(parent) = unit
-            .as_deref()
-            .and_then(|g| self.groups.group(g))
-            .and_then(|g| g.parent.clone())
-        {
-            unit = Some(parent);
-        }
-        unit.unwrap_or_else(|| id.to_owned())
+        self.groups.group_of(id).unwrap_or_else(|| id.to_owned())
     }
 
-    /// Whether `id` names a unit on the wall, shown or not: a top-level group, or a
-    /// terminal in no group.
+    /// Whether `id` names a unit on the wall, shown or not: a column, or a
+    /// terminal in none.
     fn unit_exists(&self, id: &str) -> bool {
-        match self.groups.group(id) {
-            Some(g) => g.parent.is_none(),
-            None => self.model.terminal(id).is_some() && self.groups.group_of(id).is_none(),
-        }
+        self.groups.group(id).is_some()
+            || (self.model.terminal(id).is_some() && self.groups.group_of(id).is_none())
     }
 
     /// Every shown unit with its outer box (frame and header, or window, title bar
@@ -2867,9 +2845,6 @@ impl WallCore {
         let view = self.read_groups_view();
         let mut units = Vec::new();
         for gid in self.groups.ids() {
-            if self.groups.group(&gid).is_none_or(|g| g.parent.is_some()) {
-                continue;
-            }
             let members = self.unit_members(&gid);
             if members.is_empty() {
                 continue;
@@ -2987,11 +2962,20 @@ impl WallCore {
         let anchor = self.strip_anchor();
         let changed = {
             let exists = |id: &str| self.unit_exists(id);
+            // A column a store from before columns had nested goes right of
+            // its old parent's; any other new unit, right of its spawner's.
             let spawner = |u: &crate::strips::StripUnit| {
-                u.members
-                    .iter()
-                    .find_map(|m| spawners.get(m).cloned())
-                    .filter(|s| *s != u.id)
+                self.model
+                    .store()
+                    .unnested_from(&u.id)
+                    .filter(|p| self.unit_exists(p))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        u.members
+                            .iter()
+                            .find_map(|m| spawners.get(m).cloned())
+                            .filter(|s| *s != u.id)
+                    })
             };
             crate::strips::reconcile(
                 &mut state,
@@ -3451,15 +3435,6 @@ impl WallCore {
         true
     }
 
-    /// Top-level group id walking any parent chain from group `gid`.
-    fn top_group_from_gid(&self, gid: &str) -> String {
-        let mut cur = gid.to_owned();
-        while let Some(parent) = self.groups.group(&cur).and_then(|g| g.parent.clone()) {
-            cur = parent;
-        }
-        cur
-    }
-
     /// Resolve a terminal id to `(unit_id, is_group, clicked_terminal_id)` for overview picking.
     fn overview_unit_for_terminal(&self, tid: &str) -> (String, bool, Option<String>) {
         let uid = self.unit_of(tid);
@@ -3482,11 +3457,9 @@ impl WallCore {
         let world = self.model.camera().to_world(Point::new(screen_x, screen_y));
         match self.hit(world) {
             Some(CanvasHit::Terminal { id, .. }) => Some(self.overview_unit_for_terminal(&id)),
-            Some(
-                CanvasHit::GroupHeader { group }
-                | CanvasHit::GroupFrame { group, .. }
-                | CanvasHit::Divider { group, .. },
-            ) => Some((self.top_group_from_gid(&group), true, None)),
+            Some(CanvasHit::GroupHeader { group } | CanvasHit::GroupFrame { group, .. }) => {
+                Some((group, true, None))
+            }
             None => self
                 .strips_view()
                 .units()
@@ -3602,17 +3575,12 @@ impl WallCore {
             StripDir::Last if i + 1 < rows[r].len() => (&rows[r][rows[r].len() - 1], false),
             StripDir::Up | StripDir::Down => {
                 let down = dir == StripDir::Down;
-                let pos = focused
+                // Along the column first, its tabs included (the focus shows
+                // the tab it lands on).
+                let inside = focused
                     .as_deref()
-                    .and_then(|f| unit.members.iter().position(|m| m == f));
-                let inside = pos.and_then(|p| {
-                    if down {
-                        unit.members.get(p + 1)
-                    } else {
-                        p.checked_sub(1).and_then(|q| unit.members.get(q))
-                    }
-                });
-                if let Some(next) = inside.cloned() {
+                    .and_then(|f| self.column_step(f, if down { 1 } else { -1 }));
+                if let Some(next) = inside {
                     self.focus_and_reveal(&next);
                     return Ok(Some(next));
                 }
@@ -4330,8 +4298,6 @@ impl WallCore {
                 let _ = self.with_groups(|grps, host| grps.relayout(host, g));
             }
         }
-        // A nested group its last terminal closed out of leaves a cell.
-        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
         if was_focused {
             let pref = self.closing_group.clone().or(gid);
             self.restore_focus_after(id, pref.as_deref());
@@ -5101,7 +5067,6 @@ impl WallCore {
                 let _ = self.with_groups(|grps, host| grps.relayout(host, g));
             }
         }
-        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
 
         if was_focused || had_pending_focus {
             if self.model.terminal(new_id).is_some() {
@@ -5181,7 +5146,6 @@ impl WallCore {
                 let _ = self.with_groups(|grps, host| grps.relayout(host, g));
             }
         }
-        let _ = self.with_groups(|grps, host| grps.relayout_stale(host));
         if was_focused {
             let pref = self.closing_group.clone().or(gid);
             self.restore_focus_after(id, pref.as_deref());
@@ -5245,14 +5209,11 @@ impl WallCore {
     }
 
     fn has_awaiting_siblings(&self, gid: &str) -> bool {
-        let root = self.groups.root_of(gid);
-        self.groups.subtree(&root).into_iter().any(|g| {
-            self.groups.group(&g).is_some_and(|grp| {
-                grp.members.iter().any(|m| {
-                    !self.model.store().hidden(m)
-                        && !self.adopt_failed.contains(m)
-                        && self.model.terminal(m).is_none()
-                })
+        self.groups.group(gid).is_some_and(|grp| {
+            grp.members.iter().any(|m| {
+                !self.model.store().hidden(m)
+                    && !self.adopt_failed.contains(m)
+                    && self.model.terminal(m).is_none()
             })
         })
     }
@@ -5825,7 +5786,7 @@ impl WallCore {
                 z: self.groups.depth_of(&gid),
                 focused,
                 hovered,
-                level: self.groups.nest_level(&gid),
+                level: 0,
                 chips,
                 tabs,
             });
@@ -6648,7 +6609,6 @@ impl WallCore {
             if let Some(group) = self.groups.group(&g) {
                 inside.extend(group.members.iter().cloned());
             }
-            todo.extend(self.groups.children(&g));
         }
         let view = self.graph_view();
         let in_group = |node: &str| {
@@ -6891,11 +6851,7 @@ impl WallCore {
             .collect();
         let mut tree = crate::bundle::GroupTree::new();
         for gid in self.groups.ids() {
-            tree.group(
-                &gid,
-                self.groups.parent_of(&gid),
-                frames.get(gid.as_str()).copied(),
-            );
+            tree.group(&gid, None, frames.get(gid.as_str()).copied());
             if let Some(group) = self.groups.group(&gid) {
                 for m in &group.members {
                     tree.member(m, &gid);
@@ -7063,7 +7019,7 @@ impl WallApi for WallCore {
                         .filter(|id| self.model.terminal(id).is_some())
                         .cloned()
                         .collect(),
-                    parent: g.parent.clone(),
+                    parent: None,
                     team: g.team.clone(),
                 })
             })
@@ -7296,7 +7252,7 @@ impl WallApi for WallCore {
             gap: g.gap,
             bars: g.split.as_ref().map(|s| s.bars),
             members: g.members.clone(),
-            parent: g.parent.clone(),
+            parent: None,
             team: g.team.clone(),
         })
     }
@@ -9009,16 +8965,8 @@ impl PointerHost for PointerBridge<'_, '_> {
                 id: core.fullscreen.id()?.to_owned(),
             }),
             FullscreenMode::Group => {
-                let fs_view = core.read_fs_view();
-                let group_layout = core
-                    .fullscreen
-                    .group_layout(&fs_view)
-                    .unwrap_or(GroupLayout::Stack);
-                let elevated_ids = core.fullscreen.elevated_ids(&fs_view);
-                Some(PointerFullscreenState::Group {
-                    group_layout,
-                    elevated_ids,
-                })
+                let elevated_ids = core.fullscreen.elevated_ids(&core.read_fs_view());
+                Some(PointerFullscreenState::Group { elevated_ids })
             }
         }
     }
@@ -9204,17 +9152,9 @@ impl PointerHost for PointerBridge<'_, '_> {
             .router
             .context
             .groups
-            .subtree(group_id)
-            .into_iter()
-            .filter_map(|gid| {
-                self.router
-                    .context
-                    .groups
-                    .group(&gid)
-                    .map(|g| g.members.clone())
-            })
-            .flatten()
-            .collect();
+            .group(group_id)
+            .map(|g| g.members.clone())
+            .unwrap_or_default();
         self.router.context.model.bring_members_to_front(&members);
         self.router.context.apply_z_order();
     }
@@ -9407,10 +9347,7 @@ impl PointerHost for PointerBridge<'_, '_> {
         let gid = group_id.to_owned();
         let core = &mut self.router.context;
         core.ended_group_drag = None;
-        if core.groups.parent_of(&gid).is_some() {
-            let _ = core.with_groups(|g, host| g.relayout(host, &gid));
-            core.apply_z_order();
-        }
+        let _ = gid;
         core.settle_drag_clips();
     }
 
@@ -9497,7 +9434,7 @@ impl PointerHost for PointerBridge<'_, '_> {
 
     // Columns are one level deep: a header dropped anywhere changes what
     // holds nothing; it only settles where the drag left it.
-    fn drop_group(&mut self, _group_id: &str, _into: Option<&str>, _nest: bool) {
+    fn drop_group(&mut self, _group_id: &str) {
         let core = &mut self.router.context;
         core.ended_group_drag = None;
         core.apply_z_order();
@@ -10696,7 +10633,7 @@ impl Wall {
                 Some(CanvasHit::GroupHeader { group }) => {
                     (Some(MenuTarget::Group { id: group.clone() }), false, false)
                 }
-                Some(CanvasHit::Divider { group, .. } | CanvasHit::GroupFrame { group, .. }) => {
+                Some(CanvasHit::GroupFrame { group, .. }) => {
                     (Some(MenuTarget::Group { id: group.clone() }), false, false)
                 }
                 None => (
@@ -10801,9 +10738,6 @@ impl Wall {
             let focused_group = focused_id
                 .as_deref()
                 .and_then(|id| core.groups.group_of(id));
-            let focused_in_split_or_tile = focused_id
-                .as_deref()
-                .is_some_and(|id| core.groups.tiles(id));
             let ctx = KeyContext {
                 menu_open: core.model.menu().is_some(),
                 field_focus: core.field_focus,
@@ -10811,7 +10745,6 @@ impl Wall {
                 focused_id: focused_id.as_deref(),
                 focused_has_selection,
                 focused_group: focused_group.as_deref(),
-                focused_in_split_or_tile,
                 has_wall_selection: !core.model.selection().is_empty(),
                 option_as_alt: core.model.config().option_as_alt,
                 selection_clear_on_typing: core.model.config().selection_clear_on_typing,

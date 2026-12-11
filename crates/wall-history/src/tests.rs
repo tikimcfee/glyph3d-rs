@@ -159,7 +159,6 @@ fn a_partial_undo_never_puts_a_terminal_in_two_groups() {
         origin: None,
         members: members.iter().map(|m| m.to_string()).collect(),
         split: None,
-        parent: None,
         team: None,
         active: None,
     };

@@ -44,7 +44,6 @@ use crate::scroll::{
     AcceptOptions, CanvasWheelTarget, DeltaMode, TerminalScroller, WheelOptions, WheelStreamGate,
 };
 use crate::snap::{snap_move, snap_resize, snap_step, snap_to, GridSpec};
-use crate::split::{Axis, BranchSide, SplitPath};
 
 /// Pointer travel in screen (CSS/logical) pixels required before a press becomes a drag
 /// rather than a click (`DRAG_SLOP_PX` in `WallPointer.js`).
@@ -418,12 +417,6 @@ pub enum CanvasHit {
     Terminal { id: String, part: HitPart },
     /// A group's header bar.
     GroupHeader { group: String },
-    /// A split group's inner divider band.
-    Divider {
-        group: String,
-        path: SplitPath,
-        axis: Axis,
-    },
     /// A split group's frame, the padding around its panes: dragging it
     /// resizes the whole split from `edges` (two of them at a corner).
     GroupFrame { group: String, edges: Edges },
@@ -447,10 +440,7 @@ pub enum FullscreenState {
     /// A single terminal occupies fullscreen (`fs.mode !== 'group'`).
     Single { id: String },
     /// A group occupies fullscreen (`fs.mode === 'group'`).
-    Group {
-        group_layout: GroupLayoutKind,
-        elevated_ids: Vec<String>,
-    },
+    Group { elevated_ids: Vec<String> },
 }
 
 impl FullscreenState {
@@ -464,16 +454,11 @@ impl FullscreenState {
     }
 }
 
-/// Classification of a grabbed border edge on a split-group pane (`WallGroups.splitEdge`).
+/// A grabbed border edge of a column's member that is the column's own outer
+/// edge (`WallGroups.splitEdge`): it resizes the whole column.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SplitEdge {
-    /// An inner edge adjacent to a split divider.
-    Divider {
-        group: String,
-        path: SplitPath,
-        axis: Axis,
-    },
-    /// An outer boundary edge that resizes the entire split rectangle.
+    /// An outer boundary edge that resizes the entire column rectangle.
     Outer { group: String, edges: Edges },
 }
 
@@ -530,8 +515,6 @@ pub enum GestureKind {
     Press,
     Resize,
     Group,
-    Pane,
-    Divider,
     SplitResize,
     /// An Option-Shift drag across wires on the empty canvas: a tie line.
     TieLine,
@@ -642,14 +625,9 @@ pub trait PointerHost {
         false
     }
 
-    /// Whether terminal `id` belongs to a `split`-layout group.
-    fn is_split_member(&self, _id: &str) -> bool {
+    /// Whether terminal `id`'s borders resize its column, not itself.
+    fn resizes_with_group(&self, _id: &str) -> bool {
         false
-    }
-    /// Whether terminal `id`'s borders resize its group, not itself (a split's
-    /// or a tile's member).
-    fn resizes_with_group(&self, id: &str) -> bool {
-        self.is_split_member(id)
     }
 
     /// Shown member IDs of `group_id` in tiling order.
@@ -825,17 +803,9 @@ pub trait PointerHost {
     ) -> Option<String> {
         None
     }
-    /// The group group `group_id`, dragged by its header, would nest in if
-    /// dropped at `world` (none of its own).
-    fn group_drop_target(&self, _group_id: &str, _world: Point) -> Option<String> {
-        None
-    }
-    /// Finish a header drag of group `group_id` let go over `into` (the
-    /// frame under the pointer, none of its own): with `nest` (the combo,
-    /// [`crate::chord::nests_group`], held at release) nest it there;
-    /// without, a top-level group stays where it was moved and a nested one
-    /// goes back to its cell over its own parent, or out of it elsewhere.
-    fn drop_group(&mut self, _group_id: &str, _into: Option<&str>, _nest: bool) {}
+    /// Finish a header drag of column `group_id`: it stays where it was moved
+    /// (the rows then take it, [`Self::strip_drop_end`]).
+    fn drop_group(&mut self, _group_id: &str) {}
     /// Move terminal `id` into group `group_id`, out of any group it was in;
     /// whether it moved.
     fn move_into_group(&mut self, _id: &str, _group_id: &str) -> bool {
@@ -853,14 +823,6 @@ pub trait PointerHost {
         None
     }
 
-    /// Preview where dragged split pane `id` would land at `world` (`WallGroups.paneDrop`).
-    fn pane_drop(&mut self, _id: &str, _world: Point) -> Option<DropPreview> {
-        None
-    }
-
-    /// Commit a split-pane rearrange drop at `world` (`WallGroups.dropPane`).
-    fn drop_pane(&mut self, _id: &str, _world: Point) {}
-
     /// The insert hint for dropping unit `id` (a terminal in no group, or a
     /// top-level group) at `world` onto the wall's rows (`crate::strips`): a bar in
     /// the gap it would take, or `None` (no rows, or off every row: it would float).
@@ -873,9 +835,6 @@ pub trait PointerHost {
     fn strip_drop_end(&mut self, _id: &str, _world: Point) -> bool {
         false
     }
-
-    /// Move a split group's divider at `path` to world coordinate `coord` (`WallGroups.dragDivider`).
-    fn drag_divider(&mut self, _group_id: &str, _path: &[BranchSide], _coord: f64) {}
 
     /// Resize split group `group_id` to `rect` (`WallGroups.resizeSplit`).
     fn resize_split(&mut self, _group_id: &str, _rect: Rect) {}
@@ -1186,18 +1145,8 @@ enum DragPayload {
     },
     Group {
         group: String,
-        pane: Option<String>,
         raised: bool,
         group_corner: Option<Option<Point>>,
-    },
-    Pane {
-        id: String,
-        raised: bool,
-    },
-    Divider {
-        group: String,
-        path: SplitPath,
-        axis: Axis,
     },
     SplitResize {
         group: String,
@@ -1236,8 +1185,6 @@ impl DragPayload {
             DragPayload::Press { .. } => GestureKind::Press,
             DragPayload::Resize { .. } => GestureKind::Resize,
             DragPayload::Group { .. } => GestureKind::Group,
-            DragPayload::Pane { .. } => GestureKind::Pane,
-            DragPayload::Divider { .. } => GestureKind::Divider,
             DragPayload::SplitResize { .. } => GestureKind::SplitResize,
             DragPayload::TieLine { .. } => GestureKind::TieLine,
             DragPayload::Clip { .. } => GestureKind::Clip,
@@ -1250,13 +1197,11 @@ impl DragPayload {
             | DragPayload::Shift { id, .. }
             | DragPayload::Text { id, .. }
             | DragPayload::Press { id, .. }
-            | DragPayload::Resize { id, .. }
-            | DragPayload::Pane { id, .. } => Some(id.as_str()),
+            | DragPayload::Resize { id, .. } => Some(id.as_str()),
             DragPayload::Program
             | DragPayload::Pan { .. }
             | DragPayload::Lasso { .. }
             | DragPayload::Group { .. }
-            | DragPayload::Divider { .. }
             | DragPayload::SplitResize { .. }
             | DragPayload::TieLine { .. }
             | DragPayload::Clip { .. } => None,
@@ -1538,18 +1483,6 @@ impl WallPointer {
         };
 
         match hit {
-            CanvasHit::Divider { group, path, axis } => {
-                self.start_drag(
-                    host,
-                    event,
-                    None,
-                    DragPayload::Divider {
-                        group: group.clone(),
-                        path: path.clone(),
-                        axis: *axis,
-                    },
-                );
-            }
             CanvasHit::GroupFrame { group, edges } => {
                 if let Some(start_rect) = host.split_rect(group) {
                     self.start_drag(
@@ -1572,7 +1505,6 @@ impl WallPointer {
                     None,
                     DragPayload::Group {
                         group: group.clone(),
-                        pane: None,
                         raised: false,
                         group_corner: None,
                     },
@@ -1582,32 +1514,6 @@ impl WallPointer {
                 let is_block = block_selects(event.mods);
                 if *part == HitPart::Body && (!event.mods.alt || is_block) {
                     self.start_text(host, event, id, is_block, config.click_repeat_ms);
-                } else if *part == HitPart::Title && !event.mods.alt && host.is_split_member(id) {
-                    self.start_drag(
-                        host,
-                        event,
-                        Some(id),
-                        DragPayload::Pane {
-                            id: id.clone(),
-                            raised: false,
-                        },
-                    );
-                } else if event.mods.alt && host.is_split_member(id) {
-                    // Alt on a split pane moves its whole split; a click with no travel focuses it.
-                    if let Some(gid) = host.group_of(id) {
-                        host.group_drag_start(&gid);
-                        self.start_drag(
-                            host,
-                            event,
-                            None,
-                            DragPayload::Group {
-                                group: gid,
-                                pane: Some(id.clone()),
-                                raised: false,
-                                group_corner: None,
-                            },
-                        );
-                    }
                 } else if event.mods.alt || *part == HitPart::Title {
                     self.start_drag(
                         host,
@@ -1624,14 +1530,6 @@ impl WallPointer {
                     if host.resizes_with_group(id) {
                         if let Some(split_edge) = host.split_edge(id, edges) {
                             match split_edge {
-                                SplitEdge::Divider { group, path, axis } => {
-                                    self.start_drag(
-                                        host,
-                                        event,
-                                        None,
-                                        DragPayload::Divider { group, path, axis },
-                                    );
-                                }
                                 SplitEdge::Outer {
                                     group,
                                     edges: outer,
@@ -1725,7 +1623,7 @@ impl WallPointer {
                 }
                 self.capture_current(host);
             }
-            FullscreenState::Group { group_layout, .. } => {
+            FullscreenState::Group { .. } => {
                 let Some(hit) = at else {
                     return;
                 };
@@ -1746,74 +1644,8 @@ impl WallPointer {
                     return;
                 }
                 match hit {
-                    CanvasHit::Divider { group, path, axis } => {
-                        self.start_drag(
-                            host,
-                            event,
-                            None,
-                            DragPayload::Divider { group, path, axis },
-                        );
-                        self.capture_current(host);
-                    }
                     CanvasHit::GroupHeader { .. } | CanvasHit::GroupFrame { .. } => {}
                     CanvasHit::Terminal { id, part } => {
-                        let freeform = false && group_layout == GroupLayoutKind::Stack;
-                        if freeform {
-                            if let HitPart::Edge(edges) = part {
-                                if !host.is_terminal_live(&id) {
-                                    host.focus(Some(&id), false);
-                                    return;
-                                }
-                                if let (Some(stride), Some(size)) =
-                                    (host.terminal_stride(&id), host.terminal_size(&id))
-                                {
-                                    self.start_drag(
-                                        host,
-                                        event,
-                                        Some(&id),
-                                        DragPayload::Resize {
-                                            id: id.clone(),
-                                            edges,
-                                            stride,
-                                            start: size,
-                                            last: size,
-                                            start_rect: None,
-                                        },
-                                    );
-                                    host.focus(Some(&id), false);
-                                    self.capture_current(host);
-                                }
-                                return;
-                            }
-                            if part == HitPart::Title || (event.mods.alt && !is_block) {
-                                self.start_drag(
-                                    host,
-                                    event,
-                                    Some(id.as_str()),
-                                    DragPayload::Press {
-                                        id: id.clone(),
-                                        click_frames: false,
-                                        raised: false,
-                                        start_rect: None,
-                                    },
-                                );
-                                self.capture_current(host);
-                                return;
-                            }
-                        }
-                        if part == HitPart::Title && false {
-                            self.start_drag(
-                                host,
-                                event,
-                                Some(id.as_str()),
-                                DragPayload::Pane {
-                                    id: id.clone(),
-                                    raised: false,
-                                },
-                            );
-                            self.capture_current(host);
-                            return;
-                        }
                         if part == HitPart::Title {
                             if host.focused_id() != Some(id.as_str()) {
                                 host.focus(Some(&id), false);
@@ -2008,33 +1840,9 @@ impl WallPointer {
         let dx = world.x - start_world.x;
         let dy = world.y - start_world.y;
 
-        // Divider, SplitResize, and Group gestures do not depend on a single terminal grid.
+        // SplitResize and Group gestures do not depend on a single terminal grid.
         if let Some(kind) = self.drag.as_ref().map(|d| d.payload.kind()) {
             match kind {
-                GestureKind::Divider => {
-                    let Some(drag) = self.drag.as_ref() else {
-                        return;
-                    };
-                    if !drag.moved {
-                        return;
-                    }
-                    let DragPayload::Divider { group, path, axis } = &drag.payload else {
-                        return;
-                    };
-                    let group = group.clone();
-                    let path = path.clone();
-                    let axis = *axis;
-                    if !host.has_group(&group) {
-                        self.end_drag(host);
-                        return;
-                    }
-                    let coord = match axis {
-                        Axis::X => world.x,
-                        Axis::Y => world.y,
-                    };
-                    host.drag_divider(&group, &path, coord);
-                    return;
-                }
                 GestureKind::SplitResize => {
                     let Some(drag) = self.drag.as_ref() else {
                         return;
@@ -2087,22 +1895,11 @@ impl WallPointer {
                         }
                         let delta = self.snap_group_delta(host, &group, dx, dy, event.mods);
                         host.group_drag_to(&group, delta.x, delta.y);
-                        // Over another group's frame, with the nest combo
-                        // held, its header is lit: a drop with the combo
-                        // still held nests the dragged group there.
-                        let into = host.group_drop_target(&group, world);
-                        let lit = into
-                            .as_deref()
-                            .filter(|_| crate::chord::nests_group(event.mods));
-                        host.set_hovered_group(lit);
-                        // Not nesting: where it would go on the rows.
-                        let drop = if lit.is_some() {
-                            None
-                        } else {
-                            host.strip_drop(&group, world)
-                        };
+                        // Where it would go on the rows (columns are one
+                        // level deep: a header dropped on another nests
+                        // nothing).
+                        let drop = host.strip_drop(&group, world);
                         if let Some(drag) = self.drag.as_mut() {
-                            drag.into_group = into;
                             drag.drop = drop;
                         }
                     }
@@ -2129,48 +1926,6 @@ impl WallPointer {
             return;
         };
         match kind {
-            GestureKind::Pane => {
-                let moved = self.drag.as_ref().is_some_and(|d| d.moved);
-                if !moved {
-                    return;
-                }
-                if !host.is_split_member(&term_id) {
-                    self.end_drag(host);
-                    return;
-                }
-                let needs_raise = self
-                    .drag
-                    .as_ref()
-                    .is_some_and(|d| matches!(&d.payload, DragPayload::Pane { raised: false, .. }));
-                if needs_raise {
-                    if let Some(drag) = self.drag.as_mut() {
-                        if let DragPayload::Pane { raised, .. } = &mut drag.payload {
-                            *raised = true;
-                        }
-                    }
-                    host.bring_to_front(&term_id);
-                }
-                if let Some(start_pos) = self.drag.as_ref().and_then(|d| d.start_pos) {
-                    host.set_terminal_position(
-                        &term_id,
-                        Point::new(start_pos.x + dx, start_pos.y + dy),
-                    );
-                }
-                let grouping = crate::chord::nests_group(event.mods);
-                let outside_own = self
-                    .drag
-                    .as_ref()
-                    .is_some_and(|d| d.own_frame.is_some_and(|r| !r.contains(world)));
-                let drop = if grouping && outside_own {
-                    None
-                } else {
-                    host.pane_drop(&term_id, world)
-                };
-                if let Some(drag) = self.drag.as_mut() {
-                    drag.drop = drop;
-                }
-                self.track_group_drop(host, &term_id, world, event.mods);
-            }
             GestureKind::Press => {
                 let moved = self.drag.as_ref().is_some_and(|d| d.moved);
                 if !moved {
@@ -2370,24 +2125,17 @@ impl WallPointer {
                     host.run_command(&["wall.select".to_owned(), "none".to_owned()]);
                 }
             }
-            DragPayload::Divider { .. } | DragPayload::SplitResize { .. } => {}
-            DragPayload::Group { group, pane, .. } => {
+            DragPayload::SplitResize { .. } => {}
+            DragPayload::Group { group, .. } => {
                 if !host.has_group(&group) {
                     return;
                 }
                 if drag.moved {
                     host.group_drag_end(&group);
-                    if drag.into_group.is_some() {
-                        host.set_hovered_group(None);
-                    }
-                    // The combo is read here, at release, whatever started the drag.
-                    let nest = crate::chord::nests_group(event.mods);
-                    host.drop_group(&group, drag.into_group.as_deref(), nest);
-                    if !(nest && drag.into_group.is_some()) && host.has_group(&group) {
+                    host.drop_group(&group);
+                    if host.has_group(&group) {
                         host.strip_drop_end(&group, host.to_world(event.x, event.y));
                     }
-                } else if let Some(pane_id) = pane {
-                    host.focus(Some(&pane_id), false);
                 } else if let Some(tab) = host.group_tab_at(drag.start_world, &group) {
                     // A click on a column's tab focuses its terminal, which shows it.
                     host.focus(Some(&tab), false);
@@ -2413,7 +2161,7 @@ impl WallPointer {
                     host.selection_made(&id);
                 }
             }
-            DragPayload::Pane { ref id, .. } | DragPayload::Press { ref id, .. }
+            DragPayload::Press { ref id, .. }
                 if drag.moved
                     && crate::chord::nests_group(event.mods)
                     && drag.into_group.is_some()
@@ -2425,17 +2173,12 @@ impl WallPointer {
                     .as_deref()
                     .is_some_and(|gid| host.move_into_group(id, gid));
                 if moved {
-                    // Kept where it was dropped in a freeform group (a tile or
-                    // split places it anew).
                     host.remember_position(id);
-                } else if matches!(drag.payload, DragPayload::Pane { .. }) {
-                    // Refused (no room): back where it came from.
-                    host.relayout_member_group(id);
                 } else {
                     self.settle_terminal(host, id, GestureKind::Press);
                 }
             }
-            DragPayload::Pane { ref id, .. } | DragPayload::Press { ref id, .. }
+            DragPayload::Press { ref id, .. }
                 if drag.moved
                     && crate::chord::nests_group(event.mods)
                     && host.has_terminal(id)
@@ -2448,24 +2191,6 @@ impl WallPointer {
                     host.set_hovered_group(None);
                 }
                 host.leave_group(id);
-            }
-            DragPayload::Pane { id, .. } => {
-                if drag.into_group.is_some() {
-                    host.set_hovered_group(None);
-                }
-                if !host.has_terminal(&id) {
-                    return;
-                }
-                if !drag.moved {
-                    if host.focused_id() != Some(id.as_str()) {
-                        host.focus(Some(&id), false);
-                    }
-                    return;
-                }
-                if host.is_split_member(&id) {
-                    let drop_world = host.to_world(event.x, event.y);
-                    host.drop_pane(&id, drop_world);
-                }
             }
             DragPayload::Press {
                 id, click_frames, ..
@@ -2526,9 +2251,6 @@ impl WallPointer {
             }
             DragPayload::Resize { id, .. } if drag.moved && host.has_terminal(&id) => {
                 self.settle_terminal(host, &id, GestureKind::Resize);
-            }
-            DragPayload::Pane { id, .. } if drag.moved && host.has_terminal(&id) => {
-                host.relayout_member_group(&id);
             }
             DragPayload::Group { group, .. } if drag.moved => {
                 host.group_drag_cancel(&group);
@@ -2591,18 +2313,13 @@ impl WallPointer {
         }
         let grouping_drag = matches!(
             self.drag.as_ref().map(|d| d.payload.kind()),
-            Some(GestureKind::Group | GestureKind::Press | GestureKind::Pane)
+            Some(GestureKind::Group | GestureKind::Press)
         );
         if event.key == "Control" || (matches!(event.key.as_str(), "Alt" | "Meta") && grouping_drag)
         {
             let re_snap = matches!(
                 self.drag.as_ref().map(|d| d.payload.kind()),
-                Some(
-                    GestureKind::Press
-                        | GestureKind::Pane
-                        | GestureKind::Resize
-                        | GestureKind::Group
-                )
+                Some(GestureKind::Press | GestureKind::Resize | GestureKind::Group)
             );
             if re_snap {
                 if let (Some(last), Some(pointer_id)) =
@@ -2995,11 +2712,10 @@ impl WallPointer {
             // Team chips are not drawn in fullscreen.
             host.set_hovered_chip(None);
             match fs {
-                FullscreenState::Group { group_layout, .. } => {
+                FullscreenState::Group { .. } => {
                     host.set_hovered(hovered_id);
                     self.mouse
                         .hover(host, screen_x, screen_y, mods, hit.as_ref());
-                    let freeform = false && group_layout == GroupLayoutKind::Stack;
                     let cursor = match &hit {
                         None => CursorIcon::Default,
                         Some(_)
@@ -3012,19 +2728,6 @@ impl WallPointer {
                         {
                             CursorIcon::Default
                         }
-                        Some(CanvasHit::Divider { axis, .. }) => match axis {
-                            Axis::X => CursorIcon::ColResize,
-                            Axis::Y => CursorIcon::RowResize,
-                        },
-                        Some(CanvasHit::Terminal { part, .. })
-                            if freeform && ((mods.alt && !is_block) || *part == HitPart::Title) =>
-                        {
-                            CursorIcon::Move
-                        }
-                        Some(CanvasHit::Terminal {
-                            part: HitPart::Edge(edges),
-                            ..
-                        }) if freeform => CursorIcon::Resize(edge_cursor(*edges)),
                         Some(CanvasHit::Terminal {
                             part: HitPart::Title,
                             ..
@@ -3084,10 +2787,6 @@ impl WallPointer {
             Some(_) if ProgramMouse::claims(host, Some(Button::Left), claim_mods, hit.as_ref()) => {
                 CursorIcon::Default
             }
-            Some(CanvasHit::Divider { axis, .. }) => match axis {
-                Axis::X => CursorIcon::ColResize,
-                Axis::Y => CursorIcon::RowResize,
-            },
             Some(CanvasHit::GroupHeader { .. }) => CursorIcon::Move,
             Some(CanvasHit::GroupFrame { edges, .. }) => CursorIcon::Resize(edge_cursor(*edges)),
             Some(_) if mods.shift => CursorIcon::Copy,
@@ -3110,12 +2809,8 @@ impl WallPointer {
             return CursorIcon::Resize(edge_cursor(edges));
         }
         match host.split_edge(id, edges) {
-            Some(SplitEdge::Divider { axis, .. }) => match axis {
-                Axis::X => CursorIcon::ColResize,
-                Axis::Y => CursorIcon::RowResize,
-            },
             Some(SplitEdge::Outer { edges: outer, .. }) => CursorIcon::Resize(edge_cursor(outer)),
-            // An inner edge between a tile's even cells grabs nothing.
+            // An inner edge between a column's even cells grabs nothing.
             None => CursorIcon::Text,
         }
     }
