@@ -1276,7 +1276,7 @@ impl App {
             return false;
         }
 
-        // 1. Live `WallConfig` knobs (`agentTeams`, `groupNestDepth`, paper colours, etc.).
+        // 1. Live `WallConfig` knobs (`agentTeams`, paper colours, etc.).
         if !delta.knobs_set.is_empty() || !delta.knobs_removed.is_empty() {
             if let Some(wall) = &mut self.wall {
                 let _ = wall.apply_live_config_delta(&delta);

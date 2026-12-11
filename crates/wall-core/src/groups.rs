@@ -124,9 +124,6 @@ pub struct GroupConfig {
     pub split_bar_rows: f64,
     /// Whether newly created splits show pane title bars (`splitBars`: `true`).
     pub split_bars: bool,
-    /// How many levels of groups may nest, the outermost included
-    /// (`groupNestDepth`: `3`).
-    pub nest_depth: usize,
 }
 
 impl From<&crate::config::WallConfig> for GroupConfig {
@@ -138,7 +135,6 @@ impl From<&crate::config::WallConfig> for GroupConfig {
             split_gap: cfg.split_gap,
             split_bar_rows: cfg.split_bar_rows,
             split_bars: cfg.split_bars,
-            nest_depth: cfg.group_nest_depth.max(1.0) as usize,
         }
     }
 }
@@ -152,7 +148,6 @@ impl Default for GroupConfig {
             split_gap: 0.5,
             split_bar_rows: 1.25,
             split_bars: true,
-            nest_depth: 3,
         }
     }
 }

@@ -144,7 +144,6 @@ no_ui = false
 # agent_hosts = "all"                        # (live: "all", "host-a,host-b", or "" for local only)
 # emoji_sheet = ""                           # (restart required; "" = built-in sheet)
 # agent_teams = true                         # (live: gather spawned agents into nested teams)
-# group_nest_depth = 3                       # (live: 1..=8)
 # clear_color = [0.055, 0.063, 0.086, 1.0]   # (live: sRGB 0..1 RGBA)
 # border_focused_color = [0.431, 0.906, 0.627, 1.0]   # (live)
 # border_unfocused_color = [0.24, 0.28, 0.36, 0.85]   # (live)

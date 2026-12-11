@@ -1384,7 +1384,6 @@ namespace = "my-wall"
 extra_namespaces = []
 emoji_sheet = "/cfg/emoji.bin"
 agent_teams = false
-group_nest_depth = 5
 
 [agent_cards]
 deck_window_limit = 33

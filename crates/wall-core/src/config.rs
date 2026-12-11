@@ -346,7 +346,6 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "splitGap",
     "splitBarRows",
     "splitBars",
-    "groupNestDepth",
     "errorsShown",
     "optionAsAlt",
     "traceInput",
@@ -455,9 +454,6 @@ pub struct WallConfig {
     pub split_bar_rows: f64,
     /// Whether panes of a newly created split group show title bars.
     pub split_bars: bool,
-    /// How many levels of groups may nest, the outermost included
-    /// (`wall.group.nest`, 2026-12-03).
-    pub group_nest_depth: f64,
     /// Number of recent termd errors shown in the status window.
     pub errors_shown: f64,
     /// How macOS Option is treated relative to Alt for terminal key events.
@@ -578,7 +574,6 @@ impl Default for WallConfig {
             split_gap: 0.5,
             split_bar_rows: 1.25,
             split_bars: true,
-            group_nest_depth: 3.0,
             errors_shown: 3.0,
             option_as_alt: OptionAsAlt::Auto,
             trace_input: false,
@@ -688,7 +683,6 @@ impl WallConfig {
             "splitGap" => KnobValue::Number(self.split_gap),
             "splitBarRows" => KnobValue::Number(self.split_bar_rows),
             "splitBars" => KnobValue::Bool(self.split_bars),
-            "groupNestDepth" => KnobValue::Number(self.group_nest_depth),
             "errorsShown" => KnobValue::Number(self.errors_shown),
             "optionAsAlt" => KnobValue::Text(self.option_as_alt.as_str().to_string()),
             "traceInput" => KnobValue::Bool(self.trace_input),
@@ -814,7 +808,6 @@ impl WallConfig {
             "splitGap" => self.split_gap = num(checked),
             "splitBarRows" => self.split_bar_rows = num(checked),
             "splitBars" => self.split_bars = flag(checked),
-            "groupNestDepth" => self.group_nest_depth = num(checked),
             "errorsShown" => self.errors_shown = num(checked),
             "optionAsAlt" => {
                 self.option_as_alt =
@@ -921,8 +914,8 @@ mod tests {
     #[test]
     fn wall_config_and_knobs_bijection_and_line_style_knobs() {
         assert_config_matches_knobs();
-        assert_eq!(WALL_CONFIG_KEYS.len(), 69);
-        assert_eq!(KNOBS.len(), 69);
+        assert_eq!(WALL_CONFIG_KEYS.len(), 68);
+        assert_eq!(KNOBS.len(), 68);
         for &k in LINE_STYLE_KNOBS {
             assert!(WALL_CONFIG_KEYS.contains(&k), "missing line style knob {k}");
         }

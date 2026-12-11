@@ -11,9 +11,9 @@
 //! A team is an agent whose own terminal and descendants make at least two
 //! cells. A descendant that leads a team of its own is one cell, its team's
 //! group nested in this one; one that does not lends its terminal, and the
-//! cells of its own spawned agents, to the nearest team above it. Teams nest
-//! no deeper than `groupNestDepth`: past it, a would-be team's cells go to
-//! the team above instead.
+//! cells of its own spawned agents, to the nearest team above it. [`plan`]
+//! can cap how deep teams go (past the cap, a would-be team's cells go to
+//! the team above); the wall sets none, each team being a column of its own.
 
 use std::collections::{BTreeMap, HashSet};
 

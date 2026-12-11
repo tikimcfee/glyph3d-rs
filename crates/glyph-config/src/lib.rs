@@ -511,9 +511,6 @@ pub struct WallSettings {
     /// Gather each agent and the agents it spawned into nested team groups (live; mirrors
     /// `WallConfig.agentTeams`).
     pub agent_teams: bool,
-    /// Maximum nesting depth for tile and team groups, `1..=8` (live; mirrors
-    /// `WallConfig.groupNestDepth`).
-    pub group_nest_depth: u32,
     /// Optional `[wall.knobs]` subtable carrying any `WallConfig` knob (camelCase or snake_case;
     /// validated against `wall_core::live_config::parse_config_knob` and live-applied).
     #[serde(default)]
@@ -649,9 +646,6 @@ impl Settings {
         if s.wall.namespace.trim().is_empty() {
             return Err("[wall] namespace must not be empty".into());
         }
-        if !(1..=8).contains(&s.wall.group_nest_depth) {
-            return Err("[wall] group_nest_depth must be 1..=8".into());
-        }
         Ok(s)
     }
 }
@@ -666,10 +660,23 @@ const RENAMED_SETTINGS_KEYS: &[(&str, &str, &str)] = &[
     ("lod", "min_px", "show_glyphs_px"),
     // t120: accept WallConfig camelCase aliases cleanly in `[wall]`.
     ("wall", "agentTeams", "agent_teams"),
-    ("wall", "groupNestDepth", "group_nest_depth"),
+];
+
+/// Settings keys retired since a launch_config.toml may have been written:
+/// (section, key). One still in a file is dropped before the merge, so the
+/// file loads instead of being refused as an unknown field.
+const RETIRED_SETTINGS_KEYS: &[(&str, &str)] = &[
+    // 2026-12-11: groups are one-level columns, nothing nests.
+    ("wall", "group_nest_depth"),
+    ("wall", "groupNestDepth"),
 ];
 
 fn rename_old_keys(overrides: &mut toml::Table) {
+    for (section, key) in RETIRED_SETTINGS_KEYS {
+        if let Some(toml::Value::Table(t)) = overrides.get_mut(*section) {
+            t.remove(*key);
+        }
+    }
     for (section, old, new) in RENAMED_SETTINGS_KEYS {
         if let Some(toml::Value::Table(t)) = overrides.get_mut(*section) {
             if let Some(v) = t.remove(*old) {
@@ -725,6 +732,16 @@ mod tests {
     #[test]
     fn defaults_parse() {
         Settings::defaults().expect("config/defaults.toml must parse into Settings");
+    }
+
+    /// A `[wall] group_nest_depth` written before columns (2026-12-11) is
+    /// dropped, not refused.
+    #[test]
+    fn a_retired_wall_key_still_loads() {
+        for key in ["group_nest_depth", "groupNestDepth"] {
+            let over: toml::Table = toml::from_str(&format!("[wall]\n{key} = 5\n")).unwrap();
+            assert!(Settings::with_overrides(over).is_ok(), "{key}");
+        }
     }
 
     /// A `[lod] min_px` written before C26 (2026-10-10) still merges, into

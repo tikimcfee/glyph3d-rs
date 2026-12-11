@@ -609,12 +609,6 @@ pub fn build_wall_runtime_config(
     if has_wall_key("agent_teams") || has_wall_key("agentTeams") {
         insert_checked("agentTeams", KnobInput::Bool(w.agent_teams))?;
     }
-    if has_wall_key("group_nest_depth") || has_wall_key("groupNestDepth") {
-        insert_checked(
-            "groupNestDepth",
-            KnobInput::Number(f64::from(w.group_nest_depth)),
-        )?;
-    }
     if has_wall_key("panel_opacity") {
         insert_checked(
             "panelOpacity",
@@ -1027,7 +1021,6 @@ namespace = "user-wall"
 extra_namespaces = ["agents", "ops"]
 agent_hosts = "peer-a"
 agentTeams = false
-groupNestDepth = 5
 paper_background = [0.1, 0.2, 0.3, 1.0]
 border_focused_color = [0.2, 0.8, 0.5, 1.0]
 
@@ -1046,7 +1039,6 @@ deck_window_limit = 42
             r#"
 [wall]
 extra_namespaces = ["work"]
-group_nest_depth = 6
 
 [wall.knobs]
 snap = true
@@ -1061,10 +1053,6 @@ snap = true
         assert_eq!(
             loaded.runtime.knobs.get("agentTeams"),
             Some(&KnobValue::Bool(false))
-        );
-        assert_eq!(
-            loaded.runtime.knobs.get("groupNestDepth"),
-            Some(&KnobValue::Number(6.0))
         );
         assert_eq!(
             loaded.runtime.knobs.get("closeHoldMs"),

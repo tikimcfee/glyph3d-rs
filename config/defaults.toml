@@ -417,9 +417,6 @@ emoji_sheet = ""
 # Gather each agent and the agents it spawned into nested team groups (live;
 # mirrors WallConfig.agentTeams).
 agent_teams = true
-# Maximum nesting depth for tile and team groups, 1..=8 (live; mirrors
-# WallConfig.groupNestDepth).
-group_nest_depth = 3
 # Colours here are sRGB 0.0-1.0 (decoded with exact IEC sRGB in the shader).
 clear_color = [0.055, 0.063, 0.086, 1.0]          # #0e1016 canvas backdrop (live)
 # Opaque by default: linear-space blending on an sRGB render target amplifies

@@ -5546,7 +5546,7 @@ impl WallCore {
     }
 
     fn apply_config_side_effects(&mut self, key: &str) {
-        if key == "agentTeams" || (key == "groupNestDepth" && self.model.config().agent_teams) {
+        if key == "agentTeams" {
             self.teams_due = true;
         }
         if matches!(key, "focusPublish" | "focusForBot") {

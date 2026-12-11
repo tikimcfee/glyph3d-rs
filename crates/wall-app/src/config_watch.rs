@@ -84,7 +84,7 @@ mod tests {
 
         // 3. Atomic rename save (vim/editor style) triggers immediately.
         let staged = dir.0.join(".config.toml.swp");
-        fs::write(&staged, "[wall]\ngroup_nest_depth = 5\n").unwrap();
+        fs::write(&staged, "[wall]\nagent_teams = true\n").unwrap();
         fs::rename(&staged, &cfg).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("atomic rename should wake watcher");
@@ -160,7 +160,7 @@ mod tests {
 
         // 2. Subsequent in-place edit on the NEW inode MUST still wake the watcher while the first
         //    old inode is still held open!
-        fs::write(&real_cfg, "[wall]\ngroup_nest_depth = 6\n").unwrap();
+        fs::write(&real_cfg, "[wall]\nagent_teams = true\n").unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("subsequent edit on replaced symlink target must still wake watcher");
 

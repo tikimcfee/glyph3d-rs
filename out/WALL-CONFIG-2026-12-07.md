@@ -36,7 +36,6 @@ Domain model and diffing live in `crates/wall-core/src/live_config.rs` (zero win
 | Extra `g3d-termd` namespaces | `[wall] extra_namespaces` (`wall_extra_ns`) | **Live** | Dynamically attaches new namespaces off-thread (`SocketWatcher`) and detaches removed namespaces without killing PTYs; `"agents"` applies the saved-only boot filter so live-attaching never floods the canvas |
 | Fleet host filter | `[wall] agent_hosts` (`agent_hosts`) | **Live** | Updates `WallAgents::set_host_filter` (`"all"`, `"host-a,host-b"`, or `""` for local only) |
 | Agent teams | `[wall] agent_teams` / `agentTeams`, `[wall.knobs]` | **Live** | Re-runs `form_teams()` immediately |
-| Group nest depth | `[wall] group_nest_depth` / `groupNestDepth`, `[wall.knobs]` | **Live** | `1..=8`; triggers team re-formation when `agent_teams` is enabled |
 | Wall colours & renderer style | `[wall]` (`clear_color`, `border_*`, `cursor_*`, `underline_y`, `strike_y`, `line_thickness`), `[lod]` (`show_glyphs_px`, `backdrop_gain`) | **Live** | Applied to both logical `base_style` and physical `renderer.style` preserving HiDPI scaling and `panel_padding` |
 | Drafting paper & text knobs | `[wall]` (`panel_opacity`, `cursor_blink_ms`, `greek_px`, `line_thickness_scale`, `underline_raise`, `curly_amplitude`, `dim_alpha`, `paper_*`) | **Live** | Mapped onto canonical `WallConfig` knobs when explicitly present in the user/launch TOML |
 | Any `WallConfig` knob | `[wall.knobs]` (camelCase or snake_case, e.g. `snap`, `background`, `font_family`, `font_size`, `terminal_inset`, `close_hold_ms`, `focus_publish`, `focus_for_bot`, `bold_is_bright`, `option_as_alt`) | **Live** | Validated against `wall_core::config::check_config`; unknown or out-of-range keys reject the reload cleanly without disturbing the running wall |
@@ -75,7 +74,7 @@ Every flag in `native/src/cli/args.rs` is grouped into one of four categories (r
 | `--emoji-sheet <PATH>` | `[wall] emoji_sheet` (or top-level `emoji_sheet`) | Restart required |
 | `--launch-config <PATH>` | Explicit config file layered over user `config.toml` | Watched live |
 
-*(Additional wall/agent settings — `agent_hosts`, `agent_teams`, `group_nest_depth`, `[wall]` colours/style, `[wall.knobs]`, `agent_binary`, `claude_projects_dir`, `agy_brain_dir`, `kimi_sessions_dir` — live exclusively in config with no CLI flags.)*
+*(Additional wall/agent settings — `agent_hosts`, `agent_teams`, `[wall]` colours/style, `[wall.knobs]`, `agent_binary`, `claude_projects_dir`, `agy_brain_dir`, `kimi_sessions_dir` — live exclusively in config with no CLI flags.)*
 
 ### C. Scene & Visual User Settings (19 CLI flags + 2 legacy aliases — config defaults; CLI overrides one run)
 | Flag | Config home | Notes |

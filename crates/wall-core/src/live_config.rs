@@ -145,7 +145,7 @@ pub fn parse_config_knob(
 ) -> Result<(&'static str, KnobValue), String> {
     let key = canonical_knob_key(raw_key).ok_or_else(|| {
         format!(
-            "unknown wall knob '{raw_key}' (expected a key from WallConfig such as agentTeams, groupNestDepth, background, ...)"
+            "unknown wall knob '{raw_key}' (expected a key from WallConfig such as agentTeams, background, ...)"
         )
     })?;
     let input = json_value_to_knob_input(value)?;
@@ -509,15 +509,15 @@ mod tests {
             ("agentTeams", KnobValue::Bool(false))
         );
         assert_eq!(
-            parse_config_knob("group_nest_depth", &serde_json::json!(5)).unwrap(),
-            ("groupNestDepth", KnobValue::Number(5.0))
+            parse_config_knob("group_gap", &serde_json::json!(5)).unwrap(),
+            ("groupGap", KnobValue::Number(5.0))
         );
         assert_eq!(
             parse_config_knob("background", &serde_json::json!("#112233")).unwrap(),
             ("background", KnobValue::Text("#112233".into()))
         );
-        let err = parse_config_knob("groupNestDepth", &serde_json::json!(0)).unwrap_err();
-        assert!(err.contains("groupNestDepth"), "{err}");
+        let err = parse_config_knob("groupGap", &serde_json::json!(-1)).unwrap_err();
+        assert!(err.contains("groupGap"), "{err}");
         let err = parse_config_knob("made_up_knob", &serde_json::json!(1)).unwrap_err();
         assert!(err.contains("made_up_knob"), "{err}");
     }
@@ -534,8 +534,7 @@ mod tests {
         next.knobs.remove("background");
         next.knobs
             .insert("agentTeams".into(), KnobValue::Bool(false));
-        next.knobs
-            .insert("groupNestDepth".into(), KnobValue::Number(5.0));
+        next.knobs.insert("groupGap".into(), KnobValue::Number(5.0));
         next.style.border_focused_color = [0.2, 0.7, 1.0, 1.0];
         next.namespace = "other-ns".into();
         next.agent_binary = Some("/opt/agent".into());
@@ -549,7 +548,7 @@ mod tests {
             delta.knobs_set,
             vec![
                 ("agentTeams".into(), KnobValue::Bool(false)),
-                ("groupNestDepth".into(), KnobValue::Number(5.0)),
+                ("groupGap".into(), KnobValue::Number(5.0)),
             ]
         );
         assert_eq!(delta.knobs_removed, vec!["background"]);
@@ -612,7 +611,7 @@ mod tests {
             .insert("agentTeams".into(), KnobValue::Bool(false));
         initial
             .knobs
-            .insert("groupNestDepth".into(), KnobValue::Number(2.0));
+            .insert("groupGap".into(), KnobValue::Number(2.5));
 
         let mut born = WallConfig::default();
         apply_knobs_to_wall_config(&mut born, &initial.knobs);
@@ -628,7 +627,7 @@ mod tests {
         assert_eq!(wall.model().config().background, "#111111");
         assert_eq!(wall.model().born_config().background, "#222222");
         assert!(!wall.model().config().agent_teams);
-        assert_eq!(wall.model().config().group_nest_depth, 2.0);
+        assert_eq!(wall.model().config().group_gap, 2.5);
 
         // Mount a parent + child agent so turning `agentTeams` on live forms a team immediately.
         let lead = AgentRecord {
@@ -658,12 +657,11 @@ mod tests {
             "agentTeams=false must not group agents"
         );
 
-        // 2. Live config edit: flip `agentTeams` -> true, `groupNestDepth` -> 4, `background` -> "#334455".
+        // 2. Live config edit: flip `agentTeams` -> true, `groupGap` -> 4, `background` -> "#334455".
         let mut next = initial.clone();
         next.knobs
             .insert("agentTeams".into(), KnobValue::Bool(true));
-        next.knobs
-            .insert("groupNestDepth".into(), KnobValue::Number(4.0));
+        next.knobs.insert("groupGap".into(), KnobValue::Number(4.0));
         next.knobs
             .insert("background".into(), KnobValue::Text("#334455".into()));
         let delta = diff_live_config(&initial, &next, &WallCliOverrides::default());
@@ -676,7 +674,7 @@ mod tests {
             "live file edit must clear older stored override for edited key"
         );
         assert!(wall.model().config().agent_teams);
-        assert_eq!(wall.model().config().group_nest_depth, 4.0);
+        assert_eq!(wall.model().config().group_gap, 4.0);
         assert!(
             wall.model().store().group_of("gx-lead").is_some(),
             "enabling agentTeams live must form teams immediately"
