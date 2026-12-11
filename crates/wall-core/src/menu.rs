@@ -319,6 +319,8 @@ pub struct MenuConfig {
     pub menu_sizes: String,
     pub snap: bool,
     pub grid_show: bool,
+    /// The wall lays its units out in rows (`strips`): the menus offer the strip verbs.
+    pub strips: bool,
 }
 
 impl Default for MenuConfig {
@@ -328,6 +330,7 @@ impl Default for MenuConfig {
             menu_sizes: "80x24 120x36 160x48".to_string(),
             snap: true,
             grid_show: true,
+            strips: false,
         }
     }
 }
@@ -807,6 +810,14 @@ fn terminal_items(
     if state.focused_id.as_deref() != Some(id) {
         items.push(action("focus", "focus", verb(["terminal.focus", id]), None));
     }
+    if config.strips {
+        items.push(action(
+            "strip-float",
+            "float, or back on its row",
+            verb(["wall.strip.float", "toggle", id]),
+            None,
+        ));
+    }
 
     items.push(rename_item(term));
 
@@ -1219,6 +1230,14 @@ fn canvas_items(world: Point, state: &MenuState) -> Vec<MenuItem> {
     if any_shown {
         items.push(action("fit", "fit all", verb(["wall.fit"]), None));
         items.push(action("arrange", "arrange", verb(["wall.arrange"]), None));
+        if state.config.strips {
+            items.push(action(
+                "strip-sort",
+                "sort rows by name",
+                verb(["wall.strip.sort"]),
+                None,
+            ));
+        }
         items.push(action(
             "select-all",
             "select all",
@@ -1411,6 +1430,35 @@ mod tests {
             id: "t1".to_owned(),
             part,
         }
+    }
+
+    #[test]
+    fn with_strips_on_the_menus_offer_sort_and_float() {
+        let mut snap = snap_fixture();
+        let canvas = MenuTarget::Canvas {
+            world: Some(Point::new(0.0, 0.0)),
+        };
+        let term = MenuTarget::Terminal {
+            id: "t1".to_owned(),
+            part: TerminalPart::Body,
+        };
+        let cfg = MenuConfig::default();
+        let off_canvas = menu_items(&canvas, &snap, &cfg, Platform::Mac);
+        let off_term = menu_items(&term, &snap, &cfg, Platform::Mac);
+        assert!(!non_sep_ids(&off_canvas).contains(&"strip-sort"));
+        assert!(!non_sep_ids(&off_term).contains(&"strip-float"));
+        snap.config.strips = true;
+        let cfg = MenuConfig {
+            strips: true,
+            ..MenuConfig::default()
+        };
+        let on_canvas = menu_items(&canvas, &snap, &cfg, Platform::Mac);
+        let on_term = menu_items(&term, &snap, &cfg, Platform::Mac);
+        assert_eq!(verb_of(&on_canvas, "strip-sort"), ["wall.strip.sort"]);
+        assert_eq!(
+            verb_of(&on_term, "strip-float"),
+            ["wall.strip.float", "toggle", "t1"]
+        );
     }
 
     fn snap_fixture() -> MenuState {

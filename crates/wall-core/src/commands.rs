@@ -720,6 +720,8 @@ fn value_display(v: &Value) -> String {
 /// What a history verb says on a wall that keeps none.
 const NO_HISTORY: &str = "this wall keeps no layout history";
 
+const NO_STRIPS: &str = "this wall has no strips";
+
 pub trait WallApi {
     // ── Terminals, visibility, focus & framing ───────────────────────────
     fn snapshot(&self) -> WallSnapshot;
@@ -779,6 +781,28 @@ pub trait WallApi {
     /// returns its id.
     fn go_to_unit(&mut self, _n: usize) -> Result<String, String> {
         Err("this wall does not count its groups".into())
+    }
+    /// `wall.strip.focus <left|right|up|down|first|last>`: focus along the rows; the
+    /// terminal focused, if focus moved.
+    fn strip_focus(&mut self, _dir: &str) -> Result<Option<String>, String> {
+        Err(NO_STRIPS.into())
+    }
+    /// `wall.strip.move <left|right|up|down>`: move the focused unit along the rows.
+    fn strip_move(&mut self, _dir: &str) -> Result<String, String> {
+        Err(NO_STRIPS.into())
+    }
+    /// `wall.strip.consume <left|right>`: into the next column, or out of its own.
+    fn strip_consume(&mut self, _dir: &str) -> Result<String, String> {
+        Err(NO_STRIPS.into())
+    }
+    /// `wall.strip.float [on|off|toggle] [id]`: a terminal's unit (default: the
+    /// focused one's) off the rows, or back.
+    fn strip_float(&mut self, _mode: Option<&str>, _id: Option<&str>) -> Result<String, String> {
+        Err(NO_STRIPS.into())
+    }
+    /// `wall.strip.sort`: each row in name order, once; how many rows changed.
+    fn strip_sort(&mut self) -> Result<usize, String> {
+        Err(NO_STRIPS.into())
     }
     fn close_terminal(&mut self, id: &str) -> Result<CommandReply, String>;
     fn rename_terminal(&mut self, id: &str, name: &str) -> Result<(), String>;
@@ -1696,18 +1720,15 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.arrange",
         "[host|name] | auto [on|off|toggle]",
-        "Put every group and loose terminal in its place: by host (this host's agents, each other host's, then shells, each a row of its own) or by name, names in order, the whole the shape of the view; auto keeps it arranged as terminals come, go or resize",
+        "Lay the wall out in rows: each group and loose terminal on its section's row (by host: this host's agents, each other host's, then shells; or one row by name), then show it all; auto turns the rows (the strips knob) on or off",
         |args, wall| {
             let first = args.first().map(String::as_str);
             if first == Some("auto") {
-                let now = wall
-                    .config_get("autoArrange")?
-                    .as_bool()
-                    .unwrap_or(false);
+                let now = wall.config_get("strips")?.as_bool().unwrap_or(false);
                 let on = match args.get(1).map(String::as_str) {
                     None => {
                         return Ok(CommandReply::ok(
-                            format!("auto-arrange is {}", if now { "on" } else { "off" }),
+                            format!("strips are {}", if now { "on" } else { "off" }),
                             Some(json!({ "auto": now })),
                         ))
                     }
@@ -1718,13 +1739,13 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                         return Err(format!("wall.arrange auto: expected on, off or toggle, got '{other}'"))
                     }
                 };
-                wall.config_set("autoArrange", json!(on))?;
+                wall.config_set("strips", json!(on))?;
                 let moved = if on { wall.arrange(None)? } else { 0 };
                 return Ok(CommandReply::ok(
                     if on {
-                        format!("auto-arrange on: {moved} moved")
+                        format!("strips on: {moved} moved")
                     } else {
-                        "auto-arrange off".to_owned()
+                        "strips off".to_owned()
                     },
                     Some(json!({ "auto": on, "moved": moved })),
                 ));
@@ -1739,6 +1760,76 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             Ok(CommandReply::ok(
                 format!("arranged: {moved} moved"),
                 Some(json!({ "moved": moved })),
+            ))
+        },
+    );
+
+    reg(
+        router,
+        "wall.strip.focus",
+        "<left|right|up|down|first|last>",
+        "Focus along the rows: the unit left or right on the row, up or down within a column and past it to the row above or below, the row's first or last; the camera pans the least it must (strips off: the pane that way)",
+        |args, wall| {
+            let dir = args.first().map_or("", String::as_str);
+            let from = wall.focused_id();
+            let to = wall.strip_focus(dir)?;
+            let msg = match &to {
+                Some(t) => format!("focused {t}"),
+                None => format!("nothing {dir} of {}", from.as_deref().unwrap_or("nothing")),
+            };
+            Ok(CommandReply::ok(msg, Some(json!({ "id": to }))))
+        },
+    );
+
+    reg(
+        router,
+        "wall.strip.move",
+        "<left|right|up|down>",
+        "Move the focused terminal's unit along its row, or the terminal within its column and past its end to the row above or below (past the last row: a new row); strips off: the pane within its group",
+        |args, wall| {
+            let dir = args.first().map_or("", String::as_str);
+            let said = wall.strip_move(dir)?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.strip.consume",
+        "<left|right>",
+        "The focused terminal joins the column that way, or, in a column with others, leaves it for a column of its own on that side (strips off: focus the next or previous pane)",
+        |args, wall| {
+            let dir = args.first().map_or("", String::as_str);
+            let said = wall.strip_consume(dir)?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.strip.float",
+        "[on|off|toggle] [id]",
+        "Take a terminal's group or the terminal (default: the focused one) off the rows (it stays where it is and nothing lays it out), or put it back on its row",
+        |args, wall| {
+            let id = match args.get(1) {
+                Some(named) => Some(terminal_ids(wall, std::slice::from_ref(named), 1)?.remove(0)),
+                None => None,
+            };
+            let said = wall.strip_float(args.first().map(String::as_str), id.as_deref())?;
+            Ok(CommandReply::ok(said, None))
+        },
+    );
+
+    reg(
+        router,
+        "wall.strip.sort",
+        "",
+        "Put each row's groups and terminals in name order, once (new ones still open right of the focused one)",
+        |_args, wall| {
+            let n = wall.strip_sort()?;
+            Ok(CommandReply::ok(
+                format!("sorted: {n} row(s) changed order"),
+                Some(json!({ "rows": n })),
             ))
         },
     );
@@ -5452,8 +5543,9 @@ mod tests {
         // wall.agent.{new,form} + wall.kit
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
-        // .practice.propose} + wall.arrange + wall.go + call + help.
-        assert_eq!(cmds.len(), 131);
+        // .practice.propose} + wall.arrange + wall.go + wall.strip.{focus,move,
+        // consume,float,sort} + call + help.
+        assert_eq!(cmds.len(), 136);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

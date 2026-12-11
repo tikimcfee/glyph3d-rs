@@ -22,6 +22,7 @@ fn layout(terms: &[(&str, TermLayout)]) -> LayoutProjection {
             .collect(),
         groups: Default::default(),
         clips: Default::default(),
+        strips: Default::default(),
     }
 }
 
@@ -357,6 +358,7 @@ fn the_steps_kept_are_capped_by_their_snapshots_memory() {
             terminals: terms.into_iter().collect(),
             groups: Default::default(),
             clips: Default::default(),
+            strips: Default::default(),
         }
     };
     h.record(&big(0.0), "start", &Actor::System("start".into()));

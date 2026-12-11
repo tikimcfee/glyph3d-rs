@@ -2333,6 +2333,8 @@ mod tests {
             WallStore::with_storage(Box::new(NullStorage), "multi-pump"),
             WallOptions::default(),
         );
+        // Free canvas: a released terminal would close up its row and move gx-coder.
+        assert!(wall.run("wall.config strips false").text.starts_with("OK"));
         wall.terminal_appeared(
             TerminalAppeared::adopted("peer-b/agents/agent-saved-gone", 80, 24)
                 .with_role(Role::Attach),
@@ -4411,6 +4413,8 @@ mod tests {
             WallStore::with_storage(Box::new(mem.clone()), "a3-migrate"),
             WallOptions::default(),
         );
+        // Free canvas: the remembered spots asserted below are not row slots.
+        assert!(wall.run("wall.config strips false").text.starts_with("OK"));
 
         // Set up legacy local SSH panels:
         // - `t3`: attached to `lead@peer-b` (in Tile group with `t4`, renamed, hidden, FOCUSED)

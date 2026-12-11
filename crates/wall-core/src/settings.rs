@@ -627,13 +627,13 @@ pub const KNOBS: &[(&str, KnobDef)] = &[
         },
     ),
     (
-        "autoArrange",
+        "strips",
         KnobDef {
             section: "canvas",
-            label: "Arrange by itself",
-            summary: "Arrange the wall again whenever a terminal or group comes, goes or resizes.",
+            label: "Lay out in rows",
+            summary: "Each group and terminal gets a slot on a row; new ones open beside focus.",
             kind: KnobKind::Bool,
-            description: "Keep the wall arranged (wall.arrange): when a terminal or group comes, goes, is renamed or changes size, every group and loose terminal goes back to its place, and the camera moves with the focused terminal so what you read stays put. A terminal you drag stays where you left it until the next change. wall.arrange auto on|off.",
+            description: "Lay the wall out in rows (strips): this host's agents, each other host's, then shells, each a row of its own that never wraps. A new terminal opens right of the one you are on and moves only what is right of it. ⌘←/→ go along a row, ⌘↑/↓ within a column and to the next row; ⌘⇧ arrows move; drag a title bar or header to a new slot, or off the rows to float it. Off: the canvas is free, as before. wall.arrange auto on|off.",
         },
     ),
     (
@@ -2118,7 +2118,7 @@ mod tests {
                     "gridMinorColor",
                     "gridMajorColor",
                     "renderLoop",
-                    "autoArrange",
+                    "strips",
                     "arrangeBy",
                     "arrangeGap",
                 ],

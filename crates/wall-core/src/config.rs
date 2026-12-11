@@ -342,7 +342,7 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "gridMinorColor",
     "gridMajorColor",
     "snap",
-    "autoArrange",
+    "strips",
     "arrangeBy",
     "arrangeGap",
     "menuHint",
@@ -459,9 +459,10 @@ pub struct WallConfig {
     pub background: String,
     /// Frame scheduling mode (`demand` vs `always`).
     pub render_loop: RenderLoop,
-    /// Arrange the wall again whenever what is on it changes (`wall.arrange auto`,
-    /// 2026-12-10): a terminal or group comes, goes or changes size.
-    pub auto_arrange: bool,
+    /// Lay the wall's units out in rows ([`crate::strips`], 2026-12-11): each unit
+    /// has a slot on a row, a new one goes right of the focused one, and the rows
+    /// are laid out again whenever what is on them changes (`wall.arrange auto`).
+    pub strips: bool,
     /// What `wall.arrange` gathers into sections ([`crate::arrange::ArrangeBy`]).
     pub arrange_by: crate::arrange::ArrangeBy,
     /// World gap `wall.arrange` keeps between two groups or terminals (four of it
@@ -557,7 +558,7 @@ impl Default for WallConfig {
             notice_ms: 5000.0,
             background: "#07080b".to_string(),
             render_loop: RenderLoop::Demand,
-            auto_arrange: false,
+            strips: true,
             arrange_by: crate::arrange::ArrangeBy::Host,
             arrange_gap: 12.0,
             grid_show: true,
@@ -665,7 +666,7 @@ impl WallConfig {
             "gridMinorColor" => KnobValue::Text(self.grid_minor_color.clone()),
             "gridMajorColor" => KnobValue::Text(self.grid_major_color.clone()),
             "snap" => KnobValue::Bool(self.snap),
-            "autoArrange" => KnobValue::Bool(self.auto_arrange),
+            "strips" => KnobValue::Bool(self.strips),
             "arrangeBy" => KnobValue::Text(self.arrange_by.as_str().to_string()),
             "arrangeGap" => KnobValue::Number(self.arrange_gap),
             "menuHint" => KnobValue::Bool(self.menu_hint),
@@ -798,7 +799,7 @@ impl WallConfig {
             "gridMinorColor" => self.grid_minor_color = text(checked).to_string(),
             "gridMajorColor" => self.grid_major_color = text(checked).to_string(),
             "snap" => self.snap = flag(checked),
-            "autoArrange" => self.auto_arrange = flag(checked),
+            "strips" => self.strips = flag(checked),
             "arrangeBy" => {
                 self.arrange_by = crate::arrange::ArrangeBy::parse(text(checked))
                     .expect("checked arrangeBy option")

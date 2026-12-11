@@ -16,6 +16,7 @@ use crate::chord::{
     snap_invert_label, zoom_wheel_label, zoom_wheel_label_keys, CycleDir, ZoomKey,
 };
 use crate::input::{KeyEvent, Platform};
+use crate::strips::StripDir;
 
 /// Whether a terminal or group currently fills the screen (`fullscreen`) or the
 /// open canvas is active (`canvas`).
@@ -151,10 +152,13 @@ pub enum ChordAction {
     CloseFocused,
     /// Split the focused terminal right or down.
     Split(SplitDir),
-    /// Focus the pane (or canvas window) in `PaneDir`.
-    FocusPane(PaneDir),
-    /// Move the focused pane or tiled member a step in `PaneDir` within its group.
-    MovePane(PaneDir),
+    /// Focus along the strips (`wall.strip.focus`).
+    StripFocus(StripDir),
+    /// Move the focused unit, or the terminal in its column, along the strips
+    /// (`wall.strip.move`).
+    StripMove(StripDir),
+    /// Into the column that way, or out of its own (`wall.strip.consume`).
+    StripConsume(StripDir),
     /// Group the wall selection, or the focused terminal when nothing is selected.
     GroupSelectionOrFocused,
     /// Ungroup the focused terminal's group.
@@ -206,8 +210,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "]",
-        does: "focus the next pane (reading order)",
-        action: Some(ChordAction::CycleFocus(CycleDir::Next)),
+        does: "join the column to the right, or leave yours for a column of its own (strips off: next pane)",
+        action: Some(ChordAction::StripConsume(StripDir::Right)),
     },
     WallChord {
         section: SectionId::Terminals,
@@ -215,8 +219,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "[",
-        does: "focus the previous pane (reading order)",
-        action: Some(ChordAction::CycleFocus(CycleDir::Prev)),
+        does: "join the column to the left, or leave yours for a column of its own (strips off: previous pane)",
+        action: Some(ChordAction::StripConsume(StripDir::Left)),
     },
     WallChord {
         section: SectionId::Fullscreen,
@@ -350,8 +354,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "←",
-        does: "focus the pane (or window) to the left",
-        action: Some(ChordAction::FocusPane(PaneDir::Left)),
+        does: "focus the unit to the left on the row (strips off: the pane to the left)",
+        action: Some(ChordAction::StripFocus(StripDir::Left)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -359,8 +363,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "→",
-        does: "focus the pane (or window) to the right",
-        action: Some(ChordAction::FocusPane(PaneDir::Right)),
+        does: "focus the unit to the right on the row (strips off: the pane to the right)",
+        action: Some(ChordAction::StripFocus(StripDir::Right)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -368,8 +372,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "↑",
-        does: "focus the pane (or window) above",
-        action: Some(ChordAction::FocusPane(PaneDir::Up)),
+        does: "focus up the column, then the row above (strips off: the pane above)",
+        action: Some(ChordAction::StripFocus(StripDir::Up)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -377,8 +381,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(false),
         mode: None,
         key: "↓",
-        does: "focus the pane (or window) below",
-        action: Some(ChordAction::FocusPane(PaneDir::Down)),
+        does: "focus down the column, then the row below (strips off: the pane below)",
+        action: Some(ChordAction::StripFocus(StripDir::Down)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -386,8 +390,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "←",
-        does: "move the focused pane (or tile) a place left in its group",
-        action: Some(ChordAction::MovePane(PaneDir::Left)),
+        does: "move the focused group or terminal a slot left on its row",
+        action: Some(ChordAction::StripMove(StripDir::Left)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -395,8 +399,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "→",
-        does: "move the focused pane (or tile) a place right",
-        action: Some(ChordAction::MovePane(PaneDir::Right)),
+        does: "move the focused group or terminal a slot right on its row",
+        action: Some(ChordAction::StripMove(StripDir::Right)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -404,8 +408,8 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "↑",
-        does: "move the focused pane (or tile) a place up",
-        action: Some(ChordAction::MovePane(PaneDir::Up)),
+        does: "move the focused terminal up its column, then its unit to the row above",
+        action: Some(ChordAction::StripMove(StripDir::Up)),
     },
     WallChord {
         section: SectionId::Splits,
@@ -413,8 +417,26 @@ pub const KEYMAP: &[WallChord] = &[
         shift: Some(true),
         mode: None,
         key: "↓",
-        does: "move the focused pane (or tile) a place down",
-        action: Some(ChordAction::MovePane(PaneDir::Down)),
+        does: "move the focused terminal down its column, then its unit to the row below (a new row past the last)",
+        action: Some(ChordAction::StripMove(StripDir::Down)),
+    },
+    WallChord {
+        section: SectionId::Splits,
+        code: "Home",
+        shift: Some(false),
+        mode: None,
+        key: "Home",
+        does: "focus the first group or terminal on the row",
+        action: Some(ChordAction::StripFocus(StripDir::First)),
+    },
+    WallChord {
+        section: SectionId::Splits,
+        code: "End",
+        shift: Some(false),
+        mode: None,
+        key: "End",
+        does: "focus the last group or terminal on the row",
+        action: Some(ChordAction::StripFocus(StripDir::Last)),
     },
     WallChord {
         section: SectionId::Groups,
@@ -1338,14 +1360,11 @@ pub fn resolve_chord_action(
             }
         }
         ChordAction::Split(dir) => Some(verb(["wall.split", dir.as_str()])),
-        ChordAction::FocusPane(dir) => Some(verb(["wall.pane", dir.as_str()])),
-        ChordAction::MovePane(dir) => {
-            if ctx.focused_id.is_some() && ctx.focused_in_split_or_tile {
-                Some(verb(["wall.pane.move", dir.as_str()]))
-            } else {
-                None
-            }
-        }
+        ChordAction::StripFocus(dir) => Some(verb(["wall.strip.focus", dir.as_str()])),
+        ChordAction::StripMove(dir) => ctx
+            .focused_id
+            .map(|_| verb(["wall.strip.move", dir.as_str()])),
+        ChordAction::StripConsume(dir) => Some(verb(["wall.strip.consume", dir.as_str()])),
         ChordAction::GroupSelectionOrFocused => match (ctx.has_wall_selection, ctx.focused_id) {
             (true, _) | (false, None) => Some(verb(["wall.group"])),
             (false, Some(id)) => Some(verb(["wall.group", id])),
@@ -1738,11 +1757,19 @@ mod tests {
         assert!(at("ArrowLeft", KeyMode::Canvas, false)
             .unwrap()
             .does
-            .contains("focus the pane"));
+            .contains("focus the unit to the left"));
         assert!(at("ArrowLeft", KeyMode::Canvas, true)
             .unwrap()
             .does
-            .contains("move the focused pane"));
+            .contains("move the focused group or terminal"));
+        assert!(at("Home", KeyMode::Canvas, false)
+            .unwrap()
+            .does
+            .contains("first"));
+        assert!(at("End", KeyMode::Canvas, false)
+            .unwrap()
+            .does
+            .contains("last"));
         assert_eq!(
             at("ArrowDown", KeyMode::Fullscreen, true),
             at("ArrowDown", KeyMode::Canvas, true)
@@ -1814,8 +1841,8 @@ mod tests {
         assert_eq!(
             ran,
             vec![
-                WallCommand::CycleFocus(CycleDir::Next),
-                WallCommand::CycleFocus(CycleDir::Prev),
+                verb(["wall.strip.consume", "right"]),
+                verb(["wall.strip.consume", "left"]),
                 WallCommand::StepFocusHistory(CycleDir::Prev),
                 WallCommand::StepFocusHistory(CycleDir::Next),
                 WallCommand::CycleGroupFocus(CycleDir::Prev),
@@ -1856,12 +1883,12 @@ mod tests {
         assert_eq!(
             kd_in_panel,
             KeyDecision::Chord {
-                command: Some(WallCommand::CycleFocus(CycleDir::Next)),
+                command: Some(verb(["wall.strip.consume", "right"])),
                 blur_field: true,
                 release_close_hold: false,
             }
         );
-        assert_eq!(ran.last(), Some(&WallCommand::CycleFocus(CycleDir::Next)));
+        assert_eq!(ran.last(), Some(&verb(["wall.strip.consume", "right"])));
 
         let ctrl_in_panel = apply(&ctrl_key("BracketLeft", true), &panel_ctx, &mut ran);
         assert_eq!(
@@ -2332,7 +2359,7 @@ mod tests {
         assert_eq!(
             decide_key(&chord_key("ArrowLeft", true), &focused_ctx),
             KeyDecision::Chord {
-                command: None,
+                command: Some(verb(["wall.strip.move", "left"])),
                 blur_field: false,
                 release_close_hold: false,
             }
@@ -2340,7 +2367,7 @@ mod tests {
         assert_eq!(
             decide_key(&chord_key("ArrowLeft", true), &grouped_ctx),
             KeyDecision::Chord {
-                command: Some(verb(["wall.pane.move", "left"])),
+                command: Some(verb(["wall.strip.move", "left"])),
                 blur_field: false,
                 release_close_hold: false,
             }
