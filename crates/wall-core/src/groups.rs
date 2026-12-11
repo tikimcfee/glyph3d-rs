@@ -704,6 +704,10 @@ impl Groups {
             wall.restore_terminal_box(id);
         }
         self.delete_group_from_store(gid);
+        // A maximize on it ends ([`crate::fullscreen::WallFullscreen::refresh`]).
+        if wall.fullscreen_group_id() == Some(gid) {
+            wall.refit_fullscreen();
+        }
         self.sync_bars(wall);
         Ok(())
     }

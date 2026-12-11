@@ -13346,3 +13346,28 @@ fn a_lone_terminals_maximize_survives_a_restart_and_says_so() {
         "{notice}"
     );
 }
+
+/// Ungrouping the maximized column ends the maximize: it is not left on a
+/// column that is gone.
+#[test]
+fn ungrouping_the_maximized_column_ends_maximize() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().group_of(&t1).unwrap();
+    h.settle();
+    h.run_ok(&format!("wall.maximize on {gid}"));
+    h.settle();
+    assert!(h.wall.fullscreen().maximized());
+    h.run_ok(&format!("wall.ungroup {gid}"));
+    h.settle();
+    assert!(
+        !h.wall.fullscreen().active(),
+        "maximize is not left on nothing"
+    );
+    for id in [&t1, &t2] {
+        let t = h.wall.terminal(id).unwrap();
+        assert_eq!((t.cols, t.rows), (100, 30), "{id}'s canvas size is back");
+    }
+}

@@ -801,15 +801,20 @@ impl WallFullscreen {
     /// before the refit resizes it, and one no longer shown gets its own back.
     pub fn refresh(&mut self, host: &mut impl FullscreenHost) {
         match self.group_id().map(str::to_owned) {
-            Some(gid) if host.group(&gid).is_some() => {
-                let shown = shown_of(host, &gid);
+            Some(gid) => {
+                // A column ungrouped or dissolved under it: the maximize ends.
+                let shown = if host.group(&gid).is_some() {
+                    shown_of(host, &gid)
+                } else {
+                    Vec::new()
+                };
                 if shown.is_empty() {
                     self.exit(host);
                 } else {
                     self.retake_members(host, &shown);
                 }
             }
-            _ => {
+            None => {
                 self.refit(host);
             }
         }
