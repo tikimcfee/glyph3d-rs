@@ -1826,26 +1826,30 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.go",
         "<n|unit>",
-        "Focus and frame the nth group or loose terminal (reading order, ⌘1…⌘9), or the unit with that id",
+        "Focus and frame the unit with that id, or the nth group or loose terminal (reading order, ⌘1…⌘9)",
         |args, wall| {
             let Some(arg) = args.first().filter(|a| !a.is_empty()) else {
                 return Err("wall.go: expected a number from 1 or a unit id".to_owned());
             };
-            if let Ok(n) = arg.parse::<usize>() {
-                if n == 0 {
-                    return Err("wall.go: expected a number from 1".to_owned());
-                }
-                let id = wall.go_to_unit(n)?;
-                return Ok(CommandReply::ok(
+            match wall.go_to_unit_id(arg) {
+                Ok(id) => Ok(CommandReply::ok(
                     format!("went to {id}"),
-                    Some(json!({ "id": id, "n": n })),
-                ));
+                    Some(json!({ "id": id })),
+                )),
+                Err(id_err) => {
+                    if let Ok(n) = arg.parse::<usize>() {
+                        if n == 0 {
+                            return Err("wall.go: expected a number from 1".to_owned());
+                        }
+                        let id = wall.go_to_unit(n)?;
+                        return Ok(CommandReply::ok(
+                            format!("went to {id}"),
+                            Some(json!({ "id": id, "n": n })),
+                        ));
+                    }
+                    Err(id_err)
+                }
             }
-            let id = wall.go_to_unit_id(arg)?;
-            Ok(CommandReply::ok(
-                format!("went to {id}"),
-                Some(json!({ "id": id })),
-            ))
         },
     );
 

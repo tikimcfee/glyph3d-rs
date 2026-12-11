@@ -12453,15 +12453,26 @@ fn fit_keeps_clear_of_what_the_ui_covers_on_the_left() {
 }
 
 /// `wall.go <unit id>` focuses and frames a group or a lone shown terminal by id,
-/// refusing unknown or hidden ids while preserving `wall.go <n>` numbering.
+/// preferring an exact unit-id match over 1-based reading-order numbering while still
+/// refusing unknown or hidden ids.
 #[test]
 fn wall_go_by_unit_id_focuses_and_frames_group_or_terminal() {
-    let mut h = Harness::new();
+    let mut h = strips_on();
     let t1 = h.spawn();
     let t2 = h.spawn();
     let t3 = h.spawn();
     h.run_ok(&format!("wall.group {t1} {t2}"));
     let gid = h.wall.groups().ids().into_iter().next().expect("group id");
+    // Mount a lone terminal whose id is numeric `"2"` at slot 3 (after `gid` and `t3`).
+    h.screens.insert("2".to_owned(), Screen::new(80, 24));
+    h.wall.terminal_appeared(TerminalAppeared::new("2", 80, 24));
+    h.pump();
+    let view = h.wall.strips_view();
+    assert!(
+        view.rows.len() == 1 && view.floating.is_empty(),
+        "expected 1 real row and no floating fallback, got {view:?}"
+    );
+    assert_eq!(rows_of(&h), vec![vec![gid.clone(), t3.clone(), "2".into()]]);
 
     // Go to the lone terminal by id.
     let reply = h.wall.run(format!("wall.go {t3}"));
@@ -12478,6 +12489,40 @@ fn wall_go_by_unit_id_focuses_and_frames_group_or_terminal() {
         Some(gid.clone())
     );
 
+    // Exact unit id wins over reading-order number: `"2"` is unit 3, NOT unit 2 (`t3`).
+    let reply = h.wall.run("wall.go 2");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(
+        h.wall.focused_id(),
+        Some("2"),
+        "wall.go 2 must prefer exact unit id '2' over 2nd unit ({t3})"
+    );
+
+    // When no unit has that id, numeric argument still resolves by 1-based reading order.
+    let reply = h.wall.run("wall.go 1");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(
+        h.wall
+            .groups()
+            .group_of(h.wall.focused_id().expect("focused")),
+        Some(gid.clone())
+    );
+
+    // A numeric terminal inside a group is a member, not a unit id: `wall.go 3` resolves
+    // to the 3rd unit (`"2"`), not member `"3"` inside `gid`.
+    h.screens.insert("3".to_owned(), Screen::new(80, 24));
+    h.wall.terminal_appeared(TerminalAppeared::new("3", 80, 24));
+    h.run_ok(&format!("wall.group.add {gid} 3"));
+    h.pump();
+    assert_eq!(rows_of(&h), vec![vec![gid.clone(), t3.clone(), "2".into()]]);
+    let reply = h.wall.run("wall.go 3");
+    assert!(!reply.is_err(), "{}", reply.text);
+    assert_eq!(
+        h.wall.focused_id(),
+        Some("2"),
+        "wall.go 3 must jump to unit 3 ('2'), not grouped member '3'"
+    );
+
     // Unknown and hidden units are refused.
     assert!(h.wall.run("wall.go nonexistent").is_err());
     h.run_ok(&format!("wall.hide {t3}"));
@@ -12486,12 +12531,13 @@ fn wall_go_by_unit_id_focuses_and_frames_group_or_terminal() {
     assert!(h.wall.run("wall.go").is_err());
 }
 
-/// Attention: `StripsView` marks units holding a waiting agent (`UnitView.attention`),
-/// ignores non-waiting agents and stale feeds, and `wall.attention next|prev` (`⌘J` / `⌘⇧J`)
-/// cycles waiting terminals in `StripsView` row order.
+/// Attention: with `strips = true`, `StripsView` populates real rows, marks units
+/// holding a waiting agent (`UnitView.attention`), ignores non-waiting agents and stale
+/// feeds, and `wall.attention next|prev` (`⌘J` / `⌘⇧J`) cycles waiting terminals in
+/// `StripsView` row order.
 #[test]
 fn attention_fills_strips_view_and_cycles_waiting_agents_in_row_order() {
-    let mut h = Harness::new();
+    let mut h = strips_on();
     let make_agent = |name: &str, host: &str, status: &str| wall_core::bus::AgentRecord {
         name: name.to_owned(),
         host: Some(host.to_owned()),
@@ -12524,22 +12570,20 @@ fn attention_fills_strips_view_and_cycles_waiting_agents_in_row_order() {
     }
     let shell = h.spawn();
 
-    // Put beta (processing) and gamma (waiting) in one group: the group wears attention.
+    // Put beta (processing) and gamma (waiting) in one stack column: the column wears attention.
     h.run_ok("wall.group gx-beta gx-gamma");
+    h.pump();
     let gid = h.wall.groups().ids().into_iter().next().expect("group");
-    // The column is two tall: delta well to the right, after it in reading order.
-    let col_top = h
-        .frame()
-        .groups
-        .iter()
-        .find(|g| g.id == gid)
-        .map(|g| g.header_rect.max_y)
-        .expect("column");
-    h.run_ok(&format!(
-        "terminal.move remote/agents/agent-delta 5000 {col_top}"
-    ));
 
     let view = h.wall.strips_view();
+    assert!(
+        view.rows.len() == 3 && view.floating.is_empty(),
+        "expected 3 real strip rows (host:, host:remote, shells) with no floating fallback, got rows={:?} floating={}",
+        view.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        view.floating.len()
+    );
+    let row_ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(row_ids, vec!["host:", "host:remote", "shells"]);
     let find_unit = |v: &wall_core::strips::StripsView, id: &str| {
         v.units()
             .find(|u| u.id == id)
@@ -12605,10 +12649,95 @@ fn attention_fills_strips_view_and_cycles_waiting_agents_in_row_order() {
     assert!(h.wall.run("wall.attention sideways").is_err());
 }
 
+/// Waiting agent on an inactive tab of a `Tabs` column (with `strips = true`):
+/// the column wears `UnitView.attention` in `StripsView`, and `⌘J` / `⌘⇧J`
+/// (`wall.attention`) focuses the waiting agent and switches the active tab to it.
+#[test]
+#[ignore = "waiting on lane B rvg-4: all unhidden column members (un-ignore after wt/colm merges)"]
+fn attention_reaches_waiting_agent_on_hidden_tab_in_tabs_column() {
+    let mut h = strips_on();
+    let make_agent = |name: &str, status: &str| wall_core::bus::AgentRecord {
+        name: name.to_owned(),
+        host: Some("local".to_owned()),
+        live: true,
+        host_reachable: true,
+        status: Some(status.to_owned()),
+        ..Default::default()
+    };
+    let snap = wall_core::bus::AgentsSnapshot {
+        host: Some("local".to_owned()),
+        agents: vec![
+            make_agent("lead", "processing"),
+            make_agent("worker1", "idle"),
+            make_agent("worker2", "waiting"),
+        ],
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(Some(snap), "");
+    for id in ["gx-lead", "gx-worker1", "gx-worker2"] {
+        h.screens.insert(id.to_owned(), Screen::new(80, 24));
+        h.wall.terminal_appeared(TerminalAppeared::new(id, 80, 24));
+    }
+    let shell = h.spawn();
+    h.run_ok("wall.group gx-lead gx-worker1 gx-worker2");
+    let gid = h.wall.groups().ids().into_iter().next().expect("group");
+    h.run_ok(&format!("wall.group.layout {gid} tabs"));
+    h.run_ok("wall.focus gx-lead");
+    h.pump();
+    h.settle();
+
+    // Confirm real rows and that gx-worker2 is currently on an inactive (hidden) tab.
+    let view = h.wall.strips_view();
+    assert!(
+        view.rows.len() == 2 && view.floating.is_empty(),
+        "expected 2 real rows (host:, shells), got rows={:?} floating={}",
+        view.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        view.floating.len()
+    );
+    let shown_before: Vec<String> = h.frame().terminals.iter().map(|t| t.id.clone()).collect();
+    assert!(
+        shown_before.iter().any(|id| id == "gx-lead")
+            && !shown_before.iter().any(|id| id == "gx-worker2"),
+        "gx-worker2 must be on an inactive tab before attention jump: {shown_before:?}"
+    );
+
+    let col_unit = view
+        .units()
+        .find(|u| u.id == gid)
+        .expect("tabs column in strips_view");
+    assert!(
+        col_unit.attention,
+        "tabs column holding a waiting agent on an inactive tab must wear attention"
+    );
+
+    // ⌘J from the shell reaches gx-worker2 and exposes its tab.
+    h.run_ok(&format!("wall.focus {shell}"));
+    let mods = wall_core::chord::chord_mods();
+    h.key_press("j", "KeyJ", mods);
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some("gx-worker2"));
+    let shown_after: Vec<String> = h.frame().terminals.iter().map(|t| t.id.clone()).collect();
+    assert!(
+        shown_after.iter().any(|id| id == "gx-worker2"),
+        "⌘J must switch the tabs column to show gx-worker2: {shown_after:?}"
+    );
+
+    // Put lead back active, focus shell, and verify ⌘⇧J (`prev`) also reaches gx-worker2.
+    h.run_ok("wall.focus gx-lead");
+    h.run_ok(&format!("wall.focus {shell}"));
+    let shift_mods = Mods {
+        shift: true,
+        ..mods
+    };
+    h.key_press("J", "KeyJ", shift_mods);
+    h.settle();
+    assert_eq!(h.wall.focused_id(), Some("gx-worker2"));
+}
+
 /// `wall.pan <x> <y>` centers `StripsView.viewport` (beside `ui_covers_left`) on `(x, y)`.
 #[test]
 fn wall_pan_centers_viewport_beside_left_ui() {
-    let mut h = Harness::new();
+    let mut h = strips_on();
     let _t1 = h.spawn();
     h.wall.set_ui_covers_left(240.0);
     h.run_ok("wall.pan 123.5 -42.25");
@@ -12621,31 +12750,53 @@ fn wall_pan_centers_viewport_beside_left_ui() {
     assert!(h.wall.run("wall.pan 10").is_err());
 }
 
-/// Overview (`wall.overview toggle`, `⌘O`): saves camera, fits every row, `Esc` / `⌘O`
-/// restores saved camera without forwarding `Esc` to terminals, and clicking a unit
-/// focuses+frames it and leaves overview.
+/// Overview (`wall.overview toggle`, `⌘O`) with `strips = true` and multiple real rows:
+/// saves camera, fits every row, `Esc` / `⌘O` restores saved camera without forwarding
+/// `Esc` to terminals, and clicking a unit focuses+frames it and leaves overview.
 #[test]
 fn overview_saves_camera_restores_on_esc_and_o_and_picks_unit_on_click() {
-    let mut h = Harness::new();
+    let mut h = strips_on();
     // Empty wall refuses overview.
     assert!(h.wall.run("wall.overview on").is_err());
     assert!(!h.wall.in_overview());
 
-    let t1 = h.spawn();
-    let t2 = h.spawn();
+    // Build two real rows: local agent column on `host:` plus two shells on `shells`.
+    let make_agent = |name: &str| wall_core::bus::AgentRecord {
+        name: name.to_owned(),
+        host: Some("local".to_owned()),
+        live: true,
+        host_reachable: true,
+        status: Some("idle".to_owned()),
+        ..Default::default()
+    };
+    let snap = wall_core::bus::AgentsSnapshot {
+        host: Some("local".to_owned()),
+        agents: vec![make_agent("a1"), make_agent("a2")],
+        ..Default::default()
+    };
+    h.wall.set_bus_snapshot(Some(snap), "");
+    for id in ["gx-a1", "gx-a2"] {
+        h.screens.insert(id.to_owned(), Screen::new(80, 24));
+        h.wall.terminal_appeared(TerminalAppeared::new(id, 80, 24));
+    }
     let t3 = h.spawn();
     let t4 = h.spawn();
-    h.run_ok(&format!("wall.group {t1} {t2}"));
-    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
-    // Spread units far apart so overview zoom differs sharply from single-terminal framing.
-    h.run_ok(&format!("wall.group.move {gid} -300 200"));
-    h.run_ok("wall.arrange");
+    h.run_ok("wall.group gx-a1 gx-a2");
+    h.pump();
+    let view = h.wall.strips_view();
+    assert!(
+        view.rows.len() == 2 && view.floating.is_empty(),
+        "overview test must exercise real strip rows, got rows={:?} floating={}",
+        view.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        view.floating.len()
+    );
+
     h.run_ok(&format!("wall.reveal {t3}"));
     h.settle();
     let saved_pose = h.wall.camera().pose();
     assert_eq!(h.wall.focused_id(), Some(t3.as_str()));
 
-    // ⌘O enters overview and zooms out to fit every unit.
+    // ⌘O enters overview and zooms out to fit every unit across all rows.
     let mods = wall_core::chord::chord_mods();
     h.key_press("o", "KeyO", mods);
     assert!(h.wall.in_overview());
@@ -12655,6 +12806,19 @@ fn overview_saves_camera_restores_on_esc_and_o_and_picks_unit_on_click() {
         overview_pose.zoom < saved_pose.zoom * 0.9,
         "overview zoomed out: {overview_pose:?} vs {saved_pose:?}"
     );
+    let ov_view = h.wall.strips_view();
+    for u in ov_view.units() {
+        assert!(
+            u.rect.min_x >= ov_view.viewport.min_x - 1.0
+                && u.rect.max_x <= ov_view.viewport.max_x + 1.0
+                && u.rect.min_y >= ov_view.viewport.min_y - 1.0
+                && u.rect.max_y <= ov_view.viewport.max_y + 1.0,
+            "overview viewport {:?} must contain unit {} {:?}",
+            ov_view.viewport,
+            u.id,
+            u.rect
+        );
+    }
 
     // Escape restores the saved camera and does NOT reach the focused terminal.
     h.keys_sent.clear();
@@ -12731,14 +12895,14 @@ fn overview_saves_camera_restores_on_esc_and_o_and_picks_unit_on_click() {
         "click framed t4 instead of staying zoomed out: {framed_t4:?} vs {overview_pose:?}"
     );
 
-    // Enter overview and click on the group unit (its member t2): focuses t2, frames group,
-    // and leaves overview.
+    // Enter overview and click on the column unit (its member gx-a2): focuses gx-a2,
+    // frames the column, and leaves overview.
     h.run_ok("wall.overview on");
     h.settle();
-    let t2_rect = h.wall.terminal_rect(&t2).expect("t2 rect");
-    h.click_world(rect_center(t2_rect), MODS_NONE);
+    let a2_rect = h.wall.terminal_rect("gx-a2").expect("gx-a2 rect");
+    h.click_world(rect_center(a2_rect), MODS_NONE);
     assert!(!h.wall.in_overview());
-    assert_eq!(h.wall.focused_id(), Some(t2.as_str()));
+    assert_eq!(h.wall.focused_id(), Some("gx-a2"));
     h.settle();
     assert!(h.wall.camera().pose().zoom > overview_pose.zoom);
 
@@ -12765,17 +12929,91 @@ fn overview_saves_camera_restores_on_esc_and_o_and_picks_unit_on_click() {
     assert!(h.wall.run("wall.overview sideways").is_err());
 }
 
-/// Width presets (`wall.column.width next|prev`, `⌘R` / `⌘⇧R`, `columnWidths` knob):
-/// resizes every member of the focused unit (lone terminal or group) to that fraction
-/// of the view beside docked UI at reading zoom (`arrange_zoom`).
+/// Pressing `⌘O` (overview) then `⌘F` (maximize focused column) with `strips = true`
+/// leaves overview so left-clicks and `Esc` inside the maximized terminal are not
+/// hijacked by overview state.
+#[test]
+#[ignore = "waiting on lane B rvg-5: maximize_enter must leave overview (un-ignore after wt/colm merges)"]
+fn overview_then_maximize_chord_exits_overview_and_does_not_hijack_clicks_or_esc() {
+    let mut h = strips_on();
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.pump();
+    let view = h.wall.strips_view();
+    assert!(
+        view.rows.len() == 1 && view.floating.is_empty(),
+        "expected real strip row, got {view:?}"
+    );
+    h.run_ok(&format!("wall.reveal {t1}"));
+    h.settle();
+
+    let mods = wall_core::chord::chord_mods();
+    h.key_press("o", "KeyO", mods);
+    assert!(h.wall.in_overview());
+    h.settle();
+
+    // ⌘F enters maximize and MUST leave overview.
+    h.key_press("f", "KeyF", mods);
+    h.pump();
+    h.settle();
+    assert!(h.wall.fullscreen().active(), "⌘F must enter maximize");
+    assert!(
+        !h.wall.in_overview(),
+        "entering maximize from overview (⌘O then ⌘F) must exit overview"
+    );
+
+    // Clicking inside the maximized terminal must not hijack the click as an overview pick.
+    let pose_before_click = h.wall.camera().pose();
+    let t1_rect = h.wall.terminal_rect(&t1).expect("t1 rect");
+    h.click_world(rect_center(t1_rect), MODS_NONE);
+    h.settle();
+    assert!(
+        h.wall.fullscreen().active(),
+        "click inside maximized terminal must stay maximized"
+    );
+    assert_eq!(h.wall.focused_id(), Some(t1.as_str()));
+    let pose_after_click = h.wall.camera().pose();
+    assert!(
+        (pose_after_click.x - pose_before_click.x).abs() < 1e-3
+            && (pose_after_click.y - pose_before_click.y).abs() < 1e-3
+            && (pose_after_click.zoom - pose_before_click.zoom).abs() < 1e-3,
+        "click inside maximized terminal must not jump camera: {pose_after_click:?} vs {pose_before_click:?}"
+    );
+
+    // Escape reaches the maximized terminal rather than being swallowed by overview_exit.
+    h.keys_sent.clear();
+    h.key_press("Escape", "Escape", MODS_NONE);
+    assert!(
+        h.keys_sent
+            .iter()
+            .any(|(id, key)| id == &t1 && key.key == "Escape"),
+        "Escape must reach maximized terminal {t1}, got {:?}",
+        h.keys_sent
+    );
+    assert!(h.wall.fullscreen().active());
+    let _ = t3;
+}
+
+/// Width presets (`wall.column.width next|prev`, `⌘R` / `⌘⇧R`, `columnWidths` knob)
+/// with `strips = true`: resizes every member of the focused unit (lone terminal or
+/// column) to that fraction of the view beside docked UI at reading zoom (`arrange_zoom`)
+/// and reflows the strip row without overlapping neighbors.
 #[test]
 fn column_width_presets_cycle_and_resize_lone_terminal_and_group_members() {
-    let mut h = Harness::new();
+    let mut h = strips_on();
     // Use a wide viewport so all three presets (1/3, 1/2, 2/3) are well above MIN_PANE_COLS.
     h.wall.set_viewport(2400.0, 1000.0, 1.0);
     let t1 = h.spawn();
     let t2 = h.spawn();
     let t3 = h.spawn();
+    h.pump();
+    let init_view = h.wall.strips_view();
+    assert!(
+        init_view.rows.len() == 1 && init_view.floating.is_empty(),
+        "expected 1 real row with strips on, got {init_view:?}"
+    );
 
     let arrange_zoom = wall_core::model::FRAME_MAX_LINE_PX / h.wall.model().geometry().stride.y;
     let view_world_w = 2400.0 / arrange_zoom;
@@ -12792,8 +13030,13 @@ fn column_width_presets_cycle_and_resize_lone_terminal_and_group_members() {
     for _ in 0..3 {
         h.key_press("r", "KeyR", mods);
         h.pump();
-        let w = h.wall.terminal_rect(&t1).expect("t1 rect").width();
-        widths.push(w / view_world_w);
+        let r1 = h.wall.terminal_rect(&t1).expect("t1 rect");
+        let r2 = h.wall.terminal_rect(&t2).expect("t2 rect");
+        assert!(
+            r1.max_x <= r2.min_x + 1e-6,
+            "widening t1 on a strip row must push neighbor t2 right without overlap: {r1:?} vs {r2:?}"
+        );
+        widths.push(r1.width() / view_world_w);
     }
     // Check that we hit all three presets (within one column's width).
     let col_frac = h.wall.model().geometry().stride.x / view_world_w;

@@ -3203,7 +3203,7 @@ impl WallCore {
         self.focus_and_frame_unit(&id, is_group)
     }
 
-    /// Go to unit `id` (a group id or a shown terminal id): focus and frame it.
+    /// Go to unit `id` (a group id or a lone shown terminal id): focus and frame it.
     fn go_to_unit_id(&mut self, id: &str) -> Result<String, String> {
         if self.groups.group(id).is_some() {
             if self.unit_members(id).is_empty() {
@@ -3211,7 +3211,7 @@ impl WallCore {
             }
             return self.focus_and_frame_unit(id, true);
         }
-        if self.model.is_shown(id) {
+        if self.model.is_shown(id) && self.groups.group_of(id).is_none() {
             return self.focus_and_frame_unit(id, false);
         }
         Err(format!("no unit '{id}'"))
