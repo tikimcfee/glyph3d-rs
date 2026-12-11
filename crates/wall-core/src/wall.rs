@@ -4532,6 +4532,248 @@ impl WallCore {
         self.desk_move_pane_to(&focused, &to).is_ok()
     }
 
+    /// Desktop `gid`'s strip on the canvas: its origin (the strip's top-left in world),
+    /// its scale, its view size and the spacing it lays out with.
+    fn desk_frame_of(
+        &self,
+        gid: &str,
+    ) -> Option<(Point, f64, (f64, f64), crate::desktop::Spacing)> {
+        let d = self.groups.desktop(gid)?;
+        let origin = self.groups.group(gid)?.origin?;
+        Some((
+            origin,
+            d.scale.max(1e-6),
+            self.desk_view_size(d),
+            self.desk_spacing(),
+        ))
+    }
+
+    /// Desktop `gid`'s whole strip in the world: `strip_width × view height`, at its scale.
+    fn desk_box(&self, gid: &str) -> Option<Rect> {
+        let (o, s, view, spacing) = self.desk_frame_of(gid)?;
+        let w = self.groups.desktop(gid)?.strip_width(view.0, spacing);
+        Some(Rect {
+            min_x: o.x,
+            max_x: o.x + w * s,
+            min_y: o.y - view.1 * s,
+            max_y: o.y,
+        })
+    }
+
+    /// Whether a title-bar drag of `id` is a pane's drag between desktops: `id` is a pane of
+    /// a desktop, and nothing is fullscreen.
+    fn desk_drags(&self, id: &str) -> bool {
+        !self.fullscreen.active()
+            && self
+                .groups
+                .group_of(id)
+                .is_some_and(|g| self.groups.desktop(&g).is_some())
+    }
+
+    /// Where pane `id` dropped at `world` lands (niri's drop rule,
+    /// [`Desktop::insert_position`]): in the frontmost desktop whose strip holds `world`,
+    /// with the hint in the world; `None` off every desktop.
+    ///
+    /// [`Desktop::insert_position`]: crate::desktop::Desktop::insert_position
+    fn desk_drop_target(&self, world: Point) -> Option<(String, crate::desktop::Insert, Rect)> {
+        use crate::desktop::Insert;
+        let gid = self
+            .groups
+            .ids()
+            .into_iter()
+            .filter(|g| self.desk_box(g).is_some_and(|b| b.contains(world)))
+            .max_by(|a, b| self.groups.depth_of(a).total_cmp(&self.groups.depth_of(b)))?;
+        let d = self.groups.desktop(&gid)?;
+        let (o, s, view, spacing) = self.desk_frame_of(&gid)?;
+        let local = Point::new((world.x - o.x) / s, (o.y - world.y) / s);
+        let at = d.insert_position(local, view, spacing);
+        let placed = d.layout(view, spacing);
+        let rect_of = |pid: &str| {
+            placed
+                .iter()
+                .find(|p| p.id == pid && p.shown)
+                .map(|p| p.rect)
+        };
+        // A column's extent: the union of its shown panes.
+        let col_rect = |c: usize| -> Option<Rect> {
+            let rects: Vec<Rect> = d
+                .columns
+                .get(c)?
+                .panes
+                .iter()
+                .filter_map(|p| rect_of(&p.id))
+                .collect();
+            union_rect(&rects)
+        };
+        let zoom = self.model.camera().zoom().max(1e-9);
+        let bar = INSERT_HINT_PX / zoom / s;
+        let (top, bottom) = (spacing.pad, view.1 - spacing.pad);
+        let local_hint = match at {
+            Insert::NewColumn(i) => {
+                let left = i.checked_sub(1).and_then(col_rect).map(|r| r.max_x);
+                let right = col_rect(i).map(|r| r.min_x);
+                let x = match (left, right) {
+                    (Some(l), Some(r)) => (l + r) * 0.5,
+                    (Some(l), None) => l + spacing.gap * 0.5,
+                    (None, Some(r)) => r - spacing.gap * 0.5,
+                    (None, None) => spacing.pad,
+                };
+                Rect {
+                    min_x: x - bar * 0.5,
+                    max_x: x + bar * 0.5,
+                    min_y: top,
+                    max_y: bottom,
+                }
+            }
+            Insert::InColumn { column, pane } => {
+                let col = col_rect(column)?;
+                let panes = &d.columns.get(column)?.panes;
+                let above = pane
+                    .checked_sub(1)
+                    .and_then(|p| panes.get(p))
+                    .and_then(|p| rect_of(&p.id));
+                let below = panes.get(pane).and_then(|p| rect_of(&p.id));
+                let y = match (above, below) {
+                    (Some(a), Some(b)) => (a.max_y + b.min_y) * 0.5,
+                    (Some(a), None) => a.max_y + spacing.gap * 0.5,
+                    (None, Some(b)) => b.min_y - spacing.gap * 0.5,
+                    (None, None) => col.min_y,
+                };
+                Rect {
+                    min_x: col.min_x,
+                    max_x: col.max_x,
+                    min_y: y - bar * 0.5,
+                    max_y: y + bar * 0.5,
+                }
+            }
+        };
+        let hint = Rect {
+            min_x: o.x + local_hint.min_x * s,
+            max_x: o.x + local_hint.max_x * s,
+            min_y: o.y - local_hint.max_y * s,
+            max_y: o.y - local_hint.min_y * s,
+        };
+        Some((gid, at, hint))
+    }
+
+    /// The hint for dropping pane `id` at `world`: where it lands in a desktop, or the row
+    /// slot a new desktop of it would take (`None` off every row: it would float).
+    fn desk_drop_hint(&self, id: &str, world: Point) -> Option<DropPreview> {
+        if let Some((_, _, rect)) = self.desk_drop_target(world) {
+            return Some(DropPreview { rect, ok: true });
+        }
+        match self.desk_slot_target(id, world)? {
+            StripDrop::Slot { hint, .. } | StripDrop::Join { hint, .. } => Some(DropPreview {
+                rect: hint,
+                ok: true,
+            }),
+            StripDrop::Float => None,
+        }
+    }
+
+    /// Off every desktop: the row slot under `world` a new desktop of pane `id` takes, or
+    /// [`StripDrop::Float`] off every row.
+    fn desk_slot_target(&self, id: &str, world: Point) -> Option<StripDrop> {
+        let units = self.unit_list(self.arrange_zoom());
+        let bands = self.strip_bands_of(&units);
+        let w = self.window_rect(id).map_or(0.0, |r| r.width());
+        let (gap, row_gap) = self.strip_gaps();
+        let Some((row, slot)) = crate::strips::slot_at(&bands, id, world, w * 0.5, row_gap * 0.5)
+        else {
+            return Some(StripDrop::Float);
+        };
+        let band = bands.iter().find(|b| b.id == row)?;
+        let zoom = self.model.camera().zoom().max(1e-9);
+        let bar = (INSERT_HINT_PX / zoom).max(gap * 0.25);
+        let hint = crate::strips::insert_hint(band, id, slot, gap, bar);
+        let x = band
+            .units
+            .iter()
+            .filter(|(u, _)| u != id)
+            .nth(slot)
+            .map_or(f64::INFINITY, |(_, r)| r.centre().x - 1e-3);
+        let at = self.slot_by_x(&row, id, x);
+        Some(StripDrop::Slot { row, at, hint })
+    }
+
+    /// Drop pane `id` at `world`: into the desktop under it where niri's rule puts it (its
+    /// own, or another: it moves there), else as a new one-pane desktop in the row slot
+    /// under it, or floating off the rows. Focus stays on it. Whether it was a pane's drop.
+    fn desk_drop(&mut self, id: &str, world: Point) -> bool {
+        use crate::desktop::Insert;
+        let Some(from) = self
+            .groups
+            .group_of(id)
+            .filter(|g| self.groups.desktop(g).is_some())
+        else {
+            return false;
+        };
+        let pane = id.to_owned();
+        if let Some((to, at, _)) = self.desk_drop_target(world) {
+            // `at` counts the strip as drawn, with `id` still in it: once it is taken out,
+            // a column it was alone in is gone and a pane above it in its column moved up.
+            let at = if to == from {
+                let d = self.groups.desktop(&from);
+                let (c0, p0) = d.and_then(|d| d.find(id)).unwrap_or((usize::MAX, 0));
+                let lone = d.is_some_and(|d| d.columns.get(c0).is_some_and(|c| c.panes.len() == 1));
+                match at {
+                    Insert::NewColumn(i) if lone && i > c0 => Insert::NewColumn(i - 1),
+                    Insert::InColumn { column, pane } if column == c0 && pane > p0 => {
+                        Insert::InColumn {
+                            column,
+                            pane: pane - 1,
+                        }
+                    }
+                    Insert::InColumn { column, pane } if lone && column > c0 => Insert::InColumn {
+                        column: column - 1,
+                        pane,
+                    },
+                    other => other,
+                }
+            } else {
+                at
+            };
+            self.strip_dropped = Some(to.clone());
+            if to == from {
+                let _ = self.with_groups(|g, host| {
+                    g.edit_desktop(host, &to, |d| {
+                        d.remove(&pane);
+                        d.insert(pane.clone(), at);
+                    })
+                });
+            } else {
+                let _ =
+                    self.with_groups(|g, host| g.edit_desktop(host, &from, |d| d.remove(&pane)));
+                let _ = self.with_groups(|g, host| {
+                    g.edit_desktop(host, &to, |d| d.insert(pane.clone(), at))
+                });
+            }
+            self.strips_due = true;
+            self.apply_z_order();
+            self.model.notify_changed();
+            return true;
+        }
+        // Off every desktop: a desktop of its own.
+        let target = self.desk_slot_target(id, world);
+        let _ = self.with_groups(|g, host| g.edit_desktop(host, &from, |d| d.remove(&pane)));
+        let Ok(gid) = self.with_groups(|g, host| g.create_desktop(host, &pane)) else {
+            return true;
+        };
+        self.model.remember_position(id);
+        self.strip_dropped = Some(gid.clone());
+        let mut state = self.model.store().strips().clone();
+        match target {
+            Some(StripDrop::Slot { row, at, .. }) => state.insert(&gid, &row, at),
+            _ => {
+                state.remove(&gid);
+                state.floating.insert(gid.clone());
+            }
+        }
+        self.set_strips(state);
+        self.apply_z_order();
+        true
+    }
+
     /// The unit a drag of `id` (a title bar, a header) moves on the rows: a lone
     /// terminal or a top-level group, while strips are on and not in fullscreen.
     fn strip_drag_unit(&self, id: &str) -> Option<String> {
@@ -10172,8 +10414,10 @@ impl PointerHost for PointerBridge<'_, '_> {
         })
     }
 
+    // A pane of a desktop: the desktops' drop rule (desktops D2) takes every drag of it.
     fn strip_takes(&self, id: &str, world: Point) -> bool {
-        self.router.context.strip_takes(id, world)
+        let core = &self.router.context;
+        core.desk_drags(id) || core.strip_takes(id, world)
     }
 
     fn is_desktop(&self, group_id: &str) -> bool {
@@ -10181,11 +10425,19 @@ impl PointerHost for PointerBridge<'_, '_> {
     }
 
     fn strip_drop(&mut self, id: &str, world: Point) -> Option<DropPreview> {
-        self.router.context.strip_drop_hint(id, world)
+        let core = &self.router.context;
+        if core.desk_drags(id) {
+            return core.desk_drop_hint(id, world);
+        }
+        core.strip_drop_hint(id, world)
     }
 
     fn strip_drop_end(&mut self, id: &str, world: Point) -> bool {
-        self.router.context.strip_drop(id, world)
+        let core = &mut self.router.context;
+        if core.desk_drags(id) {
+            return core.desk_drop(id, world);
+        }
+        core.strip_drop(id, world)
     }
 
     fn resize_split(&mut self, group_id: &str, rect: Rect) {
