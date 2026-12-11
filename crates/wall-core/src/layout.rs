@@ -596,12 +596,14 @@ pub fn hit_test(stack: &[HitTarget], x: f64, y: f64, tol: f64) -> Option<Hit> {
         let win = target.window;
         if let Some(edges) = edges_at(win, x, y, tol) {
             // A thin title bar (a column member's) stays grabbable: the top edge's
-            // grip reaches no further down into a bar than [`TOP_GRIP_OF_BAR`] of it.
+            // grip reaches no further down into a bar than [`TOP_GRIP_OF_BAR`] of
+            // it, nor past the bar into the body when the grip is taller than the
+            // bar. A window with no bar keeps its whole grip.
             let bar = win.max_y - target.body.max_y;
             let below_grip = edges.top
                 && !edges.left
                 && !edges.right
-                && y > target.body.max_y
+                && bar > 0.0
                 && y < win.max_y - bar * TOP_GRIP_OF_BAR;
             if !below_grip {
                 return Some(Hit {
@@ -1384,6 +1386,24 @@ mod tests {
                 part: HitPart::Title
             })
         );
+        // A grip taller than the bar (6 against 4) stops at the bar too: the body's
+        // top row is the body, not the edge (rvr #1).
+        assert_eq!(
+            hit_test(&[b.clone(), a.clone()], 40.0, -0.5, 6.0),
+            Some(Hit {
+                id: "a".to_string(),
+                part: HitPart::Body
+            })
+        );
+        // A window with no bar keeps its whole grip.
+        let bare = HitTarget::new(
+            "c",
+            rect(200.0, 0.0, 50.0, 50.0),
+            rect(200.0, 0.0, 50.0, 50.0),
+        );
+        assert!(hit_test(&[bare], 220.0, -2.0, 3.0)
+            .and_then(|h| h.edges())
+            .is_some_and(|e| e.top));
         // Its corners still resize.
         let corner = hit_test(&[b.clone(), a.clone()], 0.5, 1.0, 3.0).unwrap();
         assert!(corner.edges().is_some_and(|e| e.left), "{corner:?}");

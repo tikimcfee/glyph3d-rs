@@ -378,7 +378,7 @@ impl Default for PointerConfig {
         Self {
             snap: true,
             grid: GridSpec::new(4.0, 5, 6.0),
-            group_pad: 3.0,
+            group_pad: crate::config::WallConfig::default().group_pad,
             click_repeat_ms: 500.0,
             zoom_keys: ZoomKeys::DEFAULT,
             scroll_multiplier: 1.0,
@@ -790,6 +790,11 @@ pub trait PointerHost {
     /// or in fullscreen).
     fn group_frame_rect(&self, _group_id: &str) -> Option<Rect> {
         None
+    }
+    /// The whole of `group_id` on the canvas, its frame and the header above it:
+    /// what a drag of one of its members is still inside (defaults to the frame).
+    fn group_box_rect(&self, group_id: &str) -> Option<Rect> {
+        self.group_frame_rect(group_id)
     }
     /// The frontmost group whose frame holds `world`, unless that is `except`
     /// (a drag still over its own group's frame drops into no other). When
@@ -1966,11 +1971,10 @@ impl WallPointer {
                     .as_ref()
                     .is_some_and(|d| d.own_frame.is_some_and(|r| !r.contains(world)));
                 if host.strip_takes(&term_id, world) {
-                    let drop = if grouping {
-                        None
-                    } else {
-                        host.strip_drop(&term_id, world)
-                    };
+                    // With the grouping key too: the release goes to the rows unless
+                    // a group is lit (`track_group_drop` then clears this), so the
+                    // hint shows what it will do (rvr #6).
+                    let drop = host.strip_drop(&term_id, world);
                     if let Some(drag) = self.drag.as_mut() {
                         drag.drop = drop;
                     }
@@ -2270,8 +2274,14 @@ impl WallPointer {
         }
         match drag.payload {
             DragPayload::Program => self.mouse.cancel(host),
+            // A column member goes back to its own tile: a cancelled drag drops it
+            // into no other (that would reorder the column).
             DragPayload::Press { id, .. } if drag.moved && host.has_terminal(&id) => {
-                self.settle_terminal(host, &id, GestureKind::Press);
+                if host.is_tiled_member(&id) {
+                    host.relayout_member_group(&id);
+                } else {
+                    self.settle_terminal(host, &id, GestureKind::Press);
+                }
             }
             DragPayload::Resize { id, .. } if drag.moved && host.has_terminal(&id) => {
                 self.settle_terminal(host, &id, GestureKind::Resize);
@@ -2485,7 +2495,7 @@ impl WallPointer {
         let own_frame = if host.fullscreen().is_none() {
             terminal_id
                 .and_then(|id| host.group_of(id))
-                .and_then(|gid| host.group_frame_rect(&gid))
+                .and_then(|gid| host.group_box_rect(&gid))
         } else {
             None
         };

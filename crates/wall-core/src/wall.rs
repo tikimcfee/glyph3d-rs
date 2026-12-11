@@ -2652,10 +2652,18 @@ impl WallCore {
                     // hits that fall inside any group's header bar (its own, a nested child's,
                     // or a neighbouring group's) at low zoom; hits inside `win` itself still
                     // beat any header behind it.
-                    let halo_over_header = matches!(hit.part, HitPart::Edge(_))
-                        && !win.contains(point)
-                        && self.groups.header_at(&groups_view, point, zoom).is_some();
-                    if !halo_over_header {
+                    let halo = matches!(hit.part, HitPart::Edge(_)) && !win.contains(point);
+                    let halo_over_header =
+                        halo && self.groups.header_at(&groups_view, point, zoom).is_some();
+                    // Nor hits inside another terminal's window behind it: the member
+                    // below in a column, whose thin title bar starts a gap's width
+                    // under this one's bottom edge (rvr #2).
+                    let halo_over_window = halo
+                        && shown_front_to_back[idx + 1..].iter().any(|other| {
+                            self.window_rect_at_zoom(other, zoom)
+                                .is_some_and(|r| r.contains(point))
+                        });
+                    if !halo_over_header && !halo_over_window {
                         return Some(CanvasHit::from(hit));
                     }
                 }
@@ -4264,18 +4272,26 @@ impl WallCore {
     fn join_target(&self, id: &str, world: Point, zoom: f64) -> Option<StripDrop> {
         let own = self.groups.group_of(id);
         let view = self.read_groups_view();
-        let gid = self.groups.ids().into_iter().find(|gid| {
-            own.as_deref() != Some(gid.as_str())
-                && self
-                    .groups
-                    .box_rect(&view, gid, zoom, None)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|b| {
-                        let side = b.width() * JOIN_SIDE;
-                        b.contains(world) && world.x > b.min_x + side && world.x < b.max_x - side
-                    })
-        })?;
+        // The frontmost column under it, as `group_frame_at` picks (rvr #5).
+        let gid = self
+            .groups
+            .ids()
+            .into_iter()
+            .filter(|gid| {
+                own.as_deref() != Some(gid.as_str())
+                    && self
+                        .groups
+                        .box_rect(&view, gid, zoom, None)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| {
+                            let side = b.width() * JOIN_SIDE;
+                            b.contains(world)
+                                && world.x > b.min_x + side
+                                && world.x < b.max_x - side
+                        })
+            })
+            .max_by(|a, b| self.groups.depth_of(a).total_cmp(&self.groups.depth_of(b)))?;
         let group = self.groups.group(&gid)?;
         let frame = self.groups.frame_rect(&view, &gid, zoom, None).ok()??;
         let bar = INSERT_HINT_PX / zoom;
@@ -9812,6 +9828,19 @@ impl PointerHost for PointerBridge<'_, '_> {
         let view = core.read_groups_view();
         core.groups
             .frame_rect(&view, group_id, zoom, None)
+            .ok()
+            .flatten()
+    }
+
+    fn group_box_rect(&self, group_id: &str) -> Option<Rect> {
+        let core = &self.router.context;
+        if core.fullscreen.active() {
+            return None;
+        }
+        let zoom = core.model.camera().zoom().max(1e-9);
+        let view = core.read_groups_view();
+        core.groups
+            .box_rect(&view, group_id, zoom, None)
             .ok()
             .flatten()
     }

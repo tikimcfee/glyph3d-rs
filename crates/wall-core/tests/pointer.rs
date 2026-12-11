@@ -2234,6 +2234,8 @@ fn double_click_on_program_body_belongs_to_program_and_wheel_scroll_carries_cell
 #[test]
 fn column_outer_border_and_map_label_gestures() {
     let mut wall = StandInWall::new(4.0);
+    // The snapping arithmetic below is worked at a group pad of 3.
+    wall.config.group_pad = 3.0;
     let mut term = MockTerminal::new(40, 20, Point::new(1.0, 2.0));
     term.edge_tol = 0.5;
     wall.add_terminal("p1", term);

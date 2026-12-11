@@ -15482,6 +15482,11 @@ fn a_team_growing_while_maximized_joins_at_the_columns_width() {
 /// last press, so two drags of one bar are no double click; pressed low on the bar,
 /// clear of the top edge's grip (a column member's bar is thin).
 fn drag_bar_with_hint(h: &mut Harness, id: &str, to: Point) -> Option<Rect> {
+    drag_bar_with_hint_mods(h, id, to, MODS_NONE)
+}
+
+/// [`drag_bar_with_hint`], holding `mods` through the move and the release.
+fn drag_bar_with_hint_mods(h: &mut Harness, id: &str, to: Point, mods: Mods) -> Option<Rect> {
     h.now_ms += 1000.0;
     let bar = h
         .frame()
@@ -15500,12 +15505,12 @@ fn drag_bar_with_hint(h: &mut Harness, id: &str, to: Point) -> Option<Rect> {
             Point::new(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f),
             None,
             Buttons::LEFT,
-            MODS_NONE,
+            mods,
         );
         h.wall.pointer_move(&mv, &h.screens);
     }
     let hint = h.frame().drop_preview.map(|d| d.rect);
-    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, MODS_NONE);
+    let up = h.ptr(to, Some(Button::Left), Buttons::NONE, mods);
     h.wall.pointer_up(&up, &h.screens);
     h.pump();
     h.settle();
@@ -15691,6 +15696,144 @@ fn strips_a_member_taken_out_lands_right_of_its_column_and_joins_back() {
     h.run_ok("wall.undo");
     assert_eq!(h.wall.groups().group_of(t4), None);
     assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t4, t5])]);
+}
+
+/// rvr #2: in a column, the member above's outer border halo does not take the
+/// thin title bar of the member below it (they stand a `groupGap` apart), even
+/// zoomed out far enough that the halo reaches past the top of that bar.
+#[test]
+fn a_column_members_bar_is_its_own_under_the_halo_of_the_one_above() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..6).map(|_| h.spawn()).collect();
+    let [t1, t2] = [&ids[0], &ids[1]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok("wall.fit");
+    h.settle();
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.settle();
+    let w1 = h.wall.window_rect(t1).expect("t1");
+    let w2 = h.wall.window_rect(t2).expect("t2");
+    let body2 = h.wall.terminal_rect(t2).expect("t2");
+    let bar = w2.max_y - body2.max_y;
+    assert!(w2.max_y < w1.min_y, "t2 stands below t1");
+    // Halfway down t2's bar: below its own top grip (40% of the bar), the title.
+    let at = Point::new(w2.centre().x, w2.max_y - bar * 0.5);
+    let tol = wall_core::model::EDGE_GRAB_PX / h.wall.camera().zoom();
+    assert!(
+        w1.min_y - at.y < tol,
+        "zoomed out so far that t1's halo ({tol}) reaches the point"
+    );
+    assert_eq!(
+        h.wall.hit(at),
+        Some(wall_core::pointer::CanvasHit::Terminal {
+            id: t2.to_owned(),
+            part: wall_core::layout::HitPart::Title
+        })
+    );
+}
+
+/// rvr #5: a terminal dropped where two columns overlap joins the one in front.
+#[test]
+fn a_terminal_dropped_on_overlapping_columns_joins_the_front_one() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..5).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4, t5] = [&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    h.run_ok(&format!("wall.group {t3} {t4}"));
+    let g1 = h.wall.groups().group_of(t1).expect("g1");
+    let g2 = h.wall.groups().group_of(t3).expect("g2");
+    h.run_ok(&format!("wall.strip.float on {g1}"));
+    h.run_ok(&format!("wall.strip.float on {g2}"));
+    h.run_ok("wall.fit");
+    h.settle();
+    // g2 right over g1, then raised in front of it by a click on its header.
+    let frame_of = |h: &mut Harness, gid: &str| {
+        let f = h.frame();
+        let g = f.groups.iter().find(|g| g.id == gid).expect("group");
+        (g.frame_rect, g.header_rect)
+    };
+    let (f1, _) = frame_of(&mut h, &g1);
+    let (f2, _) = frame_of(&mut h, &g2);
+    h.run_ok(&format!(
+        "wall.group.move {g2} {} {}",
+        f1.min_x - f2.min_x,
+        f1.max_y - f2.max_y
+    ));
+    h.settle();
+    let (_, header2) = frame_of(&mut h, &g2);
+    h.now_ms += 1000.0;
+    h.click_world(rect_center(header2), MODS_NONE);
+    h.settle();
+    let (f2, _) = frame_of(&mut h, &g2);
+    drag_bar_with_hint(&mut h, t5, f2.centre()).expect("a hint in the front column");
+    assert_eq!(h.wall.groups().group_of(t5).as_deref(), Some(g2.as_str()));
+}
+
+/// rvr #6: with the grouping key held, a drag the rows take shows the hint its
+/// release follows; a member dropped on its own column's header stays in it.
+#[test]
+fn strips_a_grouping_key_drag_shows_what_its_drop_does() {
+    let mut h = strips_on();
+    let ids: Vec<String> = (0..4).map(|_| h.spawn()).collect();
+    let [t1, t2, t3, t4] = [&ids[0], &ids[1], &ids[2], &ids[3]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t2} {t3}"));
+    let gid = h.wall.groups().group_of(t2).expect("a column");
+    h.run_ok("wall.fit");
+    h.settle();
+    assert_eq!(rows_of(&h), [ids_of(&[t1, &gid, t4])]);
+    // t4 to the gap between t1 and the column, Ctrl+Alt held: a hint, and the slot.
+    let r1 = h.wall.window_rect(t1).expect("t1");
+    let col = h.wall.window_rect(t2).expect("t2");
+    let gap = Point::new((r1.max_x + col.min_x) * 0.5, r1.centre().y);
+    let hint = drag_bar_with_hint_mods(&mut h, t4, gap, MODS_NEST);
+    assert!(hint.is_some(), "the hint shows what the drop does");
+    assert_eq!(rows_of(&h), [ids_of(&[t1, t4, &gid])]);
+    // t3 dropped on its own column's header with Ctrl+Alt: it stays in the column.
+    let header = {
+        let f = h.frame();
+        f.groups
+            .iter()
+            .find(|g| g.id == gid)
+            .expect("column")
+            .header_rect
+    };
+    drag_bar_with_hint_mods(&mut h, t3, rect_center(header), MODS_NEST);
+    assert_eq!(h.wall.groups().group_of(t3).as_deref(), Some(gid.as_str()));
+}
+
+/// rvr (pre-existing): a column member dragged and then cancelled (the window
+/// lost focus mid-drag) goes back to its own tile; the column keeps its order.
+#[test]
+fn a_cancelled_member_drag_keeps_its_columns_order() {
+    let mut h = Harness::new();
+    let ids: Vec<String> = (0..2).map(|_| h.spawn()).collect();
+    let [t1, t2] = [&ids[0], &ids[1]].map(String::as_str);
+    h.run_ok(&format!("wall.group {t1} {t2}"));
+    let gid = h.wall.groups().group_of(t1).expect("a column");
+    h.run_ok(&format!("wall.group.frame {gid}"));
+    h.settle();
+    let before = h.wall.store().group(&gid).expect("column").members.clone();
+    let at = positions_of(&h, &[t1, t2]);
+    let bar = h
+        .frame()
+        .title_bars
+        .iter()
+        .find(|b| b.terminal_id == t1)
+        .expect("bar")
+        .rect;
+    let w2 = h.wall.window_rect(t2).expect("t2");
+    let from = h.screen_pt(Point::new(bar.centre().x, bar.min_y + bar.height() * 0.2));
+    let to = h.screen_pt(Point::new(w2.centre().x, w2.min_y + 1.0));
+    let down = h.ptr(from, Some(Button::Left), Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_down(&down, &h.screens);
+    let mv = h.ptr(to, None, Buttons::LEFT, MODS_NONE);
+    h.wall.pointer_move(&mv, &h.screens);
+    assert!(h.frame().drop_preview.is_some(), "dragging, over t2's tile");
+    h.wall.blur();
+    h.pump();
+    h.settle();
+    assert_eq!(h.wall.store().group(&gid).expect("column").members, before);
+    assert_eq!(positions_of(&h, &[t1, t2]), at, "both back in their tiles");
 }
 
 /// `⌘D` from a lone terminal maximized makes a column of the two, laid out on the canvas

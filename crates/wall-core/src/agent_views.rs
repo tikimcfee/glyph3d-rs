@@ -678,7 +678,7 @@ impl Default for AgentViewsConfig {
         AgentViewsConfig {
             default_side: AgentSide::Right,
             dims: AgentViewDims::new(56.0, 34.0, 1.5),
-            group_gap: 2.0,
+            group_gap: crate::config::WallConfig::default().group_gap,
             snap: true,
             grid: GridSpec::new(4.0, 5, 10.0),
         }
