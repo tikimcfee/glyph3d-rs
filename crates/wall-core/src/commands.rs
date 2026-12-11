@@ -797,6 +797,11 @@ pub trait WallApi {
     fn overview(&mut self, _mode: &str) -> Result<bool, String> {
         Err("this wall has no overview".into())
     }
+    /// Cycle the focused unit's width preset (`step >= 0` next, `< 0` prev); returns
+    /// `(unit_id, fraction, resized_member_count)`.
+    fn cycle_column_width(&mut self, _step: i32) -> Result<(String, f64, usize), String> {
+        Err("this wall does not cycle column widths".into())
+    }
     fn close_terminal(&mut self, id: &str) -> Result<CommandReply, String>;
     fn rename_terminal(&mut self, id: &str, name: &str) -> Result<(), String>;
     fn terminal_name(&self, id: &str) -> String;
@@ -1808,6 +1813,30 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 None => "no agent waiting".to_owned(),
             };
             Ok(CommandReply::ok(msg, Some(json!({ "id": to }))))
+        },
+    );
+
+    reg(
+        router,
+        "wall.column.width",
+        "<next|prev>",
+        "Cycle the focused column (or terminal) through the columnWidths presets (fractions of the view at reading zoom; ⌘R / ⌘⇧R)",
+        |args, wall| {
+            let dir = match args.first().map_or("", String::as_str) {
+                "next" => 1,
+                "prev" => -1,
+                other => {
+                    return Err(format!(
+                        "wall.column.width takes next or prev, not '{other}'"
+                    ))
+                }
+            };
+            let (id, fraction, members) = wall.cycle_column_width(dir)?;
+            let pct = (fraction * 100.0).round() as u32;
+            Ok(CommandReply::ok(
+                format!("{id}: width {pct}% ({members} member(s))"),
+                Some(json!({ "id": id, "fraction": fraction, "members": members })),
+            ))
         },
     );
 
@@ -5548,8 +5577,8 @@ mod tests {
         // wall.agent.{new,form} + wall.kit
         // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
         // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
-        // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.overview + wall.pan + call + help.
-        assert_eq!(cmds.len(), 134);
+        // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.column.width + wall.overview + wall.pan + call + help.
+        assert_eq!(cmds.len(), 135);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

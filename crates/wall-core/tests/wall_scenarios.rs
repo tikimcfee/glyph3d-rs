@@ -13744,3 +13744,115 @@ fn overview_saves_camera_restores_on_esc_and_o_and_picks_unit_on_click() {
 
     assert!(h.wall.run("wall.overview sideways").is_err());
 }
+
+/// Width presets (`wall.column.width next|prev`, `⌘R` / `⌘⇧R`, `columnWidths` knob):
+/// resizes every member of the focused unit (lone terminal or group) to that fraction
+/// of the view beside docked UI at reading zoom (`arrange_zoom`).
+#[test]
+fn column_width_presets_cycle_and_resize_lone_terminal_and_group_members() {
+    let mut h = Harness::new();
+    // Use a wide viewport so all three presets (1/3, 1/2, 2/3) are well above MIN_PANE_COLS.
+    h.wall.set_viewport(2400.0, 1000.0, 1.0);
+    let t1 = h.spawn();
+    let t2 = h.spawn();
+    let t3 = h.spawn();
+
+    let arrange_zoom = wall_core::model::FRAME_MAX_LINE_PX / h.wall.model().geometry().stride.y;
+    let view_world_w = 2400.0 / arrange_zoom;
+
+    // Focus lone terminal t1 and cycle next through 0.333 -> 0.5 -> 0.667 -> 0.333.
+    h.run_ok(&format!("wall.focus {t1}"));
+    let mods = wall_core::chord::chord_mods();
+    let shift_mods = Mods {
+        shift: true,
+        ..mods
+    };
+
+    let mut widths = Vec::new();
+    for _ in 0..3 {
+        h.key_press("r", "KeyR", mods);
+        h.pump();
+        let w = h.wall.terminal_rect(&t1).expect("t1 rect").width();
+        widths.push(w / view_world_w);
+    }
+    // Check that we hit all three presets (within one column's width).
+    let col_frac = h.wall.model().geometry().stride.x / view_world_w;
+    for expected in [0.333, 0.5, 0.667] {
+        assert!(
+            widths
+                .iter()
+                .any(|&f| (f - expected).abs() <= col_frac + 1e-3),
+            "expected preset {expected} among cycled fractions {widths:?} (col_frac={col_frac})"
+        );
+    }
+    // One more `next` wraps back to the first preset in our cycle.
+    h.run_ok("wall.column.width next");
+    let wrapped = h.wall.terminal_rect(&t1).expect("t1 rect").width() / view_world_w;
+    assert!(
+        (wrapped - widths[0]).abs() <= col_frac + 1e-3,
+        "expected wrap to {} got {wrapped}",
+        widths[0]
+    );
+    // `⌘⇧R` (`prev`) reverses through all three presets back to `widths[0]`.
+    for expected in [widths[2], widths[1], widths[0]] {
+        h.key_press("R", "KeyR", shift_mods);
+        h.pump();
+        let back = h.wall.terminal_rect(&t1).expect("t1 rect").width() / view_world_w;
+        assert!(
+            (back - expected).abs() <= col_frac + 1e-3,
+            "expected prev to hit {expected}, got {back}"
+        );
+    }
+
+    // Group with two members (1-column tile or freeform): resizing cycles the group's
+    // width and resizes BOTH members!
+    h.run_ok(&format!("wall.group {t2} {t3}"));
+    let gid = h.wall.groups().ids().into_iter().next().expect("group id");
+    h.run_ok(&format!("wall.group.columns {gid} 1"));
+    h.run_ok(&format!("wall.focus {t2}"));
+    h.resizes.clear();
+    h.run_ok("wall.column.width next");
+    assert!(
+        h.resizes.iter().any(|(id, _, _)| id == &t2)
+            && h.resizes.iter().any(|(id, _, _)| id == &t3),
+        "both group members must be resized: {:?}",
+        h.resizes
+    );
+    let c2 = h.wall.terminal(&t2).expect("t2").cols;
+    let c3 = h.wall.terminal(&t3).expect("t3").cols;
+    assert_eq!(c2, c3, "1-column group members share column width");
+
+    // Also works on a non-split (freeform) group: resizes every member directly.
+    h.run_ok(&format!("wall.group.layout {gid} freeform"));
+    h.resizes.clear();
+    h.run_ok("wall.column.width next");
+    assert!(
+        h.resizes.iter().any(|(id, _, _)| id == &t2)
+            && h.resizes.iter().any(|(id, _, _)| id == &t3),
+        "both freeform group members must be resized: {:?}",
+        h.resizes
+    );
+
+    // Respects `ui_covers_left` (shrinks view width beside left UI).
+    h.run_ok(&format!("wall.focus {t1}"));
+    h.run_ok("wall.config columnWidths 0.5");
+    h.wall.set_ui_covers_left(0.0);
+    h.run_ok("wall.column.width next");
+    let cols_full = h.wall.terminal(&t1).expect("t1").cols;
+    h.wall.set_ui_covers_left(600.0);
+    h.run_ok("wall.column.width next");
+    let cols_beside_panel = h.wall.terminal(&t1).expect("t1").cols;
+    assert!(
+        cols_beside_panel < cols_full,
+        "column width must shrink beside 600px left UI: {cols_beside_panel} < {cols_full}"
+    );
+
+    // Refused when nothing is focused, when fullscreen, or with bad arg.
+    assert!(h.wall.run("wall.column.width bogus").is_err());
+    h.run_ok(&format!("wall.fullscreen on {t1}"));
+    assert!(h.wall.run("wall.column.width next").is_err());
+    h.run_ok("wall.fullscreen off");
+    h.click_world(Point::new(-9999.0, -9999.0), MODS_NONE);
+    assert!(h.wall.focused_id().is_none());
+    assert!(h.wall.run("wall.column.width next").is_err());
+}

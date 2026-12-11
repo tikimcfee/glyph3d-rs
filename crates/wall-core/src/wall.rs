@@ -3249,6 +3249,85 @@ impl WallCore {
         Ok(())
     }
 
+    /// Cycle the focused unit's (column or lone terminal's) width through the
+    /// `columnWidths` presets (fractions of the view width beside docked UI at
+    /// [`Self::arrange_zoom`]), resizing every shown member of the unit.
+    fn cycle_column_width(&mut self, step: i32) -> Result<(String, f64, usize), String> {
+        if self.fullscreen.active() {
+            return Err("cannot change column width while fullscreen".into());
+        }
+        let Some(focused) = self.model.focused_id().map(str::to_owned) else {
+            return Err("nothing focused: focus a terminal first".into());
+        };
+        let group_id = self.top_group_of(&focused);
+        let unit_id = group_id.clone().unwrap_or_else(|| focused.clone());
+        let zoom = self.arrange_zoom().max(1e-6);
+        let (vw, _) = self.model.camera().view();
+        let edges = self.dock_edges();
+        let avail_w = (vw - edges.left - edges.right).max(1.0);
+        let view_world_w = avail_w / zoom;
+        let presets = self.model.config().column_width_presets();
+        let geom = self.model.geometry();
+        let focused_scale = self
+            .model
+            .terminal(&focused)
+            .map_or(1.0, |e| e.scale.max(1e-6));
+        let cur_w = if let Some(gid) = &group_id {
+            let gv = self.read_groups_view();
+            self.groups
+                .box_rect(&gv, gid, zoom, None)
+                .ok()
+                .flatten()
+                .map_or(0.0, |r| r.width())
+        } else {
+            self.model
+                .terminal(&focused)
+                .map_or(0.0, |e| e.body_rect(geom).width())
+        };
+        let cur_frac = cur_w / view_world_w;
+        // Half a character column (plus small slack) so integer-col rounding doesn't stall cycling.
+        let eps = (0.55 * geom.stride.x * focused_scale / view_world_w).max(0.015);
+        let target_frac = pick_width_preset(&presets, cur_frac, eps, step);
+        let target_unit_w = view_world_w * target_frac;
+
+        let Some(gid) = group_id else {
+            let Some((rows, scale)) = self.model.terminal(&focused).map(|e| (e.box_rows, e.scale))
+            else {
+                return Err(format!("no terminal '{focused}'"));
+            };
+            let cols = cols_for_world_width(target_unit_w, scale, geom);
+            self.model.push_user_resize(&focused, cols, rows);
+            self.model.notify_changed();
+            return Ok((unit_id, target_frac, 1));
+        };
+
+        let pad = self.model.config().group_pad;
+        let inner_w = (target_unit_w - 2.0 * pad).max(0.0);
+        let members = self.all_shown_members(&gid);
+        if let Some((origin, split_h)) = self
+            .groups
+            .group(&gid)
+            .and_then(|g| g.origin.zip(g.split.as_ref().map(|s| s.h)))
+        {
+            let rect = Rect::from_top_left(origin.x, origin.y, inner_w, split_h);
+            self.with_groups_user_resize(|g, host| g.resize_split(host, &gid, rect))
+                .map_err(|e| e.to_string())?;
+            self.model.notify_changed();
+            return Ok((unit_id, target_frac, members.len()));
+        }
+        let mut count = 0usize;
+        for tid in &members {
+            if let Some((rows, scale)) = self.model.terminal(tid).map(|e| (e.box_rows, e.scale)) {
+                let cols = cols_for_world_width(inner_w, scale, geom);
+                self.model.push_user_resize(tid, cols, rows);
+                count += 1;
+            }
+        }
+        let _ = self.with_groups(|g, host| g.relayout(host, &gid));
+        self.model.notify_changed();
+        Ok((unit_id, target_frac, count))
+    }
+
     /// Enter overview mode (`wall.overview on|toggle`, `⌘O`): save the current camera
     /// pose (exiting fullscreen first if active) and ease the camera to fit every row
     /// from [`Self::strips_view`] beside docked UI.
@@ -6705,6 +6784,10 @@ impl WallApi for WallCore {
         }
     }
 
+    fn cycle_column_width(&mut self, step: i32) -> Result<(String, f64, usize), String> {
+        WallCore::cycle_column_width(self, step)
+    }
+
     fn group_move(&mut self, gid: &str, dx: f64, dy: f64) -> Result<(), String> {
         let riding = self.clips_riding(gid);
         self.with_groups(|g, host| g.move_group(host, gid, dx, dy))
@@ -7778,6 +7861,56 @@ impl WallApi for WallCore {
     fn set_relay_token(&mut self, _token: &str) -> Result<(), String> {
         Err("native wall talks to g3d-termd directly (no browser relay)".to_owned())
     }
+}
+
+/// Pick the next (`step >= 0`) or previous (`step < 0`) fraction from sorted `presets`,
+/// treating widths within `eps` of a preset as sitting on that preset so integer-column
+/// quantization never stalls cycling.
+fn pick_width_preset(presets: &[f64], cur_frac: f64, eps: f64, step: i32) -> f64 {
+    debug_assert!(!presets.is_empty());
+    let closest = presets
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - cur_frac).abs().total_cmp(&(*b - cur_frac).abs()));
+    if let Some((idx, &val)) = closest {
+        if (val - cur_frac).abs() <= eps {
+            let next = if step >= 0 {
+                (idx + 1) % presets.len()
+            } else {
+                (idx + presets.len() - 1) % presets.len()
+            };
+            return presets[next];
+        }
+    }
+    if step >= 0 {
+        presets
+            .iter()
+            .copied()
+            .find(|&p| p > cur_frac + eps)
+            .unwrap_or(presets[0])
+    } else {
+        presets
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < cur_frac - eps)
+            .unwrap_or(presets[presets.len() - 1])
+    }
+}
+
+/// Character columns needed so a terminal body (`(cols * stride.x + 2 * padding.x) * scale`)
+/// matches `world_w`, clamped to `[MIN_PANE_COLS, MAX_CELLS]`.
+fn cols_for_world_width(world_w: f64, scale: f64, geom: CellGeometry) -> u32 {
+    let s = scale.max(1e-6);
+    let stride_x = geom.stride.x.max(1e-6);
+    let raw = ((world_w / s - 2.0 * geom.padding.x) / stride_x).round();
+    if !raw.is_finite() {
+        return crate::model::MIN_PANE_COLS;
+    }
+    (raw as i64).clamp(
+        i64::from(crate::model::MIN_PANE_COLS),
+        i64::from(crate::menu::MAX_CELLS),
+    ) as u32
 }
 
 // ── Core `terminal.*` verbs on the shared router ─────────────────────────────

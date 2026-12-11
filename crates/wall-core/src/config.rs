@@ -280,6 +280,36 @@ pub const GREEK_PX_DEFAULT: f64 = 8.0;
 /// in `wall.rs` passed through `WallOptions`.
 pub const NEW_TERMINAL_SIZE_DEFAULT: &str = "100x30";
 
+/// Default `columnWidths`: preset column widths as fractions of the view at reading zoom.
+pub const COLUMN_WIDTHS_DEFAULT: &str = "0.333,0.5,0.667";
+
+/// Parse comma-separated column width fractions in `(0, 1]` (e.g. `"0.333,0.5,0.667"`).
+/// Returns the sorted ascending fractions and the normalized comma-separated text.
+pub fn parse_column_widths(input: &str) -> Result<(Vec<f64>, String), String> {
+    let mut vals = Vec::new();
+    let mut parts = Vec::new();
+    for raw in input.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("empty width preset in '{input}'"));
+        }
+        let v: f64 = trimmed
+            .parse()
+            .ok()
+            .filter(|n: &f64| n.is_finite() && *n > 0.0 && *n <= 1.0)
+            .ok_or_else(|| {
+                format!("each width preset must be a fraction in (0, 1], not '{trimmed}'")
+            })?;
+        vals.push(v);
+        parts.push(trimmed.to_owned());
+    }
+    if vals.is_empty() {
+        return Err("at least one width preset is required".to_owned());
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    Ok((vals, parts.join(",")))
+}
+
 /// Knob keys that drive the glyph shader's cell line style (`wallConfig.LINE_STYLE_KNOBS`).
 pub const LINE_STYLE_KNOBS: &[&str] = &[
     "lineThickness",
@@ -345,6 +375,8 @@ pub const WALL_CONFIG_KEYS: &[&str] = &[
     "autoArrange",
     "arrangeBy",
     "arrangeGap",
+    "columnWidths",
+    "minimap",
     "menuHint",
     "uiShell",
     "menuSizes",
@@ -467,6 +499,11 @@ pub struct WallConfig {
     /// World gap `wall.arrange` keeps between two groups or terminals (four of it
     /// between sections).
     pub arrange_gap: f64,
+    /// Comma-separated width presets as fractions of the view at reading zoom
+    /// (`wall.column.width next|prev`, `⌘R` / `⌘⇧R`).
+    pub column_widths: String,
+    /// Show the kit's minimap in the bottom-right corner of the canvas.
+    pub minimap: bool,
     /// Whether the drafting-paper grid is drawn on the canvas.
     pub grid_show: bool,
     /// World spacing between minor grid lines (also the base snap step).
@@ -560,6 +597,8 @@ impl Default for WallConfig {
             auto_arrange: false,
             arrange_by: crate::arrange::ArrangeBy::Host,
             arrange_gap: 12.0,
+            column_widths: COLUMN_WIDTHS_DEFAULT.to_string(),
+            minimap: true,
             grid_show: true,
             grid_minor: 4.0,
             grid_major_every: 5.0,
@@ -608,6 +647,14 @@ impl WallConfig {
             }
         }
         out
+    }
+
+    /// Parsed `columnWidths` presets in ascending order, falling back to the default.
+    pub fn column_width_presets(&self) -> Vec<f64> {
+        parse_column_widths(&self.column_widths)
+            .or_else(|_| parse_column_widths(COLUMN_WIDTHS_DEFAULT))
+            .expect("the default columnWidths parses")
+            .0
     }
 
     /// Read a knob's current value by its camelCase JS key name.
@@ -668,6 +715,8 @@ impl WallConfig {
             "autoArrange" => KnobValue::Bool(self.auto_arrange),
             "arrangeBy" => KnobValue::Text(self.arrange_by.as_str().to_string()),
             "arrangeGap" => KnobValue::Number(self.arrange_gap),
+            "columnWidths" => KnobValue::Text(self.column_widths.clone()),
+            "minimap" => KnobValue::Bool(self.minimap),
             "menuHint" => KnobValue::Bool(self.menu_hint),
             "uiShell" => KnobValue::Bool(self.ui_shell),
             "menuSizes" => KnobValue::Text(self.menu_sizes.clone()),
@@ -804,6 +853,8 @@ impl WallConfig {
                     .expect("checked arrangeBy option")
             }
             "arrangeGap" => self.arrange_gap = num(checked),
+            "columnWidths" => self.column_widths = text(checked).to_string(),
+            "minimap" => self.minimap = flag(checked),
             "menuHint" => self.menu_hint = flag(checked),
             "uiShell" => self.ui_shell = flag(checked),
             "menuSizes" => self.menu_sizes = text(checked).to_string(),
@@ -960,5 +1011,30 @@ mod tests {
                 .unwrap(),
             KnobValue::Text("100x30".to_string())
         );
+    }
+
+    #[test]
+    fn column_widths_and_minimap_knobs_validate_and_default() {
+        let mut cfg = WallConfig::default();
+        assert_eq!(cfg.column_widths, COLUMN_WIDTHS_DEFAULT);
+        assert_eq!(cfg.column_width_presets(), vec![0.333, 0.5, 0.667]);
+        assert!(cfg.minimap);
+
+        assert_eq!(
+            cfg.set("columnWidths", " 0.25 , 0.5 , 1.0 ").unwrap(),
+            KnobValue::Text("0.25,0.5,1.0".to_string())
+        );
+        assert_eq!(cfg.column_width_presets(), vec![0.25, 0.5, 1.0]);
+
+        for bad in ["", "0", "-0.5", "1.5", "0.5,", "abc", "0.3,NaN"] {
+            let err = cfg.set("columnWidths", bad).unwrap_err();
+            assert!(err.starts_with("columnWidths: "), "{bad:?} -> {err}");
+        }
+        assert_eq!(cfg.column_width_presets(), vec![0.25, 0.5, 1.0]);
+
+        assert_eq!(cfg.set("minimap", "off").unwrap(), KnobValue::Bool(false));
+        assert!(!cfg.minimap);
+        assert_eq!(cfg.set("minimap", "on").unwrap(), KnobValue::Bool(true));
+        assert!(cfg.minimap);
     }
 }

@@ -167,6 +167,8 @@ pub enum ChordAction {
     Attention(CycleDir),
     /// Toggle overview mode (`wall.overview toggle`).
     ToggleOverview,
+    /// Cycle the focused unit's width through `columnWidths` presets (`wall.column.width`).
+    ColumnWidth(CycleDir),
     /// Toggle grid snapping (`wall.snap toggle`).
     ToggleSnap,
     /// Toggle grid visibility (`wall.grid toggle`).
@@ -536,6 +538,24 @@ pub const KEYMAP: &[WallChord] = &[
         key: "O",
         does: "overview: zoom out to every row (click goes, Esc returns)",
         action: Some(ChordAction::ToggleOverview),
+    },
+    WallChord {
+        section: SectionId::Canvas,
+        code: "KeyR",
+        shift: Some(false),
+        mode: Some(KeyMode::Canvas),
+        key: "R",
+        does: "next column width preset (1/3, 1/2, 2/3 of the view)",
+        action: Some(ChordAction::ColumnWidth(CycleDir::Next)),
+    },
+    WallChord {
+        section: SectionId::Canvas,
+        code: "KeyR",
+        shift: Some(true),
+        mode: Some(KeyMode::Canvas),
+        key: "R",
+        does: "previous column width preset",
+        action: Some(ChordAction::ColumnWidth(CycleDir::Prev)),
     },
     WallChord {
         section: SectionId::Canvas,
@@ -1398,6 +1418,13 @@ pub fn resolve_chord_action(
             },
         ])),
         ChordAction::ToggleOverview => Some(verb(["wall.overview", "toggle"])),
+        ChordAction::ColumnWidth(dir) => Some(verb([
+            "wall.column.width",
+            match dir {
+                CycleDir::Next => "next",
+                CycleDir::Prev => "prev",
+            },
+        ])),
         ChordAction::ToggleSnap => Some(verb(["wall.snap", "toggle"])),
         ChordAction::ToggleGrid => Some(verb(["wall.grid", "toggle"])),
         ChordAction::ToggleSidebar => Some(verb(["wall.sidebar", "toggle"])),

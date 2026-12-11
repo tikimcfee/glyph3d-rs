@@ -423,6 +423,12 @@ fn build_actions(
             effect: run_cmd(["wall.overview", "toggle"], true),
         },
         RawAction {
+            id: "column-width-next".to_string(),
+            label: "cycle column width preset".to_string(),
+            detail: chord_label(p, &["R"], false),
+            effect: run_cmd(["wall.column.width", "next"], true),
+        },
+        RawAction {
             id: "tie-wires".to_string(),
             label: "tie wires with a clip…".to_string(),
             detail: "⌥⇧-drag".to_string(),
