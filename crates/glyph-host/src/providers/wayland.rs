@@ -4,14 +4,21 @@
 //! popups and subsurfaces into [`SurfaceOverlay`]s, and compositor messages into
 //! [`WaylandCommand`]s.
 //!
+//! Each frame's `wp_viewport` state (logical size, source crop) and the toplevel's CSD window
+//! geometry decide how its texture maps onto the window: [`WaylandSurfaceProvider`] reports the
+//! texel crop through [`SurfaceProvider::texture_src_rect`] and `expect_px` at the texture's scale
+//! through [`SurfaceProvider::external_texture`] (so a 2x HiDPI buffer fills its window), and gives
+//! each overlay its logical size and crop. Pointer input goes to the topmost surface whose input
+//! region holds the point: popups (and their subsurfaces), then the toplevel's subsurfaces above
+//! it, the toplevel, and those below it ([`region_contains`]).
+//!
 //! Providers never hold the server handle: commands collect in an outbox that the app
 //! flushes through [`WaylandManager::send`] once per event-loop turn (and before a closed
 //! provider is dropped), so the provider stays a plain, testable value.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use glyph_compose::SurfaceOverlay;
@@ -22,8 +29,8 @@ use glyph_port::{
 #[cfg(target_os = "linux")]
 use glyph_wayland::DmabufFrame;
 use glyph_wayland::{
-    ClientId, DmabufConfig, ShmFormat, ShmFrame, SurfaceKey, WaylandCommand, WaylandConfig,
-    WaylandEvent, WaylandHost,
+    ClientId, DmabufConfig, InputRegionOp, ShmFormat, ShmFrame, SurfaceKey, ToplevelAction,
+    WaylandCommand, WaylandConfig, WaylandEvent, WaylandHost,
 };
 use glyph_wm::{Rect2D, SizeConstraints, SurfaceId, WindowConfigure};
 
@@ -39,30 +46,6 @@ pub const BTN_MIDDLE: u32 = 0x112;
 pub const BTN_SIDE: u32 = 0x113;
 /// Linux `BTN_EXTRA` (browser forward).
 pub const BTN_EXTRA: u32 = 0x114;
-
-/// Shared child-process table reaped lazily without spawning a thread per launched app.
-static SPAWNED_CHILDREN: OnceLock<Mutex<Vec<(u32, String, Child)>>> = OnceLock::new();
-
-/// Non-blockingly reap any exited Wayland apps launched via [`spawn_wayland_app`].
-pub fn reap_spawned_wayland_apps() {
-    let Some(lock) = SPAWNED_CHILDREN.get() else {
-        return;
-    };
-    let Ok(mut list) = lock.lock() else {
-        return;
-    };
-    list.retain_mut(|(pid, name, child)| match child.try_wait() {
-        Ok(Some(status)) => {
-            log::info!("glyph-host: wayland app {name:?} (pid {pid}) exited: {status}");
-            false
-        }
-        Ok(None) => true,
-        Err(e) => {
-            log::warn!("glyph-host: wayland app {name:?} (pid {pid}) try_wait failed: {e}");
-            false
-        }
-    });
-}
 
 /// Map a W3C `KeyboardEvent.code` (as winit names it, `Super*` included) to a Linux evdev
 /// keycode (`input-event-codes.h`; XKB adds 8 on the server side).
@@ -245,19 +228,9 @@ pub fn shm_to_pixel_frame_cropped(
     geometry: Option<(i32, i32, u32, u32)>,
 ) -> Result<PixelFrame, String> {
     let pf = shm_to_pixel_frame(frame)?;
-    let Some((gx, gy, gw, gh)) = geometry else {
+    let Some((x0, y0, cw, ch)) = geometry_crop(pf.width, pf.height, geometry) else {
         return Ok(pf);
     };
-    let x0 = gx.max(0) as u32;
-    let y0 = gy.max(0) as u32;
-    if x0 >= pf.width || y0 >= pf.height || gw == 0 || gh == 0 {
-        return Ok(pf);
-    }
-    let cw = gw.min(pf.width - x0);
-    let ch = gh.min(pf.height - y0);
-    if x0 == 0 && y0 == 0 && cw == pf.width && ch == pf.height {
-        return Ok(pf);
-    }
     let dst_stride = cw * 4;
     let mut data = Vec::with_capacity((dst_stride as usize) * (ch as usize));
     let src_stride = pf.stride as usize;
@@ -277,6 +250,150 @@ pub fn shm_to_pixel_frame_cropped(
     })
 }
 
+/// The part of a `width`x`height` buffer (at scale 1) a window geometry keeps, as
+/// `(x, y, width, height)`; `None` when there is nothing to crop (no geometry, a geometry outside
+/// the buffer, or one covering all of it).
+fn geometry_crop(
+    width: u32,
+    height: u32,
+    geometry: Option<(i32, i32, u32, u32)>,
+) -> Option<(u32, u32, u32, u32)> {
+    let (gx, gy, gw, gh) = geometry?;
+    let x0 = gx.max(0).unsigned_abs();
+    let y0 = gy.max(0).unsigned_abs();
+    if x0 >= width || y0 >= height || gw == 0 || gh == 0 {
+        return None;
+    }
+    let cw = gw.min(width - x0);
+    let ch = gh.min(height - y0);
+    (x0 != 0 || y0 != 0 || cw != width || ch != height).then_some((x0, y0, cw, ch))
+}
+
+/// Whether surface-local point `(x, y)` is in a committed `wl_surface` input region: always
+/// clipped to the `w`x`h` surface; `None` is the whole surface; otherwise the ops apply in order
+/// from an empty region, so `Some(&[])` takes no input (click-through).
+#[must_use]
+pub fn region_contains(ops: Option<&[InputRegionOp]>, w: f64, h: f64, x: f64, y: f64) -> bool {
+    if !(x >= 0.0 && y >= 0.0 && x < w && y < h) {
+        return false;
+    }
+    let Some(ops) = ops else {
+        return true;
+    };
+    let mut inside = false;
+    for op in ops {
+        let (rx, ry) = (f64::from(op.x), f64::from(op.y));
+        let hit =
+            x >= rx && y >= ry && x < rx + f64::from(op.width) && y < ry + f64::from(op.height);
+        if hit {
+            inside = op.add;
+        }
+    }
+    inside
+}
+
+/// A viewport source crop clamped into a `w`x`h` buffer, as `(x, y, width, height)`; the whole
+/// buffer for `None` or a crop with no area inside it.
+fn clamp_crop(src: Option<(f64, f64, f64, f64)>, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    src.and_then(|(x, y, cw, ch)| {
+        let (x0, y0) = (x.clamp(0.0, w), y.clamp(0.0, h));
+        let (x1, y1) = ((x + cw).clamp(0.0, w), (y + ch).clamp(0.0, h));
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+    })
+    .unwrap_or((0.0, 0.0, w, h))
+}
+
+/// What one toplevel texture holds and how it maps onto the surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameMeta {
+    /// The committed buffer's size in px.
+    buf: (u32, u32),
+    /// The surface's logical size (`wp_viewport` destination or buffer / scale).
+    logical: Option<(u32, u32)>,
+    /// `wp_viewport` source crop in buffer px.
+    src_crop: Option<(f64, f64, f64, f64)>,
+    /// The texture is already this `wl_shm` buffer cropped (on the CPU, at scale 1) to the
+    /// window geometry at this surface-local origin.
+    cpu_crop: Option<(u32, u32)>,
+}
+
+impl FrameMeta {
+    /// How the texture maps onto the content rect, with `geometry` the current window geometry
+    /// (applied here unless the CPU already cropped to it).
+    fn view(&self, geometry: Option<(i32, i32, u32, u32)>) -> ContentView {
+        if self.buf.0 == 0 || self.buf.1 == 0 {
+            return ContentView {
+                src: None,
+                scale: (1.0, 1.0),
+                origin: (0.0, 0.0),
+                logical: (0.0, 0.0),
+            };
+        }
+        let (bw, bh) = (f64::from(self.buf.0), f64::from(self.buf.1));
+        if let Some((ox, oy)) = self.cpu_crop {
+            return ContentView {
+                src: None,
+                scale: (1.0, 1.0),
+                origin: (f64::from(ox), f64::from(oy)),
+                logical: (bw, bh),
+            };
+        }
+        let (sx, sy, sw, sh) = clamp_crop(self.src_crop, bw, bh);
+        let (lw, lh) = self
+            .logical
+            .filter(|l| l.0 > 0 && l.1 > 0)
+            .map_or((sw, sh), |l| (f64::from(l.0), f64::from(l.1)));
+        let k = (sw / lw.max(1.0), sh / lh.max(1.0));
+        let (ox, oy, cw, ch) = geometry
+            .map(|(gx, gy, gw, gh)| {
+                let x0 = f64::from(gx).clamp(0.0, lw);
+                let y0 = f64::from(gy).clamp(0.0, lh);
+                let x1 = (f64::from(gx) + f64::from(gw)).clamp(0.0, lw);
+                let y1 = (f64::from(gy) + f64::from(gh)).clamp(0.0, lh);
+                (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+            })
+            .filter(|g| g.2 > 0.0 && g.3 > 0.0)
+            .unwrap_or((0.0, 0.0, lw, lh));
+        let rect = [sx + ox * k.0, sy + oy * k.1, cw * k.0, ch * k.1];
+        let whole = rect == [0.0, 0.0, bw, bh];
+        ContentView {
+            src: (!whole).then(|| rect.map(|v| v as f32)),
+            scale: k,
+            origin: (ox, oy),
+            logical: (lw, lh),
+        }
+    }
+
+    /// Apply a buffer-less commit's viewport state (a CPU-cropped texture keeps its crop until
+    /// the next frame).
+    fn update(&mut self, logical: Option<(u32, u32)>, src_crop: Option<(f64, f64, f64, f64)>) {
+        if self.cpu_crop.is_none() {
+            self.logical = logical;
+            self.src_crop = src_crop;
+        }
+    }
+}
+
+/// How the toplevel's shown texture maps onto its window's content rect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ContentView {
+    /// Texel crop shown (`None`: the whole texture).
+    src: Option<[f32; 4]>,
+    /// Texels per logical px.
+    scale: (f64, f64),
+    /// Surface-local logical position of the content rect's top-left.
+    origin: (f64, f64),
+    /// The surface's logical size.
+    logical: (f64, f64),
+}
+
+/// A child surface's `wp_viewport` state as its frame carried it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ChildView {
+    logical: Option<(u32, u32)>,
+    src_crop: Option<(f64, f64, f64, f64)>,
+}
+
 /// Environment every nested Wayland child gets, so toolkits pick the nested display.
 #[must_use]
 pub fn wayland_child_env(wayland_display: &str) -> BTreeMap<String, String> {
@@ -289,69 +406,10 @@ pub fn wayland_child_env_with_runtime(
     wayland_display: &str,
     runtime_dir: Option<&Path>,
 ) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = [
-        ("WAYLAND_DISPLAY", wayland_display),
-        ("QT_QPA_PLATFORM", "wayland"),
-        ("GDK_BACKEND", "wayland"),
-        ("MOZ_ENABLE_WAYLAND", "1"),
-        ("SDL_VIDEODRIVER", "wayland"),
-        ("WINIT_UNIX_BACKEND", "wayland"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect();
-    if let Some(dir) = runtime_dir {
-        env.insert(
-            "XDG_RUNTIME_DIR".to_owned(),
-            dir.to_string_lossy().into_owned(),
-        );
-    }
-    env
-}
-
-/// Spawn `argv` as a detached child of the nested compositor (own process group, null stdio)
-/// and return its pid. Removes `WAYLAND_SOCKET` and `DISPLAY` so child GUI apps never escape
-/// to the outer X11/Wayland server; reaped via [`reap_spawned_wayland_apps`] (no thread leak).
-pub fn spawn_wayland_app(argv: &[String], wayland_display: &str) -> Result<u32, String> {
-    spawn_wayland_app_with_runtime(argv, wayland_display, None)
-}
-
-/// Like [`spawn_wayland_app`], also exporting `XDG_RUNTIME_DIR` when `runtime_dir` is provided.
-pub fn spawn_wayland_app_with_runtime(
-    argv: &[String],
-    wayland_display: &str,
-    runtime_dir: Option<&Path>,
-) -> Result<u32, String> {
-    use std::os::unix::process::CommandExt;
-
-    let (program, args) = argv
-        .split_first()
-        .ok_or_else(|| "spawn_wayland_app: empty argv".to_owned())?;
-    if program.trim().is_empty() {
-        return Err("spawn_wayland_app: empty program name".to_owned());
-    }
-    if wayland_display.trim().is_empty() {
-        return Err("spawn_wayland_app: no WAYLAND_DISPLAY".to_owned());
-    }
-    reap_spawned_wayland_apps();
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("DISPLAY")
-        .envs(wayland_child_env_with_runtime(wayland_display, runtime_dir))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {program:?} failed: {e}"))?;
-    let pid = child.id();
-    let lock = SPAWNED_CHILDREN.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut list) = lock.lock() {
-        list.push((pid, program.clone(), child));
-    }
-    Ok(pid)
+    crate::providers::terminal::nested_wayland_terminal_env(wayland_display, runtime_dir)
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|val| (k, val)))
+        .collect()
 }
 
 /// `mpv` argv for the nested compositor: `--vo=gpu` imports DMA-BUFs zero-copy when the server
@@ -453,6 +511,8 @@ pub enum WaylandRoute {
     SelectionChanged(String),
     /// A guest client asked for a named cursor ([`wayland_cursor_shape_to_winit`]).
     CursorShape(ClientId, u32),
+    /// A guest toplevel requested a WM action (CSD move, resize, maximize, fullscreen, minimize).
+    ToplevelRequest(SurfaceId, ToplevelAction),
     /// Nothing to do (unknown surface).
     Ignore,
 }
@@ -591,6 +651,13 @@ impl WaylandManager {
         }
     }
 
+    /// Advertise a fractional output scale to guests (`wp_fractional_scale_v1` preferred scale,
+    /// and the rounded-up integer scale on `wl_output`); a non-finite or non-positive scale is
+    /// ignored by the server.
+    pub fn set_output_scale(&self, scale: f64) {
+        self.send(WaylandCommand::SetOutputScale { scale });
+    }
+
     #[must_use]
     pub fn drain_events(&self) -> Vec<WaylandEvent> {
         self.host
@@ -698,6 +765,10 @@ impl WaylandManager {
             }
             WaylandEvent::SelectionChanged { text } => WaylandRoute::SelectionChanged(text),
             WaylandEvent::CursorShape { client, shape } => WaylandRoute::CursorShape(client, shape),
+            WaylandEvent::ToplevelRequest { surface, action } => match self.sid_of(surface) {
+                Some(sid) => WaylandRoute::ToplevelRequest(sid, action),
+                None => WaylandRoute::Ignore,
+            },
             WaylandEvent::PopupNew {
                 surface, parent, ..
             } => {
@@ -742,6 +813,7 @@ impl WaylandManager {
             | WaylandEvent::ToplevelLimits { surface, .. }
             | WaylandEvent::CommitShm { surface, .. }
             | WaylandEvent::CommitDmabuf { surface, .. }
+            | WaylandEvent::SurfaceState { surface, .. }
             | WaylandEvent::PopupMoved { surface, .. }
             | WaylandEvent::FrameRequested { surface }
             | WaylandEvent::WindowGeometry { surface, .. }
@@ -812,6 +884,36 @@ struct ChildSurface {
     in_flight: Option<DmabufRef>,
     /// The DMA-BUF the texture shows (held until replaced, then retired for GPU-completion wait).
     displayed: Option<DmabufRef>,
+    /// Viewport state of the pending, in-flight and shown frames.
+    pending_view: ChildView,
+    in_flight_view: ChildView,
+    view: ChildView,
+    /// The latest committed input region (surface-local logical px).
+    input_region: Option<Vec<InputRegionOp>>,
+}
+
+impl ChildSurface {
+    /// Logical size of the shown frame (the texture size without a viewport destination).
+    fn logical(&self) -> (f64, f64) {
+        self.view.logical.filter(|l| l.0 > 0 && l.1 > 0).map_or(
+            (f64::from(self.size_px.0), f64::from(self.size_px.1)),
+            |l| (f64::from(l.0), f64::from(l.1)),
+        )
+    }
+
+    /// Texel crop of the shown frame (`None`: the whole texture).
+    fn src_rect(&self) -> Option<[f32; 4]> {
+        let (w, h) = (f64::from(self.size_px.0), f64::from(self.size_px.1));
+        let r = clamp_crop(self.view.src_crop, w, h);
+        (r != (0.0, 0.0, w, h)).then(|| [r.0, r.1, r.2, r.3].map(|v| v as f32))
+    }
+
+    /// Whether surface-local `(x, y)` takes pointer input (a child with no frame on screen takes
+    /// none).
+    fn accepts(&self, x: f64, y: f64) -> bool {
+        let (w, h) = self.logical();
+        self.presented && region_contains(self.input_region.as_deref(), w, h, x, y)
+    }
 }
 
 /// An open `xdg_popup`: where it sits relative to its parent's window geometry.
@@ -845,6 +947,15 @@ pub struct WaylandSurfaceProvider {
     last_configure: Option<WindowConfigure>,
     window_geometry: Option<(i32, i32, u32, u32)>,
     geo_origin: (f64, f64),
+    /// [`FrameMeta`] of the toplevel's pending and in-flight `wl_shm` frame, pending and
+    /// in-flight DMA-BUF, and the frame its texture shows.
+    shm_pending_meta: Option<FrameMeta>,
+    shm_in_flight_meta: Option<FrameMeta>,
+    gpu_pending_meta: Option<FrameMeta>,
+    gpu_in_flight_meta: Option<FrameMeta>,
+    shown_meta: Option<FrameMeta>,
+    /// The toplevel's latest committed input region.
+    input_region: Option<Vec<InputRegionOp>>,
     frame_requested: bool,
     focused: bool,
     visible: bool,
@@ -854,6 +965,8 @@ pub struct WaylandSurfaceProvider {
     kb_target: Option<SurfaceKey>,
     /// Buttons whose press dismissed a popup: their release is swallowed too.
     swallowed_buttons: HashSet<u32>,
+    /// Mouse buttons currently depressed inside this window (implicit Wayland pointer grab).
+    buttons_down: HashSet<u32>,
     keys_down: HashSet<u32>,
     meta_dirty: bool,
     constraints_dirty: bool,
@@ -863,9 +976,8 @@ pub struct WaylandSurfaceProvider {
     gpu_pending: Option<(GpuSurfaceHandle, DmabufRef)>,
     gpu_in_flight: Option<DmabufRef>,
     gpu_displayed: Option<DmabufRef>,
-    /// The toplevel's texture currently comes from DMA-BUFs (not `wl_shm`).
-    gpu_active: bool,
     dmabuf_frames_presented: u64,
+    shm_frames_presented: u64,
     /// Subsurface stacks per parent (the toplevel, a popup or a subsurface).
     trees: HashMap<SurfaceKey, SubsurfaceStack>,
     children: HashMap<SurfaceKey, ChildSurface>,
@@ -915,12 +1027,19 @@ impl WaylandSurfaceProvider {
             last_configure: None,
             window_geometry: None,
             geo_origin: (0.0, 0.0),
+            shm_pending_meta: None,
+            shm_in_flight_meta: None,
+            gpu_pending_meta: None,
+            gpu_in_flight_meta: None,
+            shown_meta: None,
+            input_region: None,
             frame_requested: false,
             focused: false,
             visible: true,
             pointer_target: None,
             kb_target: None,
             swallowed_buttons: HashSet::new(),
+            buttons_down: HashSet::new(),
             keys_down: HashSet::new(),
             meta_dirty: false,
             constraints_dirty: false,
@@ -930,8 +1049,8 @@ impl WaylandSurfaceProvider {
             gpu_pending: None,
             gpu_in_flight: None,
             gpu_displayed: None,
-            gpu_active: false,
             dmabuf_frames_presented: 0,
+            shm_frames_presented: 0,
             trees: HashMap::new(),
             children: HashMap::new(),
             popups: Vec::new(),
@@ -972,6 +1091,12 @@ impl WaylandSurfaceProvider {
     #[must_use]
     pub fn dmabuf_frames_presented(&self) -> u64 {
         self.dmabuf_frames_presented
+    }
+
+    /// `wl_shm` frames of the toplevel reported presented (diagnostics and stage metrics).
+    #[must_use]
+    pub fn shm_frames_presented(&self) -> u64 {
+        self.shm_frames_presented
     }
 
     /// Returns `true` (and clears the flag) if the client committed a frame callback without a buffer.
@@ -1055,6 +1180,8 @@ impl WaylandSurfaceProvider {
         {
             self.buffer_done_immediate(key, token);
         }
+        self.gpu_pending_meta = None;
+        self.gpu_in_flight_meta = None;
         if let Some(displayed) = self.gpu_displayed.take() {
             self.retire_displayed_buffer(key, displayed);
         }
@@ -1083,14 +1210,16 @@ impl WaylandSurfaceProvider {
         self.stale_textures.extend(c.texture_id);
     }
 
-    /// Where the toplevel's texture origin sits in its surface coordinates: `wl_shm` frames are
-    /// cropped to the window geometry, DMA-BUFs are shown whole.
+    /// How the toplevel's shown texture maps onto its content rect.
+    fn shown_view(&self) -> Option<ContentView> {
+        self.shown_meta.map(|m| m.view(self.window_geometry))
+    }
+
+    /// Where the content rect's top-left sits in the toplevel's surface coordinates: the window
+    /// geometry's origin (frames are cropped to it, `wl_shm` on the CPU, the rest by
+    /// [`SurfaceProvider::texture_src_rect`]).
     fn content_origin(&self) -> (f64, f64) {
-        if self.gpu_active {
-            (0.0, 0.0)
-        } else {
-            self.geo_origin
-        }
+        self.shown_view().map_or(self.geo_origin, |v| v.origin)
     }
 
     /// Texture-space position of a surface's window-geometry origin.
@@ -1163,11 +1292,13 @@ impl WaylandSurfaceProvider {
     ) -> Option<SurfaceOverlay> {
         let c = self.children.get(&k)?;
         let texture_id = c.texture_id.filter(|_| c.presented)?;
+        let (w, h) = c.logical();
         Some(SurfaceOverlay {
             texture_id,
             offset: (pos.0 as f32, pos.1 as f32),
-            size: (c.size_px.0 as f32, c.size_px.1 as f32),
+            size: (w as f32, h as f32),
             size_px: c.size_px,
+            src_rect: c.src_rect(),
             premultiplied: c.premultiplied,
             clipped_to_parent: clipped,
             z_order: z,
@@ -1220,7 +1351,11 @@ impl WaylandSurfaceProvider {
             .iter()
             .map(|(k, p)| {
                 let geo = self.geometry_origin(*k, 0);
-                Rect2D::new(geo.0 as f32, geo.1 as f32, p.rect.2 as f32, p.rect.3 as f32)
+                let (gw, gh) = p
+                    .geometry
+                    .filter(|g| g.2 > 0 && g.3 > 0)
+                    .map_or((p.rect.2, p.rect.3), |g| (g.2, g.3));
+                Rect2D::new(geo.0 as f32, geo.1 as f32, gw as f32, gh as f32)
             })
             .collect()
     }
@@ -1244,6 +1379,7 @@ impl WaylandSurfaceProvider {
                 continue;
             };
             let texture_id = *c.texture_id.get_or_insert_with(&mut *alloc_tex_id);
+            c.in_flight_view = c.pending_view;
             if let Some(prev) = std::mem::replace(&mut c.in_flight, token) {
                 stale.push((*k, prev));
             }
@@ -1276,6 +1412,7 @@ impl WaylandSurfaceProvider {
         c.size_px = (width, height);
         c.premultiplied = premultiplied;
         c.presented = true;
+        c.view = c.in_flight_view;
         let shown = c.in_flight.take();
         if let Some(old) = std::mem::replace(&mut c.displayed, shown) {
             self.retire_displayed_buffer(surface, old);
@@ -1315,8 +1452,13 @@ impl WaylandSurfaceProvider {
     /// toplevel's texture. The DMA-BUF it replaces on screen is retired to wait for GPU completion.
     pub fn mark_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
         self.pixels.mark_gpu_presented(width, height, premultiplied);
-        self.gpu_active = true;
         self.dmabuf_frames_presented += 1;
+        self.shown_meta = Some(self.gpu_in_flight_meta.take().unwrap_or(FrameMeta {
+            buf: (width, height),
+            logical: None,
+            src_crop: None,
+            cpu_crop: None,
+        }));
         let shown = self.gpu_in_flight.take();
         if shown.is_some() {
             if let Some(old) = std::mem::replace(&mut self.gpu_displayed, shown) {
@@ -1329,6 +1471,7 @@ impl WaylandSurfaceProvider {
     /// pending commit so `WmState` is not told a failed frame succeeded.
     pub fn mark_gpu_import_failed(&mut self) {
         self.pixels.cancel_pending_commit();
+        self.gpu_in_flight_meta = None;
         if let Some(token) = self.gpu_in_flight.take() {
             self.buffer_done_immediate(self.key, token);
         }
@@ -1338,15 +1481,31 @@ impl WaylandSurfaceProvider {
     /// displayed DMA-BUF once the replacement SHM frame is actually uploaded.
     pub fn mark_shm_presented(&mut self, frame: &PixelFrame) {
         self.pixels.mark_presented(frame);
-        self.gpu_active = false;
+        self.shm_frames_presented += 1;
+        self.shown_meta = Some(self.shm_in_flight_meta.take().unwrap_or(FrameMeta {
+            buf: (frame.width, frame.height),
+            logical: None,
+            src_crop: None,
+            cpu_crop: None,
+        }));
         if let Some(old) = self.gpu_displayed.take() {
             self.retire_displayed_buffer(self.key, old);
         }
     }
 
-    /// A child's frame arrived (latest wins; a superseded DMA-BUF goes back at once).
-    fn child_frame(&mut self, k: SurfaceKey, content: ChildContent, token: Option<DmabufRef>) {
+    /// A child's frame arrived (latest wins; a superseded DMA-BUF goes back at once). Its input
+    /// region applies at once (the server already routes by it); its viewport with the texture.
+    fn child_frame(
+        &mut self,
+        k: SurfaceKey,
+        content: ChildContent,
+        token: Option<DmabufRef>,
+        view: ChildView,
+        input_region: Option<Vec<InputRegionOp>>,
+    ) {
         let c = self.children.entry(k).or_default();
+        c.pending_view = view;
+        c.input_region = input_region;
         if let Some((_, Some(old))) = c.pending.replace((content, token)) {
             self.buffer_done_immediate(k, old);
         }
@@ -1389,7 +1548,10 @@ impl WaylandSurfaceProvider {
         for g in &gone {
             self.drop_child(*g);
             if self.pointer_target == Some(*g) {
+                self.outbox
+                    .push(WaylandCommand::PointerLeave { surface: *g });
                 self.pointer_target = None;
+                self.buttons_down.clear();
             }
         }
         if self.kb_target.is_some_and(|kb| gone.contains(&kb)) {
@@ -1436,7 +1598,10 @@ impl WaylandSurfaceProvider {
         for g in gone {
             self.drop_child(g);
             if self.pointer_target == Some(g) {
+                self.outbox
+                    .push(WaylandCommand::PointerLeave { surface: g });
                 self.pointer_target = None;
+                self.buttons_down.clear();
             }
         }
     }
@@ -1512,18 +1677,51 @@ impl WaylandSurfaceProvider {
                 self.frame_requested = true;
             }
             WaylandEvent::AckConfigure { .. } => {}
-            WaylandEvent::CommitShm { surface, frame } if surface != self.key => {
+            WaylandEvent::CommitShm { surface, mut frame } if surface != self.key => {
+                let view = ChildView {
+                    logical: frame.logical_size,
+                    src_crop: frame.src_crop,
+                };
+                let input_region = frame.input_region.take();
                 match shm_to_pixel_frame(frame) {
-                    Ok(pf) => self.child_frame(surface, ChildContent::Pixels(pf), None),
+                    Ok(pf) => self.child_frame(
+                        surface,
+                        ChildContent::Pixels(pf),
+                        None,
+                        view,
+                        input_region,
+                    ),
                     Err(err) => log::warn!(
                         "glyph-host: wayland child surface {surface:?} sent an unusable buffer: {err}"
                     ),
                 }
             }
-            WaylandEvent::CommitShm { frame, .. } => {
-                match shm_to_pixel_frame_cropped(frame, self.window_geometry) {
+            WaylandEvent::CommitShm { mut frame, .. } => {
+                self.input_region = frame.input_region.take();
+                let buf = (frame.width, frame.height);
+                // At scale 1 without a crop the CPU strips the CSD margins; otherwise the whole
+                // buffer is uploaded and cropped and scaled on the GPU.
+                let plain = frame.src_crop.is_none() && frame.logical_size.is_none_or(|l| l == buf);
+                let cpu_crop = geometry_crop(buf.0, buf.1, self.window_geometry)
+                    .filter(|_| plain)
+                    .map(|(x, y, _, _)| (x, y));
+                let meta = FrameMeta {
+                    buf,
+                    logical: frame.logical_size,
+                    src_crop: frame.src_crop,
+                    cpu_crop,
+                };
+                let converted = if cpu_crop.is_some() {
+                    shm_to_pixel_frame_cropped(frame, self.window_geometry)
+                } else {
+                    shm_to_pixel_frame(frame)
+                };
+                match converted {
                     Ok(pf) => {
                         self.pixels.push_frame(pf, None);
+                        self.shm_pending_meta = Some(meta);
+                        self.gpu_pending_meta = None;
+                        self.gpu_in_flight_meta = None;
                         // Release any unsampled DMA-BUFs immediately; keep `gpu_displayed` intact
                         // until the replacement SHM frame actually uploads (`mark_shm_presented`).
                         let key = self.key;
@@ -1544,21 +1742,70 @@ impl WaylandSurfaceProvider {
                 }
             }
             #[cfg(target_os = "linux")]
-            WaylandEvent::CommitDmabuf { surface, frame } => {
+            WaylandEvent::CommitDmabuf { surface, mut frame } => {
+                let input_region = frame.input_region.take();
+                let (logical, src_crop) = (frame.logical_size, frame.src_crop);
                 let (handle, token) = dmabuf_handle(frame);
                 if surface != self.key {
-                    self.child_frame(surface, ChildContent::Gpu(handle), Some(token));
+                    let view = ChildView { logical, src_crop };
+                    self.child_frame(
+                        surface,
+                        ChildContent::Gpu(handle),
+                        Some(token),
+                        view,
+                        input_region,
+                    );
                     return;
                 }
+                self.input_region = input_region;
                 let (w, h) = handle.size_px();
                 if let Some((_, old)) = self.gpu_pending.replace((handle, token)) {
                     self.buffer_done_immediate(surface, old);
                 }
+                self.gpu_pending_meta = Some(FrameMeta {
+                    buf: (w, h),
+                    logical,
+                    src_crop,
+                    cpu_crop: None,
+                });
+                self.shm_pending_meta = None;
                 // Drops any older un-uploaded wl_shm frame and arms one unified monotonic commit.
                 self.pixels.push_gpu_frame(w, h, None);
             }
             #[cfg(not(target_os = "linux"))]
             WaylandEvent::CommitDmabuf { .. } => {}
+            WaylandEvent::SurfaceState {
+                surface,
+                logical_size,
+                src_crop,
+                input_region,
+            } => {
+                // Newer than every frame received so far: it applies to all of them.
+                if surface == self.key {
+                    self.input_region = input_region;
+                    for m in [
+                        &mut self.shm_pending_meta,
+                        &mut self.shm_in_flight_meta,
+                        &mut self.gpu_pending_meta,
+                        &mut self.gpu_in_flight_meta,
+                        &mut self.shown_meta,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        m.update(logical_size, src_crop);
+                    }
+                } else if let Some(c) = self.children.get_mut(&surface) {
+                    let view = ChildView {
+                        logical: logical_size,
+                        src_crop,
+                    };
+                    c.input_region = input_region;
+                    c.pending_view = view;
+                    c.in_flight_view = view;
+                    c.view = view;
+                }
+            }
             WaylandEvent::PopupNew {
                 surface,
                 parent,
@@ -1594,7 +1841,9 @@ impl WaylandSurfaceProvider {
             WaylandEvent::ToplevelClosed { .. } | WaylandEvent::ClientDisconnected { .. } => {
                 self.mark_closed();
             }
-            WaylandEvent::SelectionChanged { .. } | WaylandEvent::CursorShape { .. } => {}
+            WaylandEvent::SelectionChanged { .. }
+            | WaylandEvent::CursorShape { .. }
+            | WaylandEvent::ToplevelRequest { .. } => {}
         }
     }
 
@@ -1611,31 +1860,155 @@ impl WaylandSurfaceProvider {
         });
     }
 
-    /// The topmost open popup under texture-space `(x, y)`, with popup-local coordinates.
-    fn popup_at(&self, x: f64, y: f64) -> Option<(SurfaceKey, f64, f64)> {
-        self.popups.iter().rev().find_map(|(k, p)| {
-            let buf = self.popup_buffer_origin(p, 0);
-            let geo = self.geometry_origin(*k, 0);
-            let inside = x >= geo.0
-                && y >= geo.1
-                && x < geo.0 + f64::from(p.rect.2)
-                && y < geo.1 + f64::from(p.rect.3);
-            inside.then_some((*k, x - buf.0, y - buf.1))
+    /// Re-emit the last compositor configure (per `xdg-shell`, client state requests such as
+    /// `set_maximized` or `set_fullscreen` always expect a configure reply even on no-op).
+    pub fn resend_last_configure(&mut self) {
+        if self.closed {
+            return;
+        }
+        if let Some(cfg) = self.last_configure {
+            self.send_configure(&cfg);
+        }
+    }
+
+    /// The topmost surface of open popup `pk`'s tree taking input at content-space `(x, y)`,
+    /// with surface-local coordinates. The popup's own surface takes it inside its window
+    /// geometry (and input region); its subsurfaces by their input regions.
+    fn popup_hit(
+        &self,
+        pk: SurfaceKey,
+        p: &PopupState,
+        x: f64,
+        y: f64,
+    ) -> Option<(SurfaceKey, f64, f64)> {
+        let mut flat = Vec::new();
+        self.flatten(pk, self.popup_buffer_origin(p, 0), 0, &mut flat);
+        flat.iter().rev().find_map(|&(k, pos, _)| {
+            let (lx, ly) = (x - pos.0, y - pos.1);
+            let hit = if k == pk {
+                let geo = self.geometry_origin(pk, 0);
+                let (gw, gh) = p
+                    .geometry
+                    .filter(|g| g.2 > 0 && g.3 > 0)
+                    .map_or((p.rect.2, p.rect.3), |g| (g.2, g.3));
+                let in_geometry = x >= geo.0
+                    && y >= geo.1
+                    && x < geo.0 + f64::from(gw)
+                    && y < geo.1 + f64::from(gh);
+                in_geometry
+                    && self
+                        .children
+                        .get(&pk)
+                        .filter(|c| c.presented)
+                        .is_none_or(|c| c.accepts(lx, ly))
+            } else {
+                self.children.get(&k).is_some_and(|c| c.accepts(lx, ly))
+            };
+            hit.then_some((k, lx, ly))
         })
     }
 
-    /// Point the pointer at whatever is under texture-space `(x, y)`: the topmost popup there,
-    /// else the toplevel. Returns the target.
-    fn ensure_pointer_at(&mut self, x: f32, y: f32, time_ms: u32) -> SurfaceKey {
-        let (x, y) = (f64::from(x), f64::from(y));
-        let (target, lx, ly) = match self.popup_at(x, y) {
-            Some(hit) => hit,
-            None => {
-                // Offset texture coords by the CSD crop so clicks align with the client's surface.
-                let o = self.content_origin();
-                (self.key, x + o.0, y + o.1)
+    /// The surface taking pointer input at content-space `(x, y)`, with surface-local
+    /// coordinates, top to bottom: open popups (topmost first, each with its subsurfaces), the
+    /// toplevel's subsurfaces above it, the toplevel, those below it, each by its input region
+    /// (a click-through surface is skipped). Nothing else under the point: the toplevel.
+    #[must_use]
+    pub fn pointer_target_at(&self, x: f64, y: f64) -> (SurfaceKey, f64, f64) {
+        if let Some(hit) = self
+            .popups
+            .iter()
+            .rev()
+            .find_map(|(pk, p)| self.popup_hit(*pk, p, x, y))
+        {
+            return hit;
+        }
+        let o = self.content_origin();
+        let mut flat = Vec::new();
+        self.flatten(self.key, (-o.0, -o.1), 0, &mut flat);
+        let toplevel_view = self.shown_view();
+        let hit = flat.iter().rev().find_map(|&(k, pos, own)| {
+            let (lx, ly) = (x - pos.0, y - pos.1);
+            let takes = if own && k == self.key {
+                toplevel_view.is_none_or(|v| {
+                    region_contains(
+                        self.input_region.as_deref(),
+                        v.logical.0,
+                        v.logical.1,
+                        lx,
+                        ly,
+                    )
+                })
+            } else {
+                self.children.get(&k).is_some_and(|c| c.accepts(lx, ly))
+            };
+            takes.then_some((k, lx, ly))
+        });
+        hit.unwrap_or((self.key, x + o.0, y + o.1))
+    }
+
+    /// Whether `k` is an open popup or a subsurface (at any depth) of one.
+    fn in_popup_tree(&self, mut k: SurfaceKey) -> bool {
+        for _ in 0..32 {
+            if self.popups.iter().any(|(pk, _)| *pk == k) {
+                return true;
             }
-        };
+            let parent = self.trees.iter().find_map(|(parent, stack)| {
+                stack
+                    .iter()
+                    .flatten()
+                    .any(|(c, _)| *c == k)
+                    .then_some(*parent)
+            });
+            match parent {
+                Some(p) => k = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Find `target`'s top-left buffer origin in content-local coordinates (for implicit pointer
+    /// grab coordinate conversion while buttons are held across subsurface boundaries).
+    fn surface_origin_in_content(&self, target: SurfaceKey) -> Option<(f64, f64)> {
+        if target == self.key {
+            let o = self.content_origin();
+            return Some((-o.0, -o.1));
+        }
+        for (pk, p) in self.popups.iter().rev() {
+            let mut flat = Vec::new();
+            self.flatten(*pk, self.popup_buffer_origin(p, 0), 0, &mut flat);
+            if let Some(&(_, pos, _)) = flat.iter().find(|&&(k, _, _)| k == target) {
+                return Some(pos);
+            }
+        }
+        let o = self.content_origin();
+        let mut flat = Vec::new();
+        self.flatten(self.key, (-o.0, -o.1), 0, &mut flat);
+        flat.iter()
+            .find(|&&(k, _, _)| k == target)
+            .map(|&(_, pos, _)| pos)
+    }
+
+    /// Point the pointer at whatever takes input under content-space `(x, y)`
+    /// ([`Self::pointer_target_at`]): motion on the same surface, else a leave of the old one
+    /// and an enter of the new. While any pointer button is depressed (`buttons_down`), holds an
+    /// implicit pointer grab on the pressed surface so drags across subsurface edges never detach.
+    fn ensure_pointer_at(&mut self, x: f32, y: f32, time_ms: u32) -> SurfaceKey {
+        if !self.buttons_down.is_empty() {
+            if let Some(grabbed) = self.pointer_target {
+                if let Some(orig) = self.surface_origin_in_content(grabbed) {
+                    self.outbox.push(WaylandCommand::PointerMotion {
+                        surface: grabbed,
+                        x: f64::from(x) - orig.0,
+                        y: f64::from(y) - orig.1,
+                        time_ms,
+                    });
+                    return grabbed;
+                }
+                self.buttons_down.clear();
+            }
+        }
+        let (target, lx, ly) = self.pointer_target_at(f64::from(x), f64::from(y));
         if self.pointer_target == Some(target) {
             self.outbox.push(WaylandCommand::PointerMotion {
                 surface: target,
@@ -1644,7 +2017,10 @@ impl WaylandSurfaceProvider {
                 time_ms,
             });
         } else {
-            self.pointer_target = Some(target);
+            if let Some(old) = self.pointer_target.replace(target) {
+                self.outbox
+                    .push(WaylandCommand::PointerLeave { surface: old });
+            }
             self.outbox.push(WaylandCommand::PointerEnter {
                 surface: target,
                 x: lx,
@@ -1714,6 +2090,7 @@ impl WaylandSurfaceProvider {
                 self.ensure_pointer_at(x, y, time_ms);
             }
             SurfaceInput::PointerLeave => {
+                self.buttons_down.clear();
                 if let Some(surface) = self.pointer_target.take() {
                     self.outbox.push(WaylandCommand::PointerLeave { surface });
                 }
@@ -1730,19 +2107,36 @@ impl WaylandSurfaceProvider {
                 if !pressed && self.swallowed_buttons.remove(&linux_button) {
                     return;
                 }
-                let on_popup = self.popup_at(f64::from(x), f64::from(y)).is_some();
-                // A press outside a grabbing popup dismisses it and goes nowhere else.
-                if pressed && !on_popup && self.dismiss_grab() {
-                    self.swallowed_buttons.insert(linux_button);
-                    return;
+                if pressed {
+                    let (hit, _, _) = self.pointer_target_at(f64::from(x), f64::from(y));
+                    let on_popup = self.in_popup_tree(hit);
+                    // A press outside a grabbing popup dismisses it and goes nowhere else.
+                    if !on_popup && self.dismiss_grab() {
+                        self.swallowed_buttons.insert(linux_button);
+                        return;
+                    }
+                    let surface = self.ensure_pointer_at(x, y, time_ms);
+                    self.buttons_down.insert(linux_button);
+                    self.outbox.push(WaylandCommand::PointerButton {
+                        surface,
+                        linux_button,
+                        pressed: true,
+                        time_ms,
+                    });
+                } else {
+                    let surface = self.ensure_pointer_at(x, y, time_ms);
+                    self.outbox.push(WaylandCommand::PointerButton {
+                        surface,
+                        linux_button,
+                        pressed: false,
+                        time_ms,
+                    });
+                    self.buttons_down.remove(&linux_button);
+                    if self.buttons_down.is_empty() {
+                        // Re-evaluate hover now that the implicit pointer grab ended.
+                        let _ = self.ensure_pointer_at(x, y, time_ms);
+                    }
                 }
-                let surface = self.ensure_pointer_at(x, y, time_ms);
-                self.outbox.push(WaylandCommand::PointerButton {
-                    surface,
-                    linux_button,
-                    pressed,
-                    time_ms,
-                });
             }
             SurfaceInput::Scroll { dx, dy, x, y } => {
                 if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
@@ -1859,16 +2253,47 @@ impl SurfaceProvider for WaylandSurfaceProvider {
         }
     }
 
+    /// With a crop or a scale (HiDPI buffer, `wp_viewport`), `expect_px` counts texels at the
+    /// texture's scale: the configured logical size times texels per logical px, or the crop's
+    /// own size before any configure.
     fn external_texture(&self) -> Option<ExternalTextureDesc> {
-        self.pixels.external_texture()
+        let mut desc = self.pixels.external_texture()?;
+        let Some(v) = self.shown_view() else {
+            return Some(desc);
+        };
+        if v.src.is_none() && v.scale == (1.0, 1.0) {
+            return Some(desc);
+        }
+        let c = self.pixels.expect_px();
+        let (cw, ch) = if c.0 > 0 && c.1 > 0 {
+            (f64::from(c.0), f64::from(c.1))
+        } else {
+            let src = v
+                .src
+                .map_or((f64::from(desc.width), f64::from(desc.height)), |r| {
+                    (f64::from(r[2]), f64::from(r[3]))
+                });
+            (src.0 / v.scale.0, src.1 / v.scale.1)
+        };
+        let px = |l: f64, k: f64| (l * k).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+        desc.expect_px = (px(cw, v.scale.0), px(ch, v.scale.1));
+        Some(desc)
+    }
+
+    fn texture_src_rect(&self) -> Option<[f32; 4]> {
+        self.pixels.external_texture()?;
+        self.shown_view()?.src
     }
 
     fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
-        self.pixels.take_frame()
+        let frame = self.pixels.take_frame()?;
+        self.shm_in_flight_meta = self.shm_pending_meta.take();
+        Some(frame)
     }
 
     fn take_gpu_surface(&mut self) -> Option<GpuSurfaceHandle> {
         let (handle, token) = self.gpu_pending.take()?;
+        self.gpu_in_flight_meta = self.gpu_pending_meta.take();
         if let Some(prev) = self.gpu_in_flight.replace(token) {
             // Taken before but never reported presented: it was never sampled on screen.
             self.buffer_done_immediate(self.key, prev);
@@ -1998,6 +2423,9 @@ mod tests {
             stride: 8,
             format: ShmFormat::Argb8888,
             data: vec![1; 16],
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
         })
         .expect("argb");
         assert_eq!(argb.format, PixelFormat::Bgra8);
@@ -2008,6 +2436,9 @@ mod tests {
             stride: 12,
             format: ShmFormat::Xrgb8888,
             data: vec![1; 24],
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
         })
         .expect("xrgb");
         assert_eq!(xrgb.format, PixelFormat::Xrgb8);
@@ -2019,6 +2450,9 @@ mod tests {
             stride: 8,
             format: ShmFormat::Argb8888,
             data: vec![0; 7],
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
         })
         .is_err());
     }
@@ -2050,6 +2484,9 @@ mod tests {
                 stride: 3200,
                 format: ShmFormat::Argb8888,
                 data: vec![0x80; 3200 * 600],
+                logical_size: None,
+                src_crop: None,
+                input_region: None,
             },
         });
         let msgs = p.poll(0.0);
@@ -2237,7 +2674,7 @@ mod tests {
     }
 
     #[test]
-    fn child_env_and_spawn_validation() {
+    fn child_env_sets_wayland_toolkit_vars() {
         let env = wayland_child_env("glyph-stage-7");
         assert_eq!(env["WAYLAND_DISPLAY"], "glyph-stage-7");
         assert_eq!(env["QT_QPA_PLATFORM"], "wayland");
@@ -2245,11 +2682,6 @@ mod tests {
         assert_eq!(env["MOZ_ENABLE_WAYLAND"], "1");
         assert_eq!(env["SDL_VIDEODRIVER"], "wayland");
         assert_eq!(env["WINIT_UNIX_BACKEND"], "wayland");
-        assert!(spawn_wayland_app(&[], "glyph-stage-7").is_err());
-        assert!(spawn_wayland_app(&["true".to_owned()], "").is_err());
-        let pid = spawn_wayland_app(&["true".to_owned()], "glyph-stage-7").expect("spawn true");
-        assert!(pid > 0);
-        reap_spawned_wayland_apps();
     }
 
     #[test]
@@ -2278,6 +2710,9 @@ mod tests {
                 stride: 16,
                 format: ShmFormat::Argb8888,
                 data,
+                logical_size: None,
+                src_crop: None,
+                input_region: None,
             },
         });
         let frame = p.take_pixel_frame().expect("cropped frame");
@@ -2375,6 +2810,9 @@ mod m3_tests {
             stride: width * 4,
             format: ShmFormat::Argb8888,
             data: vec![0x80; (width * height * 4) as usize],
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
         }
     }
 
@@ -2392,6 +2830,9 @@ mod m3_tests {
             fd: std::fs::File::open("/dev/null").expect("/dev/null").into(),
             acquire_fence: None,
             premultiplied: false,
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
         }
     }
 
@@ -3013,5 +3454,534 @@ mod m3_tests {
             mpv_launch_argv(false),
             ["mpv", "--player-operation-mode=pseudo-gui", "--vo=wlshm"]
         );
+    }
+}
+
+#[cfg(test)]
+mod m4_tests {
+    use glyph_wm::{ConfigureSerial, WindowStateFlags};
+
+    use super::*;
+
+    fn key(object_id: u32) -> SurfaceKey {
+        SurfaceKey {
+            client: ClientId(1),
+            object_id,
+        }
+    }
+
+    fn provider() -> WaylandSurfaceProvider {
+        WaylandSurfaceProvider::new(
+            SurfaceId(40),
+            key(3),
+            900,
+            "app".to_owned(),
+            "app".to_owned(),
+            Instant::now(),
+        )
+    }
+
+    fn configure(p: &mut WaylandSurfaceProvider, width: f32, height: f32) {
+        p.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(40),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(1),
+                width,
+                height,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+    }
+
+    fn shm(width: u32, height: u32) -> ShmFrame {
+        ShmFrame {
+            width,
+            height,
+            stride: width * 4,
+            format: ShmFormat::Argb8888,
+            data: vec![0x80; (width * height * 4) as usize],
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
+        }
+    }
+
+    fn op(x: i32, y: i32, width: i32, height: i32, add: bool) -> InputRegionOp {
+        InputRegionOp {
+            x,
+            y,
+            width,
+            height,
+            add,
+        }
+    }
+
+    /// Commits `frame` on the toplevel and presents it the way the app does.
+    fn present_shm(p: &mut WaylandSurfaceProvider, frame: ShmFrame) -> PixelFrame {
+        p.handle_wayland_event(WaylandEvent::CommitShm {
+            surface: key(3),
+            frame,
+        });
+        let pf = p.take_pixel_frame().expect("frame");
+        p.mark_shm_presented(&pf);
+        pf
+    }
+
+    /// Commits `frame` on child `k` and presents every pending child upload.
+    fn present_child(p: &mut WaylandSurfaceProvider, k: u32, frame: ShmFrame) {
+        p.handle_wayland_event(WaylandEvent::CommitShm {
+            surface: key(k),
+            frame,
+        });
+        let mut next = 5000;
+        for u in p.take_child_uploads(&mut || {
+            next += 1;
+            next
+        }) {
+            let ChildContent::Pixels(f) = &u.content else {
+                panic!("pixels expected");
+            };
+            p.mark_child_presented(u.surface_key, f.width, f.height, f.premultiplied);
+        }
+    }
+
+    fn input(event: SurfaceInput) -> CompositorMessage {
+        CompositorMessage::Input {
+            surface: SurfaceId(40),
+            event,
+        }
+    }
+
+    fn motion(p: &mut WaylandSurfaceProvider, x: f32, y: f32) -> Vec<WaylandCommand> {
+        p.take_commands();
+        p.handle_message(input(SurfaceInput::PointerMotion { x, y }));
+        p.take_commands()
+    }
+
+    /// `(enter or motion surface object id, x, y)` and any leave, in order, as plain tuples.
+    fn pointer(cmds: &[WaylandCommand]) -> Vec<(&'static str, u32, f64, f64)> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                WaylandCommand::PointerEnter { surface, x, y } => {
+                    Some(("enter", surface.object_id, *x, *y))
+                }
+                WaylandCommand::PointerMotion { surface, x, y, .. } => {
+                    Some(("motion", surface.object_id, *x, *y))
+                }
+                WaylandCommand::PointerLeave { surface } => {
+                    Some(("leave", surface.object_id, 0.0, 0.0))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn region_contains_applies_ops_in_order_inside_the_surface() {
+        let (w, h) = (100.0, 50.0);
+        assert!(region_contains(None, w, h, 0.0, 0.0));
+        assert!(region_contains(None, w, h, 99.5, 49.5));
+        assert!(!region_contains(None, w, h, 100.0, 10.0));
+        assert!(!region_contains(None, w, h, -0.5, 10.0));
+        assert!(!region_contains(None, w, h, f64::NAN, 10.0));
+        // Empty region: click-through.
+        assert!(!region_contains(Some(&[]), w, h, 10.0, 10.0));
+        // Add the whole surface, punch a hole, re-add a dot inside the hole.
+        let ops = [
+            op(0, 0, 100, 50, true),
+            op(10, 10, 20, 20, false),
+            op(15, 15, 2, 2, true),
+        ];
+        assert!(region_contains(Some(&ops), w, h, 5.0, 5.0));
+        assert!(!region_contains(Some(&ops), w, h, 12.0, 12.0));
+        assert!(region_contains(Some(&ops), w, h, 16.0, 16.0));
+        // A region larger than the surface is still clipped to it.
+        let big = [op(-50, -50, 500, 500, true)];
+        assert!(!region_contains(Some(&big), w, h, 120.0, 10.0));
+    }
+
+    #[test]
+    fn hidpi_shm_buffer_fills_its_logical_window() {
+        let mut p = provider();
+        configure(&mut p, 800.0, 600.0);
+        let mut f = shm(1600, 1200);
+        f.logical_size = Some((800, 600));
+        let pf = present_shm(&mut p, f);
+        // Uploaded whole (no CPU crop at scale 2), shown at 2 texels per logical px.
+        assert_eq!((pf.width, pf.height), (1600, 1200));
+        let desc = p.external_texture().unwrap();
+        assert_eq!((desc.width, desc.height), (1600, 1200));
+        assert_eq!(desc.expect_px, (1600, 1200));
+        assert_eq!(p.texture_src_rect(), None);
+        assert_eq!(p.shm_frames_presented(), 1);
+
+        // A plain scale-1 frame goes back to 1:1.
+        present_shm(&mut p, shm(800, 600));
+        assert_eq!(p.external_texture().unwrap().expect_px, (800, 600));
+        assert_eq!(p.texture_src_rect(), None);
+        assert_eq!(p.shm_frames_presented(), 2);
+    }
+
+    #[test]
+    fn viewport_crop_and_csd_geometry_compose_into_one_src_rect() {
+        let mut p = provider();
+        configure(&mut p, 800.0, 600.0);
+        // A 2x buffer with a 20 px (logical) CSD shadow on every side.
+        p.handle_wayland_event(WaylandEvent::WindowGeometry {
+            surface: key(3),
+            x: 20,
+            y: 20,
+            width: 800,
+            height: 600,
+        });
+        let mut f = shm(1680, 1280);
+        f.logical_size = Some((840, 640));
+        present_shm(&mut p, f);
+        assert_eq!(p.texture_src_rect(), Some([40.0, 40.0, 1600.0, 1200.0]));
+        assert_eq!(p.external_texture().unwrap().expect_px, (1600, 1200));
+        // The pointer maps through the geometry origin into surface-local logical px.
+        let cmds = motion(&mut p, 5.0, 6.0);
+        assert_eq!(pointer(&cmds), [("enter", 3, 25.0, 26.0)]);
+
+        // A viewport crop (buffer px) shown at a logical destination, inside the geometry.
+        let mut f = shm(1000, 1000);
+        f.logical_size = Some((840, 640));
+        f.src_crop = Some((100.0, 50.0, 420.0, 320.0));
+        present_shm(&mut p, f);
+        // 0.5 texels per logical px: the geometry (20, 20, 800x600) is (10, 10, 400x300) texels
+        // into the crop.
+        assert_eq!(p.texture_src_rect(), Some([110.0, 60.0, 400.0, 300.0]));
+        assert_eq!(p.external_texture().unwrap().expect_px, (400, 300));
+
+        // A scale-1 frame with no crop: the CPU crops the geometry, as before.
+        let pf = present_shm(&mut p, shm(840, 640));
+        assert_eq!((pf.width, pf.height), (800, 600));
+        assert_eq!(p.texture_src_rect(), None);
+        assert_eq!(p.external_texture().unwrap().expect_px, (800, 600));
+        let cmds = motion(&mut p, 5.0, 6.0);
+        assert_eq!(pointer(&cmds), [("motion", 3, 25.0, 26.0)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_toplevel_crops_csd_geometry_on_the_gpu() {
+        let mut p = provider();
+        configure(&mut p, 800.0, 600.0);
+        p.handle_wayland_event(WaylandEvent::WindowGeometry {
+            surface: key(3),
+            x: 20,
+            y: 10,
+            width: 800,
+            height: 600,
+        });
+        p.handle_wayland_event(WaylandEvent::CommitDmabuf {
+            surface: key(3),
+            frame: DmabufFrame {
+                buffer_id: 1,
+                commit_id: 1,
+                width: 840,
+                height: 620,
+                drm_format: glyph_port::DRM_FORMAT_XRGB8888,
+                modifier: 0,
+                stride: 840 * 4,
+                offset: 0,
+                fd: std::fs::File::open("/dev/null").expect("/dev/null").into(),
+                acquire_fence: None,
+                premultiplied: false,
+                logical_size: Some((840, 620)),
+                src_crop: None,
+                input_region: Some(vec![op(20, 10, 800, 600, true)]),
+            },
+        });
+        // Nothing shown yet: no crop reported for a texture the compositor does not hold.
+        assert_eq!(p.texture_src_rect(), None);
+        assert!(p.take_gpu_surface().is_some());
+        p.mark_gpu_presented(840, 620, false);
+        assert_eq!(p.texture_src_rect(), Some([20.0, 10.0, 800.0, 600.0]));
+        assert_eq!(p.external_texture().unwrap().expect_px, (800, 600));
+        assert_eq!(p.dmabuf_frames_presented(), 1);
+        let cmds = motion(&mut p, 1.0, 2.0);
+        assert_eq!(pointer(&cmds), [("enter", 3, 21.0, 12.0)]);
+    }
+
+    #[test]
+    fn overlays_carry_logical_size_and_viewport_crop() {
+        let mut p = provider();
+        present_shm(&mut p, shm(400, 300));
+        p.handle_wayland_event(WaylandEvent::SubsurfaceTree {
+            parent: key(3),
+            stack: vec![None, Some((key(6), (10, 20)))],
+        });
+        // A video subsurface: a 64x64 buffer, its bottom-left quadrant shown at 160x120.
+        let mut f = shm(64, 64);
+        f.logical_size = Some((160, 120));
+        f.src_crop = Some((0.0, 32.0, 32.0, 32.0));
+        present_child(&mut p, 6, f);
+        let ov = p.overlays();
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov[0].offset, (10.0, 20.0));
+        assert_eq!(ov[0].size, (160.0, 120.0));
+        assert_eq!(ov[0].size_px, (64, 64));
+        assert_eq!(ov[0].src_rect, Some([0.0, 32.0, 32.0, 32.0]));
+
+        // A buffer-less viewport change applies to the shown frame.
+        p.handle_wayland_event(WaylandEvent::SurfaceState {
+            surface: key(6),
+            logical_size: Some((32, 32)),
+            src_crop: None,
+            input_region: None,
+        });
+        let ov = p.overlays();
+        assert_eq!(ov[0].size, (32.0, 32.0));
+        assert_eq!(ov[0].src_rect, None);
+    }
+
+    #[test]
+    fn pointer_walks_subsurfaces_by_stacking_and_input_region() {
+        let mut p = provider();
+        present_shm(&mut p, shm(200, 200));
+        // Below the toplevel: a full-size subsurface; above it: a 40x40 one at (50, 50) and a
+        // click-through 100x100 one at (100, 100).
+        p.handle_wayland_event(WaylandEvent::SubsurfaceTree {
+            parent: key(3),
+            stack: vec![
+                Some((key(5), (0, 0))),
+                None,
+                Some((key(6), (50, 50))),
+                Some((key(7), (100, 100))),
+            ],
+        });
+        present_child(&mut p, 5, shm(200, 200));
+        present_child(&mut p, 6, shm(40, 40));
+        let mut click_through = shm(100, 100);
+        click_through.input_region = Some(vec![]);
+        present_child(&mut p, 7, click_through);
+
+        // On the toplevel, then onto the above subsurface (leave + enter at local coords).
+        assert_eq!(
+            pointer(&motion(&mut p, 10.0, 10.0)),
+            [("enter", 3, 10.0, 10.0)]
+        );
+        assert_eq!(
+            pointer(&motion(&mut p, 60.0, 70.0)),
+            [("leave", 3, 0.0, 0.0), ("enter", 6, 10.0, 20.0)]
+        );
+        assert_eq!(
+            pointer(&motion(&mut p, 61.0, 70.0)),
+            [("motion", 6, 11.0, 20.0)]
+        );
+        // The click-through subsurface is skipped: the toplevel takes the point.
+        assert_eq!(
+            pointer(&motion(&mut p, 150.0, 150.0)),
+            [("leave", 6, 0.0, 0.0), ("enter", 3, 150.0, 150.0)]
+        );
+        let (k, _, _) = p.pointer_target_at(150.0, 150.0);
+        assert_eq!(k, key(3));
+
+        // The toplevel's input region leaves its left half to the subsurface below it.
+        p.handle_wayland_event(WaylandEvent::SurfaceState {
+            surface: key(3),
+            logical_size: Some((200, 200)),
+            src_crop: None,
+            input_region: Some(vec![op(100, 0, 100, 200, true)]),
+        });
+        assert_eq!(p.pointer_target_at(20.0, 30.0), (key(5), 20.0, 30.0));
+        assert_eq!(p.pointer_target_at(150.0, 30.0), (key(3), 150.0, 30.0));
+        // A button goes to the surface under it.
+        p.take_commands();
+        p.handle_message(input(SurfaceInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+            x: 20.0,
+            y: 30.0,
+        }));
+        let cmds = p.take_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                WaylandCommand::PointerButton { surface, pressed: true, .. } if *surface == key(5)
+            )),
+            "{cmds:?}"
+        );
+        // Outside every surface: the toplevel still takes it (its window owns the slab).
+        assert_eq!(p.pointer_target_at(20.0, 300.0), (key(3), 20.0, 300.0));
+    }
+
+    #[test]
+    fn popup_subsurfaces_take_input_above_the_popup_and_count_as_the_popup() {
+        let mut p = provider();
+        present_shm(&mut p, shm(400, 300));
+        p.handle_wayland_event(WaylandEvent::PopupNew {
+            surface: key(8),
+            parent: key(3),
+            x: 50,
+            y: 40,
+            width: 100,
+            height: 80,
+            grab: true,
+        });
+        present_child(&mut p, 8, shm(100, 80));
+        p.handle_wayland_event(WaylandEvent::SubsurfaceTree {
+            parent: key(8),
+            stack: vec![None, Some((key(9), (10, 10)))],
+        });
+        present_child(&mut p, 9, shm(20, 20));
+        assert_eq!(p.pointer_target_at(65.0, 55.0), (key(9), 5.0, 5.0));
+        assert_eq!(p.pointer_target_at(100.0, 100.0), (key(8), 50.0, 60.0));
+        assert_eq!(p.pointer_target_at(300.0, 200.0), (key(3), 300.0, 200.0));
+        // A press on the popup's subsurface is a press on the popup: no dismissal.
+        p.take_commands();
+        p.handle_message(input(SurfaceInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+            x: 65.0,
+            y: 55.0,
+        }));
+        let cmds = p.take_commands();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, WaylandCommand::DismissPopup { .. })),
+            "{cmds:?}"
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            WaylandCommand::PointerButton { surface, .. } if *surface == key(9)
+        )));
+    }
+
+    #[test]
+    fn manager_routes_surface_state_to_the_owning_toplevel() {
+        let mut m = WaylandManager::disabled();
+        m.bind(key(3), SurfaceId(40));
+        let route = m.route(WaylandEvent::SurfaceState {
+            surface: key(3),
+            logical_size: None,
+            src_crop: None,
+            input_region: Some(vec![]),
+        });
+        assert!(matches!(
+            route,
+            WaylandRoute::Surface(SurfaceId(40), WaylandEvent::SurfaceState { .. })
+        ));
+        let route = m.route(WaylandEvent::SurfaceState {
+            surface: key(99),
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
+        });
+        assert!(matches!(route, WaylandRoute::Ignore));
+        // No server: the scale command is dropped without a panic.
+        m.set_output_scale(1.5);
+    }
+
+    #[test]
+    fn implicit_pointer_grab_holds_subsurface_during_drag_and_removal_sends_leave() {
+        let mut p = provider();
+        present_shm(&mut p, shm(400, 300));
+        p.handle_wayland_event(WaylandEvent::SubsurfaceTree {
+            parent: key(3),
+            stack: vec![None, Some((key(10), (50, 40)))],
+        });
+        present_child(&mut p, 10, shm(80, 60));
+        p.take_commands();
+
+        // Press inside subsurface key(10) at content (70, 60) -> local (20, 20).
+        p.handle_message(input(SurfaceInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+            x: 70.0,
+            y: 60.0,
+        }));
+        let cmds = p.take_commands();
+        assert!(cmds.iter().any(
+            |c| matches!(c, WaylandCommand::PointerEnter { surface, .. } if *surface == key(10))
+        ));
+
+        // Drag outside subsurface onto toplevel (200, 200): MUST stay grabbed on key(10) with
+        // local coords (150, 160), no PointerLeave/PointerEnter to key(3) mid-drag!
+        p.handle_message(input(SurfaceInput::PointerMotion { x: 200.0, y: 200.0 }));
+        let drag_cmds = p.take_commands();
+        assert!(
+            !drag_cmds
+                .iter()
+                .any(|c| matches!(c, WaylandCommand::PointerLeave { .. })),
+            "drag across subsurface edge must not send Leave mid-press: {drag_cmds:?}"
+        );
+        assert!(
+            drag_cmds.iter().any(|c| matches!(
+                c,
+                WaylandCommand::PointerMotion { surface, x, y, .. }
+                    if *surface == key(10) && (*x - 150.0).abs() < 1e-3 && (*y - 160.0).abs() < 1e-3
+            )),
+            "drag motion must stay on grabbed subsurface: {drag_cmds:?}"
+        );
+
+        // Release at (200, 200): button release goes to key(10), THEN hover transitions to key(3).
+        p.handle_message(input(SurfaceInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: false,
+            x: 200.0,
+            y: 200.0,
+        }));
+        let rel_cmds = p.take_commands();
+        assert!(rel_cmds.iter().any(|c| matches!(
+            c,
+            WaylandCommand::PointerButton { surface, pressed: false, .. } if *surface == key(10)
+        )));
+        assert!(rel_cmds.iter().any(|c| matches!(
+            c,
+            WaylandCommand::PointerLeave { surface } if *surface == key(10)
+        )));
+        assert!(rel_cmds.iter().any(|c| matches!(
+            c,
+            WaylandCommand::PointerEnter { surface, .. } if *surface == key(3)
+        )));
+
+        // Move back onto subsurface key(10), then remove it from the tree: must emit PointerLeave(key(10)).
+        p.handle_message(input(SurfaceInput::PointerMotion { x: 70.0, y: 60.0 }));
+        p.take_commands();
+        p.handle_wayland_event(WaylandEvent::SubsurfaceTree {
+            parent: key(3),
+            stack: vec![None],
+        });
+        let rm_cmds = p.take_commands();
+        assert!(
+            rm_cmds.iter().any(|c| matches!(
+                c,
+                WaylandCommand::PointerLeave { surface } if *surface == key(10)
+            )),
+            "removing hovered subsurface must send PointerLeave: {rm_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn popup_window_geometry_updates_popup_overlay_rects_and_hit_bounds() {
+        let mut p = provider();
+        present_shm(&mut p, shm(400, 300));
+        p.handle_wayland_event(WaylandEvent::PopupNew {
+            surface: key(11),
+            parent: key(3),
+            x: 20,
+            y: 20,
+            width: 100,
+            height: 100,
+            grab: false,
+        });
+        present_child(&mut p, 11, shm(160, 120));
+        // Resize logical geometry of popup to 150x110 (larger than initial positioner 100x100).
+        p.handle_wayland_event(WaylandEvent::WindowGeometry {
+            surface: key(11),
+            x: 0,
+            y: 0,
+            width: 150,
+            height: 110,
+        });
+        let rects = p.popup_overlay_rects();
+        assert_eq!(rects.len(), 1);
+        assert_eq!((rects[0].width, rects[0].height), (150.0, 110.0));
+        // Point at (140, 80) is outside initial 100x100 but inside updated 150x110 geometry.
+        assert_eq!(p.pointer_target_at(140.0, 80.0), (key(11), 120.0, 60.0));
     }
 }

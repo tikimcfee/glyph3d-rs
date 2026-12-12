@@ -9,6 +9,12 @@
 // `tex_px / expect_px` of the rect; a stale frame from before a resize is never stretched.
 // The uncovered margin is filled with the flat panel colour `draw.color`.
 //
+// Source crop (`FLAG_SRC_RECT`: `wp_viewport.set_source`, a CSD crop, a HiDPI buffer): `aux`
+// is instead the texel region [x, y, w, h] to show, stretched across the whole rect (the host
+// sizes the rect to the area the crop covers, so there is no margin). Sampling is clamped half a
+// texel inside the region so linear filtering never bleeds in texels from outside the crop, and
+// texel coordinates are normalized by the bound texture's own size.
+//
 // Contracts: sRGB inputs decoded with the exact EOTF on sRGB targets, premultiplied output,
 // reverse-Z depth, oriented 3D clip box (see stage_shapes.wgsl).
 
@@ -20,6 +26,8 @@ const FLAG_TEXTURE_SRGB_VALUES: u32 = 4u;
 const FLAG_PREMULTIPLIED: u32 = 8u;
 // Force sampled alpha to 1.0 (e.g. XRGB8888 surfaces whose unused alpha byte may be 0).
 const FLAG_FORCE_OPAQUE: u32 = 16u;
+// `aux` is a texel source crop stretched across the rect.
+const FLAG_SRC_RECT: u32 = 32u;
 
 struct Draw {
     view_proj: mat4x4<f32>,
@@ -27,7 +35,8 @@ struct Draw {
     clip_box: mat4x4<f32>,
     // Quad rect [x, y, w, h] in surface-local px.
     rect: vec4<f32>,
-    // xy: tex_px (backing texture size), zw: expect_px (texels the rect is meant to show).
+    // xy: tex_px (backing texture size), zw: expect_px (texels the rect is meant to show);
+    // with FLAG_SRC_RECT the source crop [x, y, w, h] in texels.
     aux: vec4<f32>,
     // Margin panel colour (sRGB) for the area the texture does not cover.
     color: vec4<f32>,
@@ -103,16 +112,25 @@ fn fs_quad(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let tex_px = max(draw.aux.xy, vec2<f32>(1.0));
+    var tex_px = max(draw.aux.xy, vec2<f32>(1.0));
     let expect_px = select(tex_px, draw.aux.zw, draw.aux.z > 0.0 && draw.aux.w > 0.0);
     // Texel this fragment shows when the slab maps 1:1 onto expect_px texels.
-    let texel = in.uv * expect_px;
+    var texel = in.uv * expect_px;
+    var covered = texel.x < tex_px.x && texel.y < tex_px.y;
+    if (flags & FLAG_SRC_RECT) != 0u {
+        let origin = draw.aux.xy;
+        let size = max(draw.aux.zw, vec2<f32>(1.0 / 256.0));
+        let inset = min(vec2<f32>(0.5), 0.5 * size);
+        texel = clamp(origin + in.uv * size, origin + inset, origin + size - inset);
+        tex_px = max(vec2<f32>(textureDimensions(slab_tex)), vec2<f32>(1.0));
+        covered = true;
+    }
 
     let opacity = clamp(draw.params.x, 0.0, 1.0);
     var lin: vec3<f32>;
     var alpha: f32;
     var is_premul = false;
-    if texel.x < tex_px.x && texel.y < tex_px.y {
+    if covered {
         let s = textureSampleLevel(slab_tex, slab_samp, texel / tex_px, 0.0);
         alpha = select(s.a, 1.0, (flags & FLAG_FORCE_OPAQUE) != 0u);
         is_premul = (flags & FLAG_PREMULTIPLIED) != 0u && (flags & FLAG_FORCE_OPAQUE) == 0u;

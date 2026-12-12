@@ -27,9 +27,9 @@ use glyph_ui::ThemeTokens;
 use glyph_wm::{CameraProjection, WindowId};
 
 use crate::batch::{
-    floor_grid, floor_model, hud_view_proj, push_ui_rects, slab_model, z, CellInstance,
-    DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE, FLAG_FORCE_OPAQUE,
-    FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
+    clamp_src_rect, floor_grid, floor_model, hud_view_proj, push_ui_rects, slab_model,
+    src_rect_coverage, z, CellInstance, DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE,
+    FLAG_FORCE_OPAQUE, FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
 };
 use crate::fonts::load_stage_font;
 use crate::frame::{ComposeFrame, SurfaceOverlay, WindowContent, WindowDraw};
@@ -477,6 +477,12 @@ impl StageCompositor {
     #[must_use]
     pub fn stats(&self) -> ComposeStats {
         self.stats
+    }
+
+    /// Number of currently registered external/offscreen GPU textures.
+    #[must_use]
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
     }
 
     /// Register or replace an external/offscreen texture view by opaque surface texture id.
@@ -1129,6 +1135,7 @@ impl StageCompositor {
                 size_px,
                 expect_px,
                 premultiplied,
+                src_rect,
             } => {
                 if let Some(tex) = self.textures.get(texture_id) {
                     let mut q = base;
@@ -1139,6 +1146,23 @@ impl StageCompositor {
                         expect_px.0 as f32,
                         expect_px.1 as f32,
                     ];
+                    // A source crop is anchored top-left and covers `src.wh / expect_px` of the
+                    // content rect (`expect_px` counts texels at the crop's scale); when a stale
+                    // pre-resize frame is larger than `expect_px`, trim the crop to `expect_px` so
+                    // it crops 1:1 from the top-left instead of squashing into the smaller rect.
+                    if let Some(src) = src_rect.and_then(|r| clamp_src_rect(r, *size_px)) {
+                        let mut clipped = src;
+                        if expect_px.0 > 0 {
+                            clipped[2] = clipped[2].min(expect_px.0 as f32);
+                        }
+                        if expect_px.1 > 0 {
+                            clipped[3] = clipped[3].min(expect_px.1 as f32);
+                        }
+                        let cover = src_rect_coverage(clipped, *expect_px);
+                        q.rect[2] *= cover[0];
+                        q.rect[3] *= cover[1];
+                        q.set_src_rect(clipped);
+                    }
                     q.color = theme.bg_panel.0;
                     q.params[1] = z::CONTENT + 0.01;
                     if tex.encoding == TextureEncoding::SrgbValues {
@@ -1677,6 +1701,10 @@ fn push_overlay_quad(
         ov.size_px.0 as f32,
         ov.size_px.1 as f32,
     ];
+    // A source crop is stretched across the overlay's logical size (`wp_viewport` destination).
+    if let Some(src) = ov.src_rect.and_then(|r| clamp_src_rect(r, ov.size_px)) {
+        q.set_src_rect(src);
+    }
     q.color = [0.0, 0.0, 0.0, 0.0];
     q.params[1] = z_layer;
     if tex.encoding == TextureEncoding::SrgbValues {

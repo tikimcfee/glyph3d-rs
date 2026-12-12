@@ -1,5 +1,6 @@
 //! Live command palette (`Mod+K` / `Mod+Space`): a native `glyph-ui` overlay that filters
-//! the host's commands as you type and runs the selected one.
+//! the host's built-in, dynamic, and cached desktop app commands as you type, and supports
+//! freeform command execution (`run <cmd>`, `> <cmd>`, or unmatched command lines).
 //!
 //! [`CommandPalette`] is pure state: the app feeds it key events and `palette:<idx>` clicks
 //! and acts on the returned [`PaletteOutcome`]; [`CommandPalette::model`] is what
@@ -10,6 +11,7 @@ use glyph_ui::PaletteModel;
 use glyph_wm::WmAction;
 
 use crate::input::HostKeyCommand;
+use crate::launcher::{parse_command_line, AppEntry, TrackedAppInfo};
 use crate::StageModKey;
 
 /// One palette entry.
@@ -18,6 +20,45 @@ pub struct PaletteCommand {
     pub label: String,
     pub shortcut: String,
     pub command: HostKeyCommand,
+}
+
+/// Convert a discovered launcher [`AppEntry`] into a [`PaletteCommand`].
+#[must_use]
+pub fn app_entry_command(entry: &AppEntry) -> PaletteCommand {
+    if entry.terminal {
+        PaletteCommand {
+            label: format!("App: {}", entry.name),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::LaunchTerminalApp {
+                title: entry.name.clone(),
+                argv: entry.exec.clone(),
+            },
+        }
+    } else {
+        PaletteCommand {
+            label: format!("App: {}", entry.name),
+            shortcut: "app".to_owned(),
+            command: HostKeyCommand::LaunchApp(entry.exec.clone()),
+        }
+    }
+}
+
+/// Convert a tracked running child process into a `"Kill: <name> (pid <pid>)"` palette entry.
+#[must_use]
+pub fn running_app_command(info: &TrackedAppInfo) -> PaletteCommand {
+    if info.terminating {
+        PaletteCommand {
+            label: format!("Force Kill: {} (pid {})", info.name, info.pid),
+            shortcut: "sigkill".to_owned(),
+            command: HostKeyCommand::KillApp(info.pid),
+        }
+    } else {
+        PaletteCommand {
+            label: format!("Kill: {} (pid {})", info.name, info.pid),
+            shortcut: "kill".to_owned(),
+            command: HostKeyCommand::KillApp(info.pid),
+        }
+    }
 }
 
 /// What the app should do after feeding the palette an event.
@@ -123,6 +164,7 @@ pub fn builtin_commands_with_dmabuf(
         },
         cmd("Reset Camera", "0", HostKeyCommand::ResetCamera),
         cmd("Save Layout State", "", HostKeyCommand::SaveState),
+        cmd("Refresh App Cache", "", HostKeyCommand::RefreshAppCache),
     ]
 }
 
@@ -141,13 +183,31 @@ pub fn parse_palette_hit(hit_id: &str) -> Option<usize> {
     idx.parse().ok()
 }
 
-/// Palette state: open flag, query, selection over the filtered commands.
+#[derive(Clone, Debug)]
+enum ResolvedAction {
+    Execute(HostKeyCommand),
+    HintOnly,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedRow {
+    label: String,
+    shortcut: String,
+    action: ResolvedAction,
+}
+
+/// Palette state: open flag, query, selection over built-in, dynamic, launcher app, and
+/// synthesized freeform `Run:` commands.
 #[derive(Clone, Debug)]
 pub struct CommandPalette {
     open: bool,
     query: String,
     selected: usize,
     commands: Vec<PaletteCommand>,
+    app_commands: Vec<PaletteCommand>,
+    /// Lowercased search index parallel to `app_commands` (includes keywords/generic_name/id).
+    app_search_blobs: Vec<String>,
+    dynamic_commands: Vec<PaletteCommand>,
 }
 
 impl CommandPalette {
@@ -168,6 +228,9 @@ impl CommandPalette {
             query: String::new(),
             selected: 0,
             commands,
+            app_commands: Vec::new(),
+            app_search_blobs: Vec::new(),
+            dynamic_commands: Vec::new(),
         }
     }
 
@@ -189,6 +252,59 @@ impl CommandPalette {
     #[must_use]
     pub fn commands(&self) -> &[PaletteCommand] {
         &self.commands
+    }
+
+    #[must_use]
+    pub fn app_commands(&self) -> &[PaletteCommand] {
+        &self.app_commands
+    }
+
+    #[must_use]
+    pub fn dynamic_commands(&self) -> &[PaletteCommand] {
+        &self.dynamic_commands
+    }
+
+    /// Replace the cached launcher application entries (e.g. `"App: Firefox"`).
+    pub fn set_app_commands(&mut self, apps: Vec<PaletteCommand>) {
+        self.app_search_blobs = apps.iter().map(|c| c.label.to_lowercase()).collect();
+        self.app_commands = apps;
+        self.clamp_selected();
+    }
+
+    /// Populate launcher application entries directly from [`AppEntry`] records, indexing
+    /// display name, generic name, keywords, desktop id, and executable name for search.
+    pub fn set_launcher_apps(&mut self, apps: &[AppEntry]) {
+        self.app_commands.clear();
+        self.app_search_blobs.clear();
+        self.app_commands.reserve(apps.len());
+        self.app_search_blobs.reserve(apps.len());
+        for entry in apps {
+            let cmd = app_entry_command(entry);
+            let mut blob = cmd.label.to_lowercase();
+            blob.push(' ');
+            blob.push_str(&entry.id.to_lowercase());
+            if let Some(generic) = &entry.generic_name {
+                blob.push(' ');
+                blob.push_str(&generic.to_lowercase());
+            }
+            for kw in &entry.keywords {
+                blob.push(' ');
+                blob.push_str(&kw.to_lowercase());
+            }
+            if let Some(exe) = entry.exec.first() {
+                blob.push(' ');
+                blob.push_str(&exe.to_lowercase());
+            }
+            self.app_commands.push(cmd);
+            self.app_search_blobs.push(blob);
+        }
+        self.clamp_selected();
+    }
+
+    /// Replace live dynamic commands (e.g. `"Kill: firefox (pid 1234)"`, fleet agent jumps).
+    pub fn set_dynamic_commands(&mut self, dynamic: Vec<PaletteCommand>) {
+        self.dynamic_commands = dynamic;
+        self.clamp_selected();
     }
 
     /// Open with an empty query.
@@ -232,39 +348,165 @@ impl CommandPalette {
             .collect()
     }
 
-    /// What `glyph_ui::build_palette` draws.
-    #[must_use]
-    pub fn model(&self) -> PaletteModel {
-        let filtered = self.filtered();
-        PaletteModel {
-            query: self.query.clone(),
-            items: filtered
-                .iter()
-                .map(|&i| {
-                    let c = &self.commands[i];
-                    (c.label.clone(), c.shortcut.clone())
-                })
-                .collect(),
-            selected: self.selected.min(filtered.len().saturating_sub(1)),
+    fn clamp_selected(&mut self) {
+        let count = self.resolved_rows().len();
+        self.selected = self.selected.min(count.saturating_sub(1));
+    }
+
+    fn append_catalog_matches(&self, words: &[String], out: &mut Vec<ResolvedRow>) {
+        for c in &self.commands {
+            let label = c.label.to_lowercase();
+            if words.iter().all(|w| label.contains(w.as_str())) {
+                out.push(ResolvedRow {
+                    label: c.label.clone(),
+                    shortcut: c.shortcut.clone(),
+                    action: ResolvedAction::Execute(c.command.clone()),
+                });
+            }
+        }
+        for c in &self.dynamic_commands {
+            let label = c.label.to_lowercase();
+            if words.iter().all(|w| label.contains(w.as_str())) {
+                out.push(ResolvedRow {
+                    label: c.label.clone(),
+                    shortcut: c.shortcut.clone(),
+                    action: ResolvedAction::Execute(c.command.clone()),
+                });
+            }
+        }
+        for (i, c) in self.app_commands.iter().enumerate() {
+            let haystack = self
+                .app_search_blobs
+                .get(i)
+                .map_or_else(|| c.label.to_lowercase(), Clone::clone);
+            if words.iter().all(|w| haystack.contains(w.as_str())) {
+                out.push(ResolvedRow {
+                    label: c.label.clone(),
+                    shortcut: c.shortcut.clone(),
+                    action: ResolvedAction::Execute(c.command.clone()),
+                });
+            }
         }
     }
 
-    /// Run the filtered row `row` and close.
+    fn synthesize_run_row(cmd_str: &str) -> ResolvedRow {
+        match parse_command_line(cmd_str) {
+            Ok(argv) if !argv.is_empty() => ResolvedRow {
+                label: format!("Run: {cmd_str}"),
+                shortcut: "exec".to_owned(),
+                action: ResolvedAction::Execute(HostKeyCommand::LaunchApp(argv)),
+            },
+            Ok(_) => ResolvedRow {
+                label: "Run: <command>".to_owned(),
+                shortcut: "hint".to_owned(),
+                action: ResolvedAction::HintOnly,
+            },
+            Err(err) => ResolvedRow {
+                label: format!("Run: {cmd_str} ({err})"),
+                shortcut: "hint".to_owned(),
+                action: ResolvedAction::HintOnly,
+            },
+        }
+    }
+
+    fn resolved_rows(&self) -> Vec<ResolvedRow> {
+        let trimmed_start = self.query.trim_start();
+        let trimmed = trimmed_start.trim();
+
+        // Explicit `> <cmd>` prefix.
+        if let Some(after_gt) = trimmed_start.strip_prefix('>') {
+            let rest = after_gt.trim();
+            if rest.is_empty() {
+                return vec![ResolvedRow {
+                    label: "Run: <command>".to_owned(),
+                    shortcut: "hint".to_owned(),
+                    action: ResolvedAction::HintOnly,
+                }];
+            }
+            let mut rows = vec![Self::synthesize_run_row(rest)];
+            let words: Vec<String> = rest.split_whitespace().map(str::to_lowercase).collect();
+            self.append_catalog_matches(&words, &mut rows);
+            return rows;
+        }
+
+        // Explicit `run <cmd>` prefix (case-insensitive `run `, UTF-8 boundary safe).
+        if trimmed_start
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("run "))
+        {
+            let rest = trimmed_start[4..].trim();
+            if !rest.is_empty() {
+                let mut rows = vec![Self::synthesize_run_row(rest)];
+                let words: Vec<String> = rest.split_whitespace().map(str::to_lowercase).collect();
+                self.append_catalog_matches(&words, &mut rows);
+                return rows;
+            }
+            // `"run "` with nothing typed after it yet: match catalog items containing "run"
+            // without synthesizing a bogus `Run: run` command.
+            let mut rows = Vec::new();
+            self.append_catalog_matches(&["run".to_owned()], &mut rows);
+            return rows;
+        }
+
+        let words: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
+        let mut rows = Vec::new();
+        self.append_catalog_matches(&words, &mut rows);
+
+        // Never execute arbitrary unmatched queries on accidental Enter (e.g. typos or
+        // "shutdown"): require an explicit `>` or `run ` prefix and show a safe hint instead.
+        if rows.is_empty() && !trimmed.is_empty() {
+            rows.push(ResolvedRow {
+                label: format!("No match — type '> {trimmed}' to run"),
+                shortcut: "hint".to_owned(),
+                action: ResolvedAction::HintOnly,
+            });
+        }
+
+        rows
+    }
+
+    /// What `glyph_ui::build_palette` draws.
+    #[must_use]
+    pub fn model(&self) -> PaletteModel {
+        let rows = self.resolved_rows();
+        let len = rows.len();
+        PaletteModel {
+            query: self.query.clone(),
+            items: rows.into_iter().map(|r| (r.label, r.shortcut)).collect(),
+            selected: self.selected.min(len.saturating_sub(1)),
+        }
+    }
+
+    /// Run the visible row `row` and close (or ignore if out-of-range / non-executable hint).
     pub fn execute_row(&mut self, row: usize) -> PaletteOutcome {
-        let filtered = self.filtered();
-        match filtered.get(row) {
-            Some(&i) => {
-                let command = self.commands[i].command.clone();
+        let rows = self.resolved_rows();
+        match rows.get(row) {
+            Some(ResolvedRow {
+                action: ResolvedAction::Execute(command),
+                ..
+            }) => {
+                let command = command.clone();
                 self.close();
                 PaletteOutcome::Execute(command)
             }
-            None => PaletteOutcome::Ignored,
+            Some(ResolvedRow {
+                action: ResolvedAction::HintOnly,
+                ..
+            })
+            | None => PaletteOutcome::Ignored,
         }
     }
 
     /// Run the selected row and close.
     pub fn execute_selected(&mut self) -> PaletteOutcome {
-        self.execute_row(self.selected)
+        let count = self.resolved_rows().len();
+        let row = self.selected.min(count.saturating_sub(1));
+        self.execute_row(row)
+    }
+
+    /// Run visible row `row` directly (alias for [`Self::execute_row`]).
+    pub fn click_item(&mut self, row: usize) -> PaletteOutcome {
+        self.execute_row(row)
     }
 
     /// Handle a click on a `build_palette` hit box.
@@ -322,7 +564,7 @@ impl CommandPalette {
         if named("Enter") || named("NumpadEnter") {
             return self.execute_selected();
         }
-        let count = self.filtered().len();
+        let count = self.resolved_rows().len();
         if named("ArrowDown") {
             if count > 0 {
                 self.selected = (self.selected.min(count - 1) + 1) % count;
@@ -402,6 +644,7 @@ mod tests {
             "Launch mpv (Wayland)",
             "Reset Camera",
             "Save Layout State",
+            "Refresh App Cache",
         ] {
             assert!(labels.contains(&want), "missing {want}");
         }
@@ -417,6 +660,11 @@ mod tests {
             .find(|c| c.label == "Save Layout State")
             .expect("Save Layout State");
         assert_eq!(save_cmd.command, HostKeyCommand::SaveState);
+        let refresh_cmd = cmds
+            .iter()
+            .find(|c| c.label == "Refresh App Cache")
+            .expect("Refresh App Cache");
+        assert_eq!(refresh_cmd.command, HostKeyCommand::RefreshAppCache);
     }
 
     #[test]
@@ -436,9 +684,19 @@ mod tests {
             p.handle_key(&press("Backspace", None));
         }
         assert_eq!(p.query(), "TOGGLE");
+        // An unmatched query without `>` / `run ` prefix yields a non-executing hint row
+        // so accidental Enter on typos or system command names never spawns a binary.
         type_str(&mut p, "zzz");
-        assert!(p.model().items.is_empty());
+        assert!(p.filtered().is_empty());
+        assert_eq!(
+            p.model().items,
+            vec![(
+                "No match — type '> TOGGLEzzz' to run".to_owned(),
+                "hint".to_owned()
+            )]
+        );
         assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+        assert!(p.is_open());
     }
 
     #[test]
@@ -536,5 +794,206 @@ mod tests {
         assert_eq!(parse_palette_hit("palette:3:hint"), Some(3));
         assert_eq!(parse_palette_hit("palette:query"), None);
         assert_eq!(parse_palette_hit("ws:1"), None);
+    }
+
+    #[test]
+    fn app_and_dynamic_commands_filter_navigate_clamp_and_execute() {
+        let mut p = CommandPalette::new(StageModKey::Super);
+        p.set_launcher_apps(&[
+            AppEntry {
+                id: "firefox.desktop".to_owned(),
+                name: "Firefox".to_owned(),
+                generic_name: Some("Web Browser".to_owned()),
+                exec: vec!["firefox".to_owned()],
+                keywords: vec!["internet".to_owned(), "mozilla".to_owned()],
+                terminal: false,
+                source_path: None,
+            },
+            AppEntry {
+                id: "gimp.desktop".to_owned(),
+                name: "GIMP".to_owned(),
+                generic_name: Some("Image Editor".to_owned()),
+                exec: vec!["gimp".to_owned()],
+                keywords: vec!["graphics".to_owned()],
+                terminal: false,
+                source_path: None,
+            },
+        ]);
+        p.set_dynamic_commands(vec![
+            running_app_command(&TrackedAppInfo {
+                pid: 1234,
+                name: "firefox".to_owned(),
+                argv: vec!["firefox".to_owned()],
+                launched_at_unix_ms: 1,
+                isolated_profile: None,
+                terminating: false,
+            }),
+            PaletteCommand {
+                label: "Jump: agent-lead".to_owned(),
+                shortcut: "fleet".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(42))),
+            },
+        ]);
+
+        // Keyword search finds Firefox via its indexed `generic_name`/`keywords`.
+        p.open();
+        type_str(&mut p, "browser");
+        assert_eq!(
+            p.model().items,
+            vec![("App: Firefox".to_owned(), "app".to_owned())]
+        );
+        assert_eq!(
+            p.click_item(0),
+            PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec!["firefox".to_owned()]))
+        );
+
+        // Dynamic running app command matches and executes KillApp(1234).
+        p.open();
+        type_str(&mut p, "kill 1234");
+        assert_eq!(
+            p.model().items,
+            vec![("Kill: firefox (pid 1234)".to_owned(), "kill".to_owned())]
+        );
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Execute(HostKeyCommand::KillApp(1234))
+        );
+
+        // Dynamic fleet command matches and selection clamps safely when dynamic list shrinks.
+        p.open();
+        p.handle_key(&press("ArrowUp", None));
+        assert!(p.selected() > 0);
+        p.set_app_commands(Vec::new());
+        p.set_dynamic_commands(Vec::new());
+        assert!(p.selected() < p.model().items.len());
+    }
+
+    #[test]
+    fn explicit_run_prefixes_and_unmatched_freeform_queries_execute_or_hint() {
+        let mut p = CommandPalette::new(StageModKey::Super);
+        p.set_app_commands(vec![PaletteCommand {
+            label: "App: Firefox".to_owned(),
+            shortcut: "app".to_owned(),
+            command: HostKeyCommand::LaunchApp(vec!["firefox".to_owned()]),
+        }]);
+
+        // `run <cmd>` prepends top-priority Run entry even when apps match.
+        p.open();
+        type_str(&mut p, "run firefox --private-window");
+        let items = p.model().items;
+        assert_eq!(
+            items[0],
+            (
+                "Run: firefox --private-window".to_owned(),
+                "exec".to_owned()
+            )
+        );
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec![
+                "firefox".to_owned(),
+                "--private-window".to_owned(),
+            ]))
+        );
+
+        // `> <cmd>` parses quoted arguments and works with click_hit too.
+        p.open();
+        type_str(&mut p, "> kate \"my notes.txt\"");
+        assert_eq!(
+            p.model().items[0],
+            ("Run: kate \"my notes.txt\"".to_owned(), "exec".to_owned())
+        );
+        assert_eq!(
+            p.click_hit("palette:0"),
+            PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec![
+                "kate".to_owned(),
+                "my notes.txt".to_owned(),
+            ]))
+        );
+
+        // Unclosed quote shows parse hint and ignores Enter without closing palette.
+        p.open();
+        type_str(&mut p, "run echo \"unclosed");
+        assert_eq!(p.model().items[0].1, "hint");
+        assert!(p.model().items[0].0.contains("unclosed double quote"));
+        assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+        assert!(p.is_open(), "palette stays open on parse hint");
+
+        // Bare `>` does not execute a bogus `>` binary.
+        p.close();
+        p.open();
+        type_str(&mut p, ">");
+        assert_eq!(p.model().items[0].1, "hint");
+        assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+        assert!(p.is_open());
+
+        // `> firefox` prepends `Run: firefox` at row 0 and keeps matching `App: Firefox` at row 1.
+        p.open();
+        type_str(&mut p, "> firefox");
+        assert_eq!(
+            p.model().items[0],
+            ("Run: firefox".to_owned(), "exec".to_owned())
+        );
+        assert_eq!(
+            p.model().items[1],
+            ("App: Firefox".to_owned(), "app".to_owned())
+        );
+        assert_eq!(
+            p.handle_key(&press("ArrowDown", None)),
+            PaletteOutcome::Updated
+        );
+        assert_eq!(p.selected(), 1);
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec!["firefox".to_owned()]))
+        );
+
+        // Unmatched bare command `shutdown` NEVER executes without explicit `>` / `run ` prefix.
+        p.close();
+        p.open();
+        type_str(&mut p, "shutdown");
+        assert_eq!(
+            p.model().items,
+            vec![(
+                "No match — type '> shutdown' to run".to_owned(),
+                "hint".to_owned()
+            )]
+        );
+        assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+        assert!(p.is_open());
+
+        // `Terminal=true` launcher entries emit LaunchTerminalApp instead of LaunchApp.
+        let term_app = AppEntry {
+            id: "htop.desktop".to_owned(),
+            name: "htop".to_owned(),
+            generic_name: Some("Process Viewer".to_owned()),
+            exec: vec!["htop".to_owned()],
+            keywords: vec![],
+            terminal: true,
+            source_path: None,
+        };
+        assert_eq!(
+            app_entry_command(&term_app),
+            PaletteCommand {
+                label: "App: htop".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::LaunchTerminalApp {
+                    title: "htop".to_owned(),
+                    argv: vec!["htop".to_owned()],
+                },
+            }
+        );
+
+        // Multi-byte UTF-8 where byte index 4 lies inside a char never panics.
+        p.close();
+        p.open();
+        assert_eq!(p.handle_text("a😀b"), PaletteOutcome::Updated);
+        assert_eq!(
+            p.model().items,
+            vec![(
+                "No match — type '> a😀b' to run".to_owned(),
+                "hint".to_owned()
+            )]
+        );
     }
 }

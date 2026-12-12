@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,17 +37,20 @@ use crate::anim::WindowAnimator;
 use crate::clipboard::HostClipboard;
 use crate::control_server::{handle_wm_control, ControlServer};
 use crate::drag::{DragController, DragCursorHint};
+use crate::fleet_bridge::{match_terminal_to_agent, status_pill, FleetBridge};
 use crate::input::{
     apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, match_wm_keybind,
     modifiers_from_winit, mouse_button_from_winit, HostKeyCommand, HoverOwner, HudHitRegion,
     PointerRouter, PopupHitRegion,
 };
-use crate::palette::{parse_palette_hit, CommandPalette, PaletteOutcome};
-use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
-use crate::providers::wayland::{
-    reap_spawned_wayland_apps, spawn_wayland_app_with_runtime, wayland_child_env_with_runtime,
-    wayland_cursor_shape_to_winit, WaylandRoute,
+use crate::launcher::{parse_command_line, AppLauncher};
+use crate::metrics::{InspectInputs, StageMetrics};
+use crate::palette::{
+    parse_palette_hit, running_app_command, CommandPalette, PaletteCommand, PaletteOutcome,
 };
+use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
+use crate::providers::terminal::nested_wayland_terminal_env;
+use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
 use crate::providers::{
     spawn_remote_tty, ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts,
     RemoteStreamProvider, Scene3DProvider, TerminalHub, WaylandManager, WaylandSurfaceProvider,
@@ -75,10 +78,17 @@ pub fn palette_rect(viewport: (f32, f32)) -> Rect2D {
     Rect2D::new(x, y, w, h)
 }
 
-/// Split a `--stage-app` entry into argv (whitespace-separated; no shell quoting).
+/// Split a `--stage-app` entry into argv (supports shell-style quotes and escapes).
+/// Returns an empty `Vec` and logs a warning on syntax error (never launches mangled args).
 #[must_use]
 pub fn launch_argv(spec: &str) -> Vec<String> {
-    spec.split_whitespace().map(str::to_owned).collect()
+    match parse_command_line(spec) {
+        Ok(argv) => argv,
+        Err(err) => {
+            log::warn!("glyph-host: invalid --stage-app command line {spec:?}: {err}");
+            Vec::new()
+        }
+    }
 }
 
 /// User events waking the `winit` event loop from background threads (zero polling).
@@ -127,10 +137,16 @@ pub struct StageApp {
     frame_ring: Option<FrameRingManager>,
     palette: CommandPalette,
     palette_layer: LayerSurfaceId,
+    launcher: AppLauncher,
+    metrics: StageMetrics,
+    fleet: FleetBridge,
+    fleet_dirty: Arc<AtomicBool>,
     /// Keys whose press the host consumed (WM binding or palette): their release is consumed too.
     swallowed_keys: HashSet<KeyCode>,
     modifiers: ModifiersState,
     cursor_pos: HashMap<WinitWindowId, Vec2>,
+    pointer_output: Option<OutputId>,
+    left_mouse_down: bool,
     alt_orbit_drag: Option<(OutputId, Vec2)>,
     next_surface_id: u64,
     next_texture_id: u64,
@@ -180,9 +196,15 @@ impl StageApp {
             frame_ring: None,
             palette,
             palette_layer: LayerSurfaceId(u64::MAX),
+            launcher: AppLauncher::with_default_path(),
+            metrics: StageMetrics::with_start(now),
+            fleet: FleetBridge::disabled(),
+            fleet_dirty: Arc::new(AtomicBool::new(false)),
             swallowed_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
             cursor_pos: HashMap::new(),
+            pointer_output: None,
+            left_mouse_down: false,
             alt_orbit_drag: None,
             next_surface_id: 1,
             next_texture_id: 1,
@@ -284,6 +306,16 @@ impl StageApp {
             dmabuf_cfg,
             self.make_wake_fn(),
         );
+        if let Some(screen) = self.screens.get(primary_out) {
+            self.wayland
+                .set_output_scale(f64::from(screen.scale_factor));
+        }
+        let fleet_dirty = Arc::clone(&self.fleet_dirty);
+        let fleet_wake = self.make_wake_fn();
+        self.fleet = FleetBridge::start(Arc::new(move || {
+            fleet_dirty.store(true, Ordering::Release);
+            fleet_wake();
+        }));
         self.palette =
             CommandPalette::new_with_dmabuf(self.opts.wm_mod, self.wayland.dmabuf_enabled());
         let cb = HostClipboard::new(event_loop.owned_display_handle(), self.make_wake_fn());
@@ -296,7 +328,7 @@ impl StageApp {
         let mut hub = TerminalHub::connect(self.opts.termd_ns.clone(), wake);
         if let Some(display) = self.wayland.display() {
             let runtime_dir = self.wayland.runtime_dir();
-            hub.set_spawn_env(wayland_child_env_with_runtime(
+            hub.set_spawn_env_overrides(nested_wayland_terminal_env(
                 display,
                 runtime_dir.as_deref(),
             ));
@@ -338,15 +370,189 @@ impl StageApp {
         Ok(())
     }
 
-    fn launch_wayland_app(&self, argv: &[String]) -> Result<u32, String> {
-        let display = self
-            .wayland
-            .display()
-            .ok_or_else(|| "nested Wayland compositor is not running".to_owned())?;
-        let runtime_dir = self.wayland.runtime_dir();
-        let pid = spawn_wayland_app_with_runtime(argv, display, runtime_dir.as_deref())?;
-        log::info!("glyph-host: launched {argv:?} (pid {pid}) on WAYLAND_DISPLAY={display}");
-        Ok(pid)
+    fn launch_wayland_app(&mut self, argv: &[String]) -> Result<u32, String> {
+        if let Some(display) = self.wayland.display().map(str::to_owned) {
+            let runtime_dir = self.wayland.runtime_dir();
+            let info =
+                self.launcher
+                    .spawn_isolated_wayland_app(argv, &display, runtime_dir.as_deref())?;
+            log::info!(
+                "glyph-host: launched {:?} (pid {}, profile={:?}) on WAYLAND_DISPLAY={display}",
+                info.argv,
+                info.pid,
+                info.isolated_profile
+            );
+            return Ok(info.pid);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Note: on macOS, `spawn_native_app` falls back to `open -n -a`, which hands the
+            // bundle off to LaunchServices and exits immediately, so the launched GUI app is
+            // not tracked or killable through `AppLauncher`'s process registry.
+            let info = self.launcher.spawn_native_app(argv)?;
+            log::info!(
+                "glyph-host: launched native macOS app {:?} (pid {})",
+                info.argv,
+                info.pid
+            );
+            Ok(info.pid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err("nested Wayland compositor is not running".to_owned())
+    }
+
+    fn hydrate_palette_dynamic(&mut self) {
+        let mut dynamic: Vec<PaletteCommand> = Vec::new();
+        let agents = self.fleet.agents();
+        if !agents.is_empty() {
+            let mut agent_jumps: Vec<(String, PaletteCommand)> = Vec::new();
+            let mut seen_agents: HashSet<String> = HashSet::new();
+            for win in self.wm.windows.values() {
+                let Some(HostProvider::Terminal(term)) = self.providers.get(&win.surface) else {
+                    continue;
+                };
+                if let Some(agent) = match_terminal_to_agent(&agents, term.termd_id(), &win.title) {
+                    if !seen_agents.insert(agent.name.clone()) {
+                        continue;
+                    }
+                    let (pill, _) = status_pill(&agent.status);
+                    agent_jumps.push((
+                        agent.name.clone(),
+                        PaletteCommand {
+                            label: format!("Agent: {} [{pill}]", agent.name),
+                            shortcut: "jump".to_owned(),
+                            command: HostKeyCommand::Wm(WmAction::FocusWindow(win.id)),
+                        },
+                    ));
+                }
+            }
+            agent_jumps.sort_by(|a, b| a.0.cmp(&b.0));
+            dynamic.extend(agent_jumps.into_iter().map(|(_, c)| c));
+        }
+        for info in self.launcher.list_running() {
+            dynamic.push(running_app_command(&info));
+        }
+        self.palette.set_dynamic_commands(dynamic);
+    }
+
+    fn hydrate_palette(&mut self) {
+        let apps = self.launcher.ensure_loaded().to_vec();
+        self.palette.set_launcher_apps(&apps);
+        self.hydrate_palette_dynamic();
+        self.fleet.request_refresh();
+    }
+
+    fn handle_wayland_toplevel_request(
+        &mut self,
+        sid: SurfaceId,
+        action: glyph_wayland::ToplevelAction,
+    ) {
+        let Some(&win_id) = self.wm.surface_window.get(&sid) else {
+            return;
+        };
+        match action {
+            glyph_wayland::ToplevelAction::Fullscreen(want) => {
+                let prev_cfg = self.wm.windows.get(&win_id).and_then(|w| w.configured);
+                self.wm.set_window_fullscreen(win_id, want);
+                self.mark_state_dirty();
+                let new_cfg = self.wm.windows.get(&win_id).and_then(|w| w.configured);
+                if new_cfg == prev_cfg {
+                    if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
+                        w.resend_last_configure();
+                    }
+                }
+            }
+            glyph_wayland::ToplevelAction::Maximize(want) => {
+                let prev_cfg = self.wm.windows.get(&win_id).and_then(|w| w.configured);
+                self.wm.set_window_maximized(win_id, want);
+                self.mark_state_dirty();
+                let new_cfg = self.wm.windows.get(&win_id).and_then(|w| w.configured);
+                if new_cfg == prev_cfg {
+                    if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
+                        w.resend_last_configure();
+                    }
+                }
+            }
+            glyph_wayland::ToplevelAction::Move => {
+                if !self.left_mouse_down || self.drag.is_active() {
+                    return;
+                }
+                if !matches!(
+                    self.pointer_router.hovered(),
+                    Some(HoverOwner::WindowSurface(hover_win, hover_sid))
+                        if hover_win == win_id && hover_sid == sid
+                ) {
+                    return;
+                }
+                let Some(output_id) = self.pointer_output else {
+                    return;
+                };
+                let Some(screen) = self.screens.get(output_id) else {
+                    return;
+                };
+                let winit_id = screen.window.id();
+                let Some(screen_px) = self.cursor_pos.get(&winit_id).copied() else {
+                    return;
+                };
+                let viewport = screen.logical_size;
+                let camera = screen.camera;
+                let ev = self
+                    .drag
+                    .begin_client_move(output_id, win_id, screen_px, viewport, &camera, &self.wm);
+                if ev.consumed {
+                    self.dismiss_grabbing_popups_except(None);
+                    if let Some(leave) = self.pointer_router.clear_hover() {
+                        self.route_surface_events(vec![leave]);
+                    }
+                    for wm_action in ev.actions {
+                        self.dispatch_wm_action(wm_action);
+                    }
+                    self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
+                }
+            }
+            glyph_wayland::ToplevelAction::Resize { edges } => {
+                if !self.left_mouse_down || self.drag.is_active() {
+                    return;
+                }
+                if !matches!(
+                    self.pointer_router.hovered(),
+                    Some(HoverOwner::WindowSurface(hover_win, hover_sid))
+                        if hover_win == win_id && hover_sid == sid
+                ) {
+                    return;
+                }
+                let Some(output_id) = self.pointer_output else {
+                    return;
+                };
+                let Some(screen) = self.screens.get(output_id) else {
+                    return;
+                };
+                let winit_id = screen.window.id();
+                let Some(screen_px) = self.cursor_pos.get(&winit_id).copied() else {
+                    return;
+                };
+                let ev = self
+                    .drag
+                    .begin_client_resize(output_id, win_id, edges, screen_px, &self.wm);
+                if ev.consumed {
+                    self.dismiss_grabbing_popups_except(None);
+                    if let Some(leave) = self.pointer_router.clear_hover() {
+                        self.route_surface_events(vec![leave]);
+                    }
+                    for wm_action in ev.actions {
+                        self.dispatch_wm_action(wm_action);
+                    }
+                    self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
+                }
+            }
+            glyph_wayland::ToplevelAction::Minimize => {
+                log::debug!(
+                    "glyph-host: ignoring minimize request for window {:?} in spatial strip WM",
+                    win_id
+                );
+            }
+            glyph_wayland::ToplevelAction::WindowMenu { .. } => {}
+        }
     }
 
     fn spawn_remote_tty_window(
@@ -667,6 +873,9 @@ impl StageApp {
                             }
                         }
                     }
+                }
+                WaylandRoute::ToplevelRequest(sid, action) => {
+                    self.handle_wayland_toplevel_request(sid, action);
                 }
                 WaylandRoute::Ignore => {}
             }
@@ -1194,9 +1403,12 @@ impl StageApp {
                 }
             }
             HostKeyCommand::TogglePalette => {
-                if !self.palette.is_open() && self.drag.is_active() {
-                    self.drag.cancel();
-                    self.set_output_cursor(output_id, CursorIcon::Default);
+                if !self.palette.is_open() {
+                    if self.drag.is_active() {
+                        self.drag.cancel();
+                        self.set_output_cursor(output_id, CursorIcon::Default);
+                    }
+                    self.hydrate_palette();
                 }
                 self.palette.toggle();
             }
@@ -1206,6 +1418,21 @@ impl StageApp {
             HostKeyCommand::LaunchApp(argv) => {
                 if let Err(err) = self.launch_wayland_app(&argv) {
                     log::warn!("glyph-host: launching {argv:?} failed: {err}");
+                }
+            }
+            HostKeyCommand::LaunchTerminalApp { title, argv } => {
+                if let Err(err) = self.spawn_terminal(Some(title), Some(argv)) {
+                    log::warn!("glyph-host: LaunchTerminalApp failed: {err}");
+                }
+            }
+            HostKeyCommand::RefreshAppCache => {
+                let apps = self.launcher.refresh(true).to_vec();
+                self.palette.set_launcher_apps(&apps);
+                log::info!("glyph-host: refreshed launcher cache ({} apps)", apps.len());
+            }
+            HostKeyCommand::KillApp(pid) => {
+                if let Err(err) = self.launcher.kill_pid(pid) {
+                    log::warn!("glyph-host: KillApp({pid}) failed: {err}");
                 }
             }
         }
@@ -1221,6 +1448,7 @@ impl StageApp {
         if pending.is_empty() {
             return;
         }
+        let mut mutated = false;
         for item in pending {
             if let ControlCommand::Dispatch { action } = &item.request.command {
                 let close_target = match action {
@@ -1234,6 +1462,7 @@ impl StageApp {
                             if !w.is_closed() {
                                 w.request_graceful_close();
                                 self.flush_provider_outboxes();
+                                mutated = true;
                                 let req_id = item.request.id;
                                 item.respond(ControlResponse::ok(
                                     req_id,
@@ -1248,11 +1477,19 @@ impl StageApp {
             if let Some(resp) = handle_wm_control(&mut self.wm, &item.request) {
                 if matches!(item.request.command, ControlCommand::Dispatch { .. }) {
                     self.mark_state_dirty();
+                    mutated = true;
                 }
                 item.respond(resp);
                 continue;
             }
             let req_id = item.request.id;
+            let is_mutating = !matches!(
+                item.request.command,
+                ControlCommand::ListPorts
+                    | ControlCommand::Inspect
+                    | ControlCommand::ListApps
+                    | ControlCommand::QueryAdapter { .. }
+            );
             let resp = match item.request.command.clone() {
                 ControlCommand::SpawnTerminal { title, command } => {
                     match self.spawn_terminal(title, command) {
@@ -1330,12 +1567,89 @@ impl StageApp {
                         Err(e) => ControlResponse::err(req_id, e),
                     }
                 }
+                ControlCommand::Inspect => {
+                    self.launcher.reap();
+                    let dmabuf_frames: u64 = self
+                        .providers
+                        .values()
+                        .map(HostProvider::dmabuf_frames_presented)
+                        .sum();
+                    let shm_frames: u64 = self
+                        .providers
+                        .values()
+                        .map(HostProvider::shm_frames_presented)
+                        .sum();
+                    let adapters = if self.fleet.is_enabled() {
+                        vec!["fleet".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                    let inputs = InspectInputs {
+                        window_count: self.wm.windows.len(),
+                        output_count: self.wm.outputs.len(),
+                        workspace_count: self.wm.workspaces.len(),
+                        providers: ProviderCounts::count(self.providers.values()),
+                        gpu_textures: self
+                            .compositor
+                            .as_ref()
+                            .map_or(0, StageCompositor::texture_count),
+                        dmabuf_enabled: self.wayland.dmabuf_enabled(),
+                        dmabuf_frames,
+                        shm_frames,
+                        tracked_apps: self.launcher.registry().active_count(),
+                        cached_apps: self.launcher.cached_entries().len(),
+                        adapters,
+                    };
+                    match serde_json::to_value(self.metrics.snapshot(inputs)) {
+                        Ok(val) => ControlResponse::ok(req_id, val),
+                        Err(e) => {
+                            ControlResponse::err(req_id, format!("inspect serialize failed: {e}"))
+                        }
+                    }
+                }
+                ControlCommand::ListApps => {
+                    let payload = self.launcher.list_apps_payload();
+                    match serde_json::to_value(payload) {
+                        Ok(val) => ControlResponse::ok(req_id, val),
+                        Err(e) => {
+                            ControlResponse::err(req_id, format!("list_apps serialize failed: {e}"))
+                        }
+                    }
+                }
+                ControlCommand::KillApp { pid } => match self.launcher.kill_pid(pid) {
+                    Ok(()) => ControlResponse::ok(req_id, serde_json::json!({ "killed": pid })),
+                    Err(e) => ControlResponse::err(req_id, e),
+                },
+                ControlCommand::RefreshAppCache => {
+                    let apps = self.launcher.refresh(true).to_vec();
+                    let count = apps.len();
+                    self.palette.set_launcher_apps(&apps);
+                    ControlResponse::ok(
+                        req_id,
+                        serde_json::json!({
+                            "refreshed": true,
+                            "app_count": count,
+                            "cache_path": self.launcher.cache_path(),
+                        }),
+                    )
+                }
+                ControlCommand::QueryAdapter { name } => {
+                    match name.trim().to_ascii_lowercase().as_str() {
+                        "fleet" => ControlResponse::ok(req_id, self.fleet.query_json()),
+                        other => ControlResponse::err(req_id, format!("unknown adapter '{other}'")),
+                    }
+                }
                 _ => ControlResponse::err(req_id, "unsupported control command"),
             };
+            if is_mutating && resp.ok {
+                mutated = true;
+            }
             item.respond(resp);
         }
-        self.drain_wm_effects();
-        self.screens.mark_redraw_all();
+        if mutated {
+            self.drain_wm_effects();
+            self.screens.mark_redraw_all();
+        }
     }
 
     fn poll_providers(&mut self, dt_secs: f32) -> bool {
@@ -1737,6 +2051,7 @@ impl StageApp {
             title_bar: UiDrawList,
             screen: Option<(Arc<Screen>, (f32, f32))>,
             texture: Option<glyph_port::ExternalTextureDesc>,
+            src_rect: Option<[f32; 4]>,
             overlays: Vec<SurfaceOverlay>,
             label: String,
         }
@@ -1767,6 +2082,12 @@ impl StageApp {
                         Some((tid.0, tw.title.clone(), tid == win.id))
                     })
                     .collect();
+                let status_badge = match self.providers.get(&win.surface) {
+                    Some(HostProvider::Terminal(t)) => {
+                        self.fleet.badge_for_terminal(t.termd_id(), &win.title)
+                    }
+                    _ => None,
+                };
                 let title_model = TitleBarModel {
                     window_id: win.id.0,
                     title: win.title.clone(),
@@ -1774,18 +2095,20 @@ impl StageApp {
                     focused: win.flags.focused,
                     urgent: win.flags.urgent,
                     tabs,
+                    status_badge,
                 };
                 let anim = self.animator.visual_window(win);
                 let title_bar = build_title_bar(&title_model, anim.bounds.width, &self.theme);
                 self.window_titlebars.insert(win.id, title_bar.clone());
-                let (screen, texture, overlays) = match self.providers.get(&win.surface) {
+                let (screen, texture, src_rect, overlays) = match self.providers.get(&win.surface) {
                     Some(slot) => {
                         let s = slot.as_provider().cell_screen().zip(slot.cell_size());
                         let t = slot.as_provider().external_texture();
+                        let sr = slot.as_provider().texture_src_rect();
                         let o = slot.overlays();
-                        (s, t, o)
+                        (s, t, sr, o)
                     }
-                    None => (None, None, Vec::new()),
+                    None => (None, None, None, Vec::new()),
                 };
                 prepared.push(PreparedWindow {
                     id: win.id,
@@ -1799,6 +2122,7 @@ impl StageApp {
                     title_bar,
                     screen,
                     texture,
+                    src_rect,
                     overlays,
                     label: win.title.clone(),
                 });
@@ -1820,6 +2144,7 @@ impl StageApp {
                         size_px: (tex.width, tex.height),
                         expect_px: tex.expect_px,
                         premultiplied: tex.premultiplied,
+                        src_rect: pw.src_rect,
                     }
                 } else {
                     WindowContent::Placeholder {
@@ -1873,6 +2198,9 @@ impl StageApp {
             }
         };
 
+        // Start CPU render timing AFTER swapchain acquire so Fifo vsync wait does not inflate
+        // render_ms percentiles.
+        let frame_start = Instant::now();
         let color_view = frame_tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1898,6 +2226,8 @@ impl StageApp {
         compositor.render(gpu, target, &compose_frame);
         gpu.queue.present(frame_tex);
         screen.needs_redraw = false;
+        self.metrics
+            .record_output_frame(output_id, Instant::now(), frame_start.elapsed());
         self.flush_completed_gpu_releases();
 
         // Pace nested Wayland clients at display refresh: complete their frame callbacks
@@ -1945,7 +2275,11 @@ impl StageApp {
             .clamp(0.0, 0.1);
         self.last_tick = now;
 
-        reap_spawned_wayland_apps();
+        self.launcher.reap();
+        let fleet_dirty = self.fleet_dirty.swap(false, Ordering::AcqRel);
+        if fleet_dirty && self.palette.is_open() {
+            self.hydrate_palette_dynamic();
+        }
         self.flush_completed_gpu_releases();
         if let Some(text) = self
             .clipboard
@@ -1986,6 +2320,7 @@ impl StageApp {
             || offscreen_rendered
             || pixels_uploaded
             || any_provider_animating
+            || fleet_dirty
         {
             self.screens.mark_redraw_all();
         }
@@ -2032,8 +2367,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
         }
         self.flush_completed_gpu_releases();
-        // Drop `HostClipboard` (joining its worker thread & dropping `smithay-clipboard`) and
-        // every OS window BEFORE winit disconnects `wl_display`.
+        // Drop `FleetBridge` and `HostClipboard` (joining worker threads) and every OS window
+        // BEFORE winit disconnects `wl_display`.
+        self.fleet = FleetBridge::disabled();
         self.clipboard = None;
         self.screens.clear();
     }
@@ -2083,6 +2419,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.hud_hit_regions.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
                     self.last_cursor.remove(&closed_out);
+                    self.metrics.remove_output(closed_out);
+                    if self.pointer_output == Some(closed_out) {
+                        self.pointer_output = None;
+                    }
                     self.drag.cancel();
                     if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed_out) {
                         self.alt_orbit_drag = None;
@@ -2119,6 +2459,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
                 self.swallowed_keys.clear();
+                self.left_mouse_down = false;
+                if self.pointer_output == Some(output_id) {
+                    self.pointer_output = None;
+                }
                 self.alt_orbit_drag = None;
                 self.drag.cancel();
                 self.set_output_cursor(output_id, CursorIcon::Default);
@@ -2163,7 +2507,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             .send(glyph_wayland::WaylandCommand::SetOutputSize {
                                 width: logical_size.0.round().max(1.0) as u32,
                                 height: logical_size.1.round().max(1.0) as u32,
-                                scale: 1,
+                                // `scale: 0` leaves scale untouched here so `set_output_scale`
+                                // below does not flip scale `1 -> s` on every resize.
+                                scale: 0,
                             });
                         self.wm.dispatch(WmAction::ResizeOutput {
                             output: out_id,
@@ -2173,6 +2519,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                         for provider in self.providers.values_mut() {
                             provider.set_scale_factor(scale);
                         }
+                        self.wayland.set_output_scale(f64::from(scale));
                         self.drain_wm_effects();
                     }
                 }
@@ -2198,6 +2545,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                         for provider in self.providers.values_mut() {
                             provider.set_scale_factor(scale);
                         }
+                        self.wayland.set_output_scale(f64::from(scale));
                         self.drain_wm_effects();
                     }
                 }
@@ -2266,6 +2614,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 let viewport = screen.logical_size;
                 let camera = screen.camera;
                 self.cursor_pos.insert(window_id, logical_pt);
+                self.pointer_output = Some(output_id);
 
                 if self.palette.is_open() {
                     return;
@@ -2370,6 +2719,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 let btn = mouse_button_from_winit(button);
+                self.pointer_output = Some(output_id);
+                if btn == glyph_port::MouseButton::Left {
+                    self.left_mouse_down = pressed;
+                }
                 let logical_pt = self
                     .cursor_pos
                     .get(&window_id)

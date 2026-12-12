@@ -18,10 +18,10 @@ use std::sync::Arc;
 const XR24: u32 = u32::from_le_bytes(*b"XR24");
 const AR24: u32 = u32::from_le_bytes(*b"AR24");
 const AB24: u32 = u32::from_le_bytes(*b"AB24");
-const W: i32 = 16;
-const H: i32 = 16;
+pub(super) const W: i32 = 16;
+pub(super) const H: i32 = 16;
 
-fn memfd(len: usize, fill: u8) -> OwnedFd {
+pub(super) fn memfd(len: usize, fill: u8) -> OwnedFd {
     // SAFETY: a NUL-terminated name literal and valid flags; the result is checked below.
     let fd = unsafe { sys::memfd_create(c"glyph-wl-m3".as_ptr(), sys::MFD_CLOEXEC) };
     assert!(fd >= 0);
@@ -31,7 +31,7 @@ fn memfd(len: usize, fill: u8) -> OwnedFd {
     f.into()
 }
 
-fn start_dmabuf(dir: &Dir, name: &str) -> (WaylandHost, Receiver<()>) {
+pub(super) fn start_dmabuf(dir: &Dir, name: &str) -> (WaylandHost, Receiver<()>) {
     let (tx, rx) = channel();
     let config = WaylandConfig {
         socket_name: Some(name.into()),
@@ -57,19 +57,19 @@ fn start_dmabuf(dir: &Dir, name: &str) -> (WaylandHost, Receiver<()>) {
 }
 
 /// A connected client with the globals the tests use bound.
-struct Session {
-    c: Client,
-    comp: u32,
-    shm: u32,
-    wm: u32,
-    sub: u32,
-    seat: u32,
-    shape: u32,
-    dmabuf: Option<u32>,
+pub(super) struct Session {
+    pub(super) c: Client,
+    pub(super) comp: u32,
+    pub(super) shm: u32,
+    pub(super) wm: u32,
+    pub(super) sub: u32,
+    pub(super) seat: u32,
+    pub(super) shape: u32,
+    pub(super) dmabuf: Option<u32>,
 }
 
 impl Session {
-    fn new(host: &WaylandHost) -> Self {
+    pub(super) fn new(host: &WaylandHost) -> Self {
         let mut c = Client::new(UnixStream::connect(host.socket_path()).unwrap());
         let reg = c.create(
             1,
@@ -122,7 +122,7 @@ impl Session {
         }
     }
 
-    fn surface(&mut self) -> u32 {
+    pub(super) fn surface(&mut self) -> u32 {
         self.c.create(
             self.comp,
             wl_compositor::REQ_CREATE_SURFACE,
@@ -132,7 +132,7 @@ impl Session {
     }
 
     /// A configured (acked, not yet mapped) toplevel: `(wl_surface, xdg_surface)`.
-    fn toplevel(&mut self) -> (u32, u32) {
+    pub(super) fn toplevel(&mut self) -> (u32, u32) {
         let s = self.surface();
         let x = self.c.create(
             self.wm,
@@ -152,7 +152,7 @@ impl Session {
     }
 
     /// Waits for `xdg`'s configure and acks it.
-    fn ack(&mut self, xdg: u32) {
+    pub(super) fn ack(&mut self, xdg: u32) {
         let serial = loop {
             if let Some(e) = self
                 .c
@@ -170,7 +170,7 @@ impl Session {
         );
     }
 
-    fn shm_buffer(&mut self, w: i32, h: i32) -> u32 {
+    pub(super) fn shm_buffer(&mut self, w: i32, h: i32) -> u32 {
         let pool = self.c.create(
             self.shm,
             wl_shm::REQ_CREATE_POOL,
@@ -195,7 +195,7 @@ impl Session {
     }
 
     /// A `zwp_linux_buffer_params_v1` with `planes` planes of one `W`x`H` memfd each.
-    fn params(&mut self, planes: u32, stride: u32, fill: u8) -> u32 {
+    pub(super) fn params(&mut self, planes: u32, stride: u32, fill: u8) -> u32 {
         let params = self.c.create(
             self.dmabuf.unwrap(),
             zwp_linux_dmabuf_v1::REQ_CREATE_PARAMS,
@@ -220,7 +220,7 @@ impl Session {
     }
 
     /// A `W`x`H` XRGB8888 DMA-BUF `wl_buffer` made with `create_immed`.
-    fn dmabuf_buffer(&mut self, fill: u8) -> u32 {
+    pub(super) fn dmabuf_buffer(&mut self, fill: u8) -> u32 {
         let params = self.params(1, (W * 4) as u32, fill);
         self.c.create(
             params,
@@ -235,7 +235,7 @@ impl Session {
         )
     }
 
-    fn attach_commit(&mut self, surface: u32, buffer: u32) {
+    pub(super) fn attach_commit(&mut self, surface: u32, buffer: u32) {
         self.c.req(
             surface,
             wl_surface::REQ_ATTACH,
@@ -245,12 +245,12 @@ impl Session {
     }
 
     /// Blocks until the server answered a `wl_display.sync`; returns everything read meanwhile.
-    fn sync(&mut self) -> Vec<Ev> {
+    pub(super) fn sync(&mut self) -> Vec<Ev> {
         sync(&mut self.c)
     }
 
     /// Reads until an event matching `f` arrives (bounded by the client's read timeout).
-    fn until(&mut self, f: impl Fn(&Ev) -> bool) -> Vec<Ev> {
+    pub(super) fn until(&mut self, f: impl Fn(&Ev) -> bool) -> Vec<Ev> {
         let mut all = Vec::new();
         while !all.iter().any(&f) {
             all.extend(self.c.wait());
@@ -259,7 +259,7 @@ impl Session {
     }
 }
 
-fn sync(c: &mut Client) -> Vec<Ev> {
+pub(super) fn sync(c: &mut Client) -> Vec<Ev> {
     let cb = c.create(1, wl_display::REQ_SYNC, &wl_callback::INTERFACE, vec![]);
     let mut evs = Vec::new();
     while !evs.iter().any(|e: &Ev| e.id == cb && e.name == "done") {
@@ -268,11 +268,14 @@ fn sync(c: &mut Client) -> Vec<Ev> {
     evs
 }
 
-fn keyed(evs: &[WaylandEvent], f: impl Fn(&WaylandEvent) -> Option<SurfaceKey>) -> SurfaceKey {
+pub(super) fn keyed(
+    evs: &[WaylandEvent],
+    f: impl Fn(&WaylandEvent) -> Option<SurfaceKey>,
+) -> SurfaceKey {
     evs.iter().find_map(f).expect("event present")
 }
 
-fn released(evs: &[Ev], buffer: u32) -> bool {
+pub(super) fn released(evs: &[Ev], buffer: u32) -> bool {
     evs.iter().any(|e| e.id == buffer && e.name == "release")
 }
 

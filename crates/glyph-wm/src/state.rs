@@ -784,13 +784,27 @@ impl WmState {
         let Some(id) = self.seat.keyboard_focus else {
             return;
         };
+        let is_fs = self
+            .window_workspace
+            .get(&id)
+            .and_then(|ws_id| self.workspaces.get(ws_id))
+            .is_some_and(|ws| ws.fullscreen_window == Some(id));
+        self.set_window_fullscreen(id, !is_fs);
+    }
+
+    /// Enter or exit fullscreen for `id` idempotently (e.g. from Wayland `xdg_toplevel` requests).
+    pub fn set_window_fullscreen(&mut self, id: WindowId, fullscreen: bool) {
         let Some(ws_id) = self.window_workspace.get(&id).copied() else {
             return;
         };
         let Some(ws) = self.workspaces.get(&ws_id) else {
             return;
         };
-        if ws.fullscreen_window == Some(id) {
+        let already = ws.fullscreen_window == Some(id);
+        if already == fullscreen {
+            return;
+        }
+        if !fullscreen {
             self.exit_fullscreen(ws_id);
             self.after_change(ws_id, false);
             return;
@@ -808,7 +822,38 @@ impl WmState {
         ws.layout.focus_window(id);
         ws.saved_view_offset = Some(ws.target_view_offset);
         ws.fullscreen_window = Some(id);
+        if self.is_active_workspace(ws_id) {
+            self.set_focus(Some(id));
+        }
         self.after_change(ws_id, true);
+    }
+
+    /// Maximize (full column width) or un-maximize `id` idempotently.
+    pub fn set_window_maximized(&mut self, id: WindowId, maximized: bool) {
+        let Some(ws_id) = self.window_workspace.get(&id).copied() else {
+            return;
+        };
+        let exited_fs = if maximized
+            && self
+                .workspaces
+                .get(&ws_id)
+                .is_some_and(|ws| ws.fullscreen_window == Some(id))
+        {
+            self.exit_fullscreen(ws_id);
+            true
+        } else {
+            false
+        };
+        if maximized && self.is_floating(id) {
+            self.set_floating(id, false);
+        }
+        let changed = self
+            .workspaces
+            .get_mut(&ws_id)
+            .is_some_and(|ws| ws.layout.set_window_full_width(id, maximized));
+        if changed || exited_fs || maximized {
+            self.after_change(ws_id, true);
+        }
     }
 
     // --- floating ---
@@ -1537,6 +1582,15 @@ impl WmState {
             });
         }
         let focus = self.seat.keyboard_focus;
+        let maximized_set: BTreeSet<WindowId> = placed
+            .iter()
+            .filter(|p| {
+                presented != Some(p.id)
+                    && !ws.floating.contains(&p.id)
+                    && ws.layout.is_window_full_width(p.id)
+            })
+            .map(|p| p.id)
+            .collect();
         for p in placed {
             let serial_needed = {
                 let Some(win) = self.windows.get_mut(&p.id) else {
@@ -1556,6 +1610,7 @@ impl WmState {
                 win.local_rect = p.local_rect;
                 win.flags.focused = focus == Some(p.id);
                 win.flags.fullscreen = presented == Some(p.id);
+                win.flags.maximized = maximized_set.contains(&p.id);
                 configure
                     && win.configured.is_none_or(|c| {
                         c.width != cw

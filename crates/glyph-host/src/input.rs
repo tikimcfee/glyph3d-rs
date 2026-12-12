@@ -32,8 +32,17 @@ pub enum HostKeyCommand {
     TogglePalette,
     /// Save the current WM layout and session bindings to disk.
     SaveState,
-    /// Launch an app into the nested Wayland compositor.
+    /// Launch an app into the nested Wayland compositor (or natively on macOS).
     LaunchApp(Vec<String>),
+    /// Launch a `Terminal=true` application inside a live Stage terminal window.
+    LaunchTerminalApp {
+        title: String,
+        argv: Vec<String>,
+    },
+    /// Force-refresh the write-through application launcher cache.
+    RefreshAppCache,
+    /// Terminate a tracked child process launched by this host (by exact PID).
+    KillApp(u32),
 }
 
 /// Convert `winit::keyboard::ModifiersState` into `glyph_port::Modifiers`.

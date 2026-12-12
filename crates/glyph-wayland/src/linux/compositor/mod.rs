@@ -394,7 +394,16 @@ impl Handler for Compositor {
             }
             "wl_output" => {
                 self.outputs.push((c, id));
-                self.send_output(core, c, id, version)
+                self.send_output(core, c, id, version);
+                let client_surfs: Vec<u32> = self
+                    .objs
+                    .iter()
+                    .filter(|((sc, _), o)| *sc == c && matches!(o, Obj::Surface(_)))
+                    .map(|((_, sid), _)| *sid)
+                    .collect();
+                for sid in client_surfs {
+                    let _ = core.send(c, sid, wl_surface::EVT_ENTER, vec![Value::Object(id)]);
+                }
             }
             "zwp_linux_dmabuf_v1" => self.dmabuf_bind(core, c, id, version),
             _ => {}
@@ -428,10 +437,23 @@ impl Handler for Compositor {
             | "zwp_primary_selection_offer_v1" => self.data_request(core, c, o, op, &mut args)?,
             "wl_compositor" => match op {
                 wl_compositor::REQ_CREATE_SURFACE => {
-                    self.objs.insert(
-                        (c, uint(&args[0])),
-                        Obj::Surface(Box::new(surface::Surface::new())),
-                    );
+                    let sid = uint(&args[0]);
+                    self.objs
+                        .insert((c, sid), Obj::Surface(Box::new(surface::Surface::new())));
+                    if o.version >= 6 {
+                        let _ = core.send(
+                            c,
+                            sid,
+                            wl_surface::EVT_PREFERRED_BUFFER_SCALE,
+                            vec![Value::Int(self.output.scale)],
+                        );
+                    }
+                    for &(oc, oid) in &self.outputs {
+                        if oc == c {
+                            let _ =
+                                core.send(c, sid, wl_surface::EVT_ENTER, vec![Value::Object(oid)]);
+                        }
+                    }
                 }
                 wl_compositor::REQ_CREATE_REGION => {
                     self.objs

@@ -260,10 +260,23 @@ impl Compositor {
                         }
                         x.pending_limits = Some(lim);
                     }
-                    xdg_toplevel::REQ_MOVE => self.events.push(ev(ToplevelRequest::Move)),
-                    xdg_toplevel::REQ_RESIZE => self
-                        .events
-                        .push(ev(ToplevelRequest::Resize(a[2].as_uint()))),
+                    xdg_toplevel::REQ_MOVE => {
+                        let serial = a[1].as_uint();
+                        if self.input.last_button_press == Some((c, serial))
+                            && self.input.pointer_focus.is_some_and(|k| k.0 == c)
+                        {
+                            self.events.push(ev(ToplevelRequest::Move));
+                        }
+                    }
+                    xdg_toplevel::REQ_RESIZE => {
+                        let serial = a[1].as_uint();
+                        if self.input.last_button_press == Some((c, serial))
+                            && self.input.pointer_focus.is_some_and(|k| k.0 == c)
+                        {
+                            self.events
+                                .push(ev(ToplevelRequest::Resize(a[2].as_uint())));
+                        }
+                    }
                     xdg_toplevel::REQ_SHOW_WINDOW_MENU => self.events.push(ev(
                         ToplevelRequest::WindowMenu(a[2].as_int(), a[3].as_int()),
                     )),

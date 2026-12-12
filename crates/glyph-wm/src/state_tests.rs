@@ -1275,3 +1275,50 @@ fn restore_snapshot_refits_offscreen_view_offset_clamps_floating_and_isolates_fu
     assert!(rect.height >= FLOAT_MIN_HEIGHT);
     assert!(rect.y >= 0.0);
 }
+
+#[test]
+fn set_window_fullscreen_and_maximized_are_idempotent_and_update_configure_flags() {
+    let (mut s, _, _) = wm();
+    let a = open(&mut s, 1);
+    let b = open(&mut s, 2);
+    s.drain_effects();
+
+    // Maximize `a` (even while `b` has focus) -> full-width + flags.maximized = true.
+    s.set_window_maximized(a, true);
+    assert!(s.windows[&a].flags.maximized);
+    assert!(!s.windows[&b].flags.maximized);
+    let fx = s.drain_effects();
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        WmEffect::ConfigureWindow { window, configure, .. }
+            if *window == a && configure.flags.maximized
+    )));
+
+    // Calling set_window_maximized(a, true) again is idempotent (stays maximized).
+    s.set_window_maximized(a, true);
+    assert!(s.windows[&a].flags.maximized);
+
+    // Fullscreen `a` (even while `b` had focus) -> fullscreen = true, keyboard focus follows `a`,
+    // maximized = false; idempotent on repeat.
+    s.set_window_fullscreen(a, true);
+    assert!(s.windows[&a].flags.fullscreen);
+    assert_eq!(s.focused_window(), Some(a));
+    assert!(s.windows[&a].flags.focused);
+    assert!(!s.windows[&a].flags.maximized);
+    s.set_window_fullscreen(a, true);
+    assert!(s.windows[&a].flags.fullscreen);
+
+    // Calling set_window_maximized(a, true) while fullscreen exits fullscreen and enters maximized.
+    s.set_window_maximized(a, true);
+    assert!(!s.windows[&a].flags.fullscreen);
+    assert!(s.windows[&a].flags.maximized);
+
+    // Re-enter fullscreen then exit -> returns to maximized; unmaximize clears it.
+    s.set_window_fullscreen(a, true);
+    assert!(s.windows[&a].flags.fullscreen);
+    s.set_window_fullscreen(a, false);
+    assert!(!s.windows[&a].flags.fullscreen);
+    assert!(s.windows[&a].flags.maximized);
+    s.set_window_maximized(a, false);
+    assert!(!s.windows[&a].flags.maximized);
+}

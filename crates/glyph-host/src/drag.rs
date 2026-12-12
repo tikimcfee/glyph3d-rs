@@ -70,6 +70,29 @@ impl ResizeEdge {
             Self::NW | Self::SE => DragCursorHint::ResizeNWSE,
         }
     }
+
+    /// Decode an `xdg_toplevel.resize` edge bitmask (`1=top, 2=bottom, 4=left, 8=right`).
+    #[must_use]
+    pub const fn from_xdg_edges(edges: u32) -> Option<Self> {
+        let n = (edges & 1) != 0;
+        let s = (edges & 2) != 0;
+        let w = (edges & 4) != 0;
+        let e = (edges & 8) != 0;
+        if (n && s) || (w && e) {
+            return None;
+        }
+        match (n, s, w, e) {
+            (true, false, false, false) => Some(Self::N),
+            (false, true, false, false) => Some(Self::S),
+            (false, false, true, false) => Some(Self::W),
+            (false, false, false, true) => Some(Self::E),
+            (true, false, true, false) => Some(Self::NW),
+            (true, false, false, true) => Some(Self::NE),
+            (false, true, true, false) => Some(Self::SW),
+            (false, true, false, true) => Some(Self::SE),
+            _ => None,
+        }
+    }
 }
 
 /// Logical cursor icon hint returned by [`DragController`].
@@ -779,6 +802,98 @@ impl DragController {
         }
     }
 
+    /// Initiate an interactive move from a client-side decoration request (`xdg_toplevel.move`).
+    pub fn begin_client_move(
+        &mut self,
+        output_id: OutputId,
+        win_id: WindowId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+    ) -> DragEvent {
+        let Some(win) = wm.windows.get(&win_id) else {
+            return DragEvent::default();
+        };
+        if win.flags.fullscreen {
+            return DragEvent::default();
+        }
+        if win.flags.floating {
+            let Some(start_rect) = win.floating_rect else {
+                return DragEvent::default();
+            };
+            self.state = DragState::MoveFloating {
+                window: win_id,
+                output: output_id,
+                button: MouseButton::Left,
+                plane_z: win.pose.translation.z,
+                start_screen_px: screen_px,
+                start_rect,
+            };
+            DragEvent {
+                actions: vec![WmAction::RaiseFloating(win_id)],
+                consumed: true,
+                cursor: DragCursorHint::Grabbing,
+            }
+        } else {
+            let Some(&workspace) = wm.window_workspace.get(&win_id) else {
+                return DragEvent::default();
+            };
+            let (target_ws, strip_pt) =
+                screen_to_workspace_strip(wm, output_id, screen_px, viewport, camera)
+                    .unwrap_or((workspace, Vec2::ZERO));
+            self.state = DragState::TileReorder {
+                window: win_id,
+                workspace: target_ws,
+                output: output_id,
+                button: MouseButton::Left,
+                strip_pt,
+            };
+            DragEvent {
+                actions: vec![WmAction::FocusWindow(win_id)],
+                consumed: true,
+                cursor: DragCursorHint::Grabbing,
+            }
+        }
+    }
+
+    /// Initiate an interactive resize from a client-side decoration request (`xdg_toplevel.resize`).
+    pub fn begin_client_resize(
+        &mut self,
+        output_id: OutputId,
+        win_id: WindowId,
+        xdg_edges: u32,
+        screen_px: Vec2,
+        wm: &WmState,
+    ) -> DragEvent {
+        let Some(edge) = ResizeEdge::from_xdg_edges(xdg_edges) else {
+            return DragEvent::default();
+        };
+        let Some(win) = wm.windows.get(&win_id) else {
+            return DragEvent::default();
+        };
+        if !win.flags.floating || win.flags.fullscreen {
+            return DragEvent::default();
+        }
+        let Some(start_rect) = win.floating_rect else {
+            return DragEvent::default();
+        };
+        self.state = DragState::ResizeFloating {
+            window: win_id,
+            output: output_id,
+            button: MouseButton::Left,
+            edge,
+            plane_z: win.pose.translation.z,
+            start_screen_px: screen_px,
+            start_rect,
+        };
+        DragEvent {
+            actions: vec![WmAction::RaiseFloating(win_id)],
+            consumed: true,
+            cursor: edge.cursor_hint(),
+        }
+    }
+
     /// Handle pointer motion at `screen_px`.
     pub fn on_mouse_move(
         &mut self,
@@ -1154,6 +1269,7 @@ mod tests {
                 focused: true,
                 urgent: false,
                 tabs: vec![],
+                status_badge: None,
             },
             w1_bounds.width,
             &theme,
@@ -1530,5 +1646,48 @@ mod tests {
         );
         assert!(ev_rel.consumed);
         assert!(!drag.is_active());
+    }
+
+    #[test]
+    fn xdg_edges_decode_and_client_move_resize_requests_drive_drag() {
+        assert_eq!(ResizeEdge::from_xdg_edges(0), None);
+        assert_eq!(ResizeEdge::from_xdg_edges(1), Some(ResizeEdge::N));
+        assert_eq!(ResizeEdge::from_xdg_edges(2), Some(ResizeEdge::S));
+        assert_eq!(ResizeEdge::from_xdg_edges(4), Some(ResizeEdge::W));
+        assert_eq!(ResizeEdge::from_xdg_edges(8), Some(ResizeEdge::E));
+        assert_eq!(ResizeEdge::from_xdg_edges(5), Some(ResizeEdge::NW));
+        assert_eq!(ResizeEdge::from_xdg_edges(9), Some(ResizeEdge::NE));
+        assert_eq!(ResizeEdge::from_xdg_edges(6), Some(ResizeEdge::SW));
+        assert_eq!(ResizeEdge::from_xdg_edges(10), Some(ResizeEdge::SE));
+        assert_eq!(ResizeEdge::from_xdg_edges(3), None); // N+S invalid
+        assert_eq!(ResizeEdge::from_xdg_edges(12), None); // W+E invalid
+
+        let (mut wm, out_id, _, cam, w1, w2) = setup_wm();
+        let mut drag = DragController::new();
+
+        // Client move on tiled window starts TileReorder immediately.
+        let ev_tile = drag.begin_client_move(out_id, w1, Vec2::new(120.0, 80.0), VP, &cam, &wm);
+        assert!(ev_tile.consumed);
+        assert_eq!(ev_tile.cursor, DragCursorHint::Grabbing);
+        assert_eq!(drag.active_window(), Some(w1));
+        drag.cancel();
+
+        // Client resize on tiled window is ignored (tiled uses strip width presets).
+        let ev_tiled_rsz = drag.begin_client_resize(out_id, w1, 10, Vec2::new(120.0, 80.0), &wm);
+        assert!(!ev_tiled_rsz.consumed);
+        assert!(!drag.is_active());
+
+        // Client move + resize on floating window work end-to-end.
+        wm.dispatch(WmAction::FocusWindow(w2));
+        wm.dispatch(WmAction::ToggleFloating);
+        let start = wm.floating_rect(w2).expect("floating rect");
+        let ev_rsz = drag.begin_client_resize(out_id, w2, 10, Vec2::new(500.0, 400.0), &wm);
+        assert!(ev_rsz.consumed);
+        assert_eq!(ev_rsz.cursor, DragCursorHint::ResizeNWSE);
+        let ev_m = drag.on_mouse_move(out_id, Vec2::new(540.0, 430.0), VP, &cam, &wm);
+        apply(&mut wm, &ev_m);
+        let resized = wm.floating_rect(w2).expect("resized rect");
+        close(resized.width, start.width + 40.0);
+        close(resized.height, start.height + 30.0);
     }
 }

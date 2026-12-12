@@ -206,6 +206,11 @@ pub trait SurfaceProvider: Send {
     fn external_texture(&self) -> Option<ExternalTextureDesc> {
         None
     }
+    /// Optional buffer-pixel source crop `[x, y, width, height]` for [`Self::external_texture`]
+    /// (e.g. `wp_viewport.set_source` or CSD crop); `None` samples the full texture.
+    fn texture_src_rect(&self) -> Option<[f32; 4]> {
+        None
+    }
     /// Take the latest pending CPU/SHM pixel frame for upload into `StageCompositor`.
     fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
         None

@@ -5,5 +5,6 @@ mod compositor;
 mod e2e;
 mod host;
 mod m3;
+mod m4;
 mod shm;
 mod wire_core;

@@ -9,7 +9,9 @@ pub(crate) struct Pending {
     damage: Vec<Rect>,
     buffer_damage: Vec<Rect>,
     frames: Vec<u32>,
-    input: Option<Option<u32>>,
+    /// `Some(None)` resets to infinite; `Some(Some(ops))` is the region as it stood when
+    /// `set_input_region` was sent (the region object may be destroyed before the commit).
+    input: Option<Option<Vec<(Rect, bool)>>>,
     scale: Option<i32>,
     transform: Option<i32>,
     viewport: Option<VpState>,
@@ -108,6 +110,8 @@ pub(crate) struct Surface {
     pub xdg: Option<u32>,
     pub buffer_size: (i32, i32),
     pub vp: VpState,
+    /// Committed input region ops (`None` = infinite, the whole surface).
+    pub input: Option<Vec<(Rect, bool)>>,
     pub viewport_obj: Option<u32>,
     /// The surface's `wp_linux_drm_syncobj_surface_v1`, when it uses explicit sync.
     pub sync_obj: Option<u32>,
@@ -129,6 +133,7 @@ impl Surface {
             xdg: None,
             buffer_size: (0, 0),
             vp: VpState::default(),
+            input: None,
             viewport_obj: None,
             sync_obj: None,
             pending_sync: super::syncobj::SurfaceSync::default(),
@@ -282,8 +287,14 @@ impl Compositor {
             }
             wl_surface::REQ_SET_INPUT_REGION => {
                 let r = a[0].as_uint();
+                // The region is copied now: later changes to (or destruction of) the region
+                // object do not affect the surface.
+                let ops = match self.objs.get(&(k.0, r)) {
+                    Some(Obj::Region(v)) if r != 0 => Some(v.clone()),
+                    _ => None,
+                };
                 if let Some(s) = self.surface(k) {
-                    s.pending.input = Some((r != 0).then_some(r));
+                    s.pending.input = Some(ops);
                 }
             }
             wl_surface::REQ_SET_BUFFER_SCALE => {
@@ -537,16 +548,14 @@ impl Compositor {
         if let Some(f) = buffer_err {
             return Err(f);
         }
-        let input_region = match p.input {
-            Some(Some(r)) => match self.objs.get(&(k.0, r)) {
-                Some(Obj::Region(v)) => Some(v.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
         let Some(s) = self.surface(k) else {
             return Ok(());
         };
+        if let Some(input) = p.input {
+            s.input = input;
+        }
+        // The committed (retained) region, whether or not this commit changed it.
+        let input_region = s.input.clone();
         if let Some(sc) = p.scale {
             s.scale = sc;
         }
@@ -566,8 +575,12 @@ impl Compositor {
         let has_frame_callbacks = !p.frames.is_empty();
         s.frames.extend(p.frames.into_iter().map(|cb| (serial, cb)));
         let (scale, transform) = (s.scale, s.transform);
+        // Per `wp_viewport.set_source`, `s.vp.src` is in surface-local coordinates (after
+        // `buffer_scale`), while `UiEvent::Commit::src` delivers buffer-pixel coordinates.
+        let sf = f64::from(scale.max(1));
         let (src, size) = (
-            s.vp.src,
+            s.vp.src
+                .map(|(x, y, w, h)| (x * sf, y * sf, w * sf, h * sf)),
             match (s.vp.dst, s.vp.src) {
                 _ if !s.has_buffer => (0, 0),
                 (Some(d), _) => d,

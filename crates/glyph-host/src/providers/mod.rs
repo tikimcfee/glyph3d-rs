@@ -12,7 +12,7 @@ pub use pixels::PixelSurface;
 pub use remote::{spawn_remote_tty, RemoteStreamProvider};
 pub use repo_scene::{Scene3DProvider, DEFAULT_SCENE_DEPTH};
 pub use terminal::{TerminalHub, TerminalProvider, DEFAULT_CELL_SIZE};
-pub use wayland::{spawn_wayland_app, w3c_code_to_evdev, WaylandManager, WaylandSurfaceProvider};
+pub use wayland::{w3c_code_to_evdev, WaylandManager, WaylandSurfaceProvider};
 
 use glyph_compose::{StageCompositor, SurfaceOverlay};
 use glyph_gpu::gpu::GpuContext;
@@ -234,6 +234,24 @@ impl HostProvider {
         }
     }
 
+    /// Total CPU/SHM frames presented by this provider (Wayland diagnostics).
+    #[must_use]
+    pub fn shm_frames_presented(&self) -> u64 {
+        match self {
+            Self::Wayland(w) => w.shm_frames_presented(),
+            _ => 0,
+        }
+    }
+
+    /// Underlying `g3d-termd` session identifier when this is a live terminal surface.
+    #[must_use]
+    pub fn termd_id(&self) -> Option<&str> {
+        match self {
+            Self::Terminal(t) => t.termd_id(),
+            _ => None,
+        }
+    }
+
     /// Send queued commands to the nested Wayland server or SurfacePort producer.
     pub fn flush_outbox(&mut self, wayland: &WaylandManager, ring: Option<&FrameRingManager>) {
         match self {
@@ -360,6 +378,9 @@ mod tests {
                         stride: 16,
                         format: ShmFormat::Xrgb8888,
                         data: vec![0; 32],
+                        logical_size: None,
+                        src_crop: None,
+                        input_region: None,
                     },
                 });
             }

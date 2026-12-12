@@ -488,6 +488,11 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::SpawnApp { .. }
         | ControlCommand::SpawnRemoteTty { .. }
         | ControlCommand::ConnectRemoteStream { .. }
+        | ControlCommand::Inspect
+        | ControlCommand::ListApps
+        | ControlCommand::KillApp { .. }
+        | ControlCommand::RefreshAppCache
+        | ControlCommand::QueryAdapter { .. }
         | ControlCommand::SubscribeEvents => None,
     }
 }

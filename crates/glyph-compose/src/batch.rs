@@ -24,6 +24,9 @@ pub const FLAG_TEXTURE_SRGB_VALUES: u32 = 4;
 pub const FLAG_PREMULTIPLIED: u32 = 8;
 /// Shader flag bit (`stage_quad.wgsl`): force sampled alpha to `1.0` (e.g. Wayland `XRGB8888`).
 pub const FLAG_FORCE_OPAQUE: u32 = 16;
+/// Shader flag bit (`stage_quad.wgsl`): `aux` is a texel source crop stretched across the quad
+/// (see [`DrawUniform::set_src_rect`]).
+pub const FLAG_SRC_RECT: u32 = 32;
 
 /// `ShapeInstance::style[3]`: draw the rect as a procedural floor grid.
 pub const SHAPE_MODE_GRID: f32 = 1.0;
@@ -64,7 +67,8 @@ pub struct DrawUniform {
     pub clip_box: [[f32; 4]; 4],
     /// Draw-specific rect (quad: slab rect; cells: grid origin in `xy`).
     pub rect: [f32; 4],
-    /// Draw-specific values (quad: `tex_px`, `expect_px`; cells: px per grid unit).
+    /// Draw-specific values (quad: `tex_px`, `expect_px`, or with [`FLAG_SRC_RECT`] the source
+    /// crop `[x, y, w, h]` in texels; cells: px per grid unit).
     pub aux: [f32; 4],
     /// Draw-specific colour (quad: margin panel colour, sRGB).
     pub color: [f32; 4],
@@ -114,6 +118,47 @@ impl DrawUniform {
     pub fn add_flags(&mut self, bits: u32) {
         self.params[2] = (self.flags() | bits) as f32;
     }
+
+    /// Make a quad sample only the texel region `src` (`[x, y, w, h]`, already clamped with
+    /// [`clamp_src_rect`]) stretched across its whole `rect`, sampling half a texel inside the
+    /// region so linear filtering never reads past it (the shader normalizes by the bound
+    /// texture's own size). The caller sizes `rect` to the area the crop covers
+    /// ([`src_rect_coverage`]).
+    pub fn set_src_rect(&mut self, src: [f32; 4]) {
+        self.aux = src;
+        self.add_flags(FLAG_SRC_RECT);
+    }
+}
+
+/// `src` (`[x, y, w, h]` in texels) intersected with a `size_px` texture; `None` when a value is
+/// not finite or nothing of positive area is left.
+#[must_use]
+pub fn clamp_src_rect(src: [f32; 4], size_px: (u32, u32)) -> Option<[f32; 4]> {
+    if !src.iter().all(|v| v.is_finite()) || src[2] <= 0.0 || src[3] <= 0.0 {
+        return None;
+    }
+    let (tw, th) = (size_px.0 as f32, size_px.1 as f32);
+    let x0 = src[0].clamp(0.0, tw);
+    let y0 = src[1].clamp(0.0, th);
+    let x1 = (src[0] + src[2]).clamp(0.0, tw);
+    let y1 = (src[1] + src[3]).clamp(0.0, th);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// The fraction `[fx, fy]` of a window's content rect a source crop covers under `expect_px`
+/// anchoring: the content rect shows `expect_px` texels at the crop's scale, the crop sits at its
+/// top-left, so it covers `src.wh / expect_px` (at most all of it; a zero `expect_px` axis
+/// means the whole axis).
+#[must_use]
+pub fn src_rect_coverage(src: [f32; 4], expect_px: (u32, u32)) -> [f32; 2] {
+    let f = |s: f32, e: u32| {
+        if e == 0 {
+            1.0
+        } else {
+            (s / e as f32).min(1.0)
+        }
+    };
+    [f(src[2], expect_px.0), f(src[3], expect_px.1)]
 }
 
 /// One instanced SDF rounded/bordered rect (`stage_shapes.wgsl`).
@@ -506,6 +551,31 @@ mod tests {
         assert_eq!(DRAW_UNIFORM_SIZE, 256);
         assert_eq!(std::mem::size_of::<ShapeInstance>(), 68);
         assert_eq!(std::mem::size_of::<CellInstance>(), 32);
+    }
+
+    #[test]
+    fn src_rect_clamps_into_the_texture_and_covers_by_expect_px() {
+        assert_eq!(
+            clamp_src_rect([32.0, 0.0, 32.0, 32.0], (64, 64)),
+            Some([32.0, 0.0, 32.0, 32.0])
+        );
+        assert_eq!(
+            clamp_src_rect([-8.0, 60.0, 16.0, 16.0], (64, 64)),
+            Some([0.0, 60.0, 8.0, 4.0])
+        );
+        assert_eq!(clamp_src_rect([64.0, 0.0, 8.0, 8.0], (64, 64)), None);
+        assert_eq!(clamp_src_rect([0.0, 0.0, 0.0, 8.0], (64, 64)), None);
+        assert_eq!(clamp_src_rect([0.0, f32::NAN, 8.0, 8.0], (64, 64)), None);
+
+        let src = [32.0, 0.0, 32.0, 32.0];
+        assert_eq!(src_rect_coverage(src, (32, 32)), [1.0, 1.0]);
+        assert_eq!(src_rect_coverage(src, (64, 128)), [0.5, 0.25]);
+        assert_eq!(src_rect_coverage(src, (16, 0)), [1.0, 1.0]);
+
+        let mut d = DrawUniform::new(Mat4::IDENTITY, Mat4::IDENTITY, None, 1.0, 0.0, true);
+        d.set_src_rect(src);
+        assert_eq!(d.aux, src);
+        assert_eq!(d.flags(), FLAG_TARGET_SRGB | FLAG_SRC_RECT);
     }
 
     #[test]

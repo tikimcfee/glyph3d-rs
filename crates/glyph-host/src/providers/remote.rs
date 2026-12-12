@@ -666,12 +666,18 @@ mod tests {
             wake,
         )
         .expect("parse ok");
-        assert!(matches!(p.poll(0.0)[0], SurfaceMessage::Register { .. }));
-        wake_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("close event");
-        assert!(p
-            .poll(0.0)
+        let mut msgs = p.poll(0.0);
+        assert!(matches!(msgs[0], SurfaceMessage::Register { .. }));
+        if !msgs
+            .iter()
+            .any(|m| matches!(m, SurfaceMessage::Unregister { .. }))
+        {
+            wake_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("close event");
+            msgs.extend(p.poll(0.0));
+        }
+        assert!(msgs
             .iter()
             .any(|m| matches!(m, SurfaceMessage::Unregister { .. })));
         assert!(

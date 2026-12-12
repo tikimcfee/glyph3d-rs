@@ -12,6 +12,8 @@ pub(crate) struct InputState {
     keyboards: HashMap<ClientId, Vec<u32>>,
     pub pointer_focus: Option<SurfKey>,
     pub kb_focus: Option<SurfKey>,
+    /// Latest pointer button press `(client, serial)` for validating `xdg_toplevel.{move,resize}`.
+    pub last_button_press: Option<(ClientId, u32)>,
 }
 
 impl InputState {
@@ -35,6 +37,7 @@ impl InputState {
             keyboards: HashMap::new(),
             pointer_focus: None,
             kb_focus: None,
+            last_button_press: None,
         })
     }
     pub fn client_gone(&mut self, c: ClientId) {
@@ -43,6 +46,9 @@ impl InputState {
         if self.pointer_focus.is_some_and(|k| k.0 == c) {
             self.pointer_focus = None;
         }
+        if self.last_button_press.is_some_and(|(bc, _)| bc == c) {
+            self.last_button_press = None;
+        }
         if self.kb_focus.is_some_and(|k| k.0 == c) {
             self.kb_focus = None;
         }
@@ -50,6 +56,7 @@ impl InputState {
     pub fn surface_gone(&mut self, k: SurfKey) {
         if self.pointer_focus == Some(k) {
             self.pointer_focus = None;
+            self.last_button_press = None;
         }
         if self.kb_focus == Some(k) {
             self.kb_focus = None;
@@ -267,7 +274,17 @@ impl Compositor {
         };
         if !self.surface_is_live(core, k) {
             self.input.pointer_focus = None;
+            self.input.last_button_press = None;
             return serial;
+        }
+        if pressed {
+            self.input.last_button_press = Some((k.0, serial));
+        } else if self
+            .input
+            .last_button_press
+            .is_some_and(|(bc, _)| bc == k.0)
+        {
+            self.input.last_button_press = None;
         }
         for p in self.pointers_of(k.0) {
             let _ = core.send(

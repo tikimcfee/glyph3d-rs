@@ -6,20 +6,25 @@
 //! public contract: it announces a toplevel only at its first commit (so `ToplevelNew` carries the
 //! title and app id the client set before it), forwards frames for announced toplevels, mapped
 //! popups and the subsurfaces of either (each keyed by its own surface), and turns a client's
-//! clipboard into `SelectionChanged` and its cursor shape into `CursorShape`.
+//! clipboard into `SelectionChanged` and its cursor shape into `CursorShape`. Each frame carries
+//! the commit's viewport state and input region ([`Meta`]); a buffer-less commit that changes them
+//! on a surface whose frames reach the host becomes `SurfaceState`. A held subsurface buffer keeps
+//! the meta of its latest commit, and a DMA-BUF commit gated on its fence is held whole (meta
+//! included) by `Compositor::take_events`.
 //!
 //! Every DMA-BUF commit is answered exactly once with `Compositor::buffer_done`: by the host's
 //! [`WaylandCommand::BufferDone`], or here when the frame never reaches the host (superseded in
 //! the [`EventQueue`] before a drain, its surface closed, or no host-visible surface).
 use super::compositor::{
     dmabuf::{DmabufCommit, Gate},
-    xdg, Board, BufferUpdate, Compositor, Frame, OutputInfo, Rect, SurfKey, UiEvent,
+    xdg, Board, BufferUpdate, Compositor, Frame, OutputInfo, Rect, SurfKey, ToplevelRequest,
+    UiEvent,
 };
 use super::server::{Server, Waker};
 use super::shm;
 use crate::{
-    ClientId, DmabufFrame, ShmFormat, ShmFrame, SurfaceKey, WaylandCommand, WaylandConfig,
-    WaylandEvent,
+    ClientId, DmabufFrame, InputRegionOp, ShmFormat, ShmFrame, SurfaceKey, ToplevelAction,
+    WaylandCommand, WaylandConfig, WaylandEvent,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -490,6 +495,11 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
                 comp.set_scale(core, f64::from(scale));
             }
         }
+        WaylandCommand::SetOutputScale { scale } => {
+            if scale.is_finite() && scale > 0.0 {
+                comp.set_scale(core, scale);
+            }
+        }
         WaylandCommand::SetSelection { text } => {
             comp.set_host_selection(core, Board::Clipboard, text)
         }
@@ -502,8 +512,60 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
     }
 }
 
+/// A commit's surface state as the public frames carry it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Meta {
+    logical_size: Option<(u32, u32)>,
+    src_crop: Option<(f64, f64, f64, f64)>,
+    input_region: Option<Vec<InputRegionOp>>,
+}
+
+impl Meta {
+    /// From a `UiEvent::Commit`'s `size` (logical, `0x0` without a buffer), viewport `src`
+    /// (buffer px; kept only when finite with a non-negative origin and a positive size) and
+    /// committed input region.
+    fn new(
+        size: (i32, i32),
+        src: Option<(f64, f64, f64, f64)>,
+        input_region: Option<Vec<(Rect, bool)>>,
+    ) -> Self {
+        let logical_size =
+            (size.0 > 0 && size.1 > 0).then(|| (size.0.unsigned_abs(), size.1.unsigned_abs()));
+        let src_crop = src.filter(|&(x, y, w, h)| {
+            [x, y, w, h].iter().all(|v| v.is_finite()) && x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0
+        });
+        let input_region = input_region.map(|ops| {
+            ops.into_iter()
+                .map(|(r, add)| InputRegionOp {
+                    x: r.x,
+                    y: r.y,
+                    width: r.w,
+                    height: r.h,
+                    add,
+                })
+                .collect()
+        });
+        Self {
+            logical_size,
+            src_crop,
+            input_region,
+        }
+    }
+}
+
+fn toplevel_action(what: ToplevelRequest) -> ToplevelAction {
+    match what {
+        ToplevelRequest::Move => ToplevelAction::Move,
+        ToplevelRequest::Resize(edges) => ToplevelAction::Resize { edges },
+        ToplevelRequest::Maximize(on) => ToplevelAction::Maximize(on),
+        ToplevelRequest::Fullscreen(on) => ToplevelAction::Fullscreen(on),
+        ToplevelRequest::Minimize => ToplevelAction::Minimize,
+        ToplevelRequest::WindowMenu(x, y) => ToplevelAction::WindowMenu { x, y },
+    }
+}
+
 /// Converts a committed shm frame to the public form (formats are limited to the two advertised).
-fn shm_frame(f: Frame) -> Option<ShmFrame> {
+fn shm_frame(f: Frame, meta: Meta) -> Option<ShmFrame> {
     let format = match f.format {
         shm::ARGB8888 => ShmFormat::Argb8888,
         shm::XRGB8888 => ShmFormat::Xrgb8888,
@@ -515,12 +577,15 @@ fn shm_frame(f: Frame) -> Option<ShmFrame> {
         stride: f.width * 4,
         format,
         data: f.data,
+        logical_size: meta.logical_size,
+        src_crop: meta.src_crop,
+        input_region: meta.input_region,
     })
 }
 
 /// The public form of a committed (fence-signalled) DMA-BUF: the host gets its own dup of the
 /// plane fd. `None` when the dup fails (the caller releases the buffer).
-fn dmabuf_frame(c: &DmabufCommit) -> Option<DmabufFrame> {
+fn dmabuf_frame(c: &DmabufCommit, meta: Meta) -> Option<DmabufFrame> {
     let fd: OwnedFd = c.data.fd.try_clone().ok()?;
     Some(DmabufFrame {
         buffer_id: c.buffer,
@@ -535,6 +600,9 @@ fn dmabuf_frame(c: &DmabufCommit) -> Option<DmabufFrame> {
         // The server waited for the writer's fence before handing the frame over.
         acquire_fence: None,
         premultiplied: !DRM_OPAQUE_FORMATS.contains(&c.data.fourcc),
+        logical_size: meta.logical_size,
+        src_crop: meta.src_crop,
+        input_region: meta.input_region,
     })
 }
 
@@ -555,6 +623,10 @@ struct Toplevel {
     title: String,
     app_id: String,
     pending_geometry: Option<Rect>,
+    /// Window-state requests (maximize, fullscreen, minimize) made before the first commit,
+    /// sent right after `ToplevelNew`; interactive ones (move, resize, menu) need a mapped
+    /// window and are dropped.
+    pending_requests: Vec<ToplevelAction>,
 }
 
 /// Per-surface state of the event translation (see the module docs).
@@ -567,14 +639,18 @@ struct Translate {
     children: HashMap<SurfKey, SurfKey>,
     /// Subsurfaces whose tree reached the host (their frames are forwarded).
     forwarded: HashSet<SurfKey>,
-    /// The latest buffer of a subsurface the host does not know yet, flushed with its tree.
-    held: HashMap<SurfKey, BufferUpdate>,
+    /// The latest buffer (with its latest commit's meta) of a subsurface the host does not know
+    /// yet, flushed with its tree.
+    held: HashMap<SurfKey, (BufferUpdate, Meta)>,
+    /// The meta of each surface's last forwarded frame or `SurfaceState`.
+    sent: HashMap<SurfKey, Meta>,
     /// DMA-BUF `(client, buffer, commit_id)`s that never reach the host, to release at once.
     release: Vec<(u32, u32, u64)>,
 }
 
 impl Translate {
     fn closed(&mut self, k: SurfKey, out: &mut Vec<WaylandEvent>) {
+        self.sent.remove(&k);
         if let Some(t) = self.tops.remove(&k) {
             if t.announced {
                 if t.mapped {
@@ -587,6 +663,7 @@ impl Translate {
 
     fn popup_closed(&mut self, k: SurfKey, out: &mut Vec<WaylandEvent>) {
         if self.popups.remove(&k) {
+            self.sent.remove(&k);
             out.push(WaylandEvent::PopupClosed { surface: key(k) });
         }
     }
@@ -614,39 +691,70 @@ impl Translate {
         }
     }
 
-    /// Forwards a buffer committed on a host-visible surface.
-    fn forward(&mut self, k: SurfKey, buffer: BufferUpdate, out: &mut Vec<WaylandEvent>) {
+    /// Forwards a commit on a host-visible surface: a new buffer as a frame carrying `meta`; a
+    /// buffer-less commit as `SurfaceState` when `meta` differs from what the host last got.
+    fn forward(
+        &mut self,
+        k: SurfKey,
+        buffer: BufferUpdate,
+        meta: Meta,
+        out: &mut Vec<WaylandEvent>,
+    ) {
         match buffer {
             BufferUpdate::Attach(f) => {
-                if let Some(frame) = shm_frame(f) {
+                if let Some(frame) = shm_frame(f, meta.clone()) {
+                    self.sent.insert(k, meta);
                     out.push(WaylandEvent::CommitShm {
                         surface: key(k),
                         frame,
                     });
                 }
             }
-            BufferUpdate::Dmabuf(c) => match dmabuf_frame(&c) {
-                Some(frame) => out.push(WaylandEvent::CommitDmabuf {
-                    surface: key(k),
-                    frame,
-                }),
+            BufferUpdate::Dmabuf(c) => match dmabuf_frame(&c, meta.clone()) {
+                Some(frame) => {
+                    self.sent.insert(k, meta);
+                    out.push(WaylandEvent::CommitDmabuf {
+                        surface: key(k),
+                        frame,
+                    });
+                }
                 None => self.release.push((k.0, c.buffer, c.commit_id)),
             },
-            BufferUpdate::Keep | BufferUpdate::Detach => {}
+            BufferUpdate::Keep => {
+                if let Some(last) = self.sent.get_mut(&k) {
+                    if *last != meta {
+                        *last = meta.clone();
+                        out.push(WaylandEvent::SurfaceState {
+                            surface: key(k),
+                            logical_size: meta.logical_size,
+                            src_crop: meta.src_crop,
+                            input_region: meta.input_region,
+                        });
+                    }
+                }
+            }
+            BufferUpdate::Detach => {
+                self.sent.remove(&k);
+            }
         }
     }
 
-    /// Holds a subsurface's latest buffer until its tree reaches the host.
-    fn hold(&mut self, k: SurfKey, buffer: BufferUpdate) {
+    /// Holds a subsurface's latest buffer until its tree reaches the host; a buffer-less commit
+    /// updates the held buffer's meta.
+    fn hold(&mut self, k: SurfKey, buffer: BufferUpdate, meta: Meta) {
         match buffer {
-            BufferUpdate::Keep => {}
+            BufferUpdate::Keep => {
+                if let Some((_, m)) = self.held.get_mut(&k) {
+                    *m = meta;
+                }
+            }
             BufferUpdate::Detach => {
-                if let Some(old) = self.held.remove(&k) {
+                if let Some((old, _)) = self.held.remove(&k) {
                     self.discard(k, old);
                 }
             }
             b => {
-                if let Some(old) = self.held.insert(k, b) {
+                if let Some((old, _)) = self.held.insert(k, (b, meta)) {
                     self.discard(k, old);
                 }
             }
@@ -658,7 +766,8 @@ impl Translate {
         self.popup_closed(k, out);
         self.children.remove(&k);
         self.forwarded.remove(&k);
-        if let Some(old) = self.held.remove(&k) {
+        self.sent.remove(&k);
+        if let Some((old, _)) = self.held.remove(&k) {
             self.discard(k, old);
         }
     }
@@ -668,6 +777,7 @@ impl Translate {
         surface: SurfKey,
         root_surface: SurfKey,
         buffer: BufferUpdate,
+        meta: Meta,
         has_frame_callbacks: bool,
         out: &mut Vec<WaylandEvent>,
     ) {
@@ -682,6 +792,12 @@ impl Translate {
                 if let Some(rect) = t.pending_geometry.take() {
                     out.push(geometry(surface, rect));
                 }
+                for action in std::mem::take(&mut t.pending_requests) {
+                    out.push(WaylandEvent::ToplevelRequest {
+                        surface: key(surface),
+                        action,
+                    });
+                }
             }
         } else if surface != root_surface {
             // A subsurface: its frames go out once the host knows its tree; a frame-callback
@@ -693,9 +809,9 @@ impl Translate {
                 });
             }
             if self.forwarded.contains(&surface) && self.shown(root) {
-                self.forward(surface, buffer, out);
+                self.forward(surface, buffer, meta, out);
             } else {
-                self.hold(surface, buffer);
+                self.hold(surface, buffer, meta);
             }
             return;
         } else if !self.popups.contains(&surface) {
@@ -704,7 +820,7 @@ impl Translate {
             return;
         }
         let frame_only = matches!(buffer, BufferUpdate::Keep | BufferUpdate::Detach);
-        self.forward(surface, buffer, out);
+        self.forward(surface, buffer, meta, out);
         if frame_only && has_frame_callbacks {
             out.push(WaylandEvent::FrameRequested {
                 surface: key(surface),
@@ -719,7 +835,8 @@ impl Translate {
         while let Some(cur) = stack.pop() {
             self.children.remove(&cur);
             self.forwarded.remove(&cur);
-            if let Some(old) = self.held.remove(&cur) {
+            self.sent.remove(&cur);
+            if let Some((old, _)) = self.held.remove(&cur) {
                 self.discard(cur, old);
             }
             let descendants: Vec<SurfKey> = self
@@ -763,8 +880,8 @@ impl Translate {
         });
         for kid in kids {
             self.forwarded.insert(kid);
-            if let Some(b) = self.held.remove(&kid) {
-                self.forward(kid, b, out);
+            if let Some((b, meta)) = self.held.remove(&kid) {
+                self.forward(kid, b, meta, out);
             }
         }
     }
@@ -823,8 +940,45 @@ impl Translate {
                 root_surface,
                 buffer,
                 has_frame_callbacks,
+                input_region,
+                size,
+                src,
                 ..
-            } => self.commit(surface, root_surface, buffer, has_frame_callbacks, out),
+            } => self.commit(
+                surface,
+                root_surface,
+                buffer,
+                Meta::new(size, src, input_region),
+                has_frame_callbacks,
+                out,
+            ),
+            UiEvent::ToplevelRequest { surface, what } => {
+                let Some(t) = self.tops.get_mut(&surface) else {
+                    return;
+                };
+                let action = toplevel_action(what);
+                if t.announced {
+                    out.push(WaylandEvent::ToplevelRequest {
+                        surface: key(surface),
+                        action,
+                    });
+                    return;
+                }
+                let same_kind = |a: &ToplevelAction| {
+                    std::mem::discriminant(a) == std::mem::discriminant(&action)
+                };
+                match action {
+                    ToplevelAction::Maximize(_)
+                    | ToplevelAction::Fullscreen(_)
+                    | ToplevelAction::Minimize => {
+                        t.pending_requests.retain(|a| !same_kind(a));
+                        t.pending_requests.push(action);
+                    }
+                    ToplevelAction::Move
+                    | ToplevelAction::Resize { .. }
+                    | ToplevelAction::WindowMenu { .. } => {}
+                }
+            }
             UiEvent::SubsurfaceTree { parent, stack } => self.tree(parent, stack, out),
             UiEvent::ToplevelLimits { surface, min, max } => {
                 if self.tops.get(&surface).is_some_and(|t| t.announced) {
@@ -908,6 +1062,7 @@ impl Translate {
                 self.children.retain(|k, _| k.0 != c);
                 self.forwarded.retain(|k| k.0 != c);
                 self.held.retain(|k, _| k.0 != c);
+                self.sent.retain(|k, _| k.0 != c);
                 out.push(WaylandEvent::ClientDisconnected {
                     client: ClientId(c),
                 });
@@ -920,7 +1075,6 @@ impl Translate {
                 board: Board::Primary,
                 ..
             }
-            | UiEvent::ToplevelRequest { .. }
             | UiEvent::SetCursor { .. } => {}
         }
     }

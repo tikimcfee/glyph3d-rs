@@ -31,6 +31,8 @@ pub struct TitleBarModel {
     pub focused: bool,
     pub urgent: bool,
     pub tabs: Vec<(u64, String, bool)>,
+    /// Optional status pill rendered next to the close button: `(label, sRGB accent color)`.
+    pub status_badge: Option<(String, [f32; 4])>,
 }
 
 /// One window entry inside a minimap workspace row.
@@ -521,6 +523,10 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         .clamp(0.0, 20.0)
         .min((w - pad_x * 2.0).max(0.0));
     let show_app_badge = !model.app_id.is_empty() && w >= 80.0;
+    let status_badge = model
+        .status_badge
+        .as_ref()
+        .filter(|(label, _)| !label.is_empty() && w >= 120.0);
     let has_tabs = model.tabs.len() > 1;
 
     let mut row_children = Vec::new();
@@ -562,6 +568,16 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     } else {
         row_children.push(LayoutNode::new("titlebar:title").with_walk(Walk {
             width: Size::Fill { weight: 1.0 },
+            height: Size::Fill { weight: 1.0 },
+            ..Walk::default()
+        }));
+    }
+
+    if let Some((badge_label, _)) = status_badge {
+        let badge_w = (approx_text_width(badge_label, badge_font_px) + 12.0)
+            .clamp(24.0, (w * 0.25).max(24.0));
+        row_children.push(LayoutNode::new("titlebar:status_badge").with_walk(Walk {
+            width: Size::Fixed(badge_w),
             height: Size::Fill { weight: 1.0 },
             ..Walk::default()
         }));
@@ -682,6 +698,38 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
                     },
                     font_px,
                     max_width: Some((rect[2] - 4.0).max(0.0)),
+                    z: 0.2,
+                });
+            }
+        }
+    }
+
+    // Optional status pill badge right before the close button.
+    if let Some((badge_label, badge_color)) = status_badge {
+        if let Some(rect) =
+            find_rect(&solved, "titlebar:status_badge").and_then(|r| clip_to_bounds(r, (w, h)))
+        {
+            let r = clean_finite(badge_color[0]).clamp(0.0, 1.0);
+            let g = clean_finite(badge_color[1]).clamp(0.0, 1.0);
+            let b = clean_finite(badge_color[2]).clamp(0.0, 1.0);
+            dl.rects.push(UiRect {
+                rect,
+                fill: [r, g, b, 0.22],
+                border: [r, g, b, 0.85],
+                border_width: safe_border(1.0, rect),
+                radius: safe_radius(theme.radius_sm, rect),
+                corners: 0,
+                z: 0.1,
+            });
+            if rect[2] > 6.0 {
+                let est_w = approx_text_width(badge_label, badge_font_px);
+                let pad = ((rect[2] - est_w) * 0.5).max(4.0).min(rect[2] * 0.5);
+                dl.texts.push(UiText {
+                    pos: [rect[0] + pad, text_y_centered(rect, badge_font_px)],
+                    text: badge_label.clone(),
+                    color: [r, g, b, 1.0],
+                    font_px: badge_font_px,
+                    max_width: Some((rect[2] - 8.0).max(0.0)),
                     z: 0.2,
                 });
             }
@@ -1483,6 +1531,7 @@ mod tests {
             focused: true,
             urgent: false,
             tabs: vec![],
+            status_badge: None,
         };
         let dl = build_title_bar(&single, 520.0, &theme);
         assert_valid_draw_list(&dl);
@@ -1518,6 +1567,7 @@ mod tests {
                 (11, "shell-2".into(), true),
                 (12, "shell-3".into(), false),
             ],
+            status_badge: None,
         };
         let dl_tabs = build_title_bar(&tabbed, 640.0, &theme);
         assert_valid_draw_list(&dl_tabs);
@@ -1546,6 +1596,148 @@ mod tests {
             .rects
             .iter()
             .any(|r| r.fill == theme.bg_selected.0 && r.border == theme.border_focused.0));
+    }
+
+    #[test]
+    fn title_bar_status_badge_renders_cleanly_without_overlap_and_preserves_close_hit_priority() {
+        let theme = ThemeTokens::dark();
+        let accent = [0.2, 0.8, 0.5, 1.0];
+
+        // Single-window titlebar with status badge.
+        let model = TitleBarModel {
+            window_id: 42,
+            title: "Editor".into(),
+            app_id: "term".into(),
+            focused: true,
+            urgent: false,
+            tabs: vec![],
+            status_badge: Some(("RUN".into(), accent)),
+        };
+        let dl = build_title_bar(&model, 520.0, &theme);
+        assert_valid_draw_list(&dl);
+
+        let badge_rect = dl
+            .rects
+            .iter()
+            .find(|r| r.fill == [0.2, 0.8, 0.5, 0.22] && r.border == [0.2, 0.8, 0.5, 0.85])
+            .expect("status badge rect");
+        assert!((badge_rect.border_width - 1.0).abs() < 1e-6);
+        assert!((badge_rect.z - 0.1).abs() < 1e-6);
+
+        let badge_text = dl
+            .texts
+            .iter()
+            .find(|t| t.text == "RUN")
+            .expect("status badge text");
+        assert_eq!(badge_text.color, [0.2, 0.8, 0.5, 1.0]);
+        assert!(badge_text.pos[0] >= badge_rect.rect[0]);
+        assert!(badge_text.pos[0] <= badge_rect.rect[0] + badge_rect.rect[2]);
+
+        // Close button stays strictly to the right of the badge and retains hit-test priority.
+        let close_hb = dl.hit_boxes.iter().find(|h| h.id == "close:42").unwrap();
+        assert!(!rects_overlap(badge_rect.rect, close_hb.rect));
+        assert!(badge_rect.rect[0] + badge_rect.rect[2] <= close_hb.rect[0] + 1e-3);
+        let (cx, cy) = center_of(close_hb.rect);
+        assert_eq!(dl.hit_test(cx, cy), Some("close:42"));
+
+        // Clicking on the status pill falls through to the titlebar drag handle.
+        let (bx, by) = center_of(badge_rect.rect);
+        assert_eq!(dl.hit_test(bx, by), Some("titlebar:42"));
+
+        // Tabbed titlebar at normal and tight (120px) widths: no overlap with tabs or close button.
+        let wait_accent = [0.95, 0.68, 0.18, 1.0];
+        let tabbed = TitleBarModel {
+            window_id: 10,
+            title: "Column".into(),
+            app_id: "term".into(),
+            focused: true,
+            urgent: false,
+            tabs: vec![
+                (10, "shell-1".into(), false),
+                (11, "shell-2".into(), true),
+                (12, "shell-3".into(), false),
+            ],
+            status_badge: Some(("WAIT".into(), wait_accent)),
+        };
+        for width in [640.0, 120.0] {
+            let dl_tabs = build_title_bar(&tabbed, width, &theme);
+            assert_valid_draw_list(&dl_tabs);
+            let pill = dl_tabs
+                .rects
+                .iter()
+                .find(|r| {
+                    r.fill == [0.95, 0.68, 0.18, 0.22] && r.border == [0.95, 0.68, 0.18, 0.85]
+                })
+                .expect("tabbed status badge rect");
+            assert!(dl_tabs.texts.iter().any(|t| t.text == "WAIT"));
+
+            let close_hb = dl_tabs
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == "close:10")
+                .unwrap();
+            assert!(!rects_overlap(pill.rect, close_hb.rect));
+            let (ccx, ccy) = center_of(close_hb.rect);
+            assert_eq!(dl_tabs.hit_test(ccx, ccy), Some("close:10"));
+
+            for hb in dl_tabs
+                .hit_boxes
+                .iter()
+                .filter(|h| h.id.starts_with("tab:"))
+            {
+                assert!(
+                    !rects_overlap(pill.rect, hb.rect),
+                    "badge {:?} overlapped tab {:?} at width {width}",
+                    pill.rect,
+                    hb.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn title_bar_status_badge_omitted_on_narrow_width_and_empty_label() {
+        let theme = ThemeTokens::dark();
+        let accent = [0.2, 0.8, 0.5, 1.0];
+
+        let base = TitleBarModel {
+            window_id: 7,
+            title: "Narrow".into(),
+            app_id: "term".into(),
+            focused: true,
+            urgent: false,
+            tabs: vec![],
+            status_badge: None,
+        };
+        let with_badge = TitleBarModel {
+            status_badge: Some(("RUN".into(), accent)),
+            ..base.clone()
+        };
+        let with_empty = TitleBarModel {
+            status_badge: Some((String::new(), accent)),
+            ..base.clone()
+        };
+
+        // Narrow width (< 120px) omits badge gracefully and matches None identically.
+        let dl_narrow_badge = build_title_bar(&with_badge, 90.0, &theme);
+        let dl_narrow_none = build_title_bar(&base, 90.0, &theme);
+        assert_valid_draw_list(&dl_narrow_badge);
+        assert!(!dl_narrow_badge.texts.iter().any(|t| t.text == "RUN"));
+        assert_eq!(dl_narrow_badge, dl_narrow_none);
+
+        // Empty badge label renders bit-for-bit identically to None.
+        let dl_empty = build_title_bar(&with_empty, 520.0, &theme);
+        let dl_none = build_title_bar(&base, 520.0, &theme);
+        assert_valid_draw_list(&dl_empty);
+        assert_eq!(dl_empty, dl_none);
+
+        // Non-finite color channels are sanitized without panicking.
+        let bad_color = TitleBarModel {
+            status_badge: Some(("RUN".into(), [f32::NAN, f32::INFINITY, -2.0, 1.0])),
+            ..base
+        };
+        let dl_bad = build_title_bar(&bad_color, 300.0, &theme);
+        assert_valid_draw_list(&dl_bad);
     }
 
     #[test]
@@ -1734,6 +1926,7 @@ mod tests {
             focused: true,
             urgent: false,
             tabs: vec![(1, "A".into(), true), (2, "B".into(), false)],
+            status_badge: None,
         };
         let minimap = MinimapModel {
             workspaces: vec![MinimapWorkspace {

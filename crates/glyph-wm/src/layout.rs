@@ -120,6 +120,14 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     fn cycle_width_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
     fn cycle_height_preset(&mut self, forward: bool, input: LayoutInput) -> bool;
     fn toggle_full_width(&mut self) -> bool;
+    /// Whether `id`'s column/slot is currently maximized to full width.
+    fn is_window_full_width(&self, _id: WindowId) -> bool {
+        false
+    }
+    /// Set `id`'s column/slot full-width state idempotently; returns `true` if changed.
+    fn set_window_full_width(&mut self, _id: WindowId, _full: bool) -> bool {
+        false
+    }
     fn toggle_tabbed(&mut self) -> bool;
     fn layout(
         &self,

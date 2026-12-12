@@ -18,6 +18,10 @@
 //! Frames are forwarded for toplevels, mapped `xdg_popup`s and the `wl_subsurface`s of either,
 //! each keyed by its own [`SurfaceKey`]; [`WaylandEvent::PopupNew`] and
 //! [`WaylandEvent::SubsurfaceTree`] arrive before the first frame of the surface they announce.
+//! Every frame carries its surface's committed `wp_viewport` state (logical size, source crop)
+//! and input region; a commit that changes only those sends [`WaylandEvent::SurfaceState`].
+//! [`WaylandCommand::SetOutputScale`] advertises a fractional scale through
+//! `wp_fractional_scale_v1` (and the rounded-up integer scale through `wl_output`).
 //!
 //! Adapted from Makepad's MIT-licensed `libs/wayland_server` and `libs/xkb_keymap` (`NOTICE`).
 
@@ -48,6 +52,18 @@ pub enum ShmFormat {
     Xrgb8888,
 }
 
+/// One rectangle operation in a committed `wl_surface.set_input_region` list (surface-local
+/// logical px).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRegionOp {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// `true` adds the rectangle to the region; `false` subtracts it.
+    pub add: bool,
+}
+
 /// CPU-accessible pixel frame extracted from a committed `wl_shm` buffer.
 #[derive(Clone, Debug)]
 pub struct ShmFrame {
@@ -56,6 +72,13 @@ pub struct ShmFrame {
     pub stride: u32,
     pub format: ShmFormat,
     pub data: Vec<u8>,
+    /// Logical surface size in px after `wp_viewport` destination / buffer scale (`None` = buffer size).
+    pub logical_size: Option<(u32, u32)>,
+    /// `wp_viewport` source crop `(x, y, width, height)` in buffer pixels (`None` = full buffer).
+    pub src_crop: Option<(f64, f64, f64, f64)>,
+    /// Committed `wl_surface.set_input_region` ops in surface-local logical px
+    /// (`None` = full surface interactive; `Some(vec![])` = click-through).
+    pub input_region: Option<Vec<InputRegionOp>>,
 }
 
 /// Linux DMA-BUF capabilities advertised via `zwp_linux_dmabuf_v1` (v4 feedback) and
@@ -90,6 +113,23 @@ pub struct DmabufFrame {
     #[cfg(target_os = "linux")]
     pub acquire_fence: Option<std::os::fd::OwnedFd>,
     pub premultiplied: bool,
+    /// Logical surface size in px after `wp_viewport` destination / buffer scale (`None` = buffer size).
+    pub logical_size: Option<(u32, u32)>,
+    /// `wp_viewport` source crop `(x, y, width, height)` in buffer pixels (`None` = full buffer).
+    pub src_crop: Option<(f64, f64, f64, f64)>,
+    /// Committed `wl_surface.set_input_region` ops in surface-local logical px.
+    pub input_region: Option<Vec<InputRegionOp>>,
+}
+
+/// Client-initiated window management request on an `xdg_toplevel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToplevelAction {
+    Move,
+    Resize { edges: u32 },
+    Maximize(bool),
+    Fullscreen(bool),
+    Minimize,
+    WindowMenu { x: i32, y: i32 },
 }
 
 /// Startup configuration for [`WaylandHost`].
@@ -142,6 +182,11 @@ pub enum WaylandEvent {
         min_size: (u32, u32),
         max_size: (u32, u32),
     },
+    /// Client-initiated `xdg_toplevel` request (CSD move, resize, maximize, fullscreen, minimize).
+    ToplevelRequest {
+        surface: SurfaceKey,
+        action: ToplevelAction,
+    },
     CommitShm {
         surface: SurfaceKey,
         frame: ShmFrame,
@@ -151,6 +196,15 @@ pub enum WaylandEvent {
     CommitDmabuf {
         surface: SurfaceKey,
         frame: DmabufFrame,
+    },
+    /// A surface the host shows committed new viewport or input-region state without a new
+    /// buffer (the fields mean what they mean on [`ShmFrame`]). Frames carry the same state, so
+    /// this arrives only when it changed since the surface's last forwarded frame or state.
+    SurfaceState {
+        surface: SurfaceKey,
+        logical_size: Option<(u32, u32)>,
+        src_crop: Option<(f64, f64, f64, f64)>,
+        input_region: Option<Vec<InputRegionOp>>,
     },
     /// A new `xdg_popup` anchored relative to `parent` (`x, y, width, height` in logical px).
     PopupNew {
@@ -293,6 +347,10 @@ pub enum WaylandCommand {
         width: u32,
         height: u32,
         scale: i32,
+    },
+    /// Advertise a fractional output scale factor (updates `wp_fractional_scale_v1` and `wl_output.scale`).
+    SetOutputScale {
+        scale: f64,
     },
     SetSelection {
         text: String,

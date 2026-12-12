@@ -20,6 +20,9 @@ pub enum WindowContent<'a> {
         size_px: (u32, u32),
         expect_px: (u32, u32),
         premultiplied: bool,
+        /// Optional buffer-pixel source crop `[x, y, width, height]` (`wp_viewport.set_source`);
+        /// `None` uses the full texture with `expect_px` top-left anchoring.
+        src_rect: Option<[f32; 4]>,
     },
     /// Native `glyph-ui` draw list rendered in-world on the window slab.
     Ui(&'a UiDrawList),
@@ -38,6 +41,9 @@ pub struct SurfaceOverlay {
     pub size: (f32, f32),
     /// Backing texture dimensions in physical pixels.
     pub size_px: (u32, u32),
+    /// Optional buffer-pixel source crop `[x, y, width, height]` (`wp_viewport.set_source`);
+    /// `None` samples the full backing texture.
+    pub src_rect: Option<[f32; 4]>,
     /// Whether RGB channels are already premultiplied by alpha.
     pub premultiplied: bool,
     /// `true` for subsurfaces clipped to the parent slab; `false` for `xdg_popup` menus

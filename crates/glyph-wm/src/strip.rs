@@ -1074,6 +1074,28 @@ impl LayoutEngine for StripLayout {
         true
     }
 
+    fn is_window_full_width(&self, id: WindowId) -> bool {
+        self.columns
+            .iter()
+            .find(|c| c.panes.iter().any(|w| w.id == id))
+            .is_some_and(|c| c.full_width)
+    }
+
+    fn set_window_full_width(&mut self, id: WindowId, full: bool) -> bool {
+        let Some(col) = self
+            .columns
+            .iter_mut()
+            .find(|c| c.panes.iter().any(|w| w.id == id))
+        else {
+            return false;
+        };
+        if col.full_width == full {
+            return false;
+        }
+        col.full_width = full;
+        true
+    }
+
     fn toggle_tabbed(&mut self) -> bool {
         let Some(col) = self.columns.get_mut(self.active) else {
             return false;

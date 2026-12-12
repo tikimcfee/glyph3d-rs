@@ -92,6 +92,38 @@ pub fn terminal_constraints(cell_size: (f32, f32)) -> SizeConstraints {
     }
 }
 
+/// Environment overrides for Stage terminals attached to a nested Wayland compositor:
+/// routes GUI toolkits into `wayland_display` (and optional `runtime_dir`) while explicitly
+/// unsetting `DISPLAY` and `WAYLAND_SOCKET` (`None`) so apps launched from a Stage terminal
+/// never escape to an outer X11 or Wayland session.
+#[must_use]
+pub fn nested_wayland_terminal_env(
+    wayland_display: &str,
+    runtime_dir: Option<&std::path::Path>,
+) -> BTreeMap<String, Option<String>> {
+    let mut env: BTreeMap<String, Option<String>> = [
+        ("WAYLAND_DISPLAY", Some(wayland_display.to_owned())),
+        ("QT_QPA_PLATFORM", Some("wayland".to_owned())),
+        ("GDK_BACKEND", Some("wayland".to_owned())),
+        ("MOZ_ENABLE_WAYLAND", Some("1".to_owned())),
+        ("SDL_VIDEODRIVER", Some("wayland".to_owned())),
+        ("WINIT_UNIX_BACKEND", Some("wayland".to_owned())),
+        ("ELECTRON_OZONE_PLATFORM_HINT", Some("wayland".to_owned())),
+        ("DISPLAY", None),
+        ("WAYLAND_SOCKET", None),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    if let Some(dir) = runtime_dir {
+        env.insert(
+            "XDG_RUNTIME_DIR".to_owned(),
+            Some(dir.to_string_lossy().into_owned()),
+        );
+    }
+    env
+}
+
 /// Manages a connection to a `g3d-termd` namespace, discovering live terminals and spawning new ones.
 pub struct TerminalHub {
     namespace: String,
@@ -99,6 +131,7 @@ pub struct TerminalHub {
     next_spawn_idx: u64,
     cell_size: (f32, f32),
     spawn_env: BTreeMap<String, String>,
+    spawn_env_overrides: BTreeMap<String, Option<String>>,
 }
 
 impl TerminalHub {
@@ -131,6 +164,7 @@ impl TerminalHub {
             next_spawn_idx: 1,
             cell_size: DEFAULT_CELL_SIZE,
             spawn_env: BTreeMap::new(),
+            spawn_env_overrides: BTreeMap::new(),
         }
     }
 
@@ -143,6 +177,7 @@ impl TerminalHub {
             next_spawn_idx: 1,
             cell_size: DEFAULT_CELL_SIZE,
             spawn_env: BTreeMap::new(),
+            spawn_env_overrides: BTreeMap::new(),
         }
     }
 
@@ -254,12 +289,40 @@ impl TerminalHub {
     /// Variables set in every terminal this hub spawns from now on (e.g. `WAYLAND_DISPLAY`
     /// of the nested compositor, so GUI apps started in a stage terminal open in the stage).
     pub fn set_spawn_env(&mut self, env: BTreeMap<String, String>) {
+        self.spawn_env_overrides = env
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect();
         self.spawn_env = env;
     }
 
+    /// Environment overrides applied to every terminal this hub spawns (`Some(v)` sets the
+    /// variable; `None` explicitly unsets it in `g3d-termd`).
+    pub fn set_spawn_env_overrides(&mut self, env: BTreeMap<String, Option<String>>) {
+        self.spawn_env = env
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|val| (k.clone(), val.clone())))
+            .collect();
+        self.spawn_env_overrides = env;
+    }
+
+    /// Explicitly unset `key` (`None` override) in every terminal this hub spawns.
+    pub fn unset_spawn_env(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        self.spawn_env.remove(&key);
+        self.spawn_env_overrides.insert(key, None);
+    }
+
+    /// Variables currently set (`Some(v)`) for spawned terminals.
     #[must_use]
     pub fn spawn_env(&self) -> &BTreeMap<String, String> {
         &self.spawn_env
+    }
+
+    /// Full environment override map (`Some(v)` sets, `None` unsets) for spawned terminals.
+    #[must_use]
+    pub fn spawn_env_overrides(&self) -> &BTreeMap<String, Option<String>> {
+        &self.spawn_env_overrides
     }
 
     /// Spawn options for a new terminal: `command` (or the login shell) plus the spawn env.
@@ -267,13 +330,8 @@ impl TerminalHub {
     pub fn spawn_options(&self, id: String, command: Option<Vec<String>>) -> SpawnOptions {
         let mut opts = SpawnOptions::shell(id, DEFAULT_COLS, DEFAULT_ROWS);
         opts.argv = command.filter(|argv| !argv.is_empty());
-        if !self.spawn_env.is_empty() {
-            opts.env = Some(
-                self.spawn_env
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Some(v.clone())))
-                    .collect(),
-            );
+        if !self.spawn_env_overrides.is_empty() {
+            opts.env = Some(self.spawn_env_overrides.clone());
         }
         opts
     }
@@ -971,12 +1029,103 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert("WAYLAND_DISPLAY".to_owned(), "glyph-stage-1".to_owned());
         hub.set_spawn_env(env);
+        assert_eq!(
+            hub.spawn_env().get("WAYLAND_DISPLAY").map(String::as_str),
+            Some("glyph-stage-1")
+        );
         let opts = hub.spawn_options("t2".to_owned(), Some(vec!["htop".to_owned()]));
         assert_eq!(opts.argv, Some(vec!["htop".to_owned()]));
         assert_eq!(
             opts.env.expect("env")["WAYLAND_DISPLAY"],
             Some("glyph-stage-1".to_owned())
         );
+    }
+
+    #[test]
+    fn spawn_env_overrides_and_unset_propagate_none_into_spawn_options() {
+        let mut hub = TerminalHub::offline("ns");
+        let mut base = BTreeMap::new();
+        base.insert("WAYLAND_DISPLAY".to_owned(), "glyph-stage-9".to_owned());
+        base.insert("DISPLAY".to_owned(), ":0".to_owned());
+        hub.set_spawn_env(base);
+        hub.unset_spawn_env("DISPLAY");
+        hub.unset_spawn_env("WAYLAND_SOCKET");
+
+        assert!(!hub.spawn_env().contains_key("DISPLAY"));
+        assert_eq!(
+            hub.spawn_env_overrides().get("DISPLAY"),
+            Some(&None),
+            "unset key must stay in overrides as None"
+        );
+        assert_eq!(hub.spawn_env_overrides().get("WAYLAND_SOCKET"), Some(&None));
+        let opts = hub.spawn_options("t3".to_owned(), None);
+        let env = opts.env.expect("spawn env overrides");
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY"),
+            Some(&Some("glyph-stage-9".to_owned()))
+        );
+        assert_eq!(env.get("DISPLAY"), Some(&None));
+        assert_eq!(env.get("WAYLAND_SOCKET"), Some(&None));
+
+        // Direct set_spawn_env_overrides replaces the entire map cleanly.
+        let overrides = nested_wayland_terminal_env("glyph-stage-2", None);
+        hub.set_spawn_env_overrides(overrides.clone());
+        assert_eq!(hub.spawn_env_overrides(), &overrides);
+        assert!(!hub.spawn_env().contains_key("DISPLAY"));
+        assert!(!hub.spawn_env().contains_key("WAYLAND_SOCKET"));
+        assert_eq!(
+            hub.spawn_env().get("WAYLAND_DISPLAY").map(String::as_str),
+            Some("glyph-stage-2")
+        );
+        let opts2 = hub.spawn_options("t4".to_owned(), None);
+        assert_eq!(opts2.env, Some(overrides));
+    }
+
+    #[test]
+    fn nested_wayland_terminal_env_sets_wayland_toolkits_and_unsets_outer_displays() {
+        let env_no_rt = nested_wayland_terminal_env("glyph-stage-7", None);
+        assert_eq!(
+            env_no_rt.get("WAYLAND_DISPLAY"),
+            Some(&Some("glyph-stage-7".to_owned()))
+        );
+        assert!(!env_no_rt.contains_key("XDG_RUNTIME_DIR"));
+        assert_eq!(
+            env_no_rt.get("QT_QPA_PLATFORM"),
+            Some(&Some("wayland".to_owned()))
+        );
+        assert_eq!(
+            env_no_rt.get("GDK_BACKEND"),
+            Some(&Some("wayland".to_owned()))
+        );
+        assert_eq!(
+            env_no_rt.get("MOZ_ENABLE_WAYLAND"),
+            Some(&Some("1".to_owned()))
+        );
+        assert_eq!(
+            env_no_rt.get("SDL_VIDEODRIVER"),
+            Some(&Some("wayland".to_owned()))
+        );
+        assert_eq!(
+            env_no_rt.get("WINIT_UNIX_BACKEND"),
+            Some(&Some("wayland".to_owned()))
+        );
+        assert_eq!(
+            env_no_rt.get("ELECTRON_OZONE_PLATFORM_HINT"),
+            Some(&Some("wayland".to_owned()))
+        );
+        assert_eq!(env_no_rt.get("DISPLAY"), Some(&None));
+        assert_eq!(env_no_rt.get("WAYLAND_SOCKET"), Some(&None));
+
+        let env_with_rt = nested_wayland_terminal_env(
+            "glyph-stage-7",
+            Some(std::path::Path::new("/run/user/1000")),
+        );
+        assert_eq!(
+            env_with_rt.get("XDG_RUNTIME_DIR"),
+            Some(&Some("/run/user/1000".to_owned()))
+        );
+        assert_eq!(env_with_rt.get("DISPLAY"), Some(&None));
+        assert_eq!(env_with_rt.get("WAYLAND_SOCKET"), Some(&None));
     }
 
     #[test]

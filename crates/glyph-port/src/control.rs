@@ -44,6 +44,20 @@ pub enum ControlCommand {
         addr: String,
         title: Option<String>,
     },
+    /// Live runtime diagnostics & metrics (FPS/frame-time percentiles, RSS memory, GPU/provider counts).
+    Inspect,
+    /// Cached launcher applications and currently tracked child processes.
+    ListApps,
+    /// Terminate one tracked child process launched by this host (by exact PID).
+    KillApp {
+        pid: u32,
+    },
+    /// Force-refresh the write-through application launcher cache.
+    RefreshAppCache,
+    /// Query an optional host adapter by name (e.g. `"fleet"`), keeping `glyph-port` content-agnostic.
+    QueryAdapter {
+        name: String,
+    },
     SubscribeEvents,
 }
 
@@ -204,6 +218,54 @@ mod tests {
             },
             ControlRequest {
                 id: 9,
+                command: ControlCommand::ListPorts,
+            },
+            ControlRequest {
+                id: 10,
+                command: ControlCommand::SpawnApp {
+                    argv: vec!["firefox".to_owned()],
+                    title: None,
+                },
+            },
+            ControlRequest {
+                id: 11,
+                command: ControlCommand::SpawnRemoteTty {
+                    host: "remote-box".to_owned(),
+                    command: None,
+                    title: Some("ssh".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 12,
+                command: ControlCommand::ConnectRemoteStream {
+                    addr: "127.0.0.1:9900".to_owned(),
+                    title: None,
+                },
+            },
+            ControlRequest {
+                id: 13,
+                command: ControlCommand::Inspect,
+            },
+            ControlRequest {
+                id: 14,
+                command: ControlCommand::ListApps,
+            },
+            ControlRequest {
+                id: 15,
+                command: ControlCommand::KillApp { pid: 4242 },
+            },
+            ControlRequest {
+                id: 16,
+                command: ControlCommand::RefreshAppCache,
+            },
+            ControlRequest {
+                id: 17,
+                command: ControlCommand::QueryAdapter {
+                    name: "fleet".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 18,
                 command: ControlCommand::SubscribeEvents,
             },
         ];

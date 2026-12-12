@@ -184,20 +184,31 @@ impl Compositor {
         }
     }
 
-    /// The output's scale changed: tell fractional-scale objects, surfaces and the wl_output.
+    /// The output's scale changed: tell fractional-scale objects (`preferred_scale` in 120ths)
+    /// and, when the integer scale (the fractional one rounded up) changed, every surface
+    /// (`preferred_buffer_scale`) and wl_output (`scale` + `done`). A non-finite or non-positive
+    /// scale is ignored.
     pub fn set_scale(&mut self, core: &mut Core, scale: f64) {
-        if (self.scale - scale).abs() < 1e-9 {
+        if !scale.is_finite() || scale <= 0.0 || (self.scale - scale).abs() < 1e-9 {
             return;
         }
         self.scale = scale;
-        self.output.scale = scale.ceil().max(1.0) as i32;
+        let integer = scale.ceil().clamp(1.0, 64.0) as i32;
+        let integer_changed = integer != self.output.scale;
+        self.output.scale = integer;
+        let frac120 = (scale.clamp(1.0 / 120.0, 64.0) * 120.0)
+            .round()
+            .clamp(1.0, 64.0 * 120.0) as u32;
         for (c, id) in self.fractional.clone() {
             let _ = core.send(
                 c,
                 id,
                 wp_fractional_scale_v1::EVT_PREFERRED_SCALE,
-                vec![Value::Uint((scale * 120.0).round() as u32)],
+                vec![Value::Uint(frac120)],
             );
+        }
+        if !integer_changed {
+            return;
         }
         let surfaces: Vec<SurfKey> = self
             .objs

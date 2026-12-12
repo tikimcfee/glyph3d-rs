@@ -235,6 +235,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
                 // The slab shows 120x100 texels: the 64x64 texture covers its top-left only.
                 expect_px: (120, 100),
                 premultiplied: false,
+                src_rect: None,
             },
             overlays: &[],
         },
@@ -530,6 +531,7 @@ fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
             focused: true,
             urgent: false,
             tabs: Vec::new(),
+            status_badge: None,
         },
         bounds.width,
         &theme,
@@ -549,6 +551,7 @@ fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
             size_px: (64, 64),
             expect_px: (64, 64),
             premultiplied: false,
+            src_rect: None,
         },
         overlays: &[],
     }];
@@ -604,6 +607,7 @@ fn upload_pixel_frame_premultiplied_alpha_decodes_linearly_not_darkened() {
             size_px: (32, 32),
             expect_px: (32, 32),
             premultiplied: true,
+            src_rect: None,
         },
         overlays: &[],
     }];
@@ -622,6 +626,221 @@ fn upload_pixel_frame_premultiplied_alpha_decodes_linearly_not_darkened() {
     assert!(
         c[0] >= 175 && c[0] <= 200 && c[1] >= 175 && c[2] >= 175,
         "premultiplied 50%-alpha white over black must decode to ~188 sRGB (0.5 linear), got {c:?}"
+    );
+}
+
+/// A 64x64 texture of four 32x32 quadrants: red top-left, green top-right, blue bottom-left,
+/// yellow bottom-right (uploaded as an opaque BGRA pixel frame).
+fn upload_quadrants(comp: &mut StageCompositor, gpu: &GpuContext, id: u64) {
+    let mut data = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64 {
+        for x in 0..64 {
+            let bgra: [u8; 4] = match (x < 32, y < 32) {
+                (true, true) => [0, 0, 255, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [255, 0, 0, 255],
+                (false, false) => [0, 255, 255, 255],
+            };
+            data.extend_from_slice(&bgra);
+        }
+    }
+    let frame = glyph_port::PixelFrame {
+        width: 64,
+        height: 64,
+        stride: 64 * 4,
+        format: glyph_port::PixelFormat::Bgra8,
+        premultiplied: false,
+        data,
+    };
+    assert!(comp.upload_pixel_frame(gpu, id, &frame));
+}
+
+/// Pure green, red, blue or yellow within `tol` of each channel.
+fn assert_rgb(got: [u8; 4], want: [u8; 3], what: &str) {
+    let tol = 6;
+    assert!(
+        got[0].abs_diff(want[0]) <= tol
+            && got[1].abs_diff(want[1]) <= tol
+            && got[2].abs_diff(want[2]) <= tol,
+        "{what}: got {got:?}, want {want:?}"
+    );
+}
+
+fn render_one(comp: &mut StageCompositor, gpu: &GpuContext, window: WindowDraw<'_>) -> Vec<u8> {
+    let windows = [window];
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &windows,
+        hud_layers: &[],
+        drag_hint: None,
+    };
+    comp.render_to_rgba(gpu, W, H, &frame)
+}
+
+#[test]
+fn gpu_texture_src_rect_shows_only_the_cropped_quadrant() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    upload_quadrants(&mut comp, &gpu, 201);
+    let cam = ortho_camera();
+    let slab = Transform3D::from_translation(Vec3::new(40.0, -40.0, 0.0));
+    let bounds = Bounds3D::flat(200.0, 160.0);
+    let window = |expect_px: (u32, u32), src_rect: Option<[f32; 4]>| WindowDraw {
+        id: WindowId(201),
+        transform: slab,
+        bounds,
+        clip: None,
+        focused: false,
+        urgent: false,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Texture {
+            texture_id: 201,
+            size_px: (64, 64),
+            expect_px,
+            premultiplied: false,
+            src_rect,
+        },
+        overlays: &[],
+    };
+    let at = |buf: &[u8], x: f32, y: f32| {
+        let (px, py) = slab_px(&cam, slab, Vec2::new(x, y));
+        pixel(buf, px, py)
+    };
+    const GREEN: [u8; 3] = [0, 255, 0];
+
+    // The top-right quadrant stretched across the slab (expect_px == the crop's size): green.
+    let buf = render_one(
+        &mut comp,
+        &gpu,
+        window((32, 32), Some([32.0, 0.0, 32.0, 32.0])),
+    );
+    dump("src-rect-texture", &buf);
+    assert_rgb(at(&buf, 100.0, 80.0), GREEN, "centre");
+    assert_rgb(at(&buf, 20.0, 20.0), GREEN, "near the top-left");
+    assert_rgb(at(&buf, 180.0, 140.0), GREEN, "near the bottom-right");
+
+    // A 2x2-texel crop at the quadrant's corner next to red (left) and yellow (below),
+    // stretched 100x: linear filtering would mix red into the left quarter and yellow into the
+    // bottom quarter; the half-texel clamp keeps both out.
+    let buf = render_one(
+        &mut comp,
+        &gpu,
+        window((2, 2), Some([32.0, 30.0, 2.0, 2.0])),
+    );
+    assert_rgb(at(&buf, 10.0, 80.0), GREEN, "left quarter, next to red");
+    assert_rgb(
+        at(&buf, 100.0, 150.0),
+        GREEN,
+        "bottom quarter, next to yellow",
+    );
+
+    // Anchored: the slab shows 64x64 texels at the crop's scale, so the 32x32 crop covers its
+    // top-left quarter 1:1 and the rest is the margin panel, never stretched texture.
+    let buf = render_one(
+        &mut comp,
+        &gpu,
+        window((64, 64), Some([32.0, 0.0, 32.0, 32.0])),
+    );
+    assert_rgb(at(&buf, 50.0, 40.0), GREEN, "anchored crop");
+    let margin = at(&buf, 150.0, 120.0);
+    assert!(margin[1] < 100 && margin[0] < 100, "margin {margin:?}");
+
+    // Shrunk stale frame (`expect_px < src.zw`): a 64x64 4-quadrant crop drawn into a slab
+    // expecting only 32x32 texels must trim to the top-left 32x32 (pure RED across the whole
+    // slab), never squashing GREEN/BLUE/YELLOW into the shrunken rect.
+    let buf = render_one(
+        &mut comp,
+        &gpu,
+        window((32, 32), Some([0.0, 0.0, 64.0, 64.0])),
+    );
+    assert_rgb(at(&buf, 40.0, 40.0), [255, 0, 0], "shrunk crop top-left");
+    assert_rgb(
+        at(&buf, 160.0, 120.0),
+        [255, 0, 0],
+        "shrunk crop bottom-right stays RED (no squash)",
+    );
+
+    // Without a crop the full texture shows, as before: red at the top-left.
+    let buf = render_one(&mut comp, &gpu, window((64, 64), None));
+    assert_rgb(at(&buf, 40.0, 40.0), [255, 0, 0], "uncropped top-left");
+    assert_rgb(
+        at(&buf, 150.0, 120.0),
+        [255, 255, 0],
+        "uncropped bottom-right",
+    );
+}
+
+#[test]
+fn gpu_overlay_src_rect_stretches_the_cropped_quadrant_to_its_logical_size() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    upload_quadrants(&mut comp, &gpu, 202);
+    let cam = ortho_camera();
+    let slab = Transform3D::from_translation(Vec3::new(40.0, -40.0, 0.0));
+    let bounds = Bounds3D::flat(240.0, 200.0);
+    let overlay = |src_rect: Option<[f32; 4]>| SurfaceOverlay {
+        texture_id: 202,
+        offset: (20.0, 30.0),
+        size: (160.0, 120.0),
+        size_px: (64, 64),
+        src_rect,
+        premultiplied: false,
+        clipped_to_parent: true,
+        z_order: 1,
+    };
+    let draw = |comp: &mut StageCompositor, ov: &[SurfaceOverlay]| {
+        render_one(
+            comp,
+            &gpu,
+            WindowDraw {
+                id: WindowId(202),
+                transform: slab,
+                bounds,
+                clip: Some(ClipBox::from_slab(slab, bounds)),
+                focused: false,
+                urgent: false,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Placeholder {
+                    color: [0.1, 0.1, 0.1, 1.0],
+                    label: "",
+                },
+                overlays: ov,
+            },
+        )
+    };
+    let at = |buf: &[u8], x: f32, y: f32| {
+        let (px, py) = slab_px(&cam, slab, Vec2::new(x, y));
+        pixel(buf, px, py)
+    };
+    const BLUE: [u8; 3] = [0, 0, 255];
+
+    let buf = draw(&mut comp, &[overlay(Some([0.0, 32.0, 32.0, 32.0]))]);
+    dump("src-rect-overlay", &buf);
+    assert_eq!(comp.stats().missing_textures, 0);
+    // Overlay centre (content-local 20 + 80, 30 + 60) and its edges: blue only (the 32 texels
+    // stretched to 160x120, so a bleed would reach several px in from the yellow and red sides).
+    assert_rgb(at(&buf, 100.0, 90.0), BLUE, "overlay centre");
+    assert_rgb(at(&buf, 178.0, 90.0), BLUE, "right edge, next to yellow");
+    assert_rgb(at(&buf, 100.0, 31.0), BLUE, "top edge, next to red");
+    // Outside the overlay: not blue.
+    let outside = at(&buf, 200.0, 170.0);
+    assert!(outside[2] < 100, "outside the overlay {outside:?}");
+
+    // Without a crop the whole texture is stretched to the overlay: four quadrants.
+    let buf = draw(&mut comp, &[overlay(None)]);
+    assert_rgb(
+        at(&buf, 60.0, 60.0),
+        [255, 0, 0],
+        "uncropped overlay top-left",
+    );
+    assert_rgb(
+        at(&buf, 140.0, 120.0),
+        [255, 255, 0],
+        "uncropped overlay bottom-right",
     );
 }
 
@@ -812,6 +1031,7 @@ mod dmabuf {
                 size_px: (SRC, SRC),
                 expect_px: (SRC, SRC),
                 premultiplied: true,
+                src_rect: None,
             },
             overlays: &[],
         }];
@@ -1170,6 +1390,7 @@ mod iosurface_import {
                 size_px: (64, 64),
                 expect_px: (64, 64),
                 premultiplied: true,
+                src_rect: None,
             },
             overlays: &[],
         }];
