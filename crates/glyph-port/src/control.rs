@@ -538,6 +538,56 @@ mod tests {
                     },
                 },
             },
+            ControlRequest {
+                id: 30,
+                command: ControlCommand::PluginStatus,
+            },
+            ControlRequest {
+                id: 31,
+                command: ControlCommand::ReloadPlugin {
+                    path: Some("/workspace/target/hotreload/libglyph_ui_live.so".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 32,
+                command: ControlCommand::ReloadPlugin { path: None },
+            },
+            ControlRequest {
+                id: 33,
+                command: ControlCommand::ResetPlugin,
+            },
+            ControlRequest {
+                id: 34,
+                command: ControlCommand::UpsertTemplate {
+                    template: serde_json::json!({"id": "t1", "root": {"kind": "text"}}),
+                },
+            },
+            ControlRequest {
+                id: 35,
+                command: ControlCommand::RemoveTemplate {
+                    id: "t1".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 36,
+                command: ControlCommand::ListTemplates,
+            },
+            ControlRequest {
+                id: 37,
+                command: ControlCommand::UpsertProbe {
+                    probe: serde_json::json!({"id": "p1", "expr": "fps < 30", "label": "slow"}),
+                },
+            },
+            ControlRequest {
+                id: 38,
+                command: ControlCommand::RemoveProbe {
+                    id: "p1".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 39,
+                command: ControlCommand::ListProbes,
+            },
         ];
 
         for req in cases {
@@ -648,6 +698,40 @@ mod tests {
                         overdraw: true,
                         gpu_timestamps: true,
                     },
+                },
+            ),
+            (
+                "plugin_reloaded",
+                WmEvent::PluginReloaded {
+                    gen: 3,
+                    ok: true,
+                    name: Some("glyph-ui-live".to_owned()),
+                    error: None,
+                },
+            ),
+            (
+                "plugin_reloaded",
+                WmEvent::PluginReloaded {
+                    gen: 4,
+                    ok: false,
+                    name: None,
+                    error: Some("bad abi".to_owned()),
+                },
+            ),
+            (
+                "template_updated",
+                WmEvent::TemplateUpdated {
+                    id: "t1".to_owned(),
+                    active: true,
+                },
+            ),
+            (
+                "probe_triggered",
+                WmEvent::ProbeTriggered {
+                    id: "p1".to_owned(),
+                    active: true,
+                    label: "slow".to_owned(),
+                    severity: "warn".to_owned(),
                 },
             ),
         ];
