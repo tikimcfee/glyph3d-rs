@@ -175,6 +175,9 @@ fn main() {
             state_path,
             shader_dir,
             config_path,
+            dev_plugins,
+            plugin_dir,
+            ui_plugin,
             initial_perspective,
         } => {
             let wm_mod = glyph_host::StageModKey::parse(&wm_mod).unwrap_or_else(|e| {
@@ -192,6 +195,9 @@ fn main() {
                 state_path,
                 shader_dir,
                 config_path,
+                dev_plugins,
+                plugin_dir,
+                ui_plugin,
                 initial_perspective,
                 ..Default::default()
             };

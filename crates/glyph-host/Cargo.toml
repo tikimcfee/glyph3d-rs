@@ -7,6 +7,7 @@ description = "Thin cross-platform OS display host (winit + wgpu) wiring glyph-w
 [dependencies]
 glyph-wm = { path = "../glyph-wm" }
 glyph-port = { path = "../glyph-port" }
+glyph-plugin-abi = { path = "../glyph-plugin-abi" }
 glyph-ui = { path = "../glyph-ui" }
 glyph-compose = { path = "../glyph-compose" }
 glyph-wayland = { path = "../glyph-wayland" }

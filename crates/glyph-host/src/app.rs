@@ -1694,6 +1694,9 @@ impl StageApp {
                     | ControlCommand::DumpScene { .. }
                     | ControlCommand::CaptureOutput { .. }
                     | ControlCommand::GetConfig
+                    | ControlCommand::PluginStatus
+                    | ControlCommand::ListTemplates
+                    | ControlCommand::ListProbes
             );
             let resp = match item.request.command.clone() {
                 ControlCommand::SpawnTerminal { title, command } => {
@@ -2382,6 +2385,7 @@ impl StageApp {
                 .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
                 .collect(),
             config_error: self.config_error.clone(),
+            ..InspectTelemetry::default()
         };
         if let Some(gpu) = self.gpu.as_ref() {
             telemetry = telemetry.with_adapter_memory(&gpu.adapter);

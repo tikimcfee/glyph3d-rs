@@ -14,6 +14,7 @@ pub mod launcher;
 pub mod live_config;
 pub mod metrics;
 pub mod palette;
+pub mod plugin;
 pub mod providers;
 pub mod screens;
 pub mod state_store;
@@ -65,6 +66,12 @@ pub struct StageOptions {
     pub shader_dir: Option<PathBuf>,
     /// Optional JSON live-configuration file watched via `PathWatcher` (`--stage-config`).
     pub config_path: Option<PathBuf>,
+    /// Explicitly opt in to dev-only Tier-2 `cdylib` hot-reload (`--stage-dev-plugins`).
+    pub dev_plugins: bool,
+    /// Allowlisted directory for Tier-2 dev `cdylib` artifacts (`--stage-plugin-dir`).
+    pub plugin_dir: Option<PathBuf>,
+    /// Optional initial/watched Tier-2 UI chrome `cdylib` path (`--stage-ui-plugin`).
+    pub ui_plugin: Option<PathBuf>,
     /// Start in perspective 3D mode instead of orthographic WM mode.
     pub initial_perspective: bool,
     /// Initial logical window size.
@@ -84,6 +91,9 @@ impl Default for StageOptions {
             state_path: None,
             shader_dir: None,
             config_path: None,
+            dev_plugins: false,
+            plugin_dir: None,
+            ui_plugin: None,
             initial_perspective: false,
             window_size: (1600, 1000),
         }

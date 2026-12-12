@@ -1966,6 +1966,7 @@ dependencies = [
  "glyph-font",
  "glyph-gpu",
  "glyph-layout",
+ "glyph-plugin-abi",
  "glyph-port",
  "glyph-text",
  "glyph-ui",
@@ -2014,6 +2015,10 @@ dependencies = [
  "glyph-scene-data",
  "glyph-scene-graph",
 ]
+
+[[package]]
+name = "glyph-plugin-abi"
+version = "0.1.0"
 
 [[package]]
 name = "glyph-port"
@@ -2073,6 +2078,16 @@ dependencies = [
  "serde",
  "serde_json",
  "ui-kit",
+]
+
+[[package]]
+name = "glyph-ui-live"
+version = "0.1.0"
+dependencies = [
+ "glyph-plugin-abi",
+ "glyph-ui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

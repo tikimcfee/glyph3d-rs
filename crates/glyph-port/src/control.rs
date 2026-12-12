@@ -195,6 +195,35 @@ pub enum ControlCommand {
         #[serde(default)]
         persist: bool,
     },
+    /// Return Tier-2 dev UI plugin status (enabled flag, active generation, fallback/error state).
+    PluginStatus,
+    /// Load or reload a Tier-2 dev UI `cdylib` plugin (requires `--stage-dev-plugins`).
+    ReloadPlugin {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Revert immediately from any active UI plugin back to compiled-in `glyph-ui`.
+    ResetPlugin,
+    /// Validate and install or update one declarative live `UiTemplate` HUD overlay card.
+    UpsertTemplate {
+        template: serde_json::Value,
+    },
+    /// Remove one installed live `UiTemplate` HUD overlay card by id.
+    RemoveTemplate {
+        id: String,
+    },
+    /// List installed live `UiTemplate` overlay cards and visibility state.
+    ListTemplates,
+    /// Validate and install or update one live telemetry `ProbeRule` alert predicate.
+    UpsertProbe {
+        probe: serde_json::Value,
+    },
+    /// Remove one installed telemetry `ProbeRule` by id.
+    RemoveProbe {
+        id: String,
+    },
+    /// List installed telemetry probes and their current evaluation status.
+    ListProbes,
     SubscribeEvents,
 }
 
@@ -269,6 +298,24 @@ pub enum WmEvent {
     },
     DebugOverlayChanged {
         flags: DebugOverlayFlags,
+    },
+    PluginReloaded {
+        gen: u64,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    TemplateUpdated {
+        id: String,
+        active: bool,
+    },
+    ProbeTriggered {
+        id: String,
+        active: bool,
+        label: String,
+        severity: String,
     },
 }
 
