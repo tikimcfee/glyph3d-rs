@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use glyph_compose::{ComposeStats, GpuMemoryStats};
 use glyph_gpu::budget::{self, DeviceMemory};
-use glyph_ui::PerfHudModel;
+use glyph_ui::{PerfHudModel, ProbeSeverity, ProbeStatus};
 use glyph_wm::OutputId;
 use serde::{Deserialize, Serialize};
 
+use crate::plugin::MAX_GENERATIONS_WARN;
 use crate::providers::ProviderCounts;
 
 /// Fixed ring-buffer capacity for legacy rolling per-frame render duration samples.
@@ -45,6 +46,10 @@ const MAX_WAKE_TICKS: usize = 4096;
 /// Accent sRGB colors for `PerfHudModel::notices`.
 const NOTICE_ERROR_COLOR: [f32; 4] = [1.0, 0.42, 0.28, 1.0];
 const NOTICE_WARN_COLOR: [f32; 4] = [0.98, 0.72, 0.36, 1.0];
+const NOTICE_INFO_COLOR: [f32; 4] = [0.42, 0.74, 1.0, 1.0];
+
+/// Most active probes listed in `PerfHudModel::notices` before the rest collapse into one line.
+const MAX_PROBE_NOTICES: usize = 4;
 
 /// Summary statistics over the rolling render-duration ring buffer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -200,6 +205,13 @@ pub struct InspectTelemetry {
     pub shader_gen: u64,
     pub shader_errors: BTreeMap<String, String>,
     pub config_error: Option<String>,
+    /// UI plugin reload/reset generation.
+    pub plugin_gen: u64,
+    /// UI plugin libraries loaded (and retained) by this process.
+    pub plugin_generations_loaded: u64,
+    pub plugin_error: Option<String>,
+    pub template_count: usize,
+    pub active_probes: Vec<ProbeStatus>,
 }
 
 impl InspectTelemetry {
@@ -249,6 +261,11 @@ pub struct InspectSnapshot {
     pub shader_gen: u64,
     pub shader_errors: BTreeMap<String, String>,
     pub config_error: Option<String>,
+    pub plugin_gen: u64,
+    pub plugin_generations_loaded: u64,
+    pub plugin_error: Option<String>,
+    pub template_count: usize,
+    pub active_probes: Vec<ProbeStatus>,
 }
 
 /// Lightweight, lock-free main-thread runtime telemetry tracker for `glyph-host`.
@@ -655,6 +672,11 @@ impl StageMetrics {
             shader_gen: telemetry.shader_gen,
             shader_errors: telemetry.shader_errors,
             config_error: telemetry.config_error,
+            plugin_gen: telemetry.plugin_gen,
+            plugin_generations_loaded: telemetry.plugin_generations_loaded,
+            plugin_error: telemetry.plugin_error,
+            template_count: telemetry.template_count,
+            active_probes: telemetry.active_probes,
         }
     }
 
@@ -723,6 +745,11 @@ impl StageMetrics {
                 ));
             }
         }
+        if let Some(ref err) = telemetry.plugin_error {
+            if !err.trim().is_empty() {
+                notices.push((compact_notice("plugin", err), NOTICE_ERROR_COLOR));
+            }
+        }
         if telemetry.compose_stats.missing_textures > 0 {
             notices.push((
                 format!(
@@ -732,6 +759,16 @@ impl StageMetrics {
                 NOTICE_WARN_COLOR,
             ));
         }
+        if telemetry.plugin_generations_loaded >= MAX_GENERATIONS_WARN {
+            notices.push((
+                format!(
+                    "plugin reloads: {} (restart soon)",
+                    telemetry.plugin_generations_loaded
+                ),
+                NOTICE_WARN_COLOR,
+            ));
+        }
+        push_probe_notices(&telemetry.active_probes, &mut notices);
 
         PerfHudModel {
             fps: self.fps_at(now),
@@ -801,6 +838,33 @@ fn compact_notice(prefix: &str, detail: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+/// Append one notice per active probe, most severe first, capped at [`MAX_PROBE_NOTICES`].
+fn push_probe_notices(probes: &[ProbeStatus], notices: &mut Vec<(String, [f32; 4])>) {
+    let mut active: Vec<&ProbeStatus> = probes.iter().filter(|p| p.active).collect();
+    // Stable sort: registration order is kept within one severity.
+    active.sort_by_key(|p| match p.severity {
+        ProbeSeverity::Error => 0,
+        ProbeSeverity::Warn => 1,
+        ProbeSeverity::Info => 2,
+    });
+    for probe in active.iter().take(MAX_PROBE_NOTICES) {
+        let color = match probe.severity {
+            ProbeSeverity::Error => NOTICE_ERROR_COLOR,
+            ProbeSeverity::Warn => NOTICE_WARN_COLOR,
+            ProbeSeverity::Info => NOTICE_INFO_COLOR,
+        };
+        let text = if probe.label.trim().is_empty() {
+            &probe.id
+        } else {
+            &probe.label
+        };
+        notices.push((compact_notice("probe", text), color));
+    }
+    if let Some(hidden) = active.get(MAX_PROBE_NOTICES..).filter(|h| !h.is_empty()) {
+        notices.push((format!("+{} more probes", hidden.len()), NOTICE_WARN_COLOR));
+    }
 }
 
 /// Push a monotonically ordered timestamp into a bounded 1-second tick deque.
@@ -1393,6 +1457,7 @@ mod tests {
             shader_gen: 4,
             shader_errors,
             config_error: Some("wm.gap must be finite and >= 0".to_owned()),
+            ..InspectTelemetry::default()
         };
 
         let hud = metrics.build_perf_hud_model_at(now, &inputs, &telemetry);
@@ -1433,5 +1498,97 @@ mod tests {
         assert!(snap.config_error.is_some());
         #[cfg(target_os = "linux")]
         assert!(snap.host_mem_available_bytes.unwrap_or(0) > 0);
+    }
+
+    fn probe(id: &str, severity: ProbeSeverity, active: bool) -> ProbeStatus {
+        ProbeStatus {
+            id: id.to_owned(),
+            active,
+            label: format!("{id} label"),
+            severity,
+            trigger_count: 1,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn inspect_snapshot_carries_plugin_template_and_probe_fields() {
+        let metrics = StageMetrics::new();
+        let empty = serde_json::to_value(metrics.snapshot(InspectInputs::default())).unwrap();
+        assert_eq!(empty["plugin_gen"], 0);
+        assert_eq!(empty["plugin_generations_loaded"], 0);
+        assert!(empty["plugin_error"].is_null());
+        assert_eq!(empty["template_count"], 0);
+        assert_eq!(empty["active_probes"], serde_json::json!([]));
+
+        let snap = metrics.snapshot_with_telemetry(
+            InspectInputs::default(),
+            InspectTelemetry {
+                plugin_gen: 5,
+                plugin_generations_loaded: 4,
+                plugin_error: Some("rolled back".to_owned()),
+                template_count: 2,
+                active_probes: vec![probe("p1", ProbeSeverity::Error, true)],
+                ..InspectTelemetry::default()
+            },
+        );
+        let val = serde_json::to_value(snap).unwrap();
+        assert_eq!(val["plugin_gen"], 5);
+        assert_eq!(val["plugin_generations_loaded"], 4);
+        assert_eq!(val["plugin_error"], "rolled back");
+        assert_eq!(val["template_count"], 2);
+        assert_eq!(val["active_probes"][0]["id"], "p1");
+        assert_eq!(val["active_probes"][0]["severity"], "error");
+    }
+
+    #[test]
+    fn perf_hud_notices_cover_plugin_errors_reload_warning_and_probes() {
+        let metrics = StageMetrics::new();
+        let notices = |telemetry: InspectTelemetry| {
+            metrics
+                .build_perf_hud_model(&InspectInputs::default(), &telemetry)
+                .notices
+        };
+        assert!(notices(InspectTelemetry::default()).is_empty());
+        assert!(notices(InspectTelemetry {
+            plugin_error: Some("  ".to_owned()),
+            plugin_generations_loaded: MAX_GENERATIONS_WARN - 1,
+            active_probes: vec![probe("idle", ProbeSeverity::Error, false)],
+            ..InspectTelemetry::default()
+        })
+        .is_empty());
+
+        let got = notices(InspectTelemetry {
+            plugin_error: Some("bad abi\nbacktrace".to_owned()),
+            plugin_generations_loaded: MAX_GENERATIONS_WARN,
+            active_probes: vec![
+                probe("i", ProbeSeverity::Info, true),
+                probe("w1", ProbeSeverity::Warn, true),
+                probe("off", ProbeSeverity::Error, false),
+                probe("e", ProbeSeverity::Error, true),
+                probe("w2", ProbeSeverity::Warn, true),
+            ],
+            ..InspectTelemetry::default()
+        });
+        let want: Vec<(String, [f32; 4])> = [
+            ("plugin: bad abi", NOTICE_ERROR_COLOR),
+            ("plugin reloads: 256 (restart soon)", NOTICE_WARN_COLOR),
+            ("probe: e label", NOTICE_ERROR_COLOR),
+            ("probe: w1 label", NOTICE_WARN_COLOR),
+            ("probe: w2 label", NOTICE_WARN_COLOR),
+            ("probe: i label", NOTICE_INFO_COLOR),
+        ]
+        .map(|(t, c)| (t.to_owned(), c))
+        .to_vec();
+        assert_eq!(got, want);
+
+        let many = notices(InspectTelemetry {
+            active_probes: (0..MAX_PROBE_NOTICES + 3)
+                .map(|i| probe(&format!("p{i}"), ProbeSeverity::Info, true))
+                .collect(),
+            ..InspectTelemetry::default()
+        });
+        assert_eq!(many.len(), MAX_PROBE_NOTICES + 1);
+        assert_eq!(many[MAX_PROBE_NOTICES].0, "+3 more probes");
     }
 }
