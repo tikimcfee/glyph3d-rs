@@ -1,5 +1,7 @@
 //! Pluggable workspace layout engine trait and shared layout types.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -158,6 +160,17 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     }
     /// Restore a structure [`Self::save_state`] produced. Whether it was understood.
     fn load_state(&mut self, _state: &serde_json::Value) -> bool {
+        false
+    }
+    /// Restore a structure [`Self::save_state`] produced while remapping saved [`WindowId`]s to
+    /// live IDs through `remap` and skipping any IDs already present in `claimed` (inserting each
+    /// placed live ID into `claimed`). Returns `true` when `state` was understood.
+    fn load_state_remapped(
+        &mut self,
+        _state: &serde_json::Value,
+        _remap: &BTreeMap<WindowId, WindowId>,
+        _claimed: &mut BTreeSet<WindowId>,
+    ) -> bool {
         false
     }
 }

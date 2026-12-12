@@ -93,6 +93,33 @@ impl PixelSurface {
         }
     }
 
+    /// Queue a newly received zero-copy GPU frame of `width`×`height`: like
+    /// [`Self::push_frame`] it schedules a commit and arms an explicit ack, and it drops any
+    /// CPU frame not yet uploaded (the GPU frame is newer). The handle itself stays with the
+    /// provider (`SurfaceProvider::take_gpu_surface`).
+    pub fn push_gpu_frame(&mut self, width: u32, height: u32, ack: Option<u64>) {
+        self.frame_size = Some((width, height));
+        self.pending = None;
+        self.commit_due = true;
+        if self.ack_mode == AckMode::Explicit {
+            if let Some(serial) = ack {
+                self.pending_ack = Some(ConfigureSerial(serial));
+            }
+        }
+    }
+
+    /// Record that an imported GPU surface of `width`×`height` now backs this surface's
+    /// texture in the compositor (`StageCompositor::import_gpu_surface` succeeded).
+    pub fn mark_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
+        self.presented = Some((width, height, premultiplied));
+    }
+
+    /// Cancel a pending commit when GPU import/upload failed so `poll_commit` does not emit a
+    /// `SurfaceMessage::Commit` or prematurely consume `pending_ack`.
+    pub fn cancel_pending_commit(&mut self) {
+        self.commit_due = false;
+    }
+
     /// Take the pending frame for GPU upload.
     pub fn take_frame(&mut self) -> Option<PixelFrame> {
         self.pending.take()

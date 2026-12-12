@@ -14,6 +14,7 @@ pub const EPOLLOUT: u32 = 4;
 pub const EPOLLERR: u32 = 8;
 pub const EPOLLHUP: u32 = 0x10;
 pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLONESHOT: u32 = 1 << 30;
 pub const EPOLL_CTL_ADD: i32 = 1;
 pub const EPOLL_CTL_DEL: i32 = 2;
 pub const EPOLL_CTL_MOD: i32 = 3;
@@ -24,6 +25,7 @@ pub const LOCK_EX: i32 = 2;
 pub const LOCK_NB: i32 = 4;
 pub const EAGAIN: i32 = 11;
 pub const EINTR: i32 = 4;
+pub const EEXIST: i32 = 17;
 
 #[repr(C)]
 pub struct iovec {
@@ -132,8 +134,85 @@ extern "C" {
 }
 
 pub const MFD_CLOEXEC: u32 = 1;
+pub const MFD_ALLOW_SEALING: u32 = 2;
+pub const F_ADD_SEALS: i32 = 1033;
+pub const F_SEAL_SEAL: i32 = 1;
+pub const F_SEAL_SHRINK: i32 = 2;
+pub const F_SEAL_GROW: i32 = 4;
+pub const F_SEAL_WRITE: i32 = 8;
 pub const O_CLOEXEC: i32 = 0x80000;
 extern "C" {
     pub fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
     pub fn pipe2(fds: *mut i32, flags: i32) -> i32;
 }
+
+// DMA-BUF and DRM syncobj ioctls (zwp_linux_dmabuf_v1, wp_linux_drm_syncobj_v1).
+extern "C" {
+    pub fn ioctl(fd: i32, request: u64, ...) -> i32;
+    pub fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+}
+pub const SEEK_END: i32 = 2;
+/// `struct dma_buf_export_sync_file` / `dma_buf_import_sync_file`: `{ u32 flags; s32 fd }`.
+#[repr(C)]
+pub struct dma_buf_sync_file {
+    pub flags: u32,
+    pub fd: i32,
+}
+pub const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u64 = 0xC008_6202;
+pub const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = 0x4008_6203;
+pub const DMA_BUF_SYNC_READ: u32 = 1;
+
+/// DRM syncobj ioctl argument structs (`drm.h`), sized as the kernel's first version of each.
+#[repr(C)]
+pub struct drm_syncobj_create {
+    pub handle: u32,
+    pub flags: u32,
+}
+#[repr(C)]
+pub struct drm_syncobj_destroy {
+    pub handle: u32,
+    pub pad: u32,
+}
+#[repr(C)]
+pub struct drm_syncobj_handle {
+    pub handle: u32,
+    pub flags: u32,
+    pub fd: i32,
+    pub pad: u32,
+}
+#[repr(C)]
+pub struct drm_syncobj_transfer {
+    pub src_handle: u32,
+    pub dst_handle: u32,
+    pub src_point: u64,
+    pub dst_point: u64,
+    pub flags: u32,
+    pub pad: u32,
+}
+#[repr(C)]
+pub struct drm_syncobj_timeline_array {
+    pub handles: u64,
+    pub points: u64,
+    pub count_handles: u32,
+    pub flags: u32,
+}
+/// `struct drm_syncobj_eventfd` (Linux 6.6+): signal `fd` when `point` of `handle` is available.
+#[repr(C)]
+pub struct drm_syncobj_eventfd {
+    pub handle: u32,
+    pub flags: u32,
+    pub point: u64,
+    pub fd: i32,
+    pub pad: u32,
+}
+pub const DRM_IOCTL_SYNCOBJ_CREATE: u64 = 0xC008_64BF;
+pub const DRM_IOCTL_SYNCOBJ_DESTROY: u64 = 0xC008_64C0;
+pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: u64 = 0xC010_64C1;
+pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: u64 = 0xC010_64C2;
+pub const DRM_IOCTL_SYNCOBJ_TRANSFER: u64 = 0xC020_64CC;
+pub const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: u64 = 0xC018_64CD;
+pub const DRM_IOCTL_SYNCOBJ_EVENTFD: u64 = 0xC018_64CF;
+pub const DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE: u32 = 1;
+pub const DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE: u32 = 1;
+/// `DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE`: the eventfd fires once the point has a fence.
+pub const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE: u32 = 4;

@@ -175,24 +175,20 @@ impl Compositor {
                 .is_some_and(|o| o.iface.name == "wl_surface")
     }
 
-    /// True iff `k` is a live `wl_surface` with an active `xdg_toplevel` role.
-    pub(crate) fn has_live_toplevel(&self, core: &Core, k: SurfKey) -> bool {
+    /// True iff `k` is a live `wl_surface` with an `xdg_toplevel` or `xdg_popup` role.
+    pub(crate) fn has_live_xdg(&self, core: &Core, k: SurfKey) -> bool {
+        if !self.surface_is_live(core, k) {
+            return false;
+        }
         let Some(Obj::Surface(s)) = self.objs.get(&k) else {
             return false;
         };
-        if !core
-            .obj(k.0, k.1)
-            .is_some_and(|o| o.iface.name == "wl_surface")
-        {
-            return false;
-        }
-        let Some(xid) = s.xdg else {
-            return false;
-        };
-        matches!(
-            self.objs.get(&(k.0, xid)),
-            Some(Obj::XdgSurface(x)) if matches!(x.role, xdg::Role::Toplevel(_))
-        )
+        s.xdg.is_some_and(|xid| {
+            matches!(
+                self.objs.get(&(k.0, xid)),
+                Some(Obj::XdgSurface(x)) if !matches!(x.role, xdg::Role::None)
+            )
+        })
     }
 
     /// Pointer enters `k` at surface-local (x, y), leaving the previous surface.

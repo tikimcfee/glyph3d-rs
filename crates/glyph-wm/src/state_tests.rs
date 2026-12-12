@@ -831,3 +831,447 @@ fn layers_for_output_sorts_by_layer_z_band() {
     assert_eq!(placed[0].id, top.expect("top layer"));
     assert_eq!(placed[1].id, overlay.expect("overlay layer"));
 }
+
+// --- M3 Lane C: floating actions, drag_hint_world, restore_snapshot ---
+
+#[test]
+fn move_floating_updates_pose_clamps_offscreen_and_skips_configure() {
+    let (mut s, o, _) = wm();
+    s.add_layer_surface(
+        o,
+        SurfaceId(900),
+        LayerZ::Top,
+        LayerAnchor::TOP_BAR,
+        (0.0, 30.0),
+        [0.0; 4],
+        30.0,
+        KeyboardInteractivity::None,
+    );
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    assert!(!s.is_floating_window(b));
+    assert_eq!(s.floating_rect(b), None);
+
+    s.dispatch(WmAction::ToggleFloating);
+    assert!(s.is_floating_window(b));
+    let initial = s.floating_rect(b).expect("floating rect");
+    s.drain_effects();
+
+    // Move within working area: emits Damage, zero ConfigureWindow.
+    s.dispatch(WmAction::MoveFloating {
+        window: b,
+        x: 120.0,
+        y: 80.0,
+    });
+    let r = s.floating_rect(b).expect("moved rect");
+    close(r.x, 120.0);
+    close(r.y, 80.0);
+    close(s.windows[&b].pose.translation.x, 120.0);
+    close(s.windows[&b].pose.translation.y, -80.0);
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::Damage { output: o }));
+    assert!(
+        configures(&fx).is_empty(),
+        "MoveFloating must not emit ConfigureWindow"
+    );
+
+    // Drag far off the left edge: at least FLOAT_MIN_VISIBLE_PX remains inside working area.
+    s.dispatch(WmAction::MoveFloating {
+        window: b,
+        x: -9999.0,
+        y: 80.0,
+    });
+    let left_r = s.floating_rect(b).unwrap();
+    close(left_r.right(), FLOAT_MIN_VISIBLE_PX);
+
+    // Drag far off the right edge: at least FLOAT_MIN_VISIBLE_PX remains visible.
+    s.dispatch(WmAction::MoveFloating {
+        window: b,
+        x: 9999.0,
+        y: 80.0,
+    });
+    let right_r = s.floating_rect(b).unwrap();
+    close(right_r.x, OUT.0 - FLOAT_MIN_VISIBLE_PX);
+
+    // Drag above the top bar: clamped to working_area.y (30.0).
+    s.dispatch(WmAction::MoveFloating {
+        window: b,
+        x: 100.0,
+        y: -500.0,
+    });
+    close(s.floating_rect(b).unwrap().y, 30.0);
+
+    // Drag far below bottom: at least FLOAT_MIN_VISIBLE_PX stays visible above bottom.
+    s.dispatch(WmAction::MoveFloating {
+        window: b,
+        x: 100.0,
+        y: 9999.0,
+    });
+    close(s.floating_rect(b).unwrap().y, OUT.1 - FLOAT_MIN_VISIBLE_PX);
+
+    // Non-floating window and NaN coordinates are harmless no-ops.
+    let before_a = s.windows[&a].pose;
+    s.dispatch(WmAction::MoveFloating {
+        window: a,
+        x: 50.0,
+        y: 50.0,
+    });
+    assert_eq!(s.windows[&a].pose, before_a);
+    let before_b = s.floating_rect(b).unwrap();
+    s.dispatch(WmAction::MoveFloating {
+        window: b,
+        x: f32::NAN,
+        y: 100.0,
+    });
+    assert_eq!(s.floating_rect(b).unwrap(), before_b);
+    let _ = initial;
+}
+
+#[test]
+fn resize_floating_enforces_floor_constraints_output_max_and_configures() {
+    let (mut s, o, _) = wm();
+    let mut spec = WindowSpec::new(SurfaceId(10), "flt", "test");
+    spec.constraints = SizeConstraints {
+        min_width: 200.0,
+        min_height: 80.0,
+        max_width: Some(700.0),
+        max_height: Some(500.0),
+        step_x: Some(10.0),
+        step_y: None,
+        aspect_ratio: None,
+    };
+    let a = s.open_window(spec).unwrap();
+    s.dispatch(WmAction::ToggleFloating);
+    s.drain_effects();
+
+    // Below min_width / FLOAT_MIN_HEIGHT -> clamped to (200.0, 100.0).
+    s.dispatch(WmAction::ResizeFloating {
+        window: a,
+        x: 50.0,
+        y: 60.0,
+        width: 50.0,
+        height: 40.0,
+    });
+    let r = s.floating_rect(a).unwrap();
+    close(r.x, 50.0);
+    close(r.y, 60.0);
+    close(r.width, 200.0);
+    close(r.height, FLOAT_MIN_HEIGHT);
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::Damage { output: o }));
+    assert_eq!(configures(&fx), vec![a]);
+
+    // Resizing to the exact same clamped size emits Damage but no redundant ConfigureWindow.
+    s.dispatch(WmAction::ResizeFloating {
+        window: a,
+        x: 70.0,
+        y: 80.0,
+        width: 50.0,
+        height: 40.0,
+    });
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::Damage { output: o }));
+    assert!(configures(&fx).is_empty());
+
+    // Step snapping and max_width/max_height constraints apply cleanly.
+    s.dispatch(WmAction::ResizeFloating {
+        window: a,
+        x: 40.0,
+        y: 40.0,
+        width: 357.0,
+        height: 999.0,
+    });
+    let r2 = s.floating_rect(a).unwrap();
+    close(r2.width, 350.0);
+    close(r2.height, 500.0);
+
+    // Output max caps unconstrained windows.
+    let b = open(&mut s, 11);
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: b,
+        x: 0.0,
+        y: 0.0,
+        width: 5000.0,
+        height: 5000.0,
+    });
+    let rb = s.floating_rect(b).unwrap();
+    close(rb.width, OUT.0);
+    close(rb.height, OUT.1);
+}
+
+#[test]
+fn raise_floating_moves_window_to_front_z_and_focuses_it() {
+    let (mut s, o, w1) = wm();
+    let a = open(&mut s, 10);
+    s.dispatch(WmAction::ToggleFloating);
+    let b = open(&mut s, 11);
+    s.dispatch(WmAction::ToggleFloating);
+    assert_eq!(s.workspaces[&w1].floating, vec![a, b]);
+    assert!(s.windows[&b].pose.translation.z > s.windows[&a].pose.translation.z);
+    assert_eq!(s.focused_window(), Some(b));
+
+    s.drain_effects();
+    s.dispatch(WmAction::RaiseFloating(a));
+    assert_eq!(s.workspaces[&w1].floating, vec![b, a]);
+    assert!(s.windows[&a].pose.translation.z > s.windows[&b].pose.translation.z);
+    assert_eq!(s.focused_window(), Some(a));
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::FocusChanged {
+        previous: Some(b),
+        current: Some(a),
+    }));
+    assert!(fx.contains(&WmEffect::Damage { output: o }));
+}
+
+#[test]
+fn drag_hint_world_matches_window_pose_across_bar_scroll_and_rows() {
+    let (mut s, o, w1) = wm();
+    s.add_layer_surface(
+        o,
+        SurfaceId(900),
+        LayerZ::Top,
+        LayerAnchor::TOP_BAR,
+        (0.0, 28.0),
+        [0.0; 4],
+        28.0,
+        KeyboardInteractivity::None,
+    );
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    // Scroll strip so view_offset != 0.
+    settle(&mut s);
+    let view_offset = s.workspaces[&w1].view_offset;
+    assert!(view_offset > 0.0);
+
+    // Verify strip-to-world parity for a placed window `a`:
+    let ws1 = &s.workspaces[&w1];
+    let win_a = &s.windows[&a];
+    close(
+        win_a.pose.translation.x,
+        ws1.world_origin.x - ws1.view_offset + win_a.local_rect.x,
+    );
+    close(
+        win_a.pose.translation.y,
+        ws1.world_origin.y - win_a.local_rect.y,
+    );
+
+    // Dragging `c` onto the top of `a`'s column yields a world-Y-down hint matching `a`'s world top-left.
+    let strip_pt = Vec2::new(
+        win_a.local_rect.x + win_a.local_rect.width * 0.5,
+        win_a.local_rect.y + 5.0,
+    );
+    let world_hint = s.drag_hint_world(c, w1, strip_pt).expect("drag hint");
+    // glyph-compose renders drag_hint with Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)),
+    // mapping (hint.x, hint.y) -> world (hint.x, -hint.y).
+    let compose_world_tl = Vec2::new(world_hint.x, -world_hint.y);
+    close(compose_world_tl.x, win_a.pose.translation.x);
+    close(compose_world_tl.y, win_a.pose.translation.y);
+    close(world_hint.width, win_a.local_rect.width);
+
+    // Also verify on a second workspace row (non-zero row_y offset).
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::MoveDir(Direction::Down));
+    let w2 = ws_of(&s, b);
+    assert_ne!(w2, w1);
+    let win_b = &s.windows[&b];
+    let pt2 = Vec2::new(
+        win_b.local_rect.x + win_b.local_rect.width * 0.5,
+        win_b.local_rect.y + 5.0,
+    );
+    let hint2 = s.drag_hint_world(c, w2, pt2).expect("row 2 drag hint");
+    close(hint2.x, win_b.pose.translation.x);
+    close(-hint2.y, win_b.pose.translation.y);
+}
+
+#[test]
+fn restore_snapshot_reconstructs_workspaces_tabs_widths_floating_and_handles_missing_and_extra() {
+    // Build rich source state: 2 workspaces, tabbed column, custom width preset, tags,
+    // floating rect, non-zero view_offset, Perspective projection.
+    let (mut src, o_src, w1_src) = wm();
+    let a = open(&mut src, 10);
+    let b = open(&mut src, 11);
+    let c = open(&mut src, 12);
+    let flt = open(&mut src, 13);
+
+    // Stack a+b as tabbed column and cycle width preset.
+    src.dispatch(WmAction::FocusWindow(b));
+    src.dispatch(WmAction::ConsumeOrExpel(Side::Left));
+    src.dispatch(WmAction::ToggleTabbed);
+    src.dispatch(WmAction::CycleWidthPreset { forward: true });
+    src.dispatch(WmAction::SetWorkspaceTag {
+        workspace: w1_src,
+        key: "role".into(),
+        value: "code".into(),
+    });
+    // Float `flt` at an explicit position/size.
+    src.dispatch(WmAction::FocusWindow(flt));
+    src.dispatch(WmAction::ToggleFloating);
+    src.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 210.0,
+        y: 110.0,
+        width: 360.0,
+        height: 240.0,
+    });
+    // Put `c` on a named second workspace "docs".
+    src.dispatch(WmAction::CreateWorkspace {
+        output: o_src,
+        name: "docs".into(),
+    });
+    let docs_src = src.active_workspace().unwrap();
+    src.dispatch(WmAction::DropWindow {
+        window: c,
+        workspace: docs_src,
+        local_x: 10.0,
+        local_y: 10.0,
+    });
+    src.workspaces.get_mut(&w1_src).unwrap().view_offset = 42.0;
+    src.workspaces.get_mut(&w1_src).unwrap().target_view_offset = 42.0;
+    src.dispatch(WmAction::SwitchWorkspace(w1_src));
+    src.dispatch(WmAction::FocusWindow(b));
+    src.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+
+    let expected_tab_width = src.windows[&b].bounds.width;
+    let snap = src.snapshot();
+
+    // Fresh target WM with remapped live IDs + one extra live window `extra` (and `c` missing!).
+    let (mut dst, o_dst, _) = wm();
+    let la = open(&mut dst, 100);
+    let lb = open(&mut dst, 101);
+    let lflt = open(&mut dst, 102);
+    let extra = open(&mut dst, 103);
+    dst.drain_effects();
+
+    let mut remap = BTreeMap::new();
+    remap.insert(a, la);
+    remap.insert(b, lb);
+    remap.insert(flt, lflt);
+    // `c` intentionally omitted (missing on reload).
+
+    assert!(dst.restore_snapshot(&snap, &remap));
+    let fx = dst.drain_effects();
+    assert!(fx.contains(&WmEffect::ProjectionChanged {
+        output: o_dst,
+        projection: CameraProjection::Perspective,
+    }));
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, WmEffect::WorkspaceChanged { output, .. } if *output == o_dst)));
+    assert!(fx.contains(&WmEffect::Damage { output: o_dst }));
+
+    assert_eq!(dst.projection, CameraProjection::Perspective);
+    assert_eq!(dst.focused_window(), Some(lb));
+
+    // Active workspace preserved tags, refit view_offset cleanly onto active col 0,
+    // tabbed column of [la, lb], and width preset.
+    let active_ws = dst.active_workspace().unwrap();
+    assert_eq!(dst.workspaces[&active_ws].tags["role"], "code");
+    close(dst.workspaces[&active_ws].view_offset, 0.0);
+    close(dst.workspaces[&active_ws].target_view_offset, 0.0);
+    assert_eq!(dst.tab_siblings(lb), vec![la, lb]);
+    close(dst.windows[&lb].bounds.width, expected_tab_width);
+    assert!(dst.windows[&lb].visible && !dst.windows[&la].visible);
+
+    // Floating window restored with its saved floating_rect.
+    assert!(dst.is_floating_window(lflt));
+    let flt_rect = dst.floating_rect(lflt).expect("restored floating rect");
+    close(flt_rect.x, 210.0);
+    close(flt_rect.y, 110.0);
+    close(flt_rect.width, 360.0);
+    close(flt_rect.height, 240.0);
+
+    // Named workspace "docs" survived empty even though `c` was missing.
+    assert!(dst
+        .workspaces
+        .values()
+        .any(|ws| ws.named && ws.name == "docs"));
+
+    // Unmapped extra live window was never orphaned: placed safely on active workspace.
+    assert_eq!(dst.window_workspace.get(&extra), Some(&active_ws));
+    assert!(dst.workspaces[&active_ws].layout.windows().contains(&extra));
+}
+
+#[test]
+fn restore_snapshot_falls_back_cleanly_on_corrupt_layout_state_and_bad_version() {
+    let (mut src, _, _) = wm();
+    let a = open(&mut src, 10);
+    let b = open(&mut src, 11);
+    let mut snap = src.snapshot();
+
+    // Corrupt layout_state JSON in various ways: must never panic and must place a, b in order.
+    for corrupt in [
+        serde_json::json!("not an object"),
+        serde_json::json!({"bogus": 42}),
+        serde_json::json!({"columns": "wrong-type"}),
+        serde_json::json!({"columns": []}),
+    ] {
+        snap.workspaces[0].layout_state = Some(corrupt);
+        let (mut dst, _, _) = wm();
+        let la = open(&mut dst, 20);
+        let lb = open(&mut dst, 21);
+        let mut remap = BTreeMap::new();
+        remap.insert(a, la);
+        remap.insert(b, lb);
+        assert!(dst.restore_snapshot(&snap, &remap));
+        let ws = dst.active_workspace().unwrap();
+        assert_eq!(dst.workspaces[&ws].layout.windows(), vec![la, lb]);
+    }
+
+    // Unsupported version is rejected without mutating state.
+    let (mut dst, _, _) = wm();
+    let la = open(&mut dst, 30);
+    snap.version = 99;
+    let mut remap = BTreeMap::new();
+    remap.insert(a, la);
+    assert!(!dst.restore_snapshot(&snap, &remap));
+    assert_eq!(dst.windows.len(), 1);
+}
+
+#[test]
+fn restore_snapshot_refits_offscreen_view_offset_clamps_floating_and_isolates_fullscreen() {
+    let (mut src, _o_src, w1_src) = wm();
+    let a = open(&mut src, 10);
+    let b = open(&mut src, 11);
+    let flt = open(&mut src, 12);
+    src.dispatch(WmAction::FocusWindow(flt));
+    src.dispatch(WmAction::ToggleFloating);
+    // Scroll far right and save a snapshot with huge offscreen offset + corrupt sub-min floating rect.
+    src.workspaces.get_mut(&w1_src).unwrap().view_offset = 4000.0;
+    src.workspaces.get_mut(&w1_src).unwrap().target_view_offset = 4000.0;
+    let mut snap = src.snapshot();
+    if let Some(ws_snap) = snap.workspaces.iter_mut().find(|w| w.id == w1_src) {
+        ws_snap.fullscreen_window = Some(b);
+    }
+    if let Some(flt_snap) = snap.windows.iter_mut().find(|w| w.id == flt) {
+        flt_snap.local_rect = Rect2D::new(-9999.0, -9999.0, 0.001, 0.001);
+    }
+
+    let (mut dst, _, _) = wm();
+    let la = open(&mut dst, 100);
+    let lb = open(&mut dst, 101);
+    let lflt = open(&mut dst, 102);
+    let mut remap = BTreeMap::new();
+    remap.insert(a, la);
+    remap.insert(b, lb);
+    remap.insert(flt, lflt);
+    assert!(dst.restore_snapshot(&snap, &remap));
+
+    // Surviving window must NOT sit off-screen at x = -4000; fullscreen sets saved_view_offset.
+    let active_ws = dst.active_workspace().unwrap();
+    let ws = &dst.workspaces[&active_ws];
+    assert!(
+        ws.view_offset >= 0.0 && ws.view_offset < 1200.0,
+        "restored view_offset should refit onto surviving strip: {}",
+        ws.view_offset
+    );
+    assert_eq!(ws.fullscreen_window, Some(lb));
+    assert!(ws.saved_view_offset.is_some());
+
+    // Sub-minimum floating rect must be clamped to >= FLOAT_MIN_* and inside working area.
+    let rect = dst.floating_rect(lflt).expect("floating rect");
+    assert!(rect.width >= FLOAT_MIN_WIDTH);
+    assert!(rect.height >= FLOAT_MIN_HEIGHT);
+    assert!(rect.y >= 0.0);
+}

@@ -6,9 +6,13 @@
 //! constants compile, keeping wgpu out of the dependency tree.
 
 pub mod budget;
+pub mod external;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
 
+#[cfg(feature = "wgpu")]
+pub use external::query_dmabuf_capabilities;
+pub use external::DmabufCapabilities;
 #[cfg(feature = "wgpu")]
 pub use gpu::*;
 

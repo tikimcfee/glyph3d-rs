@@ -492,6 +492,11 @@ fn required_device_features(
     if adapter_features.contains(wgpu::Features::PIPELINE_CACHE) {
         required |= wgpu::Features::PIPELINE_CACHE;
     }
+    // Zero-copy Linux Vulkan DMA-BUF import (`VK_KHR_external_memory_fd`,
+    // `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`).
+    if adapter_features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
+        required |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    }
     required
 }
 

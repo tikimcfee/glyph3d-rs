@@ -2,14 +2,17 @@
 //! seat input. It implements `Handler` and talks to the host through `UiEvent`s (out) and
 //! methods taking `&mut Core` (in). No rendering and no threads here.
 //!
-//! Only `wl_shm` buffers are accepted: `zwp_linux_dmabuf_v1` and explicit sync are not ported
-//! (the public `WaylandEvent` carries CPU pixels only), so GPU clients fall back to `wl_shm`.
+//! Buffers are `wl_shm` (copied whole at commit) or, once [`Compositor::enable_dmabuf`] ran,
+//! single-plane `zwp_linux_dmabuf_v1` buffers handed over as fds, with implicit or
+//! `wp_linux_drm_syncobj_v1` explicit synchronization (`dmabuf`, `syncobj`).
 pub(crate) mod data;
+pub(crate) mod dmabuf;
 pub mod geom;
 pub use data::Board;
 mod ext;
 mod input;
 mod surface;
+pub(crate) mod syncobj;
 pub mod xdg;
 
 use crate::linux::core::{ClientId, Core, Fatal, Handler, ObjRef};
@@ -37,12 +40,14 @@ pub enum BufferUpdate {
     Keep,
     Detach,
     Attach(Frame),
+    /// A DMA-BUF, held in the queue until its writer's fence signalled.
+    Dmabuf(dmabuf::DmabufCommit),
 }
 
 #[derive(Debug)]
 #[expect(
     dead_code,
-    reason = "the full compositor event set; the public contract forwards toplevels, frames and the clipboard"
+    reason = "the full compositor event set; the public contract forwards a subset of each"
 )]
 pub enum UiEvent {
     /// `size` is the surface's logical size (0x0 without a buffer); `src` the viewport crop in buffer pixels.
@@ -113,6 +118,10 @@ pub enum UiEvent {
         surface: SurfKey,
         rect: Rect,
     },
+    /// The host dismissed the popup (`xdg_popup.popup_done` sent); the client destroys it next.
+    PopupDismissed {
+        surface: SurfKey,
+    },
     /// The surface's role object or the surface is gone.
     SurfaceGone {
         surface: SurfKey,
@@ -135,6 +144,33 @@ pub enum UiEvent {
         text: String,
     },
 }
+impl UiEvent {
+    /// The client an event belongs to (`None` for the clipboard, which is the seat's).
+    pub(crate) fn client(&self) -> Option<ClientId> {
+        match self {
+            Self::Commit { surface, .. }
+            | Self::ToplevelNew { surface }
+            | Self::ToplevelGone { surface }
+            | Self::ToplevelTitle { surface, .. }
+            | Self::ToplevelAppId { surface, .. }
+            | Self::ToplevelLimits { surface, .. }
+            | Self::ToplevelRequest { surface, .. }
+            | Self::WindowGeometry { surface, .. }
+            | Self::AckConfigure { surface, .. }
+            | Self::Mapped { surface }
+            | Self::Unmapped { surface }
+            | Self::PopupNew { surface, .. }
+            | Self::PopupMoved { surface, .. }
+            | Self::PopupDismissed { surface }
+            | Self::SurfaceGone { surface } => Some(surface.0),
+            Self::SubsurfaceTree { parent, .. } => Some(parent.0),
+            Self::SetCursor { client, .. } | Self::SetCursorShape { client, .. } => Some(*client),
+            Self::ClientGone(c) => Some(*c),
+            Self::Selection { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToplevelRequest {
     Move,
@@ -214,6 +250,15 @@ pub(crate) enum Obj {
     DataOffer {
         generation: u64,
     },
+    SyncSurface {
+        surface: u32,
+    },
+    Timeline(Arc<syncobj::TimelineHandle>),
+    DmaParams(Box<dmabuf::Params>),
+    DmaBuffer {
+        instance_id: u64,
+        data: Arc<dmabuf::DmabufBuffer>,
+    },
 }
 
 pub struct Compositor {
@@ -230,6 +275,20 @@ pub struct Compositor {
     pub(crate) scale: f64,
     pub(crate) fractional: Vec<(ClientId, u32)>,
     pub(crate) outputs: Vec<(ClientId, u32)>,
+    pub(crate) dmabuf: Option<dmabuf::DmabufState>,
+    pub(crate) drm: Option<Arc<syncobj::Drm>>,
+    /// Monotonic per-commit counter for DMA-BUF release matching.
+    pub(crate) next_commit_id: u64,
+    /// Monotonic per-`wl_buffer` object instance counter (prevents ID-reuse aliasing).
+    pub(crate) next_buffer_instance: u64,
+    /// Outstanding DMA-BUF commits awaiting `buffer_done`, keyed by unique `commit_id`.
+    pub(crate) pending_commits: HashMap<u64, dmabuf::PendingDmabufCommit>,
+    /// Live (non-destroyed) DMA-BUF `wl_buffer` instances -> outstanding commit count.
+    pub(crate) live_buffer_commits: HashMap<u64, usize>,
+    /// Clients currently blocked behind an unsignalled acquire fence (for socket backpressure).
+    pub(crate) blocked_clients: Vec<ClientId>,
+    /// What the events held behind a fence wait on (see [`Compositor::take_events`]).
+    pub(crate) gates: Vec<dmabuf::Gate>,
 }
 
 impl Compositor {
@@ -263,11 +322,37 @@ impl Compositor {
             scale: 1.0,
             fractional: Vec::new(),
             outputs: Vec::new(),
+            dmabuf: None,
+            drm: None,
+            next_commit_id: 1,
+            next_buffer_instance: 1,
+            pending_commits: HashMap::new(),
+            live_buffer_commits: HashMap::new(),
+            blocked_clients: Vec::new(),
+            gates: Vec::new(),
         })
     }
-    /// The events queued since the last call, in order.
-    pub fn take_events(&mut self) -> Vec<UiEvent> {
-        std::mem::take(&mut self.events)
+    pub(crate) fn alloc_commit_id(&mut self) -> u64 {
+        let id = self.next_commit_id;
+        self.next_commit_id = self.next_commit_id.wrapping_add(1).max(1);
+        id
+    }
+    pub(crate) fn alloc_buffer_instance(&mut self) -> u64 {
+        let id = self.next_buffer_instance;
+        self.next_buffer_instance = self.next_buffer_instance.wrapping_add(1).max(1);
+        id
+    }
+    /// Count file descriptors currently held by `c`'s live compositor objects.
+    pub(crate) fn client_fd_count(&self, c: ClientId) -> usize {
+        self.objs
+            .iter()
+            .filter(|((client, _), _)| *client == c)
+            .map(|(_, obj)| match obj {
+                Obj::Pool(_) | Obj::DmaBuffer { .. } => 1,
+                Obj::DmaParams(p) => p.plane_count(),
+                _ => 0,
+            })
+            .sum()
     }
     pub(crate) fn surface(&mut self, k: SurfKey) -> Option<&mut surface::Surface> {
         match self.objs.get_mut(&k) {
@@ -311,6 +396,7 @@ impl Handler for Compositor {
                 self.outputs.push((c, id));
                 self.send_output(core, c, id, version)
             }
+            "zwp_linux_dmabuf_v1" => self.dmabuf_bind(core, c, id, version),
             _ => {}
         }
         Ok(())
@@ -384,6 +470,12 @@ impl Handler for Compositor {
                 }
             }
             "wl_shm_pool" => self.pool_request(core, c, o, op, &args)?,
+            "zwp_linux_dmabuf_v1" | "zwp_linux_buffer_params_v1" => {
+                self.dmabuf_request(core, c, o, op, &mut args)?
+            }
+            "wp_linux_drm_syncobj_manager_v1"
+            | "wp_linux_drm_syncobj_surface_v1"
+            | "wp_linux_drm_syncobj_timeline_v1" => self.syncobj_request(c, o, op, &mut args)?,
             "wl_buffer" => {}
             "wl_surface" => self.surface_request(core, c, o, op, &args)?,
             "wl_subcompositor" => {
@@ -416,6 +508,12 @@ impl Handler for Compositor {
         self.parent_popup_bounds.retain(|(k, _), _| *k != c);
         self.input.client_gone(c);
         self.data_client_gone(c);
+        // Purge all queued/gated events and pending commits for `c` before emitting `ClientGone`,
+        // dropping all `Arc<TimelineHandle>`s immediately so disconnect never stalls behind a
+        // 2s acquire fence or polls a freed handle.
+        self.events.retain(|e| e.client() != Some(c));
+        self.pending_commits.retain(|_, p| p.client != c);
+        self.blocked_clients.retain(|&k| k != c);
         self.events.push(UiEvent::ClientGone(c));
     }
 }

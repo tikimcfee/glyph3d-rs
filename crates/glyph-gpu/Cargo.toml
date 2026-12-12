@@ -17,6 +17,7 @@ wgpu = [
     "dep:glyph-field",
     "glyph-field/wgpu",
     "dep:ash",
+    "dep:libc",
 ]
 
 [dependencies]
@@ -30,6 +31,10 @@ glyph-field = { path = "../glyph-field", default-features = false, optional = tr
 # read through wgpu-hal's Vulkan adapter. The version wgpu-hal itself links.
 [target.'cfg(not(any(target_vendor = "apple", target_family = "wasm")))'.dependencies]
 ash = { version = "0.38", optional = true }
+
+# DMA-BUF capability query (`external.rs`): `makedev` for the DRM node's `dev_t`.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 bytemuck = "1"

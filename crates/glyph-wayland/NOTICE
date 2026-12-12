@@ -5,10 +5,11 @@ Makepad B.V.), decoupled from Makepad's runtime and adapted to sit strictly
 behind `glyph-port` in `glyph3d-rs`.
 
 Adapted from: `src/xkb/` (from `libs/xkb_keymap`), `src/linux/` (from
-`libs/wayland_server`; `proto.rs` is its generated protocol table), and the
-ported tests under both. Not carried over: zwp_linux_dmabuf_v1 and
-wp_linux_drm_syncobj (`compositor/{dmabuf,syncobj}.rs`) and the ABGR/XBGR
-shm formats.
+`libs/wayland_server`; `proto.rs` is its generated protocol table), including
+zwp_linux_dmabuf_v1 v4 and wp_linux_drm_syncobj_v1 explicit sync
+(`src/linux/compositor/{dmabuf,syncobj}.rs` from `compositor/{dmabuf,syncobj}.rs`,
+with the DMA-BUF and DRM syncobj ioctls in `src/linux/sys.rs` from `sys.rs`),
+and the ported tests under both. Not carried over: the ABGR/XBGR shm formats.
 
 The Makepad license follows.
 

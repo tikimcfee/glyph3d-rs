@@ -14,9 +14,10 @@ pub use repo_scene::{Scene3DProvider, DEFAULT_SCENE_DEPTH};
 pub use terminal::{TerminalHub, TerminalProvider, DEFAULT_CELL_SIZE};
 pub use wayland::{spawn_wayland_app, w3c_code_to_evdev, WaylandManager, WaylandSurfaceProvider};
 
-use glyph_compose::StageCompositor;
+use glyph_compose::{StageCompositor, SurfaceOverlay};
 use glyph_gpu::gpu::GpuContext;
-use glyph_port::{PixelFrame, SurfaceProvider};
+use glyph_port::{GpuSurfaceHandle, PixelFrame, SurfaceProvider};
+use wayland::ChildContent;
 
 /// Concrete host provider slot managed by [`crate::app::StageApp`].
 pub enum HostProvider {
@@ -91,14 +92,23 @@ impl HostProvider {
         let Some(frame) = self.as_provider_mut().take_pixel_frame() else {
             return false;
         };
-        let Some(px) = self.pixel_surface_mut() else {
+        let Some(texture_id) = self.pixel_surface_mut().map(|px| px.texture_id()) else {
             return false;
         };
-        let texture_id = px.texture_id();
         if upload(texture_id, &frame) {
-            px.mark_presented(&frame);
+            match self {
+                Self::Wayland(w) => w.mark_shm_presented(&frame),
+                _ => {
+                    if let Some(px) = self.pixel_surface_mut() {
+                        px.mark_presented(&frame);
+                    }
+                }
+            }
             true
         } else {
+            if let Some(px) = self.pixel_surface_mut() {
+                px.cancel_pending_commit();
+            }
             log::debug!(
                 "glyph-host: upload of {}x{} frame to texture {texture_id} refused",
                 frame.width,
@@ -108,9 +118,120 @@ impl HostProvider {
         }
     }
 
-    /// Upload any pending pixel frame via `StageCompositor::upload_pixel_frame`.
+    /// Import any pending zero-copy GPU surface handle (Linux DMA-BUF or macOS IOSurface) via
+    /// `import(texture_id, handle)`. Returns `true` when an import succeeded.
+    pub fn upload_gpu_with(
+        &mut self,
+        import: &mut dyn FnMut(u64, GpuSurfaceHandle) -> Result<(), String>,
+    ) -> bool {
+        let Some(handle) = self.as_provider_mut().take_gpu_surface() else {
+            return false;
+        };
+        let (width, height) = handle.size_px();
+        let premultiplied = handle.premultiplied();
+        let Some(texture_id) = self.pixel_surface_mut().map(|px| px.texture_id()) else {
+            return false;
+        };
+        match import(texture_id, handle) {
+            Ok(()) => {
+                match self {
+                    Self::Wayland(w) => w.mark_gpu_presented(width, height, premultiplied),
+                    Self::ExternalRing(r) => r.mark_gpu_presented(width, height, premultiplied),
+                    Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) => {}
+                }
+                true
+            }
+            Err(err) => {
+                log::warn!(
+                    "glyph-host: zero-copy GPU import of {width}x{height} surface to texture {texture_id} failed: {err}"
+                );
+                match self {
+                    Self::Wayland(w) => w.mark_gpu_import_failed(),
+                    Self::ExternalRing(r) => r.mark_gpu_import_failed(err),
+                    Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) => {}
+                }
+                false
+            }
+        }
+    }
+
+    /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame into
+    /// `StageCompositor`.
     pub fn upload_pixels(&mut self, gpu: &GpuContext, compositor: &mut StageCompositor) -> bool {
-        self.upload_pixels_with(&mut |id, frame| compositor.upload_pixel_frame(gpu, id, frame))
+        let imported =
+            self.upload_gpu_with(&mut |id, handle| compositor.import_gpu_surface(gpu, id, handle));
+        let uploaded =
+            self.upload_pixels_with(&mut |id, frame| compositor.upload_pixel_frame(gpu, id, frame));
+        imported || uploaded
+    }
+
+    /// Synchronize child surfaces (Wayland `wl_subsurface` & `xdg_popup`) with `StageCompositor`:
+    /// frees stale child textures and uploads/imports pending child buffers.
+    pub fn sync_child_surfaces(
+        &mut self,
+        gpu: &GpuContext,
+        compositor: &mut StageCompositor,
+        alloc_tex_id: &mut dyn FnMut() -> u64,
+    ) -> bool {
+        let Self::Wayland(w) = self else {
+            return false;
+        };
+        let mut changed = false;
+        for stale_id in w.stale_child_texture_ids() {
+            compositor.unregister_texture(stale_id);
+            changed = true;
+        }
+        for upload in w.take_child_uploads(alloc_tex_id) {
+            match upload.content {
+                ChildContent::Pixels(frame) => {
+                    if compositor.upload_pixel_frame(gpu, upload.texture_id, &frame) {
+                        w.mark_child_presented(
+                            upload.surface_key,
+                            frame.width,
+                            frame.height,
+                            frame.premultiplied,
+                        );
+                        changed = true;
+                    }
+                }
+                ChildContent::Gpu(handle) => {
+                    let (width, height) = handle.size_px();
+                    let premul = handle.premultiplied();
+                    match compositor.import_gpu_surface(gpu, upload.texture_id, handle) {
+                        Ok(()) => {
+                            w.mark_child_presented(upload.surface_key, width, height, premul);
+                            changed = true;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "glyph-host: child surface {:?} DMA-BUF import failed: {err}",
+                                upload.surface_key
+                            );
+                            w.mark_child_import_failed(upload.surface_key);
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Child textured overlays (`wl_subsurface` and `xdg_popup`) belonging to this surface.
+    #[must_use]
+    pub fn overlays(&self) -> Vec<SurfaceOverlay> {
+        match self {
+            Self::Wayland(w) => w.overlays(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Total zero-copy DMA-BUF frames presented by this provider (Wayland diagnostics).
+    #[must_use]
+    pub fn dmabuf_frames_presented(&self) -> u64 {
+        match self {
+            Self::Wayland(w) => w.dmabuf_frames_presented(),
+            _ => 0,
+        }
     }
 
     /// Send queued commands to the nested Wayland server or SurfacePort producer.
@@ -148,10 +269,24 @@ impl HostProvider {
         }
     }
 
+    /// Drain retired DMA-BUF `(surface, buffer_id, commit_id)`s that were sampled on the GPU and
+    /// must wait for `gpu.queue.on_submitted_work_done` before sending `BufferDone`.
+    pub fn take_retired_buffers(&mut self) -> Vec<(glyph_wayland::SurfaceKey, u32, u64)> {
+        match self {
+            Self::Wayland(w) => w.take_retired_buffers(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Unregister any GPU texture owned by this provider from `compositor`.
     pub fn unregister_gpu(&mut self, compositor: &mut StageCompositor) {
         if let Self::Scene3D(s) = self {
             s.unregister_texture(compositor);
+        } else if let Self::Wayland(w) = self {
+            compositor.unregister_texture(w.pixels().texture_id());
+            for child_id in w.drain_all_child_texture_ids() {
+                compositor.unregister_texture(child_id);
+            }
         } else if let Some(px) = self.pixel_surface_mut() {
             compositor.unregister_texture(px.texture_id());
         }

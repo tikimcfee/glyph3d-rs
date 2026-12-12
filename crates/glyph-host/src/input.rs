@@ -30,6 +30,8 @@ pub enum HostKeyCommand {
     ResetCamera,
     /// Open or close the live command palette.
     TogglePalette,
+    /// Save the current WM layout and session bindings to disk.
+    SaveState,
     /// Launch an app into the nested Wayland compositor.
     LaunchApp(Vec<String>),
 }
@@ -61,7 +63,7 @@ pub fn wm_chord_held(mods: Modifiers, wm_mod: StageModKey) -> bool {
 /// - `Mod+←/→/↑/↓`: focus neighbor; `Mod+Shift+←/→/↑/↓`: move window
 /// - `Mod+[` / `Mod+]`: consume or expel left/right
 /// - `Mod+R` / `Mod+Shift+R`: cycle width preset forward / backward
-/// - `Mod+F`: toggle full width; `Mod+↵`: toggle fullscreen
+/// - `Mod+F`: toggle full width; `Mod+Shift+F` or `Mod+V`: toggle floating; `Mod+↵`: toggle fullscreen
 /// - `Mod+T` or `Mod+E`: toggle tabbed (`T` stays clear of KDE's `Super+E`)
 /// - `Mod+O`: toggle overview; `Mod+Shift+O`: open a second output window
 /// - `Mod+3` or `Mod+P`: toggle Ortho ↔ Perspective 3D (`3` stays clear of KDE's `Super+P`)
@@ -97,6 +99,9 @@ pub fn match_wm_keybind(
         (KeyCode::KeyR, true) => HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: false }),
 
         (KeyCode::KeyF, false) => HostKeyCommand::Wm(WmAction::ToggleFullWidth),
+        (KeyCode::KeyF, true) | (KeyCode::KeyV, false) => {
+            HostKeyCommand::Wm(WmAction::ToggleFloating)
+        }
         (KeyCode::KeyT | KeyCode::KeyE, false) => HostKeyCommand::Wm(WmAction::ToggleTabbed),
         (KeyCode::Enter, false) => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
         (KeyCode::KeyO, false) => HostKeyCommand::Wm(WmAction::ToggleOverview),
@@ -261,6 +266,16 @@ pub struct HudHitRegion {
     pub draw_list: UiDrawList,
 }
 
+/// Active unclipped popup overlay region on a window's content plane (may extend past the window
+/// slab bounds, e.g. dropdown or context menus overhanging an adjacent column or background).
+#[derive(Clone, Copy, Debug)]
+pub struct PopupHitRegion {
+    pub window: WindowId,
+    pub surface: SurfaceId,
+    /// Popup bounds in parent window's content-local coordinates (Y-down, origin below titlebar).
+    pub content_rect: Rect2D,
+}
+
 /// Active pointer hover owner tracked by [`PointerRouter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoverOwner {
@@ -348,6 +363,35 @@ impl PointerRouter {
         hud_layers: &[HudHitRegion],
         titlebar_height: f32,
     ) -> PointerMotionResult {
+        self.route_motion_with_popups(
+            output_id,
+            screen_px,
+            viewport,
+            camera,
+            wm,
+            hud_layers,
+            &[],
+            titlebar_height,
+        )
+    }
+
+    /// Like [`Self::route_motion`], also hit-testing unclipped `popups` ahead of window slabs so
+    /// popup menus overhanging a parent window remain hoverable.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure pointer router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"
+    )]
+    pub fn route_motion_with_popups(
+        &mut self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        hud_layers: &[HudHitRegion],
+        popups: &[PopupHitRegion],
+        titlebar_height: f32,
+    ) -> PointerMotionResult {
         if let Some((cap_win, cap_sid, _)) = self.captured {
             let local = project_onto_window_content(
                 screen_px,
@@ -380,6 +424,7 @@ impl PointerRouter {
             camera,
             wm,
             hud_layers,
+            popups,
             titlebar_height,
         );
 
@@ -428,6 +473,40 @@ impl PointerRouter {
         button: MouseButton,
         pressed: bool,
     ) -> PointerButtonResult {
+        self.route_button_with_popups(
+            output_id,
+            screen_px,
+            viewport,
+            camera,
+            wm,
+            hud_layers,
+            &[],
+            title_bars,
+            titlebar_height,
+            button,
+            pressed,
+        )
+    }
+
+    /// Like [`Self::route_button`], also hit-testing unclipped `popups` ahead of window slabs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure pointer router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"
+    )]
+    pub fn route_button_with_popups(
+        &mut self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        hud_layers: &[HudHitRegion],
+        popups: &[PopupHitRegion],
+        title_bars: &HashMap<WindowId, UiDrawList>,
+        titlebar_height: f32,
+        button: MouseButton,
+        pressed: bool,
+    ) -> PointerButtonResult {
         let mut surface_events = Vec::new();
 
         // Release goes to the captured drag surface first so press/release always pair cleanly.
@@ -461,6 +540,7 @@ impl PointerRouter {
                         camera,
                         wm,
                         hud_layers,
+                        popups,
                         titlebar_height,
                     );
                     if new_owner != Some(HoverOwner::WindowSurface(cap_win, cap_sid)) {
@@ -483,6 +563,7 @@ impl PointerRouter {
             camera,
             wm,
             hud_layers,
+            popups,
             titlebar_height,
         );
 
@@ -574,6 +655,38 @@ impl PointerRouter {
         dx: f32,
         dy: f32,
     ) -> Option<(SurfaceId, SurfaceInput)> {
+        self.route_scroll_with_popups(
+            output_id,
+            screen_px,
+            viewport,
+            camera,
+            wm,
+            hud_layers,
+            &[],
+            titlebar_height,
+            dx,
+            dy,
+        )
+    }
+
+    /// Like [`Self::route_scroll`], also hit-testing unclipped `popups` ahead of window slabs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure scroll router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"
+    )]
+    pub fn route_scroll_with_popups(
+        &mut self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        hud_layers: &[HudHitRegion],
+        popups: &[PopupHitRegion],
+        titlebar_height: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Option<(SurfaceId, SurfaceInput)> {
         let (owner, _, local_opt) = resolve_hit(
             output_id,
             screen_px,
@@ -581,6 +694,7 @@ impl PointerRouter {
             camera,
             wm,
             hud_layers,
+            popups,
             titlebar_height,
         );
         match owner {
@@ -618,16 +732,67 @@ fn project_onto_window_content(
         return None;
     }
     let t = -local_origin.z / local_dir.z;
+    if t < 0.0 {
+        return None;
+    }
     let hit = local_origin + local_dir * t;
     let th = if win.flags.fullscreen {
         0.0
     } else {
         titlebar_height
     };
-    Some(Vec2::new(hit.x, (-hit.y - th).max(0.0)))
+    Some(Vec2::new(hit.x, -hit.y - th))
 }
 
-/// Resolve screen-space HUD layers first, then cast a 3D world ray into [`WmState::hit_test_ray`].
+/// Hit-test active unclipped popup overlays at `screen_px` (topmost first). Used by `StageApp`
+/// ahead of `DragController` so clicks/hovers on popups overhanging another window's titlebar or
+/// resize border always go to the popup instead of starting a drag.
+#[must_use]
+pub fn hit_popup_region(
+    screen_px: Vec2,
+    viewport: (f32, f32),
+    camera: &StageCamera,
+    wm: &WmState,
+    popups: &[PopupHitRegion],
+    titlebar_height: f32,
+) -> Option<(WindowId, SurfaceId, Vec2)> {
+    let ray = camera.screen_ray(screen_px, viewport);
+    for popup in popups.iter().rev() {
+        let Some(win) = wm.windows.get(&popup.window) else {
+            continue;
+        };
+        if !win.visible {
+            continue;
+        }
+        let local_origin = win.pose.inverse_transform_point(ray.origin);
+        let local_dir = win.pose.inverse_transform_dir(ray.dir);
+        if local_dir.z.abs() < 1e-6 {
+            continue;
+        }
+        let t = -local_origin.z / local_dir.z;
+        if t < 0.0 {
+            continue;
+        }
+        let hit = local_origin + local_dir * t;
+        let th = if win.flags.fullscreen {
+            0.0
+        } else {
+            titlebar_height
+        };
+        let content_local = Vec2::new(hit.x, -hit.y - th);
+        if popup.content_rect.contains(content_local) {
+            return Some((popup.window, popup.surface, content_local));
+        }
+    }
+    None
+}
+
+/// Resolve screen-space HUD layers first, then unclipped popup overlays (topmost first),
+/// then cast a 3D world ray into [`WmState::hit_test_ray`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirrors router arguments without extra wrapper allocation"
+)]
 fn resolve_hit(
     output_id: OutputId,
     screen_px: Vec2,
@@ -635,6 +800,7 @@ fn resolve_hit(
     camera: &StageCamera,
     wm: &WmState,
     hud_layers: &[HudHitRegion],
+    popups: &[PopupHitRegion],
     titlebar_height: f32,
 ) -> (Option<HoverOwner>, Option<String>, Option<Vec2>) {
     // 1. HUD layers take priority in reverse draw order (topmost first).
@@ -651,7 +817,19 @@ fn resolve_hit(
         }
     }
 
-    // 2. Ray-plane intersection against 3D window slabs.
+    // 2. Unclipped popup overlays take priority over window slabs (topmost first) so overhanging
+    // dropdowns and context menus stay hoverable and clickable outside their parent slab.
+    if let Some((win_id, surface, content_local)) =
+        hit_popup_region(screen_px, viewport, camera, wm, popups, titlebar_height)
+    {
+        return (
+            Some(HoverOwner::WindowSurface(win_id, surface)),
+            None,
+            Some(content_local),
+        );
+    }
+
+    // 3. Ray-plane intersection against 3D window slabs.
     let ray = camera.screen_ray(screen_px, viewport);
     let hit = wm.hit_test_ray(output_id, ray);
     match hit.target {
@@ -706,7 +884,11 @@ pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
         let id = rest.parse::<u64>().ok()?;
         return Some(WmAction::SwitchWorkspace(WorkspaceId(id)));
     }
-    if let Some(rest) = hit_id.strip_prefix("minimap:ws:") {
+    if let Some(rest) = hit_id
+        .strip_prefix("minimap:ws:")
+        .or_else(|| hit_id.strip_prefix("minimap:track:"))
+        .or_else(|| hit_id.strip_prefix("minimap:label:"))
+    {
         let id = rest.parse::<u64>().ok()?;
         return Some(WmAction::SwitchWorkspace(WorkspaceId(id)));
     }
@@ -781,6 +963,14 @@ mod tests {
         assert_eq!(
             match_wm_keybind(KeyCode::KeyF, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleFullWidth))
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyF, super_shift(), StageModKey::Super),
+            Some(HostKeyCommand::Wm(WmAction::ToggleFloating))
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyV, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::Wm(WmAction::ToggleFloating))
         );
         assert_eq!(
             match_wm_keybind(KeyCode::KeyE, super_only(), StageModKey::Super),
@@ -1140,6 +1330,18 @@ mod tests {
             Some(WmAction::ToggleOverview)
         );
         assert_eq!(
+            parse_hud_hit_action("minimap:ws:5"),
+            Some(WmAction::SwitchWorkspace(WorkspaceId(5)))
+        );
+        assert_eq!(
+            parse_hud_hit_action("minimap:track:5"),
+            Some(WmAction::SwitchWorkspace(WorkspaceId(5)))
+        );
+        assert_eq!(
+            parse_hud_hit_action("minimap:label:5"),
+            Some(WmAction::SwitchWorkspace(WorkspaceId(5)))
+        );
+        assert_eq!(
             parse_hud_hit_action("minimap:win:7"),
             Some(WmAction::FocusWindow(WindowId(7)))
         );
@@ -1268,5 +1470,70 @@ mod tests {
             (s, SurfaceInput::PointerButton { pressed: false, .. }) if s == s1
         ));
         assert_eq!(release.surface_events[1], (s1, SurfaceInput::PointerLeave));
+    }
+
+    #[test]
+    fn overhanging_popup_hit_region_wins_over_neighbor_window_slab() {
+        let mut wm = WmState::new();
+        let viewport = (1600.0, 1000.0);
+        let (out_id, _ws_id) = wm.add_output("out-1", viewport, 1.0);
+        let s1 = SurfaceId(10);
+        let s2 = SurfaceId(20);
+        let w1 = wm
+            .open_window(WindowSpec::new(s1, "win-1", "glyph.wayland"))
+            .expect("open w1");
+        let _w2 = wm
+            .open_window(WindowSpec::new(s2, "win-2", "glyph.wayland"))
+            .expect("open w2");
+        let cam = default_camera_for_viewport(viewport);
+        let mut router = PointerRouter::new();
+        let empty_tbs = HashMap::new();
+        let w1_pose = wm.windows[&w1].pose;
+        let w1_bounds = wm.windows[&w1].bounds;
+
+        // Popup anchored on w1 extending 150px past w1's right edge over w2.
+        let popup = PopupHitRegion {
+            window: w1,
+            surface: s1,
+            content_rect: Rect2D::new(w1_bounds.width - 20.0, 40.0, 170.0, 120.0),
+        };
+        let overhang_screen = Vec2::new(
+            w1_pose.translation.x + w1_bounds.width + 60.0,
+            -w1_pose.translation.y + 24.0 + 80.0,
+        );
+        let m = router.route_motion_with_popups(
+            out_id,
+            overhang_screen,
+            viewport,
+            &cam,
+            &wm,
+            &[],
+            &[popup],
+            24.0,
+        );
+        assert_eq!(m.owner, Some(HoverOwner::WindowSurface(w1, s1)));
+        assert!(matches!(
+            m.surface_events.as_slice(),
+            [(s, SurfaceInput::PointerMotion { x, y })]
+                if *s == s1 && (*x - (w1_bounds.width + 60.0)).abs() < 1.0 && (*y - 80.0).abs() < 1.0
+        ));
+        let click = router.route_button_with_popups(
+            out_id,
+            overhang_screen,
+            viewport,
+            &cam,
+            &wm,
+            &[],
+            &[popup],
+            &empty_tbs,
+            24.0,
+            MouseButton::Left,
+            true,
+        );
+        assert_eq!(click.focus_window, Some(w1));
+        assert!(matches!(
+            click.surface_events.as_slice(),
+            [(s, SurfaceInput::PointerButton { pressed: true, .. })] if *s == s1
+        ));
     }
 }

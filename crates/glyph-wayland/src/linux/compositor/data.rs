@@ -264,6 +264,17 @@ impl Compositor {
             }
             Req::SetSelection => {
                 let src = a[0].as_uint();
+                // Per Wayland data-device spec (and to prevent background guests from
+                // overwriting the host desktop clipboard), only the keyboard-focused client
+                // may set a selection. Cancel any ignored source cleanly.
+                if !self.input.kb_focus.is_some_and(|k| k.0 == c) {
+                    if src != 0
+                        && matches!(self.objs.get(&(c, src)), Some(Obj::DataSource { board: b, .. }) if *b == board)
+                    {
+                        let _ = core.send(c, src, proto(board).cancelled, vec![]);
+                    }
+                    return Ok(());
+                }
                 if src != 0
                     && !matches!(self.objs.get(&(c, src)), Some(Obj::DataSource { board: b, .. }) if *b == board)
                 {

@@ -9,6 +9,10 @@ default = ["wgpu"]
 wgpu = [
     "dep:wgpu",
     "dep:pollster",
+    "dep:ash",
+    "dep:libc",
+    "dep:objc2-metal",
+    "dep:objc2-io-surface",
     "glyph-gpu/wgpu",
     "glyph-engine/wgpu",
 ]
@@ -27,6 +31,14 @@ glam = { version = "0.33", features = ["debug-glam-assert"] }
 log = "0.4"
 wgpu = { version = "30", optional = true }
 pollster = { version = "0.4", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", optional = true }
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-io-surface = { version = "0.3", optional = true }
+objc2-metal = { version = "0.3", optional = true, features = ["objc2-io-surface"] }
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }

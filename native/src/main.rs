@@ -172,6 +172,7 @@ fn main() {
             wayland_display,
             launch_apps,
             wm_mod,
+            state_path,
             initial_perspective,
         } => {
             let wm_mod = glyph_host::StageModKey::parse(&wm_mod).unwrap_or_else(|e| {
@@ -186,6 +187,7 @@ fn main() {
                 wayland_display,
                 launch_apps,
                 wm_mod,
+                state_path,
                 initial_perspective,
                 ..Default::default()
             };

@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use glyph_port::{
-    CompositorMessage, ContentKind, ExternalSurfaceEvent, PixelFrame, SurfaceMessage, SurfaceMeta,
-    SurfacePortResponse, SurfacePortServer, SurfaceProvider,
+    CompositorMessage, ContentKind, ExternalSurfaceEvent, GpuSurfaceHandle, PixelFrame,
+    SurfaceMessage, SurfaceMeta, SurfacePortResponse, SurfacePortServer, SurfaceProvider,
 };
 use glyph_wm::SurfaceId;
 
-use super::pixels::{validate_frame, AckMode, PixelSurface};
+use super::pixels::{validate_frame, AckMode, PixelSurface, MAX_PIXEL_DIM};
 
 /// Default per-process SurfacePort socket inside the user's private `0o700` runtime directory
 /// (`$XDG_RUNTIME_DIR/glyph-stage/glyph-stage-<pid>-surface.sock` or `/tmp/glyph-stage-uid-<uid>/...`).
@@ -135,6 +135,7 @@ impl FrameRingManager {
                 }
             }
             ExternalSurfaceEvent::Frame { surface, .. }
+            | ExternalSurfaceEvent::GpuFrame { surface, .. }
             | ExternalSurfaceEvent::MetaUpdated { surface, .. } => {
                 match self.port_to_host.get(&surface) {
                     Some(&host) => RingRoute::Surface(host, ev),
@@ -153,12 +154,15 @@ impl Drop for FrameRingManager {
     }
 }
 
-/// One out-of-process producer's surface, uploaded from its SHM ring frames.
+/// One out-of-process producer's surface, uploaded from its SHM ring frames or imported
+/// zero-copy from its GPU frames (latest of either kind wins).
 pub struct ExternalRingProvider {
     surface_id: SurfaceId,
     port_surface: SurfaceId,
     meta: SurfaceMeta,
     pixels: PixelSurface,
+    /// The latest GPU frame not yet taken for import.
+    pending_gpu: Option<GpuSurfaceHandle>,
     outbox: Vec<SurfacePortResponse>,
     pending_meta: Option<(Option<String>, Option<bool>)>,
     registered_emitted: bool,
@@ -186,6 +190,7 @@ impl ExternalRingProvider {
             port_surface,
             meta,
             pixels: PixelSurface::new(texture_id, AckMode::Explicit),
+            pending_gpu: None,
             outbox: Vec::new(),
             pending_meta: None,
             registered_emitted: false,
@@ -217,6 +222,19 @@ impl ExternalRingProvider {
         self.closed = true;
     }
 
+    /// Record that the GPU frame last taken with `take_gpu_surface` was imported
+    /// (`StageCompositor::import_gpu_surface` returned `Ok`) and now backs the texture, so
+    /// `external_texture()` describes it.
+    pub fn mark_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
+        self.pixels.mark_gpu_presented(width, height, premultiplied);
+    }
+
+    /// Notify the producer that importing its GPU frame failed cleanly and cancel the pending commit.
+    pub fn mark_gpu_import_failed(&mut self, message: String) {
+        self.pixels.cancel_pending_commit();
+        self.outbox.push(SurfacePortResponse::Error { message });
+    }
+
     /// Apply a routed `Frame` or `MetaUpdated` event.
     pub fn handle_ring_event(&mut self, ev: ExternalSurfaceEvent) {
         match ev {
@@ -225,12 +243,32 @@ impl ExternalRingProvider {
                 ack_configure,
                 ..
             } => match validate_frame(&frame) {
-                Ok(()) => self.pixels.push_frame(frame, ack_configure),
+                Ok(()) => {
+                    // A CPU frame is newer than any GPU frame not yet imported.
+                    self.pending_gpu = None;
+                    self.pixels.push_frame(frame, ack_configure);
+                }
                 Err(err) => log::warn!(
                     "glyph-host: SurfacePort {:?} sent an unusable frame: {err}",
                     self.port_surface
                 ),
             },
+            ExternalSurfaceEvent::GpuFrame {
+                handle,
+                ack_configure,
+                ..
+            } => {
+                let (w, h) = handle.size_px();
+                if w == 0 || h == 0 || w > MAX_PIXEL_DIM || h > MAX_PIXEL_DIM {
+                    log::warn!(
+                        "glyph-host: SurfacePort {:?} sent an unusable {w}x{h} GPU frame",
+                        self.port_surface
+                    );
+                } else {
+                    self.pixels.push_gpu_frame(w, h, ack_configure);
+                    self.pending_gpu = Some(handle);
+                }
+            }
             ExternalSurfaceEvent::MetaUpdated { title, urgent, .. } => {
                 if let Some(t) = &title {
                     self.meta.title.clone_from(t);
@@ -312,6 +350,10 @@ impl SurfaceProvider for ExternalRingProvider {
 
     fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
         self.pixels.take_frame()
+    }
+
+    fn take_gpu_surface(&mut self) -> Option<GpuSurfaceHandle> {
+        self.pending_gpu.take()
     }
 }
 
@@ -406,6 +448,115 @@ mod tests {
         assert!(p.take_pixel_frame().is_none());
     }
 
+    fn gpu_event(id: u32, w: u32, h: u32, ack: Option<u64>) -> ExternalSurfaceEvent {
+        ExternalSurfaceEvent::GpuFrame {
+            surface: SurfaceId(1),
+            handle: GpuSurfaceHandle::IoSurface {
+                iosurface_id: id,
+                width: w,
+                height: h,
+                format: PixelFormat::Bgra8,
+                premultiplied: true,
+            },
+            serial: u64::from(id),
+            ack_configure: ack,
+        }
+    }
+
+    #[test]
+    fn gpu_frames_commit_hand_over_their_handle_and_present() {
+        let mut p = provider();
+        assert!(matches!(p.poll(0.0)[0], SurfaceMessage::Register { .. }));
+        assert!(p.take_gpu_surface().is_none());
+        assert!(p.external_texture().is_none());
+
+        // A pending CPU frame is superseded by a newer GPU frame.
+        p.handle_ring_event(ExternalSurfaceEvent::Frame {
+            surface: SurfaceId(1),
+            frame: ring_frame(8, 8),
+            serial: 1,
+            ack_configure: None,
+        });
+        p.handle_ring_event(gpu_event(21, 320, 200, Some(6)));
+        let msgs = p.poll(0.0);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                SurfaceMessage::Commit {
+                    ack_configure: Some(ConfigureSerial(6)),
+                    committed_size,
+                    ..
+                } if *committed_size == (320.0, 200.0)
+            )),
+            "{msgs:?}"
+        );
+        assert!(p.take_pixel_frame().is_none(), "CPU frame superseded");
+        let handle = p.take_gpu_surface().expect("GPU handle handed over");
+        assert!(matches!(
+            handle,
+            GpuSurfaceHandle::IoSurface {
+                iosurface_id: 21,
+                ..
+            }
+        ));
+        assert!(p.take_gpu_surface().is_none(), "taken once");
+        // Nothing is described until the import is reported.
+        assert!(p.external_texture().is_none());
+        p.mark_gpu_presented(320, 200, true);
+        let desc = p.external_texture().expect("desc after import");
+        assert_eq!(
+            (desc.texture_id, desc.width, desc.height, desc.premultiplied),
+            (77, 320, 200, true)
+        );
+
+        // Latest wins between two untaken GPU frames; a CPU frame then supersedes both.
+        p.handle_ring_event(gpu_event(22, 64, 64, None));
+        p.handle_ring_event(gpu_event(23, 64, 64, None));
+        assert!(matches!(
+            p.take_gpu_surface(),
+            Some(GpuSurfaceHandle::IoSurface {
+                iosurface_id: 23,
+                ..
+            })
+        ));
+        p.handle_ring_event(gpu_event(24, 64, 64, None));
+        p.handle_ring_event(ExternalSurfaceEvent::Frame {
+            surface: SurfaceId(1),
+            frame: ring_frame(8, 8),
+            serial: 2,
+            ack_configure: None,
+        });
+        assert!(p.take_gpu_surface().is_none(), "CPU frame supersedes");
+        assert!(p.take_pixel_frame().is_some());
+
+        // An unusable GPU frame is dropped without a commit.
+        let _ = p.poll(0.0);
+        p.handle_ring_event(gpu_event(25, 0, 64, None));
+        p.handle_ring_event(gpu_event(26, MAX_PIXEL_DIM + 1, 64, None));
+        assert!(p.take_gpu_surface().is_none());
+        assert!(!p
+            .poll(0.0)
+            .iter()
+            .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
+    }
+
+    #[test]
+    fn manager_routes_gpu_frames_to_bound_surfaces_only() {
+        let sock = PathBuf::from(format!("/tmp/ghfr-gpu-{}.sock", std::process::id()));
+        let mut m = FrameRingManager::bind(sock, Arc::new(|| {})).expect("bind");
+        assert!(matches!(
+            m.route(gpu_event(1, 8, 8, None)),
+            RingRoute::Ignore
+        ));
+        m.bind_surface(SurfaceId(1), SurfaceId(50));
+        match m.route(gpu_event(2, 8, 8, None)) {
+            RingRoute::Surface(host, ExternalSurfaceEvent::GpuFrame { .. }) => {
+                assert_eq!(host, SurfaceId(50));
+            }
+            other => panic!("expected GpuFrame route, got {other:?}"),
+        }
+    }
+
     #[test]
     fn compositor_messages_forward_to_producer() {
         let mut p = provider();
@@ -461,7 +612,7 @@ mod tests {
 
     #[test]
     fn manager_maps_port_ids_and_cleans_socket_on_drop() {
-        let dir = std::env::temp_dir().join(format!("glyph-host-ring-{}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/ghfr-map-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("s.sock");
         let mut m = FrameRingManager::bind(path.clone(), Arc::new(|| {})).expect("bind");
@@ -501,7 +652,7 @@ mod tests {
 
     #[test]
     fn manager_drop_does_not_unlink_replaced_socket_path() {
-        let dir = std::env::temp_dir().join(format!("glyph-host-ring-ino-{}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/ghfr-ino-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("s.sock");
         let m = FrameRingManager::bind(path.clone(), Arc::new(|| {})).expect("bind");

@@ -32,7 +32,8 @@ use crate::batch::{
     FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
 };
 use crate::fonts::load_stage_font;
-use crate::frame::{ComposeFrame, WindowContent, WindowDraw};
+use crate::frame::{ComposeFrame, SurfaceOverlay, WindowContent, WindowDraw};
+use crate::gpu_import;
 use crate::shaders::{STAGE_CELLS_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL};
 
 /// Reverse-Z depth format shared by all `glyph-compose` output targets.
@@ -162,6 +163,8 @@ struct OwnedTexture {
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+    /// Aliases a producer's memory (`import_gpu_surface`): never a CPU upload target.
+    imported: bool,
 }
 
 /// The atlas's two Slug textures on the GPU and their bind group.
@@ -175,6 +178,9 @@ struct Pipelines {
     shapes: wgpu::RenderPipeline,
     cells: wgpu::RenderPipeline,
     quad: wgpu::RenderPipeline,
+    /// Unclipped popups drawn after all window slabs with depth-write disabled so translucent
+    /// shadows/corners never punch depth holes into neighboring windows.
+    quad_popup: wgpu::RenderPipeline,
 }
 
 /// One recorded draw in a pass.
@@ -183,6 +189,7 @@ enum Cmd {
     Cells { draw: u32, range: Range<u32> },
     Terminal { draw: u32, window: WindowId },
     Quad { draw: u32, texture: u64 },
+    PopupQuad { draw: u32, texture: u64 },
 }
 
 /// A frame's CPU-side draw list, built before anything is uploaded.
@@ -192,6 +199,7 @@ struct Plan {
     shapes: Vec<ShapeInstance>,
     cells: Vec<CellInstance>,
     world: Vec<Cmd>,
+    popups: Vec<Cmd>,
     hud: Vec<Cmd>,
 }
 
@@ -251,6 +259,8 @@ pub struct StageCompositor {
     terminals: HashMap<WindowId, TermCache>,
     render_index: u64,
     stats: ComposeStats,
+    /// The device's DMA-BUF import table, queried on the first GPU import.
+    gpu_import_caps: Option<Option<glyph_gpu::DmabufCapabilities>>,
 }
 
 impl StageCompositor {
@@ -425,6 +435,7 @@ impl StageCompositor {
             terminals: HashMap::new(),
             render_index: 0,
             stats: ComposeStats::default(),
+            gpu_import_caps: None,
         };
         me.ensure_pipelines(device, target_format);
         me
@@ -536,7 +547,7 @@ impl StageCompositor {
             }
         };
         let needs_alloc = self.owned_textures.get(&id).is_none_or(|o| {
-            o.width != frame.width || o.height != frame.height || o.format != format
+            o.imported || o.width != frame.width || o.height != frame.height || o.format != format
         });
         if needs_alloc {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -561,6 +572,7 @@ impl StageCompositor {
                     width: frame.width,
                     height: frame.height,
                     format,
+                    imported: false,
                 },
             );
             self.textures.insert(
@@ -602,6 +614,49 @@ impl StageCompositor {
         false
     }
 
+    /// Query Linux Vulkan DMA-BUF single-plane capabilities for advertising to Wayland clients.
+    #[must_use]
+    pub fn dmabuf_capabilities(gpu: &GpuContext) -> Option<glyph_gpu::DmabufCapabilities> {
+        glyph_gpu::query_dmabuf_capabilities(gpu)
+    }
+
+    /// Import a platform-native zero-copy GPU surface handle (Linux DMA-BUF or macOS `IOSurface`)
+    /// and register it under `id` without copying pixels through the CPU.
+    pub fn import_gpu_surface(
+        &mut self,
+        gpu: &GpuContext,
+        id: u64,
+        handle: glyph_port::GpuSurfaceHandle,
+    ) -> Result<(), String> {
+        let caps = self
+            .gpu_import_caps
+            .get_or_insert_with(|| glyph_gpu::query_dmabuf_capabilities(gpu));
+        let imported = gpu_import::import_handle(gpu, handle, caps.as_ref())?;
+        let view = imported
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.owned_textures.insert(
+            id,
+            OwnedTexture {
+                texture: imported.texture,
+                width: imported.width,
+                height: imported.height,
+                format: imported.format,
+                imported: true,
+            },
+        );
+        self.textures.insert(
+            id,
+            RegisteredTexture {
+                view,
+                encoding: imported.encoding,
+                force_opaque: imported.force_opaque,
+                bind_group: None,
+            },
+        );
+        Ok(())
+    }
+
     /// Remove a previously registered texture view.
     pub fn unregister_texture(&mut self, id: u64) {
         self.owned_textures.remove(&id);
@@ -635,6 +690,7 @@ impl StageCompositor {
                 attributes: &shape_attrs,
             }),
             format,
+            true,
         );
         let cells = build_pipeline(
             device,
@@ -648,6 +704,7 @@ impl StageCompositor {
                 attributes: &cell_attrs,
             }),
             format,
+            true,
         );
         let quad = build_pipeline(
             device,
@@ -657,6 +714,17 @@ impl StageCompositor {
             ("vs_quad", "fs_quad"),
             None,
             format,
+            true,
+        );
+        let quad_popup = build_pipeline(
+            device,
+            "glyph-compose quad popup",
+            &self.quad_layout,
+            &self.quad_module,
+            ("vs_quad", "fs_quad"),
+            None,
+            format,
+            false,
         );
         self.pipelines.insert(
             format,
@@ -664,6 +732,7 @@ impl StageCompositor {
                 shapes,
                 cells,
                 quad,
+                quad_popup,
             },
         );
     }
@@ -867,15 +936,19 @@ impl StageCompositor {
         for w in frame.windows {
             self.plan_window(gpu, &mut plan, view_proj, w, target_srgb);
         }
+        // Unclipped popups draw AFTER all window slabs (with depth-write disabled) so
+        // translucent popup shadows/corners blend over neighboring windows without depth holes.
+        plan.world.append(&mut plan.popups);
 
         if let Some(hint) = frame.drag_hint {
-            let model = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
+            let model = Mat4::from_translation(Vec3::new(0.0, 0.0, frame.camera.target.z))
+                * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0));
             let d = plan.push_draw(DrawUniform::new(
                 view_proj,
                 model,
                 None,
                 1.0,
-                2.0,
+                24.0,
                 target_srgb,
             ));
             let accent = self.theme.accent.0;
@@ -981,6 +1054,28 @@ impl StageCompositor {
         });
         plan.world.extend(shapes);
 
+        // Below-parent clipped subsurfaces (z_order < 0), sorted by z_order and distributed
+        // across the `[z::CONTENT + 0.002, z::CONTENT + 0.008]` band so >9 layers never z-fight.
+        let mut below: Vec<&SurfaceOverlay> = w
+            .overlays
+            .iter()
+            .filter(|o| o.clipped_to_parent && o.z_order < 0)
+            .collect();
+        below.sort_by_key(|o| o.z_order);
+        let below_count = below.len().max(1) as f32;
+        for (below_rank, ov) in below.into_iter().enumerate() {
+            push_overlay_quad(
+                &self.textures,
+                &mut self.stats.missing_textures,
+                plan,
+                &base,
+                content,
+                ov,
+                z::CONTENT + 0.002 + (below_rank as f32 + 1.0) / (below_count + 1.0) * 0.006,
+                false,
+            );
+        }
+
         // Content that draws with its own uniform.
         match &w.content {
             WindowContent::Terminal {
@@ -1068,6 +1163,27 @@ impl StageCompositor {
             WindowContent::Ui(_) | WindowContent::Placeholder { .. } => {}
         }
 
+        // Above-parent clipped subsurfaces (z_order >= 0), sorted by z_order.
+        let mut above: Vec<&SurfaceOverlay> = w
+            .overlays
+            .iter()
+            .filter(|o| o.clipped_to_parent && o.z_order >= 0)
+            .collect();
+        above.sort_by_key(|o| o.z_order);
+        let above_count = above.len().max(1) as f32;
+        for (above_rank, ov) in above.into_iter().enumerate() {
+            push_overlay_quad(
+                &self.textures,
+                &mut self.stats.missing_textures,
+                plan,
+                &base,
+                content,
+                ov,
+                z::CONTENT + 0.02 + (above_rank as f32 + 1.0) / (above_count + 1.0) * 0.35,
+                false,
+            );
+        }
+
         // Text on the slab: content texts, placeholder label, title-bar texts.
         if let Some(font) = self.font.as_mut() {
             let text_color = theme.text_primary.0;
@@ -1119,6 +1235,24 @@ impl StageCompositor {
             ));
         });
         plan.world.extend(frame);
+
+        // Unclipped popups (`xdg_popup`) float above all window slabs; deferred into `plan.popups`.
+        let unclipped_base = DrawUniform::new(view_proj, model, None, opacity, 0.0, target_srgb);
+        let mut popups: Vec<&SurfaceOverlay> =
+            w.overlays.iter().filter(|o| !o.clipped_to_parent).collect();
+        popups.sort_by_key(|o| o.z_order);
+        for (popup_rank, ov) in popups.into_iter().enumerate() {
+            push_overlay_quad(
+                &self.textures,
+                &mut self.stats.missing_textures,
+                plan,
+                &unclipped_base,
+                content,
+                ov,
+                z::FRAME + 16.0 + popup_rank as f32 * 0.25,
+                true,
+            );
+        }
     }
 
     // ── GPU sync and encoding ───────────────────────────────────────────────
@@ -1179,7 +1313,7 @@ impl StageCompositor {
 
     fn prepare_textures(&mut self, device: &wgpu::Device, plan: &Plan) {
         for cmd in &plan.world {
-            if let Cmd::Quad { texture, .. } = cmd {
+            if let Cmd::Quad { texture, .. } | Cmd::PopupQuad { texture, .. } = cmd {
                 if let Some(t) = self.textures.get_mut(texture) {
                     if t.bind_group.is_none() {
                         t.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1276,11 +1410,28 @@ impl StageCompositor {
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw(0..6, 0..1);
                 }
+                Cmd::PopupQuad { draw, texture } => {
+                    let Some(bg) = self
+                        .textures
+                        .get(texture)
+                        .and_then(|t| t.bind_group.as_ref())
+                    else {
+                        continue;
+                    };
+                    pass.set_pipeline(&pipes.quad_popup);
+                    pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.draw(0..6, 0..1);
+                }
             }
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared pipeline factory parameterized by shader entrypoints, layout, format and depth write"
+)]
 fn build_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -1289,6 +1440,7 @@ fn build_pipeline(
     (vs, fs): (&str, &str),
     instance: Option<wgpu::VertexBufferLayout<'_>>,
     format: wgpu::TextureFormat,
+    depth_write: bool,
 ) -> wgpu::RenderPipeline {
     let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> =
         instance.into_iter().map(Some).collect();
@@ -1318,7 +1470,7 @@ fn build_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: STAGE_DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(depth_write),
             depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
             stencil: Default::default(),
             bias: Default::default(),
@@ -1484,6 +1636,70 @@ fn clear_color(c: [f32; 4], target_srgb: bool) -> wgpu::Color {
 fn unpack_rgba(c: u32) -> [f32; 4] {
     let ch = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
     [ch(0), ch(8), ch(16), ch(24)]
+}
+
+/// Record one child subsurface or popup textured quad into `plan`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper recording one overlay quad draw into plan.world or plan.popups"
+)]
+fn push_overlay_quad(
+    textures: &HashMap<u64, RegisteredTexture>,
+    missing_textures: &mut u32,
+    plan: &mut Plan,
+    base: &DrawUniform,
+    content: glyph_wm::Rect2D,
+    ov: &SurfaceOverlay,
+    z_layer: f32,
+    popup: bool,
+) {
+    if ov.size.0 <= 0.0 || ov.size.1 <= 0.0 || ov.size_px.0 == 0 || ov.size_px.1 == 0 {
+        return;
+    }
+    let Some(tex) = textures.get(&ov.texture_id) else {
+        *missing_textures += 1;
+        log::debug!(
+            "glyph-compose: overlay texture {} not registered",
+            ov.texture_id
+        );
+        return;
+    };
+    let mut q = *base;
+    q.rect = [
+        content.x + ov.offset.0,
+        content.y + ov.offset.1,
+        ov.size.0,
+        ov.size.1,
+    ];
+    q.aux = [
+        ov.size_px.0 as f32,
+        ov.size_px.1 as f32,
+        ov.size_px.0 as f32,
+        ov.size_px.1 as f32,
+    ];
+    q.color = [0.0, 0.0, 0.0, 0.0];
+    q.params[1] = z_layer;
+    if tex.encoding == TextureEncoding::SrgbValues {
+        q.add_flags(FLAG_TEXTURE_SRGB_VALUES);
+    }
+    if ov.premultiplied {
+        q.add_flags(FLAG_PREMULTIPLIED);
+    }
+    if tex.force_opaque {
+        q.add_flags(FLAG_FORCE_OPAQUE);
+    }
+    let qd = plan.push_draw(q);
+    if popup {
+        plan.popups.push(Cmd::PopupQuad {
+            draw: qd,
+            texture: ov.texture_id,
+        });
+    } else {
+        plan.world.push(Cmd::Quad {
+            draw: qd,
+            texture: ov.texture_id,
+        });
+    }
 }
 
 #[cfg(test)]

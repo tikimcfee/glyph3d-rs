@@ -451,6 +451,15 @@ impl TerminalProvider {
         matches!(self.backend, TerminalBackend::Live(_))
     }
 
+    /// Persistent `g3d-termd` session identifier when attached to a live daemon session.
+    #[must_use]
+    pub fn termd_id(&self) -> Option<&str> {
+        match &self.backend {
+            TerminalBackend::Live(session) => Some(session.id()),
+            TerminalBackend::OfflineDemo { .. } => None,
+        }
+    }
+
     fn px_to_cell(&self, x: f32, y: f32) -> (f64, f64) {
         let col = (f64::from(x.max(0.0)) / f64::from(self.cell_size.0.max(1.0))).floor();
         let row = (f64::from(y.max(0.0)) / f64::from(self.cell_size.1.max(1.0))).floor();

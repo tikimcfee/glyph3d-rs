@@ -15,6 +15,8 @@
 //! three thirds) and the gaps between them fill the working width exactly, and a full-width
 //! column is the whole of it. Heights work the same way down a column.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -1193,8 +1195,16 @@ impl LayoutEngine for StripLayout {
     }
 
     fn load_state(&mut self, state: &serde_json::Value) -> bool {
+        if !state
+            .as_object()
+            .and_then(|o| o.get("columns"))
+            .is_some_and(serde_json::Value::is_array)
+        {
+            return false;
+        }
         match serde_json::from_value::<Self>(state.clone()) {
             Ok(mut loaded) => {
+                sanitize_strip_settings(&mut loaded);
                 loaded.columns.retain(|c| !c.panes.is_empty());
                 if loaded.active >= loaded.columns.len() {
                     loaded.active = loaded.columns.len().saturating_sub(1);
@@ -1207,12 +1217,138 @@ impl LayoutEngine for StripLayout {
                         col.active = col.panes.len().saturating_sub(1);
                     }
                     col.preset = col.preset.filter(|&p| p < loaded.width_presets.len());
+                    col.width = sanitize_column_width(col.width);
+                    for pane in &mut col.panes {
+                        pane.height =
+                            sanitize_pane_height(pane.height, loaded.height_presets.len());
+                    }
                 }
                 *self = loaded;
                 true
             }
             Err(_) => false,
         }
+    }
+
+    fn load_state_remapped(
+        &mut self,
+        state: &serde_json::Value,
+        remap: &BTreeMap<WindowId, WindowId>,
+        claimed: &mut BTreeSet<WindowId>,
+    ) -> bool {
+        if !state
+            .as_object()
+            .and_then(|o| o.get("columns"))
+            .is_some_and(serde_json::Value::is_array)
+        {
+            return false;
+        }
+        let Ok(mut loaded) = serde_json::from_value::<Self>(state.clone()) else {
+            return false;
+        };
+        sanitize_strip_settings(&mut loaded);
+        let orig_cols = std::mem::take(&mut loaded.columns);
+        let orig_active = loaded.active;
+        let orig_prev = loaded.prev_on_removal;
+        let orig_came_from = loaded.came_from;
+
+        let mut kept_cols = Vec::with_capacity(orig_cols.len());
+        let mut orig_to_new: Vec<Option<usize>> = vec![None; orig_cols.len()];
+        for (orig_c, mut col) in orig_cols.into_iter().enumerate() {
+            let mut new_panes = Vec::with_capacity(col.panes.len());
+            let mut new_active: Option<usize> = None;
+            for (orig_p, mut pane) in col.panes.into_iter().enumerate() {
+                let Some(&live_id) = remap.get(&pane.id) else {
+                    continue;
+                };
+                if !claimed.insert(live_id) {
+                    continue;
+                }
+                if orig_p >= col.active && new_active.is_none() {
+                    new_active = Some(new_panes.len());
+                }
+                pane.id = live_id;
+                pane.height = sanitize_pane_height(pane.height, loaded.height_presets.len());
+                new_panes.push(pane);
+            }
+            if !new_panes.is_empty() {
+                col.active = new_active.unwrap_or_else(|| new_panes.len() - 1);
+                col.panes = new_panes;
+                col.preset = col.preset.filter(|&p| p < loaded.width_presets.len());
+                col.width = sanitize_column_width(col.width);
+                orig_to_new[orig_c] = Some(kept_cols.len());
+                kept_cols.push(col);
+            }
+        }
+
+        loaded.columns = kept_cols;
+        loaded.active = if loaded.columns.is_empty() {
+            0
+        } else if let Some(Some(mapped)) = orig_to_new.get(orig_active) {
+            *mapped
+        } else {
+            orig_to_new
+                .iter()
+                .skip(orig_active)
+                .flatten()
+                .copied()
+                .next()
+                .or_else(|| {
+                    orig_to_new
+                        .iter()
+                        .take(orig_active)
+                        .rev()
+                        .flatten()
+                        .copied()
+                        .next()
+                })
+                .unwrap_or(0)
+        };
+        loaded.prev_on_removal = orig_prev.and_then(|c| orig_to_new.get(c).copied().flatten());
+        loaded.came_from = orig_came_from.and_then(|c| orig_to_new.get(c).copied().flatten());
+        *self = loaded;
+        true
+    }
+}
+
+fn sanitize_strip_settings(strip: &mut StripLayout) {
+    strip.width_presets.retain(|p| p.is_finite() && *p > 0.0);
+    for p in &mut strip.width_presets {
+        *p = p.clamp(0.05, 2.0);
+    }
+    if strip.width_presets.is_empty() {
+        strip.width_presets = default_presets();
+    }
+    strip.height_presets.retain(|p| p.is_finite() && *p > 0.0);
+    for p in &mut strip.height_presets {
+        *p = p.clamp(0.05, 2.0);
+    }
+    if strip.height_presets.is_empty() {
+        strip.height_presets = default_presets();
+    }
+    strip.default_width = sanitize_column_width(strip.default_width);
+}
+
+fn sanitize_column_width(w: ColumnWidth) -> ColumnWidth {
+    match w {
+        ColumnWidth::Proportion(p) if p.is_finite() && p > 0.0 => {
+            ColumnWidth::Proportion(p.clamp(0.05, 2.0))
+        }
+        ColumnWidth::Fixed(px) if px.is_finite() && px > 0.0 => {
+            ColumnWidth::Fixed(px.clamp(1.0, 16_384.0))
+        }
+        _ => DEFAULT_WIDTH,
+    }
+}
+
+fn sanitize_pane_height(h: PaneHeight, preset_count: usize) -> PaneHeight {
+    match h {
+        PaneHeight::Auto(w) if w.is_finite() && w > 0.0 => PaneHeight::Auto(w.clamp(0.01, 1000.0)),
+        PaneHeight::Fixed(px) if px.is_finite() && px > 0.0 => {
+            PaneHeight::Fixed(px.clamp(1.0, 16_384.0))
+        }
+        PaneHeight::Preset(k) if k < preset_count => PaneHeight::Preset(k),
+        _ => PaneHeight::Auto(1.0),
     }
 }
 

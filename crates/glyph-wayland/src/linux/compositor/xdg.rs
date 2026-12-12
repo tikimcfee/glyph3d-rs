@@ -287,8 +287,37 @@ impl Compositor {
             }
             "xdg_popup" => match op {
                 xdg_popup::REQ_GRAB => {
+                    let xid = match self.objs.get(&(c, o.id)) {
+                        Some(Obj::Popup { xdg, .. }) => *xdg,
+                        _ => return Ok(()),
+                    };
+                    if self.xdg(c, xid).is_some_and(|x| x.mapped) {
+                        return Err(Fatal::new(
+                            o.id,
+                            xdg_popup::ERROR_INVALID_GRAB,
+                            "cannot grab an already-mapped popup",
+                        ));
+                    }
                     if let Some(Obj::Popup { grab, .. }) = self.objs.get_mut(&(c, o.id)) {
                         *grab = true;
+                    }
+                }
+                xdg_popup::REQ_DESTROY => {
+                    if let Some(Obj::Popup { xdg, .. }) = self.objs.get(&(c, o.id)) {
+                        let xid = *xdg;
+                        if let Some(Obj::XdgSurface(x)) = self.objs.get(&(c, xid)) {
+                            let surf = (c, x.surface);
+                            let has_child_popup = self.objs.iter().any(|(&(cc, _), obj)| {
+                                matches!(obj, Obj::Popup { parent, grab: true, .. } if cc == c && *parent == surf)
+                            });
+                            if has_child_popup {
+                                return Err(Fatal::new(
+                                    o.id,
+                                    xdg_wm_base::ERROR_NOT_THE_TOPMOST_POPUP,
+                                    "popup is not the topmost popup",
+                                ));
+                            }
+                        }
                     }
                 }
                 xdg_popup::REQ_REPOSITION => {
@@ -523,12 +552,30 @@ impl Compositor {
                 let rect = self.popup_rect(k.0, p);
                 if let Some(Obj::Popup { parent, grab, .. }) = self.objs.get(&(k.0, p)) {
                     let (parent, grab) = (*parent, *grab);
-                    self.events.push(UiEvent::PopupNew {
-                        surface: k,
-                        parent,
-                        rect,
-                        grab,
-                    });
+                    // Ahead of the commit that mapped it, so the host knows the popup before
+                    // its first buffer.
+                    let mut at = self
+                        .events
+                        .iter()
+                        .rposition(
+                            |e| matches!(e, UiEvent::Commit { surface, .. } if *surface == k),
+                        )
+                        .unwrap_or(self.events.len());
+                    // The geometry flushed just before that commit belongs after it too.
+                    while at > 0
+                        && matches!(&self.events[at - 1], UiEvent::WindowGeometry { surface, .. } if *surface == k)
+                    {
+                        at -= 1;
+                    }
+                    self.events.insert(
+                        at,
+                        UiEvent::PopupNew {
+                            surface: k,
+                            parent,
+                            rect,
+                            grab,
+                        },
+                    );
                 }
             }
         }
@@ -599,20 +646,41 @@ impl Compositor {
             let _ = core.send(k.0, t, xdg_toplevel::EVT_CLOSE, vec![]);
         }
     }
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no public popup command yet: M2 forwards toplevels only"
-        )
-    )]
-    /// Host side: dismiss a popup (focus loss or a click outside its grab chain).
+    /// Host side: dismiss a popup (focus loss, a click outside its grab chain, or the host's
+    /// `DismissPopup`). Child popups go first, topmost first, as `xdg_popup` requires; each gets
+    /// `popup_done` and a `PopupDismissed` event.
     pub fn dismiss_popup(&mut self, core: &mut Core, k: SurfKey) {
+        let mut seen = vec![k];
+        self.dismiss_popup_tree(core, k, &mut seen);
+    }
+
+    fn dismiss_popup_tree(&mut self, core: &mut Core, k: SurfKey, seen: &mut Vec<SurfKey>) {
         let Some(xid) = self.xdg_of_surface(k) else {
             return;
         };
-        if let Some(Role::Popup(p)) = self.xdg(k.0, xid).map(|x| x.role) {
-            let _ = core.send(k.0, p, xdg_popup::EVT_POPUP_DONE, vec![]);
+        let Some(Role::Popup(p)) = self.xdg(k.0, xid).map(|x| x.role) else {
+            return;
+        };
+        let children: Vec<SurfKey> = self
+            .objs
+            .iter()
+            .filter_map(|(&(c, _), o)| match o {
+                Obj::Popup { xdg, parent, .. } if *parent == k && c == k.0 => {
+                    match self.objs.get(&(c, *xdg)) {
+                        Some(Obj::XdgSurface(x)) => Some((c, x.surface)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        for child in children {
+            if !seen.contains(&child) {
+                seen.push(child);
+                self.dismiss_popup_tree(core, child, seen);
+            }
         }
+        let _ = core.send(k.0, p, xdg_popup::EVT_POPUP_DONE, vec![]);
+        self.events.push(UiEvent::PopupDismissed { surface: k });
     }
 }

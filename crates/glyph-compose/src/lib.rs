@@ -12,6 +12,8 @@ pub mod camera;
 pub mod fonts;
 pub mod frame;
 #[cfg(feature = "wgpu")]
+pub(crate) mod gpu_import;
+#[cfg(feature = "wgpu")]
 pub mod renderer;
 
 /// The stage shaders, embedded (validated with `naga` in this crate's tests).
@@ -100,7 +102,7 @@ pub mod shaders {
 
 pub use batch::{CellInstance, DrawUniform, ShapeInstance, StageFont};
 pub use camera::{StageCamera, DEFAULT_Z_MAX, DEFAULT_Z_MIN};
-pub use frame::{ComposeFrame, HudLayerDraw, WindowContent, WindowDraw};
+pub use frame::{ComposeFrame, HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw};
 #[cfg(feature = "wgpu")]
 pub use renderer::{
     ComposeStats, StageCompositor, StageTarget, TextureEncoding, OFFSCREEN_FORMAT,

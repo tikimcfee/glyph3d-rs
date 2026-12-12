@@ -1,7 +1,7 @@
 //! Listening socket, epoll loop and wake-up eventfd around `Core`.
 use crate::linux::core::{ClientId, Core, Handler};
 use crate::linux::sys::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 const TOKEN_LISTENER: u64 = 0;
 const TOKEN_WAKE: u64 = 1;
 const TOKEN_CLIENT: u64 = 2;
+/// A fence or syncobj eventfd that held events wait on (see `Compositor::take_events`).
+const TOKEN_GATE: u64 = u64::MAX;
 
 pub struct Server {
     pub core: Core,
@@ -20,6 +22,8 @@ pub struct Server {
     listener: Option<(UnixListener, File, PathBuf, PathBuf)>,
     /// Clients with EPOLLOUT registered.
     writing: HashMap<ClientId, bool>,
+    /// Clients whose `EPOLLIN` is temporarily paused for backpressure behind an unsignalled gate.
+    paused: HashSet<ClientId>,
 }
 
 /// Cloneable handle that wakes the server loop from another thread.
@@ -67,7 +71,66 @@ impl Server {
             wake,
             listener: None,
             writing: HashMap::new(),
+            paused: HashSet::new(),
         })
+    }
+    fn client_epoll_mask(&self, c: ClientId) -> u32 {
+        let mut mask = EPOLLRDHUP;
+        if !self.paused.contains(&c) {
+            mask |= EPOLLIN;
+        }
+        if self.writing.get(&c).copied().unwrap_or(false) {
+            mask |= EPOLLOUT;
+        }
+        mask
+    }
+    /// Pause `EPOLLIN` for clients in `blocked` (applying socket backpressure while a client's
+    /// DMA-BUF acquire fence is unsignalled) and re-arm `EPOLLIN` once a client leaves `blocked`.
+    pub fn set_paused_clients(&mut self, blocked: &[ClientId]) {
+        // Re-arm clients that are no longer blocked.
+        let resume: Vec<ClientId> = self
+            .paused
+            .iter()
+            .copied()
+            .filter(|c| !blocked.contains(c))
+            .collect();
+        for c in resume {
+            self.paused.remove(&c);
+            if let Some(fd) = self.core.raw_fd(c) {
+                let _ = ctl_raw(
+                    &self.epoll,
+                    EPOLL_CTL_MOD,
+                    fd,
+                    self.client_epoll_mask(c),
+                    TOKEN_CLIENT + c as u64,
+                );
+            }
+        }
+        // Pause newly blocked clients (keeping `EPOLLRDHUP` and optional `EPOLLOUT`).
+        for &c in blocked {
+            if self.paused.insert(c) {
+                if let Some(fd) = self.core.raw_fd(c) {
+                    let _ = ctl_raw(
+                        &self.epoll,
+                        EPOLL_CTL_MOD,
+                        fd,
+                        self.client_epoll_mask(c),
+                        TOKEN_CLIENT + c as u64,
+                    );
+                }
+            }
+        }
+    }
+    /// Arms `fd` (a `sync_file` or eventfd owned by a held commit) to end the next
+    /// [`Server::run_once`] when it becomes readable. One-shot; closing the fd unregisters it.
+    pub fn arm_gate(&mut self, fd: i32) -> io::Result<()> {
+        let events = EPOLLIN | EPOLLONESHOT;
+        match ctl(&self.epoll, EPOLL_CTL_ADD, fd, events, TOKEN_GATE) {
+            Err(e) if e.raw_os_error() == Some(EEXIST) => {
+                ctl(&self.epoll, EPOLL_CTL_MOD, fd, events, TOKEN_GATE)
+            }
+            r => r,
+        }
     }
     pub fn waker(&self) -> io::Result<Waker> {
         Ok(Waker(self.wake.try_clone()?))
@@ -158,6 +221,8 @@ impl Server {
             let (flags, token) = (ev.events, ev.data);
             match token {
                 TOKEN_LISTENER => self.accept_all(h),
+                // The held events are re-checked by the caller's `take_events`.
+                TOKEN_GATE => {}
                 TOKEN_WAKE => {
                     let mut buf = 0u64;
                     // SAFETY: the eventfd is owned by `self` and `buf` is a live 8-byte buffer, as eventfd reads need.
@@ -213,26 +278,26 @@ impl Server {
             let done = self.core.flush(c);
             let armed = self.writing.get(&c).copied().unwrap_or(false);
             if !done && !armed {
+                self.writing.insert(c, true);
                 if let Some(fd) = self.core.raw_fd(c) {
                     let _ = ctl_raw(
                         &self.epoll,
                         EPOLL_CTL_MOD,
                         fd,
-                        EPOLLIN | EPOLLRDHUP | EPOLLOUT,
+                        self.client_epoll_mask(c),
                         TOKEN_CLIENT + c as u64,
                     );
-                    self.writing.insert(c, true);
                 }
             } else if done && armed {
+                self.writing.insert(c, false);
                 if let Some(fd) = self.core.raw_fd(c) {
                     let _ = ctl_raw(
                         &self.epoll,
                         EPOLL_CTL_MOD,
                         fd,
-                        EPOLLIN | EPOLLRDHUP,
+                        self.client_epoll_mask(c),
                         TOKEN_CLIENT + c as u64,
                     );
-                    self.writing.insert(c, false);
                 }
             }
         }
@@ -243,6 +308,7 @@ impl Server {
                     let _ = ctl_raw(&self.epoll, EPOLL_CTL_DEL, fd, 0, 0);
                 }
                 self.writing.remove(&c);
+                self.paused.remove(&c);
                 self.core.disconnect(h, c);
             }
         }

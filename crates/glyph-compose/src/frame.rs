@@ -27,6 +27,26 @@ pub enum WindowContent<'a> {
     Placeholder { color: [f32; 4], label: &'a str },
 }
 
+/// One child textured overlay drawn relative to a window's content area (e.g. a Wayland
+/// `wl_subsurface` or `xdg_popup` dropdown menu).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceOverlay {
+    pub texture_id: u64,
+    /// Top-left offset relative to the parent window's content rect (logical px, `+Y` down).
+    pub offset: (f32, f32),
+    /// Logical draw size `(width, height)` in window-local coordinates.
+    pub size: (f32, f32),
+    /// Backing texture dimensions in physical pixels.
+    pub size_px: (u32, u32),
+    /// Whether RGB channels are already premultiplied by alpha.
+    pub premultiplied: bool,
+    /// `true` for subsurfaces clipped to the parent slab; `false` for `xdg_popup` menus
+    /// that may extend outside the parent window's bounds.
+    pub clipped_to_parent: bool,
+    /// Relative z-layer (`< 0` behind main content, `>= 0` in front of main content).
+    pub z_order: i32,
+}
+
 /// One window slab submitted to the 3D compositor.
 pub struct WindowDraw<'a> {
     pub id: WindowId,
@@ -38,6 +58,8 @@ pub struct WindowDraw<'a> {
     pub opacity: f32,
     pub title_bar: Option<&'a UiDrawList>,
     pub content: WindowContent<'a>,
+    /// Optional child surface overlays (`wl_subsurface` and `xdg_popup` layers).
+    pub overlays: &'a [SurfaceOverlay],
 }
 
 impl WindowDraw<'_> {

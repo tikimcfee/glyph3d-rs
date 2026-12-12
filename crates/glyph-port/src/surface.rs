@@ -210,6 +210,10 @@ pub trait SurfaceProvider: Send {
     fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
         None
     }
+    /// Take the latest pending zero-copy GPU surface handle (Linux DMA-BUF or macOS IOSurface).
+    fn take_gpu_surface(&mut self) -> Option<crate::gpu_handle::GpuSurfaceHandle> {
+        None
+    }
 }
 
 #[cfg(test)]

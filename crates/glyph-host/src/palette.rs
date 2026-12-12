@@ -42,9 +42,13 @@ pub fn mod_label(wm_mod: StageModKey) -> &'static str {
     }
 }
 
-/// The host's built-in palette commands, with shortcut hints for `wm_mod`.
+/// The host's built-in palette commands, with shortcut hints for `wm_mod` and DMA-BUF-aware
+/// `mpv` launch arguments (`--vo=gpu` when DMA-BUF is enabled, `--vo=wlshm` fallback).
 #[must_use]
-pub fn builtin_commands(wm_mod: StageModKey) -> Vec<PaletteCommand> {
+pub fn builtin_commands_with_dmabuf(
+    wm_mod: StageModKey,
+    dmabuf_enabled: bool,
+) -> Vec<PaletteCommand> {
     let m = mod_label(wm_mod);
     let cmd = |label: &str, keys: &str, command: HostKeyCommand| PaletteCommand {
         label: label.to_owned(),
@@ -85,7 +89,7 @@ pub fn builtin_commands(wm_mod: StageModKey) -> Vec<PaletteCommand> {
         ),
         cmd(
             "Toggle Floating",
-            "",
+            "Shift+F",
             HostKeyCommand::Wm(WmAction::ToggleFloating),
         ),
         cmd(
@@ -110,12 +114,22 @@ pub fn builtin_commands(wm_mod: StageModKey) -> Vec<PaletteCommand> {
         ),
         launch("Launch Alacritty (Wayland)", &["alacritty"]),
         launch("Launch Kate (Wayland)", &["kate"]),
-        launch(
-            "Launch mpv (Wayland)",
-            &["mpv", "--player-operation-mode=pseudo-gui"],
-        ),
+        PaletteCommand {
+            label: "Launch mpv (Wayland)".to_owned(),
+            shortcut: String::new(),
+            command: HostKeyCommand::LaunchApp(crate::providers::wayland::mpv_launch_argv(
+                dmabuf_enabled,
+            )),
+        },
         cmd("Reset Camera", "0", HostKeyCommand::ResetCamera),
+        cmd("Save Layout State", "", HostKeyCommand::SaveState),
     ]
+}
+
+/// The host's built-in palette commands, with shortcut hints for `wm_mod`.
+#[must_use]
+pub fn builtin_commands(wm_mod: StageModKey) -> Vec<PaletteCommand> {
+    builtin_commands_with_dmabuf(wm_mod, false)
 }
 
 /// Parse a `glyph_ui::build_palette` hit id (`palette:<idx>` or `palette:<idx>:name|hint`)
@@ -140,6 +154,11 @@ impl CommandPalette {
     #[must_use]
     pub fn new(wm_mod: StageModKey) -> Self {
         Self::with_commands(builtin_commands(wm_mod))
+    }
+
+    #[must_use]
+    pub fn new_with_dmabuf(wm_mod: StageModKey, dmabuf_enabled: bool) -> Self {
+        Self::with_commands(builtin_commands_with_dmabuf(wm_mod, dmabuf_enabled))
     }
 
     #[must_use]
@@ -382,11 +401,22 @@ mod tests {
             "Launch Kate (Wayland)",
             "Launch mpv (Wayland)",
             "Reset Camera",
+            "Save Layout State",
         ] {
             assert!(labels.contains(&want), "missing {want}");
         }
         assert_eq!(cmds[0].shortcut, "Ctrl+Alt+3");
         assert_eq!(builtin_commands(StageModKey::Super)[4].shortcut, "Super+T");
+        let float_cmd = cmds
+            .iter()
+            .find(|c| c.label == "Toggle Floating")
+            .expect("Toggle Floating");
+        assert_eq!(float_cmd.shortcut, "Ctrl+Alt+Shift+F");
+        let save_cmd = cmds
+            .iter()
+            .find(|c| c.label == "Save Layout State")
+            .expect("Save Layout State");
+        assert_eq!(save_cmd.command, HostKeyCommand::SaveState);
     }
 
     #[test]

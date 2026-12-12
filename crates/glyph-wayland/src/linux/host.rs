@@ -4,52 +4,110 @@
 //!
 //! This module is the one translation seam between the compositor's internal `UiEvent`s and the
 //! public contract: it announces a toplevel only at its first commit (so `ToplevelNew` carries the
-//! title and app id the client set before it), forwards frames and map state for announced
-//! toplevels only, and turns a client's clipboard into `SelectionChanged`.
+//! title and app id the client set before it), forwards frames for announced toplevels, mapped
+//! popups and the subsurfaces of either (each keyed by its own surface), and turns a client's
+//! clipboard into `SelectionChanged` and its cursor shape into `CursorShape`.
+//!
+//! Every DMA-BUF commit is answered exactly once with `Compositor::buffer_done`: by the host's
+//! [`WaylandCommand::BufferDone`], or here when the frame never reaches the host (superseded in
+//! the [`EventQueue`] before a drain, its surface closed, or no host-visible surface).
 use super::compositor::{
-    xdg, Board, BufferUpdate, Compositor, Frame, OutputInfo, SurfKey, UiEvent,
+    dmabuf::{DmabufCommit, Gate},
+    xdg, Board, BufferUpdate, Compositor, Frame, OutputInfo, Rect, SurfKey, UiEvent,
 };
 use super::server::{Server, Waker};
 use super::shm;
 use crate::{
-    ClientId, ShmFormat, ShmFrame, SurfaceKey, WaylandCommand, WaylandConfig, WaylandEvent,
+    ClientId, DmabufFrame, ShmFormat, ShmFrame, SurfaceKey, WaylandCommand, WaylandConfig,
+    WaylandEvent,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 /// Maximum queued non-frame control events before oldest non-lifecycle events are trimmed.
 const MAX_QUEUED_CONTROL_EVENTS: usize = 4096;
+
+/// Re-check interval for an explicit acquire point when the kernel has no syncobj eventfd
+/// (before Linux 6.6) and so nothing to wait on but the clock.
+const GATE_RETRY_MS: i32 = 4;
+
+/// `DRM_FORMAT_XRGB8888` (`XR24`) and `DRM_FORMAT_XBGR8888` (`XB24`): alpha is ignored.
+const DRM_OPAQUE_FORMATS: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"XB24")];
 
 enum QueuedEvent {
     Event(WaylandEvent),
     FrameSlot(SurfaceKey),
 }
 
-/// Ordered event queue with latest-frame-wins coalescing per surface (bounds memory at O(surfaces)).
+/// The latest undrained frame of one surface.
+enum PendingFrame {
+    Shm(ShmFrame),
+    Dmabuf(DmabufFrame),
+}
+
+impl PendingFrame {
+    fn dmabuf_id(&self) -> Option<(u32, u64)> {
+        match self {
+            Self::Dmabuf(f) => Some((f.buffer_id, f.commit_id)),
+            Self::Shm(_) => None,
+        }
+    }
+}
+
+/// Ordered event queue with latest-frame-wins coalescing per surface (bounds memory at
+/// O(surfaces)). A superseded or orphaned DMA-BUF frame is returned by [`EventQueue::push_event`]
+/// for the server thread to release at once: a client with a 2-3 buffer swapchain would otherwise
+/// starve waiting for `wl_buffer.release`.
 #[derive(Default)]
 struct EventQueue {
     items: VecDeque<QueuedEvent>,
-    frames: HashMap<SurfaceKey, ShmFrame>,
+    frames: HashMap<SurfaceKey, PendingFrame>,
 }
 
 impl EventQueue {
-    fn push_event(&mut self, ev: WaylandEvent) {
-        if let WaylandEvent::CommitShm { surface, frame } = ev {
-            let had_pending = self.frames.insert(surface, frame).is_some();
-            if had_pending {
+    /// Queues `ev`; returns the DMA-BUF `(surface, buffer_id, commit_id)`s it superseded or orphaned.
+    fn push_event(&mut self, ev: WaylandEvent) -> Vec<(SurfaceKey, u32, u64)> {
+        let mut released = Vec::new();
+        let frame = match ev {
+            WaylandEvent::CommitShm { surface, frame } => Some((surface, PendingFrame::Shm(frame))),
+            WaylandEvent::CommitDmabuf { surface, frame } => {
+                Some((surface, PendingFrame::Dmabuf(frame)))
+            }
+            ev => {
+                self.push_control(ev, &mut released);
+                None
+            }
+        };
+        if let Some((surface, frame)) = frame {
+            if let Some(old) = self.frames.insert(surface, frame) {
+                released.extend(old.dmabuf_id().map(|(b, cid)| (surface, b, cid)));
                 // Move FrameSlot to the back so intervening WindowGeometry/Meta events stay ahead of the newer frame.
                 self.items
                     .retain(|item| !matches!(item, QueuedEvent::FrameSlot(s) if *s == surface));
             }
             self.items.push_back(QueuedEvent::FrameSlot(surface));
-            return;
         }
-        if let WaylandEvent::ToplevelClosed { surface } = &ev {
-            self.frames.remove(surface);
+        released
+    }
+
+    fn push_control(&mut self, ev: WaylandEvent, released: &mut Vec<(SurfaceKey, u32, u64)>) {
+        match &ev {
+            WaylandEvent::ToplevelClosed { surface } | WaylandEvent::PopupClosed { surface } => {
+                if let Some(old) = self.frames.remove(surface) {
+                    released.extend(old.dmabuf_id().map(|(b, cid)| (*surface, b, cid)));
+                }
+            }
+            // The client is gone with its buffers: nothing to release.
+            WaylandEvent::ClientDisconnected { client } => {
+                self.frames.retain(|k, _| k.client != *client);
+            }
+            _ => {}
         }
         if self.items.len() >= MAX_QUEUED_CONTROL_EVENTS {
             // Preserve lifecycle events when trimming; drop earliest FrameRequested/Title churn.
@@ -61,6 +119,7 @@ impl EventQueue {
                             | WaylandEvent::ToplevelTitle { .. }
                             | WaylandEvent::WindowGeometry { .. }
                             | WaylandEvent::AckConfigure { .. }
+                            | WaylandEvent::CursorShape { .. }
                     )
                 )
             }) {
@@ -75,11 +134,15 @@ impl EventQueue {
         while let Some(item) = self.items.pop_front() {
             match item {
                 QueuedEvent::Event(ev) => out.push(ev),
-                QueuedEvent::FrameSlot(surface) => {
-                    if let Some(frame) = self.frames.remove(&surface) {
+                QueuedEvent::FrameSlot(surface) => match self.frames.remove(&surface) {
+                    Some(PendingFrame::Shm(frame)) => {
                         out.push(WaylandEvent::CommitShm { surface, frame });
                     }
-                }
+                    Some(PendingFrame::Dmabuf(frame)) => {
+                        out.push(WaylandEvent::CommitDmabuf { surface, frame });
+                    }
+                    None => {}
+                },
             }
         }
         out
@@ -105,6 +168,8 @@ pub(crate) struct ServerThread {
     waker: Waker,
     events: Arc<Mutex<EventQueue>>,
     join: Option<JoinHandle<()>>,
+    dmabuf: bool,
+    syncobj: bool,
 }
 
 fn clamp_i32(v: u32) -> i32 {
@@ -129,8 +194,13 @@ impl ServerThread {
             ..OutputInfo::default()
         };
         let mut comp = Compositor::new(&mut srv.core, output, &crate::xkb::US)?;
+        comp.popup_bounds = Rect::new(0, 0, comp.output.width, comp.output.height);
         // No client is connected yet: this only sets the advertised scale.
         comp.set_scale(&mut srv.core, f64::from(config.output_scale.max(1)));
+        if let Some(cfg) = &config.dmabuf {
+            comp.enable_dmabuf(&mut srv.core, cfg.clone())?;
+        }
+        let (dmabuf, syncobj) = (comp.dmabuf_enabled(), comp.syncobj_enabled());
         let waker = srv.waker()?;
         let (tx, rx) = channel::<Cmd>();
         // Client selections are read off the server thread; the text comes back as a command.
@@ -158,11 +228,18 @@ impl ServerThread {
             waker,
             events,
             join: Some(join),
+            dmabuf,
+            syncobj,
         })
     }
 
     pub(crate) fn socket_path(&self) -> &PathBuf {
         &self.socket_path
+    }
+
+    /// Whether `zwp_linux_dmabuf_v1` (and `wp_linux_drm_syncobj_manager_v1`) are advertised.
+    pub(crate) fn dmabuf(&self) -> (bool, bool) {
+        (self.dmabuf, self.syncobj)
     }
 
     pub(crate) fn send(&self, cmd: WaylandCommand) {
@@ -188,8 +265,28 @@ impl Drop for ServerThread {
     }
 }
 
-/// The server loop: every wait is on epoll (client sockets, the listener and the wake eventfd),
-/// with no timeout. Dropping `srv` at the end removes the socket file.
+/// Arms every held commit's fd in epoll and returns the `epoll_wait` timeout: `-1` (no wait)
+/// without held events, else the time to the earliest acquire deadline (bounded by
+/// [`GATE_RETRY_MS`] when a held point has nothing to wait on).
+fn gate_timeout(srv: &mut Server, gates: &[Gate]) -> i32 {
+    let mut timeout: Option<i32> = None;
+    let now = Instant::now();
+    for g in gates {
+        let mut t = i32::try_from(g.deadline.saturating_duration_since(now).as_millis())
+            .unwrap_or(i32::MAX)
+            .saturating_add(1);
+        match g.fd {
+            Some(fd) if srv.arm_gate(fd).is_ok() => {}
+            _ => t = t.min(GATE_RETRY_MS),
+        }
+        timeout = Some(timeout.map_or(t, |cur| cur.min(t)));
+    }
+    timeout.unwrap_or(-1)
+}
+
+/// The server loop: every wait is on epoll (client sockets, the listener, the wake eventfd and the
+/// fences of held DMA-BUF commits), timed out only by a held commit's acquire deadline.
+/// Dropping `srv` at the end removes the socket file.
 fn run(
     mut srv: Server,
     mut comp: Compositor,
@@ -198,8 +295,9 @@ fn run(
     wake: &(dyn Fn() + Send + Sync),
 ) {
     let mut tr = Translate::default();
+    let mut timeout = -1;
     // An epoll failure ends the thread; the host then sees no further events.
-    'run: while let Ok(woken) = srv.run_once(&mut comp, -1) {
+    'run: while let Ok(woken) = srv.run_once(&mut comp, timeout) {
         if woken {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
@@ -223,14 +321,27 @@ fn run(
         for e in comp.take_events() {
             tr.event(e, &mut out);
         }
+        srv.set_paused_clients(comp.blocked_clients());
+        timeout = gate_timeout(&mut srv, comp.gates());
+        let mut release = std::mem::take(&mut tr.release);
         if !out.is_empty() {
             {
                 let mut q = events.lock().unwrap_or_else(PoisonError::into_inner);
                 for e in out {
-                    q.push_event(e);
+                    release.extend(
+                        q.push_event(e)
+                            .into_iter()
+                            .map(|(k, b, cid)| (k.client.0, b, cid)),
+                    );
                 }
             }
             wake();
+        }
+        if !release.is_empty() {
+            for (c, b, cid) in release {
+                comp.buffer_done(&mut srv.core, c, b, cid, None);
+            }
+            srv.settle(&mut comp);
         }
     }
 }
@@ -245,7 +356,8 @@ fn key(k: SurfKey) -> SurfaceKey {
     }
 }
 
-/// Applies one host command to the compositor.
+/// Applies one host command to the compositor. Pointer commands reach any live surface
+/// (toplevels, popups, subsurfaces); keyboard focus goes to a toplevel or a popup.
 fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
     let core = &mut srv.core;
     let focused = |comp: &Compositor, k: SurfKey| comp.input.pointer_focus == Some(k);
@@ -278,7 +390,7 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
         }
         WaylandCommand::CloseToplevel { surface } => comp.close_toplevel(core, surf(surface)),
         WaylandCommand::KeyboardFocus { surface } => match surface.map(surf) {
-            Some(k) if comp.has_live_toplevel(core, k) => comp.keyboard_focus(core, Some(k)),
+            Some(k) if comp.has_live_xdg(core, k) => comp.keyboard_focus(core, Some(k)),
             Some(_) => {}
             None => comp.keyboard_focus(core, None),
         },
@@ -300,7 +412,7 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
         }
         WaylandCommand::PointerEnter { surface, x, y } => {
             let k = surf(surface);
-            if comp.has_live_toplevel(core, k) {
+            if comp.surface_is_live(core, k) {
                 comp.pointer_enter(core, k, x, y);
             }
         }
@@ -316,7 +428,7 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
             time_ms,
         } => {
             let k = surf(surface);
-            if !comp.has_live_toplevel(core, k) {
+            if !comp.surface_is_live(core, k) {
                 return;
             }
             if focused(comp, k) {
@@ -333,7 +445,7 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
             time_ms,
         } => {
             let k = surf(surface);
-            if focused(comp, k) && comp.has_live_toplevel(core, k) {
+            if focused(comp, k) && comp.surface_is_live(core, k) {
                 comp.pointer_button(core, time_ms, linux_button, pressed);
             }
         }
@@ -344,7 +456,7 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
             time_ms,
         } => {
             let k = surf(surface);
-            if focused(comp, k) && comp.has_live_toplevel(core, k) {
+            if focused(comp, k) && comp.surface_is_live(core, k) {
                 comp.pointer_scroll(core, time_ms, dx, dy);
             }
         }
@@ -355,7 +467,7 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
             time_ms,
         } => {
             let k = surf(surface);
-            if focused(comp, k) && comp.has_live_toplevel(core, k) {
+            if focused(comp, k) && comp.surface_is_live(core, k) {
                 comp.pointer_wheel(core, time_ms, dx_steps, dy_steps);
             }
         }
@@ -367,7 +479,13 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
             height,
             scale,
         } => {
-            comp.set_output_size(core, clamp_i32(width), clamp_i32(height));
+            let (w, h) = (clamp_i32(width), clamp_i32(height));
+            comp.set_output_size(core, w, h);
+            if w > 0 && h > 0 {
+                // Popups are constrained (xdg_positioner) to an output-sized area anchored at
+                // their toplevel's window geometry.
+                comp.popup_bounds = Rect::new(0, 0, w, h);
+            }
             if scale >= 1 {
                 comp.set_scale(core, f64::from(scale));
             }
@@ -375,6 +493,12 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
         WaylandCommand::SetSelection { text } => {
             comp.set_host_selection(core, Board::Clipboard, text)
         }
+        WaylandCommand::BufferDone {
+            surface,
+            buffer_id,
+            commit_id,
+        } => comp.buffer_done(core, surface.client.0, buffer_id, commit_id, None),
+        WaylandCommand::DismissPopup { surface } => comp.dismiss_popup(core, surf(surface)),
     }
 }
 
@@ -394,19 +518,59 @@ fn shm_frame(f: Frame) -> Option<ShmFrame> {
     })
 }
 
+/// The public form of a committed (fence-signalled) DMA-BUF: the host gets its own dup of the
+/// plane fd. `None` when the dup fails (the caller releases the buffer).
+fn dmabuf_frame(c: &DmabufCommit) -> Option<DmabufFrame> {
+    let fd: OwnedFd = c.data.fd.try_clone().ok()?;
+    Some(DmabufFrame {
+        buffer_id: c.buffer,
+        commit_id: c.commit_id,
+        width: c.data.width,
+        height: c.data.height,
+        drm_format: c.data.fourcc,
+        modifier: c.data.modifier,
+        stride: c.data.stride,
+        offset: c.data.offset,
+        fd,
+        // The server waited for the writer's fence before handing the frame over.
+        acquire_fence: None,
+        premultiplied: !DRM_OPAQUE_FORMATS.contains(&c.data.fourcc),
+    })
+}
+
+fn geometry(surface: SurfKey, rect: Rect) -> WaylandEvent {
+    WaylandEvent::WindowGeometry {
+        surface: key(surface),
+        x: rect.x,
+        y: rect.y,
+        width: rect.w.unsigned_abs(),
+        height: rect.h.unsigned_abs(),
+    }
+}
+
 #[derive(Default)]
 struct Toplevel {
     announced: bool,
     mapped: bool,
     title: String,
     app_id: String,
-    pending_geometry: Option<super::compositor::Rect>,
+    pending_geometry: Option<Rect>,
 }
 
-/// Per-toplevel state of the event translation (see the module docs).
+/// Per-surface state of the event translation (see the module docs).
 #[derive(Default)]
 struct Translate {
     tops: HashMap<SurfKey, Toplevel>,
+    /// Mapped (announced) popups.
+    popups: HashSet<SurfKey>,
+    /// Subsurface -> direct parent, from every `SubsurfaceTree`.
+    children: HashMap<SurfKey, SurfKey>,
+    /// Subsurfaces whose tree reached the host (their frames are forwarded).
+    forwarded: HashSet<SurfKey>,
+    /// The latest buffer of a subsurface the host does not know yet, flushed with its tree.
+    held: HashMap<SurfKey, BufferUpdate>,
+    /// DMA-BUF `(client, buffer, commit_id)`s that never reach the host, to release at once.
+    release: Vec<(u32, u32, u64)>,
 }
 
 impl Translate {
@@ -417,6 +581,190 @@ impl Translate {
                     out.push(WaylandEvent::Unmapped { surface: key(k) });
                 }
                 out.push(WaylandEvent::ToplevelClosed { surface: key(k) });
+            }
+        }
+    }
+
+    fn popup_closed(&mut self, k: SurfKey, out: &mut Vec<WaylandEvent>) {
+        if self.popups.remove(&k) {
+            out.push(WaylandEvent::PopupClosed { surface: key(k) });
+        }
+    }
+
+    /// Whether `k` is a surface the host shows: an announced toplevel or a mapped popup.
+    fn shown(&self, k: SurfKey) -> bool {
+        self.popups.contains(&k) || self.tops.get(&k).is_some_and(|t| t.announced)
+    }
+
+    /// The toplevel or popup at the top of `k`'s subsurface chain.
+    fn root_of(&self, mut k: SurfKey) -> SurfKey {
+        for _ in 0..64 {
+            match self.children.get(&k) {
+                Some(&p) => k = p,
+                None => break,
+            }
+        }
+        k
+    }
+
+    /// Drops a buffer that never reaches the host (a DMA-BUF is released).
+    fn discard(&mut self, k: SurfKey, buffer: BufferUpdate) {
+        if let BufferUpdate::Dmabuf(c) = buffer {
+            self.release.push((k.0, c.buffer, c.commit_id));
+        }
+    }
+
+    /// Forwards a buffer committed on a host-visible surface.
+    fn forward(&mut self, k: SurfKey, buffer: BufferUpdate, out: &mut Vec<WaylandEvent>) {
+        match buffer {
+            BufferUpdate::Attach(f) => {
+                if let Some(frame) = shm_frame(f) {
+                    out.push(WaylandEvent::CommitShm {
+                        surface: key(k),
+                        frame,
+                    });
+                }
+            }
+            BufferUpdate::Dmabuf(c) => match dmabuf_frame(&c) {
+                Some(frame) => out.push(WaylandEvent::CommitDmabuf {
+                    surface: key(k),
+                    frame,
+                }),
+                None => self.release.push((k.0, c.buffer, c.commit_id)),
+            },
+            BufferUpdate::Keep | BufferUpdate::Detach => {}
+        }
+    }
+
+    /// Holds a subsurface's latest buffer until its tree reaches the host.
+    fn hold(&mut self, k: SurfKey, buffer: BufferUpdate) {
+        match buffer {
+            BufferUpdate::Keep => {}
+            BufferUpdate::Detach => {
+                if let Some(old) = self.held.remove(&k) {
+                    self.discard(k, old);
+                }
+            }
+            b => {
+                if let Some(old) = self.held.insert(k, b) {
+                    self.discard(k, old);
+                }
+            }
+        }
+    }
+
+    fn surface_gone(&mut self, k: SurfKey, out: &mut Vec<WaylandEvent>) {
+        self.closed(k, out);
+        self.popup_closed(k, out);
+        self.children.remove(&k);
+        self.forwarded.remove(&k);
+        if let Some(old) = self.held.remove(&k) {
+            self.discard(k, old);
+        }
+    }
+
+    fn commit(
+        &mut self,
+        surface: SurfKey,
+        root_surface: SurfKey,
+        buffer: BufferUpdate,
+        has_frame_callbacks: bool,
+        out: &mut Vec<WaylandEvent>,
+    ) {
+        if let Some(t) = self.tops.get_mut(&surface) {
+            if !t.announced {
+                t.announced = true;
+                out.push(WaylandEvent::ToplevelNew {
+                    surface: key(surface),
+                    title: t.title.clone(),
+                    app_id: t.app_id.clone(),
+                });
+                if let Some(rect) = t.pending_geometry.take() {
+                    out.push(geometry(surface, rect));
+                }
+            }
+        } else if surface != root_surface {
+            // A subsurface: its frames go out once the host knows its tree; a frame-callback
+            // commit wakes the toplevel or popup it hangs off.
+            let root = self.root_of(surface);
+            if has_frame_callbacks && self.shown(root_surface) {
+                out.push(WaylandEvent::FrameRequested {
+                    surface: key(root_surface),
+                });
+            }
+            if self.forwarded.contains(&surface) && self.shown(root) {
+                self.forward(surface, buffer, out);
+            } else {
+                self.hold(surface, buffer);
+            }
+            return;
+        } else if !self.popups.contains(&surface) {
+            // No role the host shows (a cursor or drag icon surface).
+            self.discard(surface, buffer);
+            return;
+        }
+        let frame_only = matches!(buffer, BufferUpdate::Keep | BufferUpdate::Detach);
+        self.forward(surface, buffer, out);
+        if frame_only && has_frame_callbacks {
+            out.push(WaylandEvent::FrameRequested {
+                surface: key(surface),
+            });
+        }
+    }
+
+    /// Drop `root` and every descendant subsurface from `children`, `forwarded`, and `held`
+    /// (releasing any held DMA-BUFs immediately).
+    fn drop_subsurface_tree(&mut self, root: SurfKey) {
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            self.children.remove(&cur);
+            self.forwarded.remove(&cur);
+            if let Some(old) = self.held.remove(&cur) {
+                self.discard(cur, old);
+            }
+            let descendants: Vec<SurfKey> = self
+                .children
+                .iter()
+                .filter(|(_, p)| **p == cur)
+                .map(|(k, _)| *k)
+                .collect();
+            stack.extend(descendants);
+        }
+    }
+
+    fn tree(
+        &mut self,
+        parent: SurfKey,
+        stack: Vec<Option<(SurfKey, (i32, i32))>>,
+        out: &mut Vec<WaylandEvent>,
+    ) {
+        let kids: Vec<SurfKey> = stack.iter().flatten().map(|(k, _)| *k).collect();
+        let dropped: Vec<SurfKey> = self
+            .children
+            .iter()
+            .filter(|(child, p)| **p == parent && !kids.contains(child))
+            .map(|(child, _)| *child)
+            .collect();
+        for old in dropped {
+            self.drop_subsurface_tree(old);
+        }
+        for &kid in &kids {
+            self.children.insert(kid, parent);
+        }
+        if !self.shown(self.root_of(parent)) {
+            return;
+        }
+        out.push(WaylandEvent::SubsurfaceTree {
+            parent: key(parent),
+            stack: stack
+                .into_iter()
+                .map(|e| e.map(|(k, pos)| (key(k), pos)))
+                .collect(),
+        });
+        for kid in kids {
+            self.forwarded.insert(kid);
+            if let Some(b) = self.held.remove(&kid) {
+                self.forward(kid, b, out);
             }
         }
     }
@@ -449,20 +797,17 @@ impl Translate {
                 }
             }
             UiEvent::WindowGeometry { surface, rect } => {
+                if rect.w <= 0 || rect.h <= 0 {
+                    return;
+                }
                 if let Some(t) = self.tops.get_mut(&surface) {
-                    if rect.w > 0 && rect.h > 0 {
-                        if t.announced {
-                            out.push(WaylandEvent::WindowGeometry {
-                                surface: key(surface),
-                                x: rect.x,
-                                y: rect.y,
-                                width: rect.w as u32,
-                                height: rect.h as u32,
-                            });
-                        } else {
-                            t.pending_geometry = Some(rect);
-                        }
+                    if t.announced {
+                        out.push(geometry(surface, rect));
+                    } else {
+                        t.pending_geometry = Some(rect);
                     }
+                } else if self.popups.contains(&surface) {
+                    out.push(geometry(surface, rect));
                 }
             }
             UiEvent::AckConfigure { surface, serial } => {
@@ -479,53 +824,8 @@ impl Translate {
                 buffer,
                 has_frame_callbacks,
                 ..
-            } => {
-                let Some(t) = self.tops.get_mut(&surface) else {
-                    // Subsurface frame-callback-only commit wakes its parent toplevel.
-                    if has_frame_callbacks
-                        && self.tops.get(&root_surface).is_some_and(|rt| rt.announced)
-                    {
-                        out.push(WaylandEvent::FrameRequested {
-                            surface: key(root_surface),
-                        });
-                    }
-                    return;
-                };
-                if !t.announced {
-                    t.announced = true;
-                    out.push(WaylandEvent::ToplevelNew {
-                        surface: key(surface),
-                        title: t.title.clone(),
-                        app_id: t.app_id.clone(),
-                    });
-                    if let Some(rect) = t.pending_geometry.take() {
-                        out.push(WaylandEvent::WindowGeometry {
-                            surface: key(surface),
-                            x: rect.x,
-                            y: rect.y,
-                            width: rect.w as u32,
-                            height: rect.h as u32,
-                        });
-                    }
-                }
-                match buffer {
-                    BufferUpdate::Attach(f) => {
-                        if let Some(frame) = shm_frame(f) {
-                            out.push(WaylandEvent::CommitShm {
-                                surface: key(surface),
-                                frame,
-                            });
-                        }
-                    }
-                    BufferUpdate::Keep | BufferUpdate::Detach => {
-                        if has_frame_callbacks {
-                            out.push(WaylandEvent::FrameRequested {
-                                surface: key(surface),
-                            });
-                        }
-                    }
-                }
-            }
+            } => self.commit(surface, root_surface, buffer, has_frame_callbacks, out),
+            UiEvent::SubsurfaceTree { parent, stack } => self.tree(parent, stack, out),
             UiEvent::ToplevelLimits { surface, min, max } => {
                 if self.tops.get(&surface).is_some_and(|t| t.announced) {
                     let size =
@@ -556,15 +856,58 @@ impl Translate {
                         });
                     }
                 }
+                // An unmapped popup is gone for the host; a remap announces it again.
+                self.popup_closed(surface, out);
             }
-            UiEvent::ToplevelGone { surface } | UiEvent::SurfaceGone { surface } => {
-                self.closed(surface, out)
+            UiEvent::PopupNew {
+                surface,
+                parent,
+                rect,
+                grab,
+            } => {
+                self.popups.insert(surface);
+                out.push(WaylandEvent::PopupNew {
+                    surface: key(surface),
+                    parent: key(parent),
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.w.max(0).unsigned_abs(),
+                    height: rect.h.max(0).unsigned_abs(),
+                    grab,
+                });
             }
+            UiEvent::PopupMoved { surface, rect } => {
+                if self.popups.contains(&surface) {
+                    out.push(WaylandEvent::PopupMoved {
+                        surface: key(surface),
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.w.max(0).unsigned_abs(),
+                        height: rect.h.max(0).unsigned_abs(),
+                    });
+                }
+            }
+            UiEvent::PopupDismissed { surface } => self.popup_closed(surface, out),
+            UiEvent::ToplevelGone { surface } => self.closed(surface, out),
+            UiEvent::SurfaceGone { surface } => self.surface_gone(surface, out),
+            UiEvent::SetCursorShape { client, shape } => out.push(WaylandEvent::CursorShape {
+                client: ClientId(client),
+                shape,
+            }),
             UiEvent::ClientGone(c) => {
                 let gone: Vec<SurfKey> = self.tops.keys().copied().filter(|k| k.0 == c).collect();
                 for k in gone {
                     self.closed(k, out);
                 }
+                let popups: Vec<SurfKey> =
+                    self.popups.iter().copied().filter(|k| k.0 == c).collect();
+                for k in popups {
+                    self.popup_closed(k, out);
+                }
+                // The client's buffers are gone with it: nothing to release.
+                self.children.retain(|k, _| k.0 != c);
+                self.forwarded.retain(|k| k.0 != c);
+                self.held.retain(|k, _| k.0 != c);
                 out.push(WaylandEvent::ClientDisconnected {
                     client: ClientId(c),
                 });
@@ -573,7 +916,12 @@ impl Translate {
                 board: Board::Clipboard,
                 text,
             } => out.push(WaylandEvent::SelectionChanged { text }),
-            _ => {}
+            UiEvent::Selection {
+                board: Board::Primary,
+                ..
+            }
+            | UiEvent::ToplevelRequest { .. }
+            | UiEvent::SetCursor { .. } => {}
         }
     }
 }

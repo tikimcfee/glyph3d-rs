@@ -5,12 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use glam::Vec2;
 use glyph_compose::{
-    ComposeFrame, HudLayerDraw, StageCompositor, StageTarget, WindowContent, WindowDraw,
+    ComposeFrame, HudLayerDraw, StageCompositor, StageTarget, SurfaceOverlay, WindowContent,
+    WindowDraw,
 };
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{
@@ -29,24 +31,33 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::WindowId as WinitWindowId;
+use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
+use crate::anim::WindowAnimator;
+use crate::clipboard::HostClipboard;
 use crate::control_server::{handle_wm_control, ControlServer};
+use crate::drag::{DragController, DragCursorHint};
 use crate::input::{
-    apply_alt_orbit_drag, key_event_to_surface_input, match_wm_keybind, modifiers_from_winit,
-    mouse_button_from_winit, HostKeyCommand, HudHitRegion, PointerRouter,
+    apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, match_wm_keybind,
+    modifiers_from_winit, mouse_button_from_winit, HostKeyCommand, HoverOwner, HudHitRegion,
+    PointerRouter, PopupHitRegion,
 };
 use crate::palette::{parse_palette_hit, CommandPalette, PaletteOutcome};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
 use crate::providers::wayland::{
     reap_spawned_wayland_apps, spawn_wayland_app_with_runtime, wayland_child_env_with_runtime,
-    WaylandRoute,
+    wayland_cursor_shape_to_winit, WaylandRoute,
 };
 use crate::providers::{
     spawn_remote_tty, ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts,
     RemoteStreamProvider, Scene3DProvider, TerminalHub, WaylandManager, WaylandSurfaceProvider,
 };
 use crate::screens::{default_camera_for_viewport, ScreenSet};
+use crate::state_store::{
+    load_stage_state_detailed, match_restored_windows, quarantine_corrupt_state,
+    resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
+    WindowBinding, WindowBindingKind,
+};
 use crate::StageOptions;
 
 const CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
@@ -88,8 +99,14 @@ pub struct StageApp {
     proxy: EventLoopProxy<HostUserEvent>,
     gpu: Option<GpuContext>,
     compositor: Option<StageCompositor>,
+    // Declared before `screens` so any Wayland clipboard drops before its display window.
+    clipboard: Option<HostClipboard>,
     screens: ScreenSet,
     wm: WmState,
+    animator: WindowAnimator,
+    drag: DragController,
+    autosave: StateAutosave,
+    state_path: PathBuf,
     theme: ThemeTokens,
     terminal_hub: Option<TerminalHub>,
     providers: HashMap<SurfaceId, HostProvider>,
@@ -99,6 +116,14 @@ pub struct StageApp {
     window_titlebars: HashMap<WindowId, UiDrawList>,
     pointer_router: PointerRouter,
     wayland: WaylandManager,
+    wayland_cursors: HashMap<glyph_wayland::ClientId, CursorIcon>,
+    last_cursor: HashMap<OutputId, CursorIcon>,
+    /// Previously displayed DMA-BUFs waiting to be attached to `queue.on_submitted_work_done`.
+    pending_gpu_releases: Vec<(glyph_wayland::SurfaceKey, u32, u64)>,
+    /// DMA-BUFs whose GPU submission has completed, ready to send `WaylandCommand::BufferDone`.
+    completed_gpu_releases: Arc<Mutex<Vec<(glyph_wayland::SurfaceKey, u32, u64)>>>,
+    /// Number of in-flight `queue.on_submitted_work_done` callbacks awaiting `device.poll`.
+    in_flight_gpu_callbacks: Arc<AtomicUsize>,
     frame_ring: Option<FrameRingManager>,
     palette: CommandPalette,
     palette_layer: LayerSurfaceId,
@@ -114,6 +139,8 @@ pub struct StageApp {
     start_time: Instant,
     last_tick: Instant,
     booted: bool,
+    shutting_down: bool,
+    persist_disabled: bool,
     pending_add_output: bool,
     boot_error: Option<String>,
 }
@@ -123,13 +150,19 @@ impl StageApp {
     pub fn new(opts: StageOptions, proxy: EventLoopProxy<HostUserEvent>) -> Self {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
+        let state_path = resolve_state_path(opts.state_path.as_deref(), &opts.termd_ns);
         Self {
             opts,
             proxy,
             gpu: None,
             compositor: None,
+            clipboard: None,
             screens: ScreenSet::new(),
             wm: WmState::new(),
+            animator: WindowAnimator::new(),
+            drag: DragController::new(),
+            autosave: StateAutosave::new(),
+            state_path,
             theme: ThemeTokens::default(),
             terminal_hub: None,
             providers: HashMap::new(),
@@ -139,6 +172,11 @@ impl StageApp {
             window_titlebars: HashMap::new(),
             pointer_router: PointerRouter::new(),
             wayland: WaylandManager::disabled(),
+            wayland_cursors: HashMap::new(),
+            last_cursor: HashMap::new(),
+            pending_gpu_releases: Vec::new(),
+            completed_gpu_releases: Arc::new(Mutex::new(Vec::new())),
+            in_flight_gpu_callbacks: Arc::new(AtomicUsize::new(0)),
             frame_ring: None,
             palette,
             palette_layer: LayerSurfaceId(u64::MAX),
@@ -153,6 +191,8 @@ impl StageApp {
             start_time: now,
             last_tick: now,
             booted: false,
+            shutting_down: false,
+            persist_disabled: false,
             pending_add_output: false,
             boot_error: None,
         }
@@ -229,11 +269,26 @@ impl StageApp {
         }
 
         // Start the nested Wayland compositor before terminals so they inherit its display.
-        self.wayland = WaylandManager::start(
+        let dmabuf_cfg = self
+            .gpu
+            .as_ref()
+            .and_then(StageCompositor::dmabuf_capabilities)
+            .map(|caps| glyph_wayland::DmabufConfig {
+                main_device: caps.main_device,
+                formats: caps.formats,
+                render_node: caps.render_node,
+            });
+        self.wayland = WaylandManager::start_with_dmabuf(
             self.opts.wayland_display.as_deref(),
             initial_size,
+            dmabuf_cfg,
             self.make_wake_fn(),
         );
+        self.palette =
+            CommandPalette::new_with_dmabuf(self.opts.wm_mod, self.wayland.dmabuf_enabled());
+        let cb = HostClipboard::new(event_loop.owned_display_handle(), self.make_wake_fn());
+        cb.request_host_sync();
+        self.clipboard = Some(cb);
         self.palette_layer = self.alloc_layer_id();
 
         // Connect to `g3d-termd` namespace (gracefully falls back offline if not running).
@@ -265,6 +320,11 @@ impl StageApp {
                 log::warn!("glyph-host: initial 3D Repo scene unavailable: {err}");
             }
         }
+
+        // Restore persisted workspaces, strip columns, tabs, floating rects, and projection.
+        self.restore_persisted_state(primary_out);
+        self.animator.snap_all(&self.wm);
+        self.autosave.mark_saved();
 
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
@@ -331,7 +391,201 @@ impl StageApp {
             .ok_or_else(|| "no active workspace available to host remote stream".to_owned())
     }
 
+    fn restore_persisted_state(&mut self, primary_out: OutputId) {
+        let saved = match load_stage_state_detailed(&self.state_path) {
+            Ok(Some(state)) => state,
+            Ok(None) => return,
+            Err(LoadStateError::Corrupt { path, detail }) => {
+                log::warn!(
+                    "glyph-host: persisted state {} is corrupt: {detail}",
+                    path.display()
+                );
+                match quarantine_corrupt_state(&self.state_path) {
+                    Ok(backup) => log::warn!(
+                        "glyph-host: quarantined corrupt state file to {}",
+                        backup.display()
+                    ),
+                    Err(qerr) => {
+                        log::warn!("glyph-host: failed quarantining corrupt state ({qerr}); disabling autosave");
+                        self.persist_disabled = true;
+                    }
+                }
+                return;
+            }
+            Err(LoadStateError::UnsupportedVersion { found, path }) => {
+                log::warn!(
+                    "glyph-host: state file {} uses unsupported version {found}; disabling autosave so it is not overwritten",
+                    path.display()
+                );
+                self.persist_disabled = true;
+                return;
+            }
+            Err(LoadStateError::Io { path, detail }) => {
+                log::warn!(
+                    "glyph-host: could not read state file {} ({detail}); disabling autosave so it is not overwritten",
+                    path.display()
+                );
+                self.persist_disabled = true;
+                return;
+            }
+        };
+        if saved.namespace != self.opts.termd_ns {
+            log::info!(
+                "glyph-host: explicit state file namespace {:?} differs from {:?}; applying its layout with matching live windows",
+                saved.namespace,
+                self.opts.termd_ns
+            );
+        }
+
+        // Re-open persisted 3D Repo directories if they exist and aren't already open (capped at 4).
+        let mut opened_repos: HashSet<PathBuf> = self
+            .providers
+            .values()
+            .filter_map(|p| match p {
+                HostProvider::Scene3D(s) => Some(s.repo_dir().to_path_buf()),
+                _ => None,
+            })
+            .collect();
+        let mut restored_repo_count = 0usize;
+        for binding in &saved.bindings {
+            if restored_repo_count >= 4 {
+                break;
+            }
+            if let WindowBindingKind::Repo3D { path, title } = &binding.kind {
+                if path.is_dir()
+                    && !opened_repos.contains(path)
+                    && self
+                        .spawn_repo_scene(path.clone(), (!title.is_empty()).then(|| title.clone()))
+                        .is_ok()
+                {
+                    opened_repos.insert(path.clone());
+                    restored_repo_count += 1;
+                }
+            }
+        }
+
+        let mut live_terminals = Vec::new();
+        let mut live_repos = Vec::new();
+        for (&win_id, win) in &self.wm.windows {
+            match self.providers.get(&win.surface) {
+                Some(HostProvider::Terminal(t)) => {
+                    if let Some(tid) = t.termd_id() {
+                        live_terminals.push((win_id, tid.to_owned()));
+                    }
+                }
+                Some(HostProvider::Scene3D(s)) => {
+                    live_repos.push((win_id, s.repo_dir().to_path_buf()));
+                }
+                _ => {}
+            }
+        }
+
+        let remap = match_restored_windows(&saved, &live_terminals, &live_repos);
+        if self.wm.restore_snapshot(&saved.wm, &remap) {
+            if self.opts.initial_perspective {
+                self.wm
+                    .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+            }
+            if let Some(screen) = self.screens.get_mut(primary_out) {
+                screen.camera.projection = self.wm.projection;
+                screen.target_camera.projection = self.wm.projection;
+            }
+            log::info!(
+                "glyph-host: restored stage layout from {} ({} matched window(s), {} workspace(s))",
+                self.state_path.display(),
+                remap.len(),
+                self.wm.workspaces.len()
+            );
+        }
+    }
+
+    fn build_stage_state(&self) -> StageStateFile {
+        let mut bindings = Vec::with_capacity(self.wm.windows.len());
+        for (&window_id, win) in &self.wm.windows {
+            let kind = match self.providers.get(&win.surface) {
+                Some(HostProvider::Terminal(t)) => {
+                    if let Some(termd_id) = t.termd_id() {
+                        WindowBindingKind::Terminal {
+                            termd_id: termd_id.to_owned(),
+                            title: win.title.clone(),
+                        }
+                    } else {
+                        WindowBindingKind::Ephemeral {
+                            app_id: win.app_id.clone(),
+                            title: win.title.clone(),
+                        }
+                    }
+                }
+                Some(HostProvider::Scene3D(s)) => WindowBindingKind::Repo3D {
+                    path: s.repo_dir().to_path_buf(),
+                    title: win.title.clone(),
+                },
+                _ => WindowBindingKind::Ephemeral {
+                    app_id: win.app_id.clone(),
+                    title: win.title.clone(),
+                },
+            };
+            bindings.push(WindowBinding { window_id, kind });
+        }
+        StageStateFile::new(&self.opts.termd_ns, self.wm.snapshot(), bindings)
+    }
+
+    fn save_state_now(&mut self) {
+        if self.shutting_down || self.persist_disabled || self.wm.outputs.is_empty() {
+            return;
+        }
+        self.write_stage_state();
+    }
+
+    fn save_state_explicit(&mut self) {
+        if self.shutting_down || self.wm.outputs.is_empty() {
+            return;
+        }
+        if self.write_stage_state() {
+            self.persist_disabled = false;
+        }
+    }
+
+    fn write_stage_state(&mut self) -> bool {
+        let state = self.build_stage_state();
+        match save_stage_state(&self.state_path, &state) {
+            Ok(()) => {
+                self.autosave.mark_saved();
+                log::debug!(
+                    "glyph-host: saved stage state to {}",
+                    self.state_path.display()
+                );
+                true
+            }
+            Err(err) => {
+                log::warn!("glyph-host: failed saving stage state: {err}");
+                false
+            }
+        }
+    }
+
+    fn mark_state_dirty(&mut self) {
+        if self.booted && !self.shutting_down && !self.persist_disabled {
+            self.autosave.mark_dirty(Instant::now());
+        }
+    }
+
+    fn set_output_cursor(&mut self, output_id: OutputId, icon: CursorIcon) {
+        if self.last_cursor.get(&output_id).copied() == Some(icon) {
+            return;
+        }
+        if let Some(screen) = self.screens.get(output_id) {
+            screen.window.set_cursor(icon);
+            self.last_cursor.insert(output_id, icon);
+        }
+    }
+
     fn list_ports(&self) -> serde_json::Value {
+        let dmabuf_frames: u64 = self
+            .providers
+            .values()
+            .map(HostProvider::dmabuf_frames_presented)
+            .sum();
         serde_json::json!({
             "control_socket": self.opts.control_socket.as_ref().map(|p| p.display().to_string()),
             "surface_socket": self
@@ -339,6 +593,9 @@ impl StageApp {
                 .as_ref()
                 .map(|r| r.socket_path().display().to_string()),
             "wayland_display": self.wayland.display(),
+            "dmabuf_enabled": self.wayland.dmabuf_enabled(),
+            "dmabuf_frames_presented": dmabuf_frames,
+            "state_path": self.state_path.display().to_string(),
             "termd_ns": self.opts.termd_ns,
             "providers": ProviderCounts::count(self.providers.values()),
         })
@@ -384,6 +641,30 @@ impl StageApp {
                     for sid in sids {
                         if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
                             w.mark_closed();
+                        }
+                    }
+                }
+                WaylandRoute::SelectionChanged(text) => {
+                    if let Some(cb) = self.clipboard.as_mut() {
+                        cb.on_guest_selection(text);
+                    }
+                }
+                WaylandRoute::CursorShape(client, shape) => {
+                    let icon = wayland_cursor_shape_to_winit(shape);
+                    self.wayland_cursors.insert(client, icon);
+                    if !self.drag.is_active() {
+                        let hovered_matches = matches!(
+                            self.pointer_router.hovered(),
+                            Some(HoverOwner::WindowSurface(_, sid))
+                                if matches!(
+                                    self.providers.get(&sid),
+                                    Some(HostProvider::Wayland(w)) if w.client_id() == client
+                                )
+                        );
+                        if hovered_matches {
+                            if let Some(active_out) = self.wm.seat.active_output {
+                                self.set_output_cursor(active_out, icon);
+                            }
                         }
                     }
                 }
@@ -456,14 +737,139 @@ impl StageApp {
         }
     }
 
+    fn collect_retired_buffers(&mut self) {
+        for provider in self.providers.values_mut() {
+            self.pending_gpu_releases
+                .extend(provider.take_retired_buffers());
+        }
+    }
+
+    /// Attach all retired DMA-BUF buffers to `gpu.queue.on_submitted_work_done` so clients never
+    /// receive `BufferDone` while a previously submitted GPU render pass is still sampling them.
+    fn schedule_pending_gpu_releases(&mut self) {
+        if self.pending_gpu_releases.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.pending_gpu_releases);
+        if let Some(gpu) = self.gpu.as_ref() {
+            let completed = Arc::clone(&self.completed_gpu_releases);
+            let in_flight = Arc::clone(&self.in_flight_gpu_callbacks);
+            let wake = self.make_wake_fn();
+            in_flight.fetch_add(1, Ordering::AcqRel);
+            gpu.queue.on_submitted_work_done(move || {
+                if let Ok(mut q) = completed.lock() {
+                    q.extend(batch);
+                }
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+                wake();
+            });
+        } else {
+            for (surface, buffer_id, commit_id) in batch {
+                self.wayland
+                    .send(glyph_wayland::WaylandCommand::BufferDone {
+                        surface,
+                        buffer_id,
+                        commit_id,
+                    });
+            }
+        }
+    }
+
+    /// Poll completed GPU submissions and emit deferred `WaylandCommand::BufferDone` releases.
+    fn flush_completed_gpu_releases(&mut self) -> bool {
+        if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
+            if let Some(gpu) = self.gpu.as_ref() {
+                let _ = gpu.device.poll(wgpu::PollType::Poll);
+            }
+        }
+        let ready = match self.completed_gpu_releases.lock() {
+            Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+            _ => return false,
+        };
+        for (surface, buffer_id, commit_id) in ready {
+            self.wayland
+                .send(glyph_wayland::WaylandCommand::BufferDone {
+                    surface,
+                    buffer_id,
+                    commit_id,
+                });
+        }
+        true
+    }
+
+    fn active_popup_hit_regions(&self, output_id: OutputId) -> Vec<PopupHitRegion> {
+        let Some(out) = self.wm.outputs.get(&output_id) else {
+            return Vec::new();
+        };
+        let ws_ids: Vec<WorkspaceId> =
+            if out.overview || self.wm.projection == CameraProjection::Perspective {
+                out.workspaces.clone()
+            } else {
+                vec![out.active_workspace]
+            };
+        let mut out_regions = Vec::new();
+        for ws_id in ws_ids {
+            let Some(ws) = self.wm.workspaces.get(&ws_id) else {
+                continue;
+            };
+            for win_id in ws
+                .layout
+                .windows()
+                .into_iter()
+                .chain(ws.floating.iter().copied())
+            {
+                let Some(win) = self.wm.windows.get(&win_id) else {
+                    continue;
+                };
+                if !win.visible {
+                    continue;
+                }
+                if let Some(HostProvider::Wayland(w)) = self.providers.get(&win.surface) {
+                    for content_rect in w.popup_overlay_rects() {
+                        out_regions.push(PopupHitRegion {
+                            window: win.id,
+                            surface: win.surface,
+                            content_rect,
+                        });
+                    }
+                }
+            }
+        }
+        out_regions
+    }
+
+    fn dismiss_grabbing_popups_except(&mut self, keep: Option<SurfaceId>) {
+        let mut dismissed_any = false;
+        for (&sid, provider) in &mut self.providers {
+            if keep == Some(sid) {
+                continue;
+            }
+            if let HostProvider::Wayland(w) = provider {
+                dismissed_any |= w.dismiss_grab_popups();
+            }
+        }
+        if dismissed_any {
+            self.flush_provider_outboxes();
+        }
+    }
+
     fn upload_provider_pixels(&mut self) -> bool {
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return false;
         };
+        let mut next_tex = self.next_texture_id;
         let mut uploaded = false;
         for provider in self.providers.values_mut() {
             uploaded |= provider.upload_pixels(gpu, compositor);
+            uploaded |= provider.sync_child_surfaces(gpu, compositor, &mut || {
+                let id = next_tex;
+                next_tex += 1;
+                id
+            });
         }
+        self.next_texture_id = next_tex;
+        self.collect_retired_buffers();
+        self.schedule_pending_gpu_releases();
         uploaded
     }
 
@@ -654,6 +1060,7 @@ impl StageApp {
         };
         let win_id = self.wm.open_window(spec)?;
         self.providers.insert(sid, provider);
+        self.mark_state_dirty();
         if let Some(ctrl) = &self.control_server {
             ctrl.broadcast_event(&WmEvent::WindowOpened {
                 window: win_id,
@@ -746,6 +1153,7 @@ impl StageApp {
             }
         }
         self.wm.dispatch(action);
+        self.mark_state_dirty();
     }
 
     fn dispatch_host_key_command(
@@ -786,7 +1194,14 @@ impl StageApp {
                 }
             }
             HostKeyCommand::TogglePalette => {
+                if !self.palette.is_open() && self.drag.is_active() {
+                    self.drag.cancel();
+                    self.set_output_cursor(output_id, CursorIcon::Default);
+                }
                 self.palette.toggle();
+            }
+            HostKeyCommand::SaveState => {
+                self.save_state_explicit();
             }
             HostKeyCommand::LaunchApp(argv) => {
                 if let Err(err) = self.launch_wayland_app(&argv) {
@@ -831,6 +1246,9 @@ impl StageApp {
                 }
             }
             if let Some(resp) = handle_wm_control(&mut self.wm, &item.request) {
+                if matches!(item.request.command, ControlCommand::Dispatch { .. }) {
+                    self.mark_state_dirty();
+                }
                 item.respond(resp);
                 continue;
             }
@@ -984,6 +1402,8 @@ impl StageApp {
             self.forget_port_surface(sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
                 provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
+                self.pending_gpu_releases
+                    .extend(provider.take_retired_buffers());
                 if let Some(comp) = self.compositor.as_mut() {
                     provider.unregister_gpu(comp);
                 }
@@ -992,6 +1412,7 @@ impl StageApp {
                 self.wm.dispatch(WmAction::CloseWindow(win_id));
             }
         }
+        self.schedule_pending_gpu_releases();
 
         any_changed
     }
@@ -1016,7 +1437,10 @@ impl StageApp {
                 }
                 WmEffect::CloseSurface { window, surface } => {
                     self.pointer_router.clear_window(window);
+                    self.drag.clear_window(window);
+                    self.animator.forget(window);
                     self.window_titlebars.remove(&window);
+                    self.mark_state_dirty();
                     self.forget_port_surface(surface);
                     if let Some(mut provider) = self.providers.remove(&surface) {
                         provider
@@ -1024,10 +1448,13 @@ impl StageApp {
                             .handle_message(CompositorMessage::CloseRequested { surface });
                         // Deliver the close (and anything queued before it) before dropping.
                         provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
+                        self.pending_gpu_releases
+                            .extend(provider.take_retired_buffers());
                         if let Some(comp) = self.compositor.as_mut() {
                             provider.unregister_gpu(comp);
                             comp.forget_window(window);
                         }
+                        self.schedule_pending_gpu_releases();
                     } else if let Some(comp) = self.compositor.as_mut() {
                         comp.forget_window(window);
                     }
@@ -1106,6 +1533,9 @@ impl StageApp {
         if animating {
             self.drain_wm_effects();
         }
+        animating |= self
+            .animator
+            .sync_and_step(&self.wm, dt, self.drag.active_window());
 
         // Sync each output's target camera to the active workspace's output anchor (never adding
         // `view_offset`, which `WmState` already applies to window poses, and never shifting Y by
@@ -1307,6 +1737,7 @@ impl StageApp {
             title_bar: UiDrawList,
             screen: Option<(Arc<Screen>, (f32, f32))>,
             texture: Option<glyph_port::ExternalTextureDesc>,
+            overlays: Vec<SurfaceOverlay>,
             label: String,
         }
 
@@ -1344,28 +1775,31 @@ impl StageApp {
                     urgent: win.flags.urgent,
                     tabs,
                 };
-                let title_bar = build_title_bar(&title_model, win.bounds.width, &self.theme);
+                let anim = self.animator.visual_window(win);
+                let title_bar = build_title_bar(&title_model, anim.bounds.width, &self.theme);
                 self.window_titlebars.insert(win.id, title_bar.clone());
-                let (screen, texture) = match self.providers.get(&win.surface) {
+                let (screen, texture, overlays) = match self.providers.get(&win.surface) {
                     Some(slot) => {
                         let s = slot.as_provider().cell_screen().zip(slot.cell_size());
                         let t = slot.as_provider().external_texture();
-                        (s, t)
+                        let o = slot.overlays();
+                        (s, t, o)
                     }
-                    None => (None, None),
+                    None => (None, None, Vec::new()),
                 };
                 prepared.push(PreparedWindow {
                     id: win.id,
-                    transform: win.pose,
-                    bounds: win.bounds,
-                    clip: win.clip,
+                    transform: anim.transform,
+                    bounds: anim.bounds,
+                    clip: anim.clip,
                     focused: win.flags.focused,
                     urgent: win.flags.urgent,
                     fullscreen: win.flags.fullscreen,
-                    opacity: win.opacity,
+                    opacity: anim.opacity,
                     title_bar,
                     screen,
                     texture,
+                    overlays,
                     label: win.title.clone(),
                 });
             }
@@ -1403,6 +1837,7 @@ impl StageApp {
                     opacity: pw.opacity,
                     title_bar: (!pw.fullscreen).then_some(&pw.title_bar),
                     content,
+                    overlays: &pw.overlays,
                 }
             })
             .collect();
@@ -1450,20 +1885,23 @@ impl StageApp {
             height,
             scale_factor: screen.scale_factor,
         };
+        let drag_hint = self.drag.drag_hint_for_output(output_id, &self.wm);
         let compose_frame = ComposeFrame {
             output_id,
             camera: screen.camera,
             clear_color: CLEAR_COLOR,
             windows: &window_draws,
             hud_layers: &hud_draws,
-            drag_hint: None,
+            drag_hint,
         };
 
         compositor.render(gpu, target, &compose_frame);
         gpu.queue.present(frame_tex);
         screen.needs_redraw = false;
+        self.flush_completed_gpu_releases();
 
-        // Pace nested Wayland clients at display refresh: complete their frame callbacks.
+        // Pace nested Wayland clients at display refresh: complete their frame callbacks
+        // and flush immediately so 60/120fps clients never stall a full turn.
         if self.wayland.is_active() {
             let now_ms = self.wayland.now_ms();
             let drawn: Vec<WindowId> = prepared.iter().map(|pw| pw.id).collect();
@@ -1473,6 +1911,9 @@ impl StageApp {
                 };
                 if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
                     w.frame_done(now_ms);
+                    for cmd in w.take_commands() {
+                        self.wayland.send(cmd);
+                    }
                 }
             }
         }
@@ -1505,6 +1946,15 @@ impl StageApp {
         self.last_tick = now;
 
         reap_spawned_wayland_apps();
+        self.flush_completed_gpu_releases();
+        if let Some(text) = self
+            .clipboard
+            .as_mut()
+            .and_then(HostClipboard::take_host_update)
+        {
+            self.wayland
+                .send(glyph_wayland::WaylandCommand::SetSelection { text });
+        }
         self.drain_control_requests();
         let wayland_events = self.drain_wayland_events();
         let ring_events = self.drain_frame_ring_events();
@@ -1514,14 +1964,22 @@ impl StageApp {
                 wayland_frame_requested |= w.take_frame_requested();
             }
         }
+        // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
+        // commit/ack before `WmState` observes them.
+        let pixels_uploaded = self.upload_provider_pixels();
         let providers_dirty =
             self.poll_providers(dt) || wayland_events || ring_events || wayland_frame_requested;
         self.drain_wm_effects();
         let animating = self.step_animations(dt);
-        self.flush_provider_outboxes();
         let offscreen_rendered = self.render_offscreen_providers();
-        let pixels_uploaded = self.upload_provider_pixels();
+        // Flush immediate outbox commands and any already-completed GPU buffer releases.
+        self.flush_provider_outboxes();
+        self.flush_completed_gpu_releases();
         let any_provider_animating = self.providers.values().any(HostProvider::is_animating);
+
+        if self.autosave.take_if_due(now) {
+            self.save_state_now();
+        }
 
         if providers_dirty
             || animating
@@ -1534,13 +1992,51 @@ impl StageApp {
 
         if animating || any_provider_animating {
             event_loop.set_control_flow(ControlFlow::Poll);
+        } else if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
+            // Bounded short wakeup while a GPU submission completes so `device.poll(Poll)`
+            // delivers `on_submitted_work_done` -> `BufferDone` even when the UI goes idle.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(2)));
+        } else if let Some(deadline) = self.autosave.next_deadline() {
+            // Debounced state-file persistence (flushes at most once per layout change batch).
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
 
+impl Drop for StageApp {
+    fn drop(&mut self) {
+        if self.booted
+            && !self.shutting_down
+            && !self.persist_disabled
+            && !self.wm.outputs.is_empty()
+            && self.autosave.is_dirty()
+        {
+            self.save_state_now();
+        }
+    }
+}
+
 impl ApplicationHandler<HostUserEvent> for StageApp {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Flush any dirty debounced layout before latching `shutting_down` so OS-initiated exits
+        // bypassing `CloseRequested` (e.g. macOS Cmd+Q) never drop recent layout changes.
+        if self.booted && !self.shutting_down && self.autosave.is_dirty() {
+            self.save_state_now();
+        }
+        self.shutting_down = true;
+        if let Some(gpu) = self.gpu.as_ref() {
+            if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+        }
+        self.flush_completed_gpu_releases();
+        // Drop `HostClipboard` (joining its worker thread & dropping `smithay-clipboard`) and
+        // every OS window BEFORE winit disconnects `wl_display`.
+        self.clipboard = None;
+        self.screens.clear();
+    }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.booted {
             return;
@@ -1575,13 +2071,26 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                let closing_last = self.screens.len() <= 1;
+                if closing_last && self.booted {
+                    // Save full layout BEFORE `RemoveOutput` tears down all windows, then latch
+                    // `shutting_down` so teardown `CloseSurface` effects and `Drop` never overwrite
+                    // the saved state with an empty snapshot.
+                    self.save_state_now();
+                    self.shutting_down = true;
+                }
                 if let Some(closed_out) = self.screens.close_window(window_id) {
                     self.hud_hit_regions.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
+                    self.last_cursor.remove(&closed_out);
+                    self.drag.cancel();
                     if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed_out) {
                         self.alt_orbit_drag = None;
                     }
                     self.wm.dispatch(WmAction::RemoveOutput(closed_out));
+                    if !closing_last {
+                        self.mark_state_dirty();
+                    }
                     self.drain_wm_effects();
                 }
                 self.cursor_pos.remove(&window_id);
@@ -1591,6 +2100,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
             WindowEvent::Focused(true) => {
                 self.wm.seat.active_output = Some(output_id);
+                if let Some(cb) = self.clipboard.as_ref() {
+                    cb.request_host_sync();
+                }
                 if let Some(win_id) = self.wm.seat.keyboard_focus {
                     if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
                         if let Some(provider) = self.providers.get_mut(&surface) {
@@ -1608,6 +2120,8 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 self.modifiers = ModifiersState::empty();
                 self.swallowed_keys.clear();
                 self.alt_orbit_drag = None;
+                self.drag.cancel();
+                self.set_output_cursor(output_id, CursorIcon::Default);
                 self.wayland.release_all_keys();
                 if let Some(leave) = self.pointer_router.clear_hover() {
                     self.route_surface_events(vec![leave]);
@@ -1702,6 +2216,13 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     return;
                 }
                 if pressed {
+                    if code == Some(KeyCode::Escape) && self.drag.is_active() {
+                        self.swallowed_keys.insert(KeyCode::Escape);
+                        self.drag.cancel();
+                        self.set_output_cursor(output_id, CursorIcon::Default);
+                        self.screens.mark_redraw_all();
+                        return;
+                    }
                     if let Some(c) = code {
                         if let Some(cmd) = match_wm_keybind(c, mods, self.opts.wm_mod) {
                             self.swallowed_keys.insert(c);
@@ -1768,20 +2289,73 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     }
                 }
 
+                if self.drag.is_active() {
+                    let ev = self
+                        .drag
+                        .on_mouse_move(output_id, logical_pt, viewport, &camera, &self.wm);
+                    for action in ev.actions {
+                        self.dispatch_wm_action(action);
+                    }
+                    self.drain_wm_effects();
+                    self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
+                    self.screens.mark_redraw_all();
+                    return;
+                }
+
                 let hud = self
                     .hud_hit_regions
                     .get(&output_id)
                     .cloned()
                     .unwrap_or_default();
-                let res = self.pointer_router.route_motion(
+                let popups = self.active_popup_hit_regions(output_id);
+                let over_popup = hit_popup_region(
+                    logical_pt,
+                    viewport,
+                    &camera,
+                    &self.wm,
+                    &popups,
+                    self.theme.titlebar_height,
+                )
+                .is_some();
+                let drag_cursor = if over_popup {
+                    DragCursorHint::Default
+                } else {
+                    self.drag.hover_cursor(
+                        output_id,
+                        logical_pt,
+                        viewport,
+                        &camera,
+                        &self.wm,
+                        &hud,
+                        &self.window_titlebars,
+                        self.theme.titlebar_height,
+                    )
+                };
+                let res = self.pointer_router.route_motion_with_popups(
                     output_id,
                     logical_pt,
                     viewport,
                     &camera,
                     &self.wm,
                     &hud,
+                    &popups,
                     self.theme.titlebar_height,
                 );
+                if drag_cursor != DragCursorHint::Default {
+                    self.set_output_cursor(output_id, drag_cursor.to_winit_cursor());
+                } else if let Some(HoverOwner::WindowSurface(_, sid)) = res.owner {
+                    let icon = match self.providers.get(&sid) {
+                        Some(HostProvider::Wayland(w)) => self
+                            .wayland_cursors
+                            .get(&w.client_id())
+                            .copied()
+                            .unwrap_or(CursorIcon::Default),
+                        _ => CursorIcon::Default,
+                    };
+                    self.set_output_cursor(output_id, icon);
+                } else {
+                    self.set_output_cursor(output_id, CursorIcon::Default);
+                }
                 if !res.surface_events.is_empty() {
                     self.route_surface_events(res.surface_events);
                     self.screens.mark_redraw(output_id);
@@ -1803,6 +2377,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     .unwrap_or(Vec2::ZERO);
 
                 if self.palette.is_open() {
+                    if pressed {
+                        self.dismiss_grabbing_popups_except(None);
+                    }
                     if pressed && btn == glyph_port::MouseButton::Left {
                         let palette_layer = self.palette_layer;
                         let hit = self.hud_hit_regions.get(&output_id).and_then(|regions| {
@@ -1862,19 +2439,83 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     .get(&output_id)
                     .cloned()
                     .unwrap_or_default();
+                let mods = modifiers_from_winit(self.modifiers);
 
-                let res = self.pointer_router.route_button(
+                let popups = self.active_popup_hit_regions(output_id);
+                let over_popup = hit_popup_region(
+                    logical_pt,
+                    viewport,
+                    &camera,
+                    &self.wm,
+                    &popups,
+                    self.theme.titlebar_height,
+                )
+                .is_some();
+
+                if pressed && !over_popup {
+                    let ev = self.drag.on_mouse_press(
+                        output_id,
+                        logical_pt,
+                        viewport,
+                        &camera,
+                        &self.wm,
+                        &hud,
+                        &self.window_titlebars,
+                        self.theme.titlebar_height,
+                        btn,
+                        mods,
+                        self.opts.wm_mod,
+                    );
+                    if ev.consumed {
+                        self.dismiss_grabbing_popups_except(None);
+                        if let Some(leave) = self.pointer_router.clear_hover() {
+                            self.route_surface_events(vec![leave]);
+                        }
+                        for action in ev.actions {
+                            self.dispatch_wm_action(action);
+                        }
+                        self.drain_wm_effects();
+                        self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
+                        self.screens.mark_redraw_all();
+                        return;
+                    }
+                } else if !pressed && self.drag.is_active() {
+                    let ev = self
+                        .drag
+                        .on_mouse_release(output_id, logical_pt, viewport, &camera, &self.wm, btn);
+                    if ev.consumed {
+                        for action in ev.actions {
+                            self.dispatch_wm_action(action);
+                        }
+                        self.drain_wm_effects();
+                        self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
+                        self.screens.mark_redraw_all();
+                        return;
+                    }
+                }
+
+                let res = self.pointer_router.route_button_with_popups(
                     output_id,
                     logical_pt,
                     viewport,
                     &camera,
                     &self.wm,
                     &hud,
+                    &popups,
                     &self.window_titlebars,
                     self.theme.titlebar_height,
                     btn,
                     pressed,
                 );
+                if pressed {
+                    // Dismiss any grabbing Wayland popup when the user clicks outside its surface
+                    // (empty workspace, HUD, titlebar, or a different window).
+                    let hit_surface = match self.pointer_router.hovered() {
+                        Some(HoverOwner::WindowSurface(_, sid)) => Some(sid),
+                        _ => None,
+                    };
+                    self.dismiss_grabbing_popups_except(hit_surface);
+                }
                 if let Some(win_id) = res.focus_window {
                     self.wm.dispatch(WmAction::FocusWindow(win_id));
                 }
@@ -1922,13 +2563,15 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     .cloned()
                     .unwrap_or_default();
 
-                if let Some(ev) = self.pointer_router.route_scroll(
+                let popups = self.active_popup_hit_regions(output_id);
+                if let Some(ev) = self.pointer_router.route_scroll_with_popups(
                     output_id,
                     logical_pt,
                     viewport,
                     &camera,
                     &self.wm,
                     &hud,
+                    &popups,
                     self.theme.titlebar_height,
                     dx,
                     dy,
@@ -1955,7 +2598,7 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("winit event loop error: {e}"))?;
-    if let Some(err) = app.boot_error {
+    if let Some(err) = app.boot_error.take() {
         return Err(err);
     }
     Ok(())

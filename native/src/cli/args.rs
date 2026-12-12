@@ -87,6 +87,9 @@ pub struct Cli {
     /// Primary WM modifier key for `--stage`: `super` (default) or `ctrl-alt` (KDE-safe)
     #[arg(long, value_name = "MOD", help_heading = HEADING_MODES)]
     pub stage_mod: Option<String>,
+    /// Optional JSON file path to persist and restore `--stage` workspaces and terminal bindings
+    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
+    pub stage_state: Option<PathBuf>,
     /// Start `--stage` in 3D perspective camera mode instead of orthographic WM mode
     #[arg(long, help_heading = HEADING_MODES)]
     pub stage_perspective: bool,

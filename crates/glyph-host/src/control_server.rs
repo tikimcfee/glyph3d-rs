@@ -674,13 +674,11 @@ mod tests {
 
     #[test]
     fn bind_refuses_regular_file_and_active_socket_and_enforces_0600_mode() {
-        let dir = std::env::temp_dir().join(format!(
-            "glyph-host-ctrl-sec-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+            % 1_000_000;
+        let dir = PathBuf::from(format!("/tmp/ghcs-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let reg = dir.join("not-a-socket.txt");
         std::fs::write(&reg, b"keep me").expect("write");

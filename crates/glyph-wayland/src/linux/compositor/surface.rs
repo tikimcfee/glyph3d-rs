@@ -1,4 +1,4 @@
-//! wl_surface double-buffered state, shm pools and buffers, subsurfaces.
+//! wl_surface double-buffered state, shm pools and buffers (and dmabuf commits), subsurfaces.
 use super::*;
 use crate::linux::shm::{copy_rows, ShmError};
 
@@ -13,6 +13,7 @@ pub(crate) struct Pending {
     scale: Option<i32>,
     transform: Option<i32>,
     viewport: Option<VpState>,
+    sync: super::syncobj::SurfaceSync,
 }
 /// wp_viewport state: crop of the buffer (buffer pixels) and the size to show it at (logical px).
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -21,9 +22,49 @@ pub struct VpState {
     pub dst: Option<(i32, i32)>,
 }
 impl Pending {
-    fn merge(&mut self, n: Pending) {
-        if n.attach.is_some() {
-            self.attach = n.attach;
+    /// Merge `n` into `self` for a synchronized subsurface; returns any superseded
+    /// `(old_buffer_to_release, old_release_point_to_signal)` overwritten before ever being applied.
+    fn merge(&mut self, n: Pending) -> (Option<u32>, Option<super::syncobj::Point>) {
+        let mut released_buf = None;
+        let mut released_pt = None;
+        if let Some(new_att) = n.attach {
+            if let Some(Some(old_buf)) = self.attach {
+                let same_buf = new_att == Some(old_buf);
+                if same_buf {
+                    // Re-attaching the exact same cached buffer before parent commit: keep the
+                    // buffer live (do NOT send `wl_buffer.release`), and only signal the prior
+                    // explicit release point early if the new commit replaces it with a different one.
+                    if let Some(new_rel) = &n.sync.release {
+                        if let Some(old_rel) = self.sync.release.take() {
+                            if old_rel.0.handle != new_rel.0.handle || old_rel.1 != new_rel.1 {
+                                released_pt = Some(old_rel);
+                            }
+                        }
+                    }
+                    if n.sync.acquire.is_some() || n.sync.release.is_some() {
+                        if n.sync.acquire.is_some() {
+                            self.sync.acquire = n.sync.acquire;
+                        }
+                        if n.sync.release.is_some() {
+                            self.sync.release = n.sync.release;
+                        }
+                    }
+                } else {
+                    released_buf = Some(old_buf);
+                    released_pt = self.sync.release.take();
+                    self.sync = n.sync;
+                }
+            } else {
+                self.sync = n.sync;
+            }
+            self.attach = Some(new_att);
+        } else {
+            if n.sync.acquire.is_some() {
+                self.sync.acquire = n.sync.acquire;
+            }
+            if n.sync.release.is_some() {
+                self.sync.release = n.sync.release;
+            }
         }
         self.damage.extend(n.damage);
         self.buffer_damage.extend(n.buffer_damage);
@@ -40,6 +81,7 @@ impl Pending {
         if n.viewport.is_some() {
             self.viewport = n.viewport;
         }
+        (released_buf, released_pt)
     }
 }
 
@@ -67,6 +109,9 @@ pub(crate) struct Surface {
     pub buffer_size: (i32, i32),
     pub vp: VpState,
     pub viewport_obj: Option<u32>,
+    /// The surface's `wp_linux_drm_syncobj_surface_v1`, when it uses explicit sync.
+    pub sync_obj: Option<u32>,
+    pub pending_sync: super::syncobj::SurfaceSync,
 }
 impl Surface {
     pub fn new() -> Self {
@@ -85,6 +130,8 @@ impl Surface {
             buffer_size: (0, 0),
             vp: VpState::default(),
             viewport_obj: None,
+            sync_obj: None,
+            pending_sync: super::syncobj::SurfaceSync::default(),
         }
     }
 }
@@ -107,6 +154,13 @@ impl Compositor {
                 shm_id,
                 wl_shm::ERROR_INVALID_STRIDE,
                 "invalid pool size",
+            ));
+        }
+        if self.client_fd_count(c) >= super::dmabuf::MAX_CLIENT_FDS {
+            return Err(Fatal::new(
+                1,
+                wl_display::ERROR_NO_MEMORY,
+                "client file descriptor limit exceeded",
             ));
         }
         match Pool::new(fd, size as usize) {
@@ -270,15 +324,65 @@ impl Compositor {
         let Some(s) = self.surface(k) else {
             return Ok(());
         };
-        let p = std::mem::take(&mut s.pending);
+        let mut p = std::mem::take(&mut s.pending);
+        p.sync = std::mem::take(&mut s.pending_sync);
         if sync {
-            match &mut s.cached {
+            let (released_buf, released_pt) = match &mut s.cached {
                 Some(cached) => cached.merge(p),
-                None => s.cached = Some(p),
+                None => {
+                    s.cached = Some(p);
+                    (None, None)
+                }
+            };
+            if let Some(old_buf) = released_buf {
+                self.release_superseded_cached_buffer(core, k.0, old_buf, released_pt);
+            } else if let Some(pt) = released_pt {
+                if let Some(d) = &self.drm {
+                    d.signal_point(&pt, None);
+                }
             }
             return Ok(());
         }
         self.apply(core, k, p)
+    }
+
+    /// Release a cached synchronized-subsurface buffer/release-point that was overwritten or
+    /// discarded before ever being applied to the compositor.
+    fn release_superseded_cached_buffer(
+        &mut self,
+        core: &mut Core,
+        c: ClientId,
+        buffer_id: u32,
+        release_point: Option<super::syncobj::Point>,
+    ) {
+        if let Some(pt) = release_point {
+            if let Some(d) = &self.drm {
+                d.signal_point(&pt, None);
+            }
+            return;
+        }
+        match self.objs.get(&(c, buffer_id)) {
+            Some(Obj::Buffer { .. }) => {
+                let _ = core.send(c, buffer_id, wl_buffer::EVT_RELEASE, vec![]);
+            }
+            Some(Obj::DmaBuffer { instance_id, .. })
+                if self
+                    .live_buffer_commits
+                    .get(instance_id)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0 =>
+            {
+                let _ = core.send(c, buffer_id, wl_buffer::EVT_RELEASE, vec![]);
+            }
+            _ => {}
+        }
+    }
+
+    fn discard_cached_pending(&mut self, core: &mut Core, c: ClientId, cached: Pending) {
+        if let Some(Some(old_buf)) = cached.attach {
+            self.release_superseded_cached_buffer(core, c, old_buf, cached.sync.release);
+        }
     }
 
     fn root_surface(&self, k: SurfKey) -> SurfKey {
@@ -315,9 +419,68 @@ impl Compositor {
         let mut update = BufferUpdate::Keep;
         let mut released = None;
         let mut buffer_err = None;
+        // Per wp_linux_drm_syncobj_surface_v1: if a syncobj surface attaches any non-null buffer,
+        // both acquire and release points must be set (even if the buffer is an unsupported wl_shm
+        // buffer); if no buffer is attached, setting either point is `ERROR_NO_BUFFER`.
+        if let Some(sync_id) = self.surface(k).and_then(|s| s.sync_obj) {
+            use wp_linux_drm_syncobj_surface_v1 as e;
+            match p.attach {
+                Some(Some(b)) => {
+                    if p.sync.acquire.is_none() {
+                        return Err(Fatal::new(
+                            sync_id,
+                            e::ERROR_NO_ACQUIRE_POINT,
+                            "no acquire point",
+                        ));
+                    }
+                    if p.sync.release.is_none() {
+                        return Err(Fatal::new(
+                            sync_id,
+                            e::ERROR_NO_RELEASE_POINT,
+                            "no release point",
+                        ));
+                    }
+                    if !matches!(self.objs.get(&(k.0, b)), Some(Obj::DmaBuffer { .. })) {
+                        return Err(Fatal::new(
+                            sync_id,
+                            e::ERROR_UNSUPPORTED_BUFFER,
+                            "sync points need a dmabuf buffer",
+                        ));
+                    }
+                }
+                _ => {
+                    if p.sync.acquire.is_some() || p.sync.release.is_some() {
+                        return Err(Fatal::new(
+                            sync_id,
+                            e::ERROR_NO_BUFFER,
+                            "sync points need a buffer",
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(att) = p.attach {
             match att {
                 None => update = BufferUpdate::Detach,
+                Some(b) if matches!(self.objs.get(&(k.0, b)), Some(Obj::DmaBuffer { .. })) => {
+                    let Some(Obj::DmaBuffer { instance_id, data }) = self.objs.get(&(k.0, b))
+                    else {
+                        unreachable!("matched just above")
+                    };
+                    let (instance_id, data) = (*instance_id, Arc::clone(data));
+                    let size = (data.width as i32, data.height as i32);
+                    // The host releases the buffer (`buffer_done`) once its reads are done.
+                    update = BufferUpdate::Dmabuf(self.dmabuf_commit(
+                        k,
+                        b,
+                        instance_id,
+                        data,
+                        p.sync,
+                    )?);
+                    if let Some(s) = self.surface(k) {
+                        s.buffer_size = size;
+                    }
+                }
                 Some(b) => match self.objs.get(&(k.0, b)).and_then(|o| match o {
                     Obj::Buffer { spec, pool } => Some((*spec, pool.clone())),
                     _ => None,
@@ -394,7 +557,7 @@ impl Compositor {
             s.vp = v;
         }
         match &update {
-            BufferUpdate::Attach(_) => s.has_buffer = true,
+            BufferUpdate::Attach(_) | BufferUpdate::Dmabuf(_) => s.has_buffer = true,
             BufferUpdate::Detach => s.has_buffer = false,
             BufferUpdate::Keep => {}
         }
@@ -445,21 +608,23 @@ impl Compositor {
         };
         s.stack = s.pending_stack.clone();
         let kids: Vec<u32> = s.stack.iter().copied().filter(|&i| i != 0).collect();
+        let mut cached = Vec::new();
         for kid in &kids {
             let ck = (k.0, *kid);
-            let cached = if let Some(cs) = self.surface(ck) {
+            if let Some(cs) = self.surface(ck) {
                 if let Some(sub) = &mut cs.sub {
                     sub.pos = sub.pending_pos;
                 }
-                cs.cached.take()
-            } else {
-                None
-            };
-            if let Some(p) = cached {
-                self.apply(core, ck, p)?;
+                if let Some(p) = cs.cached.take() {
+                    cached.push((ck, p));
+                }
             }
         }
+        // The tree goes first, so the host knows a child before its first buffer arrives.
         self.emit_tree(k);
+        for (ck, p) in cached {
+            self.apply(core, ck, p)?;
+        }
         Ok(())
     }
 
@@ -693,8 +858,10 @@ impl Compositor {
         let k = (c, o.id);
         match o.iface.name {
             "wl_surface" => {
-                if let Some(Obj::Surface(s)) = self.objs.get(&k) {
+                let mut cached_to_discard = None;
+                if let Some(Obj::Surface(s)) = self.objs.get_mut(&k) {
                     // Pending frame callbacks are dropped with the surface (their objects go with the client's map).
+                    cached_to_discard = s.cached.take();
                     let parent = s.sub.as_ref().map(|x| x.parent);
                     if let Some(p) = parent {
                         if let Some(ps) = self.surface((c, p)) {
@@ -704,6 +871,9 @@ impl Compositor {
                         }
                     }
                 }
+                if let Some(cached) = cached_to_discard {
+                    self.discard_cached_pending(core, c, cached);
+                }
                 self.input.surface_gone(k);
                 self.objs.remove(&k);
                 self.events.push(UiEvent::SurfaceGone { surface: k });
@@ -711,11 +881,15 @@ impl Compositor {
             }
             "wl_subsurface" => {
                 if let Some(Obj::Subsurface { surface }) = self.objs.remove(&k) {
+                    let mut cached_to_discard = None;
                     let parent = self.surface((c, surface)).and_then(|s| {
                         let p = s.sub.take().map(|x| x.parent);
-                        s.cached = None;
+                        cached_to_discard = s.cached.take();
                         p
                     });
+                    if let Some(cached) = cached_to_discard {
+                        self.discard_cached_pending(core, c, cached);
+                    }
                     if let Some(p) = parent {
                         if let Some(ps) = self.surface((c, p)) {
                             ps.stack.retain(|&i| i != surface);
@@ -744,6 +918,14 @@ impl Compositor {
             | "wp_fractional_scale_v1"
             | "wp_cursor_shape_device_v1"
             | "zxdg_toplevel_decoration_v1" => self.ext_gone(c, o),
+            "wp_linux_drm_syncobj_timeline_v1" | "wp_linux_drm_syncobj_surface_v1" => {
+                self.syncobj_gone(c, o)
+            }
+            "wl_buffer" => {
+                if let Some(Obj::DmaBuffer { instance_id, .. }) = self.objs.remove(&k) {
+                    self.dmabuf_buffer_gone(instance_id);
+                }
+            }
             _ => {
                 self.objs.remove(&k);
             }

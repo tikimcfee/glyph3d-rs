@@ -1829,6 +1829,7 @@ dependencies = [
 name = "glyph-compose"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "glam",
  "glyph-engine",
@@ -1838,8 +1839,11 @@ dependencies = [
  "glyph-scene-graph",
  "glyph-ui",
  "glyph-wm",
+ "libc",
  "log",
  "naga",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
  "pollster",
  "term-cells",
  "wgpu",
@@ -1925,6 +1929,7 @@ dependencies = [
  "bytemuck",
  "glyph-config",
  "glyph-field",
+ "libc",
  "log",
  "pollster",
  "wgpu",
@@ -1935,6 +1940,7 @@ dependencies = [
 name = "glyph-host"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "glam",
  "glyph-compose",
  "glyph-config",
@@ -1947,10 +1953,12 @@ dependencies = [
  "glyph-ui",
  "glyph-wayland",
  "glyph-wm",
+ "libc",
  "log",
  "pollster",
  "serde",
  "serde_json",
+ "smithay-clipboard",
  "term-cells",
  "term-session",
  "termd-client",
@@ -3194,8 +3202,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d"
 dependencies = [
  "bitflags 2.13.1",
+ "libc",
  "objc2 0.6.4",
  "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -3230,8 +3240,11 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.1",
  "block2 0.6.2",
+ "dispatch2",
  "objc2 0.6.4",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]

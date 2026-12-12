@@ -3,12 +3,16 @@
 //! (`term-session` + `g3d-termd`) and 3D Repo (`glyph-engine`) surface providers,
 //! a Unix-socket `ControlPort` server, and ray-plane input routing.
 
+pub mod anim;
 pub mod app;
+pub mod clipboard;
 pub mod control_server;
+pub mod drag;
 pub mod input;
 pub mod palette;
 pub mod providers;
 pub mod screens;
+pub mod state_store;
 
 use std::path::PathBuf;
 
@@ -51,6 +55,8 @@ pub struct StageOptions {
     pub launch_apps: Vec<String>,
     /// Primary WM modifier (`super` or `ctrl-alt` to avoid KDE `Super` clashes).
     pub wm_mod: StageModKey,
+    /// Optional path to save/restore WM workspace & terminal session layout (`--stage-state`).
+    pub state_path: Option<PathBuf>,
     /// Start in perspective 3D mode instead of orthographic WM mode.
     pub initial_perspective: bool,
     /// Initial logical window size.
@@ -67,6 +73,7 @@ impl Default for StageOptions {
             wayland_display: None,
             launch_apps: Vec::new(),
             wm_mod: StageModKey::Super,
+            state_path: None,
             initial_perspective: false,
             window_size: (1600, 1000),
         }

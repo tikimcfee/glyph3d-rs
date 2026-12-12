@@ -607,6 +607,9 @@ fn clipboard_selection_between_clients() {
         &wl_data_device::INTERFACE,
         vec![Value::Object(seat1)],
     );
+    w.pump();
+    w.comp.keyboard_focus(&mut w.srv.core, Some((1, win1.surf)));
+    w.pump();
     let src = w.c.create(
         mgr1,
         wl_data_device_manager::REQ_CREATE_DATA_SOURCE,
@@ -933,6 +936,7 @@ fn client_selection_reaches_the_host_and_outlives_its_source() {
             r2.lock().unwrap().push((b, g, t))
         }));
     let (reg, evs) = w.setup();
+    let (surf1, _, _) = open_window(&mut w, reg, &evs);
     let seat1 = w.bind(reg, &evs, "wl_seat", 8);
     let mgr1 = w.bind(reg, &evs, "wl_data_device_manager", 3);
     let dev1 = w.c.create(
@@ -944,7 +948,37 @@ fn client_selection_reaches_the_host_and_outlives_its_source() {
     let mut o = Other::join(&mut w);
     let (surf2, dev2, _) = o.devices();
     turn(&mut w);
+    // Unfocused client 1 cannot hijack the selection while client 2 holds keyboard focus.
     w.comp.keyboard_focus(&mut w.srv.core, Some((2, surf2)));
+    turn(&mut w);
+    let bogus = w.c.create(
+        mgr1,
+        wl_data_device_manager::REQ_CREATE_DATA_SOURCE,
+        &wl_data_source::INTERFACE,
+        vec![],
+    );
+    w.c.req(
+        bogus,
+        wl_data_source::REQ_OFFER,
+        vec![Value::Str(Some("text/plain;charset=utf-8".into()))],
+    );
+    w.c.req(
+        dev1,
+        wl_data_device::REQ_SET_SELECTION,
+        vec![Value::Object(bogus), Value::Uint(1)],
+    );
+    turn(&mut w);
+    assert!(
+        w.c.events()
+            .iter()
+            .any(|e| e.id == bogus && e.name == "cancelled"),
+        "unfocused client set_selection must be cancelled"
+    );
+    assert!(reads.lock().unwrap().is_empty());
+
+    // Now focus client 1 so it may copy, then switch focus to client 2 to paste.
+    w.comp
+        .keyboard_focus(&mut w.srv.core, Some((1, surf1.surf)));
     turn(&mut w);
     o.c.events();
     // client 1 copies: offers html and text; the server asks for the text
@@ -1002,7 +1036,9 @@ fn client_selection_reaches_the_host_and_outlives_its_source() {
         })
         .collect();
     assert_eq!(got, ["copied in a client ✓"]);
-    // client 2 (focused) pastes html straight from the source
+    // client 2 gets keyboard focus and pastes html straight from the source
+    w.comp.keyboard_focus(&mut w.srv.core, Some((2, surf2)));
+    turn(&mut w);
     let evs = o.c.events();
     let offer = Other::selection(&evs, dev2);
     let mimes: Vec<&str> = evs
@@ -1071,6 +1107,7 @@ fn selection_read_after_the_source_went() {
             r2.lock().unwrap().push((b, g, t))
         }));
     let (reg, evs) = w.setup();
+    let (surf1, _, _) = open_window(&mut w, reg, &evs);
     let seat1 = w.bind(reg, &evs, "wl_seat", 8);
     let pmgr = w.bind(reg, &evs, "zwp_primary_selection_device_manager_v1", 1);
     let pdev = w.c.create(
@@ -1079,6 +1116,10 @@ fn selection_read_after_the_source_went() {
         &zwp_primary_selection_device_v1::INTERFACE,
         vec![Value::Object(seat1)],
     );
+    turn(&mut w);
+    w.comp
+        .keyboard_focus(&mut w.srv.core, Some((1, surf1.surf)));
+    turn(&mut w);
     let src = w.c.create(
         pmgr,
         zwp_primary_selection_device_manager_v1::REQ_CREATE_SOURCE,

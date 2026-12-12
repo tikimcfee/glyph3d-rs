@@ -8,9 +8,16 @@
 //! On non-Linux targets, [`WaylandHost::start`] cleanly returns `Err("nested Wayland server
 //! is only available on Linux")`, keeping cross-platform workspace builds green.
 //!
-//! Clients get `wl_shm` (ARGB8888 and XRGB8888) only: `zwp_linux_dmabuf_v1` is never advertised,
-//! so GPU clients (Qt, GTK, Firefox, mpv, Alacritty) negotiate shared memory. Each committed
-//! buffer is copied whole into a [`ShmFrame`] and released to the client at once.
+//! Clients always get `wl_shm` (ARGB8888 and XRGB8888): each committed buffer is copied whole into
+//! a [`ShmFrame`] and released to the client at once. With [`WaylandConfig::dmabuf`] set, the
+//! server also advertises `zwp_linux_dmabuf_v1` v4 (and `wp_linux_drm_syncobj_manager_v1` v1 when
+//! the render node opens): a committed single-plane DMA-BUF reaches the host as a zero-copy
+//! [`DmabufFrame`] once its writer's fence signalled, and stays the client's until the host
+//! answers it with [`WaylandCommand::BufferDone`] (exactly once per received frame).
+//!
+//! Frames are forwarded for toplevels, mapped `xdg_popup`s and the `wl_subsurface`s of either,
+//! each keyed by its own [`SurfaceKey`]; [`WaylandEvent::PopupNew`] and
+//! [`WaylandEvent::SubsurfaceTree`] arrive before the first frame of the surface they announce.
 //!
 //! Adapted from Makepad's MIT-licensed `libs/wayland_server` and `libs/xkb_keymap` (`NOTICE`).
 
@@ -51,6 +58,40 @@ pub struct ShmFrame {
     pub data: Vec<u8>,
 }
 
+/// Linux DMA-BUF capabilities advertised via `zwp_linux_dmabuf_v1` (v4 feedback) and
+/// `wp_linux_drm_syncobj_v1` explicit synchronization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DmabufConfig {
+    /// `dev_t` of the host GPU's DRM render node.
+    pub main_device: u64,
+    /// Single-plane 32-bpp `(drm_fourcc, drm_modifier)` pairs importable by the host GPU
+    /// (`AR24`/`XR24`/`AB24`/`XB24`).
+    pub formats: Vec<(u32, u64)>,
+    /// Optional render node path (e.g. `/dev/dri/renderD128`) for DRM timeline syncobjs.
+    pub render_node: Option<PathBuf>,
+}
+
+/// Zero-copy DMA-BUF frame handed from a Wayland client to `glyph-host`.
+#[derive(Debug)]
+pub struct DmabufFrame {
+    /// Client's `wl_buffer` object ID, returned via [`WaylandCommand::BufferDone`].
+    pub buffer_id: u32,
+    /// Unique compositor-assigned token for this specific commit (prevents `wl_buffer` ID-reuse
+    /// aliasing across surfaces and out-of-order release corruption).
+    pub commit_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub drm_format: u32,
+    pub modifier: u64,
+    pub stride: u32,
+    pub offset: u32,
+    #[cfg(target_os = "linux")]
+    pub fd: std::os::fd::OwnedFd,
+    #[cfg(target_os = "linux")]
+    pub acquire_fence: Option<std::os::fd::OwnedFd>,
+    pub premultiplied: bool,
+}
+
 /// Startup configuration for [`WaylandHost`].
 #[derive(Clone, Debug)]
 pub struct WaylandConfig {
@@ -61,9 +102,11 @@ pub struct WaylandConfig {
     pub output_size: (u32, u32),
     /// Initial advertised integer scale factor.
     pub output_scale: i32,
-    /// Whether to advertise `zwp_linux_dmabuf_v1` (leave `false` when uploading via `wl_shm`
-    /// so GPU clients negotiate `wl_shm` cleanly instead of submitting unimported DMA-BUFs).
+    /// Legacy boolean flag: setting it without [`Self::dmabuf`] is refused (the server needs an
+    /// explicit capability table).
     pub advertise_dmabuf: bool,
+    /// Optional GPU DMA-BUF capability table to advertise via `zwp_linux_dmabuf_v1` v4.
+    pub dmabuf: Option<DmabufConfig>,
 }
 
 impl Default for WaylandConfig {
@@ -73,12 +116,13 @@ impl Default for WaylandConfig {
             output_size: (1920, 1080),
             output_scale: 1,
             advertise_dmabuf: false,
+            dmabuf: None,
         }
     }
 }
 
 /// Events delivered from the Wayland server thread to `glyph-host`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum WaylandEvent {
     ToplevelNew {
         surface: SurfaceKey,
@@ -101,6 +145,44 @@ pub enum WaylandEvent {
     CommitShm {
         surface: SurfaceKey,
         frame: ShmFrame,
+    },
+    /// Zero-copy DMA-BUF buffer committed on a toplevel, subsurface, or popup surface; the host
+    /// answers it exactly once with [`WaylandCommand::BufferDone`].
+    CommitDmabuf {
+        surface: SurfaceKey,
+        frame: DmabufFrame,
+    },
+    /// A new `xdg_popup` anchored relative to `parent` (`x, y, width, height` in logical px).
+    PopupNew {
+        surface: SurfaceKey,
+        parent: SurfaceKey,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        grab: bool,
+    },
+    /// An existing `xdg_popup` moved/resized via `xdg_popup.reposition`.
+    PopupMoved {
+        surface: SurfaceKey,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    /// An `xdg_popup` was dismissed or destroyed.
+    PopupClosed {
+        surface: SurfaceKey,
+    },
+    /// Bottom-to-top stacking of `wl_subsurface` children on `parent` (`None` marks `parent` itself).
+    SubsurfaceTree {
+        parent: SurfaceKey,
+        stack: Vec<Option<(SurfaceKey, (i32, i32))>>,
+    },
+    /// Client requested a named cursor shape (`wp_cursor_shape_v1` shape enum `1..=34`).
+    CursorShape {
+        client: ClientId,
+        shape: u32,
     },
     /// The client committed `wl_surface.frame` callbacks (possibly without a new buffer,
     /// or on a subsurface) and needs a `FrameDone` tick after the next present.
@@ -215,6 +297,17 @@ pub enum WaylandCommand {
     SetSelection {
         text: String,
     },
+    /// Notify the compositor that the GPU has finished sampling a committed DMA-BUF `buffer_id`
+    /// (`commit_id`), signalling its explicit-sync release point or emitting `wl_buffer.release`.
+    BufferDone {
+        surface: SurfaceKey,
+        buffer_id: u32,
+        commit_id: u64,
+    },
+    /// Dismiss an active `xdg_popup` (`xdg_popup.popup_done`).
+    DismissPopup {
+        surface: SurfaceKey,
+    },
 }
 
 /// Handle to the background pure-Rust Wayland compositor thread.
@@ -245,8 +338,8 @@ impl WaylandHost {
     ///
     /// # Errors
     /// On non-Linux targets; when `XDG_RUNTIME_DIR` is unset; for a socket name that is not a
-    /// single path component; when `advertise_dmabuf` is set (DMA-BUF import is not supported);
-    /// or when the socket cannot be bound (another server holds its lock, for one).
+    /// single path component; when `advertise_dmabuf` is set without a [`DmabufConfig`]; or when
+    /// the socket cannot be bound (another server holds its lock, for one).
     pub fn start(config: WaylandConfig, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -271,10 +364,10 @@ impl WaylandHost {
         config: WaylandConfig,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
-        if config.advertise_dmabuf {
+        if config.advertise_dmabuf && config.dmabuf.is_none() {
             return Err(
-                "zwp_linux_dmabuf_v1 is not supported: glyph-wayland delivers wl_shm frames only \
-                        (set advertise_dmabuf = false)"
+                "advertise_dmabuf needs a DmabufConfig: zwp_linux_dmabuf_v1 is offered only with \
+                 the host GPU's device and format/modifier table"
                     .to_owned(),
             );
         }
@@ -306,6 +399,24 @@ impl WaylandHost {
     #[must_use]
     pub fn socket_name(&self) -> &str {
         &self.socket_name
+    }
+
+    /// Whether `zwp_linux_dmabuf_v1` is advertised (a [`DmabufConfig`] with a device and formats).
+    #[must_use]
+    pub fn dmabuf_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.server.dmabuf().0;
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// Whether `wp_linux_drm_syncobj_manager_v1` (explicit sync) is advertised.
+    #[must_use]
+    pub fn syncobj_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.server.dmabuf().1;
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Full filesystem path to the bound Wayland socket.

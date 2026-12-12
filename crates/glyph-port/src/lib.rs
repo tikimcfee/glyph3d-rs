@@ -5,6 +5,7 @@
 
 pub mod control;
 pub mod frame_ring;
+pub mod gpu_handle;
 pub mod remote;
 pub mod surface;
 
@@ -15,6 +16,10 @@ pub use control::{
 pub use frame_ring::{
     ExternalSurfaceEvent, RingSlotState, SurfacePortRequest, SurfacePortResponse,
     SurfacePortServer, MAX_RING_DIM, RING_SLOTS,
+};
+pub use gpu_handle::{
+    drm_format_is_opaque, GpuSurfaceHandle, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
 };
 pub use remote::{FrameEncoding, RemotePacket, MAX_REMOTE_PACKET_BYTES, REMOTE_PROTOCOL_VERSION};
 pub use surface::{

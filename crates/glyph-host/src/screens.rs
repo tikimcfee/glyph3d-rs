@@ -241,6 +241,13 @@ impl ScreenSet {
         Some(output_id)
     }
 
+    /// Drop every OS window and GPU swapchain surface (called during `ApplicationHandler::exiting`
+    /// before winit tears down the display connection).
+    pub fn clear(&mut self) {
+        self.by_window.clear();
+        self.screens.clear();
+    }
+
     #[must_use]
     pub fn output_for_window(&self, window_id: WinitWindowId) -> Option<OutputId> {
         self.by_window.get(&window_id).copied()
