@@ -403,9 +403,12 @@ impl UiPluginHost {
                     let fallback = cached_fallback.get_or_insert_with(|| {
                         builtin_fn.take().expect("builtin called at most once")()
                     });
-                    if validate_draw_list(fallback).is_err() {
+                    let builtin_exceeds_caps = validate_draw_list(fallback).is_err()
+                        || serde_json::to_vec(fallback)
+                            .is_ok_and(|b| b.len() > MAX_CHROME_OUTPUT_BYTES);
+                    if builtin_exceeds_caps {
                         log::warn!(
-                            "stage ui plugin: {} input exceeds draw-list validation caps ({e}); \
+                            "stage ui plugin: {} input exceeds draw-list validation/size caps ({e}); \
                              using built-in without rolling back plugin",
                             op.as_str()
                         );
@@ -1851,6 +1854,18 @@ mod unix_loader {
             // SAFETY: valid `kq_raw`, optional single `change` entry, writable `out_ev`, valid `ts`.
             let n = unsafe { libc::kevent(kq_raw, ch_ptr, n_ch, &mut out_ev, 1, &ts) };
             if n > 0 {
+                if (out_ev.flags & libc::EV_ERROR) != 0 {
+                    if out_ev.data == libc::ESRCH as isize {
+                        break true;
+                    }
+                    let ev_err = io::Error::from_raw_os_error(out_ev.data as i32);
+                    drop(kq);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "kevent EV_ERROR waiting on /usr/bin/codesign: {ev_err}"
+                    ));
+                }
                 break true;
             }
             if n == 0 {
@@ -2538,6 +2553,7 @@ pub extern "C" fn glyph_plugin_invoke(
             workspace_root.join("crates/glyph-ui-live"),
             workspace_root.join("crates/glyph-ui"),
             workspace_root.join("crates/glyph-plugin-abi"),
+            workspace_root.join("crates/ui-kit"),
         ];
         fn newest_source_mtime(dir: &Path) -> Option<std::time::SystemTime> {
             let mut newest: Option<std::time::SystemTime> = None;

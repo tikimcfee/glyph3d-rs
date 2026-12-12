@@ -88,15 +88,22 @@ struct RegisteredProbe {
     last_error: Option<String>,
 }
 
-/// Gate probe-triggered follow-up redraws so a frame caused by a probe can NEVER schedule
-/// another probe-caused frame (even for parity expressions like
-/// `round(total_frames / 2) * 2 == total_frames` whose `active` state flips on every frame).
-#[inline]
-fn consume_probe_redraw_gate(active_transition: bool, probe_redraw_pending: &mut bool) -> bool {
-    let was_probe_redraw = *probe_redraw_pending;
-    *probe_redraw_pending = false;
+/// Gate probe-triggered follow-up redraws per output so a frame caused by a probe can NEVER
+/// schedule another probe-caused frame — even with 2+ outputs and parity expressions like
+/// `round(total_frames / 2) * 2 == total_frames` whose `active` state flips on every frame.
+///
+/// When `active_transition && !was_probe_redraw`, EVERY live output in `all_outputs` is marked
+/// pending (matching `mark_redraw_all()`), so another output rendering first cannot clear this
+/// output's flag.
+fn consume_probe_redraw_gate(
+    output_id: OutputId,
+    active_transition: bool,
+    all_outputs: impl IntoIterator<Item = OutputId>,
+    probe_redraw_pending: &mut HashSet<OutputId>,
+) -> bool {
+    let was_probe_redraw = probe_redraw_pending.remove(&output_id);
     if active_transition && !was_probe_redraw {
-        *probe_redraw_pending = true;
+        probe_redraw_pending.extend(all_outputs);
         true
     } else {
         false
@@ -342,7 +349,7 @@ pub struct StageApp {
     template_draws: HashMap<OutputId, Vec<RenderedTemplate>>,
     template_pointer_captured: bool,
     probes: BTreeMap<String, RegisteredProbe>,
-    probe_redraw_pending: bool,
+    probe_redraw_pending: HashSet<OutputId>,
     debug_overlay: DebugOverlayFlags,
     env_profile_enabled: bool,
     theme: ThemeTokens,
@@ -436,7 +443,7 @@ impl StageApp {
             template_draws: HashMap::new(),
             template_pointer_captured: false,
             probes: BTreeMap::new(),
-            probe_redraw_pending: false,
+            probe_redraw_pending: HashSet::new(),
             debug_overlay: DebugOverlayFlags::default(),
             env_profile_enabled: false,
             theme: ThemeTokens::default(),
@@ -3638,7 +3645,13 @@ impl StageApp {
         self.metrics
             .record_output_frame_phases(output_id, frame_now, phases);
         let active_transition = self.evaluate_probes();
-        if consume_probe_redraw_gate(active_transition, &mut self.probe_redraw_pending) {
+        let all_outputs = self.screens.output_ids();
+        if consume_probe_redraw_gate(
+            output_id,
+            active_transition,
+            all_outputs,
+            &mut self.probe_redraw_pending,
+        ) {
             self.screens.mark_redraw_all();
         }
 
@@ -3865,9 +3878,11 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 if let Some(closed_out) = self.screens.close_window(window_id) {
                     self.hud_hit_regions.remove(&closed_out);
                     self.perf_hud_draws.remove(&closed_out);
+                    self.template_draws.remove(&closed_out);
                     self.last_scene_dumps.remove(&closed_out);
                     self.last_output_frame_at.remove(&closed_out);
                     self.output_continuous_frame.remove(&closed_out);
+                    self.probe_redraw_pending.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
                     self.last_cursor.remove(&closed_out);
                     self.metrics.remove_output(closed_out);
@@ -4800,20 +4815,30 @@ mod tests {
                 last_error: None,
             },
         );
-        let mut probe_redraw_pending = false;
+        let out_a = OutputId(1);
+        let out_b = OutputId(2);
+        let all = [out_a, out_b];
+        let mut probe_redraw_pending = HashSet::new();
 
-        // One external cause produces frame 2 (active false -> true): schedules 1 follow-up redraw.
+        // One external cause produces frame 2 on output A (active false -> true): schedules 1
+        // follow-up redraw on all outputs (both A and B marked pending).
         let (_, flip1) = evaluate_probe_map(
             &mut probes,
             &serde_json::json!({ "total_frames": 2 }),
             &theme,
         );
         assert!(flip1);
-        assert!(consume_probe_redraw_gate(flip1, &mut probe_redraw_pending));
-        assert!(probe_redraw_pending);
+        assert!(consume_probe_redraw_gate(
+            out_a,
+            flip1,
+            all,
+            &mut probe_redraw_pending
+        ));
+        assert!(probe_redraw_pending.contains(&out_a));
+        assert!(probe_redraw_pending.contains(&out_b));
 
-        // That probe-caused follow-up renders frame 3 (active true -> false): gate MUST return
-        // false so the render loop halts cleanly instead of self-looping forever.
+        // Output B renders its probe-caused follow-up first (frame 3, active true -> false):
+        // must consume ONLY B's entry and NOT schedule another redraw or clear A's flag.
         let (_, flip2) = evaluate_probe_map(
             &mut probes,
             &serde_json::json!({ "total_frames": 3 }),
@@ -4821,9 +4846,26 @@ mod tests {
         );
         assert!(flip2);
         assert!(
-            !consume_probe_redraw_gate(flip2, &mut probe_redraw_pending),
-            "probe-caused frame must never schedule another probe-caused frame"
+            !consume_probe_redraw_gate(out_b, flip2, all, &mut probe_redraw_pending),
+            "output B probe-caused frame must not schedule another redraw"
         );
-        assert!(!probe_redraw_pending);
+        assert!(
+            probe_redraw_pending.contains(&out_a),
+            "output B rendering must not clear output A's probe_redraw_pending flag"
+        );
+
+        // Output A now renders its probe-caused follow-up (frame 4, active false -> true):
+        // A's own flag is still set, so the gate returns false and the multi-output loop halts.
+        let (_, flip3) = evaluate_probe_map(
+            &mut probes,
+            &serde_json::json!({ "total_frames": 4 }),
+            &theme,
+        );
+        assert!(flip3);
+        assert!(
+            !consume_probe_redraw_gate(out_a, flip3, all, &mut probe_redraw_pending),
+            "output A probe-caused frame must never schedule another probe-caused frame"
+        );
+        assert!(probe_redraw_pending.is_empty());
     }
 }
