@@ -1429,3 +1429,495 @@ mod iosurface_import {
             .is_err());
     }
 }
+
+// ── M5: shader hot-reload, debug overlays, introspection ────────────────────
+
+/// Render `frame` into a fresh `format` target and read the raw texel bytes back (no swizzle).
+fn render_format(
+    comp: &mut StageCompositor,
+    gpu: &GpuContext,
+    format: wgpu::TextureFormat,
+    frame: &ComposeFrame<'_>,
+) -> Vec<u8> {
+    let device = &gpu.device;
+    let size = wgpu::Extent3d {
+        width: W,
+        height: H,
+        depth_or_array_layers: 1,
+    };
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test target"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let depth_view = glyph_gpu::create_depth(device, STAGE_DEPTH_FORMAT, W, H);
+    comp.render(
+        gpu,
+        StageTarget {
+            color_view: &color_view,
+            depth_view: &depth_view,
+            color_format: format,
+            width: W,
+            height: H,
+            scale_factor: 1.0,
+        },
+        frame,
+    );
+    let padded =
+        (W * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test readback"),
+        size: u64::from(padded) * u64::from(H),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(H),
+            },
+        },
+        size,
+    );
+    let submission = gpu.queue.submit(std::iter::once(encoder.finish()));
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(READBACK_WAIT),
+        })
+        .expect("GPU wait");
+    rx.recv_timeout(READBACK_WAIT)
+        .expect("map callback")
+        .expect("map");
+    let data = slice.get_mapped_range().expect("mapped");
+    let mut out = Vec::with_capacity((W * H * 4) as usize);
+    for row in 0..H {
+        let start = (row * padded) as usize;
+        out.extend_from_slice(&data[start..start + (W * 4) as usize]);
+    }
+    out
+}
+
+fn differing_pixels(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count()
+}
+
+/// UI content with one hit box (for the `hit_boxes` overlay).
+fn ui_content() -> UiDrawList {
+    let mut ui = UiDrawList::new(240.0, 120.0);
+    ui.rects.push(UiRect {
+        rect: [20.0, 20.0, 120.0, 40.0],
+        fill: [0.3, 0.5, 0.9, 1.0],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 4.0,
+        corners: 0,
+        z: 0.0,
+    });
+    ui.hit_boxes.push(glyph_ui::UiHitBox {
+        id: "button".to_owned(),
+        rect: [20.0, 20.0, 120.0, 40.0],
+    });
+    ui
+}
+
+/// Run `body` with a two-window frame (a clipped UI slab with a title bar and a placeholder
+/// slab) plus the HUD, every piece carrying hit boxes, in `cam`.
+fn with_debug_scene<R>(cam: StageCamera, body: impl FnOnce(&ComposeFrame<'_>) -> R) -> R {
+    let mut title = title_bar();
+    title.hit_boxes.push(glyph_ui::UiHitBox {
+        id: "close".to_owned(),
+        rect: [236.0, 2.0, 18.0, 18.0],
+    });
+    let ui = ui_content();
+    let mut hud = hud_list();
+    hud.hit_boxes.push(glyph_ui::UiHitBox {
+        id: "badge".to_owned(),
+        rect: BADGE,
+    });
+    let sc = scene();
+    let windows = [
+        WindowDraw {
+            id: WindowId(1),
+            transform: sc.term,
+            bounds: TERM_BOUNDS,
+            clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
+            focused: true,
+            urgent: false,
+            opacity: 1.0,
+            title_bar: Some(&title),
+            content: WindowContent::Ui(&ui),
+            overlays: &[],
+        },
+        WindowDraw {
+            id: WindowId(2),
+            transform: sc.tex,
+            bounds: TEX_BOUNDS,
+            clip: None,
+            focused: false,
+            urgent: false,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Placeholder {
+                color: [0.8, 0.4, 0.1, 1.0],
+                label: "loading",
+            },
+            overlays: &[],
+        },
+    ];
+    let hud_layers = [HudLayerDraw {
+        layer_id: LayerSurfaceId(1),
+        rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
+        draw_list: &hud,
+    }];
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &windows,
+        hud_layers: &hud_layers,
+        drag_hint: None,
+    };
+    body(&frame)
+}
+
+/// The built-in shapes shader with its output colour channels swapped (valid, visibly different).
+fn tinted_shapes_wgsl() -> String {
+    let src = STAGE_SHAPES_WGSL.replace(
+        "    return vec4<f32>(rgb * c.a, c.a);",
+        "    return vec4<f32>(rgb.bgr * c.a, c.a);",
+    );
+    assert_ne!(src, STAGE_SHAPES_WGSL, "tint edit must land");
+    src
+}
+
+#[test]
+fn gpu_shader_reload_commits_or_rolls_back_atomically_across_two_formats() {
+    const SURFACE: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, SURFACE);
+    with_debug_scene(ortho_camera(), |frame| {
+        let base_rgba = render_format(&mut comp, &gpu, OFFSCREEN_FORMAT, frame);
+        let base_bgra = render_format(&mut comp, &gpu, SURFACE, frame);
+        assert_eq!(comp.pipelines.len(), 2, "two active formats");
+        let both = |comp: &mut StageCompositor| {
+            (
+                render_format(comp, &gpu, OFFSCREEN_FORMAT, frame),
+                render_format(comp, &gpu, SURFACE, frame),
+            )
+        };
+        assert_eq!(
+            both(&mut comp),
+            (base_rgba.clone(), base_bgra.clone()),
+            "deterministic"
+        );
+
+        // 1. Syntax error: refused by naga before the device sees it.
+        let err = comp
+            .reload_shader(&gpu.device, StageShaderKind::Shapes, "fn vs_shape( {")
+            .unwrap_err();
+        assert!(err.contains("parse error"), "{err}");
+        assert_eq!(both(&mut comp), (base_rgba.clone(), base_bgra.clone()));
+
+        // 2. Draw uniform of the wrong size: refused by the ABI check.
+        let short = STAGE_SHAPES_WGSL
+            .replace("    params: vec4<f32>,\n};", "};")
+            .replace("draw.params", "draw.color");
+        let err = comp
+            .reload_shader(&gpu.device, StageShaderKind::Shapes, &short)
+            .unwrap_err();
+        assert!(err.contains("240 bytes"), "{err}");
+        assert_eq!(both(&mut comp), (base_rgba.clone(), base_bgra.clone()));
+
+        // 3. Valid WGSL that only the GPU pipeline validation refuses (a vertex input no buffer
+        //    provides): the error scope catches it and nothing is swapped in either format.
+        let unfed = STAGE_SHAPES_WGSL.replace(
+            "    @location(4) corners: u32,\n};",
+            "    @location(4) corners: u32,\n    @location(9) unfed: vec4<f32>,\n};",
+        );
+        assert_ne!(unfed, STAGE_SHAPES_WGSL);
+        let err = comp
+            .reload_shader(&gpu.device, StageShaderKind::Shapes, &unfed)
+            .unwrap_err();
+        assert!(err.contains("GPU pipeline validation failed"), "{err}");
+        assert_eq!(both(&mut comp), (base_rgba.clone(), base_bgra.clone()));
+
+        // 4. A valid tint: committed to both formats.
+        let report = comp
+            .reload_shader(&gpu.device, StageShaderKind::Shapes, &tinted_shapes_wgsl())
+            .expect("tinted shader reloads");
+        assert_eq!(report.shader, StageShaderKind::Shapes);
+        assert_eq!(report.formats_rebuilt, 2);
+        assert!(report.compile_ms.is_finite() && report.compile_ms >= 0.0);
+        let (tinted_rgba, tinted_bgra) = both(&mut comp);
+        assert!(differing_pixels(&tinted_rgba, &base_rgba) > 1000);
+        assert!(differing_pixels(&tinted_bgra, &base_bgra) > 1000);
+
+        // 5. Reset to the built-in: byte-identical to the baseline again.
+        let report = comp
+            .reset_shader(&gpu.device, StageShaderKind::Shapes)
+            .expect("reset");
+        assert_eq!(report.formats_rebuilt, 2);
+        assert_eq!(both(&mut comp), (base_rgba, base_bgra));
+
+        // The other kinds reload their own built-ins cleanly too.
+        for kind in [StageShaderKind::Quad, StageShaderKind::Cells] {
+            comp.reset_shader(&gpu.device, kind)
+                .unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        }
+    });
+}
+
+#[test]
+fn gpu_debug_overlays_change_pixels_and_turning_them_off_restores_the_frame() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    for cam in [ortho_camera(), perspective_camera()] {
+        with_debug_scene(cam, |frame| {
+            let mode = cam.projection;
+            comp.set_debug_overlay(DebugOverlayFlags::default());
+            let base = comp.render_to_rgba(&gpu, W, H, frame);
+            let base_draws = comp.stats().draws;
+            let single = [
+                DebugOverlayFlags {
+                    overdraw: true,
+                    ..Default::default()
+                },
+                DebugOverlayFlags {
+                    wireframe_bounds: true,
+                    ..Default::default()
+                },
+                DebugOverlayFlags {
+                    hit_boxes: true,
+                    ..Default::default()
+                },
+                DebugOverlayFlags {
+                    clip_boxes: true,
+                    ..Default::default()
+                },
+            ];
+            for flags in single {
+                comp.set_debug_overlay(flags);
+                let buf = comp.render_to_rgba(&gpu, W, H, frame);
+                let n = differing_pixels(&buf, &base);
+                assert!(n > 200, "{mode:?} {flags:?}: only {n} pixels changed");
+                if !flags.overdraw {
+                    assert!(comp.stats().draws > base_draws, "{mode:?} {flags:?}");
+                }
+            }
+            let all = DebugOverlayFlags {
+                overdraw: true,
+                wireframe_bounds: true,
+                hit_boxes: true,
+                clip_boxes: true,
+                ..Default::default()
+            };
+            comp.set_debug_overlay(all);
+            let lit = comp.render_to_rgba(&gpu, W, H, frame);
+            dump(&format!("debug-overlays-{mode:?}"), &lit);
+            assert!(differing_pixels(&lit, &base) > 1000, "{mode:?}");
+            comp.set_debug_overlay(DebugOverlayFlags::default());
+            assert_eq!(
+                comp.render_to_rgba(&gpu, W, H, frame),
+                base,
+                "{mode:?}: overlays off must restore the frame byte for byte"
+            );
+        });
+    }
+
+    // Overdraw heat accumulates: where the UI button sits on its slab (panel + button) the heat
+    // is brighter than where only the panel draws (clear of the HUD badge).
+    with_debug_scene(ortho_camera(), |frame| {
+        comp.set_debug_overlay(DebugOverlayFlags {
+            overdraw: true,
+            ..Default::default()
+        });
+        let heat = comp.render_to_rgba(&gpu, W, H, frame);
+        dump("overdraw-heat", &heat);
+        let sc = scene();
+        let title_h = title_bar().size.1;
+        let (bx, by) = slab_px(&ortho_camera(), sc.term, Vec2::new(60.0, title_h + 40.0));
+        let (px, py) = slab_px(&ortho_camera(), sc.term, Vec2::new(100.0, title_h + 100.0));
+        let (button, panel) = (pixel(&heat, bx, by), pixel(&heat, px, py));
+        assert!(
+            panel[0] > 0 && button[0] > panel[0],
+            "button {button:?} panel {panel:?}"
+        );
+
+        // A reload rebuilds the debug variant too: change the heat constant, see it.
+        let hotter = STAGE_SHAPES_WGSL.replace(
+            "vec4<f32>(0.10, 0.035, 0.012, 0.10)",
+            "vec4<f32>(0.02, 0.30, 0.012, 0.10)",
+        );
+        assert_ne!(hotter, STAGE_SHAPES_WGSL);
+        comp.reload_shader(&gpu.device, StageShaderKind::Shapes, &hotter)
+            .expect("hotter heat");
+        let green_heat = comp.render_to_rgba(&gpu, W, H, frame);
+        let g = pixel(&green_heat, px, py);
+        assert!(
+            g[1] > g[0],
+            "{g:?}: the overdraw pipeline still runs the old module"
+        );
+        comp.reset_shader(&gpu.device, StageShaderKind::Shapes)
+            .expect("reset");
+        assert_eq!(comp.render_to_rgba(&gpu, W, H, frame), heat);
+        comp.set_debug_overlay(DebugOverlayFlags::default());
+    });
+}
+
+#[test]
+fn gpu_memory_stats_and_last_plan_describe_what_was_drawn() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    assert!(comp.inspect_last_plan().is_none());
+    assert!(comp.last_gpu_passes_ms().is_empty());
+    comp.register_texture(TEXTURE_ID, green_texture(&gpu));
+    let frame_px = glyph_port::PixelFrame {
+        width: 32,
+        height: 16,
+        stride: 32 * 4,
+        format: glyph_port::PixelFormat::Rgba8,
+        premultiplied: false,
+        data: vec![255; 32 * 16 * 4],
+    };
+    assert!(comp.upload_pixel_frame(&gpu, 99, &frame_px));
+
+    assert_full_scene(&mut comp, &gpu, ortho_camera());
+    let mem = comp.gpu_memory_stats();
+    assert_eq!(mem.owned_texture_count, 1, "{mem:?}");
+    assert_eq!(mem.owned_texture_bytes, 32 * 16 * 4, "{mem:?}");
+    assert_eq!(mem.imported_texture_count, 1, "{mem:?}");
+    assert_eq!(mem.terminal_cache_count, 1, "{mem:?}");
+    assert!(mem.terminal_buffer_bytes >= 16 * 1024, "{mem:?}");
+    assert!(mem.frame_buffer_bytes >= 2 * 64 * 1024, "{mem:?}");
+    assert!(mem.atlas_texture_bytes > 0, "{mem:?}");
+    assert_eq!(
+        mem.total_tracked_bytes,
+        mem.owned_texture_bytes
+            + mem.terminal_buffer_bytes
+            + mem.frame_buffer_bytes
+            + mem.atlas_texture_bytes
+    );
+
+    let dump = comp.inspect_last_plan().expect("a plan after a render");
+    assert_eq!(dump.viewport_px, [W, H]);
+    assert_eq!(dump.projection, CameraProjection::Ortho);
+    assert_eq!(dump.stats, comp.stats());
+    let term = dump
+        .draws
+        .iter()
+        .find(|d| d.kind == "terminal")
+        .expect("terminal draw");
+    assert_eq!(term.pass, "world");
+    assert_eq!(term.instance_count, dump.stats.terminal_instances);
+    assert!(term.has_clip);
+    let quad = dump.draws.iter().find(|d| d.kind == "quad").expect("quad");
+    assert_eq!(quad.texture_id, Some(TEXTURE_ID));
+    assert!(!quad.has_clip);
+    assert!(dump
+        .draws
+        .iter()
+        .any(|d| d.pass == "hud" && d.kind == "shapes"));
+    assert!(dump.draws.iter().all(|d| d.draw_slot < dump.stats.draws));
+    assert_eq!(
+        (dump.hud_rects, dump.hud_texts, dump.hud_hit_boxes),
+        (2, 1, 0)
+    );
+    // No profiler on the test device: nothing recorded, nothing panicked.
+    assert!(comp.last_gpu_passes_ms().is_empty());
+}
+
+#[test]
+fn live_gpu_profiler_records_stage_world_and_stage_hud_and_disables_cleanly() {
+    let mut gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.register_texture(TEXTURE_ID, green_texture(&gpu));
+    let enabled = gpu.enable_profiler();
+    if !gpu
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        assert!(!enabled);
+        return;
+    }
+    assert!(enabled, "TIMESTAMP_QUERY device must enable profiler");
+    comp.set_debug_overlay(DebugOverlayFlags {
+        gpu_timestamps: true,
+        ..DebugOverlayFlags::default()
+    });
+    // Render several frames so at least one profiled frame resolves from the GPU queue.
+    let mut passes = BTreeMap::new();
+    for _ in 0..4 {
+        assert_full_scene(&mut comp, &gpu, ortho_camera());
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        passes = comp.last_gpu_passes_ms();
+        if passes.contains_key("stage_world") && passes.contains_key("stage_hud") {
+            break;
+        }
+    }
+    assert!(
+        passes.contains_key("stage_world") && passes.contains_key("stage_hud"),
+        "expected stage_world and stage_hud GPU pass timings, got {passes:?}"
+    );
+    assert!(
+        passes["stage_world"] > 0.0,
+        "stage_world hardware timestamp must be strictly positive, got {:?}",
+        passes["stage_world"]
+    );
+    for (label, ms) in &passes {
+        assert!(ms.is_finite() && *ms >= 0.0, "{label}: {ms}");
+    }
+
+    // Offscreen scaled capture must preserve onscreen stats/last_dump and not panic on oversized dim.
+    let before_stats = comp.stats();
+    let before_dump = comp.inspect_last_plan();
+    let cam = ortho_camera();
+    let empty_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &[],
+        hud_layers: &[],
+        drag_hint: None,
+    };
+    let cap = comp
+        .try_render_to_rgba_scaled(&gpu, 64, 48, 2.0, &empty_frame)
+        .expect("try_render_to_rgba_scaled succeeds");
+    assert_eq!(cap.len(), 64 * 48 * 4);
+    assert_eq!(comp.stats(), before_stats);
+    assert_eq!(comp.inspect_last_plan(), before_dump);
+    assert!(
+        comp.try_render_to_rgba_scaled(&gpu, u32::MAX, 64, 1.0, &empty_frame)
+            .is_err(),
+        "oversized capture must return Err instead of panicking"
+    );
+
+    // Turning gpu_timestamps off clears cached pass timings and drops the profiler cleanly.
+    comp.set_debug_overlay(DebugOverlayFlags::default());
+    gpu.disable_profiler();
+    assert!(!gpu.is_profiler_enabled());
+    assert!(comp.last_gpu_passes_ms().is_empty());
+}

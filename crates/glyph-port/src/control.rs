@@ -6,6 +6,99 @@ use serde::{Deserialize, Serialize};
 /// ControlPort protocol version.
 pub const CONTROL_VERSION: u32 = 1;
 
+/// Which of the three Stage compositor WGSL shaders is being targeted for live reload/reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageShaderKind {
+    Shapes,
+    Quad,
+    Cells,
+}
+
+impl StageShaderKind {
+    /// All three Stage shaders in deterministic order.
+    pub const ALL: [Self; 3] = [Self::Shapes, Self::Quad, Self::Cells];
+
+    /// Canonical WGSL filename on disk.
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Shapes => "stage_shapes.wgsl",
+            Self::Quad => "stage_quad.wgsl",
+            Self::Cells => "stage_cells.wgsl",
+        }
+    }
+
+    /// Canonical lowercase identifier (`"shapes"`, `"quad"`, `"cells"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shapes => "shapes",
+            Self::Quad => "quad",
+            Self::Cells => "cells",
+        }
+    }
+
+    /// Parse a shader kind case-insensitively by name or filename.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shapes" | "stage_shapes" | "stage_shapes.wgsl" => Some(Self::Shapes),
+            "quad" | "stage_quad" | "stage_quad.wgsl" => Some(Self::Quad),
+            "cells" | "stage_cells" | "stage_cells.wgsl" => Some(Self::Cells),
+            _ => None,
+        }
+    }
+}
+
+/// Source payload for [`ControlCommand::ReloadShader`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ShaderSource {
+    /// Inline WGSL source text.
+    Inline(String),
+    /// Path to a WGSL file on disk.
+    Path(String),
+    /// Restore the compiled-in embedded WGSL shader.
+    ResetBuiltin,
+}
+
+/// Live toggleable compositor & HUD debug overlays (`ControlCommand::SetDebugOverlay`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugOverlayFlags {
+    /// Native `glyph-ui` floating performance & telemetry HUD card (`Mod+F1`).
+    pub perf_hud: bool,
+    /// Outlines around window bounds and local content/titlebar rectangles.
+    pub wireframe_bounds: bool,
+    /// Projected 3D outlines of each window's oriented `ClipBox`.
+    pub clip_boxes: bool,
+    /// Interactive `UiHitBox` region outlines on HUD layers and window chrome.
+    pub hit_boxes: bool,
+    /// Additive translucent overdraw heat visualization across world/HUD draws.
+    pub overdraw: bool,
+    /// Enable GPU pass timestamp query collection (when device supports `TIMESTAMP_QUERY`).
+    pub gpu_timestamps: bool,
+}
+
+impl DebugOverlayFlags {
+    /// Whether any visual/profiling overlay flag is currently enabled.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.perf_hud
+            || self.wireframe_bounds
+            || self.clip_boxes
+            || self.hit_boxes
+            || self.overdraw
+            || self.gpu_timestamps
+    }
+
+    /// Toggle the native `PerfHud` overlay card.
+    pub const fn toggle_perf_hud(&mut self) {
+        self.perf_hud = !self.perf_hud;
+    }
+}
+
 /// Request sent by an external client (CLI, script, test harness) over the ControlPort socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -57,6 +150,43 @@ pub enum ControlCommand {
     /// Query an optional host adapter by name (e.g. `"fleet"`), keeping `glyph-port` content-agnostic.
     QueryAdapter {
         name: String,
+    },
+    /// Dump or reset the rolling 7-phase per-frame timing samples and worst-frame breakdown.
+    SampleFrames {
+        #[serde(default)]
+        reset: bool,
+        #[serde(default)]
+        include_raw: bool,
+    },
+    /// Full structured output/workspace/window/HUD geometry and provider tree snapshot.
+    SurfaceTree,
+    /// CPU render-plan summary (`view_proj`, `ComposeStats`, draw slots) for one output.
+    DumpScene {
+        #[serde(default)]
+        output_id: Option<OutputId>,
+    },
+    /// Offscreen GPU render-to-PNG capture for one output (works even when occluded).
+    CaptureOutput {
+        #[serde(default)]
+        output_id: Option<OutputId>,
+        path: String,
+    },
+    /// Toggle native compositor & HUD debug overlays live.
+    SetDebugOverlay {
+        flags: DebugOverlayFlags,
+    },
+    /// Live atomic reload (or reset to built-in) of one Stage WGSL shader.
+    ReloadShader {
+        shader: StageShaderKind,
+        source: ShaderSource,
+    },
+    /// Return the current authoritative live Stage configuration (`ThemeTokens`, WM, anim, compose).
+    GetConfig,
+    /// Validate and atomically apply a partial JSON patch to live Stage configuration.
+    PatchConfig {
+        patch: serde_json::Value,
+        #[serde(default)]
+        persist: bool,
     },
     SubscribeEvents,
 }
@@ -119,6 +249,19 @@ pub enum WmEvent {
     OverviewChanged {
         output: OutputId,
         overview: bool,
+    },
+    ConfigReloaded {
+        gen: u64,
+    },
+    ShaderReloaded {
+        shader: StageShaderKind,
+        gen: u64,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    DebugOverlayChanged {
+        flags: DebugOverlayFlags,
     },
 }
 
@@ -268,6 +411,79 @@ mod tests {
                 id: 18,
                 command: ControlCommand::SubscribeEvents,
             },
+            ControlRequest {
+                id: 19,
+                command: ControlCommand::SampleFrames {
+                    reset: true,
+                    include_raw: true,
+                },
+            },
+            ControlRequest {
+                id: 20,
+                command: ControlCommand::SurfaceTree,
+            },
+            ControlRequest {
+                id: 21,
+                command: ControlCommand::DumpScene {
+                    output_id: Some(OutputId(2)),
+                },
+            },
+            ControlRequest {
+                id: 22,
+                command: ControlCommand::DumpScene { output_id: None },
+            },
+            ControlRequest {
+                id: 23,
+                command: ControlCommand::CaptureOutput {
+                    output_id: Some(OutputId(1)),
+                    path: "/tmp/stage-shot.png".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 24,
+                command: ControlCommand::GetConfig,
+            },
+            ControlRequest {
+                id: 25,
+                command: ControlCommand::PatchConfig {
+                    patch: serde_json::json!({"wm": {"gap": 16.0}}),
+                    persist: true,
+                },
+            },
+            ControlRequest {
+                id: 26,
+                command: ControlCommand::ReloadShader {
+                    shader: StageShaderKind::Shapes,
+                    source: ShaderSource::Path("/tmp/stage_shapes.wgsl".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 27,
+                command: ControlCommand::ReloadShader {
+                    shader: StageShaderKind::Quad,
+                    source: ShaderSource::Inline("@vertex fn vs() {}".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 28,
+                command: ControlCommand::ReloadShader {
+                    shader: StageShaderKind::Cells,
+                    source: ShaderSource::ResetBuiltin,
+                },
+            },
+            ControlRequest {
+                id: 29,
+                command: ControlCommand::SetDebugOverlay {
+                    flags: DebugOverlayFlags {
+                        perf_hud: true,
+                        wireframe_bounds: true,
+                        clip_boxes: false,
+                        hit_boxes: true,
+                        overdraw: false,
+                        gpu_timestamps: true,
+                    },
+                },
+            },
         ];
 
         for req in cases {
@@ -346,6 +562,38 @@ mod tests {
                 WmEvent::OverviewChanged {
                     output: OutputId(1),
                     overview: true,
+                },
+            ),
+            (
+                "shader_reloaded",
+                WmEvent::ShaderReloaded {
+                    shader: StageShaderKind::Shapes,
+                    gen: 2,
+                    ok: true,
+                    error: None,
+                },
+            ),
+            (
+                "shader_reloaded",
+                WmEvent::ShaderReloaded {
+                    shader: StageShaderKind::Cells,
+                    gen: 2,
+                    ok: false,
+                    error: Some("parse error".to_owned()),
+                },
+            ),
+            ("config_reloaded", WmEvent::ConfigReloaded { gen: 7 }),
+            (
+                "debug_overlay_changed",
+                WmEvent::DebugOverlayChanged {
+                    flags: DebugOverlayFlags {
+                        perf_hud: true,
+                        wireframe_bounds: false,
+                        clip_boxes: true,
+                        hit_boxes: false,
+                        overdraw: true,
+                        gpu_timestamps: true,
+                    },
                 },
             ),
         ];

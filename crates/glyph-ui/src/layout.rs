@@ -128,7 +128,7 @@ impl Walk {
 }
 
 /// Layout tree node consumed by [`solve_layout`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LayoutNode {
     pub id: String,
     pub walk: Walk,
@@ -199,7 +199,7 @@ impl LayoutNode {
 }
 
 /// Solved rectangle for a [`LayoutNode`] in surface-local logical px (`[x, y, w, h]`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SolvedRect {
     pub id: String,
     pub rect: [f32; 4],

@@ -90,6 +90,12 @@ pub struct Cli {
     /// Optional JSON file path to persist and restore `--stage` workspaces and terminal bindings
     #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
     pub stage_state: Option<PathBuf>,
+    /// Optional directory containing live-reloaded Stage WGSL shaders (`GLYPH_STAGE_SHADER_DIR`)
+    #[arg(long, value_name = "DIR", help_heading = HEADING_MODES)]
+    pub stage_shader_dir: Option<PathBuf>,
+    /// Optional JSON live-configuration file watched by `--stage` (`GLYPH_STAGE_CONFIG`)
+    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
+    pub stage_config: Option<PathBuf>,
     /// Start `--stage` in 3D perspective camera mode instead of orthographic WM mode
     #[arg(long, help_heading = HEADING_MODES)]
     pub stage_perspective: bool,

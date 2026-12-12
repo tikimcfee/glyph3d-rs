@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 use glam::Vec3;
 use glyph_wm::{Bounds3D, ClipBox, Transform3D, Window, WindowId, WmState};
+use serde::{Deserialize, Serialize};
+
+use crate::screens::CAMERA_LERP_RATE;
 
 /// Exponential easing rate (1/seconds) for window pose and bounds interpolation.
 pub const POSE_EASE_RATE: f32 = 18.0;
@@ -23,7 +26,131 @@ pub const SPAWN_Z_OFFSET: f32 = -18.0;
 /// Initial world Y offset applied to freshly opened windows before easing into place.
 pub const SPAWN_Y_OFFSET: f32 = -12.0;
 /// Starting opacity when a hidden tab becomes the active visible tab.
-const TAB_REVEAL_OPACITY: f32 = 0.55;
+pub const TAB_REVEAL_OPACITY: f32 = 0.55;
+/// Upper bound on animation exponential rates (1/s) accepted by [`AnimConfig::validate`].
+pub const MAX_ANIM_RATE: f32 = 1e4;
+/// Upper bound on animation snap thresholds and spawn offsets (logical px / world units).
+pub const MAX_ANIM_OFFSET_PX: f32 = 1e5;
+
+/// Live-patchable motion and easing configuration for [`WindowAnimator`] and camera smoothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimConfig {
+    pub pose_ease_rate: f32,
+    pub opacity_ease_rate: f32,
+    pub geom_snap_px: f32,
+    pub spawn_z_offset: f32,
+    pub spawn_y_offset: f32,
+    pub tab_reveal_opacity: f32,
+    pub camera_lerp_rate: f32,
+    pub enabled: bool,
+}
+
+impl Default for AnimConfig {
+    fn default() -> Self {
+        Self {
+            pose_ease_rate: POSE_EASE_RATE,
+            opacity_ease_rate: OPACITY_EASE_RATE,
+            geom_snap_px: GEOM_SNAP_PX,
+            spawn_z_offset: SPAWN_Z_OFFSET,
+            spawn_y_offset: SPAWN_Y_OFFSET,
+            tab_reveal_opacity: TAB_REVEAL_OPACITY,
+            camera_lerp_rate: CAMERA_LERP_RATE,
+            enabled: true,
+        }
+    }
+}
+
+impl AnimConfig {
+    /// Reject non-finite, non-positive, or out-of-range easing/snap/camera/offset parameters and
+    /// out-of-range `tab_reveal_opacity`.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, v) in [
+            ("pose_ease_rate", self.pose_ease_rate),
+            ("opacity_ease_rate", self.opacity_ease_rate),
+            ("camera_lerp_rate", self.camera_lerp_rate),
+        ] {
+            if !v.is_finite() || v <= 0.0 || v > MAX_ANIM_RATE {
+                return Err(format!(
+                    "anim.{name} must be finite and in (0, {MAX_ANIM_RATE}] (got {v})"
+                ));
+            }
+        }
+        if !self.geom_snap_px.is_finite()
+            || self.geom_snap_px <= 0.0
+            || self.geom_snap_px > MAX_ANIM_OFFSET_PX
+        {
+            return Err(format!(
+                "anim.geom_snap_px must be finite and in (0, {MAX_ANIM_OFFSET_PX}] (got {})",
+                self.geom_snap_px
+            ));
+        }
+        for (name, v) in [
+            ("spawn_z_offset", self.spawn_z_offset),
+            ("spawn_y_offset", self.spawn_y_offset),
+        ] {
+            if !v.is_finite() || v.abs() > MAX_ANIM_OFFSET_PX {
+                return Err(format!(
+                    "anim.{name} must be finite with |v| <= {MAX_ANIM_OFFSET_PX} (got {v})"
+                ));
+            }
+        }
+        if !self.tab_reveal_opacity.is_finite() || !(0.0..=1.0).contains(&self.tab_reveal_opacity) {
+            return Err(format!(
+                "anim.tab_reveal_opacity must be finite and in [0.0, 1.0] (got {})",
+                self.tab_reveal_opacity
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Partial JSON patch for [`AnimConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnimConfigPatch {
+    pub pose_ease_rate: Option<f32>,
+    pub opacity_ease_rate: Option<f32>,
+    pub geom_snap_px: Option<f32>,
+    pub spawn_z_offset: Option<f32>,
+    pub spawn_y_offset: Option<f32>,
+    pub tab_reveal_opacity: Option<f32>,
+    pub camera_lerp_rate: Option<f32>,
+    pub enabled: Option<bool>,
+}
+
+impl AnimConfigPatch {
+    /// Merge present fields onto `base` and validate the resulting [`AnimConfig`].
+    pub fn apply_to(&self, base: &AnimConfig) -> Result<AnimConfig, String> {
+        let mut next = base.clone();
+        if let Some(v) = self.pose_ease_rate {
+            next.pose_ease_rate = v;
+        }
+        if let Some(v) = self.opacity_ease_rate {
+            next.opacity_ease_rate = v;
+        }
+        if let Some(v) = self.geom_snap_px {
+            next.geom_snap_px = v;
+        }
+        if let Some(v) = self.spawn_z_offset {
+            next.spawn_z_offset = v;
+        }
+        if let Some(v) = self.spawn_y_offset {
+            next.spawn_y_offset = v;
+        }
+        if let Some(v) = self.tab_reveal_opacity {
+            next.tab_reveal_opacity = v;
+        }
+        if let Some(v) = self.camera_lerp_rate {
+            next.camera_lerp_rate = v;
+        }
+        if let Some(v) = self.enabled {
+            next.enabled = v;
+        }
+        next.validate()?;
+        Ok(next)
+    }
+}
 
 /// Animated render-time visual state for one window slab.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,13 +191,37 @@ fn target_clip_bounds(win: &Window) -> Bounds3D {
 pub struct WindowAnimator {
     entries: HashMap<WindowId, WindowAnimState>,
     frame: u64,
+    config: AnimConfig,
 }
 
 impl WindowAnimator {
-    /// Create an empty animator.
+    /// Create an empty animator with default [`AnimConfig`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an empty animator with an explicit validated [`AnimConfig`].
+    pub fn with_config(config: AnimConfig) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self {
+            entries: HashMap::new(),
+            frame: 0,
+            config,
+        })
+    }
+
+    /// Current animation configuration.
+    #[must_use]
+    pub fn config(&self) -> &AnimConfig {
+        &self.config
+    }
+
+    /// Validate and replace the live animation configuration.
+    pub fn set_config(&mut self, cfg: AnimConfig) -> Result<(), String> {
+        cfg.validate()?;
+        self.config = cfg;
+        Ok(())
     }
 
     /// Number of windows currently tracked by the animator.
@@ -115,6 +266,9 @@ impl WindowAnimator {
     /// Synchronize with `wm`, step all window animations by `dt_secs`, snap `direct_drag_window`
     /// with zero lag, and prune closed windows.
     ///
+    /// When `!self.config.enabled`, snaps all windows immediately to their WM targets and returns
+    /// `false` so animations never latch `ControlFlow::Poll`.
+    ///
     /// Returns `true` while any visible window moved or still has remaining animation delta so
     /// the host can keep `ControlFlow::Poll` until settled and sleep at 0% CPU afterwards.
     pub fn sync_and_step(
@@ -123,6 +277,10 @@ impl WindowAnimator {
         dt_secs: f32,
         direct_drag_window: Option<WindowId>,
     ) -> bool {
+        if !self.config.enabled {
+            self.snap_all(wm);
+            return false;
+        }
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
@@ -130,8 +288,12 @@ impl WindowAnimator {
         } else {
             0.0
         };
-        let alpha_pose = 1.0 - (-POSE_EASE_RATE * dt).exp();
-        let alpha_opacity = 1.0 - (-OPACITY_EASE_RATE * dt).exp();
+        let alpha_pose = 1.0 - (-self.config.pose_ease_rate * dt).exp();
+        let alpha_opacity = 1.0 - (-self.config.opacity_ease_rate * dt).exp();
+        let geom_snap = self.config.geom_snap_px;
+        let spawn_y = self.config.spawn_y_offset;
+        let spawn_z = self.config.spawn_z_offset;
+        let tab_reveal = self.config.tab_reveal_opacity;
 
         let mut animating = false;
 
@@ -151,7 +313,7 @@ impl WindowAnimator {
                     }
                 } else {
                     let mut spawn_pose = win.pose;
-                    spawn_pose.translation += Vec3::new(0.0, SPAWN_Y_OFFSET, SPAWN_Z_OFFSET);
+                    spawn_pose.translation += Vec3::new(0.0, spawn_y, spawn_z);
                     WindowAnimState {
                         pose: spawn_pose,
                         bounds: win.bounds,
@@ -181,7 +343,7 @@ impl WindowAnimator {
                 entry.bounds = win.bounds;
                 entry.clip_bounds = target_clip;
                 if !is_direct {
-                    entry.opacity = (win.opacity * TAB_REVEAL_OPACITY).min(win.opacity);
+                    entry.opacity = (win.opacity * tab_reveal).min(win.opacity);
                 }
             }
 
@@ -205,7 +367,7 @@ impl WindowAnimator {
                 &mut entry.pose.translation,
                 win.pose.translation,
                 alpha_pose,
-                GEOM_SNAP_PX,
+                geom_snap,
             );
             animating |= step_quat(
                 &mut entry.pose.rotation,
@@ -223,37 +385,37 @@ impl WindowAnimator {
                 &mut entry.bounds.width,
                 win.bounds.width,
                 alpha_pose,
-                GEOM_SNAP_PX,
+                geom_snap,
             );
             animating |= step_scalar(
                 &mut entry.bounds.height,
                 win.bounds.height,
                 alpha_pose,
-                GEOM_SNAP_PX,
+                geom_snap,
             );
             animating |= step_scalar(
                 &mut entry.bounds.depth,
                 win.bounds.depth,
                 alpha_pose,
-                GEOM_SNAP_PX,
+                geom_snap,
             );
             animating |= step_scalar(
                 &mut entry.clip_bounds.width,
                 target_clip.width,
                 alpha_pose,
-                GEOM_SNAP_PX,
+                geom_snap,
             );
             animating |= step_scalar(
                 &mut entry.clip_bounds.height,
                 target_clip.height,
                 alpha_pose,
-                GEOM_SNAP_PX,
+                geom_snap,
             );
             animating |= step_scalar(
                 &mut entry.clip_bounds.depth,
                 target_clip.depth,
                 alpha_pose,
-                GEOM_SNAP_PX,
+                geom_snap,
             );
             animating |= step_scalar(&mut entry.opacity, win.opacity, alpha_opacity, OPACITY_SNAP);
         }
@@ -261,6 +423,16 @@ impl WindowAnimator {
         // Prune closed windows automatically.
         self.entries.retain(|_, e| e.last_seen_frame == frame);
         animating
+    }
+
+    /// Alias for [`Self::sync_and_step`] matching `WmState::tick` naming.
+    pub fn tick(
+        &mut self,
+        wm: &WmState,
+        dt_secs: f32,
+        direct_drag_window: Option<WindowId>,
+    ) -> bool {
+        self.sync_and_step(wm, dt_secs, direct_drag_window)
     }
 
     /// Return the animated transform, bounds, slot-clamped [`ClipBox`], and opacity for `win`.
@@ -548,5 +720,150 @@ mod tests {
             .translation
             .x
             .is_finite());
+    }
+
+    #[test]
+    fn anim_config_validation_and_patch_merge() {
+        let base = AnimConfig::default();
+        assert!(base.validate().is_ok());
+
+        for bad in [
+            AnimConfig {
+                pose_ease_rate: 0.0,
+                ..base.clone()
+            },
+            AnimConfig {
+                pose_ease_rate: -1.0,
+                ..base.clone()
+            },
+            AnimConfig {
+                pose_ease_rate: f32::NAN,
+                ..base.clone()
+            },
+            AnimConfig {
+                opacity_ease_rate: 0.0,
+                ..base.clone()
+            },
+            AnimConfig {
+                geom_snap_px: 0.0,
+                ..base.clone()
+            },
+            AnimConfig {
+                camera_lerp_rate: f32::INFINITY,
+                ..base.clone()
+            },
+            AnimConfig {
+                spawn_z_offset: f32::NEG_INFINITY,
+                ..base.clone()
+            },
+            AnimConfig {
+                spawn_y_offset: f32::NAN,
+                ..base.clone()
+            },
+            AnimConfig {
+                tab_reveal_opacity: -0.01,
+                ..base.clone()
+            },
+            AnimConfig {
+                tab_reveal_opacity: 1.01,
+                ..base.clone()
+            },
+            AnimConfig {
+                pose_ease_rate: MAX_ANIM_RATE + 1.0,
+                ..base.clone()
+            },
+            AnimConfig {
+                camera_lerp_rate: 1.0e6,
+                ..base.clone()
+            },
+            AnimConfig {
+                geom_snap_px: MAX_ANIM_OFFSET_PX + 1.0,
+                ..base.clone()
+            },
+            AnimConfig {
+                spawn_z_offset: -MAX_ANIM_OFFSET_PX - 1.0,
+                ..base.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
+        }
+
+        let patch: AnimConfigPatch =
+            serde_json::from_str(r#"{"pose_ease_rate": 32.0, "enabled": false}"#)
+                .expect("valid patch");
+        let merged = patch.apply_to(&base).expect("apply patch");
+        assert_eq!(merged.pose_ease_rate, 32.0);
+        assert!(!merged.enabled);
+        assert_eq!(merged.opacity_ease_rate, base.opacity_ease_rate);
+
+        // Unknown fields must be rejected by `deny_unknown_fields`.
+        assert!(serde_json::from_str::<AnimConfigPatch>(r#"{"typo": 1.0}"#).is_err());
+
+        // Invalid patch fails cleanly without mutating animator.
+        let mut animator = WindowAnimator::new();
+        assert!(animator
+            .set_config(AnimConfig {
+                geom_snap_px: -2.0,
+                ..base.clone()
+            })
+            .is_err());
+        assert_eq!(animator.config(), &base);
+    }
+
+    #[test]
+    fn disabled_animator_snaps_immediately_on_tick_and_returns_false() {
+        let (mut wm, w1, w2) = test_wm();
+        let mut anim = WindowAnimator::new();
+        anim.snap_all(&wm);
+
+        anim.set_config(AnimConfig {
+            enabled: false,
+            ..AnimConfig::default()
+        })
+        .expect("disable animations");
+
+        // Open a new window and move columns: tick() must snap immediately and return false.
+        let w3 = wm
+            .open_window(WindowSpec::new(SurfaceId(3), "w3", "term"))
+            .unwrap();
+        wm.dispatch(WmAction::MoveDir(Direction::Left));
+
+        assert!(!anim.tick(&wm, 1.0 / 60.0, None));
+        for id in [w1, w2, w3] {
+            let v = anim.visual_window(&wm.windows[&id]);
+            assert_eq!(v.transform, wm.windows[&id].pose);
+            assert_eq!(v.bounds, wm.windows[&id].bounds);
+            assert_eq!(v.opacity, wm.windows[&id].opacity);
+        }
+        assert_eq!(anim.len(), 3);
+
+        // Closing a window while disabled still prunes its entry cleanly.
+        wm.dispatch(WmAction::CloseWindow(w3));
+        assert!(!anim.tick(&wm, 1.0 / 60.0, None));
+        assert_eq!(anim.len(), 2);
+
+        // Re-enable, start a move mid-flight, then disable mid-flight: next tick snaps & stops.
+        anim.set_config(AnimConfig::default()).expect("re-enable");
+        let prev_w1_x = wm.windows[&w1].pose.translation.x;
+        wm.dispatch(WmAction::FocusWindow(w1));
+        wm.dispatch(WmAction::MoveDir(Direction::Right));
+        assert_ne!(wm.windows[&w1].pose.translation.x, prev_w1_x);
+        assert!(anim.tick(&wm, 1.0 / 60.0, None));
+        assert_ne!(
+            anim.visual_window(&wm.windows[&w1]).transform,
+            wm.windows[&w1].pose
+        );
+        anim.set_config(AnimConfig {
+            enabled: false,
+            ..AnimConfig::default()
+        })
+        .expect("disable mid-flight");
+        assert!(!anim.tick(&wm, 1.0 / 60.0, None));
+        for id in [w1, w2] {
+            assert_eq!(
+                anim.visual_window(&wm.windows[&id]).transform,
+                wm.windows[&id].pose
+            );
+        }
     }
 }

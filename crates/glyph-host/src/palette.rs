@@ -163,6 +163,7 @@ pub fn builtin_commands_with_dmabuf(
             )),
         },
         cmd("Reset Camera", "0", HostKeyCommand::ResetCamera),
+        cmd("Toggle Perf HUD", "F1", HostKeyCommand::TogglePerfHud),
         cmd("Save Layout State", "", HostKeyCommand::SaveState),
         cmd("Refresh App Cache", "", HostKeyCommand::RefreshAppCache),
     ]
@@ -675,7 +676,8 @@ mod tests {
         type_str(&mut p, "TOGGLE");
         let labels: Vec<String> = p.model().items.into_iter().map(|(l, _)| l).collect();
         assert!(labels.iter().all(|l| l.to_lowercase().contains("toggle")));
-        assert_eq!(labels.len(), 5);
+        assert!(labels.iter().any(|l| l == "Toggle Perf HUD"));
+        assert_eq!(labels.len(), 6);
         type_str(&mut p, " full");
         assert_eq!(p.model().items[0].0, "Toggle Fullscreen");
         assert_eq!(p.model().items.len(), 1);

@@ -1,23 +1,50 @@
-//! Live runtime metrics & introspection snapshots (frame-time percentiles, RSS memory, provider
-//! and GPU surface telemetry) exposed over `ControlCommand::Inspect`.
+//! Live runtime metrics & introspection snapshots (7-phase frame timings, percentiles, jank/wake
+//! telemetry, RSS/CPU/VRAM memory, provider and GPU surface telemetry) exposed over
+//! `ControlCommand::Inspect`, `ControlCommand::SampleFrames`, and the native `PerfHud` overlay.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use glyph_compose::{ComposeStats, GpuMemoryStats};
+use glyph_gpu::budget::{self, DeviceMemory};
+use glyph_ui::PerfHudModel;
 use glyph_wm::OutputId;
-
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::providers::ProviderCounts;
 
-/// Fixed ring-buffer capacity for rolling per-frame render duration samples.
+/// Fixed ring-buffer capacity for legacy rolling per-frame render duration samples.
 pub const FRAME_WINDOW_CAPACITY: usize = 120;
 
-/// Rolling window duration used to compute live frames-per-second cadence.
+/// Rolling ring-buffer capacity for 7-phase [`FrameSample`] telemetry (`ControlCommand::SampleFrames`).
+pub const SAMPLE_CAPACITY: usize = 512;
+
+/// Inter-frame delta threshold (milliseconds) above which a frame is counted as jank (`> 20 ms`).
+pub const JANK_THRESHOLD_MS: f64 = 20.0;
+
+/// Canonical ordered names of the 7 measured frame phases.
+pub const PHASE_NAMES: [&str; 7] = [
+    "tick",
+    "providers",
+    "hud_build",
+    "acquire",
+    "compose",
+    "present",
+    "gpu_release",
+];
+
+/// Rolling window duration used to compute live FPS and wake frequency.
 const FPS_WINDOW: Duration = Duration::from_secs(1);
 
 /// Upper bound on retained tick timestamps so uncapped frame rates stay O(1) memory.
 const MAX_FRAME_TICKS: usize = 1024;
+
+/// Upper bound on retained wake timestamps in the 1-second rolling window.
+const MAX_WAKE_TICKS: usize = 4096;
+
+/// Accent sRGB colors for `PerfHudModel::notices`.
+const NOTICE_ERROR_COLOR: [f32; 4] = [1.0, 0.42, 0.28, 1.0];
+const NOTICE_WARN_COLOR: [f32; 4] = [0.98, 0.72, 0.36, 1.0];
 
 /// Summary statistics over the rolling render-duration ring buffer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -29,7 +56,121 @@ pub struct RenderStats {
     pub sample_count: usize,
 }
 
-/// Host-supplied counts and flags folded into [`InspectSnapshot`].
+/// Summary percentiles for a single timed phase across the rolling [`SAMPLE_CAPACITY`] window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhaseStats {
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub avg_ms: f64,
+}
+
+/// Seven-phase per-frame timing breakdown (milliseconds) plus inter-frame `dt_ms`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FramePhases {
+    pub tick_ms: f64,
+    pub providers_ms: f64,
+    pub hud_build_ms: f64,
+    pub acquire_ms: f64,
+    pub compose_ms: f64,
+    pub present_ms: f64,
+    pub gpu_release_ms: f64,
+    pub dt_ms: f64,
+    /// True when this frame woke from an idle `ControlFlow::Wait`/`WaitUntil` pause rather than
+    /// continuous `ControlFlow::Poll` pacing, so `dt_ms` reflects an idle gap rather than jank.
+    #[serde(default)]
+    pub after_idle: bool,
+}
+
+impl FramePhases {
+    /// Sum of the 6 CPU-work phases, **excluding** swapchain `acquire_ms` so vsync wait does not
+    /// inflate active CPU frame cost.
+    #[must_use]
+    pub fn cpu_work_ms(&self) -> f64 {
+        self.tick_ms
+            + self.providers_ms
+            + self.hud_build_ms
+            + self.compose_ms
+            + self.present_ms
+            + self.gpu_release_ms
+    }
+
+    /// Sum of all 7 timed phases, **including** swapchain `acquire_ms`.
+    #[must_use]
+    pub fn wall_ms(&self) -> f64 {
+        self.cpu_work_ms() + self.acquire_ms
+    }
+
+    /// Alias for [`Self::cpu_work_ms`] (sum of all non-acquire CPU work phases; use
+    /// [`Self::wall_ms`] when swapchain `acquire_ms` should be included).
+    #[must_use]
+    pub fn total_ms(&self) -> f64 {
+        self.cpu_work_ms()
+    }
+
+    /// Replace any non-finite or negative timing field with `0.0`.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            tick_ms: clean_ms(self.tick_ms),
+            providers_ms: clean_ms(self.providers_ms),
+            hud_build_ms: clean_ms(self.hud_build_ms),
+            acquire_ms: clean_ms(self.acquire_ms),
+            compose_ms: clean_ms(self.compose_ms),
+            present_ms: clean_ms(self.present_ms),
+            gpu_release_ms: clean_ms(self.gpu_release_ms),
+            dt_ms: clean_ms(self.dt_ms),
+            after_idle: self.after_idle,
+        }
+    }
+
+    fn value_for(&self, phase: &str) -> f64 {
+        match phase {
+            "tick" => self.tick_ms,
+            "providers" => self.providers_ms,
+            "hud_build" => self.hud_build_ms,
+            "acquire" => self.acquire_ms,
+            "compose" => self.compose_ms,
+            "present" => self.present_ms,
+            "gpu_release" => self.gpu_release_ms,
+            _ => 0.0,
+        }
+    }
+}
+
+/// One indexed 7-phase frame sample retained in the [`SAMPLE_CAPACITY`] rolling ring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrameSample {
+    pub frame_index: u64,
+    pub phases: FramePhases,
+}
+
+/// Attribution record for the highest-`cpu_work_ms` frame observed since startup or last reset.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorstFrame {
+    pub frame_index: u64,
+    pub cpu_work_ms: f64,
+    pub phases: FramePhases,
+}
+
+/// Serializable payload returned for `ControlCommand::SampleFrames`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SampleFramesPayload {
+    pub total_frames: u64,
+    pub sample_count: usize,
+    pub capacity: usize,
+    pub jank20_count: u64,
+    pub phases: BTreeMap<String, PhaseStats>,
+    pub cpu_work: PhaseStats,
+    pub wall_time: PhaseStats,
+    pub dt: PhaseStats,
+    pub worst_frame: Option<WorstFrame>,
+    pub reset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Vec<FrameSample>>,
+}
+
+/// Host-supplied M4 counts and flags folded into [`InspectSnapshot`].
 #[derive(Clone, Debug, Default)]
 pub struct InspectInputs {
     pub window_count: usize,
@@ -43,6 +184,31 @@ pub struct InspectInputs {
     pub tracked_apps: usize,
     pub cached_apps: usize,
     pub adapters: Vec<String>,
+}
+
+/// Additive M5 compositor, VRAM, GPU timestamp, and live-reload telemetry folded into
+/// [`InspectSnapshot`] and [`PerfHudModel`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InspectTelemetry {
+    pub compose_stats: ComposeStats,
+    pub gpu_memory: GpuMemoryStats,
+    /// Driver-reported device-local VRAM metrics (`glyph_gpu::budget::device_memory(adapter)`).
+    pub device_memory: Option<DeviceMemory>,
+    /// Optional GPU pass timestamp durations in milliseconds (when `TIMESTAMP_QUERY` is enabled).
+    pub gpu_passes_ms: BTreeMap<String, f64>,
+    pub config_gen: u64,
+    pub shader_gen: u64,
+    pub shader_errors: BTreeMap<String, String>,
+    pub config_error: Option<String>,
+}
+
+impl InspectTelemetry {
+    /// Populate [`Self::device_memory`] by querying `glyph_gpu::budget::device_memory(adapter)`.
+    #[must_use]
+    pub fn with_adapter_memory(mut self, adapter: &wgpu::Adapter) -> Self {
+        self.device_memory = budget::device_memory(adapter);
+        self
+    }
 }
 
 /// Serializable runtime telemetry snapshot returned for `ControlCommand::Inspect`.
@@ -67,6 +233,22 @@ pub struct InspectSnapshot {
     pub tracked_apps: usize,
     pub cached_apps: usize,
     pub adapters: Vec<String>,
+    pub phases: BTreeMap<String, PhaseStats>,
+    pub jank20_count: u64,
+    pub wake_hz: f64,
+    pub process_cpu_ms: Option<f64>,
+    pub worst_frame: Option<WorstFrame>,
+    pub compose_stats: ComposeStats,
+    pub gpu_memory: GpuMemoryStats,
+    pub vram_budget_bytes: Option<u64>,
+    pub vram_usage_bytes: Option<u64>,
+    pub vram_heap_bytes: Option<u64>,
+    pub host_mem_available_bytes: Option<u64>,
+    pub gpu_passes_ms: BTreeMap<String, f64>,
+    pub config_gen: u64,
+    pub shader_gen: u64,
+    pub shader_errors: BTreeMap<String, String>,
+    pub config_error: Option<String>,
 }
 
 /// Lightweight, lock-free main-thread runtime telemetry tracker for `glyph-host`.
@@ -78,6 +260,11 @@ pub struct StageMetrics {
     render_len: usize,
     frame_ticks: VecDeque<Instant>,
     output_ticks: HashMap<OutputId, VecDeque<Instant>>,
+    wake_ticks: VecDeque<Instant>,
+    phase_samples: VecDeque<FrameSample>,
+    phase_seq: u64,
+    jank20_count: u64,
+    worst_frame: Option<WorstFrame>,
     total_frames: u64,
 }
 
@@ -104,6 +291,11 @@ impl StageMetrics {
             render_len: 0,
             frame_ticks: VecDeque::with_capacity(128),
             output_ticks: HashMap::new(),
+            wake_ticks: VecDeque::with_capacity(128),
+            phase_samples: VecDeque::with_capacity(SAMPLE_CAPACITY),
+            phase_seq: 0,
+            jank20_count: 0,
+            worst_frame: None,
             total_frames: 0,
         }
     }
@@ -130,7 +322,7 @@ impl StageMetrics {
     /// Record a frame presentation timestamp for total frame count and rolling 1-second FPS.
     pub fn record_frame_tick(&mut self, now: Instant) {
         self.total_frames = self.total_frames.saturating_add(1);
-        push_tick(&mut self.frame_ticks, now);
+        push_tick(&mut self.frame_ticks, now, MAX_FRAME_TICKS);
     }
 
     /// Record both a frame presentation tick and its CPU render duration in one call.
@@ -153,7 +345,70 @@ impl StageMetrics {
             .output_ticks
             .entry(output_id)
             .or_insert_with(|| VecDeque::with_capacity(128));
-        push_tick(ticks, now);
+        push_tick(ticks, now, MAX_FRAME_TICKS);
+    }
+
+    /// Record a 7-phase [`FramePhases`] sample into the rolling [`SAMPLE_CAPACITY`] ring,
+    /// updating `jank20_count` and [`WorstFrame`] attribution.
+    ///
+    /// Non-finite or negative phase timings are clamped to `0.0`.
+    pub fn record_frame_phases(&mut self, phases: FramePhases) {
+        let clean = phases.sanitized();
+        self.phase_seq = self.phase_seq.saturating_add(1);
+        let frame_index = self.phase_seq;
+
+        if self.phase_samples.len() >= SAMPLE_CAPACITY {
+            self.phase_samples.pop_front();
+        }
+        self.phase_samples.push_back(FrameSample {
+            frame_index,
+            phases: clean,
+        });
+
+        let cpu_work_ms = clean_ms(clean.cpu_work_ms());
+        let is_jank = if clean.after_idle {
+            clean_ms(clean.wall_ms()) > JANK_THRESHOLD_MS
+        } else {
+            clean.dt_ms > JANK_THRESHOLD_MS
+        };
+        if is_jank {
+            self.jank20_count = self.jank20_count.saturating_add(1);
+        }
+        let is_new_worst = self
+            .worst_frame
+            .is_none_or(|prev| cpu_work_ms > prev.cpu_work_ms);
+        if is_new_worst {
+            self.worst_frame = Some(WorstFrame {
+                frame_index,
+                cpu_work_ms,
+                phases: clean,
+            });
+        }
+    }
+
+    /// Record a full 7-phase frame rendered on `output_id` in one call, updating per-output FPS,
+    /// legacy render-time percentiles (from `cpu_work_ms`), 7-phase percentiles, jank count, and
+    /// worst-frame attribution.
+    pub fn record_output_frame_phases(
+        &mut self,
+        output_id: OutputId,
+        now: Instant,
+        phases: FramePhases,
+    ) {
+        let clean = phases.sanitized();
+        self.record_render_ms(clean_ms(clean.cpu_work_ms()));
+        self.total_frames = self.total_frames.saturating_add(1);
+        let ticks = self
+            .output_ticks
+            .entry(output_id)
+            .or_insert_with(|| VecDeque::with_capacity(128));
+        push_tick(ticks, now, MAX_FRAME_TICKS);
+        self.record_frame_phases(clean);
+    }
+
+    /// Record one event-loop wakeup timestamp for rolling 1-second `wake_hz` telemetry.
+    pub fn record_wake(&mut self, now: Instant) {
+        push_tick(&mut self.wake_ticks, now, MAX_WAKE_TICKS);
     }
 
     /// Drop tick history for a closed output.
@@ -167,10 +422,28 @@ impl StageMetrics {
         self.total_frames
     }
 
-    /// Number of render-time samples currently held in the rolling ring buffer (`0..=120`).
+    /// Number of legacy render-time samples currently held in the rolling ring buffer (`0..=120`).
     #[must_use]
     pub const fn sample_count(&self) -> usize {
         self.render_len
+    }
+
+    /// Number of 7-phase samples currently held in the rolling ring buffer (`0..=512`).
+    #[must_use]
+    pub fn phase_sample_count(&self) -> usize {
+        self.phase_samples.len()
+    }
+
+    /// Count of frames with `dt_ms > 20.0` since startup or last `sample_frames(reset=true)`.
+    #[must_use]
+    pub const fn jank20_count(&self) -> u64 {
+        self.jank20_count
+    }
+
+    /// Worst-frame attribution (highest `cpu_work_ms`) since startup or last reset.
+    #[must_use]
+    pub const fn worst_frame(&self) -> Option<WorstFrame> {
+        self.worst_frame
     }
 
     /// Elapsed host uptime in seconds as of `now`.
@@ -196,7 +469,38 @@ impl StageMetrics {
         ticks_fps_at(&self.frame_ticks, now)
     }
 
-    /// Compute nearest-rank p50, p95, max, and average render duration over buffered samples.
+    /// Rolling 1-second event-loop wake frequency (wakes/sec) ending at `now`.
+    #[must_use]
+    pub fn wake_hz_at(&self, now: Instant) -> f64 {
+        let mut count = 0usize;
+        let mut oldest: Option<Instant> = None;
+        for &ts in &self.wake_ticks {
+            if ts > now {
+                continue;
+            }
+            if now.duration_since(ts) <= FPS_WINDOW {
+                if oldest.is_none() {
+                    oldest = Some(ts);
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0.0;
+        }
+        // When the bounded wake buffer is saturated inside <1s, extrapolate from its observed span.
+        if count >= MAX_WAKE_TICKS {
+            if let Some(first) = oldest {
+                let span = now.duration_since(first).as_secs_f64();
+                if span > 1e-6 {
+                    return ((count - 1) as f64) / span;
+                }
+            }
+        }
+        count as f64
+    }
+
+    /// Compute nearest-rank p50, p95, max, and average render duration over legacy buffered samples.
     #[must_use]
     pub fn render_stats(&self) -> RenderStats {
         if self.render_len == 0 {
@@ -218,16 +522,103 @@ impl StageMetrics {
         }
     }
 
-    /// Build a complete [`InspectSnapshot`] as of `Instant::now()`.
+    /// Compute per-phase `PhaseStats` (`p50`, `p95`, `max`, `avg`) across all 7 canonical phases.
     #[must_use]
-    pub fn snapshot(&self, inputs: InspectInputs) -> InspectSnapshot {
-        self.snapshot_at(Instant::now(), inputs)
+    pub fn phase_stats(&self) -> BTreeMap<String, PhaseStats> {
+        let mut out = BTreeMap::new();
+        let mut scratch = Vec::with_capacity(self.phase_samples.len());
+        for &name in &PHASE_NAMES {
+            scratch.clear();
+            scratch.extend(self.phase_samples.iter().map(|s| s.phases.value_for(name)));
+            out.insert(name.to_owned(), compute_phase_stats(&mut scratch));
+        }
+        out
     }
 
-    /// Build a complete [`InspectSnapshot`] evaluated at an explicit `now` instant.
+    /// Compute aggregate `PhaseStats` over `cpu_work_ms`, `wall_ms`, and `dt_ms`.
+    fn aggregate_phase_stats(&self) -> (PhaseStats, PhaseStats, PhaseStats) {
+        let n = self.phase_samples.len();
+        let mut scratch = Vec::with_capacity(n);
+
+        scratch.extend(self.phase_samples.iter().map(|s| s.phases.cpu_work_ms()));
+        let cpu = compute_phase_stats(&mut scratch);
+
+        scratch.clear();
+        scratch.extend(self.phase_samples.iter().map(|s| s.phases.wall_ms()));
+        let wall = compute_phase_stats(&mut scratch);
+
+        scratch.clear();
+        scratch.extend(
+            self.phase_samples
+                .iter()
+                .filter(|s| !s.phases.after_idle)
+                .map(|s| s.phases.dt_ms),
+        );
+        let dt = compute_phase_stats(&mut scratch);
+
+        (cpu, wall, dt)
+    }
+
+    /// Dump (and optionally clear) the rolling 7-phase frame sample ring for
+    /// `ControlCommand::SampleFrames`.
+    pub fn sample_frames(&mut self, reset: bool, include_raw: bool) -> SampleFramesPayload {
+        let phases = self.phase_stats();
+        let (cpu_work, wall_time, dt) = self.aggregate_phase_stats();
+        let raw = include_raw.then(|| self.phase_samples.iter().copied().collect());
+        let payload = SampleFramesPayload {
+            total_frames: self.total_frames,
+            sample_count: self.phase_samples.len(),
+            capacity: SAMPLE_CAPACITY,
+            jank20_count: self.jank20_count,
+            phases,
+            cpu_work,
+            wall_time,
+            dt,
+            worst_frame: self.worst_frame,
+            reset,
+            raw,
+        };
+        if reset {
+            self.phase_samples.clear();
+            self.worst_frame = None;
+            self.jank20_count = 0;
+        }
+        payload
+    }
+
+    /// Build a complete [`InspectSnapshot`] as of `Instant::now()` with default M5 telemetry.
+    #[must_use]
+    pub fn snapshot(&self, inputs: InspectInputs) -> InspectSnapshot {
+        self.snapshot_with_telemetry(inputs, InspectTelemetry::default())
+    }
+
+    /// Build a complete [`InspectSnapshot`] evaluated at an explicit `now` instant with default
+    /// M5 telemetry.
     #[must_use]
     pub fn snapshot_at(&self, now: Instant, inputs: InspectInputs) -> InspectSnapshot {
+        self.snapshot_at_with_telemetry(now, inputs, InspectTelemetry::default())
+    }
+
+    /// Build a complete [`InspectSnapshot`] as of `Instant::now()` with full M5 telemetry.
+    #[must_use]
+    pub fn snapshot_with_telemetry(
+        &self,
+        inputs: InspectInputs,
+        telemetry: InspectTelemetry,
+    ) -> InspectSnapshot {
+        self.snapshot_at_with_telemetry(Instant::now(), inputs, telemetry)
+    }
+
+    /// Build a complete [`InspectSnapshot`] evaluated at `now` with full M5 telemetry.
+    #[must_use]
+    pub fn snapshot_at_with_telemetry(
+        &self,
+        now: Instant,
+        inputs: InspectInputs,
+        telemetry: InspectTelemetry,
+    ) -> InspectSnapshot {
         let stats = self.render_stats();
+        let gpu_passes_ms = sanitize_pass_map(telemetry.gpu_passes_ms);
         InspectSnapshot {
             uptime_secs: self.uptime_secs_at(now),
             total_frames: self.total_frames,
@@ -248,12 +639,172 @@ impl StageMetrics {
             tracked_apps: inputs.tracked_apps,
             cached_apps: inputs.cached_apps,
             adapters: inputs.adapters,
+            phases: self.phase_stats(),
+            jank20_count: self.jank20_count,
+            wake_hz: self.wake_hz_at(now),
+            process_cpu_ms: read_process_cpu_ms(),
+            worst_frame: self.worst_frame,
+            compose_stats: telemetry.compose_stats,
+            gpu_memory: telemetry.gpu_memory,
+            vram_budget_bytes: telemetry.device_memory.map(|m| m.budget_bytes),
+            vram_usage_bytes: telemetry.device_memory.map(|m| m.usage_bytes),
+            vram_heap_bytes: telemetry.device_memory.map(|m| m.heap_bytes),
+            host_mem_available_bytes: budget::host_available_bytes(),
+            gpu_passes_ms,
+            config_gen: telemetry.config_gen,
+            shader_gen: telemetry.shader_gen,
+            shader_errors: telemetry.shader_errors,
+            config_error: telemetry.config_error,
+        }
+    }
+
+    /// Map live metrics, VRAM, and config/shader error notices into [`glyph_ui::PerfHudModel`]
+    /// as of `Instant::now()`.
+    #[must_use]
+    pub fn build_perf_hud_model(
+        &self,
+        inputs: &InspectInputs,
+        telemetry: &InspectTelemetry,
+    ) -> PerfHudModel {
+        self.build_perf_hud_model_at(Instant::now(), inputs, telemetry)
+    }
+
+    /// Map live metrics, VRAM, and config/shader error notices into [`glyph_ui::PerfHudModel`]
+    /// evaluated at an explicit `now` instant (deterministic tests).
+    #[must_use]
+    pub fn build_perf_hud_model_at(
+        &self,
+        now: Instant,
+        inputs: &InspectInputs,
+        telemetry: &InspectTelemetry,
+    ) -> PerfHudModel {
+        let phase_map = self.phase_stats();
+        let (frame_p50_ms, frame_p95_ms, frame_max_ms) = if !self.phase_samples.is_empty() {
+            let (cpu, _, _) = self.aggregate_phase_stats();
+            (cpu.p50_ms, cpu.p95_ms, cpu.max_ms)
+        } else {
+            let r = self.render_stats();
+            (r.p50_ms, r.p95_ms, r.max_ms)
+        };
+
+        let phase_ms: Vec<(String, f64)> = PHASE_NAMES
+            .iter()
+            .map(|&name| {
+                let p50 = phase_map.get(name).map_or(0.0, |s| s.p50_ms);
+                (name.to_owned(), p50)
+            })
+            .collect();
+
+        let gpu_passes_ms: Vec<(String, f64)> = telemetry
+            .gpu_passes_ms
+            .iter()
+            .map(|(name, &ms)| (name.clone(), clean_ms(ms)))
+            .collect();
+
+        let rss_mib = read_process_rss_kib().map_or(0.0, |kib| kib as f64 / 1024.0);
+        let vram_used_mib = telemetry
+            .device_memory
+            .map(|m| m.usage_bytes as f64 / (1024.0 * 1024.0));
+        let vram_budget_mib = telemetry
+            .device_memory
+            .map(|m| m.budget_bytes as f64 / (1024.0 * 1024.0));
+
+        let mut notices: Vec<(String, [f32; 4])> = Vec::new();
+        if let Some(ref cfg_err) = telemetry.config_error {
+            if !cfg_err.trim().is_empty() {
+                notices.push((compact_notice("config", cfg_err), NOTICE_ERROR_COLOR));
+            }
+        }
+        for (shader, err) in &telemetry.shader_errors {
+            if !err.trim().is_empty() {
+                notices.push((
+                    compact_notice(&format!("shader {shader}"), err),
+                    NOTICE_ERROR_COLOR,
+                ));
+            }
+        }
+        if telemetry.compose_stats.missing_textures > 0 {
+            notices.push((
+                format!(
+                    "missing textures: {}",
+                    telemetry.compose_stats.missing_textures
+                ),
+                NOTICE_WARN_COLOR,
+            ));
+        }
+
+        PerfHudModel {
+            fps: self.fps_at(now),
+            frame_p50_ms,
+            frame_p95_ms,
+            frame_max_ms,
+            jank20: self.jank20_count,
+            wake_hz: self.wake_hz_at(now),
+            phase_ms,
+            gpu_passes_ms,
+            rss_mib,
+            vram_used_mib,
+            vram_budget_mib,
+            window_count: inputs.window_count,
+            gpu_textures: inputs.gpu_textures,
+            dmabuf_frames: inputs.dmabuf_frames,
+            shm_frames: inputs.shm_frames,
+            config_gen: telemetry.config_gen,
+            shader_gen: telemetry.shader_gen,
+            notices,
         }
     }
 }
 
-/// Push a monotonically ordered frame timestamp into a bounded 1-second tick deque.
-fn push_tick(ticks: &mut VecDeque<Instant>, now: Instant) {
+#[inline]
+fn clean_ms(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_pass_map(raw: BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    raw.into_iter().map(|(k, v)| (k, clean_ms(v))).collect()
+}
+
+fn compute_phase_stats(values: &mut [f64]) -> PhaseStats {
+    if values.is_empty() {
+        return PhaseStats::default();
+    }
+    values.sort_by(f64::total_cmp);
+    let len = values.len();
+    let sum: f64 = values.iter().sum();
+    PhaseStats {
+        p50_ms: nearest_rank_percentile(values, 50, 100),
+        p95_ms: nearest_rank_percentile(values, 95, 100),
+        max_ms: values[len - 1],
+        avg_ms: sum / (len as f64),
+    }
+}
+
+fn compact_notice(prefix: &str, detail: &str) -> String {
+    let first_line = detail
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("error");
+    let mut out = format!("{prefix}: {first_line}");
+    const MAX_BYTES: usize = 120;
+    if out.len() > MAX_BYTES {
+        let mut end = MAX_BYTES - 3;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("...");
+    }
+    out
+}
+
+/// Push a monotonically ordered timestamp into a bounded 1-second tick deque.
+fn push_tick(ticks: &mut VecDeque<Instant>, now: Instant, max_len: usize) {
     if ticks.back().is_some_and(|&last| now < last) {
         return;
     }
@@ -264,7 +815,7 @@ fn push_tick(ticks: &mut VecDeque<Instant>, now: Instant) {
             break;
         }
     }
-    if ticks.len() >= MAX_FRAME_TICKS {
+    if ticks.len() >= max_len {
         ticks.pop_front();
     }
     ticks.push_back(now);
@@ -364,6 +915,34 @@ pub fn read_process_rss_kib() -> Option<u64> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[must_use]
 pub fn read_process_rss_kib() -> Option<u64> {
+    None
+}
+
+/// Read cumulative process CPU time (user + system) in milliseconds via
+/// `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`.
+#[cfg(unix)]
+#[must_use]
+pub fn read_process_cpu_ms() -> Option<f64> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: `ts` points to a valid writable `libc::timespec`; `clock_gettime` initializes all
+    // fields when it returns 0.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, ts.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `clock_gettime` returned 0, confirming `ts` is initialized.
+    let ts = unsafe { ts.assume_init() };
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    let ms = (ts.tv_sec as f64) * 1000.0 + (ts.tv_nsec as f64) / 1_000_000.0;
+    ms.is_finite().then_some(ms)
+}
+
+/// Fallback process CPU time reader on non-Unix platforms.
+#[cfg(not(unix))]
+#[must_use]
+pub fn read_process_cpu_ms() -> Option<f64> {
     None
 }
 
@@ -517,11 +1096,16 @@ mod tests {
     }
 
     #[test]
-    fn real_process_rss_kib_is_positive_on_linux_and_macos() {
+    fn real_process_rss_kib_and_cpu_ms_are_readable_on_unix() {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let rss = read_process_rss_kib().expect("RSS should be readable on Linux/macOS");
             assert!(rss > 0, "expected positive RSS KiB, got {rss}");
+        }
+        #[cfg(unix)]
+        {
+            let cpu = read_process_cpu_ms().expect("process CPU ms should be readable on Unix");
+            assert!(cpu.is_finite() && cpu >= 0.0, "got cpu_ms={cpu}");
         }
     }
 
@@ -575,7 +1159,279 @@ mod tests {
         assert_eq!(val["tracked_apps"].as_u64(), Some(1));
         assert_eq!(val["cached_apps"].as_u64(), Some(128));
         assert_eq!(val["adapters"], serde_json::json!(["fleet"]));
+        assert_eq!(val["jank20_count"].as_u64(), Some(0));
+        assert!(val["phases"].is_object());
+        for phase in PHASE_NAMES {
+            assert!(val["phases"][phase].is_object(), "missing phase {phase}");
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(val["rss_kib"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn seven_phase_percentiles_jank_worst_frame_and_reset() {
+        let t0 = Instant::now();
+        let mut metrics = StageMetrics::with_start(t0);
+
+        // Record 100 frames with ascending phase durations + 3 jank frames (`dt_ms > 20.0`).
+        for i in 1..=100u64 {
+            let f = i as f64;
+            let phases = FramePhases {
+                tick_ms: f * 0.1,
+                providers_ms: f * 0.2,
+                hud_build_ms: f * 0.05,
+                acquire_ms: 8.0, // vsync wait excluded from cpu_work_ms
+                compose_ms: f * 0.5,
+                present_ms: f * 0.05,
+                gpu_release_ms: f * 0.1,
+                dt_ms: if i > 97 { 25.0 } else { 16.0 },
+                after_idle: false,
+            };
+            // Verify cpu_work_ms excludes acquire_ms while wall_ms includes it.
+            assert!((phases.cpu_work_ms() - f).abs() < 1e-9);
+            assert!((phases.total_ms() - f).abs() < 1e-9);
+            assert!((phases.wall_ms() - (f + 8.0)).abs() < 1e-9);
+
+            metrics.record_output_frame_phases(
+                OutputId(1),
+                t0 + Duration::from_millis(i * 16),
+                phases,
+            );
+        }
+
+        assert_eq!(metrics.phase_sample_count(), 100);
+        assert_eq!(metrics.jank20_count(), 3);
+
+        let phases = metrics.phase_stats();
+        assert_eq!(phases.len(), 7);
+        let compose = phases["compose"];
+        assert!((compose.p50_ms - 25.0).abs() < 1e-9);
+        assert!((compose.p95_ms - 47.5).abs() < 1e-9);
+        assert!((compose.max_ms - 50.0).abs() < 1e-9);
+        assert!((compose.avg_ms - 25.25).abs() < 1e-9);
+
+        let acquire = phases["acquire"];
+        assert!((acquire.p50_ms - 8.0).abs() < 1e-9);
+        assert!((acquire.max_ms - 8.0).abs() < 1e-9);
+
+        let worst = metrics.worst_frame().expect("worst frame recorded");
+        assert_eq!(worst.frame_index, 100);
+        assert!((worst.cpu_work_ms - 100.0).abs() < 1e-9);
+
+        // sample_frames(reset=false, include_raw=true) returns full ring without clearing.
+        let dump = metrics.sample_frames(false, true);
+        assert_eq!(dump.sample_count, 100);
+        assert_eq!(dump.capacity, SAMPLE_CAPACITY);
+        assert_eq!(dump.jank20_count, 3);
+        assert_eq!(dump.raw.as_ref().map(Vec::len), Some(100));
+        assert!(!dump.reset);
+
+        // sample_frames(reset=true, include_raw=false) returns summary, omits raw, and clears ring.
+        let cleared = metrics.sample_frames(true, false);
+        assert_eq!(cleared.sample_count, 100);
+        assert!(cleared.reset);
+        assert!(cleared.raw.is_none());
+
+        assert_eq!(metrics.phase_sample_count(), 0);
+        assert_eq!(metrics.jank20_count(), 0);
+        assert_eq!(metrics.worst_frame(), None);
+        let after = metrics.sample_frames(false, true);
+        assert_eq!(after.sample_count, 0);
+        assert_eq!(after.raw, Some(Vec::new()));
+        assert_eq!(after.worst_frame, None);
+    }
+
+    #[test]
+    fn phase_ring_caps_at_sample_capacity_and_sanitizes_non_finite() {
+        let mut metrics = StageMetrics::new();
+        let total = SAMPLE_CAPACITY + 25;
+        for i in 0..total {
+            metrics.record_frame_phases(FramePhases {
+                tick_ms: if i == total - 3 { f64::NAN } else { 1.0 },
+                providers_ms: if i == total - 2 { -5.0 } else { 2.0 },
+                hud_build_ms: if i == total - 1 { f64::INFINITY } else { 0.5 },
+                acquire_ms: 0.25,
+                compose_ms: 3.0,
+                present_ms: 0.25,
+                gpu_release_ms: 0.1,
+                dt_ms: 16.0,
+                after_idle: false,
+            });
+        }
+        assert_eq!(metrics.phase_sample_count(), SAMPLE_CAPACITY);
+        let dump = metrics.sample_frames(false, true);
+        let raw = dump.raw.expect("raw samples");
+        assert_eq!(raw.len(), SAMPLE_CAPACITY);
+        assert_eq!(
+            raw.first().unwrap().frame_index,
+            26,
+            "ring should evict the oldest 25 samples"
+        );
+        assert_eq!(raw.last().unwrap().frame_index, total as u64);
+        for (_, stats) in metrics.phase_stats() {
+            assert!(stats.p50_ms.is_finite());
+            assert!(stats.p95_ms.is_finite());
+            assert!(stats.max_ms.is_finite());
+            assert!(stats.avg_ms.is_finite());
+        }
+    }
+
+    #[test]
+    fn idle_pause_frames_do_not_count_as_jank_or_skew_dt_stats() {
+        let mut metrics = StageMetrics::new();
+        // Fast 1 ms frame woken after a 500 ms idle pause: not jank, excluded from continuous dt.
+        metrics.record_frame_phases(FramePhases {
+            tick_ms: 0.2,
+            providers_ms: 0.2,
+            hud_build_ms: 0.1,
+            acquire_ms: 0.1,
+            compose_ms: 0.3,
+            present_ms: 0.1,
+            gpu_release_ms: 0.0,
+            dt_ms: 500.0,
+            after_idle: true,
+        });
+        assert_eq!(metrics.jank20_count(), 0);
+        // Continuous 16 ms frame contributes to dt percentiles.
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 2.0,
+            dt_ms: 16.0,
+            after_idle: false,
+            ..FramePhases::default()
+        });
+        let dump = metrics.sample_frames(false, false);
+        assert_eq!(dump.jank20_count, 0);
+        assert!((dump.dt.max_ms - 16.0).abs() < 1e-9);
+        // An isolated idle-woken frame whose actual render work exceeds 20 ms STILL counts as jank.
+        metrics.record_frame_phases(FramePhases {
+            compose_ms: 25.0,
+            dt_ms: 500.0,
+            after_idle: true,
+            ..FramePhases::default()
+        });
+        assert_eq!(metrics.jank20_count(), 1);
+    }
+
+    #[test]
+    fn wake_hz_tracks_rolling_window_and_decays_to_zero() {
+        let t0 = Instant::now();
+        let mut metrics = StageMetrics::with_start(t0);
+        assert_eq!(metrics.wake_hz_at(t0), 0.0);
+
+        for i in 0..10u64 {
+            metrics.record_wake(t0 + Duration::from_millis(i * 100));
+        }
+        assert!((metrics.wake_hz_at(t0 + Duration::from_millis(950)) - 10.0).abs() < 1e-9);
+        assert_eq!(metrics.wake_hz_at(t0 + Duration::from_millis(2000)), 0.0);
+    }
+
+    #[test]
+    fn build_perf_hud_model_and_extended_snapshot_populate_vram_and_notices() {
+        let t0 = Instant::now();
+        let mut metrics = StageMetrics::with_start(t0);
+        let mut t = t0;
+        for i in 0..10u64 {
+            metrics.record_wake(t);
+            metrics.record_output_frame_phases(
+                OutputId(1),
+                t,
+                FramePhases {
+                    tick_ms: 0.4,
+                    providers_ms: 0.8,
+                    hud_build_ms: 0.3,
+                    acquire_ms: 5.0,
+                    compose_ms: 1.5 + (i as f64) * 0.1,
+                    present_ms: 0.2,
+                    gpu_release_ms: 0.1,
+                    dt_ms: if i == 5 { 24.0 } else { 16.0 },
+                    after_idle: false,
+                },
+            );
+            t += Duration::from_millis(16);
+        }
+        let now = t - Duration::from_millis(16);
+
+        let inputs = InspectInputs {
+            window_count: 5,
+            output_count: 2,
+            workspace_count: 3,
+            gpu_textures: 9,
+            dmabuf_frames: 120,
+            shm_frames: 14,
+            ..InspectInputs::default()
+        };
+        let mut gpu_passes_ms = BTreeMap::new();
+        gpu_passes_ms.insert("world".to_owned(), 1.25);
+        gpu_passes_ms.insert("hud".to_owned(), 0.35);
+        let mut shader_errors = BTreeMap::new();
+        shader_errors.insert(
+            "shapes".to_owned(),
+            format!(
+                "┌─ stage_shapes.wgsl:42:7 expected `;` {}\nsecond line",
+                "─".repeat(80)
+            ),
+        );
+        let telemetry = InspectTelemetry {
+            compose_stats: ComposeStats {
+                draws: 18,
+                shape_instances: 64,
+                missing_textures: 2,
+                ..ComposeStats::default()
+            },
+            gpu_memory: GpuMemoryStats {
+                owned_texture_bytes: 16 * 1024 * 1024,
+                total_tracked_bytes: 24 * 1024 * 1024,
+                ..GpuMemoryStats::default()
+            },
+            device_memory: Some(DeviceMemory {
+                heap_bytes: 32 * 1024 * 1024 * 1024,
+                budget_bytes: 28 * 1024 * 1024 * 1024,
+                usage_bytes: 512 * 1024 * 1024,
+            }),
+            gpu_passes_ms,
+            config_gen: 7,
+            shader_gen: 4,
+            shader_errors,
+            config_error: Some("wm.gap must be finite and >= 0".to_owned()),
+        };
+
+        let hud = metrics.build_perf_hud_model_at(now, &inputs, &telemetry);
+        assert!(hud.fps.is_finite() && hud.fps > 50.0);
+        assert!(hud.frame_p50_ms.is_finite() && hud.frame_p50_ms > 0.0);
+        assert!(hud.frame_p95_ms >= hud.frame_p50_ms);
+        assert!(hud.frame_max_ms >= hud.frame_p95_ms);
+        assert_eq!(hud.jank20, 1);
+        assert!((hud.wake_hz - 10.0).abs() < 1e-9);
+        assert_eq!(hud.phase_ms.len(), 7);
+        assert_eq!(hud.gpu_passes_ms.len(), 2);
+        assert!(hud.rss_mib.is_finite());
+        assert!((hud.vram_used_mib.unwrap() - 512.0).abs() < 1e-6);
+        assert!((hud.vram_budget_mib.unwrap() - 28.0 * 1024.0).abs() < 1e-3);
+        assert_eq!(hud.window_count, 5);
+        assert_eq!(hud.gpu_textures, 9);
+        assert_eq!(hud.dmabuf_frames, 120);
+        assert_eq!(hud.shm_frames, 14);
+        assert_eq!(hud.config_gen, 7);
+        assert_eq!(hud.shader_gen, 4);
+        assert_eq!(hud.notices.len(), 3);
+        assert!(hud.notices[0].0.starts_with("config: "));
+        assert!(hud.notices[1].0.starts_with("shader shapes: "));
+        assert!(hud.notices[1].0.ends_with("..."));
+        assert!(hud.notices[1].0.len() <= 120);
+        assert_eq!(hud.notices[2].0, "missing textures: 2");
+
+        // Snapshot with telemetry carries VRAM, generations, errors, and compose/GPU memory stats.
+        let snap = metrics.snapshot_at_with_telemetry(now, inputs, telemetry);
+        assert_eq!(snap.vram_usage_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(snap.vram_budget_bytes, Some(28 * 1024 * 1024 * 1024));
+        assert_eq!(snap.vram_heap_bytes, Some(32 * 1024 * 1024 * 1024));
+        assert_eq!(snap.config_gen, 7);
+        assert_eq!(snap.shader_gen, 4);
+        assert_eq!(snap.compose_stats.draws, 18);
+        assert_eq!(snap.gpu_memory.total_tracked_bytes, 24 * 1024 * 1024);
+        assert_eq!(snap.shader_errors.len(), 1);
+        assert!(snap.config_error.is_some());
+        #[cfg(target_os = "linux")]
+        assert!(snap.host_mem_available_bytes.unwrap_or(0) > 0);
     }
 }

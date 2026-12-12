@@ -43,6 +43,8 @@ pub enum HostKeyCommand {
     RefreshAppCache,
     /// Terminate a tracked child process launched by this host (by exact PID).
     KillApp(u32),
+    /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
+    TogglePerfHud,
 }
 
 /// Convert `winit::keyboard::ModifiersState` into `glyph_port::Modifiers`.
@@ -135,6 +137,7 @@ pub fn match_wm_keybind(
         (KeyCode::Digit9, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(8)),
 
         (KeyCode::Digit0, false) => HostKeyCommand::ResetCamera,
+        (KeyCode::F1, false) => HostKeyCommand::TogglePerfHud,
 
         _ => return None,
     };
@@ -1231,6 +1234,7 @@ mod tests {
                 projection_label: "Ortho".to_owned(),
                 overview: false,
                 window_count: 2,
+                notice: None,
             },
             viewport.0,
             &theme,

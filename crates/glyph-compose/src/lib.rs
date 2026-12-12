@@ -105,6 +105,6 @@ pub use camera::{StageCamera, DEFAULT_Z_MAX, DEFAULT_Z_MIN};
 pub use frame::{ComposeFrame, HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw};
 #[cfg(feature = "wgpu")]
 pub use renderer::{
-    ComposeStats, StageCompositor, StageTarget, TextureEncoding, OFFSCREEN_FORMAT,
-    STAGE_DEPTH_FORMAT,
+    ComposeStats, GpuMemoryStats, SceneDrawSlot, SceneDump, ShaderReloadReport, StageCompositor,
+    StageTarget, TextureEncoding, OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT,
 };

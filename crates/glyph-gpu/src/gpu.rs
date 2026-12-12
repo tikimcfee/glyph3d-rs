@@ -397,6 +397,56 @@ pub struct GpuContext {
     pub cpu_scopes: RefCell<std::collections::BTreeMap<String, (f64, u64)>>,
 }
 
+impl GpuContext {
+    /// Lazily initialize the hardware GPU pass profiler at runtime when the device supports
+    /// `TIMESTAMP_QUERY`. Returns `true` if `self.profiler` is now active.
+    pub fn enable_profiler(&mut self) -> bool {
+        if self.profiler.is_some() {
+            return true;
+        }
+        if !self
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            return false;
+        }
+        match wgpu_profiler::GpuProfiler::new(
+            &self.device,
+            wgpu_profiler::GpuProfilerSettings {
+                enable_timer_queries: true,
+                enable_debug_groups: false,
+                max_num_pending_frames: PROFILER_PENDING_FRAMES,
+            },
+        ) {
+            Ok(p) => {
+                log::info!("glyph-gpu: per-pass GPU timestamp profiler enabled live");
+                self.profiler = Some(RefCell::new(p));
+                true
+            }
+            Err(e) => {
+                log::warn!("glyph-gpu: live profiler creation failed ({e})");
+                false
+            }
+        }
+    }
+
+    /// Tear down the hardware GPU pass profiler (releasing Vulkan/Metal counter query pools).
+    pub fn disable_profiler(&mut self) {
+        if self.profiler.is_some() {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            self.profiler = None;
+            log::info!("glyph-gpu: per-pass GPU timestamp profiler disabled");
+        }
+    }
+
+    /// Whether hardware GPU pass profiling is currently active on this context.
+    #[must_use]
+    pub fn is_profiler_enabled(&self) -> bool {
+        self.profiler.is_some()
+    }
+}
+
 /// Record one CPU scope sample (ms) — no-op semantics live at the call site
 /// (callers guard on `ctx.profiler.is_some()`).
 pub fn record_cpu_scope(ctx: &GpuContext, label: &str, ms: f64) {
@@ -721,6 +771,12 @@ pub mod test_device {
         type Target = super::GpuContext;
         fn deref(&self) -> &super::GpuContext {
             self.ctx.as_ref().expect("the context lives until drop")
+        }
+    }
+
+    impl std::ops::DerefMut for TestGpu {
+        fn deref_mut(&mut self) -> &mut super::GpuContext {
+            self.ctx.as_mut().expect("the context lives until drop")
         }
     }
 

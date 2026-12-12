@@ -5,6 +5,8 @@
 //! geometry and emits pure GPU-ready [`UiDrawList`] primitives (SDF rects, Slug text runs, and
 //! interactive [`UiHitBox`] regions).
 
+use serde::{Deserialize, Serialize};
+
 use crate::draw::{UiDrawList, UiHitBox, UiRect, UiText};
 use crate::layout::{
     clean_non_neg, find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, Walk,
@@ -12,7 +14,7 @@ use crate::layout::{
 use crate::theme::ThemeTokens;
 
 /// Data model for the top/bottom status bar layer surface.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusBarModel {
     pub output_name: String,
     pub workspaces: Vec<(u64, String, bool)>,
@@ -20,10 +22,13 @@ pub struct StatusBarModel {
     pub projection_label: String,
     pub overview: bool,
     pub window_count: usize,
+    /// Optional compact status notice pill (e.g. shader reload error): `(label, sRGB accent color)`.
+    #[serde(default)]
+    pub notice: Option<(String, [f32; 4])>,
 }
 
 /// Data model for one window's native titlebar surface.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TitleBarModel {
     pub window_id: u64,
     pub title: String,
@@ -32,11 +37,12 @@ pub struct TitleBarModel {
     pub urgent: bool,
     pub tabs: Vec<(u64, String, bool)>,
     /// Optional status pill rendered next to the close button: `(label, sRGB accent color)`.
+    #[serde(default)]
     pub status_badge: Option<(String, [f32; 4])>,
 }
 
 /// One window entry inside a minimap workspace row.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MinimapWindow {
     pub window_id: u64,
     pub rect: [f32; 4],
@@ -45,7 +51,7 @@ pub struct MinimapWindow {
 }
 
 /// One workspace row in the minimap HUD surface.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimapWorkspace {
     pub workspace_id: u64,
     pub name: String,
@@ -56,17 +62,41 @@ pub struct MinimapWorkspace {
 }
 
 /// Data model for the minimap overlay HUD surface.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimapModel {
     pub workspaces: Vec<MinimapWorkspace>,
 }
 
 /// Data model for the command palette overlay surface.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PaletteModel {
     pub query: String,
     pub items: Vec<(String, String)>,
     pub selected: usize,
+}
+
+/// Data model for the native `glyph-ui` floating performance & live-reload HUD overlay (`Mod+F1`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerfHudModel {
+    pub fps: f64,
+    pub frame_p50_ms: f64,
+    pub frame_p95_ms: f64,
+    pub frame_max_ms: f64,
+    pub jank20: u64,
+    pub wake_hz: f64,
+    pub phase_ms: Vec<(String, f64)>,
+    pub gpu_passes_ms: Vec<(String, f64)>,
+    pub rss_mib: f64,
+    pub vram_used_mib: Option<f64>,
+    pub vram_budget_mib: Option<f64>,
+    pub window_count: usize,
+    pub gpu_textures: usize,
+    pub dmabuf_frames: u64,
+    pub shm_frames: u64,
+    pub config_gen: u64,
+    pub shader_gen: u64,
+    pub notices: Vec<(String, [f32; 4])>,
 }
 
 #[inline]
@@ -233,6 +263,24 @@ pub fn build_status_bar_ext(
     let overview_w = (approx_text_width(overview_label, pill_font_px) + 16.0).max(66.0);
     let count_w = (approx_text_width(&win_count_label, pill_font_px) + 14.0).max(42.0);
 
+    // Optional notice pill (e.g. a shader reload error), first in the right cluster so the
+    // flex row keeps it clear of the mode pills; its width is capped so it never starves them.
+    let notice = model
+        .notice
+        .as_ref()
+        .filter(|(label, _)| !label.trim().is_empty());
+    let mut right_children = Vec::with_capacity(4);
+    if let Some((label, _)) = notice {
+        let notice_w = (approx_text_width(label.trim(), pill_font_px) + 16.0)
+            .max(32.0)
+            .min((w * 0.3).max(0.0));
+        right_children.push(LayoutNode::new("bar:notice").with_walk(Walk {
+            width: Size::Fixed(notice_w),
+            height: Size::Fill { weight: 1.0 },
+            ..Walk::default()
+        }));
+    }
+
     let right_node = LayoutNode::new("bar:right")
         .with_flow(Flow::Row)
         .with_align(Align::Center)
@@ -242,23 +290,26 @@ pub fn build_status_bar_ext(
             height: Size::Fill { weight: 1.0 },
             ..Walk::default()
         })
-        .with_children(vec![
-            LayoutNode::new("toggle_projection").with_walk(Walk {
-                width: Size::Fixed(proj_w),
-                height: Size::Fill { weight: 1.0 },
-                ..Walk::default()
-            }),
-            LayoutNode::new("toggle_overview").with_walk(Walk {
-                width: Size::Fixed(overview_w),
-                height: Size::Fill { weight: 1.0 },
-                ..Walk::default()
-            }),
-            LayoutNode::new("bar:win_count").with_walk(Walk {
-                width: Size::Fixed(count_w),
-                height: Size::Fill { weight: 1.0 },
-                ..Walk::default()
-            }),
-        ]);
+        .with_children({
+            right_children.extend([
+                LayoutNode::new("toggle_projection").with_walk(Walk {
+                    width: Size::Fixed(proj_w),
+                    height: Size::Fill { weight: 1.0 },
+                    ..Walk::default()
+                }),
+                LayoutNode::new("toggle_overview").with_walk(Walk {
+                    width: Size::Fixed(overview_w),
+                    height: Size::Fill { weight: 1.0 },
+                    ..Walk::default()
+                }),
+                LayoutNode::new("bar:win_count").with_walk(Walk {
+                    width: Size::Fixed(count_w),
+                    height: Size::Fill { weight: 1.0 },
+                    ..Walk::default()
+                }),
+            ]);
+            right_children
+        });
 
     let root = LayoutNode::new("bar:root")
         .with_flow(Flow::Row)
@@ -354,6 +405,42 @@ pub fn build_status_bar_ext(
                     color: theme.text_primary.0,
                     font_px,
                     max_width: Some(rect[2]),
+                    z: 0.2,
+                });
+            }
+        }
+    }
+
+    // Notice pill.
+    if let Some((label, color)) = notice {
+        if let Some(rect) = find_rect(&solved, "bar:notice").and_then(|r| clip_to_bounds(r, (w, h)))
+        {
+            let c = color.map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            });
+            dl.rects.push(UiRect {
+                rect,
+                fill: [c[0], c[1], c[2], 0.28],
+                border: [c[0], c[1], c[2], 1.0],
+                border_width: safe_border(1.5, rect),
+                radius: safe_radius(theme.radius_sm, rect),
+                corners: 0,
+                z: 0.1,
+            });
+            if rect[2] > 6.0 {
+                dl.texts.push(UiText {
+                    pos: [
+                        rect[0] + 8.0_f32.min(rect[2] * 0.25),
+                        text_y_centered(rect, pill_font_px),
+                    ],
+                    text: label.trim().to_owned(),
+                    color: theme.text_primary.0,
+                    font_px: pill_font_px,
+                    max_width: Some((rect[2] - 10.0).max(0.0)),
                     z: 0.2,
                 });
             }
@@ -468,6 +555,366 @@ pub fn build_status_bar_ext(
         }
     }
 
+    dl
+}
+
+/// Width of the floating [`build_perf_hud`] card before clamping to the surface.
+pub const PERF_HUD_WIDTH: f32 = 320.0;
+
+/// A finite, non-negative `f64` (anything else reads as `0`).
+#[inline]
+fn finite_non_neg(v: f64) -> f64 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// One row of the perf card: what [`build_perf_hud`] lays out and draws.
+enum PerfRow {
+    /// Plain text line.
+    Line { text: String, muted: bool },
+    /// Section caption.
+    Caption(String),
+    /// `label  [bar]  value` with the bar filled to `fraction`.
+    Bar {
+        label: String,
+        value: String,
+        fraction: f32,
+        gpu: bool,
+    },
+    /// Highlighted notice pill.
+    Notice { text: String, color: [f32; 4] },
+}
+
+/// Build the native `glyph-ui` floating performance & telemetry HUD card (`LayerZ::Overlay`).
+///
+/// `bounds` is the whole HUD surface (the output, in logical px); the card floats in its
+/// top-right corner, below the status bar (`theme.bar_height`) with a 12 px margin, about
+/// [`PERF_HUD_WIDTH`] wide and as tall as its rows (rows that do not fit are dropped). Rows:
+/// header (`STAGE PERF` and the `close_perf_hud` `[x]` button), FPS/jank/wake summary, frame
+/// time percentiles, one proportional bar per `phase_ms` entry, one per `gpu_passes_ms` entry
+/// when there are any, RSS/VRAM, resource counts, live-reload generations, then every notice
+/// as a highlighted pill. Every rect is finite, non-negative and inside `bounds`.
+#[must_use]
+pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
+    let bw = clean_non_neg(bounds.0);
+    let bh = clean_non_neg(bounds.1);
+    let mut dl = UiDrawList::new(bw, bh);
+    let margin = 12.0_f32;
+    let top = clean_non_neg(theme.bar_height) + margin;
+    let card_w = PERF_HUD_WIDTH.min(bw - 2.0 * margin);
+    let avail_h = bh - top - margin;
+    if card_w < 48.0 || avail_h < 24.0 {
+        return dl;
+    }
+
+    let font_px = (clean_non_neg(theme.font_px).max(8.0) - 1.0).max(8.0);
+    let small_px = (font_px - 1.5).max(8.0);
+    let pad = clean_non_neg(theme.spacing).clamp(4.0, 12.0);
+    let row_h = font_px + 6.0;
+    let row_gap = 2.0_f32;
+
+    let mut rows: Vec<PerfRow> = vec![
+        PerfRow::Line {
+            text: format!(
+                "FPS {:.1}  jank20: {}  wake: {:.0}/s",
+                finite_non_neg(model.fps),
+                model.jank20,
+                finite_non_neg(model.wake_hz)
+            ),
+            muted: false,
+        },
+        PerfRow::Line {
+            text: format!(
+                "p50 {:.2}  p95 {:.2}  max {:.2} ms",
+                finite_non_neg(model.frame_p50_ms),
+                finite_non_neg(model.frame_p95_ms),
+                finite_non_neg(model.frame_max_ms)
+            ),
+            muted: false,
+        },
+    ];
+    let bar_rows = |rows: &mut Vec<PerfRow>, entries: &[(String, f64)], gpu: bool| {
+        let total: f64 = entries.iter().map(|(_, v)| finite_non_neg(*v)).sum();
+        for (label, v) in entries {
+            let v = finite_non_neg(*v);
+            let fraction = if total > 0.0 {
+                (v / total).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            rows.push(PerfRow::Bar {
+                label: label.clone(),
+                value: format!("{v:.2}"),
+                fraction,
+                gpu,
+            });
+        }
+    };
+    if !model.phase_ms.is_empty() {
+        rows.push(PerfRow::Caption("CPU phases (ms)".to_owned()));
+        bar_rows(&mut rows, &model.phase_ms, false);
+    }
+    if !model.gpu_passes_ms.is_empty() {
+        rows.push(PerfRow::Caption("GPU passes (ms)".to_owned()));
+        bar_rows(&mut rows, &model.gpu_passes_ms, true);
+    }
+    let mut mem = format!("RSS {:.0} MiB", finite_non_neg(model.rss_mib));
+    if let Some(used) = model.vram_used_mib {
+        match model.vram_budget_mib {
+            Some(budget) => mem.push_str(&format!(
+                "  VRAM {:.0}/{:.0} MiB",
+                finite_non_neg(used),
+                finite_non_neg(budget)
+            )),
+            None => mem.push_str(&format!("  VRAM {:.0} MiB", finite_non_neg(used))),
+        }
+    }
+    rows.push(PerfRow::Line {
+        text: mem,
+        muted: true,
+    });
+    rows.push(PerfRow::Line {
+        text: format!(
+            "win: {}  tex: {}  dma: {}  shm: {}",
+            model.window_count, model.gpu_textures, model.dmabuf_frames, model.shm_frames
+        ),
+        muted: true,
+    });
+    rows.push(PerfRow::Line {
+        text: format!("cfg#{}  shd#{}", model.config_gen, model.shader_gen),
+        muted: true,
+    });
+    for (text, color) in &model.notices {
+        rows.push(PerfRow::Notice {
+            text: text.clone(),
+            color: *color,
+        });
+    }
+
+    // Keep the rows that fit under the header.
+    let header_h = font_px + 10.0;
+    let fixed_h = pad * 2.0 + header_h + row_gap;
+    let fit = if avail_h > fixed_h {
+        (((avail_h - fixed_h) + row_gap) / (row_h + row_gap)).floor() as usize
+    } else {
+        0
+    };
+    rows.truncate(fit);
+    let card_h = (fixed_h + rows.len() as f32 * (row_h + row_gap)).min(avail_h);
+    let origin = (bw - margin - card_w, top);
+
+    let label_w = (card_w * 0.38).max(0.0);
+    let value_w = approx_text_width("000.00", small_px) + 4.0;
+    let close_w = (approx_text_width("[x]", font_px) + 10.0).min(card_w * 0.25);
+    let mut children = vec![LayoutNode::new("perf:header")
+        .with_flow(Flow::Row)
+        .with_align(Align::Center)
+        .with_gap(6.0)
+        .with_walk(Walk {
+            width: Size::Fill { weight: 1.0 },
+            height: Size::Fixed(header_h),
+            ..Walk::default()
+        })
+        .with_children(vec![
+            LayoutNode::new("perf:title").with_walk(Walk::fill()),
+            LayoutNode::new("close_perf_hud").with_walk(Walk {
+                width: Size::Fixed(close_w),
+                height: Size::Fill { weight: 1.0 },
+                ..Walk::default()
+            }),
+        ])];
+    for (i, row) in rows.iter().enumerate() {
+        let node = LayoutNode::new(format!("perf:row:{i}")).with_walk(Walk {
+            width: Size::Fill { weight: 1.0 },
+            height: Size::Fixed(row_h),
+            ..Walk::default()
+        });
+        let node = if let PerfRow::Bar { .. } = row {
+            node.with_flow(Flow::Row)
+                .with_align(Align::Center)
+                .with_gap(6.0)
+                .with_children(vec![
+                    LayoutNode::new(format!("perf:row:{i}:label")).with_walk(Walk {
+                        width: Size::Fixed(label_w),
+                        height: Size::Fill { weight: 1.0 },
+                        ..Walk::default()
+                    }),
+                    LayoutNode::new(format!("perf:row:{i}:bar")).with_walk(Walk {
+                        width: Size::Fill { weight: 1.0 },
+                        height: Size::Fixed((row_h * 0.45).max(2.0)),
+                        ..Walk::default()
+                    }),
+                    LayoutNode::new(format!("perf:row:{i}:value")).with_walk(Walk {
+                        width: Size::Fixed(value_w),
+                        height: Size::Fill { weight: 1.0 },
+                        ..Walk::default()
+                    }),
+                ])
+        } else {
+            node
+        };
+        children.push(node);
+    }
+    let root = LayoutNode::new("perf:card")
+        .with_flow(Flow::Column)
+        .with_align(Align::Stretch)
+        .with_padding(Edges::all(pad))
+        .with_gap(row_gap)
+        .with_walk(Walk::fixed(card_w, card_h))
+        .with_children(children);
+    let solved = solve_layout(&root, (card_w, card_h));
+    // Solved rects are card-local: move them to the card's place, then clip to the card.
+    let Some(card) = clip_to_bounds([origin.0, origin.1, card_w, card_h], (bw, bh)) else {
+        return dl;
+    };
+    let place = |id: &str| {
+        find_rect(&solved, id)
+            .map(|r| [r[0] + origin.0, r[1] + origin.1, r[2], r[3]])
+            .and_then(|r| clip_to_rect(r, card))
+    };
+
+    dl.rects.push(UiRect {
+        rect: card,
+        fill: theme.bg_panel.with_alpha(0.92).0,
+        border: theme.border_subtle.0,
+        border_width: safe_border(1.0, card),
+        radius: safe_radius(theme.radius_md, card),
+        corners: 0,
+        z: 0.0,
+    });
+    let text = |dl: &mut UiDrawList, rect: [f32; 4], s: String, color, px: f32, z: f32| {
+        if rect[2] > 4.0 {
+            dl.texts.push(UiText {
+                pos: [rect[0] + 2.0, text_y_centered(rect, px)],
+                text: s,
+                color,
+                font_px: px,
+                max_width: Some((rect[2] - 4.0).max(0.0)),
+                z,
+            });
+        }
+    };
+    if let Some(r) = place("perf:title") {
+        text(
+            &mut dl,
+            r,
+            "STAGE PERF".to_owned(),
+            theme.accent.0,
+            font_px,
+            0.2,
+        );
+    }
+    if let Some(r) = place("close_perf_hud") {
+        dl.rects.push(UiRect {
+            rect: r,
+            fill: theme.bg_raised.0,
+            border: theme.border_subtle.0,
+            border_width: safe_border(1.0, r),
+            radius: safe_radius(theme.radius_sm, r),
+            corners: 0,
+            z: 0.1,
+        });
+        text(
+            &mut dl,
+            r,
+            "[x]".to_owned(),
+            theme.text_muted.0,
+            font_px,
+            0.2,
+        );
+        dl.hit_boxes.push(UiHitBox {
+            id: "close_perf_hud".to_owned(),
+            rect: r,
+        });
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        let id = format!("perf:row:{i}");
+        match row {
+            PerfRow::Line { text: s, muted } => {
+                if let Some(r) = place(&id) {
+                    let c = if muted {
+                        theme.text_muted.0
+                    } else {
+                        theme.text_primary.0
+                    };
+                    text(&mut dl, r, s, c, font_px, 0.2);
+                }
+            }
+            PerfRow::Caption(s) => {
+                if let Some(r) = place(&id) {
+                    text(&mut dl, r, s, theme.text_muted.0, small_px, 0.2);
+                }
+            }
+            PerfRow::Bar {
+                label,
+                value,
+                fraction,
+                gpu,
+            } => {
+                if let Some(r) = place(&format!("{id}:label")) {
+                    text(&mut dl, r, label, theme.text_primary.0, small_px, 0.2);
+                }
+                if let Some(track) = place(&format!("{id}:bar")) {
+                    dl.rects.push(UiRect {
+                        rect: track,
+                        fill: theme.bg_raised.0,
+                        border: [0.0; 4],
+                        border_width: 0.0,
+                        radius: safe_radius(2.0, track),
+                        corners: 0,
+                        z: 0.1,
+                    });
+                    let fill_w = track[2] * fraction.clamp(0.0, 1.0);
+                    if fill_w > 0.5 {
+                        let r = [track[0], track[1], fill_w, track[3]];
+                        let c = if gpu {
+                            theme.border_focused.0
+                        } else {
+                            theme.accent.0
+                        };
+                        dl.rects.push(UiRect {
+                            rect: r,
+                            fill: c,
+                            border: [0.0; 4],
+                            border_width: 0.0,
+                            radius: safe_radius(2.0, r),
+                            corners: 0,
+                            z: 0.15,
+                        });
+                    }
+                }
+                if let Some(r) = place(&format!("{id}:value")) {
+                    text(&mut dl, r, value, theme.text_muted.0, small_px, 0.2);
+                }
+            }
+            PerfRow::Notice { text: s, color } => {
+                if let Some(row) = place(&id) {
+                    let pill_w = (approx_text_width(&s, small_px) + 12.0).min(row[2]);
+                    let r = [row[0], row[1], pill_w, row[3]];
+                    let color = color.map(|c| {
+                        if c.is_finite() {
+                            c.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    });
+                    dl.rects.push(UiRect {
+                        rect: r,
+                        fill: [color[0], color[1], color[2], 0.28],
+                        border: [color[0], color[1], color[2], 1.0],
+                        border_width: safe_border(1.0, r),
+                        radius: safe_radius(theme.radius_sm, r),
+                        corners: 0,
+                        z: 0.1,
+                    });
+                    text(&mut dl, r, s, theme.text_primary.0, small_px, 0.2);
+                }
+            }
+        }
+    }
     dl
 }
 
@@ -1469,6 +1916,7 @@ mod tests {
             projection_label: "3D".into(),
             overview: true,
             window_count: 5,
+            notice: None,
         };
 
         let dl = build_status_bar_ext(&model, &[3], 1280.0, &theme);
@@ -1918,6 +2366,7 @@ mod tests {
             projection_label: "ORTHO".into(),
             overview: false,
             window_count: 2,
+            notice: None,
         };
         let title = TitleBarModel {
             window_id: 1,
@@ -1963,5 +2412,277 @@ mod tests {
             assert_valid_draw_list(&build_palette(&palette, (w, h), &theme));
             assert_valid_draw_list(&build_window_frame(w, h, true, true, &theme));
         }
+    }
+
+    fn perf_model() -> PerfHudModel {
+        PerfHudModel {
+            fps: 59.94,
+            frame_p50_ms: 4.2,
+            frame_p95_ms: 9.81,
+            frame_max_ms: 21.5,
+            jank20: 2,
+            wake_hz: 61.0,
+            phase_ms: vec![
+                ("input".into(), 0.2),
+                ("wm".into(), 0.4),
+                ("wayland".into(), 1.1),
+                ("upload".into(), 0.8),
+                ("plan".into(), 0.6),
+                ("encode".into(), 0.3),
+                ("present".into(), 2.0),
+            ],
+            gpu_passes_ms: vec![("stage_world".into(), 1.25), ("stage_hud".into(), 0.12)],
+            rss_mib: 412.0,
+            vram_used_mib: Some(900.0),
+            vram_budget_mib: Some(32_000.0),
+            window_count: 4,
+            gpu_textures: 6,
+            dmabuf_frames: 120,
+            shm_frames: 30,
+            config_gen: 3,
+            shader_gen: 7,
+            notices: vec![("stage_quad.wgsl: parse error".into(), [1.0, 0.3, 0.2, 1.0])],
+        }
+    }
+
+    #[test]
+    fn perf_hud_floats_top_right_with_every_section_and_a_close_button() {
+        let theme = ThemeTokens::dark();
+        let bounds = (1920.0, 1080.0);
+        let dl = build_perf_hud(&perf_model(), bounds, &theme);
+        assert_valid_draw_list(&dl);
+        assert_eq!(dl.size, bounds);
+
+        let card = dl.rects[0].rect;
+        assert!(
+            (card[0] + card[2] - (bounds.0 - 12.0)).abs() < 1e-3,
+            "{card:?}"
+        );
+        assert!(
+            (card[1] - (theme.bar_height + 12.0)).abs() < 1e-3,
+            "{card:?}"
+        );
+        assert!((card[2] - PERF_HUD_WIDTH).abs() < 1e-3, "{card:?}");
+        for r in &dl.rects {
+            let inside = r.rect[0] >= card[0] - 1e-3
+                && r.rect[1] >= card[1] - 1e-3
+                && r.rect[0] + r.rect[2] <= card[0] + card[2] + 1e-3
+                && r.rect[1] + r.rect[3] <= card[1] + card[3] + 1e-3;
+            assert!(inside, "{:?} escapes the card {card:?}", r.rect);
+        }
+
+        let texts: Vec<&str> = dl.texts.iter().map(|t| t.text.as_str()).collect();
+        for want in [
+            "STAGE PERF",
+            "FPS 59.9  jank20: 2  wake: 61/s",
+            "p50 4.20  p95 9.81  max 21.50 ms",
+            "present",
+            "stage_world",
+            "RSS 412 MiB  VRAM 900/32000 MiB",
+            "win: 4  tex: 6  dma: 120  shm: 30",
+            "cfg#3  shd#7",
+            "stage_quad.wgsl: parse error",
+        ] {
+            assert!(texts.contains(&want), "missing {want:?} in {texts:?}");
+        }
+        assert_eq!(dl.hit_test_close(), Some("close_perf_hud"));
+    }
+
+    impl UiDrawList {
+        /// Hit-test the centre of the `close_perf_hud` box (test helper).
+        fn hit_test_close(&self) -> Option<&str> {
+            let hb = self.hit_boxes.iter().find(|h| h.id == "close_perf_hud")?;
+            let (x, y) = center_of(hb.rect);
+            self.hit_test(x, y)
+        }
+    }
+
+    #[test]
+    fn perf_hud_bars_are_proportional_and_survive_hostile_numbers() {
+        let theme = ThemeTokens::dark();
+        let mut model = perf_model();
+        model.phase_ms = vec![("a".into(), 1.0), ("b".into(), 3.0)];
+        model.gpu_passes_ms.clear();
+        model.notices.clear();
+        let dl = build_perf_hud(&model, (1280.0, 720.0), &theme);
+        assert_valid_draw_list(&dl);
+        // Bars: (track, fill) pairs at z 0.1 / 0.15; fills are 1/4 and 3/4 of their tracks.
+        let tracks: Vec<[f32; 4]> = dl
+            .rects
+            .iter()
+            .filter(|r| (r.z - 0.1).abs() < 1e-6 && r.border_width == 0.0)
+            .map(|r| r.rect)
+            .collect();
+        let fills: Vec<[f32; 4]> = dl
+            .rects
+            .iter()
+            .filter(|r| (r.z - 0.15).abs() < 1e-6)
+            .map(|r| r.rect)
+            .collect();
+        assert_eq!((tracks.len(), fills.len()), (2, 2), "{:?}", dl.rects);
+        assert!((fills[0][2] / tracks[0][2] - 0.25).abs() < 1e-3);
+        assert!((fills[1][2] / tracks[1][2] - 0.75).abs() < 1e-3);
+        assert!(!dl.texts.iter().any(|t| t.text.contains("GPU passes")));
+
+        model.fps = f64::NAN;
+        model.frame_max_ms = f64::INFINITY;
+        model.rss_mib = -5.0;
+        model.phase_ms = vec![("nan".into(), f64::NAN), ("neg".into(), -1.0)];
+        model.notices = vec![("bad colour".into(), [f32::NAN, 2.0, -1.0, 1.0])];
+        let dl = build_perf_hud(&model, (1280.0, 720.0), &theme);
+        assert_valid_draw_list(&dl);
+        for r in &dl.rects {
+            assert!(
+                r.fill.iter().chain(&r.border).all(|c| c.is_finite()),
+                "{r:?}"
+            );
+        }
+        assert!(dl.texts.iter().any(|t| t.text.starts_with("FPS 0.0")));
+    }
+
+    #[test]
+    fn perf_hud_degenerate_and_tiny_bounds_stay_inside_or_empty() {
+        let theme = ThemeTokens::dark();
+        let model = perf_model();
+        for bounds in [
+            (0.0, 0.0),
+            (-10.0, 500.0),
+            (f32::NAN, f32::INFINITY),
+            (40.0, 40.0),
+            (60.0, 50.0),
+        ] {
+            let dl = build_perf_hud(&model, bounds, &theme);
+            assert_valid_draw_list(&dl);
+            assert!(dl.rects.is_empty(), "{bounds:?}: {:?}", dl.rects);
+        }
+        // Small but usable: the card shrinks to fit and drops rows that do not fit.
+        for bounds in [(120.0, 120.0), (200.0, 90.0), (340.0, 200.0)] {
+            let dl = build_perf_hud(&model, bounds, &theme);
+            assert_valid_draw_list(&dl);
+            assert!(!dl.rects.is_empty(), "{bounds:?}");
+            assert!(dl.texts.len() < 20, "{bounds:?}: rows must be dropped");
+            let card = dl.rects[0].rect;
+            assert!(card[2] <= bounds.0 - 24.0 + 1e-3, "{bounds:?}: {card:?}");
+        }
+    }
+
+    #[test]
+    fn status_bar_notice_pill_sits_left_of_the_mode_pills_without_overlap() {
+        let theme = ThemeTokens::dark();
+        let mut model = StatusBarModel {
+            output_name: "DP-1".into(),
+            workspaces: vec![(1, "code".into(), true), (2, "term".into(), false)],
+            focused_title: "a long focused window title for the centre".into(),
+            projection_label: "3D".into(),
+            overview: false,
+            window_count: 3,
+            notice: Some(("shader error: stage_quad.wgsl".into(), [1.0, 0.3, 0.2, 1.0])),
+        };
+        for width in [1920.0, 1280.0, 900.0, 640.0, 420.0] {
+            let dl = build_status_bar_ext(&model, &[], width, &theme);
+            assert_valid_draw_list(&dl);
+            let notice = dl
+                .texts
+                .iter()
+                .find(|t| t.text == "shader error: stage_quad.wgsl")
+                .unwrap_or_else(|| panic!("{width}: notice text missing"));
+            let pill = dl
+                .rects
+                .iter()
+                .find(|r| r.border == [1.0, 0.3, 0.2, 1.0])
+                .unwrap_or_else(|| panic!("{width}: notice pill missing"))
+                .rect;
+            assert!(notice.pos[0] >= pill[0] && notice.pos[0] < pill[0] + pill[2]);
+            let proj = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == "toggle_projection")
+                .expect("projection pill")
+                .rect;
+            assert!(
+                pill[0] + pill[2] <= proj[0] + 1e-3,
+                "{width}: {pill:?} vs {proj:?}"
+            );
+            for hb in &dl.hit_boxes {
+                assert!(
+                    !rects_overlap(pill, hb.rect),
+                    "{width}: {pill:?} overlaps {hb:?}"
+                );
+            }
+            for r in &dl.rects {
+                if r.rect != pill && r.rect != dl.rects[0].rect {
+                    assert!(
+                        !rects_overlap(pill, r.rect),
+                        "{width}: {pill:?} overlaps {r:?}"
+                    );
+                }
+            }
+        }
+        // Blank notices draw nothing.
+        model.notice = Some(("   ".into(), [1.0, 0.0, 0.0, 1.0]));
+        let blank = build_status_bar_ext(&model, &[], 1280.0, &theme);
+        model.notice = None;
+        assert_eq!(blank, build_status_bar_ext(&model, &[], 1280.0, &theme));
+    }
+
+    #[test]
+    fn chrome_models_and_layout_types_round_trip_through_json() {
+        fn round_trip<T>(v: &T)
+        where
+            T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+        {
+            let json = serde_json::to_string(v).expect("serialize");
+            let back: T = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(&back, v, "{json}");
+        }
+        round_trip(&StatusBarModel {
+            output_name: "DP-1".into(),
+            workspaces: vec![(1, "a".into(), true)],
+            focused_title: "t".into(),
+            projection_label: "3D".into(),
+            overview: true,
+            window_count: 2,
+            notice: Some(("n".into(), [0.5, 0.25, 1.0, 1.0])),
+        });
+        round_trip(&TitleBarModel {
+            window_id: 9,
+            title: "shell".into(),
+            tabs: vec![(1, "x".into(), false)],
+            status_badge: Some(("b".into(), [1.0; 4])),
+            ..TitleBarModel::default()
+        });
+        round_trip(&MinimapModel {
+            workspaces: vec![MinimapWorkspace {
+                workspace_id: 1,
+                name: "w".into(),
+                ..MinimapWorkspace::default()
+            }],
+        });
+        round_trip(&PaletteModel {
+            query: "q".into(),
+            items: vec![("a".into(), "b".into())],
+            selected: 0,
+        });
+        round_trip(&perf_model());
+        round_trip(&build_perf_hud(
+            &perf_model(),
+            (1280.0, 720.0),
+            &ThemeTokens::dark(),
+        ));
+        let node = LayoutNode::new("root")
+            .with_flow(Flow::Row)
+            .with_padding(Edges::all(2.0))
+            .with_children(vec![LayoutNode::new("child").with_walk(Walk::fill())]);
+        round_trip(&node);
+        round_trip(&solve_layout(&node, (100.0, 20.0)));
+        // A model missing newer fields still parses (all `#[serde(default)]`).
+        let old: PerfHudModel = serde_json::from_str(r#"{"fps": 30.0}"#).expect("partial");
+        assert_eq!(old.fps, 30.0);
+        let bar: StatusBarModel = serde_json::from_str(
+            r#"{"output_name":"o","workspaces":[],"focused_title":"","projection_label":"",
+                "overview":false,"window_count":0}"#,
+        )
+        .expect("no notice field");
+        assert_eq!(bar.notice, None);
     }
 }

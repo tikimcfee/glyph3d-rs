@@ -173,6 +173,8 @@ fn main() {
             launch_apps,
             wm_mod,
             state_path,
+            shader_dir,
+            config_path,
             initial_perspective,
         } => {
             let wm_mod = glyph_host::StageModKey::parse(&wm_mod).unwrap_or_else(|e| {
@@ -188,6 +190,8 @@ fn main() {
                 launch_apps,
                 wm_mod,
                 state_path,
+                shader_dir,
+                config_path,
                 initial_perspective,
                 ..Default::default()
             };

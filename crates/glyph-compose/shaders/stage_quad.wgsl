@@ -28,6 +28,11 @@ const FLAG_PREMULTIPLIED: u32 = 8u;
 const FLAG_FORCE_OPAQUE: u32 = 16u;
 // `aux` is a texel source crop stretched across the rect.
 const FLAG_SRC_RECT: u32 = 32u;
+// Debug overdraw (`FLAG_DEBUG_OVERDRAW`): every fragment that would be written returns a constant
+// heat increment instead, drawn by the compositor's additive (One/One, no depth) debug pipelines
+// so overlapping draws accumulate toward warm orange/white.
+const FLAG_DEBUG_OVERDRAW: u32 = 64u;
+const OVERDRAW_HEAT: vec4<f32> = vec4<f32>(0.10, 0.035, 0.012, 0.10);
 
 struct Draw {
     view_proj: mat4x4<f32>,
@@ -151,6 +156,9 @@ fn fs_quad(in: VsOut) -> @location(0) vec4<f32> {
     let a = alpha * opacity;
     if a <= 1.0 / 1024.0 {
         discard;
+    }
+    if (flags & FLAG_DEBUG_OVERDRAW) != 0u {
+        return OVERDRAW_HEAT;
     }
     if (flags & FLAG_TARGET_SRGB) == 0u {
         let straight = select(lin, clamp(lin / max(alpha, 1.0 / 1024.0), vec3<f32>(0.0), vec3<f32>(1.0)), is_premul);

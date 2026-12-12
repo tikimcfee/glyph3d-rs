@@ -35,6 +35,8 @@ pub enum CliCommand {
         launch_apps: Vec<String>,
         wm_mod: String,
         state_path: Option<PathBuf>,
+        shader_dir: Option<PathBuf>,
+        config_path: Option<PathBuf>,
         initial_perspective: bool,
     },
     /// Open the wall's window. `pattern`: show the fixed test screen
@@ -211,6 +213,8 @@ impl Cli {
             || !self.stage_app.is_empty()
             || self.stage_mod.is_some()
             || self.stage_state.is_some()
+            || self.stage_shader_dir.is_some()
+            || self.stage_config.is_some()
             || self.stage_perspective
         {
             return CliCommand::Stage {
@@ -222,6 +226,16 @@ impl Cli {
                 launch_apps: self.stage_app.clone(),
                 wm_mod: self.stage_mod.clone().unwrap_or_else(|| "super".to_owned()),
                 state_path: self.stage_state.clone(),
+                shader_dir: self.stage_shader_dir.clone().or_else(|| {
+                    std::env::var_os("GLYPH_STAGE_SHADER_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                }),
+                config_path: self.stage_config.clone().or_else(|| {
+                    std::env::var_os("GLYPH_STAGE_CONFIG")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                }),
                 initial_perspective: self.stage_perspective,
             };
         }

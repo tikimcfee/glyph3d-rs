@@ -1845,6 +1845,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal 0.3.2",
  "pollster",
+ "serde",
  "term-cells",
  "wgpu",
 ]
@@ -1940,6 +1941,7 @@ dependencies = [
 name = "glyph-host"
 version = "0.1.0"
 dependencies = [
+ "agent-wire",
  "arboard",
  "glam",
  "glyph-compose",
@@ -1953,6 +1955,7 @@ dependencies = [
  "glyph-ui",
  "glyph-wayland",
  "glyph-wm",
+ "image",
  "libc",
  "log",
  "pollster",

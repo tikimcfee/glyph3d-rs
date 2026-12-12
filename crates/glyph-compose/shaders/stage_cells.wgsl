@@ -21,6 +21,11 @@ const TEX_W: u32 = 1024u;
 const MAX_CURVES: u32 = 512u;
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
+// Debug overdraw (`FLAG_DEBUG_OVERDRAW`): every fragment that would be written returns a constant
+// heat increment instead, drawn by the compositor's additive (One/One, no depth) debug pipelines
+// so overlapping draws accumulate toward warm orange/white.
+const FLAG_DEBUG_OVERDRAW: u32 = 64u;
+const OVERDRAW_HEAT: vec4<f32> = vec4<f32>(0.10, 0.035, 0.012, 0.10);
 
 const KIND_FILL: u32 = 0u;
 const KIND_GLYPH: u32 = 1u;
@@ -249,6 +254,9 @@ fn fs_cell(in: VsOut) -> @location(0) vec4<f32> {
     let a = in.color.a * cov * clamp(draw.params.x, 0.0, 1.0);
     if a <= 1.0 / 1024.0 {
         discard;
+    }
+    if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+        return OVERDRAW_HEAT;
     }
     return vec4<f32>(srgb_to_output(in.color.rgb) * a, a);
 }

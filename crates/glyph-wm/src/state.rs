@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::actions::{CameraProjection, WmAction, WmEffect};
 use crate::geom::{Bounds3D, ClipBox, Ray3D, Rect2D, Transform3D};
@@ -49,6 +50,133 @@ pub const FLOAT_MIN_VISIBLE_PX: f32 = 64.0;
 /// A floating window's default size, as a share of the working area at most.
 const FLOAT_MAX_SHARE: f32 = 0.8;
 
+/// Live-patchable layout & motion configuration for [`WmState`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WmConfig {
+    pub gap: f32,
+    pub pad: f32,
+    pub centering: Centering,
+    pub workspace_z_spacing: f32,
+    pub workspace_y_spacing: f32,
+    pub fullscreen_z_lift: f32,
+    pub floating_z_lift: f32,
+    pub floating_z_step: f32,
+    pub view_ease_rate: f32,
+    pub view_snap: f32,
+}
+
+impl Default for WmConfig {
+    fn default() -> Self {
+        Self {
+            gap: 8.0,
+            pad: 8.0,
+            centering: Centering::OnOverflow,
+            workspace_z_spacing: 0.0,
+            workspace_y_spacing: 120.0,
+            fullscreen_z_lift: FULLSCREEN_Z_LIFT,
+            floating_z_lift: FLOATING_Z_LIFT,
+            floating_z_step: FLOATING_Z_STEP,
+            view_ease_rate: VIEW_EASE_RATE,
+            view_snap: VIEW_SNAP,
+        }
+    }
+}
+
+/// Upper bound for spacing and Z-lift knobs to prevent float overflow into `inf`/`NaN`.
+const MAX_WM_SPACING: f32 = 1e5;
+/// Upper bound for view easing rate and snap distance.
+const MAX_WM_RATE: f32 = 1e4;
+
+impl WmConfig {
+    /// Reject non-finite values, negative spacing, non-positive easing rates/snap thresholds,
+    /// and extreme magnitudes that would overflow layout coordinates into `inf`/`NaN`.
+    pub fn validate(&self) -> Result<(), String> {
+        let non_neg = [
+            ("gap", self.gap),
+            ("pad", self.pad),
+            ("workspace_z_spacing", self.workspace_z_spacing),
+            ("workspace_y_spacing", self.workspace_y_spacing),
+            ("fullscreen_z_lift", self.fullscreen_z_lift),
+            ("floating_z_lift", self.floating_z_lift),
+            ("floating_z_step", self.floating_z_step),
+        ];
+        for (name, v) in non_neg {
+            if !v.is_finite() || v < 0.0 || v > MAX_WM_SPACING {
+                return Err(format!(
+                    "wm.{name} must be finite and in [0, {MAX_WM_SPACING}] (got {v})"
+                ));
+            }
+        }
+        for (name, v) in [
+            ("view_ease_rate", self.view_ease_rate),
+            ("view_snap", self.view_snap),
+        ] {
+            if !v.is_finite() || v <= 0.0 || v > MAX_WM_RATE {
+                return Err(format!(
+                    "wm.{name} must be finite and in (0, {MAX_WM_RATE}] (got {v})"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Partial JSON patch for [`WmConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WmConfigPatch {
+    pub gap: Option<f32>,
+    pub pad: Option<f32>,
+    pub centering: Option<Centering>,
+    pub workspace_z_spacing: Option<f32>,
+    pub workspace_y_spacing: Option<f32>,
+    pub fullscreen_z_lift: Option<f32>,
+    pub floating_z_lift: Option<f32>,
+    pub floating_z_step: Option<f32>,
+    pub view_ease_rate: Option<f32>,
+    pub view_snap: Option<f32>,
+}
+
+impl WmConfigPatch {
+    /// Produce a validated [`WmConfig`] by merging present fields onto `base`.
+    pub fn apply_to(&self, base: &WmConfig) -> Result<WmConfig, String> {
+        let mut next = base.clone();
+        if let Some(v) = self.gap {
+            next.gap = v;
+        }
+        if let Some(v) = self.pad {
+            next.pad = v;
+        }
+        if let Some(v) = self.centering {
+            next.centering = v;
+        }
+        if let Some(v) = self.workspace_z_spacing {
+            next.workspace_z_spacing = v;
+        }
+        if let Some(v) = self.workspace_y_spacing {
+            next.workspace_y_spacing = v;
+        }
+        if let Some(v) = self.fullscreen_z_lift {
+            next.fullscreen_z_lift = v;
+        }
+        if let Some(v) = self.floating_z_lift {
+            next.floating_z_lift = v;
+        }
+        if let Some(v) = self.floating_z_step {
+            next.floating_z_step = v;
+        }
+        if let Some(v) = self.view_ease_rate {
+            next.view_ease_rate = v;
+        }
+        if let Some(v) = self.view_snap {
+            next.view_snap = v;
+        }
+        next.validate()?;
+        Ok(next)
+    }
+}
+
 /// Specification for opening a new managed window in [`WmState::open_window`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowSpec {
@@ -86,6 +214,11 @@ pub struct WmState {
     pub centering: Centering,
     pub workspace_z_spacing: f32,
     pub workspace_y_spacing: f32,
+    pub fullscreen_z_lift: f32,
+    pub floating_z_lift: f32,
+    pub floating_z_step: f32,
+    pub view_ease_rate: f32,
+    pub view_snap: f32,
     pub outputs: BTreeMap<OutputId, Output>,
     pub workspaces: BTreeMap<WorkspaceId, Workspace>,
     pub windows: BTreeMap<WindowId, Window>,
@@ -116,15 +249,21 @@ enum HitTier {
 impl WmState {
     #[must_use]
     pub fn new() -> Self {
+        let cfg = WmConfig::default();
         Self {
             next_id: 1,
             next_serial: ConfigureSerial(1),
             projection: CameraProjection::Ortho,
-            gap: 8.0,
-            pad: 8.0,
-            centering: Centering::OnOverflow,
-            workspace_z_spacing: 0.0,
-            workspace_y_spacing: 120.0,
+            gap: cfg.gap,
+            pad: cfg.pad,
+            centering: cfg.centering,
+            workspace_z_spacing: cfg.workspace_z_spacing,
+            workspace_y_spacing: cfg.workspace_y_spacing,
+            fullscreen_z_lift: cfg.fullscreen_z_lift,
+            floating_z_lift: cfg.floating_z_lift,
+            floating_z_step: cfg.floating_z_step,
+            view_ease_rate: cfg.view_ease_rate,
+            view_snap: cfg.view_snap,
             outputs: BTreeMap::new(),
             workspaces: BTreeMap::new(),
             windows: BTreeMap::new(),
@@ -1441,10 +1580,82 @@ impl WmState {
         }
     }
 
+    /// Snapshot the current live-patchable WM configuration knobs.
+    #[must_use]
+    pub fn config(&self) -> WmConfig {
+        WmConfig {
+            gap: self.gap,
+            pad: self.pad,
+            centering: self.centering,
+            workspace_z_spacing: self.workspace_z_spacing,
+            workspace_y_spacing: self.workspace_y_spacing,
+            fullscreen_z_lift: self.fullscreen_z_lift,
+            floating_z_lift: self.floating_z_lift,
+            floating_z_step: self.floating_z_step,
+            view_ease_rate: self.view_ease_rate,
+            view_snap: self.view_snap,
+        }
+    }
+
+    /// Validate and atomically apply a [`WmConfig`], relayouting all workspaces.
+    pub fn apply_config(&mut self, cfg: WmConfig) -> Result<(), String> {
+        cfg.validate()?;
+        self.gap = cfg.gap;
+        self.pad = cfg.pad;
+        self.centering = cfg.centering;
+        self.workspace_z_spacing = cfg.workspace_z_spacing;
+        self.workspace_y_spacing = cfg.workspace_y_spacing;
+        self.fullscreen_z_lift = cfg.fullscreen_z_lift;
+        self.floating_z_lift = cfg.floating_z_lift;
+        self.floating_z_step = cfg.floating_z_step;
+        self.view_ease_rate = cfg.view_ease_rate;
+        self.view_snap = cfg.view_snap;
+        self.relayout_all();
+        Ok(())
+    }
+
+    /// Force every managed window to emit a fresh `ConfigureWindow` effect on the next layout pass
+    /// (used when host-side chrome dimensions such as `titlebar_height` change live).
+    pub fn force_reconfigure_all(&mut self) {
+        for win in self.windows.values_mut() {
+            win.configured = None;
+        }
+        self.relayout_all();
+    }
+
+    /// Snap every workspace's `view_offset` straight to its `target_view_offset` (no easing),
+    /// re-placing any workspace that moved. Returns `true` if any workspace snapped.
+    pub fn snap_views(&mut self) -> bool {
+        let mut moved = Vec::new();
+        for ws in self.workspaces.values_mut() {
+            if ws.view_offset != ws.target_view_offset {
+                ws.view_offset = ws.target_view_offset;
+                moved.push((ws.id, ws.output));
+            }
+        }
+        let any = !moved.is_empty();
+        for (ws, output) in moved {
+            let input = self.layout_input(output);
+            self.place_workspace(ws, input, false);
+            self.effects.push(WmEffect::Damage { output });
+        }
+        any
+    }
+
     /// Ease every workspace's view offset toward its target by `dt_secs`, re-placing the windows
     /// that scrolled (no configures: sizes are unchanged). Whether any view is still moving.
     pub fn tick(&mut self, dt_secs: f32) -> bool {
-        let k = 1.0 - (-VIEW_EASE_RATE * dt_secs.max(0.0)).exp();
+        let ease = if self.view_ease_rate.is_finite() && self.view_ease_rate > 0.0 {
+            self.view_ease_rate
+        } else {
+            VIEW_EASE_RATE
+        };
+        let snap = if self.view_snap.is_finite() && self.view_snap > 0.0 {
+            self.view_snap
+        } else {
+            VIEW_SNAP
+        };
+        let k = 1.0 - (-ease * dt_secs.max(0.0)).exp();
         let mut moved = Vec::new();
         let mut animating = false;
         for ws in self.workspaces.values_mut() {
@@ -1452,11 +1663,11 @@ impl WmState {
             if diff == 0.0 {
                 continue;
             }
-            if diff.abs() <= VIEW_SNAP {
+            if diff.abs() <= snap {
                 ws.view_offset = ws.target_view_offset;
             } else {
                 ws.view_offset += diff * k;
-                if (ws.target_view_offset - ws.view_offset).abs() <= VIEW_SNAP {
+                if (ws.target_view_offset - ws.view_offset).abs() <= snap {
                     ws.view_offset = ws.target_view_offset;
                 } else {
                     animating = true;
@@ -1552,7 +1763,7 @@ impl WmState {
             if let Some(p) = placed.iter_mut().find(|p| p.id == fs) {
                 let local_rect = Rect2D::new(0.0, 0.0, out_size.0, out_size.1);
                 p.local_rect = local_rect;
-                p.pose = Transform3D::from_translation(anchor + Vec3::Z * FULLSCREEN_Z_LIFT);
+                p.pose = Transform3D::from_translation(anchor + Vec3::Z * self.fullscreen_z_lift);
                 p.bounds = Bounds3D::volume(out_size.0, out_size.1, depth_of(fs));
                 p.clip = ClipBox::from_slab(p.pose, p.bounds);
                 p.shown = true;
@@ -1567,7 +1778,7 @@ impl WmState {
                     + Vec3::new(
                         rect.x,
                         -rect.y,
-                        FLOATING_Z_LIFT + i as f32 * FLOATING_Z_STEP,
+                        self.floating_z_lift + i as f32 * self.floating_z_step,
                     ),
             );
             let bounds = Bounds3D::volume(rect.width, rect.height, depth_of(id));

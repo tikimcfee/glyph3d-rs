@@ -14,8 +14,18 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId as WinitWindowId};
 
 /// Smooth exponential camera convergence rate (1/seconds).
-const CAMERA_LERP_RATE: f32 = 14.0;
+pub const CAMERA_LERP_RATE: f32 = 14.0;
 const CAMERA_EPS: f32 = 1e-3;
+
+/// Validate a live-configured camera convergence rate (must be finite and strictly positive).
+pub fn validate_camera_lerp_rate(rate: f32) -> Result<(), String> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err(format!(
+            "camera_lerp_rate must be finite and > 0 (got {rate})"
+        ));
+    }
+    Ok(())
+}
 
 /// Per-output swapchain, depth target, and camera state owned by [`ScreenSet`].
 pub struct OutputScreen {
@@ -28,6 +38,7 @@ pub struct OutputScreen {
     pub logical_size: (f32, f32),
     pub camera: StageCamera,
     pub target_camera: StageCamera,
+    pub camera_lerp_rate: f32,
     pub needs_redraw: bool,
 }
 
@@ -51,19 +62,32 @@ impl OutputScreen {
         self.needs_redraw = true;
     }
 
+    /// Update this output's smooth camera convergence rate (must be finite and > 0).
+    pub fn set_camera_lerp_rate(&mut self, rate: f32) -> Result<(), String> {
+        validate_camera_lerp_rate(rate)?;
+        self.camera_lerp_rate = rate;
+        Ok(())
+    }
+
     /// Advance `camera` smoothly toward `target_camera`; returns `true` if the camera moved.
     pub fn step_camera(&mut self, dt_secs: f32) -> bool {
-        let moved = smooth_step_camera(&mut self.camera, &self.target_camera, dt_secs);
+        let moved = smooth_step_camera_with_rate(
+            &mut self.camera,
+            &self.target_camera,
+            dt_secs,
+            self.camera_lerp_rate,
+        );
         if moved {
             self.needs_redraw = true;
         }
         moved
     }
 
-    /// Snap `camera` immediately to `target_camera`.
+    /// Snap `camera` immediately to `target_camera`, eliminating any residual lerp delta.
     pub fn snap_camera(&mut self) {
-        self.camera = self.target_camera;
-        self.needs_redraw = true;
+        if snap_camera_to_target(&mut self.camera, &self.target_camera) {
+            self.needs_redraw = true;
+        }
     }
 
     /// Reset orbit/zoom parameters back to clean defaults for the current logical viewport.
@@ -81,6 +105,7 @@ pub struct ScreenSet {
     screens: HashMap<OutputId, OutputScreen>,
     by_window: HashMap<WinitWindowId, OutputId>,
     preferred_format: Option<wgpu::TextureFormat>,
+    camera_lerp_rate: f32,
 }
 
 impl Default for ScreenSet {
@@ -96,6 +121,7 @@ impl ScreenSet {
             screens: HashMap::new(),
             by_window: HashMap::new(),
             preferred_format: None,
+            camera_lerp_rate: CAMERA_LERP_RATE,
         }
     }
 
@@ -191,6 +217,7 @@ impl ScreenSet {
             logical_size: actual_logical,
             camera: initial_camera,
             target_camera: initial_camera,
+            camera_lerp_rate: self.camera_lerp_rate,
             needs_redraw: true,
         };
 
@@ -298,6 +325,29 @@ impl ScreenSet {
             screen.window.request_redraw();
         }
     }
+
+    /// Current camera convergence rate applied to all outputs (and future outputs).
+    #[must_use]
+    pub fn camera_lerp_rate(&self) -> f32 {
+        self.camera_lerp_rate
+    }
+
+    /// Update the smooth camera convergence rate on every live output (and future outputs).
+    pub fn set_camera_lerp_rate(&mut self, rate: f32) -> Result<(), String> {
+        validate_camera_lerp_rate(rate)?;
+        self.camera_lerp_rate = rate;
+        for screen in self.screens.values_mut() {
+            screen.camera_lerp_rate = rate;
+        }
+        Ok(())
+    }
+
+    /// Immediately snap every output's camera to its `target_camera`.
+    pub fn snap_all_cameras(&mut self) {
+        for screen in self.screens.values_mut() {
+            screen.snap_camera();
+        }
+    }
 }
 
 /// Convert physical pixel size to logical coordinates using `scale_factor`.
@@ -334,17 +384,55 @@ pub fn pick_surface_format(
         .unwrap_or(offered[0])
 }
 
-/// Exponentially interpolate `cur` toward `target` over `dt_secs`; returns `true` while moving.
+/// Immediately snap `cur` to `target`, returning `true` if any camera parameter changed.
+pub fn snap_camera_to_target(cur: &mut StageCamera, target: &StageCamera) -> bool {
+    if *cur == *target {
+        return false;
+    }
+    *cur = *target;
+    true
+}
+
+/// Exponentially interpolate `cur` toward `target` over `dt_secs` using [`CAMERA_LERP_RATE`];
+/// returns `true` while moving.
 pub fn smooth_step_camera(cur: &mut StageCamera, target: &StageCamera, dt_secs: f32) -> bool {
+    smooth_step_camera_with_rate(cur, target, dt_secs, CAMERA_LERP_RATE)
+}
+
+/// Exponentially interpolate `cur` toward `target` over `dt_secs` with an explicit convergence
+/// `rate` (1/seconds); returns `true` while moving.
+pub fn smooth_step_camera_with_rate(
+    cur: &mut StageCamera,
+    target: &StageCamera,
+    dt_secs: f32,
+    rate: f32,
+) -> bool {
     let mut changed = false;
     if cur.projection != target.projection {
         cur.projection = target.projection;
         changed = true;
     }
-    let dt = dt_secs.clamp(0.0, 0.1);
-    let alpha = 1.0 - (-CAMERA_LERP_RATE * dt).exp();
+    let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+        dt_secs.min(0.1)
+    } else {
+        0.0
+    };
+    let effective_rate = if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        CAMERA_LERP_RATE
+    };
+    let alpha = 1.0 - (-effective_rate * dt).exp();
 
     let lerp_f32 = |a: &mut f32, b: f32, flag: &mut bool| {
+        if !b.is_finite() {
+            return;
+        }
+        if !a.is_finite() {
+            *a = b;
+            *flag = true;
+            return;
+        }
         let diff = b - *a;
         if diff.abs() <= CAMERA_EPS {
             if diff != 0.0 {
@@ -353,6 +441,9 @@ pub fn smooth_step_camera(cur: &mut StageCamera, target: &StageCamera, dt_secs: 
             }
         } else {
             *a += diff * alpha;
+            if (b - *a).abs() <= CAMERA_EPS {
+                *a = b;
+            }
             *flag = true;
         }
     };
@@ -365,6 +456,14 @@ pub fn smooth_step_camera(cur: &mut StageCamera, target: &StageCamera, dt_secs: 
     lerp_f32(&mut cur.pitch, target.pitch, &mut changed);
     lerp_f32(&mut cur.distance, target.distance, &mut changed);
     lerp_f32(&mut cur.fov_y, target.fov_y, &mut changed);
+    if target.near.is_finite() && cur.near != target.near {
+        cur.near = target.near;
+        changed = true;
+    }
+    if target.far.is_finite() && cur.far != target.far {
+        cur.far = target.far;
+        changed = true;
+    }
     changed
 }
 
@@ -425,5 +524,66 @@ mod tests {
 
         // Once settled, further ticks report no movement so idle frames don't spin.
         assert!(!smooth_step_camera(&mut cur, &target, 1.0 / 60.0));
+    }
+
+    #[test]
+    fn snap_camera_eliminates_residual_lerp_immediately() {
+        let mut cur = default_camera_for_viewport((1600.0, 1000.0));
+        let mut target = cur;
+        target.projection = CameraProjection::Perspective;
+        target.target += Vec3::new(320.0, -140.0, -45.0);
+        target.zoom = 0.55;
+        target.yaw = 0.42;
+        target.pitch = -0.35;
+        target.distance = 1450.0;
+
+        // Mid-lerp leaves residual delta.
+        assert!(smooth_step_camera(&mut cur, &target, 1.0 / 60.0));
+        assert_ne!(cur, target);
+
+        // Snap eliminates every residual delta immediately; subsequent step returns false.
+        assert!(snap_camera_to_target(&mut cur, &target));
+        assert_eq!(cur, target);
+        assert!(!snap_camera_to_target(&mut cur, &target));
+        assert!(!smooth_step_camera(&mut cur, &target, 1.0 / 60.0));
+    }
+
+    #[test]
+    fn camera_lerp_rate_validation_and_speed_control() {
+        let mut screens = ScreenSet::new();
+        assert_eq!(screens.camera_lerp_rate(), CAMERA_LERP_RATE);
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                screens.set_camera_lerp_rate(bad).is_err(),
+                "expected error for rate={bad}"
+            );
+        }
+        assert_eq!(screens.camera_lerp_rate(), CAMERA_LERP_RATE);
+        screens.set_camera_lerp_rate(28.0).expect("valid rate");
+        assert_eq!(screens.camera_lerp_rate(), 28.0);
+        screens.snap_all_cameras();
+
+        let start = default_camera_for_viewport((1600.0, 1000.0));
+        let mut target = start;
+        target.target.x += 400.0;
+
+        let mut slow = start;
+        let mut fast = start;
+        assert!(smooth_step_camera_with_rate(
+            &mut slow,
+            &target,
+            1.0 / 60.0,
+            6.0
+        ));
+        assert!(smooth_step_camera_with_rate(
+            &mut fast,
+            &target,
+            1.0 / 60.0,
+            28.0
+        ));
+        assert!(
+            (target.target.x - fast.target.x).abs() < (target.target.x - slow.target.x).abs(),
+            "higher lerp rate must advance closer to target in one frame"
+        );
     }
 }

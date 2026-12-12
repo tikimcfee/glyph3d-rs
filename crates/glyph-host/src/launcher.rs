@@ -2565,15 +2565,40 @@ NoDisplay=true
         assert!(dumped.contains("DISPLAY=UNSET\n"), "{dumped}");
         assert!(dumped.contains("WAYLAND_SOCKET=UNSET\n"), "{dumped}");
 
-        // 2. Spawn a child that ignores SIGTERM; wait for its atomic trap-ready marker so
-        //    SIGTERM cannot race shell startup, then assert unconditionally that first kill marks
+        // 2. Spawn a child that ignores SIGTERM; synchronize via a FIFO + `poll(2)` (zero sleeps)
+        //    so SIGTERM cannot race shell startup, then assert unconditionally that first kill marks
         //    terminating=true and second kill escalates to SIGKILL.
-        let ready_tmp = root.join("stubborn-ready.tmp");
-        let ready_marker = root.join("stubborn-ready");
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let ready_fifo = root.join("stubborn-ready.fifo");
+        let c_fifo = CString::new(ready_fifo.as_os_str().as_bytes()).expect("fifo cstring");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in our scratch dir and `0o600` is a valid mode.
+        let mkfifo_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(
+            mkfifo_rc,
+            0,
+            "mkfifo failed: {}",
+            io::Error::last_os_error()
+        );
+        // Open read end + non-blocking write keepalive before spawning so the child's write never
+        // blocks and `poll(POLLIN)` never observes premature `POLLHUP` on Linux or macOS.
+        let mut fifo_rd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&ready_fifo)
+            .expect("open ready fifo read end");
+        let _fifo_keepalive_wr = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&ready_fifo)
+            .expect("open ready fifo write keepalive");
+
         let stubborn_script = format!(
-            "trap '' TERM; printf ok > '{tmp}'; mv '{tmp}' '{ready}'; while :; do sleep 60; done",
-            tmp = ready_tmp.display(),
-            ready = ready_marker.display()
+            "trap '' TERM; printf ok > '{fifo}'; while :; do sleep 60; done",
+            fifo = ready_fifo.display()
         );
         let stubborn = launcher
             .spawn_isolated_wayland_app(
@@ -2582,14 +2607,45 @@ NoDisplay=true
                 None,
             )
             .expect("spawn stubborn child");
+
+        let mut ready_buf = [0u8; 2];
+        let mut ready_got = 0usize;
         let ready_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !ready_marker.exists() && std::time::Instant::now() < ready_deadline {
-            std::thread::sleep(Duration::from_millis(5));
+        while ready_got < ready_buf.len() {
+            let rem = ready_deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("stubborn child did not install SIGTERM trap in time");
+            let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: fifo_rd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack `pollfd` referencing `fifo_rd`'s live descriptor.
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("poll on ready fifo failed: {}", io::Error::last_os_error());
+            }
+            assert!(
+                rc > 0,
+                "stubborn child did not install SIGTERM trap in time"
+            );
+            match fifo_rd.read(&mut ready_buf[ready_got..]) {
+                Ok(n) if n > 0 => ready_got += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                other => panic!("unexpected read from ready fifo: {other:?}"),
+            }
         }
-        assert!(
-            ready_marker.exists(),
-            "stubborn child did not install SIGTERM trap in time"
-        );
+        assert_eq!(&ready_buf, b"ok");
+        drop(fifo_rd);
+        drop(_fifo_keepalive_wr);
 
         let running = launcher.list_running();
         assert_eq!(running.len(), 1);

@@ -11,6 +11,7 @@ pub mod drag;
 pub mod fleet_bridge;
 pub mod input;
 pub mod launcher;
+pub mod live_config;
 pub mod metrics;
 pub mod palette;
 pub mod providers;
@@ -60,6 +61,10 @@ pub struct StageOptions {
     pub wm_mod: StageModKey,
     /// Optional path to save/restore WM workspace & terminal session layout (`--stage-state`).
     pub state_path: Option<PathBuf>,
+    /// Optional directory containing live-reloaded Stage WGSL shaders (`--stage-shader-dir`).
+    pub shader_dir: Option<PathBuf>,
+    /// Optional JSON live-configuration file watched via `PathWatcher` (`--stage-config`).
+    pub config_path: Option<PathBuf>,
     /// Start in perspective 3D mode instead of orthographic WM mode.
     pub initial_perspective: bool,
     /// Initial logical window size.
@@ -77,6 +82,8 @@ impl Default for StageOptions {
             launch_apps: Vec::new(),
             wm_mod: StageModKey::Super,
             state_path: None,
+            shader_dir: None,
+            config_path: None,
             initial_perspective: false,
             window_size: (1600, 1000),
         }

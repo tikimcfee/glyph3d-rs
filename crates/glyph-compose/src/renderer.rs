@@ -15,26 +15,43 @@
 //!
 //! Every draw carries its own [`DrawUniform`] slot (view-projection, model, oriented clip
 //! box, opacity, flags) in one dynamic-offset uniform buffer.
+//!
+//! Live introspection: [`StageCompositor::reload_shader`] swaps one WGSL shader atomically
+//! across every colour format (naga-checked first, GPU-validated in an error scope, rolled back
+//! whole on any error); [`DebugOverlayFlags`] adds overdraw heat and outline overlays (module
+//! `debug`); with `GpuContext::profiler` set (`GLYPH_PROFILE=1`) both passes are timed as
+//! `stage_world` and `stage_hud` ([`StageCompositor::last_gpu_passes_ms`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
 use glyph_font::{TextureBacking, TextureDirty, TEXTURE_WIDTH, U32S_PER_TEXEL};
 use glyph_gpu::gpu::GpuContext;
+use glyph_port::{DebugOverlayFlags, StageShaderKind};
 use glyph_ui::ThemeTokens;
 use glyph_wm::{CameraProjection, WindowId};
+use serde::{Deserialize, Serialize};
 
 use crate::batch::{
     clamp_src_rect, floor_grid, floor_model, hud_view_proj, push_ui_rects, slab_model,
     src_rect_coverage, z, CellInstance, DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE,
-    FLAG_FORCE_OPAQUE, FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
+    FLAG_DEBUG_OVERDRAW, FLAG_FORCE_OPAQUE, FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
 };
 use crate::fonts::load_stage_font;
 use crate::frame::{ComposeFrame, SurfaceOverlay, WindowContent, WindowDraw};
 use crate::gpu_import;
 use crate::shaders::{STAGE_CELLS_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL};
+
+mod debug;
+mod pipelines;
+mod reload;
+
+use pipelines::{
+    PipeKey, PipeMode, PipelineFactory, Pipelines, NORMAL_SET, OVERDRAW_SET, OVERLAY_KEY,
+};
 
 /// Reverse-Z depth format shared by all `glyph-compose` output targets.
 pub const STAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -72,7 +89,7 @@ pub enum TextureEncoding {
 }
 
 /// What the last [`StageCompositor::render`] did (for tests, HUD diagnostics and perf logs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposeStats {
     /// Draw uniform slots used.
     pub draws: u32,
@@ -88,6 +105,55 @@ pub struct ComposeStats {
     pub glyph_texels_uploaded: u64,
     /// `WindowContent::Texture` draws whose `texture_id` was not registered.
     pub missing_textures: u32,
+}
+
+/// Summary returned after an atomic WGSL hot-reload or built-in reset.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShaderReloadReport {
+    pub shader: StageShaderKind,
+    pub compile_ms: f64,
+    pub formats_rebuilt: usize,
+}
+
+/// Per-subsystem GPU memory accounting tracked inside [`StageCompositor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuMemoryStats {
+    pub owned_texture_bytes: u64,
+    pub owned_texture_count: usize,
+    pub imported_texture_count: usize,
+    pub terminal_buffer_bytes: u64,
+    pub terminal_cache_count: usize,
+    pub frame_buffer_bytes: u64,
+    pub atlas_texture_bytes: u64,
+    pub total_tracked_bytes: u64,
+}
+
+/// One encoded draw slot captured by [`StageCompositor::inspect_last_plan`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneDrawSlot {
+    pub pass: String,
+    pub kind: String,
+    pub draw_slot: u32,
+    pub z: f32,
+    pub flags: u32,
+    pub has_clip: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture_id: Option<u64>,
+    pub instance_count: u32,
+}
+
+/// CPU render-plan summary for `ControlCommand::DumpScene`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneDump {
+    pub render_index: u64,
+    pub projection: CameraProjection,
+    pub viewport_px: [u32; 2],
+    pub view_proj: [f32; 16],
+    pub stats: ComposeStats,
+    pub draws: Vec<SceneDrawSlot>,
+    pub hud_rects: usize,
+    pub hud_texts: usize,
+    pub hud_hit_boxes: usize,
 }
 
 /// A vertex/uniform buffer that grows (doubling) to fit what is written to it.
@@ -174,22 +240,35 @@ struct GlyphTextures {
     bind_group: wgpu::BindGroup,
 }
 
-struct Pipelines {
-    shapes: wgpu::RenderPipeline,
-    cells: wgpu::RenderPipeline,
-    quad: wgpu::RenderPipeline,
-    /// Unclipped popups drawn after all window slabs with depth-write disabled so translucent
-    /// shadows/corners never punch depth holes into neighboring windows.
-    quad_popup: wgpu::RenderPipeline,
-}
-
 /// One recorded draw in a pass.
 enum Cmd {
-    Shapes { draw: u32, range: Range<u32> },
-    Cells { draw: u32, range: Range<u32> },
-    Terminal { draw: u32, window: WindowId },
-    Quad { draw: u32, texture: u64 },
-    PopupQuad { draw: u32, texture: u64 },
+    Shapes {
+        draw: u32,
+        range: Range<u32>,
+    },
+    Cells {
+        draw: u32,
+        range: Range<u32>,
+    },
+    Terminal {
+        draw: u32,
+        window: WindowId,
+    },
+    Quad {
+        draw: u32,
+        texture: u64,
+    },
+    /// Unclipped popups drawn after all window slabs with depth-write disabled so translucent
+    /// shadows/corners never punch depth holes into neighboring windows.
+    PopupQuad {
+        draw: u32,
+        texture: u64,
+    },
+    /// Debug overlay outlines (always on top; see module `debug`).
+    Overlay {
+        draw: u32,
+        range: Range<u32>,
+    },
 }
 
 /// A frame's CPU-side draw list, built before anything is uploaded.
@@ -220,6 +299,14 @@ impl Plan {
         })
     }
 
+    /// Like [`Self::shapes`], recorded as a debug overlay draw.
+    fn overlay(&mut self, draw: u32, fill: impl FnOnce(&mut Vec<ShapeInstance>)) -> Option<Cmd> {
+        self.shapes(draw, fill).map(|c| match c {
+            Cmd::Shapes { draw, range } => Cmd::Overlay { draw, range },
+            other => other,
+        })
+    }
+
     fn cells(&mut self, draw: u32, fill: impl FnOnce(&mut Vec<CellInstance>)) -> Option<Cmd> {
         let start = self.cells.len() as u32;
         fill(&mut self.cells);
@@ -238,6 +325,7 @@ pub struct StageCompositor {
     owned_textures: HashMap<u64, OwnedTexture>,
     theme: ThemeTokens,
     floor_grid: bool,
+    debug_overlay: DebugOverlayFlags,
     font: Option<StageFont>,
     draw_bgl: wgpu::BindGroupLayout,
     glyph_bgl: wgpu::BindGroupLayout,
@@ -249,6 +337,9 @@ pub struct StageCompositor {
     cells_module: wgpu::ShaderModule,
     quad_module: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, Pipelines>,
+    /// Persistent Vulkan pipeline cache (`None` without `PIPELINE_CACHE`, e.g. on Metal).
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_cache_path: Option<PathBuf>,
     sampler: wgpu::Sampler,
     glyphs: GlyphTextures,
     draw_stride: u64,
@@ -259,6 +350,10 @@ pub struct StageCompositor {
     terminals: HashMap<WindowId, TermCache>,
     render_index: u64,
     stats: ComposeStats,
+    /// Latest resolved GPU pass timings (ms) by profiler label.
+    last_gpu_passes: BTreeMap<String, f64>,
+    /// The last render's plan summary (its slot `Vec` reused frame to frame).
+    last_dump: Option<SceneDump>,
     /// The device's DMA-BUF import table, queried on the first GPU import.
     gpu_import_caps: Option<Option<glyph_gpu::DmabufCapabilities>>,
 }
@@ -359,6 +454,11 @@ impl StageCompositor {
         let shapes_module = module("stage_shapes.wgsl", STAGE_SHAPES_WGSL);
         let cells_module = module("stage_cells.wgsl", STAGE_CELLS_WGSL);
         let quad_module = module("stage_quad.wgsl", STAGE_QUAD_WGSL);
+        let (pipeline_cache, pipeline_cache_path) =
+            match pipelines::open_pipeline_cache(device, &gpu.adapter) {
+                Some((cache, path)) => (Some(cache), Some(path)),
+                None => (None, None),
+            };
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("glyph-compose slab sampler"),
@@ -414,6 +514,7 @@ impl StageCompositor {
             owned_textures: HashMap::new(),
             theme: ThemeTokens::default(),
             floor_grid: true,
+            debug_overlay: DebugOverlayFlags::default(),
             font,
             draw_bgl,
             glyph_bgl,
@@ -425,6 +526,8 @@ impl StageCompositor {
             cells_module,
             quad_module,
             pipelines: HashMap::new(),
+            pipeline_cache,
+            pipeline_cache_path,
             sampler,
             glyphs,
             draw_stride,
@@ -435,6 +538,8 @@ impl StageCompositor {
             terminals: HashMap::new(),
             render_index: 0,
             stats: ComposeStats::default(),
+            last_gpu_passes: BTreeMap::new(),
+            last_dump: None,
             gpu_import_caps: None,
         };
         me.ensure_pipelines(device, target_format);
@@ -471,6 +576,157 @@ impl StageCompositor {
     /// Show or hide the floor grid drawn in perspective mode.
     pub fn set_floor_grid(&mut self, on: bool) {
         self.floor_grid = on;
+    }
+
+    /// Whether the perspective floor grid is currently enabled.
+    #[must_use]
+    pub const fn floor_grid(&self) -> bool {
+        self.floor_grid
+    }
+
+    /// Update active compositor debug overlays (`OVERDRAW`, `WIREFRAME_BOUNDS`, `CLIP_BOXES`, `HIT_BOXES`).
+    pub fn set_debug_overlay(&mut self, flags: DebugOverlayFlags) {
+        if !flags.gpu_timestamps {
+            self.last_gpu_passes.clear();
+        }
+        self.debug_overlay = flags;
+    }
+
+    /// Current compositor debug overlay flags.
+    #[must_use]
+    pub const fn debug_overlay(&self) -> DebugOverlayFlags {
+        self.debug_overlay
+    }
+
+    /// Per-subsystem GPU allocation accounting for `ControlCommand::Inspect`: owned (uploaded)
+    /// textures by size and format, imported/registered views by count only (their memory
+    /// belongs to the producer), terminal instance buffers, the per-frame draw/shape/cell
+    /// buffers and the two Slug atlas textures, all by allocated capacity.
+    #[must_use]
+    pub fn gpu_memory_stats(&self) -> GpuMemoryStats {
+        self.compute_memory_stats()
+    }
+
+    /// Snapshot of the last rendered CPU plan (`ControlCommand::DumpScene`); `None` before the
+    /// first render.
+    #[must_use]
+    pub fn inspect_last_plan(&self) -> Option<SceneDump> {
+        self.last_dump.clone()
+    }
+
+    /// Most recent resolved GPU pass timings (milliseconds) collected via `GpuContext.profiler`,
+    /// by pass label (`stage_world`, `stage_hud`). Empty without a profiler, and until the GPU
+    /// has finished a profiled frame.
+    #[must_use]
+    pub fn last_gpu_passes_ms(&self) -> BTreeMap<String, f64> {
+        self.last_gpu_passes.clone()
+    }
+
+    /// Atomically validate and reload one WGSL shader across every active pipeline format.
+    ///
+    /// 1. `naga` parses and validates `src`, then checks the stage ABI (entry points, a
+    ///    [`DRAW_UNIFORM_SIZE`] uniform at `@group(0) @binding(0)`, the kind's `@group(1)`
+    ///    resources) without touching the device.
+    /// 2. Inside one validation error scope, the module and every pipeline of that kind (all
+    ///    built variants, normal and debug) are rebuilt for every colour format rendered so far.
+    /// 3. Zero errors: the new module and pipelines replace the old ones together. Any error:
+    ///    every new object is dropped and the live module and pipelines are left untouched.
+    ///
+    /// # Errors
+    /// The `naga` or `wgpu` validation message; the compositor keeps drawing the previous shader.
+    pub fn reload_shader(
+        &mut self,
+        device: &wgpu::Device,
+        kind: StageShaderKind,
+        src: &str,
+    ) -> Result<ShaderReloadReport, String> {
+        reload::check_stage_wgsl(kind, src)?;
+        let started = Instant::now();
+        // Trap Validation, Internal (backend SPIR-V/MSL compiler errors), and OutOfMemory so a
+        // failing backend compile or allocation never commits a broken pipeline into `self.pipelines`.
+        let scope_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let scope_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(kind.file_name()),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+        let factory = self.pipeline_factory(device);
+        let mut rebuilt: Vec<(wgpu::TextureFormat, PipeKey, wgpu::RenderPipeline)> = Vec::new();
+        for (format, pipes) in &self.pipelines {
+            for key in pipes.0.keys().filter(|k| k.kind == kind) {
+                rebuilt.push((*format, *key, factory.build(*key, &module, *format)));
+            }
+        }
+        // Pop all three scopes in LIFO order before inspecting so no scope is ever left unbalanced.
+        let err_oom = pollster::block_on(scope_oom.pop());
+        let err_int = pollster::block_on(scope_int.pop());
+        let err_val = pollster::block_on(scope_val.pop());
+        if let Some(err) = err_val {
+            return Err(format!(
+                "{}: GPU pipeline validation failed: {err}",
+                kind.file_name()
+            ));
+        }
+        if let Some(err) = err_int.or(err_oom) {
+            return Err(format!(
+                "{}: GPU pipeline build failed: {err}",
+                kind.file_name()
+            ));
+        }
+        let compile_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut formats: Vec<wgpu::TextureFormat> = Vec::new();
+        for (format, key, pipeline) in rebuilt {
+            if !formats.contains(&format) {
+                formats.push(format);
+            }
+            if let Some(pipes) = self.pipelines.get_mut(&format) {
+                pipes.0.insert(key, pipeline);
+            }
+        }
+        match kind {
+            StageShaderKind::Shapes => self.shapes_module = module,
+            StageShaderKind::Quad => self.quad_module = module,
+            StageShaderKind::Cells => self.cells_module = module,
+        }
+        log::info!(
+            "glyph-compose: reloaded {} in {compile_ms:.1} ms across {} format(s)",
+            kind.file_name(),
+            formats.len()
+        );
+        Ok(ShaderReloadReport {
+            shader: kind,
+            compile_ms,
+            formats_rebuilt: formats.len(),
+        })
+    }
+
+    /// Restore one WGSL shader back to its compiled-in embedded source.
+    ///
+    /// # Errors
+    /// As [`Self::reload_shader`] (the built-in source only fails on a device error).
+    pub fn reset_shader(
+        &mut self,
+        device: &wgpu::Device,
+        kind: StageShaderKind,
+    ) -> Result<ShaderReloadReport, String> {
+        let builtin = match kind {
+            StageShaderKind::Shapes => STAGE_SHAPES_WGSL,
+            StageShaderKind::Quad => STAGE_QUAD_WGSL,
+            StageShaderKind::Cells => STAGE_CELLS_WGSL,
+        };
+        self.reload_shader(device, kind, builtin)
+    }
+
+    /// Persist the pipeline cache to disk (no-op without `PIPELINE_CACHE`, e.g. on Metal).
+    /// Atomic and safe to call any number of times; call it on shutdown or after a reload.
+    /// A failed write is logged, never fatal.
+    pub fn save_pipeline_cache(&self) {
+        if let (Some(cache), Some(path)) = (&self.pipeline_cache, &self.pipeline_cache_path) {
+            if let Err(e) = pipelines::save_pipeline_cache(cache, path) {
+                log::warn!("glyph-compose: pipeline cache not saved: {e}");
+            }
+        }
     }
 
     /// What the last render did.
@@ -674,80 +930,84 @@ impl StageCompositor {
         self.terminals.remove(&id);
     }
 
+    fn pipeline_factory<'a>(&'a self, device: &'a wgpu::Device) -> PipelineFactory<'a> {
+        PipelineFactory {
+            device,
+            cache: self.pipeline_cache.as_ref(),
+            shapes_layout: &self.shapes_layout,
+            cells_layout: &self.cells_layout,
+            quad_layout: &self.quad_layout,
+        }
+    }
+
+    fn module(&self, kind: StageShaderKind) -> &wgpu::ShaderModule {
+        match kind {
+            StageShaderKind::Shapes => &self.shapes_module,
+            StageShaderKind::Quad => &self.quad_module,
+            StageShaderKind::Cells => &self.cells_module,
+        }
+    }
+
+    /// Build the normal pipeline set for `format` (first render to it).
     fn ensure_pipelines(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.pipelines.contains_key(&format) {
+        self.ensure_keys(device, format, &NORMAL_SET);
+    }
+
+    /// Build whichever of `keys` `format` lacks (debug variants are built on first use).
+    fn ensure_keys(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        keys: &[PipeKey],
+    ) {
+        let have = self.pipelines.get(&format);
+        let missing: Vec<PipeKey> = keys
+            .iter()
+            .copied()
+            .filter(|k| have.is_none_or(|p| !p.0.contains_key(k)))
+            .collect();
+        if missing.is_empty() {
             return;
         }
-        let shape_attrs = wgpu::vertex_attr_array![
-            0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Uint32
-        ];
-        let cell_attrs = wgpu::vertex_attr_array![
-            0 => Float32x4, 1 => Uint32, 2 => Uint32, 3 => Uint32, 4 => Float32
-        ];
-        let shapes = build_pipeline(
-            device,
-            "glyph-compose shapes",
-            &self.shapes_layout,
-            &self.shapes_module,
-            ("vs_shape", "fs_shape"),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<ShapeInstance>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &shape_attrs,
-            }),
-            format,
-            true,
-        );
-        let cells = build_pipeline(
-            device,
-            "glyph-compose cells",
-            &self.cells_layout,
-            &self.cells_module,
-            ("vs_cell", "fs_cell"),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<CellInstance>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &cell_attrs,
-            }),
-            format,
-            true,
-        );
-        let quad = build_pipeline(
-            device,
-            "glyph-compose quad",
-            &self.quad_layout,
-            &self.quad_module,
-            ("vs_quad", "fs_quad"),
-            None,
-            format,
-            true,
-        );
-        let quad_popup = build_pipeline(
-            device,
-            "glyph-compose quad popup",
-            &self.quad_layout,
-            &self.quad_module,
-            ("vs_quad", "fs_quad"),
-            None,
-            format,
-            false,
-        );
-        self.pipelines.insert(
-            format,
-            Pipelines {
-                shapes,
-                cells,
-                quad,
-                quad_popup,
-            },
-        );
+        let factory = self.pipeline_factory(device);
+        let built: Vec<(PipeKey, wgpu::RenderPipeline)> = missing
+            .into_iter()
+            .map(|k| (k, factory.build(k, self.module(k.kind), format)))
+            .collect();
+        self.pipelines.entry(format).or_default().0.extend(built);
     }
 
     /// Render one [`ComposeFrame`] into `target`.
     pub fn render(&mut self, gpu: &GpuContext, target: StageTarget<'_>, frame: &ComposeFrame<'_>) {
-        self.render_index += 1;
+        self.render_inner(gpu, target, frame, false);
+    }
+
+    /// Core render implementation. When `preserve_state` is `true` (used by live offscreen
+    /// `CaptureOutput`), onscreen `stats`, `last_dump`, `render_index`, and `gpu.profiler` state
+    /// are preserved so captures do not skew live diagnostics or close profiler frames.
+    fn render_inner(
+        &mut self,
+        gpu: &GpuContext,
+        target: StageTarget<'_>,
+        frame: &ComposeFrame<'_>,
+        preserve_state: bool,
+    ) {
+        let saved_stats = preserve_state.then_some(self.stats);
+        let saved_render_index = self.render_index;
+        if !preserve_state {
+            self.render_index += 1;
+        }
         self.stats = ComposeStats::default();
+        let overlay = self.debug_overlay;
+        let overdraw = overlay.overdraw;
+        let outlines = overlay.wireframe_bounds || overlay.hit_boxes || overlay.clip_boxes;
         self.ensure_pipelines(&gpu.device, target.color_format);
+        if overdraw {
+            self.ensure_keys(&gpu.device, target.color_format, &OVERDRAW_SET);
+        }
+        if outlines {
+            self.ensure_keys(&gpu.device, target.color_format, &[OVERLAY_KEY]);
+        }
         let target_srgb = target.color_format.is_srgb();
         let scale = if target.scale_factor > 0.0 {
             target.scale_factor
@@ -755,41 +1015,105 @@ impl StageCompositor {
             1.0
         };
         let viewport = (target.width as f32 / scale, target.height as f32 / scale);
+        let view_proj = frame.camera.view_proj(viewport);
 
-        let plan = self.plan(gpu, frame, viewport, target_srgb);
+        let mut plan = self.plan(gpu, frame, viewport, target_srgb);
+        if overdraw {
+            for d in &mut plan.draws {
+                d.add_flags(FLAG_DEBUG_OVERDRAW);
+            }
+        }
+        if outlines {
+            self.plan_debug_overlays(&mut plan, frame, view_proj, viewport, target_srgb);
+            self.stats.draws = plan.draws.len() as u32;
+            self.stats.shape_instances = plan.shapes.len() as u32;
+        }
         self.sync_glyphs(gpu);
         self.upload(gpu, &plan);
         self.prepare_textures(&gpu.device, &plan);
+        if !preserve_state {
+            self.record_scene_dump(&plan, frame, view_proj, [target.width, target.height]);
+        }
 
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("glyph-compose-frame"),
             });
-        let clear = clear_color(frame.clear_color, target_srgb);
-        self.encode_pass(
-            &mut encoder,
-            &target,
-            "glyph-compose world",
-            wgpu::LoadOp::Clear(clear),
-            &plan.world,
-        );
-        self.encode_pass(
-            &mut encoder,
-            &target,
-            "glyph-compose hud",
-            wgpu::LoadOp::Load,
-            &plan.hud,
-        );
+        // Overdraw heat accumulates over black so its brightness reads as layer count.
+        let clear = if overdraw {
+            wgpu::Color::BLACK
+        } else {
+            clear_color(frame.clear_color, target_srgb)
+        };
+        let profiler = if preserve_state {
+            None
+        } else {
+            gpu.profiler.as_ref()
+        };
+        for (label, load, cmds) in [
+            ("stage_world", wgpu::LoadOp::Clear(clear), &plan.world),
+            ("stage_hud", wgpu::LoadOp::Load, &plan.hud),
+        ] {
+            let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
+            self.encode_pass(
+                &mut encoder,
+                &target,
+                label,
+                load,
+                cmds,
+                query
+                    .as_ref()
+                    .and_then(|q| q.render_pass_timestamp_writes()),
+            );
+            if let (Some(p), Some(q)) = (profiler, query) {
+                p.borrow().end_query(&mut encoder, q);
+            }
+        }
+        if let Some(p) = profiler {
+            p.borrow_mut().resolve_queries(&mut encoder);
+        }
         gpu.queue.submit(std::iter::once(encoder.finish()));
+        if profiler.is_some() {
+            self.collect_gpu_timings(gpu);
+        }
 
-        let now = self.render_index;
-        self.terminals
-            .retain(|_, t| now.saturating_sub(t.last_used) <= TERMINAL_CACHE_IDLE_RENDERS);
+        if let Some(prev) = saved_stats {
+            self.stats = prev;
+            self.render_index = saved_render_index;
+        } else {
+            let now = self.render_index;
+            self.terminals
+                .retain(|_, t| now.saturating_sub(t.last_used) <= TERMINAL_CACHE_IDLE_RENDERS);
+        }
+    }
+
+    /// Close this render's profiler frame and replace [`Self::last_gpu_passes_ms`] with the latest
+    /// finished GPU frame's pass timings (evicting stale pass labels cleanly).
+    fn collect_gpu_timings(&mut self, gpu: &GpuContext) {
+        let Some(p) = gpu.profiler.as_ref() else {
+            return;
+        };
+        if let Err(e) = p.borrow_mut().end_frame() {
+            log::debug!("glyph-compose: profiler end_frame: {e}");
+        }
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        let period = gpu.queue.get_timestamp_period();
+        while let Some(results) = p.borrow_mut().process_finished_frame(period) {
+            let mut next = BTreeMap::new();
+            for r in results {
+                if let Some(t) = r.time {
+                    next.insert(r.label, (t.end - t.start).max(0.0) * 1000.0);
+                }
+            }
+            if !next.is_empty() {
+                self.last_gpu_passes = next;
+            }
+        }
     }
 
     /// Render `frame` offscreen at `width`×`height` (scale factor 1) and read back tightly packed
-    /// sRGB RGBA8 rows, top row first. For deterministic GPU tests and captures.
+    /// sRGB RGBA8 rows, top row first. For deterministic GPU tests.
     ///
     /// # Panics
     /// When the device does not finish within 30 s or the readback map fails.
@@ -801,7 +1125,56 @@ impl StageCompositor {
         height: u32,
         frame: &ComposeFrame<'_>,
     ) -> Vec<u8> {
+        self.try_render_to_rgba_inner(gpu, width, height, 1.0, frame, false)
+            .unwrap_or_else(|e| panic!("glyph-compose render_to_rgba failed: {e}"))
+    }
+
+    /// Fallible offscreen RGBA8 capture at physical `width`×`height` and `scale_factor` for live
+    /// `ControlCommand::CaptureOutput`. Preserves onscreen `stats`, `last_dump`, `render_index`,
+    /// and profiler state, and returns `Err` instead of panicking on oversized targets or GPU loss.
+    pub fn try_render_to_rgba_scaled(
+        &mut self,
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        frame: &ComposeFrame<'_>,
+    ) -> Result<Vec<u8>, String> {
+        self.try_render_to_rgba_inner(gpu, width, height, scale_factor, frame, true)
+    }
+
+    fn try_render_to_rgba_inner(
+        &mut self,
+        gpu: &GpuContext,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        frame: &ComposeFrame<'_>,
+        preserve_state: bool,
+    ) -> Result<Vec<u8>, String> {
         let (width, height) = (width.max(1), height.max(1));
+        let limits = gpu.device.limits();
+        let max_dim = limits.max_texture_dimension_2d;
+        if width > max_dim || height > max_dim {
+            return Err(format!(
+                "capture size {width}x{height} exceeds device max_texture_dimension_2d ({max_dim})"
+            ));
+        }
+        let unpadded = u64::from(width) * 4;
+        let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let padded = unpadded.div_ceil(align) * align;
+        let readback_bytes = padded.saturating_mul(u64::from(height));
+        if readback_bytes > limits.max_buffer_size {
+            return Err(format!(
+                "capture readback buffer {readback_bytes} bytes ({width}x{height}) exceeds device max_buffer_size ({})",
+                limits.max_buffer_size
+            ));
+        }
+        let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
         let device = &gpu.device;
         let size = wgpu::Extent3d {
             width,
@@ -820,7 +1193,7 @@ impl StageCompositor {
         });
         let color_view = color.create_view(&Default::default());
         let depth_view = glyph_gpu::create_depth(device, STAGE_DEPTH_FORMAT, width, height);
-        self.render(
+        self.render_inner(
             gpu,
             StageTarget {
                 color_view: &color_view,
@@ -828,9 +1201,10 @@ impl StageCompositor {
                 color_format: OFFSCREEN_FORMAT,
                 width,
                 height,
-                scale_factor: 1.0,
+                scale_factor,
             },
             frame,
+            preserve_state,
         );
 
         let unpadded = width * 4;
@@ -869,21 +1243,20 @@ impl StageCompositor {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        match device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(READBACK_WAIT),
-        }) {
-            Ok(_) => {}
-            Err(e) => panic!("glyph-compose readback: GPU wait failed: {e}"),
-        }
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(READBACK_WAIT),
+            })
+            .map_err(|e| format!("GPU wait failed: {e}"))?;
         match rx.recv_timeout(READBACK_WAIT) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => panic!("glyph-compose readback map failed: {e}"),
-            Err(e) => panic!("glyph-compose readback map callback never ran: {e}"),
+            Ok(Err(e)) => return Err(format!("readback map failed: {e}")),
+            Err(e) => return Err(format!("readback map callback never ran: {e}")),
         }
         let data = slice
             .get_mapped_range()
-            .expect("glyph-compose readback is mapped");
+            .map_err(|e| format!("readback get_mapped_range failed: {e}"))?;
         let mut pixels = Vec::with_capacity((unpadded * height) as usize);
         for row in 0..height {
             let start = (row * padded) as usize;
@@ -891,7 +1264,7 @@ impl StageCompositor {
         }
         drop(data);
         readback.unmap();
-        pixels
+        Ok(pixels)
     }
 
     // ── Planning ────────────────────────────────────────────────────────────
@@ -1367,8 +1740,19 @@ impl StageCompositor {
         label: &str,
         color_load: wgpu::LoadOp<wgpu::Color>,
         cmds: &[Cmd],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let pipes = &self.pipelines[&target.color_format];
+        let (mode, popup_mode) = if self.debug_overlay.overdraw {
+            (PipeMode::Overdraw, PipeMode::Overdraw)
+        } else {
+            (PipeMode::Normal, PipeMode::NoDepthWrite)
+        };
+        let shapes_pipe = pipes.get(StageShaderKind::Shapes, mode);
+        let cells_pipe = pipes.get(StageShaderKind::Cells, mode);
+        let quad_pipe = pipes.get(StageShaderKind::Quad, mode);
+        let popup_pipe = pipes.get(StageShaderKind::Quad, popup_mode);
+        let overlay_pipe = pipes.0.get(&OVERLAY_KEY);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1388,7 +1772,7 @@ impl StageCompositor {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -1396,13 +1780,13 @@ impl StageCompositor {
         for cmd in cmds {
             match cmd {
                 Cmd::Shapes { draw, range } => {
-                    pass.set_pipeline(&pipes.shapes);
+                    pass.set_pipeline(shapes_pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_vertex_buffer(0, self.shape_buf.buf.slice(..));
                     pass.draw(0..6, range.clone());
                 }
                 Cmd::Cells { draw, range } => {
-                    pass.set_pipeline(&pipes.cells);
+                    pass.set_pipeline(cells_pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
                     pass.set_vertex_buffer(0, self.cell_buf.buf.slice(..));
@@ -1415,7 +1799,7 @@ impl StageCompositor {
                     if t.count == 0 {
                         continue;
                     }
-                    pass.set_pipeline(&pipes.cells);
+                    pass.set_pipeline(cells_pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
                     pass.set_vertex_buffer(0, t.buf.buf.slice(..));
@@ -1429,7 +1813,7 @@ impl StageCompositor {
                     else {
                         continue;
                     };
-                    pass.set_pipeline(&pipes.quad);
+                    pass.set_pipeline(quad_pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw(0..6, 0..1);
@@ -1442,67 +1826,23 @@ impl StageCompositor {
                     else {
                         continue;
                     };
-                    pass.set_pipeline(&pipes.quad_popup);
+                    pass.set_pipeline(popup_pipe);
                     pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw(0..6, 0..1);
                 }
+                Cmd::Overlay { draw, range } => {
+                    let Some(p) = overlay_pipe else {
+                        continue;
+                    };
+                    pass.set_pipeline(p);
+                    pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
+                    pass.set_vertex_buffer(0, self.shape_buf.buf.slice(..));
+                    pass.draw(0..6, range.clone());
+                }
             }
         }
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared pipeline factory parameterized by shader entrypoints, layout, format and depth write"
-)]
-fn build_pipeline(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-    (vs, fs): (&str, &str),
-    instance: Option<wgpu::VertexBufferLayout<'_>>,
-    format: wgpu::TextureFormat,
-    depth_write: bool,
-) -> wgpu::RenderPipeline {
-    let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> =
-        instance.into_iter().map(Some).collect();
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some(vs),
-            compilation_options: Default::default(),
-            buffers: &buffers,
-        },
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fs),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: STAGE_DEPTH_FORMAT,
-            depth_write_enabled: Some(depth_write),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
 }
 
 fn draw_bind_group(

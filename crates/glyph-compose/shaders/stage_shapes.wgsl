@@ -19,6 +19,11 @@
 
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
+// Debug overdraw (`FLAG_DEBUG_OVERDRAW`): every fragment that would be written returns a constant
+// heat increment instead, drawn by the compositor's additive (One/One, no depth) debug pipelines
+// so overlapping draws accumulate toward warm orange/white.
+const FLAG_DEBUG_OVERDRAW: u32 = 64u;
+const OVERDRAW_HEAT: vec4<f32> = vec4<f32>(0.10, 0.035, 0.012, 0.10);
 
 struct Draw {
     view_proj: mat4x4<f32>,
@@ -172,6 +177,9 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         if c.a <= 1.0 / 1024.0 {
             discard;
         }
+        if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
         return c;
     }
 
@@ -196,6 +204,9 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
     let c = mix(fill, border, border_mix) * outer * clamp(draw.params.x, 0.0, 1.0);
     if c.a <= 1.0 / 1024.0 {
         discard;
+    }
+    if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+        return OVERDRAW_HEAT;
     }
     return c;
 }

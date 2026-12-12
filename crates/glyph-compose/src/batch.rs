@@ -27,6 +27,10 @@ pub const FLAG_FORCE_OPAQUE: u32 = 16;
 /// Shader flag bit (`stage_quad.wgsl`): `aux` is a texel source crop stretched across the quad
 /// (see [`DrawUniform::set_src_rect`]).
 pub const FLAG_SRC_RECT: u32 = 32;
+/// Shader flag bit (all three stage shaders): debug overdraw — every written fragment returns a
+/// constant heat increment, drawn by the additive debug pipelines (`1 << 6`: bit 5 is
+/// [`FLAG_SRC_RECT`]).
+pub const FLAG_DEBUG_OVERDRAW: u32 = 64;
 
 /// `ShapeInstance::style[3]`: draw the rect as a procedural floor grid.
 pub const SHAPE_MODE_GRID: f32 = 1.0;

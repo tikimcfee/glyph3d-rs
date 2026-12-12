@@ -3,24 +3,26 @@
 //! native `glyph-ui` HUD layer surfaces and command palette, Unix-socket `ControlPort`,
 //! smooth camera/strip interpolation, and multi-output `StageCompositor::render`.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::Vec2;
 use glyph_compose::{
-    ComposeFrame, HudLayerDraw, StageCompositor, StageTarget, SurfaceOverlay, WindowContent,
-    WindowDraw,
+    ComposeFrame, HudLayerDraw, SceneDump, StageCompositor, StageTarget, SurfaceOverlay,
+    WindowContent, WindowDraw,
 };
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{
-    CompositorMessage, ControlCommand, ControlResponse, SurfaceInput, SurfaceMessage, WmEvent,
+    CompositorMessage, ControlCommand, ControlResponse, DebugOverlayFlags, ShaderSource,
+    StageShaderKind, SurfaceInput, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_minimap, build_palette, build_status_bar, build_title_bar, MinimapModel, MinimapWindow,
-    MinimapWorkspace, StatusBarModel, ThemeTokens, TitleBarModel, UiDrawList,
+    build_minimap, build_palette, build_perf_hud, build_status_bar, build_title_bar, MinimapModel,
+    MinimapWindow, MinimapWorkspace, StatusBarModel, ThemeTokens, TitleBarModel, UiDrawList,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
@@ -37,14 +39,18 @@ use crate::anim::WindowAnimator;
 use crate::clipboard::HostClipboard;
 use crate::control_server::{handle_wm_control, ControlServer};
 use crate::drag::{DragController, DragCursorHint};
-use crate::fleet_bridge::{match_terminal_to_agent, status_pill, FleetBridge};
+use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
 use crate::input::{
     apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, match_wm_keybind,
     modifiers_from_winit, mouse_button_from_winit, HostKeyCommand, HoverOwner, HudHitRegion,
     PointerRouter, PopupHitRegion,
 };
 use crate::launcher::{parse_command_line, AppLauncher};
-use crate::metrics::{InspectInputs, StageMetrics};
+use crate::live_config::{
+    ensure_trusted_parent_dir, read_bounded_regular_file, reject_symlink_leaf, save_live_config,
+    ShaderFileChange, StageConfigPatch, StageLiveConfig, StageWatchers,
+};
+use crate::metrics::{FramePhases, InspectInputs, InspectTelemetry, StageMetrics};
 use crate::palette::{
     parse_palette_hit, running_app_command, CommandPalette, PaletteCommand, PaletteOutcome,
 };
@@ -63,10 +69,112 @@ use crate::state_store::{
 };
 use crate::StageOptions;
 
-const CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
 /// Command palette card size (logical px) and its top offset as a fraction of output height.
 const PALETTE_SIZE: (f32, f32) = (560.0, 360.0);
 const PALETTE_TOP_FRACTION: f32 = 0.18;
+
+static CAPTURE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn resolve_default_live_config_path(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("glyph3d").join("stage.json"));
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(home);
+        if cfg!(target_os = "macos") {
+            return Some(
+                base.join("Library")
+                    .join("Application Support")
+                    .join("glyph3d")
+                    .join("stage.json"),
+            );
+        }
+        return Some(base.join(".config").join("glyph3d").join("stage.json"));
+    }
+    None
+}
+
+fn default_live_config_path() -> Option<PathBuf> {
+    resolve_default_live_config_path(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn read_bounded_shader_file(path: &Path) -> Result<String, String> {
+    let bytes = read_bounded_regular_file(path)
+        .map_err(|e| format!("failed reading shader {}: {e}", path.display()))?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("shader {} is not valid UTF-8: {e}", path.display()))
+}
+
+fn verify_capture_target_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("capture path cannot be empty".to_owned());
+    }
+    let Some(base_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(format!("invalid capture path {}", path.display()));
+    };
+    if base_name.is_empty() {
+        return Err(format!("invalid capture path {}", path.display()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_trusted_parent_dir(parent, "capture")?;
+    }
+    reject_symlink_leaf(path, "capture")
+}
+
+fn write_png_atomic(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> Result<u64, String> {
+    verify_capture_target_path(path)?;
+    let img = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| format!("RGBA readback size mismatch for {width}x{height}"))?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    let bytes = encoded.into_inner();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid capture filename {}", path.display()))?;
+    let seq = CAPTURE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res: io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed writing temp capture {}: {err}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(err) = verify_capture_target_path(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed committing capture {} -> {}: {err}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(bytes.len() as u64)
+}
 
 /// Centered rect of the command palette overlay on an output of `viewport` logical size.
 #[must_use]
@@ -103,6 +211,23 @@ struct OutputHudIds {
     minimap: LayerSurfaceId,
 }
 
+struct PreparedWindow {
+    id: WindowId,
+    transform: glyph_wm::Transform3D,
+    bounds: glyph_wm::Bounds3D,
+    clip: Option<glyph_wm::ClipBox>,
+    focused: bool,
+    urgent: bool,
+    fullscreen: bool,
+    opacity: f32,
+    title_bar: UiDrawList,
+    screen: Option<(Arc<Screen>, (f32, f32))>,
+    texture: Option<glyph_port::ExternalTextureDesc>,
+    src_rect: Option<[f32; 4]>,
+    overlays: Vec<SurfaceOverlay>,
+    label: String,
+}
+
 /// Top-level `glyph-host` multi-output compositor application.
 pub struct StageApp {
     opts: StageOptions,
@@ -117,12 +242,31 @@ pub struct StageApp {
     drag: DragController,
     autosave: StateAutosave,
     state_path: PathBuf,
+    config_path: Option<PathBuf>,
+    live_config: StageLiveConfig,
+    config_gen: u64,
+    shader_gen: u64,
+    shader_errors: BTreeMap<StageShaderKind, String>,
+    config_error: Option<String>,
+    watchers: StageWatchers,
+    debug_overlay: DebugOverlayFlags,
+    env_profile_enabled: bool,
     theme: ThemeTokens,
     terminal_hub: Option<TerminalHub>,
     providers: HashMap<SurfaceId, HostProvider>,
     control_server: Option<ControlServer>,
     output_huds: HashMap<OutputId, OutputHudIds>,
     hud_hit_regions: HashMap<OutputId, Vec<HudHitRegion>>,
+    perf_hud_layer: LayerSurfaceId,
+    perf_hud_draws: HashMap<OutputId, UiDrawList>,
+    perf_hud_pointer_captured: bool,
+    last_scene_dumps: HashMap<OutputId, SceneDump>,
+    last_tick_phase_ms: f64,
+    last_providers_phase_ms: f64,
+    last_output_frame_at: HashMap<OutputId, Instant>,
+    output_continuous_frame: HashMap<OutputId, bool>,
+    prev_control_flow_poll: bool,
+    had_window_event: bool,
     window_titlebars: HashMap<WindowId, UiDrawList>,
     pointer_router: PointerRouter,
     wayland: WaylandManager,
@@ -167,6 +311,7 @@ impl StageApp {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
         let state_path = resolve_state_path(opts.state_path.as_deref(), &opts.termd_ns);
+        let config_path = opts.config_path.clone().or_else(default_live_config_path);
         Self {
             opts,
             proxy,
@@ -179,12 +324,31 @@ impl StageApp {
             drag: DragController::new(),
             autosave: StateAutosave::new(),
             state_path,
+            config_path,
+            live_config: StageLiveConfig::default(),
+            config_gen: 0,
+            shader_gen: 0,
+            shader_errors: BTreeMap::new(),
+            config_error: None,
+            watchers: StageWatchers::default(),
+            debug_overlay: DebugOverlayFlags::default(),
+            env_profile_enabled: false,
             theme: ThemeTokens::default(),
             terminal_hub: None,
             providers: HashMap::new(),
             control_server: None,
             output_huds: HashMap::new(),
             hud_hit_regions: HashMap::new(),
+            perf_hud_layer: LayerSurfaceId(u64::MAX - 1),
+            perf_hud_draws: HashMap::new(),
+            perf_hud_pointer_captured: false,
+            last_scene_dumps: HashMap::new(),
+            last_tick_phase_ms: 0.0,
+            last_providers_phase_ms: 0.0,
+            last_output_frame_at: HashMap::new(),
+            output_continuous_frame: HashMap::new(),
+            prev_control_flow_poll: false,
+            had_window_event: false,
             window_titlebars: HashMap::new(),
             pointer_router: PointerRouter::new(),
             wayland: WaylandManager::disabled(),
@@ -247,6 +411,7 @@ impl StageApp {
 
     fn boot(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let gpu = pollster::block_on(glyph_gpu::gpu::init(None));
+        self.env_profile_enabled = gpu.is_profiler_enabled();
         self.gpu = Some(gpu);
 
         // Open primary OS output window + initialize StageCompositor on its format.
@@ -322,6 +487,39 @@ impl StageApp {
         cb.request_host_sync();
         self.clipboard = Some(cb);
         self.palette_layer = self.alloc_layer_id();
+        self.perf_hud_layer = self.alloc_layer_id();
+
+        // Start optional zero-timer file watchers for `--stage-shader-dir` and live config.
+        // Always load/watch explicit `--stage-config`, and also load/watch the default config path
+        // when it already exists on disk so `PatchConfig --persist` survives restart consistently.
+        let watch_cfg_path = if self.opts.config_path.is_some() {
+            self.config_path.clone()
+        } else {
+            self.config_path.clone().filter(|p| p.is_file())
+        };
+        self.watchers = StageWatchers::start(
+            self.opts.shader_dir.clone(),
+            watch_cfg_path,
+            self.make_wake_fn(),
+        );
+        if let Some(initial_cfg) = self
+            .watchers
+            .config
+            .as_ref()
+            .and_then(|w| w.initial_contents())
+        {
+            self.apply_watched_config_text(&initial_cfg);
+        }
+        let initial_shaders = self
+            .watchers
+            .shaders
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.initial_shaders());
+        for (kind, src) in initial_shaders {
+            if let Err(err) = self.reload_shader_source(kind, ShaderSource::Inline(src)) {
+                log::warn!("glyph-host: initial shader {:?} failed: {err}", kind);
+            }
+        }
 
         // Connect to `g3d-termd` namespace (gracefully falls back offline if not running).
         let wake = self.make_wake_fn();
@@ -403,23 +601,33 @@ impl StageApp {
 
     fn hydrate_palette_dynamic(&mut self) {
         let mut dynamic: Vec<PaletteCommand> = Vec::new();
-        let agents = self.fleet.agents();
+        let local_host = self.fleet.local_host();
+        let agents: Vec<_> = self
+            .fleet
+            .agents()
+            .into_iter()
+            .filter(|a| match local_host.as_deref() {
+                Some(local) if !local.is_empty() => a.host.is_empty() || a.host == local,
+                _ => true,
+            })
+            .collect();
         if !agents.is_empty() {
             let mut agent_jumps: Vec<(String, PaletteCommand)> = Vec::new();
-            let mut seen_agents: HashSet<String> = HashSet::new();
+            let mut seen_agents: HashSet<(String, String)> = HashSet::new();
             for win in self.wm.windows.values() {
                 let Some(HostProvider::Terminal(term)) = self.providers.get(&win.surface) else {
                     continue;
                 };
                 if let Some(agent) = match_terminal_to_agent(&agents, term.termd_id(), &win.title) {
-                    if !seen_agents.insert(agent.name.clone()) {
+                    if !seen_agents.insert((agent.host.clone(), agent.name.clone())) {
                         continue;
                     }
                     let (pill, _) = status_pill(&agent.status);
+                    let safe_name = sanitize_badge_name(&agent.name);
                     agent_jumps.push((
-                        agent.name.clone(),
+                        safe_name.clone(),
                         PaletteCommand {
-                            label: format!("Agent: {} [{pill}]", agent.name),
+                            label: format!("Agent: {safe_name} [{pill}]"),
                             shortcut: "jump".to_owned(),
                             command: HostKeyCommand::Wm(WmAction::FocusWindow(win.id)),
                         },
@@ -1435,18 +1643,24 @@ impl StageApp {
                     log::warn!("glyph-host: KillApp({pid}) failed: {err}");
                 }
             }
+            HostKeyCommand::TogglePerfHud => {
+                let mut next = self.debug_overlay;
+                next.toggle_perf_hud();
+                self.set_debug_overlay(next);
+            }
         }
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
     }
 
-    fn drain_control_requests(&mut self) {
+    /// Drain pending control requests, returning `(handled_any, mutated_any)`.
+    fn drain_control_requests(&mut self) -> (bool, bool) {
         let pending = match self.control_server.as_ref() {
             Some(server) => server.drain_requests(),
-            None => return,
+            None => return (false, false),
         };
         if pending.is_empty() {
-            return;
+            return (false, false);
         }
         let mut mutated = false;
         for item in pending {
@@ -1489,6 +1703,11 @@ impl StageApp {
                     | ControlCommand::Inspect
                     | ControlCommand::ListApps
                     | ControlCommand::QueryAdapter { .. }
+                    | ControlCommand::SampleFrames { .. }
+                    | ControlCommand::SurfaceTree
+                    | ControlCommand::DumpScene { .. }
+                    | ControlCommand::CaptureOutput { .. }
+                    | ControlCommand::GetConfig
             );
             let resp = match item.request.command.clone() {
                 ControlCommand::SpawnTerminal { title, command } => {
@@ -1568,43 +1787,94 @@ impl StageApp {
                     }
                 }
                 ControlCommand::Inspect => {
-                    self.launcher.reap();
-                    let dmabuf_frames: u64 = self
-                        .providers
-                        .values()
-                        .map(HostProvider::dmabuf_frames_presented)
-                        .sum();
-                    let shm_frames: u64 = self
-                        .providers
-                        .values()
-                        .map(HostProvider::shm_frames_presented)
-                        .sum();
-                    let adapters = if self.fleet.is_enabled() {
-                        vec!["fleet".to_owned()]
-                    } else {
-                        Vec::new()
-                    };
-                    let inputs = InspectInputs {
-                        window_count: self.wm.windows.len(),
-                        output_count: self.wm.outputs.len(),
-                        workspace_count: self.wm.workspaces.len(),
-                        providers: ProviderCounts::count(self.providers.values()),
-                        gpu_textures: self
-                            .compositor
-                            .as_ref()
-                            .map_or(0, StageCompositor::texture_count),
-                        dmabuf_enabled: self.wayland.dmabuf_enabled(),
-                        dmabuf_frames,
-                        shm_frames,
-                        tracked_apps: self.launcher.registry().active_count(),
-                        cached_apps: self.launcher.cached_entries().len(),
-                        adapters,
-                    };
-                    match serde_json::to_value(self.metrics.snapshot(inputs)) {
+                    let inputs = self.build_inspect_inputs();
+                    let telemetry = self.build_inspect_telemetry();
+                    match serde_json::to_value(
+                        self.metrics.snapshot_with_telemetry(inputs, telemetry),
+                    ) {
                         Ok(val) => ControlResponse::ok(req_id, val),
                         Err(e) => {
                             ControlResponse::err(req_id, format!("inspect serialize failed: {e}"))
                         }
+                    }
+                }
+                ControlCommand::SampleFrames { reset, include_raw } => {
+                    let payload = self.metrics.sample_frames(reset, include_raw);
+                    match serde_json::to_value(payload) {
+                        Ok(val) => ControlResponse::ok(req_id, val),
+                        Err(e) => ControlResponse::err(
+                            req_id,
+                            format!("sample_frames serialize failed: {e}"),
+                        ),
+                    }
+                }
+                ControlCommand::SurfaceTree => {
+                    ControlResponse::ok(req_id, self.build_surface_tree())
+                }
+                ControlCommand::DumpScene { output_id } => {
+                    let target = output_id
+                        .or(self.wm.seat.active_output)
+                        .or_else(|| self.screens.output_ids().first().copied());
+                    let dump = target
+                        .and_then(|o| self.last_scene_dumps.get(&o).cloned())
+                        .or_else(|| {
+                            self.compositor
+                                .as_ref()
+                                .and_then(StageCompositor::inspect_last_plan)
+                        });
+                    match dump {
+                        Some(d) => match serde_json::to_value(d) {
+                            Ok(val) => ControlResponse::ok(req_id, val),
+                            Err(e) => ControlResponse::err(
+                                req_id,
+                                format!("dump_scene serialize failed: {e}"),
+                            ),
+                        },
+                        None => ControlResponse::err(req_id, "no rendered scene available yet"),
+                    }
+                }
+                ControlCommand::CaptureOutput { output_id, path } => {
+                    match self.capture_output_png(output_id, &path) {
+                        Ok(val) => ControlResponse::ok(req_id, val),
+                        Err(e) => ControlResponse::err(req_id, e),
+                    }
+                }
+                ControlCommand::SetDebugOverlay { flags } => {
+                    self.set_debug_overlay(flags);
+                    ControlResponse::ok(req_id, serde_json::json!({ "flags": self.debug_overlay }))
+                }
+                ControlCommand::ReloadShader { shader, source } => {
+                    match self.reload_shader_source(shader, source) {
+                        Ok(val) => ControlResponse::ok(req_id, val),
+                        Err(e) => {
+                            // Even on reload error, redraw so status bar / PerfHud notice updates.
+                            mutated = true;
+                            ControlResponse::err(req_id, e)
+                        }
+                    }
+                }
+                ControlCommand::GetConfig => ControlResponse::ok(
+                    req_id,
+                    serde_json::json!({
+                        "gen": self.config_gen,
+                        "config": self.live_config,
+                        "error": self.config_error,
+                    }),
+                ),
+                ControlCommand::PatchConfig { patch, persist } => {
+                    match StageConfigPatch::from_json_value(patch)
+                        .and_then(|p| p.apply_to(&self.live_config))
+                        .and_then(|next| self.apply_live_config(next, persist))
+                    {
+                        Ok(gen) => ControlResponse::ok(
+                            req_id,
+                            serde_json::json!({
+                                "gen": gen,
+                                "persisted": persist,
+                                "config": self.live_config,
+                            }),
+                        ),
+                        Err(e) => ControlResponse::err(req_id, e),
                     }
                 }
                 ControlCommand::ListApps => {
@@ -1650,6 +1920,7 @@ impl StageApp {
             self.drain_wm_effects();
             self.screens.mark_redraw_all();
         }
+        (true, mutated)
     }
 
     fn poll_providers(&mut self, dt_secs: f32) -> bool {
@@ -1841,15 +2112,25 @@ impl StageApp {
     }
 
     fn step_animations(&mut self, dt_secs: f32) -> bool {
+        let anim_enabled = self.live_config.anim.enabled;
         let dt = dt_secs.clamp(0.0, 0.1);
-        // `WmState::tick` is the single owner of workspace `view_offset` easing and re-placement.
-        let mut animating = self.wm.tick(dt);
-        if animating {
-            self.drain_wm_effects();
-        }
-        animating |= self
-            .animator
-            .sync_and_step(&self.wm, dt, self.drag.active_window());
+        let mut animating = if anim_enabled {
+            // `WmState::tick` is the single owner of workspace `view_offset` easing and re-placement.
+            let wm_moved = self.wm.tick(dt);
+            if wm_moved {
+                self.drain_wm_effects();
+            }
+            wm_moved
+                | self
+                    .animator
+                    .sync_and_step(&self.wm, dt, self.drag.active_window())
+        } else {
+            if self.wm.snap_views() {
+                self.drain_wm_effects();
+            }
+            self.animator.snap_all(&self.wm);
+            false
+        };
 
         // Sync each output's target camera to the active workspace's output anchor (never adding
         // `view_offset`, which `WmState` already applies to window poses, and never shifting Y by
@@ -1868,8 +2149,12 @@ impl StageApp {
                     screen.target_camera.target.x = anchor.x + screen.logical_size.0 * 0.5;
                     screen.target_camera.target.y = anchor.y - screen.logical_size.1 * 0.5;
                     screen.target_camera.target.z = anchor.z;
-                    if screen.step_camera(dt) {
-                        animating = true;
+                    if anim_enabled {
+                        if screen.step_camera(dt) {
+                            animating = true;
+                        }
+                    } else {
+                        screen.snap_camera();
                     }
                 }
             }
@@ -1879,6 +2164,17 @@ impl StageApp {
     }
 
     fn render_offscreen_providers(&mut self) -> bool {
+        // Avoid accumulating unresolved `GpuProfiler` timestamp queries on minimized 0x0 windows
+        // where `render_output` skips presenting and never calls `end_frame()`.
+        let any_visible_output = self.screens.output_ids().into_iter().any(|out_id| {
+            self.screens.get(out_id).is_some_and(|s| {
+                let sz = s.window.inner_size();
+                sz.width > 0 && sz.height > 0
+            })
+        });
+        if !any_visible_output {
+            return false;
+        }
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return false;
         };
@@ -1893,7 +2189,7 @@ impl StageApp {
     }
 
     fn build_hud_for_output(
-        &self,
+        &mut self,
         output_id: OutputId,
     ) -> Vec<(LayerSurfaceId, Rect2D, UiDrawList)> {
         let Some(out) = self.wm.outputs.get(&output_id) else {
@@ -1928,6 +2224,7 @@ impl StageApp {
             projection_label,
             overview: out.overview,
             window_count: self.wm.windows.len(),
+            notice: self.status_bar_notice(),
         };
 
         let minimap_workspaces: Vec<MinimapWorkspace> = out
@@ -2003,58 +2300,550 @@ impl StageApp {
             );
             built.push((self.palette_layer, rect, dl));
         }
+
+        // Native `glyph-ui` PerfHud card (`Mod+F1` / `SetDebugOverlay { perf_hud: true }`).
+        if self.debug_overlay.perf_hud && active_output == Some(output_id) {
+            let inputs = self.build_inspect_inputs_readonly();
+            let telemetry = self.build_inspect_telemetry();
+            let perf_model = self.metrics.build_perf_hud_model(&inputs, &telemetry);
+            let dl = build_perf_hud(&perf_model, out.logical_size, &self.theme);
+            self.perf_hud_draws.insert(output_id, dl.clone());
+            built.push((
+                self.perf_hud_layer,
+                Rect2D::new(0.0, 0.0, out.logical_size.0, out.logical_size.1),
+                dl,
+            ));
+        } else {
+            self.perf_hud_draws.remove(&output_id);
+        }
         built
     }
 
-    fn render_output(&mut self, output_id: OutputId) {
-        if self.screens.get(output_id).is_some_and(|s| {
-            let sz = s.window.inner_size();
-            sz.width == 0 || sz.height == 0
-        }) {
-            return;
+    fn status_bar_notice(&self) -> Option<(String, [f32; 4])> {
+        if !self.shader_errors.is_empty() {
+            let label = if self.shader_errors.len() == 1 {
+                "SHD ERR".to_owned()
+            } else {
+                format!("SHD ERR ({})", self.shader_errors.len())
+            };
+            return Some((label, [0.96, 0.34, 0.28, 1.0]));
         }
-        let built_huds = self.build_hud_for_output(output_id);
-        let hit_regions: Vec<HudHitRegion> = built_huds
-            .iter()
-            .map(|(layer_id, rect, dl)| HudHitRegion {
-                layer_id: *layer_id,
-                rect: *rect,
-                draw_list: dl.clone(),
+        if self.config_error.is_some() {
+            return Some(("CFG ERR".to_owned(), [0.96, 0.68, 0.24, 1.0]));
+        }
+        None
+    }
+
+    fn build_inspect_inputs_readonly(&self) -> InspectInputs {
+        let dmabuf_frames: u64 = self
+            .providers
+            .values()
+            .map(HostProvider::dmabuf_frames_presented)
+            .sum();
+        let shm_frames: u64 = self
+            .providers
+            .values()
+            .map(HostProvider::shm_frames_presented)
+            .sum();
+        let adapters = if self.fleet.is_enabled() {
+            vec!["fleet".to_owned()]
+        } else {
+            Vec::new()
+        };
+        InspectInputs {
+            window_count: self.wm.windows.len(),
+            output_count: self.wm.outputs.len(),
+            workspace_count: self.wm.workspaces.len(),
+            providers: ProviderCounts::count(self.providers.values()),
+            gpu_textures: self
+                .compositor
+                .as_ref()
+                .map_or(0, StageCompositor::texture_count),
+            dmabuf_enabled: self.wayland.dmabuf_enabled(),
+            dmabuf_frames,
+            shm_frames,
+            tracked_apps: self.launcher.registry().active_count(),
+            cached_apps: self.launcher.cached_entries().len(),
+            adapters,
+        }
+    }
+
+    fn build_inspect_inputs(&mut self) -> InspectInputs {
+        self.launcher.reap();
+        self.build_inspect_inputs_readonly()
+    }
+
+    fn build_inspect_telemetry(&self) -> InspectTelemetry {
+        let mut telemetry = InspectTelemetry {
+            compose_stats: self
+                .compositor
+                .as_ref()
+                .map_or_default(StageCompositor::stats),
+            gpu_memory: self
+                .compositor
+                .as_ref()
+                .map_or_default(StageCompositor::gpu_memory_stats),
+            device_memory: None,
+            gpu_passes_ms: self
+                .compositor
+                .as_ref()
+                .map_or_else(BTreeMap::new, StageCompositor::last_gpu_passes_ms),
+            config_gen: self.config_gen,
+            shader_gen: self.shader_gen,
+            shader_errors: self
+                .shader_errors
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+                .collect(),
+            config_error: self.config_error.clone(),
+        };
+        if let Some(gpu) = self.gpu.as_ref() {
+            telemetry = telemetry.with_adapter_memory(&gpu.adapter);
+        }
+        telemetry
+    }
+
+    fn apply_live_config(&mut self, next: StageLiveConfig, persist: bool) -> Result<u64, String> {
+        next.validate()?;
+        // Persist FIRST before mutating any in-memory subsystem so a failed `--persist` leaves
+        // live WM/animator/compositor state and `GetConfig` 100% consistent.
+        if persist {
+            let target = self.config_path.clone().ok_or_else(|| {
+                "cannot persist live config: no config path configured (pass --stage-config or set XDG_CONFIG_HOME/HOME)".to_owned()
+            })?;
+            save_live_config(&target, &next)?;
+            if let Some(watch) = self.watchers.config.as_mut() {
+                if watch.path() == target {
+                    watch.record_written_config(&next);
+                }
+            }
+        }
+        let bar_height_changed = (next.theme.bar_height - self.theme.bar_height).abs() > 1e-3;
+        let titlebar_height_changed =
+            (next.theme.titlebar_height - self.theme.titlebar_height).abs() > 1e-3;
+        self.wm.apply_config(next.wm.clone())?;
+        self.animator.set_config(next.anim.clone())?;
+        self.screens
+            .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
+        self.theme = next.theme.clone();
+        if bar_height_changed {
+            for ids in self.output_huds.values() {
+                if let Some(layer) = self.wm.layers.get_mut(&ids.status_bar) {
+                    layer.size.1 = self.theme.bar_height;
+                    layer.exclusive_zone = self.theme.bar_height;
+                }
+            }
+            self.wm.relayout_all();
+        }
+        if titlebar_height_changed {
+            self.wm.force_reconfigure_all();
+        }
+        if !next.anim.enabled {
+            self.wm.snap_views();
+            self.animator.snap_all(&self.wm);
+            let output_ids = self.screens.output_ids();
+            for out_id in output_ids {
+                if let (Some(out), Some(anchor)) = (
+                    self.wm.outputs.get(&out_id),
+                    self.wm.active_output_anchor(out_id),
+                ) {
+                    let overview = out.overview;
+                    let proj = self.wm.projection;
+                    if let Some(screen) = self.screens.get_mut(out_id) {
+                        screen.target_camera.projection = proj;
+                        screen.target_camera.zoom = if overview { 0.55 } else { 1.0 };
+                        screen.target_camera.target.x = anchor.x + screen.logical_size.0 * 0.5;
+                        screen.target_camera.target.y = anchor.y - screen.logical_size.1 * 0.5;
+                        screen.target_camera.target.z = anchor.z;
+                        screen.snap_camera();
+                    }
+                }
+            }
+        }
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.set_theme(self.theme.clone());
+            comp.set_floor_grid(next.compose.floor_grid);
+        }
+        self.live_config = next;
+        self.config_error = None;
+        self.config_gen = self.config_gen.saturating_add(1);
+        if let Some(srv) = self.control_server.as_ref() {
+            srv.broadcast_event(&WmEvent::ConfigReloaded {
+                gen: self.config_gen,
+            });
+        }
+        self.drain_wm_effects();
+        self.screens.mark_redraw_all();
+        Ok(self.config_gen)
+    }
+
+    fn apply_watched_config_text(&mut self, raw: &str) {
+        match StageLiveConfig::from_json_str(raw).and_then(|cfg| self.apply_live_config(cfg, false))
+        {
+            Ok(gen) => {
+                log::info!("glyph-host: live config reloaded (gen={gen})");
+            }
+            Err(err) => {
+                log::warn!("glyph-host: watched config reload rejected: {err}");
+                self.config_error = Some(err);
+                self.screens.mark_redraw_all();
+            }
+        }
+    }
+
+    fn reload_shader_source(
+        &mut self,
+        shader: StageShaderKind,
+        source: ShaderSource,
+    ) -> Result<serde_json::Value, String> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| "GPU context not initialized".to_owned())?;
+        let comp = self
+            .compositor
+            .as_mut()
+            .ok_or_else(|| "StageCompositor not initialized".to_owned())?;
+        let res = match source {
+            ShaderSource::Inline(src) => comp.reload_shader(&gpu.device, shader, &src),
+            ShaderSource::Path(path_str) => match read_bounded_shader_file(Path::new(&path_str)) {
+                Ok(src) => comp.reload_shader(&gpu.device, shader, &src),
+                Err(err) => Err(err),
+            },
+            ShaderSource::ResetBuiltin => comp.reset_shader(&gpu.device, shader),
+        };
+        match res {
+            Ok(report) => {
+                self.shader_errors.remove(&shader);
+                self.shader_gen = self.shader_gen.saturating_add(1);
+                comp.save_pipeline_cache();
+                if let Some(srv) = self.control_server.as_ref() {
+                    srv.broadcast_event(&WmEvent::ShaderReloaded {
+                        shader,
+                        gen: self.shader_gen,
+                        ok: true,
+                        error: None,
+                    });
+                }
+                self.screens.mark_redraw_all();
+                Ok(serde_json::json!({
+                    "shader": report.shader,
+                    "gen": self.shader_gen,
+                    "compile_ms": report.compile_ms,
+                    "formats_rebuilt": report.formats_rebuilt,
+                }))
+            }
+            Err(err) => {
+                self.shader_errors.insert(shader, err.clone());
+                if let Some(srv) = self.control_server.as_ref() {
+                    srv.broadcast_event(&WmEvent::ShaderReloaded {
+                        shader,
+                        gen: self.shader_gen,
+                        ok: false,
+                        error: Some(err.clone()),
+                    });
+                }
+                self.screens.mark_redraw_all();
+                Err(err)
+            }
+        }
+    }
+
+    fn set_debug_overlay(&mut self, mut flags: DebugOverlayFlags) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            if flags.gpu_timestamps {
+                if !gpu.enable_profiler() {
+                    log::warn!("glyph-host: GPU timestamp profiler unavailable on this adapter");
+                    flags.gpu_timestamps = false;
+                }
+            } else if !self.env_profile_enabled {
+                gpu.disable_profiler();
+            }
+        }
+        self.debug_overlay = flags;
+        if !flags.perf_hud {
+            self.perf_hud_draws.clear();
+            self.perf_hud_pointer_captured = false;
+        }
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.set_debug_overlay(flags);
+        }
+        if let Some(srv) = self.control_server.as_ref() {
+            srv.broadcast_event(&WmEvent::DebugOverlayChanged { flags });
+        }
+        self.screens.mark_redraw_all();
+    }
+
+    fn drain_watchers(&mut self) -> bool {
+        let mut changed = false;
+        let shader_edits = self.watchers.take_changed_shaders();
+        for (kind, change) in shader_edits {
+            changed = true;
+            let source = match change {
+                ShaderFileChange::Updated(src) => ShaderSource::Inline(src),
+                ShaderFileChange::Removed => ShaderSource::ResetBuiltin,
+            };
+            if let Err(err) = self.reload_shader_source(kind, source) {
+                log::warn!("glyph-host: live shader {:?} reload failed: {err}", kind);
+            }
+        }
+        if let Some(raw_cfg) = self.watchers.take_changed_config() {
+            changed = true;
+            self.apply_watched_config_text(&raw_cfg);
+        }
+        changed
+    }
+
+    fn build_surface_tree(&self) -> serde_json::Value {
+        let outputs: Vec<serde_json::Value> = self
+            .wm
+            .outputs
+            .values()
+            .map(|out| {
+                let (working_area, _) = self.wm.layers_for_output(out.id);
+                let mut hud_layers: Vec<serde_json::Value> = self
+                    .hud_hit_regions
+                    .get(&out.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|hr| {
+                        let hit_boxes: Vec<serde_json::Value> = hr
+                            .draw_list
+                            .hit_boxes
+                            .iter()
+                            .map(|hb| {
+                                serde_json::json!({
+                                    "id": hb.id,
+                                    "rect": hb.rect,
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "layer_id": hr.layer_id.0,
+                            "rect": [hr.rect.x, hr.rect.y, hr.rect.width, hr.rect.height],
+                            "rects": hr.draw_list.rects.len(),
+                            "texts": hr.draw_list.texts.len(),
+                            "hit_boxes": hit_boxes,
+                        })
+                    })
+                    .collect();
+                if let Some(perf_dl) = self.perf_hud_draws.get(&out.id) {
+                    let card_rect = perf_dl
+                        .rects
+                        .first()
+                        .map_or([0.0, 0.0, out.logical_size.0, out.logical_size.1], |r| r.rect);
+                    let hit_boxes: Vec<serde_json::Value> = perf_dl
+                        .hit_boxes
+                        .iter()
+                        .map(|hb| serde_json::json!({ "id": hb.id, "rect": hb.rect }))
+                        .collect();
+                    hud_layers.push(serde_json::json!({
+                        "layer_id": self.perf_hud_layer.0,
+                        "kind": "perf_hud",
+                        "rect": card_rect,
+                        "rects": perf_dl.rects.len(),
+                        "texts": perf_dl.texts.len(),
+                        "hit_boxes": hit_boxes,
+                    }));
+                }
+
+                let workspaces: Vec<serde_json::Value> = out
+                    .workspaces
+                    .iter()
+                    .filter_map(|ws_id| {
+                        let ws = self.wm.workspaces.get(ws_id)?;
+                        let windows: Vec<serde_json::Value> = ws
+                            .layout
+                            .windows()
+                            .into_iter()
+                            .chain(ws.floating.iter().copied())
+                            .filter_map(|wid| {
+                                let w = self.wm.windows.get(&wid)?;
+                                let anim = self.animator.visual_window(w);
+                                let provider = self.providers.get(&w.surface);
+                                let provider_kind = match provider {
+                                    Some(HostProvider::Terminal(_)) => "terminal",
+                                    Some(HostProvider::Scene3D(_)) => "scene3d",
+                                    Some(HostProvider::Wayland(_)) => "wayland",
+                                    Some(HostProvider::ExternalRing(_)) => "external_ring",
+                                    Some(HostProvider::RemoteStream(_)) => "remote_stream",
+                                    None => "none",
+                                };
+                                let texture = provider.and_then(|p| {
+                                    let desc = p.as_provider().external_texture()?;
+                                    Some(serde_json::json!({
+                                        "texture_id": desc.texture_id,
+                                        "size_px": [desc.width, desc.height],
+                                        "expect_px": [desc.expect_px.0, desc.expect_px.1],
+                                        "premultiplied": desc.premultiplied,
+                                        "src_rect": p.as_provider().texture_src_rect(),
+                                    }))
+                                });
+                                let terminal = match provider {
+                                    Some(HostProvider::Terminal(t)) => {
+                                        let scr = provider
+                                            .and_then(|p| p.as_provider().cell_screen());
+                                        Some(serde_json::json!({
+                                            "termd_id": t.termd_id(),
+                                            "cols": scr.as_ref().map_or(0, |s| s.cols),
+                                            "rows": scr.as_ref().map_or(0, |s| s.rows),
+                                            "generation": scr.as_ref().map_or(0, |s| s.generation),
+                                        }))
+                                    }
+                                    _ => None,
+                                };
+                                let wayland = match provider {
+                                    Some(HostProvider::Wayland(_)) => Some(serde_json::json!({
+                                        "overlay_count": provider.map_or(0, |p| p.overlays().len()),
+                                        "dmabuf_frames": provider.map_or(0, HostProvider::dmabuf_frames_presented),
+                                        "shm_frames": provider.map_or(0, HostProvider::shm_frames_presented),
+                                    })),
+                                    _ => None,
+                                };
+                                Some(serde_json::json!({
+                                    "id": w.id.0,
+                                    "surface_id": w.surface.0,
+                                    "title": w.title,
+                                    "app_id": w.app_id,
+                                    "visible": w.visible,
+                                    "floating": ws.floating.contains(&wid),
+                                    "focused": w.flags.focused,
+                                    "urgent": w.flags.urgent,
+                                    "fullscreen": w.flags.fullscreen,
+                                    "local_rect": [w.local_rect.x, w.local_rect.y, w.local_rect.width, w.local_rect.height],
+                                    "pose_translation": w.pose.translation.to_array(),
+                                    "animated_translation": anim.transform.translation.to_array(),
+                                    "bounds": [anim.bounds.width, anim.bounds.height, anim.bounds.depth],
+                                    "has_clip": anim.clip.is_some(),
+                                    "opacity": anim.opacity,
+                                    "provider_kind": provider_kind,
+                                    "texture": texture,
+                                    "terminal": terminal,
+                                    "wayland": wayland,
+                                }))
+                            })
+                            .collect();
+                        Some(serde_json::json!({
+                            "id": ws.id.0,
+                            "name": ws.name,
+                            "active": *ws_id == out.active_workspace,
+                            "view_offset": ws.view_offset,
+                            "target_view_offset": ws.target_view_offset,
+                            "fullscreen_window": ws.fullscreen_window.map(|w| w.0),
+                            "windows": windows,
+                        }))
+                    })
+                    .collect();
+                serde_json::json!({
+                    "id": out.id.0,
+                    "name": out.name,
+                    "logical_size": [out.logical_size.0, out.logical_size.1],
+                    "scale_factor": out.scale_factor,
+                    "position": [out.position.0, out.position.1],
+                    "active_workspace": out.active_workspace.0,
+                    "overview": out.overview,
+                    "projection": self.wm.projection,
+                    "working_area": [working_area.x, working_area.y, working_area.width, working_area.height],
+                    "workspaces": workspaces,
+                    "hud_layers": hud_layers,
+                })
             })
             .collect();
-        self.hud_hit_regions.insert(output_id, hit_regions);
+        serde_json::json!({
+            "active_output": self.wm.seat.active_output.map(|o| o.0),
+            "keyboard_focus": self.wm.seat.keyboard_focus.map(|w| w.0),
+            "debug_overlay": self.debug_overlay,
+            "outputs": outputs,
+        })
+    }
 
+    fn capture_output_png(
+        &mut self,
+        output_id: Option<OutputId>,
+        path_str: &str,
+    ) -> Result<serde_json::Value, String> {
+        let target_out = output_id
+            .or(self.wm.seat.active_output)
+            .or_else(|| self.screens.output_ids().first().copied())
+            .ok_or_else(|| "no active output available for capture".to_owned())?;
+        // Validate output and GPU readiness BEFORE creating any parent directories on disk.
+        let (width, height, scale_factor, camera) = {
+            let Some(out) = self.wm.outputs.get(&target_out) else {
+                return Err(format!("unknown output {}", target_out.0));
+            };
+            if let Some(scr) = self.screens.get(target_out) {
+                let (pw, ph) = scr.physical_size();
+                (pw.max(1), ph.max(1), scr.scale_factor.max(0.5), scr.camera)
+            } else {
+                let sf = out.scale_factor.max(0.5);
+                (
+                    (out.logical_size.0 * sf).round().max(1.0) as u32,
+                    (out.logical_size.1 * sf).round().max(1.0) as u32,
+                    sf,
+                    default_camera_for_viewport(out.logical_size),
+                )
+            }
+        };
+        if self.gpu.is_none() || self.compositor.is_none() {
+            return Err("GPU compositor not initialized".to_owned());
+        }
+
+        let path = PathBuf::from(path_str);
+        verify_capture_target_path(&path)?;
+
+        let built_huds = self.build_hud_for_output(target_out);
+        let prepared = self.prepare_output_windows(target_out);
+        let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
+        let clear_color = self.live_config.compose.clear_color;
+
+        let window_draws = Self::build_window_draws(&prepared, self.theme.bg_panel.0);
+        let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
+            .iter()
+            .map(|(layer_id, rect, dl)| HudLayerDraw {
+                layer_id: *layer_id,
+                rect: *rect,
+                draw_list: dl,
+            })
+            .collect();
+        let compose_frame = ComposeFrame {
+            output_id: target_out,
+            camera,
+            clear_color,
+            windows: &window_draws,
+            hud_layers: &hud_draws,
+            drag_hint,
+        };
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
-            return;
+            return Err("GPU compositor not initialized".to_owned());
         };
-        let Some(out) = self.wm.outputs.get(&output_id) else {
-            return;
-        };
+        let rgba = compositor.try_render_to_rgba_scaled(
+            gpu,
+            width,
+            height,
+            scale_factor,
+            &compose_frame,
+        )?;
+        let bytes = write_png_atomic(&path, width, height, rgba)?;
+        Ok(serde_json::json!({
+            "output_id": target_out.0,
+            "path": path.display().to_string(),
+            "width": width,
+            "height": height,
+            "scale_factor": scale_factor,
+            "bytes": bytes,
+        }))
+    }
 
-        // Collect visible windows for this output.
+    fn prepare_output_windows(&mut self, output_id: OutputId) -> Vec<PreparedWindow> {
+        let Some(out) = self.wm.outputs.get(&output_id) else {
+            return Vec::new();
+        };
         let ws_ids: Vec<WorkspaceId> =
             if out.overview || self.wm.projection == CameraProjection::Perspective {
                 out.workspaces.clone()
             } else {
                 vec![out.active_workspace]
             };
-
-        struct PreparedWindow {
-            id: WindowId,
-            transform: glyph_wm::Transform3D,
-            bounds: glyph_wm::Bounds3D,
-            clip: Option<glyph_wm::ClipBox>,
-            focused: bool,
-            urgent: bool,
-            fullscreen: bool,
-            opacity: f32,
-            title_bar: UiDrawList,
-            screen: Option<(Arc<Screen>, (f32, f32))>,
-            texture: Option<glyph_port::ExternalTextureDesc>,
-            src_rect: Option<[f32; 4]>,
-            overlays: Vec<SurfaceOverlay>,
-            label: String,
-        }
 
         let mut prepared = Vec::new();
         for ws_id in ws_ids {
@@ -2128,8 +2917,14 @@ impl StageApp {
                 });
             }
         }
+        prepared
+    }
 
-        let window_draws: Vec<WindowDraw<'_>> = prepared
+    fn build_window_draws(
+        prepared: &[PreparedWindow],
+        placeholder_color: [f32; 4],
+    ) -> Vec<WindowDraw<'_>> {
+        prepared
             .iter()
             .map(|pw| {
                 let content = if let Some((screen, cell_size)) = &pw.screen {
@@ -2148,7 +2943,7 @@ impl StageApp {
                     }
                 } else {
                     WindowContent::Placeholder {
-                        color: self.theme.bg_panel.0,
+                        color: placeholder_color,
                         label: &pw.label,
                     }
                 };
@@ -2165,8 +2960,41 @@ impl StageApp {
                     overlays: &pw.overlays,
                 }
             })
-            .collect();
+            .collect()
+    }
 
+    fn render_output(&mut self, output_id: OutputId) {
+        if self.screens.get(output_id).is_some_and(|s| {
+            let sz = s.window.inner_size();
+            sz.width == 0 || sz.height == 0
+        }) {
+            return;
+        }
+        let hud_t0 = Instant::now();
+        let built_huds = self.build_hud_for_output(output_id);
+        // Exclude `perf_hud_layer` (whose bounds cover the whole output) from `hud_hit_regions`
+        // so clicks outside the floating card pass through to windows underneath; `close_perf_hud`
+        // is handled explicitly in `MouseInput`.
+        let perf_hud_layer = self.perf_hud_layer;
+        let hit_regions: Vec<HudHitRegion> = built_huds
+            .iter()
+            .filter(|(layer_id, _, _)| *layer_id != perf_hud_layer)
+            .map(|(layer_id, rect, dl)| HudHitRegion {
+                layer_id: *layer_id,
+                rect: *rect,
+                draw_list: dl.clone(),
+            })
+            .collect();
+        self.hud_hit_regions.insert(output_id, hit_regions);
+
+        let prepared = self.prepare_output_windows(output_id);
+        let hud_build_ms = hud_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
+            return;
+        };
+
+        let window_draws = Self::build_window_draws(&prepared, self.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
             .iter()
             .map(|(layer_id, rect, dl)| HudLayerDraw {
@@ -2180,6 +3008,7 @@ impl StageApp {
             return;
         };
 
+        let acquire_t0 = Instant::now();
         let frame_tex = match screen.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
@@ -2197,10 +3026,9 @@ impl StageApp {
                 return;
             }
         };
+        let acquire_ms = acquire_t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Start CPU render timing AFTER swapchain acquire so Fifo vsync wait does not inflate
-        // render_ms percentiles.
-        let frame_start = Instant::now();
+        let compose_t0 = Instant::now();
         let color_view = frame_tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2217,18 +3045,54 @@ impl StageApp {
         let compose_frame = ComposeFrame {
             output_id,
             camera: screen.camera,
-            clear_color: CLEAR_COLOR,
+            clear_color: self.live_config.compose.clear_color,
             windows: &window_draws,
             hud_layers: &hud_draws,
             drag_hint,
         };
 
         compositor.render(gpu, target, &compose_frame);
+        let compose_ms = compose_t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(dump) = compositor.inspect_last_plan() {
+            self.last_scene_dumps.insert(output_id, dump);
+        }
+
+        let present_t0 = Instant::now();
         gpu.queue.present(frame_tex);
+        let present_ms = present_t0.elapsed().as_secs_f64() * 1000.0;
         screen.needs_redraw = false;
-        self.metrics
-            .record_output_frame(output_id, Instant::now(), frame_start.elapsed());
+
+        let rel_t0 = Instant::now();
         self.flush_completed_gpu_releases();
+        let gpu_release_ms = rel_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let frame_now = Instant::now();
+        let dt_ms = self
+            .last_output_frame_at
+            .insert(output_id, frame_now)
+            .map_or(0.0, |prev| {
+                frame_now.saturating_duration_since(prev).as_secs_f64() * 1000.0
+            });
+        let was_continuous = self
+            .output_continuous_frame
+            .get(&output_id)
+            .copied()
+            .unwrap_or(false);
+        self.output_continuous_frame
+            .insert(output_id, self.prev_control_flow_poll);
+        let phases = FramePhases {
+            tick_ms: std::mem::take(&mut self.last_tick_phase_ms),
+            providers_ms: std::mem::take(&mut self.last_providers_phase_ms),
+            hud_build_ms,
+            acquire_ms,
+            compose_ms,
+            present_ms,
+            gpu_release_ms,
+            dt_ms,
+            after_idle: !was_continuous,
+        };
+        self.metrics
+            .record_output_frame_phases(output_id, frame_now, phases);
 
         // Pace nested Wayland clients at display refresh: complete their frame callbacks
         // and flush immediately so 60/120fps clients never stall a full turn.
@@ -2260,6 +3124,12 @@ impl StageApp {
     }
 
     fn tick_and_schedule(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.prev_control_flow_poll {
+            // We woke from an idle `Wait`/`WaitUntil` pause: mark the next frame on every output
+            // as `after_idle` so the idle gap never counts as frame-pacing jank.
+            self.output_continuous_frame.clear();
+        }
+        let had_window_event = std::mem::take(&mut self.had_window_event);
         if self.pending_add_output {
             self.pending_add_output = false;
             let size = self.opts.window_size;
@@ -2268,7 +3138,8 @@ impl StageApp {
             }
         }
 
-        let now = Instant::now();
+        let tick_t0 = Instant::now();
+        let now = tick_t0;
         let dt = now
             .duration_since(self.last_tick)
             .as_secs_f32()
@@ -2289,7 +3160,13 @@ impl StageApp {
             self.wayland
                 .send(glyph_wayland::WaylandCommand::SetSelection { text });
         }
-        self.drain_control_requests();
+        let watchers_dirty = self.drain_watchers();
+        // Run `drain_control_requests` BEFORE recording this turn's wake so read-only `Inspect`
+        // queries on an idle compositor honestly observe `wake_hz == 0.0` rather than counting
+        // their own probe wakeup.
+        let (ctrl_handled, ctrl_mutated) = self.drain_control_requests();
+
+        let providers_t0 = Instant::now();
         let wayland_events = self.drain_wayland_events();
         let ring_events = self.drain_frame_ring_events();
         let mut wayland_frame_requested = false;
@@ -2311,21 +3188,36 @@ impl StageApp {
         self.flush_completed_gpu_releases();
         let any_provider_animating = self.providers.values().any(HostProvider::is_animating);
 
-        if self.autosave.take_if_due(now) {
+        let providers_ms = providers_t0.elapsed().as_secs_f64() * 1000.0;
+        let tick_ms = (tick_t0.elapsed().as_secs_f64() * 1000.0 - providers_ms).max(0.0);
+        self.last_tick_phase_ms = tick_ms;
+        self.last_providers_phase_ms = providers_ms;
+
+        let autosave_ran = self.autosave.take_if_due(now);
+        if autosave_ran {
             self.save_state_now();
         }
 
-        if providers_dirty
+        let redraw_needed = providers_dirty
             || animating
             || offscreen_rendered
             || pixels_uploaded
             || any_provider_animating
             || fleet_dirty
-        {
+            || watchers_dirty;
+        if redraw_needed {
             self.screens.mark_redraw_all();
         }
 
-        if animating || any_provider_animating {
+        let only_readonly_control =
+            ctrl_handled && !ctrl_mutated && !had_window_event && !redraw_needed && !autosave_ran;
+        if !only_readonly_control {
+            self.metrics.record_wake(now);
+        }
+
+        let will_poll = animating || any_provider_animating;
+        self.prev_control_flow_poll = will_poll;
+        if will_poll {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
             // Bounded short wakeup while a GPU submission completes so `device.poll(Poll)`
@@ -2367,6 +3259,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
         }
         self.flush_completed_gpu_releases();
+        if let Some(comp) = self.compositor.as_ref() {
+            comp.save_pipeline_cache();
+        }
+        self.watchers = StageWatchers::default();
         // Drop `FleetBridge` and `HostClipboard` (joining worker threads) and every OS window
         // BEFORE winit disconnects `wl_display`.
         self.fleet = FleetBridge::disabled();
@@ -2384,8 +3280,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: HostUserEvent) {
-        self.tick_and_schedule(event_loop);
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: HostUserEvent) {
+        // `winit` always invokes `about_to_wait` right after delivering `user_event`; deferring
+        // `tick_and_schedule` there avoids running two full ticks and 2x-counting `wake_hz`.
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -2404,6 +3301,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         let Some(output_id) = self.screens.output_for_window(window_id) else {
             return;
         };
+        self.had_window_event = true;
 
         match event {
             WindowEvent::CloseRequested => {
@@ -2417,6 +3315,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 }
                 if let Some(closed_out) = self.screens.close_window(window_id) {
                     self.hud_hit_regions.remove(&closed_out);
+                    self.perf_hud_draws.remove(&closed_out);
+                    self.last_scene_dumps.remove(&closed_out);
+                    self.last_output_frame_at.remove(&closed_out);
+                    self.output_continuous_frame.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
                     self.last_cursor.remove(&closed_out);
                     self.metrics.remove_output(closed_out);
@@ -2460,6 +3362,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 self.modifiers = ModifiersState::empty();
                 self.swallowed_keys.clear();
                 self.left_mouse_down = false;
+                self.perf_hud_pointer_captured = false;
                 if self.pointer_output == Some(output_id) {
                     self.pointer_output = None;
                 }
@@ -2767,6 +3670,39 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     return;
                 }
 
+                if !pressed
+                    && btn == glyph_port::MouseButton::Left
+                    && self.perf_hud_pointer_captured
+                {
+                    self.perf_hud_pointer_captured = false;
+                    return;
+                }
+                if self.debug_overlay.perf_hud {
+                    if let Some(perf_dl) = self.perf_hud_draws.get(&output_id) {
+                        let hit_id = perf_dl.hit_test(logical_pt.x, logical_pt.y);
+                        let in_card = perf_dl.rects.first().is_some_and(|r| {
+                            logical_pt.x >= r.rect[0]
+                                && logical_pt.x <= r.rect[0] + r.rect[2]
+                                && logical_pt.y >= r.rect[1]
+                                && logical_pt.y <= r.rect[1] + r.rect[3]
+                        });
+                        if hit_id == Some("close_perf_hud") || in_card {
+                            if pressed && btn == glyph_port::MouseButton::Left {
+                                self.perf_hud_pointer_captured = true;
+                                if hit_id == Some("close_perf_hud") {
+                                    let mut next = self.debug_overlay;
+                                    next.perf_hud = false;
+                                    self.set_debug_overlay(next);
+                                    // Keep capture latched until the matching release so an
+                                    // orphan button-up never leaks to a window underneath.
+                                    self.perf_hud_pointer_captured = true;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+
                 // Alt+left-drag orbits the 3D perspective stage camera.
                 if btn == glyph_port::MouseButton::Left && self.modifiers.alt_key() {
                     if pressed {
@@ -2955,4 +3891,126 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let seq = CAPTURE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("glyph-app-{tag}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir scratch");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn default_live_config_path_uses_xdg_or_home_and_never_falls_back_to_tmp() {
+        assert_eq!(
+            resolve_default_live_config_path(
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("/var/empty/stage-home"))
+            ),
+            Some(PathBuf::from("/xdg/glyph3d/stage.json"))
+        );
+        let from_home =
+            resolve_default_live_config_path(None, Some(OsStr::new("/var/empty/stage-home")))
+                .expect("home");
+        assert!(from_home.ends_with("glyph3d/stage.json"));
+        assert_eq!(resolve_default_live_config_path(None, None), None);
+    }
+
+    #[test]
+    fn read_bounded_shader_file_and_capture_guards_reject_symlinks_fifos_and_oversize() {
+        let dir = ScratchDir::new("guards");
+
+        // 1. Valid shader read + oversize & non-UTF-8 rejection.
+        let good = dir.0.join("ok.wgsl");
+        std::fs::write(&good, "@vertex fn vs() {}\n").unwrap();
+        assert_eq!(
+            read_bounded_shader_file(&good).expect("read good wgsl"),
+            "@vertex fn vs() {}\n"
+        );
+        let bad_utf8 = dir.0.join("bad.wgsl");
+        std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
+        assert!(read_bounded_shader_file(&bad_utf8).is_err());
+
+        let huge = dir.0.join("huge.wgsl");
+        std::fs::write(
+            &huge,
+            vec![b'a'; (crate::live_config::MAX_WATCHED_FILE_BYTES + 8) as usize],
+        )
+        .unwrap();
+        assert!(read_bounded_shader_file(&huge).is_err());
+
+        // 2. Atomic PNG write creates valid 0o600 PNG with no leftover temp files.
+        let png_path = dir.0.join("shots").join("out.png");
+        let rgba = vec![
+            255u8, 0, 128, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let written = write_png_atomic(&png_path, 2, 2, rgba.clone()).expect("write png");
+        assert!(written > 8);
+        let raw = std::fs::read(&png_path).expect("read png");
+        assert_eq!(&raw[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Reject empty path and existing directory target.
+        assert!(verify_capture_target_path(Path::new("")).is_err());
+        assert!(verify_capture_target_path(&dir.0.join("shots")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::symlink_metadata(&png_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // FIFO must be rejected immediately without blocking.
+            let fifo = dir.0.join("shader.fifo");
+            let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: valid nul-terminated C path pointer for `mkfifo`.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(read_bounded_shader_file(&fifo).is_err());
+
+            // Symlink leaf and user-owned symlinked parent dir must be rejected.
+            let target = dir.0.join("untouched.png");
+            std::fs::write(&target, b"KEEP").unwrap();
+            let leaf_link = dir.0.join("link.png");
+            std::os::unix::fs::symlink(&target, &leaf_link).unwrap();
+            assert!(write_png_atomic(&leaf_link, 2, 2, rgba.clone()).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"KEEP");
+
+            let real_dir = dir.0.join("real-cap");
+            let nested = real_dir.join("sub");
+            std::fs::create_dir_all(&nested).unwrap();
+            let dir_link = dir.0.join("link-cap");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            assert!(verify_capture_target_path(&dir_link.join("a.png")).is_err());
+
+            // World-writable symlinked ancestor rejected; private 0o700 euid-owned ancestor allowed.
+            std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(verify_capture_target_path(&dir_link.join("sub").join("a.png")).is_err());
+            std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_png_atomic(&dir_link.join("sub").join("a.png"), 2, 2, rgba)
+                .expect("private euid-owned symlinked ancestor should succeed");
+            assert!(nested.join("a.png").is_file());
+        }
+    }
 }

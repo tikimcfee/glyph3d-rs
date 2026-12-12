@@ -1322,3 +1322,89 @@ fn set_window_fullscreen_and_maximized_are_idempotent_and_update_configure_flags
     s.set_window_maximized(a, false);
     assert!(!s.windows[&a].flags.maximized);
 }
+
+#[test]
+fn apply_config_relayouts_strip_and_rejects_out_of_bounds_values() {
+    let (mut s, _, _) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let old_b_x = s.windows[&b].pose.translation.x;
+    s.drain_effects();
+
+    // Updating gap/pad relayouts and emits ConfigureWindow for affected windows.
+    let updated = WmConfig {
+        gap: 32.0,
+        pad: 24.0,
+        ..s.config()
+    };
+    s.apply_config(updated.clone()).expect("valid WmConfig");
+    assert_eq!(s.config(), updated);
+    assert_ne!(s.windows[&b].pose.translation.x, old_b_x);
+    let fx = s.drain_effects();
+    let cfgs = configures(&fx);
+    assert!(cfgs.contains(&a) && cfgs.contains(&b));
+
+    // Reject negative, non-finite, and absurdly large values without mutating live config.
+    for bad in [
+        WmConfig {
+            gap: -1.0,
+            ..updated.clone()
+        },
+        WmConfig {
+            gap: 3.0e38,
+            ..updated.clone()
+        },
+        WmConfig {
+            pad: 2.0e5,
+            ..updated.clone()
+        },
+        WmConfig {
+            workspace_y_spacing: 2.0e5,
+            ..updated.clone()
+        },
+        WmConfig {
+            view_ease_rate: 0.0,
+            ..updated.clone()
+        },
+        WmConfig {
+            view_ease_rate: 1.0e5,
+            ..updated.clone()
+        },
+        WmConfig {
+            pad: f32::NAN,
+            ..updated.clone()
+        },
+    ] {
+        assert!(s.apply_config(bad).is_err());
+        assert_eq!(s.config(), updated);
+    }
+}
+
+#[test]
+fn snap_views_and_force_reconfigure_all_update_every_window() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    // Focus c on the right so target_view_offset != view_offset.
+    assert_ne!(
+        s.workspaces[&w1].view_offset,
+        s.workspaces[&w1].target_view_offset
+    );
+    s.drain_effects();
+
+    // snap_views jumps immediately to target and stops WM view easing.
+    assert!(s.snap_views());
+    close(
+        s.workspaces[&w1].view_offset,
+        s.workspaces[&w1].target_view_offset,
+    );
+    assert!(!s.tick(1.0 / 60.0));
+    assert!(!s.snap_views(), "already snapped");
+
+    // force_reconfigure_all emits ConfigureWindow for every open window even with unchanged sizes.
+    s.drain_effects();
+    s.force_reconfigure_all();
+    let cfgs = configures(&s.drain_effects());
+    assert!(cfgs.contains(&a) && cfgs.contains(&b) && cfgs.contains(&c));
+}
