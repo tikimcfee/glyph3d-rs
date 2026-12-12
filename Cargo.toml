@@ -76,9 +76,12 @@ debug = "line-tables-only"
 debug = 0
 
 # Fast incremental profile for Tier-2 dev hot-reload plugins (`cargo build --profile hotreload -p glyph-ui-live`).
+# Measured on Linux workstation (2026-12-12): opt-level=0 on workspace crates with opt-level=2
+# on dependencies (serde_json/glam) cuts warm edit-to-.so rebuild from ~616 ms (opt-level=1)
+# down to ~263 ms while keeping JSON wire encode/decode fast.
 [profile.hotreload]
 inherits = "dev"
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
 incremental = true
 

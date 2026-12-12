@@ -13,6 +13,8 @@ glyph-wm ──────────┐
 glyph-port ────────┼──> glyph-compose ──┐
   (+ stagectl)     │                    │
 glyph-ui ──────────┘                    ├──> glyph-host (--stage)
+  ^ (opt-in dev cdylib: glyph-ui-live)  │
+glyph-plugin-abi ───────────────────────┤
 glyph-wayland ──────────────────────────┤
 local-sock ──> fleet-client ────────────┤
 term-session / termd-client ────────────┘
@@ -22,7 +24,9 @@ term-session / termd-client ────────────┘
 |---|---|---|
 | `glyph-wm` | `WmState`: outputs, workspaces, strips, 3D slabs, `ClipBox`, layer surfaces, ray hits. `glam` + serde only. | GPU, window, egui, sockets, terminals, agents |
 | `glyph-port` | `SurfacePort` (`SurfaceProvider`, `SurfaceMessage`, `CompositorMessage`), the JSON-lines `ControlPort` (`ControlRequest`/`ControlResponse`/`WmEvent`), the SHM `FrameRing`, GPU handle descriptors, the `remote` pixel-stream codec and client, and the `stagectl` binary. Deps: `glyph-wm`, `local-sock`, `term-cells`, `glam`, `memmap2`, serde, `serde_json`, `libc`. | GPU, window, egui, agents |
-| `glyph-ui` | Zero-egui UI toolkit: box/flex layout, theme tokens, SDF/Slug draw IR, chrome builders. | GPU, winit, egui |
+| `glyph-ui` | Zero-egui UI toolkit: box/flex layout, theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation, and zero-dep declarative `UiTemplate` + step-bounded `ProbeExpr`/`ProbeRule` engine. | GPU, winit, egui |
+| `glyph-plugin-abi` | Zero-dep C-ABI (`PluginDescriptor`, `HostWriteFn`, `PluginInvokeFn`) and unified `ByteSlicePlugin` `(op, &[u8]) -> Result<Vec<u8>, PluginCallError>` trait shared by Tier-2 `cdylib` and future Tier-3 WASM plugins. | GPU, window, egui, serde, external crates |
+| `glyph-ui-live` | Opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome builders behind `glyph-plugin-abi` (outside `glyph3d-native`'s dep tree; built with `--profile hotreload`). | GPU, winit, egui, agents |
 | `glyph-compose` | Multi-output `wgpu` compositor: ortho/perspective camera, Slug cells, quads, HUD pass, GPU handle import, WGSL pipeline cache. | winit, egui, termd, direct agent/bus deps *(transitive: `glyph-engine` → `agent-scene`)* |
 | `glyph-wayland` | Pure-Rust nested Wayland server and XKB keymap generator (Linux; stub elsewhere). Sits behind `glyph-port` in `glyph-host`. | libwayland, libxkbcommon, agents |
 | `local-sock` | Hardened local Unix-socket primitives: peer-UID checks, private-directory checks, locks, guarded bind/unlink, self-pipes, EMFILE-safe accept loops. `libc` only. | domain types, serialization, async |
@@ -59,14 +63,33 @@ term-session / termd-client ────────────┘
   dispatch and snapshots, spawning terminals, repo scenes, apps, remote terminals
   and remote streams, introspection (`Inspect`, `SurfaceTree`, `DumpScene`,
   `SampleFrames`, `CaptureOutput`), adapters (`QueryAdapter`), live reload
-  (`ReloadShader`, `GetConfig`, `PatchConfig`, `SetDebugOverlay`) and an event
+  (`ReloadShader`, `GetConfig`, `PatchConfig`, `SetDebugOverlay`), Tier-2 dev
+  plugins (`PluginStatus`, `ReloadPlugin`, `ResetPlugin`), live Tier-3a HUD
+  templates & telemetry probes (`UpsertTemplate`, `RemoveTemplate`,
+  `ListTemplates`, `UpsertProbe`, `RemoveProbe`, `ListProbes`), and an event
   subscription (`SubscribeEvents` → `WmEvent`s).
 - **`stagectl`** (`glyph-port/src/bin/stagectl.rs`): a zero-GUI client for that
-  socket (`--socket` or `GLYPH_STAGE_SOCKET`).
-- **Live reload:** `live_config.rs` watches `--stage-shader-dir` and
-  `--stage-config` with `PathWatcher`; WGSL passes `naga` validation and the
-  stage ABI check (`glyph-compose/src/renderer/reload.rs`) before it reaches the
-  GPU, so a bad edit leaves the live pipelines as they were.
+  socket (`--socket` or `GLYPH_STAGE_SOCKET`), including `plugin`, `template`,
+  and `probe` verbs.
+- **Live reload (Tiers 1–3a):**
+  - *Tier 1 (shaders & config):* `live_config.rs` watches `--stage-shader-dir` and
+    `--stage-config` with `PathWatcher`; WGSL passes `naga` validation and the
+    stage ABI check (`glyph-compose/src/renderer/reload.rs`) before it reaches the
+    GPU, so a bad edit leaves the live pipelines as they were.
+  - *Tier 2 (opt-in dev `cdylib`):* `plugin.rs` (`UiPluginHost`, disabled by default;
+    opt in with `--stage-dev-plugins` + `--stage-plugin-dir` / `--stage-ui-plugin` or
+    `GLYPH_STAGE_DEV_PLUGINS=1`) verifies allowlisted directory ownership and
+    `O_NOFOLLOW` regular-file metadata, copies bytes from the open fd into a private
+    `0700` per-PID staging dir, opens with `RTLD_NOW | RTLD_LOCAL` (unlinking the
+    staged file after map and intentionally never calling `dlclose`), runs a 3-op
+    smoke test + `validate_draw_list` before swapping, and auto-rolls back to the
+    previous plugin or compiled-in `glyph-ui` on any runtime error/panic. Pair with
+    `tools/stage-live-watch.sh` for event-driven `--profile hotreload` rebuilds.
+  - *Tier 3a (declarative live HUD & probes):* `glyph-ui::template` renders
+    `<1 ms` JSON `UiTemplate` overlay cards (`Box`/`Text`/`Bar`/`Spacer`,
+    `$theme.*` / hex / conditional colors, `{{expr}}` interpolation) and evaluates
+    step-bounded `ProbeRule` alert predicates over live `Inspect` snapshots with
+    `WmEvent::ProbeTriggered` transitions and status-bar / `PerfHud` pills.
 - **`PerfHud`**: the on-screen frame-phase HUD (`metrics.rs`, drawn with
   `glyph-ui`), toggled by `F1` or `SetDebugOverlay`'s `perf_hud`.
 - **`tools/stage-perf.sh`**: runs an isolated Stage under `/tmp` and measures

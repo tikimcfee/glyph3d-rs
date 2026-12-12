@@ -21,8 +21,8 @@ use glyph_port::{
     StageShaderKind, SurfaceInput, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_minimap, build_palette, build_perf_hud, build_status_bar, build_title_bar, MinimapModel,
-    MinimapWindow, MinimapWorkspace, StatusBarModel, ThemeTokens, TitleBarModel, UiDrawList,
+    CompiledProbe, MinimapModel, MinimapWindow, MinimapWorkspace, ProbeRule, ProbeSeverity,
+    ProbeStatus, StatusBarModel, ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
@@ -54,6 +54,7 @@ use crate::metrics::{FramePhases, InspectInputs, InspectTelemetry, StageMetrics}
 use crate::palette::{
     parse_palette_hit, running_app_command, CommandPalette, PaletteCommand, PaletteOutcome,
 };
+use crate::plugin::{PluginConfig, PluginFileWatcher, PluginReloadOutcome, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
 use crate::providers::terminal::{nested_wayland_terminal_env, resolve_bus_stream_socket};
 use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
@@ -72,6 +73,41 @@ use crate::StageOptions;
 /// Command palette card size (logical px) and its top offset as a fraction of output height.
 const PALETTE_SIZE: (f32, f32) = (560.0, 360.0);
 const PALETTE_TOP_FRACTION: f32 = 0.18;
+
+/// Maximum simultaneously installed declarative [`UiTemplate`] HUD cards.
+const MAX_LIVE_TEMPLATES: usize = 16;
+/// Maximum simultaneously installed live telemetry [`ProbeRule`] predicates.
+const MAX_LIVE_PROBES: usize = 32;
+
+struct RegisteredProbe {
+    compiled: CompiledProbe,
+    active: bool,
+    label: String,
+    color: [f32; 4],
+    trigger_count: u64,
+    last_error: Option<String>,
+}
+
+impl RegisteredProbe {
+    fn status(&self) -> ProbeStatus {
+        ProbeStatus {
+            id: self.compiled.rule().id.clone(),
+            active: self.active,
+            label: self.label.clone(),
+            severity: self.compiled.rule().severity,
+            trigger_count: self.trigger_count,
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RenderedTemplate {
+    id: String,
+    layer_id: LayerSurfaceId,
+    rect: Rect2D,
+    draw_list: UiDrawList,
+}
 
 static CAPTURE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -249,6 +285,12 @@ pub struct StageApp {
     shader_errors: BTreeMap<StageShaderKind, String>,
     config_error: Option<String>,
     watchers: StageWatchers,
+    ui_plugins: UiPluginHost,
+    plugin_watcher: Option<PluginFileWatcher>,
+    templates: BTreeMap<String, (LayerSurfaceId, UiTemplate)>,
+    template_draws: HashMap<OutputId, Vec<RenderedTemplate>>,
+    template_pointer_captured: bool,
+    probes: BTreeMap<String, RegisteredProbe>,
     debug_overlay: DebugOverlayFlags,
     env_profile_enabled: bool,
     theme: ThemeTokens,
@@ -312,6 +354,11 @@ impl StageApp {
         let palette = CommandPalette::new(opts.wm_mod);
         let state_path = resolve_state_path(opts.state_path.as_deref(), &opts.termd_ns);
         let config_path = opts.config_path.clone().or_else(default_live_config_path);
+        let ui_plugins = UiPluginHost::new(PluginConfig {
+            enabled: opts.dev_plugins,
+            allow_dir: opts.plugin_dir.clone(),
+            initial_plugin: opts.ui_plugin.clone(),
+        });
         Self {
             opts,
             proxy,
@@ -331,6 +378,12 @@ impl StageApp {
             shader_errors: BTreeMap::new(),
             config_error: None,
             watchers: StageWatchers::default(),
+            ui_plugins,
+            plugin_watcher: None,
+            templates: BTreeMap::new(),
+            template_draws: HashMap::new(),
+            template_pointer_captured: false,
+            probes: BTreeMap::new(),
             debug_overlay: DebugOverlayFlags::default(),
             env_profile_enabled: false,
             theme: ThemeTokens::default(),
@@ -520,6 +573,24 @@ impl StageApp {
             if let Err(err) = self.reload_shader_source(kind, ShaderSource::Inline(src)) {
                 log::warn!("glyph-host: initial shader {:?} failed: {err}", kind);
             }
+        }
+        if self.opts.dev_plugins && self.opts.ui_plugin.is_some() {
+            match self.ui_plugins.load_from_path(None) {
+                Ok(out) => {
+                    log::info!(
+                        "glyph-host: loaded initial UI plugin '{}' (gen={}, {:.1} ms)",
+                        out.name,
+                        out.gen,
+                        out.reload_ms
+                    );
+                }
+                Err(err) => {
+                    log::warn!("glyph-host: initial UI plugin failed: {err}");
+                }
+            }
+            let wake = self.make_wake_fn();
+            self.plugin_watcher =
+                PluginFileWatcher::start(self.opts.ui_plugin.as_deref(), move || wake());
         }
 
         // Connect to `g3d-termd` namespace (gracefully falls back offline if not running).
@@ -1776,6 +1847,9 @@ impl StageApp {
                     }
                 }
                 ControlCommand::Inspect => {
+                    if self.evaluate_probes() {
+                        mutated = true;
+                    }
                     let inputs = self.build_inspect_inputs();
                     let telemetry = self.build_inspect_telemetry();
                     match serde_json::to_value(
@@ -1897,6 +1971,222 @@ impl StageApp {
                         "fleet" => ControlResponse::ok(req_id, self.fleet.query_json()),
                         other => ControlResponse::err(req_id, format!("unknown adapter '{other}'")),
                     }
+                }
+                ControlCommand::PluginStatus => {
+                    match serde_json::to_value(self.ui_plugins.status()) {
+                        Ok(val) => ControlResponse::ok(req_id, val),
+                        Err(e) => ControlResponse::err(
+                            req_id,
+                            format!("plugin_status serialize failed: {e}"),
+                        ),
+                    }
+                }
+                ControlCommand::ReloadPlugin { path } => {
+                    match self.reload_ui_plugin(path.as_deref().map(Path::new)) {
+                        Ok(outcome) => match serde_json::to_value(outcome) {
+                            Ok(val) => ControlResponse::ok(req_id, val),
+                            Err(e) => ControlResponse::err(
+                                req_id,
+                                format!("reload_plugin serialize failed: {e}"),
+                            ),
+                        },
+                        Err(e) => ControlResponse::err(req_id, e),
+                    }
+                }
+                ControlCommand::ResetPlugin => {
+                    let gen = self.ui_plugins.reset_to_builtin();
+                    if let Some(srv) = self.control_server.as_ref() {
+                        srv.broadcast_event(&WmEvent::PluginReloaded {
+                            gen,
+                            ok: true,
+                            name: None,
+                            error: None,
+                        });
+                    }
+                    ControlResponse::ok(
+                        req_id,
+                        serde_json::json!({
+                            "gen": gen,
+                            "using_builtin_fallback": true,
+                        }),
+                    )
+                }
+                ControlCommand::UpsertTemplate { template } => {
+                    match serde_json::from_value::<UiTemplate>(template) {
+                        Ok(tpl) => match tpl.validate() {
+                            Ok(()) => {
+                                let id = tpl.id.clone();
+                                if !self.templates.contains_key(&id)
+                                    && self.templates.len() >= MAX_LIVE_TEMPLATES
+                                {
+                                    ControlResponse::err(
+                                        req_id,
+                                        format!(
+                                            "template limit reached ({MAX_LIVE_TEMPLATES}); remove one before adding '{id}'"
+                                        ),
+                                    )
+                                } else {
+                                    let layer_id = self
+                                        .templates
+                                        .get(&id)
+                                        .map(|(lid, _)| *lid)
+                                        .unwrap_or_else(|| self.alloc_layer_id());
+                                    let inspect_json = self.build_inspect_json(true);
+                                    let visible = tpl.is_visible(&inspect_json);
+                                    self.templates.insert(id.clone(), (layer_id, tpl));
+                                    if let Some(srv) = self.control_server.as_ref() {
+                                        srv.broadcast_event(&WmEvent::TemplateUpdated {
+                                            id: id.clone(),
+                                            active: visible,
+                                        });
+                                    }
+                                    ControlResponse::ok(
+                                        req_id,
+                                        serde_json::json!({
+                                            "id": id,
+                                            "visible": visible,
+                                            "active": visible,
+                                            "count": self.templates.len(),
+                                        }),
+                                    )
+                                }
+                            }
+                            Err(e) => {
+                                ControlResponse::err(req_id, format!("invalid template: {e}"))
+                            }
+                        },
+                        Err(e) => {
+                            ControlResponse::err(req_id, format!("invalid template JSON: {e}"))
+                        }
+                    }
+                }
+                ControlCommand::RemoveTemplate { id } => {
+                    let removed = self.remove_template_by_id(&id);
+                    ControlResponse::ok(
+                        req_id,
+                        serde_json::json!({
+                            "id": id,
+                            "removed": removed,
+                            "count": self.templates.len(),
+                        }),
+                    )
+                }
+                ControlCommand::ListTemplates => {
+                    let inspect_json = if self.templates.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        self.build_inspect_json(true)
+                    };
+                    let items: Vec<serde_json::Value> = self
+                        .templates
+                        .values()
+                        .map(|(_, tpl)| {
+                            let visible = tpl.is_visible(&inspect_json);
+                            serde_json::json!({
+                                "id": tpl.id,
+                                "title": tpl.title,
+                                "anchor": tpl.anchor,
+                                "visible": visible,
+                                "active": visible,
+                            })
+                        })
+                        .collect();
+                    ControlResponse::ok(req_id, serde_json::json!({ "templates": items }))
+                }
+                ControlCommand::UpsertProbe { probe } => {
+                    match serde_json::from_value::<ProbeRule>(probe) {
+                        Ok(rule) => match rule.compile() {
+                            Ok(compiled) => {
+                                let id = compiled.rule().id.clone();
+                                if !self.probes.contains_key(&id)
+                                    && self.probes.len() >= MAX_LIVE_PROBES
+                                {
+                                    ControlResponse::err(
+                                        req_id,
+                                        format!(
+                                            "probe limit reached ({MAX_LIVE_PROBES}); remove one before adding '{id}'"
+                                        ),
+                                    )
+                                } else {
+                                    let inspect_json = self.build_inspect_json(false);
+                                    let eval = compiled.evaluate(&inspect_json, &self.theme);
+                                    let prev = self.probes.get(&id);
+                                    let was_active = prev.is_some_and(|p| p.active);
+                                    let mut trigger_count = prev.map_or(0, |p| p.trigger_count);
+                                    if eval.active && !was_active {
+                                        trigger_count = trigger_count.saturating_add(1);
+                                    }
+                                    let severity = compiled.rule().severity;
+                                    let active = eval.active;
+                                    let label = eval.label.clone();
+                                    let entry = RegisteredProbe {
+                                        compiled,
+                                        active,
+                                        label: eval.label,
+                                        color: eval.color,
+                                        trigger_count,
+                                        last_error: eval.error,
+                                    };
+                                    self.probes.insert(id.clone(), entry);
+                                    if active != was_active {
+                                        if let Some(srv) = self.control_server.as_ref() {
+                                            srv.broadcast_event(&WmEvent::ProbeTriggered {
+                                                id: id.clone(),
+                                                active,
+                                                label: label.clone(),
+                                                severity: severity.as_str().to_owned(),
+                                            });
+                                        }
+                                    }
+                                    ControlResponse::ok(
+                                        req_id,
+                                        serde_json::json!({
+                                            "id": id,
+                                            "active": active,
+                                            "label": label,
+                                            "severity": severity,
+                                            "trigger_count": trigger_count,
+                                            "count": self.probes.len(),
+                                        }),
+                                    )
+                                }
+                            }
+                            Err(e) => ControlResponse::err(req_id, format!("invalid probe: {e}")),
+                        },
+                        Err(e) => ControlResponse::err(req_id, format!("invalid probe JSON: {e}")),
+                    }
+                }
+                ControlCommand::RemoveProbe { id } => {
+                    let removed_entry = self.probes.remove(&id);
+                    let removed = removed_entry.is_some();
+                    if let Some(entry) = removed_entry {
+                        if entry.active {
+                            if let Some(srv) = self.control_server.as_ref() {
+                                srv.broadcast_event(&WmEvent::ProbeTriggered {
+                                    id: id.clone(),
+                                    active: false,
+                                    label: entry.label,
+                                    severity: entry.compiled.rule().severity.as_str().to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    ControlResponse::ok(
+                        req_id,
+                        serde_json::json!({
+                            "id": id,
+                            "removed": removed,
+                            "count": self.probes.len(),
+                        }),
+                    )
+                }
+                ControlCommand::ListProbes => {
+                    if self.evaluate_probes() {
+                        mutated = true;
+                    }
+                    let items: Vec<ProbeStatus> =
+                        self.probes.values().map(RegisteredProbe::status).collect();
+                    ControlResponse::ok(req_id, serde_json::json!({ "probes": items }))
                 }
                 _ => ControlResponse::err(req_id, "unsupported control command"),
             };
@@ -2261,9 +2551,10 @@ impl StageApp {
                 continue;
             }
             let dl = if hud_ids.is_some_and(|ids| ids.status_bar == placed.id) {
-                build_status_bar(&status_model, placed.rect.width, &self.theme)
+                self.ui_plugins
+                    .build_status_bar(&status_model, placed.rect.width, &self.theme)
             } else if hud_ids.is_some_and(|ids| ids.minimap == placed.id) {
-                build_minimap(
+                self.ui_plugins.build_minimap(
                     &minimap_model,
                     (placed.rect.width, placed.rect.height),
                     &self.theme,
@@ -2282,7 +2573,7 @@ impl StageApp {
             .or_else(|| self.screens.output_ids().first().copied());
         if self.palette.is_open() && active_output == Some(output_id) {
             let rect = palette_rect(out.logical_size);
-            let dl = build_palette(
+            let dl = self.ui_plugins.build_palette(
                 &self.palette.model(),
                 (rect.width, rect.height),
                 &self.theme,
@@ -2295,7 +2586,9 @@ impl StageApp {
             let inputs = self.build_inspect_inputs_readonly();
             let telemetry = self.build_inspect_telemetry();
             let perf_model = self.metrics.build_perf_hud_model(&inputs, &telemetry);
-            let dl = build_perf_hud(&perf_model, out.logical_size, &self.theme);
+            let dl = self
+                .ui_plugins
+                .build_perf_hud(&perf_model, out.logical_size, &self.theme);
             self.perf_hud_draws.insert(output_id, dl.clone());
             built.push((
                 self.perf_hud_layer,
@@ -2305,6 +2598,39 @@ impl StageApp {
         } else {
             self.perf_hud_draws.remove(&output_id);
         }
+
+        // Live declarative `UiTemplate` overlay cards (Tier 3a).
+        if !self.templates.is_empty() && active_output == Some(output_id) {
+            let output_size = out.logical_size;
+            let inspect_json = self.build_inspect_json(true);
+            let mut rendered = Vec::with_capacity(self.templates.len());
+            for (id, (layer_id, tpl)) in &self.templates {
+                match tpl.render(&inspect_json, output_size, &self.theme) {
+                    Ok(Some((rect, dl))) => {
+                        let r = Rect2D::new(rect[0], rect[1], rect[2], rect[3]);
+                        built.push((*layer_id, r, dl.clone()));
+                        rendered.push(RenderedTemplate {
+                            id: id.clone(),
+                            layer_id: *layer_id,
+                            rect: r,
+                            draw_list: dl,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        log::warn!("glyph-host: template '{id}' render failed: {err}");
+                    }
+                }
+            }
+            if rendered.is_empty() {
+                self.template_draws.remove(&output_id);
+            } else {
+                self.template_draws.insert(output_id, rendered);
+            }
+        } else {
+            self.template_draws.remove(&output_id);
+        }
+        self.flush_plugin_runtime_events();
         built
     }
 
@@ -2317,8 +2643,27 @@ impl StageApp {
             };
             return Some((label, [0.96, 0.34, 0.28, 1.0]));
         }
+        if self.ui_plugins.last_error().is_some() {
+            return Some(("PLG ERR".to_owned(), [0.96, 0.34, 0.28, 1.0]));
+        }
         if self.config_error.is_some() {
             return Some(("CFG ERR".to_owned(), [0.96, 0.68, 0.24, 1.0]));
+        }
+        let best_probe = self
+            .probes
+            .values()
+            .filter(|p| p.active && !p.label.trim().is_empty())
+            .max_by_key(|p| match p.compiled.rule().severity {
+                ProbeSeverity::Error => 3u8,
+                ProbeSeverity::Warn => 2u8,
+                ProbeSeverity::Info => 1u8,
+            });
+        if let Some(p) = best_probe {
+            let mut text = p.label.trim().to_owned();
+            if text.chars().count() > 24 {
+                text = text.chars().take(23).collect::<String>() + "…";
+            }
+            return Some((text, p.color));
         }
         None
     }
@@ -2385,12 +2730,140 @@ impl StageApp {
                 .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
                 .collect(),
             config_error: self.config_error.clone(),
-            ..InspectTelemetry::default()
+            plugin_gen: self.ui_plugins.plugin_gen(),
+            plugin_generations_loaded: self.ui_plugins.generations_loaded(),
+            plugin_error: self.ui_plugins.last_error().map(str::to_owned),
+            template_count: self.templates.len(),
+            active_probes: self
+                .probes
+                .values()
+                .filter(|p| p.active)
+                .map(RegisteredProbe::status)
+                .collect(),
         };
         if let Some(gpu) = self.gpu.as_ref() {
             telemetry = telemetry.with_adapter_memory(&gpu.adapter);
         }
         telemetry
+    }
+
+    fn build_inspect_json(&self, include_probes: bool) -> serde_json::Value {
+        let inputs = self.build_inspect_inputs_readonly();
+        let mut telemetry = self.build_inspect_telemetry();
+        if !include_probes {
+            telemetry.active_probes.clear();
+        }
+        let snapshot = self.metrics.snapshot_with_telemetry(inputs, telemetry);
+        serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Re-evaluate all registered [`ProbeRule`]s against live `Inspect` telemetry, emitting
+    /// `WmEvent::ProbeTriggered` on state transitions. Returns `true` only when a visible pill or
+    /// active state changed (preserving zero idle wakeups).
+    fn evaluate_probes(&mut self) -> bool {
+        if self.probes.is_empty() {
+            return false;
+        }
+        let inspect_json = self.build_inspect_json(false);
+        let mut events: Vec<WmEvent> = Vec::new();
+        let mut visual_changed = false;
+        for (id, entry) in &mut self.probes {
+            let eval = entry.compiled.evaluate(&inspect_json, &self.theme);
+            let was_active = entry.active;
+            if eval.active && !was_active {
+                entry.trigger_count = entry.trigger_count.saturating_add(1);
+            }
+            if eval.active != was_active {
+                events.push(WmEvent::ProbeTriggered {
+                    id: id.clone(),
+                    active: eval.active,
+                    label: eval.label.clone(),
+                    severity: entry.compiled.rule().severity.as_str().to_owned(),
+                });
+                visual_changed = true;
+            } else if eval.active && (entry.label != eval.label || entry.color != eval.color) {
+                visual_changed = true;
+            }
+            entry.active = eval.active;
+            entry.label = eval.label;
+            entry.color = eval.color;
+            entry.last_error = eval.error;
+        }
+        if let Some(srv) = self.control_server.as_ref() {
+            for ev in &events {
+                srv.broadcast_event(ev);
+            }
+        }
+        visual_changed
+    }
+
+    fn remove_template_by_id(&mut self, id: &str) -> bool {
+        let removed = self.templates.remove(id).is_some();
+        if removed {
+            for draws in self.template_draws.values_mut() {
+                draws.retain(|d| d.id != id);
+            }
+            self.template_draws.retain(|_, draws| !draws.is_empty());
+            if let Some(srv) = self.control_server.as_ref() {
+                srv.broadcast_event(&WmEvent::TemplateUpdated {
+                    id: id.to_owned(),
+                    active: false,
+                });
+            }
+        }
+        removed
+    }
+
+    fn reload_ui_plugin(&mut self, path: Option<&Path>) -> Result<PluginReloadOutcome, String> {
+        let res = self.ui_plugins.load_from_path(path);
+        match &res {
+            Ok(outcome) => {
+                if let Some(srv) = self.control_server.as_ref() {
+                    srv.broadcast_event(&WmEvent::PluginReloaded {
+                        gen: outcome.gen,
+                        ok: true,
+                        name: Some(outcome.name.clone()),
+                        error: None,
+                    });
+                }
+            }
+            Err(err) => {
+                if let Some(srv) = self.control_server.as_ref() {
+                    srv.broadcast_event(&WmEvent::PluginReloaded {
+                        gen: self.ui_plugins.plugin_gen(),
+                        ok: false,
+                        name: self.ui_plugins.active_name().map(str::to_owned),
+                        error: Some(err.clone()),
+                    });
+                }
+            }
+        }
+        self.screens.mark_redraw_all();
+        res
+    }
+
+    fn flush_plugin_runtime_events(&mut self) {
+        let events = self.ui_plugins.take_runtime_events();
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            if let Some(ref err) = ev.error {
+                log::warn!(
+                    "glyph-host: UI plugin runtime rollback (gen={}): {err}",
+                    ev.gen
+                );
+            }
+            if let Some(srv) = self.control_server.as_ref() {
+                srv.broadcast_event(&WmEvent::PluginReloaded {
+                    gen: ev.gen,
+                    ok: ev.ok,
+                    name: ev.name,
+                    error: ev.error,
+                });
+            }
+        }
+        self.screens.mark_redraw_all();
     }
 
     fn apply_live_config(&mut self, next: StageLiveConfig, persist: bool) -> Result<u64, String> {
@@ -2581,6 +3054,16 @@ impl StageApp {
             changed = true;
             self.apply_watched_config_text(&raw_cfg);
         }
+        if self
+            .plugin_watcher
+            .as_ref()
+            .is_some_and(PluginFileWatcher::take_changed)
+        {
+            changed = true;
+            if let Err(err) = self.reload_ui_plugin(None) {
+                log::warn!("glyph-host: watched UI plugin reload failed: {err}");
+            }
+        }
         changed
     }
 
@@ -2635,6 +3118,25 @@ impl StageApp {
                         "texts": perf_dl.texts.len(),
                         "hit_boxes": hit_boxes,
                     }));
+                }
+                if let Some(tpl_draws) = self.template_draws.get(&out.id) {
+                    for rt in tpl_draws {
+                        let hit_boxes: Vec<serde_json::Value> = rt
+                            .draw_list
+                            .hit_boxes
+                            .iter()
+                            .map(|hb| serde_json::json!({ "id": hb.id, "rect": hb.rect }))
+                            .collect();
+                        hud_layers.push(serde_json::json!({
+                            "layer_id": rt.layer_id.0,
+                            "kind": "template",
+                            "template_id": rt.id,
+                            "rect": [rt.rect.x, rt.rect.y, rt.rect.width, rt.rect.height],
+                            "rects": rt.draw_list.rects.len(),
+                            "texts": rt.draw_list.texts.len(),
+                            "hit_boxes": hit_boxes,
+                        }));
+                    }
                 }
 
                 let workspaces: Vec<serde_json::Value> = out
@@ -2873,7 +3375,9 @@ impl StageApp {
                     status_badge,
                 };
                 let anim = self.animator.visual_window(win);
-                let title_bar = build_title_bar(&title_model, anim.bounds.width, &self.theme);
+                let title_bar =
+                    self.ui_plugins
+                        .build_title_bar(&title_model, anim.bounds.width, &self.theme);
                 self.window_titlebars.insert(win.id, title_bar.clone());
                 let (screen, texture, src_rect, overlays) = match self.providers.get(&win.surface) {
                     Some(slot) => {
@@ -2903,6 +3407,7 @@ impl StageApp {
                 });
             }
         }
+        self.flush_plugin_runtime_events();
         prepared
     }
 
@@ -2958,13 +3463,17 @@ impl StageApp {
         }
         let hud_t0 = Instant::now();
         let built_huds = self.build_hud_for_output(output_id);
-        // Exclude `perf_hud_layer` (whose bounds cover the whole output) from `hud_hit_regions`
-        // so clicks outside the floating card pass through to windows underneath; `close_perf_hud`
-        // is handled explicitly in `MouseInput`.
+        // Exclude `perf_hud_layer` (whose bounds cover the whole output) and live `UiTemplate`
+        // layers from `hud_hit_regions` so clicks on passive cards pass through to windows
+        // underneath; explicit interactive template hit boxes and `close_perf_hud` are handled
+        // in `MouseInput`.
         let perf_hud_layer = self.perf_hud_layer;
         let hit_regions: Vec<HudHitRegion> = built_huds
             .iter()
-            .filter(|(layer_id, _, _)| *layer_id != perf_hud_layer)
+            .filter(|(layer_id, _, _)| {
+                *layer_id != perf_hud_layer
+                    && !self.templates.values().any(|(lid, _)| lid == layer_id)
+            })
             .map(|(layer_id, rect, dl)| HudHitRegion {
                 layer_id: *layer_id,
                 rect: *rect,
@@ -3079,6 +3588,9 @@ impl StageApp {
         };
         self.metrics
             .record_output_frame_phases(output_id, frame_now, phases);
+        if self.evaluate_probes() {
+            self.screens.mark_redraw_all();
+        }
 
         // Pace nested Wayland clients at display refresh: complete their frame callbacks
         // and flush immediately so 60/120fps clients never stall a full turn.
@@ -3249,6 +3761,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             comp.save_pipeline_cache();
         }
         self.watchers = StageWatchers::default();
+        self.plugin_watcher = None;
         // Drop `FleetBridge` and `HostClipboard` (joining worker threads) and every OS window
         // BEFORE winit disconnects `wl_display`.
         self.fleet = FleetBridge::disabled();
@@ -3686,6 +4199,37 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             }
                             return;
                         }
+                    }
+                }
+                if !pressed
+                    && btn == glyph_port::MouseButton::Left
+                    && self.template_pointer_captured
+                {
+                    self.template_pointer_captured = false;
+                    return;
+                }
+                if let Some(tpl_draws) = self.template_draws.get(&output_id) {
+                    let hit = tpl_draws.iter().rev().find_map(|rt| {
+                        let lx = logical_pt.x - rt.rect.x;
+                        let ly = logical_pt.y - rt.rect.y;
+                        if lx < 0.0 || ly < 0.0 || lx > rt.rect.width || ly > rt.rect.height {
+                            return None;
+                        }
+                        rt.draw_list
+                            .hit_test(lx, ly)
+                            .map(|hid| (rt.id.clone(), hid.to_owned()))
+                    });
+                    if let Some((tpl_id, hit_id)) = hit {
+                        if pressed && btn == glyph_port::MouseButton::Left {
+                            self.template_pointer_captured = true;
+                            if hit_id == format!("close_template:{tpl_id}")
+                                || hit_id == "close_template"
+                            {
+                                self.remove_template_by_id(&tpl_id);
+                                self.screens.mark_redraw_all();
+                            }
+                        }
+                        return;
                     }
                 }
 
