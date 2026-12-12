@@ -6,6 +6,7 @@ description = "Versioned SurfacePort and ControlPort protocol contracts decoupli
 
 [dependencies]
 glyph-wm = { path = "../glyph-wm" }
+local-sock = { path = "../local-sock" }
 term-cells = { path = "../term-cells" }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
 memmap2 = "0.9"

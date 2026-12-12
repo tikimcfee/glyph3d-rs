@@ -16,6 +16,9 @@ use crate::batch::StageFont;
 /// File whose presence marks a directory as holding the bundled fonts.
 const MARKER: &str = "Cousine-Regular.ttf";
 
+/// Relative runtime asset path resolved via [`glyph_text::resolve_runtime_asset`].
+const MARKER_ASSET: &str = "fonts/Cousine-Regular.ttf";
+
 /// System monospace families tried, in order, when no bundled fonts are found.
 pub const SYSTEM_MONOSPACE_FAMILIES: &[&str] = &[
     "Monaspace Neon",
@@ -27,29 +30,32 @@ pub const SYSTEM_MONOSPACE_FAMILIES: &[&str] = &[
     "Cousine",
 ];
 
-/// Candidate bundled font directories: installed resources next to the running binary
-/// (`../Resources/fonts` in a macOS bundle, `../share/glyph3d-wall/fonts` in a prefix install),
-/// then this repository's `assets/fonts`.
+/// Candidate bundled font directories resolved via `glyph-text` (installed bundle/prefix
+/// resources when present, plus this repository's `assets/fonts`).
 #[must_use]
 pub fn bundled_font_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(bin_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(resolved) = glyph_text::resolve_runtime_asset(None, MARKER_ASSET)
+        .parent()
+        .map(Path::to_path_buf)
     {
-        dirs.push(bin_dir.join("../Resources/fonts"));
-        dirs.push(bin_dir.join("../share/glyph3d-wall/fonts"));
+        dirs.push(resolved);
     }
-    dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
+    let repo_fonts = glyph_text::repo_assets_dir().join("fonts");
+    if !dirs.contains(&repo_fonts) {
+        dirs.push(repo_fonts);
+    }
     dirs
 }
 
 /// The first bundled font directory that exists, if any.
 #[must_use]
 pub fn find_bundled_fonts_dir() -> Option<PathBuf> {
-    bundled_font_dirs()
-        .into_iter()
-        .find(|d| d.join(MARKER).is_file())
+    let marker = glyph_text::resolve_runtime_asset(None, MARKER_ASSET);
+    marker
+        .is_file()
+        .then(|| marker.parent().map(Path::to_path_buf))
+        .flatten()
 }
 
 /// Load the compositor's font: the bundled chain in `fonts_dir` (Monaspace Neon active,

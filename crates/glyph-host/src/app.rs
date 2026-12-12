@@ -47,15 +47,15 @@ use crate::input::{
 };
 use crate::launcher::{parse_command_line, AppLauncher};
 use crate::live_config::{
-    ensure_trusted_parent_dir, read_bounded_regular_file, reject_symlink_leaf, save_live_config,
-    ShaderFileChange, StageConfigPatch, StageLiveConfig, StageWatchers,
+    read_bounded_regular_file, reject_symlink_leaf, save_live_config, ShaderFileChange,
+    StageConfigPatch, StageLiveConfig, StageWatchers,
 };
 use crate::metrics::{FramePhases, InspectInputs, InspectTelemetry, StageMetrics};
 use crate::palette::{
     parse_palette_hit, running_app_command, CommandPalette, PaletteCommand, PaletteOutcome,
 };
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
-use crate::providers::terminal::nested_wayland_terminal_env;
+use crate::providers::terminal::{nested_wayland_terminal_env, resolve_bus_stream_socket};
 use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
 use crate::providers::{
     spawn_remote_tty, ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts,
@@ -122,7 +122,7 @@ fn verify_capture_target_path(path: &Path) -> Result<(), String> {
         return Err(format!("invalid capture path {}", path.display()));
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_trusted_parent_dir(parent, "capture")?;
+        local_sock::ensure_trusted_output_parent(parent, "capture")?;
     }
     reject_symlink_leaf(path, "capture")
 }
@@ -449,8 +449,9 @@ impl StageApp {
         }
 
         // Bind the out-of-process SHM `FrameRing` SurfacePort.
-        let surface_sock = resolve_surface_socket(self.opts.surface_socket.as_deref());
-        match FrameRingManager::bind(surface_sock, self.make_wake_fn()) {
+        match resolve_surface_socket(self.opts.surface_socket.as_deref())
+            .and_then(|surface_sock| FrameRingManager::bind(surface_sock, self.make_wake_fn()))
+        {
             Ok(ring) => self.frame_ring = Some(ring),
             Err(err) => log::warn!("glyph-host: SurfacePort unavailable: {err}"),
         }
@@ -604,7 +605,7 @@ impl StageApp {
         let local_host = self.fleet.local_host();
         let agents: Vec<_> = self
             .fleet
-            .agents()
+            .live_agents()
             .into_iter()
             .filter(|a| match local_host.as_deref() {
                 Some(local) if !local.is_empty() => a.host.is_empty() || a.host == local,
@@ -612,30 +613,11 @@ impl StageApp {
             })
             .collect();
         if !agents.is_empty() {
-            let mut agent_jumps: Vec<(String, PaletteCommand)> = Vec::new();
-            let mut seen_agents: HashSet<(String, String)> = HashSet::new();
-            for win in self.wm.windows.values() {
-                let Some(HostProvider::Terminal(term)) = self.providers.get(&win.surface) else {
-                    continue;
-                };
-                if let Some(agent) = match_terminal_to_agent(&agents, term.termd_id(), &win.title) {
-                    if !seen_agents.insert((agent.host.clone(), agent.name.clone())) {
-                        continue;
-                    }
-                    let (pill, _) = status_pill(&agent.status);
-                    let safe_name = sanitize_badge_name(&agent.name);
-                    agent_jumps.push((
-                        safe_name.clone(),
-                        PaletteCommand {
-                            label: format!("Agent: {safe_name} [{pill}]"),
-                            shortcut: "jump".to_owned(),
-                            command: HostKeyCommand::Wm(WmAction::FocusWindow(win.id)),
-                        },
-                    ));
-                }
-            }
-            agent_jumps.sort_by(|a, b| a.0.cmp(&b.0));
-            dynamic.extend(agent_jumps.into_iter().map(|(_, c)| c));
+            dynamic.extend(collect_local_agent_palette_jumps(
+                &self.wm,
+                &self.providers,
+                &agents,
+            ));
         }
         for info in self.launcher.list_running() {
             dynamic.push(running_app_command(&info));
@@ -763,12 +745,15 @@ impl StageApp {
         }
     }
 
+    /// `dest` is `<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`, dialed through the
+    /// local bus's `stream.sock`.
     fn spawn_remote_tty_window(
         &mut self,
-        host: &str,
+        dest: &str,
         command: Option<Vec<String>>,
         title: Option<String>,
     ) -> Result<(WindowId, SurfaceId), String> {
+        let stream_sock = resolve_bus_stream_socket(self.fleet.stream_socket());
         let mut next_sid = self.next_surface_id;
         let provider = {
             let hub = self
@@ -782,9 +767,10 @@ impl StageApp {
                     next_sid += 1;
                     id
                 },
-                host,
+                dest,
                 command,
                 title,
+                stream_sock,
             )?
         };
         self.next_surface_id = next_sid;
@@ -2871,12 +2857,8 @@ impl StageApp {
                         Some((tid.0, tw.title.clone(), tid == win.id))
                     })
                     .collect();
-                let status_badge = match self.providers.get(&win.surface) {
-                    Some(HostProvider::Terminal(t)) => {
-                        self.fleet.badge_for_terminal(t.termd_id(), &win.title)
-                    }
-                    _ => None,
-                };
+                let status_badge =
+                    local_terminal_badge(&self.fleet, self.providers.get(&win.surface), &win.title);
                 let title_model = TitleBarModel {
                     window_id: win.id.0,
                     title: win.title.clone(),
@@ -3877,6 +3859,57 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
     }
 }
 
+/// Resolve a local agent badge for a window provider; remote terminals (`term.remote().is_some()`)
+/// are never matched against local fleet agents by title.
+fn local_terminal_badge(
+    fleet: &FleetBridge,
+    provider: Option<&HostProvider>,
+    title: &str,
+) -> Option<(String, [f32; 4])> {
+    match provider {
+        Some(HostProvider::Terminal(t)) if t.remote().is_none() => {
+            fleet.badge_for_terminal(t.termd_id(), title)
+        }
+        _ => None,
+    }
+}
+
+/// Build palette jump commands for local terminal windows matching local fleet agents, skipping
+/// remote terminals so a remote window titled like a local agent cannot shadow it.
+fn collect_local_agent_palette_jumps(
+    wm: &WmState,
+    providers: &HashMap<SurfaceId, HostProvider>,
+    agents: &[crate::fleet_bridge::FleetAgent],
+) -> Vec<PaletteCommand> {
+    let mut agent_jumps: Vec<(String, PaletteCommand)> = Vec::new();
+    let mut seen_agents: HashSet<(String, String)> = HashSet::new();
+    for win in wm.windows.values() {
+        let Some(HostProvider::Terminal(term)) = providers.get(&win.surface) else {
+            continue;
+        };
+        if term.remote().is_some() {
+            continue;
+        }
+        if let Some(agent) = match_terminal_to_agent(agents, term.termd_id(), &win.title) {
+            if !seen_agents.insert((agent.host.clone(), agent.name.clone())) {
+                continue;
+            }
+            let (pill, _) = status_pill(&agent.status);
+            let safe_name = sanitize_badge_name(&agent.name);
+            agent_jumps.push((
+                safe_name.clone(),
+                PaletteCommand {
+                    label: format!("Agent: {safe_name} [{pill}]"),
+                    shortcut: "jump".to_owned(),
+                    command: HostKeyCommand::Wm(WmAction::FocusWindow(win.id)),
+                },
+            ));
+        }
+    }
+    agent_jumps.sort_by(|a, b| a.0.cmp(&b.0));
+    agent_jumps.into_iter().map(|(_, c)| c).collect()
+}
+
 /// Launch the `glyph-host` multi-output winit + wgpu event loop.
 pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
     let event_loop = EventLoop::<HostUserEvent>::with_user_event()
@@ -4011,6 +4044,71 @@ mod tests {
             write_png_atomic(&dir_link.join("sub").join("a.png"), 2, 2, rgba)
                 .expect("private euid-owned symlinked ancestor should succeed");
             assert!(nested.join("a.png").is_file());
+
+            // Root sticky `/tmp` must be accepted for atomic capture output (`stagectl shot /tmp/out.png`).
+            let tmp_shot = std::env::temp_dir()
+                .join(format!("glyph-stage-shot-check-{}.png", std::process::id()));
+            verify_capture_target_path(&tmp_shot)
+                .expect("stagectl shot /tmp/<file>.png must succeed");
         }
+    }
+
+    #[test]
+    fn remote_terminal_with_matching_title_receives_no_local_agent_badge_or_palette_jump() {
+        use crate::fleet_bridge::{AgentStatus, FleetAgent};
+        use crate::providers::terminal::{parse_remote_tty_target, TerminalProvider};
+
+        let local_agent = FleetAgent {
+            name: "lead".to_owned(),
+            host: "node-1".to_owned(),
+            status: AgentStatus::Processing,
+            session: "agent-lead".to_owned(),
+            backend: "claude".to_owned(),
+        };
+        let fleet = FleetBridge::from_static(vec![local_agent.clone()]);
+
+        let remote_surface = SurfaceId(900);
+        let remote_target = parse_remote_tty_target("peer-box/agents/agent-lead").unwrap();
+        let remote_term =
+            TerminalProvider::offline_demo(remote_surface, "lead", "agents", 80, 24, (9.0, 18.0))
+                .with_remote(remote_target);
+        assert!(remote_term.remote().is_some());
+        assert_eq!(remote_term.termd_id(), None);
+
+        let local_surface = SurfaceId(901);
+        let local_term =
+            TerminalProvider::offline_demo(local_surface, "lead", "agents", 80, 24, (9.0, 18.0));
+
+        let mut providers = HashMap::new();
+        providers.insert(
+            remote_surface,
+            HostProvider::Terminal(Box::new(remote_term)),
+        );
+        providers.insert(local_surface, HostProvider::Terminal(Box::new(local_term)));
+
+        // Remote window titled "lead" gets NO local badge; local window titled "lead" DOES.
+        assert_eq!(
+            local_terminal_badge(&fleet, providers.get(&remote_surface), "lead"),
+            None
+        );
+        assert!(local_terminal_badge(&fleet, providers.get(&local_surface), "lead").is_some());
+
+        // Palette jump must point to the local window, never the remote window (even if remote
+        // appears first).
+        let mut wm = WmState::new();
+        let (_out, _ws) = wm.add_output("o", (1600.0, 1000.0), 1.0);
+        let remote_win = wm
+            .open_window(WindowSpec::new(remote_surface, "lead", "glyph.terminal"))
+            .expect("open remote win");
+        let local_win = wm
+            .open_window(WindowSpec::new(local_surface, "lead", "glyph.terminal"))
+            .expect("open local win");
+        let jumps = collect_local_agent_palette_jumps(&wm, &providers, &[local_agent]);
+        assert_eq!(jumps.len(), 1);
+        assert_eq!(
+            jumps[0].command,
+            HostKeyCommand::Wm(WmAction::FocusWindow(local_win)),
+            "palette jump must target local window {local_win:?}, not remote {remote_win:?}"
+        );
     }
 }

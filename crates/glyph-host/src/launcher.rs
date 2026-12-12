@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -112,8 +112,7 @@ fn default_cache_path_with_env(
     }
     #[cfg(unix)]
     let fallback_dir = {
-        // SAFETY: `geteuid` is always safe to call on Unix.
-        let uid = unsafe { libc::geteuid() };
+        let uid = local_sock::current_euid();
         PathBuf::from("/tmp").join(format!("glyph-stage-uid-{uid}"))
     };
     #[cfg(not(unix))]
@@ -815,183 +814,11 @@ fn stat_scan_dir_mtimes(scan_dirs: &[PathBuf]) -> BTreeMap<String, u64> {
     mtimes
 }
 
-fn verify_dir_component(dir: &Path, label: &str, require_owned_leaf: bool) -> Result<(), String> {
-    let lmeta = fs::symlink_metadata(dir)
-        .map_err(|e| format!("failed inspecting {label} {}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    let (meta, followed_user_symlink) = {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid` is always safe to call on Unix.
-        let euid = unsafe { libc::geteuid() };
-        if lmeta.file_type().is_symlink() {
-            // Never allow a symlink as the private leaf directory itself. For non-leaf ancestor
-            // components, allow OS root symlinks (e.g. macOS `/tmp -> private/tmp`) and symlinks
-            // owned by `euid` (e.g. dotfiles/NixOS `~/.local -> /data/.local`), while rejecting
-            // any symlink owned by another user at every depth.
-            if require_owned_leaf || (lmeta.uid() != 0 && lmeta.uid() != euid) {
-                return Err(format!("{label} {} is a symlink", dir.display()));
-            }
-            let target = fs::metadata(dir)
-                .map_err(|e| format!("failed inspecting {label} {}: {e}", dir.display()))?;
-            (target, lmeta.uid() == euid && lmeta.uid() != 0)
-        } else {
-            (lmeta, false)
-        }
-    };
-    #[cfg(not(unix))]
-    let meta = {
-        if lmeta.file_type().is_symlink() {
-            return Err(format!("{label} {} is a symlink", dir.display()));
-        }
-        lmeta
-    };
-    if !meta.is_dir() {
-        return Err(format!("{label} {} is not a real directory", dir.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: `geteuid` is always safe to call on Unix.
-        let euid = unsafe { libc::geteuid() };
-        let mode = meta.permissions().mode();
-        let is_sticky_root = meta.uid() == 0 && (mode & 0o1000) != 0;
-        let is_root_system_ancestor = !require_owned_leaf && meta.uid() == 0 && (mode & 0o002) == 0;
-        if require_owned_leaf {
-            if meta.uid() != euid {
-                return Err(format!(
-                    "{label} {} is owned by uid {} (expected {euid})",
-                    dir.display(),
-                    meta.uid()
-                ));
-            }
-            if (mode & 0o022) != 0 {
-                return Err(format!(
-                    "{label} {} is group/world-writable (mode {:04o})",
-                    dir.display(),
-                    mode & 0o7777
-                ));
-            }
-        } else if followed_user_symlink {
-            // A user-owned ancestor symlink must resolve to an `euid`-owned directory that is
-            // neither group- nor world-writable.
-            if meta.uid() != euid {
-                return Err(format!(
-                    "{label} {} symlink target is owned by uid {} (expected {euid})",
-                    dir.display(),
-                    meta.uid()
-                ));
-            }
-            if (mode & 0o022) != 0 {
-                return Err(format!(
-                    "{label} {} symlink target is group/world-writable (mode {:04o})",
-                    dir.display(),
-                    mode & 0o7777
-                ));
-            }
-        } else if meta.uid() != euid && !is_sticky_root && !is_root_system_ancestor {
-            return Err(format!(
-                "{label} {} is owned by uid {} (expected {euid})",
-                dir.display(),
-                meta.uid()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Walk every prefix component of `dir` downward to reject non-leaf symlinks owned by another user
-/// (or pointing to untrusted/writable targets) and verify that the leaf `dir` itself is a real
-/// directory owned by `euid` and neither group- nor world-writable.
-fn verify_existing_private_dir(dir: &Path, label: &str) -> Result<(), String> {
-    let mut cur = PathBuf::new();
-    let components: Vec<_> = dir.components().collect();
-    for (idx, comp) in components.iter().enumerate() {
-        cur.push(comp.as_os_str());
-        if cur.as_os_str() == "/" || cur.as_os_str() == "." {
-            continue;
-        }
-        let is_leaf = idx + 1 == components.len();
-        verify_dir_component(&cur, label, is_leaf)?;
-    }
-    Ok(())
-}
-
-fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), String> {
-    let mut cur = PathBuf::new();
-    let components: Vec<_> = dir.components().collect();
-    for (idx, comp) in components.iter().enumerate() {
-        cur.push(comp.as_os_str());
-        if cur.as_os_str() == "/" || cur.as_os_str() == "." {
-            continue;
-        }
-        let is_leaf = idx + 1 == components.len();
-        match fs::symlink_metadata(&cur) {
-            Ok(_) => verify_dir_component(&cur, label, is_leaf)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut builder = DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                match builder.create(&cur) {
-                    Ok(()) => {}
-                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(ce) => {
-                        return Err(format!("failed creating {label} {}: {ce}", cur.display()));
-                    }
-                }
-                // Re-verify immediately after mkdir (handles AlreadyExists races).
-                verify_dir_component(&cur, label, is_leaf)?;
-            }
-            Err(e) => {
-                return Err(format!("failed inspecting {label} {}: {e}", cur.display()));
-            }
-        }
-    }
-    verify_existing_private_dir(dir, label)
-}
-
 #[cfg(unix)]
 fn dir_dev_ino(dir: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(dir)?;
     Ok((m.dev(), m.ino()))
-}
-
-fn sweep_stale_tmp_files(path: &Path) {
-    let (Some(parent), Some(base_name)) = (
-        path.parent().filter(|p| !p.as_os_str().is_empty()),
-        path.file_name().and_then(|n| n.to_str()),
-    ) else {
-        return;
-    };
-    let prefix = format!("{base_name}.tmp.");
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with(&prefix) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_file()
-            && meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age >= STALE_TMP_AGE)
-        {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
 }
 
 /// Read a v1 [`LauncherCacheFile`] from `path` safely (validated private parent, `euid`-owned
@@ -1002,9 +829,9 @@ pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, Str
         {
             return Ok(None);
         }
-        verify_existing_private_dir(parent, "launcher cache parent")?;
+        local_sock::verify_existing_private_dir(parent, "launcher cache parent")?;
     }
-    sweep_stale_tmp_files(path);
+    local_sock::sweep_stale_tmp_files(path, STALE_TMP_AGE);
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1034,8 +861,7 @@ pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, Str
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: `geteuid` is always safe to call on Unix.
-        let euid = unsafe { libc::geteuid() };
+        let euid = local_sock::current_euid();
         if meta.uid() != euid {
             return Err(format!(
                 "launcher cache {} is owned by uid {} (expected {euid})",
@@ -1094,7 +920,7 @@ pub fn save_launcher_cache(path: &Path, cache: &LauncherCacheFile) -> Result<(),
     }
     let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent_dir {
-        ensure_private_dir(parent, "launcher cache parent")?;
+        local_sock::ensure_private_dir(parent, "launcher cache parent")?;
     }
     #[cfg(unix)]
     let expected_parent_id = parent_dir.map(dir_dev_ino).transpose().map_err(|e| {
@@ -1148,7 +974,7 @@ pub fn save_launcher_cache(path: &Path, cache: &LauncherCacheFile) -> Result<(),
             )
         })?;
         if now_id != expected_id
-            || verify_existing_private_dir(parent, "launcher cache parent").is_err()
+            || local_sock::verify_existing_private_dir(parent, "launcher cache parent").is_err()
         {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
@@ -1215,7 +1041,7 @@ pub fn isolate_app_argv(
                 return Ok((argv.to_vec(), None));
             }
             let profile_dir = profile_root.join(&basename);
-            ensure_private_dir(&profile_dir, "isolated app profile")?;
+            local_sock::ensure_private_dir(&profile_dir, "isolated app profile")?;
             let mut out = Vec::with_capacity(argv.len() + 3);
             out.push(program.clone());
             out.push("--new-instance".to_owned());
@@ -1243,7 +1069,7 @@ pub fn isolate_app_argv(
             out.push(program.clone());
             let isolated = if !has_data_dir {
                 let profile_dir = profile_root.join(&basename);
-                ensure_private_dir(&profile_dir, "isolated app profile")?;
+                local_sock::ensure_private_dir(&profile_dir, "isolated app profile")?;
                 out.push(format!("--user-data-dir={}", profile_dir.display()));
                 Some(profile_dir)
             } else {
@@ -1282,7 +1108,7 @@ pub fn isolate_app_argv(
             }
             let isolated = if !has_data_dir {
                 let profile_dir = profile_root.join(&basename);
-                ensure_private_dir(&profile_dir, "isolated app profile")?;
+                local_sock::ensure_private_dir(&profile_dir, "isolated app profile")?;
                 out.push(format!("--user-data-dir={}", profile_dir.display()));
                 Some(profile_dir)
             } else {

@@ -156,8 +156,8 @@ The full map, with each crate's history and contracts, is
   - `definition-engine`: the definition engine's UI-free core and its `defn` CLI.
   - `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. Zero
     dependencies: no emulator, socket, window or GPU.
-  - `termd-client`: the Unix-socket client for `g3d-termd`. `std` and serde
-    only: no emulator, window, GPU or async runtime.
+  - `termd-client`: the Unix-socket client for `g3d-termd` (`g3d-wire`,
+    `local-sock`, serde): no emulator, window, GPU or async runtime.
   - `glyph-vt`: the passive terminal viewer (vendored from Makepad's port of
     Ghostty's VT core; `crates/glyph-vt/NOTICE`). `term-cells` only.
   - `glyph-font`: font loading, Slug curves, cell sprites, clusters, the emoji
@@ -180,7 +180,7 @@ The full map, with each crate's history and contracts, is
   - `wall-agents`: the wall's rmuxai integration, a plain client of the bus's
     `control.sock` and `stream.sock` (`WallAgents`, its feed worker, fleet
     projections, verbs, focus and transcript follow; `fake_bus` for tests).
-    rmuxai's `agent-wire` and `agent-manager-core`, `wall-core`,
+    rmuxai's `agent-wire` and `agent-manager-core`, `fleet-client`, `wall-core`,
     `term-session`, `termd-client`: no window, GPU, egui, engine, async runtime
     or `agent` subprocess. Its egui panel bridge is `wall-app`'s; the
     launch-config options stay in `native/src/wall/agents/`.
@@ -201,7 +201,9 @@ The full map, with each crate's history and contracts, is
     outputs, workspaces, 3D slabs + `ClipBox`, layer surfaces, ray-hit). `glam`
     and serde only: no GPU, window, egui, sockets, terminals or agents.
   - `glyph-port`: versioned `SurfacePort` and JSON-lines `ControlPort` protocol
-    contracts (`glyph-wm`, `term-cells`, `glam`, serde only). No GPU/window/egui.
+    contracts, SHM `FrameRing`, the `remote` stream codec and the `stagectl`
+    binary (`glyph-wm`, `local-sock`, `term-cells`, `glam`, `memmap2`, serde,
+    `serde_json`, `libc` only). No GPU/window/egui/agents.
   - `glyph-ui`: native zero-`egui` GPU UI toolkit (box/flex layout, deep-merge
     theme tokens, SDF/Slug draw IR, chrome builders). No GPU, winit or egui.
   - `glyph-compose`: multi-output 3D `wgpu` compositor (ortho/perspective camera,
@@ -213,7 +215,14 @@ The full map, with each crate's history and contracts, is
   - `glyph-host`: thin cross-platform `winit` + `wgpu` display host (`--stage`,
     `ScreenSet`, live `g3d-termd` terminal, `glyph-engine` 3D Repo, nested
     Wayland, SHM `FrameRing` and remote providers, Unix-socket `ControlServer`,
-    native `glyph-ui` command palette). Under `windowed`; zero egui.
+    native `glyph-ui` command palette). Under `windowed`; zero egui. The Stage
+    crates, invariants, control plane and deferrals: `docs/stage.md`.
+  - `local-sock`: hardened local Unix-socket primitives (peer UID, private
+    dirs, locks, guarded bind/unlink, self-pipes, EMFILE-safe accept). `libc`
+    only: no domain types, serialization or async runtime.
+  - `fleet-client`: the one client of the bus's `control.sock` (`ControlClient`,
+    `fake_bus` under `test-support`), shared by `wall-agents` and `glyph-host`.
+    `agent-wire`, `local-sock`, `term-session`: no window, GPU or egui.
 - `tools/`: check scripts, generators and the wall scripts (`wall-smoke*.sh`,
   `wall-relax.sh`, `wall-mode.sh`, `wall-perf.sh`, `wall-latency.sh`,
   `vt-diff.sh`, `wall-bundle.sh`, `wall-install.sh`, which is how a person gets

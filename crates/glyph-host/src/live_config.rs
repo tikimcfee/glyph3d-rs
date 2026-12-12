@@ -2,7 +2,7 @@
 //! persistence (`save_live_config`), and event-driven `PathWatcher` file watchers for
 //! `--stage-shader-dir` and `--stage-config`.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -312,145 +312,11 @@ pub fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
     StageLiveConfig::from_json_str(&raw)
 }
 
-/// Validate that `parent` (and every existing ancestor component) is safe for atomic output
-/// writes, creating missing subdirectories with `0o700` on Unix.
-///
-/// Unified symlink policy shared by live config persistence and PNG capture:
-/// - Rejects any user-owned symlink directly as the immediate `parent` directory.
-/// - Allows root-owned OS directory aliases (e.g. macOS `/tmp -> private/tmp`, `/var -> private/var`)
-///   anywhere in the path, including as the immediate `parent`, provided the resolved target is a
-///   real directory owned by the current UID or a root-owned sticky directory.
-/// - Allows `euid`-owned symlinks in **non-leaf ancestor** components (e.g. dotfiles-managed
-///   `~/.config -> ~/dotfiles/.config`) when the resolved target is a directory owned by `euid`
-///   and neither group- nor world-writable (`(mode & 0o022) == 0`).
+/// Validate that `parent` (and every existing ancestor component) is a private `euid`-owned
+/// directory (not group- or world-writable), creating missing subdirectories with `0o700` on
+/// Unix via [`local_sock::ensure_private_dir`].
 pub(crate) fn ensure_trusted_parent_dir(parent: &Path, label: &str) -> Result<(), String> {
-    #[cfg(unix)]
-    // SAFETY: `libc::geteuid` takes no arguments and is always safe to call on Unix.
-    let euid = unsafe { libc::geteuid() };
-
-    for anc in parent.ancestors().skip(1) {
-        if anc.as_os_str().is_empty() || anc == Path::new("/") {
-            break;
-        }
-        if let Ok(lmeta) = fs::symlink_metadata(anc) {
-            if lmeta.file_type().is_symlink() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if lmeta.uid() == 0 {
-                        let tmeta = fs::metadata(anc).map_err(|e| {
-                            format!("failed inspecting {label} ancestor {}: {e}", anc.display())
-                        })?;
-                        if !tmeta.is_dir() {
-                            return Err(format!(
-                                "{label} ancestor {} does not resolve to a directory",
-                                anc.display()
-                            ));
-                        }
-                        continue;
-                    }
-                    if lmeta.uid() == euid {
-                        let canon = fs::canonicalize(anc).map_err(|e| {
-                            format!(
-                                "failed resolving {label} ancestor symlink {}: {e}",
-                                anc.display()
-                            )
-                        })?;
-                        let tmeta = fs::metadata(&canon).map_err(|e| {
-                            format!(
-                                "failed inspecting {label} ancestor {}: {e}",
-                                canon.display()
-                            )
-                        })?;
-                        let mode = tmeta.permissions().mode();
-                        let target_ok =
-                            tmeta.is_dir() && tmeta.uid() == euid && (mode & 0o022) == 0;
-                        // Verify every ancestor of the canonical target is also trusted so a
-                        // symlink targeting a directory inside a group/world-writable non-sticky
-                        // parent cannot be swapped between check and write.
-                        let ancestors_ok = target_ok
-                            && canon.ancestors().skip(1).all(|ta| {
-                                if ta.as_os_str().is_empty() || ta == Path::new("/") {
-                                    return true;
-                                }
-                                let Ok(tm) = fs::symlink_metadata(ta) else {
-                                    return false;
-                                };
-                                if !tm.is_dir() {
-                                    return false;
-                                }
-                                let tmode = tm.permissions().mode();
-                                (tm.uid() == 0 && ((tmode & 0o022) == 0 || (tmode & 0o1000) != 0))
-                                    || (tm.uid() == euid && (tmode & 0o022) == 0)
-                            });
-                        if ancestors_ok {
-                            continue;
-                        }
-                    }
-                }
-                return Err(format!(
-                    "refusing to write {label} beneath untrusted symlinked directory {}",
-                    anc.display()
-                ));
-            }
-        }
-    }
-
-    if let Ok(lmeta) = fs::symlink_metadata(parent) {
-        if lmeta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if lmeta.uid() == 0 {
-                    let meta = fs::metadata(parent).map_err(|e| {
-                        format!("failed inspecting {label} dir {}: {e}", parent.display())
-                    })?;
-                    let is_sticky_tmp =
-                        meta.uid() == 0 && (meta.permissions().mode() & 0o1000) != 0;
-                    if meta.is_dir() && (meta.uid() == euid || is_sticky_tmp) {
-                        return Ok(());
-                    }
-                }
-            }
-            return Err(format!(
-                "refusing to write {label} inside symlinked directory {}",
-                parent.display()
-            ));
-        }
-        if !lmeta.is_dir() {
-            return Err(format!(
-                "{label} parent {} is not a real directory",
-                parent.display()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let is_sticky_tmp = lmeta.uid() == 0 && (lmeta.permissions().mode() & 0o1000) != 0;
-            if lmeta.uid() != euid && !is_sticky_tmp {
-                return Err(format!(
-                    "{label} parent {} is owned by uid {} (expected {euid})",
-                    parent.display(),
-                    lmeta.uid()
-                ));
-            }
-        }
-        return Ok(());
-    }
-
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(parent).map_err(|e| {
-        format!(
-            "failed creating {label} directory {}: {e}",
-            parent.display()
-        )
-    })
+    local_sock::ensure_private_dir(parent, label)
 }
 
 pub(crate) fn reject_symlink_leaf(path: &Path, label: &str) -> Result<(), String> {
@@ -1078,6 +944,16 @@ mod tests {
             save_live_config(&dir_link.join("existing-sub").join("stage.json"), &cfg)
                 .expect("private euid-owned symlinked ancestor should be allowed");
             assert!(real_nested.join("stage.json").exists());
+
+            // Group-writable 0o770 leaf parent directory must be rejected.
+            let gw_dir = dir.0.join("group-writable");
+            fs::create_dir(&gw_dir).unwrap();
+            fs::set_permissions(&gw_dir, fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(
+                save_live_config(&gw_dir.join("stage.json"), &cfg).is_err(),
+                "group-writable 0o770 parent dir must be rejected"
+            );
+            assert!(!gw_dir.join("stage.json").exists());
 
             // Non-blocking FIFO read guard must reject a FIFO immediately without blocking.
             let fifo = dir.0.join("block.fifo");

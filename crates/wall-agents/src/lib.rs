@@ -40,9 +40,9 @@ use wall_core::fleet::{FleetPanelData, FleetPrunePreview, FleetTab, FleetWork};
 use wall_core::store::AgentViewState;
 use wall_core::wall::Wall;
 
-pub mod control;
+pub use fleet_client::control;
 #[cfg(any(test, feature = "test-support"))]
-pub mod fake_bus;
+pub use fleet_client::fake_bus;
 mod feed;
 mod focus;
 mod host;

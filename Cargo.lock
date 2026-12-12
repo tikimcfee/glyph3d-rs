@@ -1586,6 +1586,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-client"
+version = "0.1.0"
+dependencies = [
+ "agent-wire",
+ "local-sock",
+ "log",
+ "serde",
+ "serde_json",
+ "term-session",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1837,6 +1849,7 @@ dependencies = [
  "glyph-gpu",
  "glyph-port",
  "glyph-scene-graph",
+ "glyph-text",
  "glyph-ui",
  "glyph-wm",
  "libc",
@@ -1941,8 +1954,11 @@ dependencies = [
 name = "glyph-host"
 version = "0.1.0"
 dependencies = [
+ "agent-manager-core",
  "agent-wire",
  "arboard",
+ "chrono",
+ "fleet-client",
  "glam",
  "glyph-compose",
  "glyph-config",
@@ -1957,6 +1973,7 @@ dependencies = [
  "glyph-wm",
  "image",
  "libc",
+ "local-sock",
  "log",
  "pollster",
  "serde",
@@ -2005,6 +2022,7 @@ dependencies = [
  "glam",
  "glyph-wm",
  "libc",
+ "local-sock",
  "memmap2",
  "serde",
  "serde_json",
@@ -2700,6 +2718,13 @@ name = "litrs"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
+
+[[package]]
+name = "local-sock"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "lock_api"
@@ -4417,6 +4442,7 @@ version = "0.1.0"
 dependencies = [
  "g3d-wire",
  "glyph-vt",
+ "local-sock",
  "serde",
  "serde_json",
  "term-cells",
@@ -4887,6 +4913,7 @@ dependencies = [
  "agent-manager-core",
  "agent-wire",
  "chrono",
+ "fleet-client",
  "log",
  "serde",
  "serde_json",
@@ -4933,6 +4960,7 @@ dependencies = [
 name = "wall-control"
 version = "0.1.0"
 dependencies = [
+ "local-sock",
  "wall-core",
 ]
 

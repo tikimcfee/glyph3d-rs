@@ -4,18 +4,18 @@
 //! Zero sleeps: every wait is on a channel or a socket, bounded by [`CEILING`] only so a broken
 //! client fails instead of hanging.
 
+use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_wire::{ControlOp, ControlRequest, KindedEvent};
 
-use crate::control::{ControlClient, ControlNote};
-use wall_core::focus_publish::FocusRecord;
-
-use super::*;
+use crate::control::{ControlClient, ControlNote, FocusRecord};
 
 /// Safety ceiling for a wait that should complete at once.
 const CEILING: Duration = Duration::from_secs(10);
@@ -619,92 +619,6 @@ fn control_focus_one_in_flight_newest_wins_and_failures_are_reported() {
     assert!(p.read_eof(), "nothing else was sent");
 }
 
-/// `WallAgents` publishes the wall's focus over its control.sock client: what is focused when
-/// `wall.focus.publish` is on, the bus's answer in the report, no retry of a refused focus until
-/// it is set again, and no clear on drop (the bus clears on EOF).
-#[test]
-fn wall_agents_publishes_focus_over_control_sock() {
-    let dir = TmpDir::new("wa");
-    let path = dir.0.join("control.sock");
-    let l = bind(&path);
-    let (wake_tx, wake_rx) = mpsc::channel::<()>();
-    let wake_tx = Mutex::new(wake_tx);
-    let mut agents = WallAgents::with_options(
-        WallAgentsOptions {
-            control_socket: Some(path.clone()),
-            ..WallAgentsOptions::default()
-        },
-        Arc::new(move || {
-            let _ = wake_tx.lock().unwrap().send(());
-        }),
-    );
-    let mut p = Peer::accept(&l);
-    p.hello("i1");
-    let woke = |rx: &mpsc::Receiver<()>| rx.recv_timeout(CEILING).expect("no wake");
-    woke(&wake_rx); // Up
-
-    let mut wall = Wall::in_memory(RulesOptions::default());
-    wall.terminal_appeared(TerminalAppeared::new("t1", 80, 24));
-    assert!(!wall.run("wall.focus t1").is_err());
-    // Off: nothing is sent.
-    assert!(!agents.publish_focus(&mut wall, "rs-wall"));
-    assert!(!wall.run("wall.focus.publish voicebot").is_err());
-    assert!(!agents.publish_focus(&mut wall, "rs-wall"), "no answer yet");
-    let req = p.read_req();
-    match &req.op {
-        ControlOp::FocusSet {
-            client,
-            ns,
-            terminal,
-            for_bot,
-            target_host,
-            agent,
-            ..
-        } => {
-            assert_eq!(
-                (
-                    client.as_str(),
-                    ns.as_str(),
-                    terminal.as_str(),
-                    target_host.as_str()
-                ),
-                ("wall", "rs-wall", "t1", "")
-            );
-            assert_eq!(
-                (for_bot.as_deref(), agent.as_deref()),
-                (Some("voicebot"), None)
-            );
-        }
-        other => panic!("expected focus_set, got {other:?}"),
-    }
-    p.send(serde_json::json!({"id": req.id, "ok": false, "error": "nope"}));
-    woke(&wake_rx);
-    assert!(agents.publish_focus(&mut wall, "rs-wall"));
-    let report = wall.run("wall.focus.publish").text;
-    assert!(
-        report.ends_with("last: focus_set terminal t1 in rs-wall for voicebot · failed: nope"),
-        "{report}"
-    );
-    assert!(agents.focus_where_line(&wall).contains("state=failed"));
-    // Unchanged and refused: not resent on later pumps. Setting it again retries.
-    assert!(!agents.publish_focus(&mut wall, "rs-wall"));
-    assert!(!wall.run("wall.focus.publish voicebot").is_err());
-    agents.publish_focus(&mut wall, "rs-wall");
-    let retry = p.read_req();
-    assert!(matches!(retry.op, ControlOp::FocusSet { ref terminal, .. } if terminal == "t1"));
-    p.send(serde_json::json!({"id": retry.id, "ok": true}));
-    woke(&wake_rx);
-    assert!(agents.publish_focus(&mut wall, "rs-wall"));
-    assert!(wall
-        .run("wall.focus.publish")
-        .text
-        .ends_with("last: focus_set terminal t1 in rs-wall for voicebot · ok"));
-    assert!(agents.focus_where_line(&wall).contains("state=ok"));
-    // Quitting sends nothing: the connection's EOF is the clear.
-    drop(agents);
-    assert!(p.read_eof(), "no focus_clear on drop");
-}
-
 /// A request made right after the bus drops the connection (before or after the client noticed:
 /// its write fails, or it is already redialing) waits for the new connection and is answered
 /// there.
@@ -929,5 +843,56 @@ fn control_close_fails_a_blocked_write_at_once() {
             payload: None,
         })
         .is_err());
+    drop(c);
+}
+
+#[test]
+fn control_start_with_client_name_sends_custom_client_in_hello_and_focus() {
+    let dir = TmpDir::new("cname");
+    let path = dir.0.join("control.sock");
+    let l = bind(&path);
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let c = ControlClient::start_with_client_name(
+        path.clone(),
+        "stage",
+        Arc::new(move |n| {
+            let _ = tx.lock().unwrap().send(n);
+        }),
+    )
+    .expect("start_with_client_name");
+
+    let mut p = Peer::accept(&l);
+    let req = p.read_req();
+    assert!(
+        matches!(&req.op, ControlOp::Hello { client } if client == "stage"),
+        "expected custom client 'stage' in Hello, got {:?}",
+        req.op
+    );
+    p.send(serde_json::json!({
+        "id": req.id,
+        "ok": true,
+        "data": {
+            "host": "h1",
+            "bus_instance": "i1",
+            "host_ver": 1,
+            "capabilities": ["rpc", "events", "focus"],
+            "stream_socket": "",
+            "data_dir": ""
+        }
+    }));
+    expect_up(&rx);
+
+    c.set_focus(Some(FocusRecord {
+        terminal: "t9".into(),
+        ns: "rs-stage".into(),
+        ..FocusRecord::default()
+    }));
+    let focus_req = p.read_req();
+    assert!(
+        matches!(&focus_req.op, ControlOp::FocusSet { client, terminal, .. } if client == "stage" && terminal == "t9"),
+        "expected custom client 'stage' in FocusSet, got {:?}",
+        focus_req.op
+    );
     drop(c);
 }

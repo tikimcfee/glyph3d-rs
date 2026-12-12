@@ -14,17 +14,14 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::io::BufRead;
 
+#[cfg(unix)]
+use glyph_port::control::{MAX_CONTROL_LINE_BYTES, MAX_CONTROL_RESPONSE_BYTES};
 use glyph_port::{
     decode_response, encode_line, ControlCommand, ControlRequest, ControlResponse,
     DebugOverlayFlags, ShaderSource, StageShaderKind,
 };
 use glyph_wm::OutputId;
 
-/// Maximum inbound JSON line accepted from the control socket (16 MiB).
-const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum outbound NDJSON request line accepted by the control server (1 MiB).
-#[cfg(unix)]
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Socket read/write timeout for non-watch request-response commands (exceeds the server's 10 s
 /// reply bound so slow legitimate replies finish while hung/stopped peers fail promptly).
 #[cfg(unix)]
@@ -741,15 +738,15 @@ fn read_bounded_line<R: io::BufRead>(reader: &mut R) -> Result<Option<String>, S
     let mut buf = Vec::new();
     let n = reader
         .by_ref()
-        .take((MAX_REPLY_BYTES + 1) as u64)
+        .take((MAX_CONTROL_RESPONSE_BYTES + 1) as u64)
         .read_until(b'\n', &mut buf)
         .map_err(|e| format!("reading control socket: {e}"))?;
     if n == 0 {
         return Ok(None);
     }
-    if buf.len() > MAX_REPLY_BYTES {
+    if buf.len() > MAX_CONTROL_RESPONSE_BYTES {
         return Err(format!(
-            "control reply exceeded {MAX_REPLY_BYTES}-byte limit"
+            "control reply exceeded {MAX_CONTROL_RESPONSE_BYTES}-byte limit"
         ));
     }
     String::from_utf8(buf)
@@ -768,6 +765,16 @@ fn execute_unix<W1: Write, W2: Write>(
     use std::io::BufReader;
     use std::os::unix::net::UnixStream;
 
+    let expected_uid = local_sock::current_euid();
+    if let Err(e) = local_sock::check_socket_parent(socket, expected_uid) {
+        let _ = writeln!(
+            stderr,
+            "error: refusing control socket {}: {e}",
+            socket.display()
+        );
+        return ExitCode::from(EXIT_ERR);
+    }
+
     let mut stream = match UnixStream::connect(socket) {
         Ok(s) => s,
         Err(e) => {
@@ -779,6 +786,14 @@ fn execute_unix<W1: Write, W2: Write>(
             return ExitCode::from(EXIT_ERR);
         }
     };
+    if let Err(e) = local_sock::verify_peer_uid(&stream, expected_uid) {
+        let _ = writeln!(
+            stderr,
+            "error: refusing control socket peer {}: {e}",
+            socket.display()
+        );
+        return ExitCode::from(EXIT_ERR);
+    }
     let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
     let read_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -802,10 +817,10 @@ fn execute_unix<W1: Write, W2: Write>(
             return ExitCode::from(EXIT_ERR);
         }
     };
-    if line.len() > MAX_REQUEST_BYTES {
+    if line.len() > MAX_CONTROL_LINE_BYTES {
         let _ = writeln!(
             stderr,
-            "error: encoded control request ({} bytes) exceeds {MAX_REQUEST_BYTES}-byte limit",
+            "error: encoded control request ({} bytes) exceeds {MAX_CONTROL_LINE_BYTES}-byte limit",
             line.len()
         );
         return ExitCode::from(EXIT_ERR);
@@ -1300,6 +1315,11 @@ mod tests {
         let dir = PathBuf::from(format!("/tmp/stagectl-rt-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
         let sock = dir.join("stage.sock");
         let wgsl_file = dir.join("custom_shapes.wgsl");
         std::fs::write(&wgsl_file, "// test wgsl\n@vertex fn vs() {}\n").expect("write wgsl");
@@ -1610,6 +1630,37 @@ mod tests {
         );
         assert_eq!(code, ExitCode::from(EXIT_ERR));
         assert!(!err.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_socket_in_permissive_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = PathBuf::from(format!("/tmp/stagectl-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).expect("chmod 0750");
+        let sock = dir.join("stage.sock");
+        let _listener = UnixListener::bind(&sock).expect("bind");
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_cli(
+            s(&["ping"]),
+            Some(OsString::from(&sock)),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::from(EXIT_ERR));
+        assert!(out.is_empty());
+        let msg = String::from_utf8(err).unwrap();
+        assert!(
+            msg.contains("unsafe mode") || msg.contains("refusing control socket"),
+            "unexpected stderr: {msg:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

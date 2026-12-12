@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 /// ControlPort protocol version.
 pub const CONTROL_VERSION: u32 = 1;
 
+/// Maximum inbound ControlPort NDJSON request line length (`1 MiB`, accommodating inline WGSL
+/// shaders and config patches).
+pub const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+
+/// Maximum outbound ControlPort NDJSON response/event line length (`16 MiB`).
+pub const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Which of the three Stage compositor WGSL shaders is being targeted for live reload/reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

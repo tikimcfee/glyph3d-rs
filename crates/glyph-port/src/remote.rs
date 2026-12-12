@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -396,6 +396,9 @@ pub fn read_packet<R: Read>(r: &mut R) -> Result<RemotePacket, String> {
 }
 
 /// Validate a remote stream endpoint address (`host:port`, `unix:/path`, or `/path`).
+///
+/// Unauthenticated TCP endpoints are restricted to loopback hosts (`localhost`, `127.0.0.0/8`,
+/// `[::1]` / `::1`) until authenticated bus transport lands.
 pub fn validate_remote_addr(addr: &str) -> Result<(), String> {
     let addr = addr.trim();
     if let Some(path) = addr.strip_prefix("unix:") {
@@ -407,12 +410,60 @@ pub fn validate_remote_addr(addr: &str) -> Result<(), String> {
     if addr.starts_with('/') || addr.starts_with("./") {
         return Ok(());
     }
-    match addr.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => Ok(()),
-        _ => Err(format!(
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return Err(format!(
             "remote stream: {addr:?} is neither host:port, unix:/path nor /path"
-        )),
+        ));
+    };
+    if host.is_empty() || port.parse::<u16>().is_err() {
+        return Err(format!(
+            "remote stream: {addr:?} is neither host:port, unix:/path nor /path"
+        ));
     }
+    if is_loopback_tcp_host(host) {
+        Ok(())
+    } else {
+        Err(format!(
+            "remote stream: non-loopback TCP endpoint {addr:?} is rejected by loopback-only policy \
+             (only localhost, 127.0.0.0/8, and [::1] are allowed until authenticated bus transport lands)"
+        ))
+    }
+}
+
+fn is_loopback_tcp_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        return host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+    }
+    host.parse::<IpAddr>()
+        .ok()
+        .is_some_and(|ip| ip.is_loopback())
+}
+
+fn verify_loopback_addrs(
+    addr: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut verified = Vec::new();
+    for sa in addrs {
+        if !sa.ip().is_loopback() {
+            return Err(format!(
+                "remote TCP endpoint {addr} resolved to non-loopback address {sa}; \
+                 rejected by loopback-only policy until authenticated bus transport lands"
+            ));
+        }
+        verified.push(sa);
+    }
+    if verified.is_empty() {
+        return Err(format!("remote TCP endpoint {addr} resolved to no address"));
+    }
+    Ok(verified)
 }
 
 enum RemoteTransport {
@@ -429,16 +480,41 @@ impl RemoteTransport {
             }
             let stream = UnixStream::connect(unix_path)
                 .map_err(|e| format!("failed connecting to remote Unix socket {unix_path}: {e}"))?;
+            local_sock::verify_peer_uid(&stream, local_sock::current_euid()).map_err(|e| {
+                let _ = stream.shutdown(Shutdown::Both);
+                format!("remote Unix socket {unix_path} peer UID verification failed: {e}")
+            })?;
             Ok(Self::Unix(stream))
         } else if addr.starts_with('/') || addr.starts_with("./") {
             let stream = UnixStream::connect(addr)
                 .map_err(|e| format!("failed connecting to remote Unix socket {addr}: {e}"))?;
+            local_sock::verify_peer_uid(&stream, local_sock::current_euid()).map_err(|e| {
+                let _ = stream.shutdown(Shutdown::Both);
+                format!("remote Unix socket {addr} peer UID verification failed: {e}")
+            })?;
             Ok(Self::Unix(stream))
         } else {
+            validate_remote_addr(addr)?;
+            // Support unbracketed IPv6 loopback (`::1:9000`) in addition to `[::1]:9000` while
+            // verifying every resolved address against `is_loopback()` (defense against DNS
+            // rebinding or hijacked `/etc/hosts`).
+            let resolved: Vec<SocketAddr> = match addr.rsplit_once(':') {
+                Some((host, port_str)) if !host.starts_with('[') && host.contains(':') => {
+                    let ip = host
+                        .parse::<Ipv6Addr>()
+                        .map_err(|e| format!("invalid IPv6 address in {addr}: {e}"))?;
+                    let port = port_str
+                        .parse::<u16>()
+                        .map_err(|e| format!("invalid port in {addr}: {e}"))?;
+                    vec![SocketAddr::new(IpAddr::V6(ip), port)]
+                }
+                _ => addr
+                    .to_socket_addrs()
+                    .map_err(|e| format!("failed resolving remote TCP endpoint {addr}: {e}"))?
+                    .collect(),
+            };
+            let addrs = verify_loopback_addrs(addr, resolved)?;
             let mut last_err = format!("remote TCP endpoint {addr} resolved to no address");
-            let addrs = addr
-                .to_socket_addrs()
-                .map_err(|e| format!("failed resolving remote TCP endpoint {addr}: {e}"))?;
             for sa in addrs {
                 match TcpStream::connect_timeout(&sa, TCP_CONNECT_TIMEOUT) {
                     Ok(stream) => {
@@ -1511,5 +1587,62 @@ mod tests {
             vec![20],
             "coalescing mailbox must keep only the latest frame"
         );
+    }
+
+    #[test]
+    fn tcp_remote_addr_enforces_loopback_only_policy_and_preserves_unix() {
+        // Loopback TCP endpoints and Unix socket paths are accepted.
+        for ok_addr in [
+            "127.0.0.1:9000",
+            "127.0.0.2:9000",
+            "[::1]:9000",
+            "::1:9000",
+            "localhost:9000",
+            "LOCALHOST:9000",
+            "unix:/tmp/remote.sock",
+            "/tmp/remote.sock",
+            "./remote.sock",
+        ] {
+            assert!(
+                validate_remote_addr(ok_addr).is_ok(),
+                "expected {ok_addr:?} to be accepted"
+            );
+        }
+
+        // Non-loopback TCP endpoints are rejected with a loopback-only policy message.
+        for bad_addr in [
+            "203.0.113.5:9000",
+            "example.com:9000",
+            "0.0.0.0:9000",
+            "[::]:9000",
+            "[fe80::1]:9000",
+            "localhost.example.com:9000",
+        ] {
+            let err = validate_remote_addr(bad_addr)
+                .expect_err(&format!("expected {bad_addr:?} to be rejected"));
+            assert!(
+                err.contains("loopback"),
+                "rejection for {bad_addr:?} should mention loopback policy: {err:?}"
+            );
+        }
+
+        // Synchronous connect also refuses non-loopback endpoints immediately without dialing.
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let conn_err = match RemoteStreamClient::connect("203.0.113.5:9000", Arc::clone(&wake)) {
+            Ok(_) => panic!("non-loopback connect must fail"),
+            Err(err) => err,
+        };
+        assert!(conn_err.contains("loopback"), "got {conn_err:?}");
+
+        // Defense-in-depth post-DNS resolution check rejects any non-loopback resolved address.
+        let loop_sa = SocketAddr::from(([127, 0, 0, 1], 9000));
+        let lan_sa = SocketAddr::from(([203, 0, 113, 5], 9000));
+        assert_eq!(
+            verify_loopback_addrs("localhost:9000", [loop_sa]).unwrap(),
+            vec![loop_sa]
+        );
+        let mixed_err = verify_loopback_addrs("localhost:9000", [loop_sa, lan_sa])
+            .expect_err("mixed loopback + non-loopback resolution must fail");
+        assert!(mixed_err.contains("loopback"), "got {mixed_err:?}");
     }
 }

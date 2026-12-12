@@ -1,8 +1,14 @@
 //! Live `g3d-termd` terminal [`SurfaceProvider`] backed by `term-session` + `termd-client`,
 //! with graceful offline fallback when `g3d-termd` is not running.
+//!
+//! Local terminals come from this host's namespace. Remote terminals (`<host>[/<ns>[/<id>]]`,
+//! [`parse_remote_tty_target`]) come from a per-`(host, ns)` [`SessionHub`] dialed through the
+//! local bus's `stream.sock` ([`Target::BusStream`]); there is no `ssh` fallback.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use glyph_port::{
     CompositorMessage, ContentKind, Modifiers, MouseButton, SurfaceInput, SurfaceMessage,
@@ -11,9 +17,10 @@ use glyph_port::{
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
 use term_cells::{rgb, Cell, MouseTracking, Screen};
 use term_session::{
-    HubOptions, Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton, OptionAsAlt,
-    Role, SessionHub, SpawnOptions, Target, TerminalSession, View,
+    DaemonState, HubOptions, Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton,
+    OptionAsAlt, Role, SessionHub, SpawnOptions, Target, TerminalSession, View,
 };
+use termd_client::Error as TermdError;
 
 /// Default logical cell pitch `(width, height)` for discrete terminal sizing.
 pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 18.0);
@@ -124,7 +131,90 @@ pub fn nested_wayland_terminal_env(
     env
 }
 
-/// Manages a connection to a `g3d-termd` namespace, discovering live terminals and spawning new ones.
+/// Namespace a bare `<host>` remote destination opens: every host's standard shell namespace.
+pub const DEFAULT_REMOTE_NAMESPACE: &str = "default";
+
+/// A remote terminal destination: `<host>` (namespace [`DEFAULT_REMOTE_NAMESPACE`]),
+/// `<host>/<ns>`, or `<host>/<ns>/<terminal_id>` (attach to that existing terminal).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTtyTarget {
+    pub host: String,
+    pub ns: String,
+    pub term_id: Option<String>,
+}
+
+impl RemoteTtyTarget {
+    /// `host/ns` or `host/ns/terminal_id`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match &self.term_id {
+            Some(id) => format!("{}/{}/{id}", self.host, self.ns),
+            None => format!("{}/{}", self.host, self.ns),
+        }
+    }
+}
+
+/// One path segment of a remote destination: termd's name rule (1 to 64 bytes of
+/// `[A-Za-z0-9._-]`), and never `.`, `..` or a leading `-`.
+fn validate_remote_segment(what: &str, seg: &str) -> Result<(), String> {
+    termd_client::validate_name(what, seg).map_err(|e| format!("remote tty: {e}"))?;
+    if seg == "." || seg == ".." || seg.starts_with('-') {
+        return Err(format!(
+            "remote tty: {what} {seg:?} may not be '.', '..' or start with '-'"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse `<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`.
+pub fn parse_remote_tty_target(dest: &str) -> Result<RemoteTtyTarget, String> {
+    let dest = dest.trim();
+    let parts: Vec<&str> = dest.split('/').collect();
+    let (host, ns, term_id) = match parts.as_slice() {
+        [host] => (*host, DEFAULT_REMOTE_NAMESPACE, None),
+        [host, ns] => (*host, *ns, None),
+        [host, ns, id] => (*host, *ns, Some(*id)),
+        _ => {
+            return Err(format!(
+                "remote tty: {dest:?} is not <host>, <host>/<ns> or <host>/<ns>/<terminal_id>"
+            ))
+        }
+    };
+    validate_remote_segment("host", host)?;
+    validate_remote_segment("namespace", ns)?;
+    if let Some(id) = term_id {
+        validate_remote_segment("terminal id", id)?;
+    }
+    Ok(RemoteTtyTarget {
+        host: host.to_owned(),
+        ns: ns.to_owned(),
+        term_id: term_id.map(str::to_owned),
+    })
+}
+
+/// The local bus's `stream.sock`, in order: `GLYPH_BUS_STREAM_SOCK`, `fallback` (the path the
+/// bus's `hello` names), then beside `control.sock` (`GLYPH_BUS_CONTROL_SOCKET`, else
+/// [`fleet_client::control_socket_for`] the installed `agent`).
+#[must_use]
+pub fn resolve_bus_stream_socket(fallback: Option<PathBuf>) -> Option<PathBuf> {
+    let env_path = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(p) = env_path("GLYPH_BUS_STREAM_SOCK") {
+        return Some(p);
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    env_path("GLYPH_BUS_CONTROL_SOCKET")
+        .or_else(|| fleet_client::control_socket_for(&fleet_client::find_agent_binary()))
+        .map(|control| control.with_file_name("stream.sock"))
+}
+
+/// Manages a connection to a `g3d-termd` namespace, discovering live terminals and spawning new
+/// ones, plus remote namespaces reached through the bus's `stream.sock`.
 pub struct TerminalHub {
     namespace: String,
     hub: Option<SessionHub>,
@@ -132,6 +222,30 @@ pub struct TerminalHub {
     cell_size: (f32, f32),
     spawn_env: BTreeMap<String, String>,
     spawn_env_overrides: BTreeMap<String, Option<String>>,
+    /// Wakes the window thread on terminal output (`None` only in headless [`Self::offline`] tests).
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Remote namespaces dialed so far, by `(host, ns)`, storing `(stream_sock, hub)` so a
+    /// changed `stream.sock` path or a `DaemonState::Gone` hub redials cleanly.
+    remote_hubs: BTreeMap<(String, String), (PathBuf, SessionHub)>,
+}
+
+const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_transport_error(err: &TermdError) -> bool {
+    matches!(
+        err,
+        TermdError::Io(_)
+            | TermdError::BusDial(_)
+            | TermdError::Timeout { .. }
+            | TermdError::Disconnected { .. }
+    )
+}
+
+fn is_role_conflict(err: &TermdError) -> bool {
+    matches!(
+        err,
+        TermdError::Wire(we) if matches!(we.code.as_str(), "owned" | "read_only")
+    )
 }
 
 impl TerminalHub {
@@ -141,11 +255,11 @@ impl TerminalHub {
     /// offline fallback mode so the host boots cleanly.
     pub fn connect(namespace: impl Into<String>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let namespace = namespace.into();
-        let opts = HubOptions {
-            client_name: "glyph-host-stage".to_owned(),
-            ..HubOptions::default()
-        };
-        let hub = match SessionHub::open_with(&Target::Namespace(namespace.clone()), opts, wake) {
+        let hub = match SessionHub::open_with(
+            &Target::Namespace(namespace.clone()),
+            Self::hub_options(),
+            Arc::clone(&wake),
+        ) {
             Ok(hub) => {
                 log::info!("glyph-host: connected to g3d-termd namespace {namespace:?}");
                 Some(hub)
@@ -165,7 +279,22 @@ impl TerminalHub {
             cell_size: DEFAULT_CELL_SIZE,
             spawn_env: BTreeMap::new(),
             spawn_env_overrides: BTreeMap::new(),
+            wake: Some(wake),
+            remote_hubs: BTreeMap::new(),
         }
+    }
+
+    fn hub_options() -> HubOptions {
+        HubOptions {
+            client_name: "glyph-host-stage".to_owned(),
+            ..HubOptions::default()
+        }
+    }
+
+    fn remote_hub_options() -> HubOptions {
+        let mut opts = Self::hub_options();
+        opts.connect.request_timeout = REMOTE_REQUEST_TIMEOUT;
+        opts
     }
 
     /// Create an explicitly disconnected hub (useful for tests and headless fallback).
@@ -178,6 +307,20 @@ impl TerminalHub {
             cell_size: DEFAULT_CELL_SIZE,
             spawn_env: BTreeMap::new(),
             spawn_env_overrides: BTreeMap::new(),
+            wake: None,
+            remote_hubs: BTreeMap::new(),
+        }
+    }
+
+    /// An offline hub that may still dial remote namespaces (tests of the remote path).
+    #[cfg(test)]
+    pub(crate) fn offline_with_wake(
+        namespace: impl Into<String>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            wake: Some(wake),
+            ..Self::offline(namespace)
         }
     }
 
@@ -371,6 +514,117 @@ impl TerminalHub {
             self.cell_size,
         ))
     }
+
+    /// Open a remote terminal at `dest` (`<host>`, `<host>/<ns>` or `<host>/<ns>/<id>`) through
+    /// the bus's `stream.sock` (`bus_stream_socket`): attach to `<id>` when given, else spawn
+    /// `command` (or the login shell) there. The `(host, ns)` hub is dialed once and kept; a
+    /// failure drops it so the next call dials afresh. Fails loud: never falls back to `ssh`.
+    pub fn spawn_remote(
+        &mut self,
+        alloc_surface: &mut impl FnMut() -> SurfaceId,
+        dest: &str,
+        command: Option<Vec<String>>,
+        title: Option<String>,
+        bus_stream_socket: Option<PathBuf>,
+    ) -> Result<TerminalProvider, String> {
+        let target = parse_remote_tty_target(dest)?;
+        if target.term_id.is_some() && command.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Err(format!(
+                "remote tty: {} names an existing terminal; it takes no command",
+                target.label()
+            ));
+        }
+        let wake = self.wake.clone().ok_or_else(|| {
+            "remote tty: this stage has no terminal connection (g3d-termd offline)".to_owned()
+        })?;
+        let key = (target.host.clone(), target.ns.clone());
+        let needs_dial = match self.remote_hubs.get(&key) {
+            Some((cached_sock, hub)) => {
+                let gone = matches!(hub.daemon_state(), DaemonState::Gone { .. });
+                let sock_changed = bus_stream_socket
+                    .as_ref()
+                    .is_some_and(|next| next != cached_sock);
+                if gone || sock_changed {
+                    self.remote_hubs.remove(&key);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if needs_dial {
+            let sock = bus_stream_socket.ok_or_else(|| {
+                "remote tty: no local bus stream.sock found (is `agent bus run` up? \
+                 GLYPH_BUS_STREAM_SOCK names one)"
+                    .to_owned()
+            })?;
+            let bus_target = Target::bus_stream(&sock, &target.host, &target.ns);
+            let hub = SessionHub::connect_with(&bus_target, Self::remote_hub_options(), wake)
+                .map_err(|e| {
+                    format!(
+                        "remote tty: dialing {}/{} through {} failed: {e}",
+                        target.host,
+                        target.ns,
+                        sock.display()
+                    )
+                })?;
+            self.remote_hubs.insert(key.clone(), (sock, hub));
+        }
+        let hub = &self.remote_hubs[&key].1;
+        let opened: Result<TerminalSession, TermdError> = match &target.term_id {
+            Some(id) => match hub.attach_with_role(id, Role::Attach, None, 0) {
+                Ok(session) => Ok(session),
+                Err(err) if is_role_conflict(&err) => {
+                    hub.attach_with_role(id, Role::Watch, None, 0)
+                }
+                Err(err) => Err(err),
+            },
+            None => {
+                let idx = self.next_spawn_idx;
+                self.next_spawn_idx += 1;
+                let mut opts = SpawnOptions::shell(
+                    format!("stage-{}-{idx}", std::process::id()),
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
+                );
+                // The local spawn env (the nested compositor's display) means nothing there.
+                opts.argv = command.filter(|argv| !argv.is_empty());
+                hub.spawn(&opts)
+            }
+        };
+        let session = match opened {
+            Ok(session) => session,
+            Err(err) => {
+                // Evict the cached hub only on transport/connection errors; keep healthy hubs
+                // alive when a wire error (e.g. `no_terminal`) rejects a single request.
+                if is_transport_error(&err) {
+                    self.remote_hubs.remove(&key);
+                }
+                let action = if target.term_id.is_some() {
+                    "attaching"
+                } else {
+                    "spawning in"
+                };
+                return Err(format!(
+                    "remote tty: {action} {} failed: {err}",
+                    target.label()
+                ));
+            }
+        };
+        let title = title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("{}/{}/{}", target.host, target.ns, session.id()));
+        let remote = RemoteTtyTarget {
+            term_id: Some(session.id().to_owned()),
+            ..target
+        };
+        let sid = alloc_surface();
+        Ok(
+            TerminalProvider::from_session(sid, session, Some(title), self.cell_size)
+                .with_remote(remote),
+        )
+    }
 }
 
 enum TerminalBackend {
@@ -401,6 +655,8 @@ pub struct TerminalProvider {
     mouse_pressed: Option<MouseButton>,
     unregistered: bool,
     registered_emitted: bool,
+    /// Where a remote terminal lives (`None`: this host's namespace).
+    remote: Option<RemoteTtyTarget>,
 }
 
 impl TerminalProvider {
@@ -447,6 +703,7 @@ impl TerminalProvider {
             mouse_pressed: None,
             unregistered: false,
             registered_emitted: false,
+            remote: None,
         }
     }
 
@@ -496,6 +753,7 @@ impl TerminalProvider {
             mouse_pressed: None,
             unregistered: false,
             registered_emitted: false,
+            remote: None,
         }
     }
 
@@ -509,13 +767,26 @@ impl TerminalProvider {
         matches!(self.backend, TerminalBackend::Live(_))
     }
 
-    /// Persistent `g3d-termd` session identifier when attached to a live daemon session.
+    /// Persistent `g3d-termd` session identifier when attached to a live session in this host's
+    /// namespace (`None` for remote terminals: their ids name another host's terminals, so they
+    /// neither restore as local terminals nor badge local agents).
     #[must_use]
     pub fn termd_id(&self) -> Option<&str> {
         match &self.backend {
-            TerminalBackend::Live(session) => Some(session.id()),
-            TerminalBackend::OfflineDemo { .. } => None,
+            TerminalBackend::Live(session) if self.remote.is_none() => Some(session.id()),
+            TerminalBackend::Live(_) | TerminalBackend::OfflineDemo { .. } => None,
         }
+    }
+
+    /// Where this terminal lives when it is remote (`host/ns/id`).
+    #[must_use]
+    pub fn remote(&self) -> Option<&RemoteTtyTarget> {
+        self.remote.as_ref()
+    }
+
+    pub(crate) fn with_remote(mut self, remote: RemoteTtyTarget) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     fn px_to_cell(&self, x: f32, y: f32) -> (f64, f64) {
@@ -755,6 +1026,12 @@ impl SurfaceProvider for TerminalProvider {
 
                 if session.is_closed() && !self.unregistered {
                     self.unregistered = true;
+                    if let Some(remote) = &self.remote {
+                        log::warn!(
+                            "glyph-host: remote terminal {} closed (connection lost or exited)",
+                            remote.label()
+                        );
+                    }
                     out.push(SurfaceMessage::Unregister {
                         surface: self.surface_id,
                     });
@@ -1137,5 +1414,175 @@ mod tests {
             super_key: true,
         });
         assert_eq!(names, vec!["Shift", "Control", "Alt", "Meta"]);
+    }
+
+    #[test]
+    fn remote_hub_error_classification_and_fake_stream_sock_reuse() {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use termd_client::frame::{self, ty, FrameDecoder};
+        use termd_client::msg::WireError;
+
+        let wire_not_found = TermdError::Wire(WireError {
+            code: "no_terminal".to_owned(),
+            message: "missing".to_owned(),
+            owner: None,
+            ended: None,
+        });
+        assert!(!is_transport_error(&wire_not_found));
+        assert!(!is_role_conflict(&wire_not_found));
+
+        let wire_owned = TermdError::Wire(WireError {
+            code: "owned".to_owned(),
+            message: "taken".to_owned(),
+            owner: None,
+            ended: None,
+        });
+        assert!(!is_transport_error(&wire_owned));
+        assert!(is_role_conflict(&wire_owned));
+
+        assert!(is_transport_error(&TermdError::Timeout {
+            op: "subscribe",
+            timeout: Duration::from_secs(1),
+        }));
+        assert!(!is_role_conflict(&TermdError::Timeout {
+            op: "subscribe",
+            timeout: Duration::from_secs(1),
+        }));
+
+        // End-to-end fake stream.sock: first call dials once and hits wire `no_terminal`;
+        // cached hub MUST be kept (not evicted) so the second call reuses it with 0 extra dials.
+        let dir = PathBuf::from(format!("/tmp/ght-rstream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let sock = dir.join("stream.sock");
+        let listener = UnixListener::bind(&sock).expect("bind fake stream.sock");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut dial_line = String::new();
+            r.read_line(&mut dial_line).expect("read dial");
+            assert!(
+                dial_line.contains("\"service\":\"termd/default\""),
+                "{dial_line}"
+            );
+            s.write_all(b"{\"ok\":true}\n").expect("write ok");
+
+            let mut dec = FrameDecoder::new(1 << 20);
+            let mut raw_buf = [0u8; 4096];
+            let mut next_frame =
+                |r: &mut BufReader<std::os::unix::net::UnixStream>| -> Option<frame::Frame> {
+                    loop {
+                        if let Some(f) = dec.next_frame().expect("decode") {
+                            return Some(f);
+                        }
+                        let n = r.read(&mut raw_buf).ok()?;
+                        if n == 0 {
+                            return None;
+                        }
+                        dec.feed(&raw_buf[..n]);
+                    }
+                };
+
+            let hello = next_frame(&mut r).expect("HELLO");
+            assert_eq!(hello.ty, ty::HELLO);
+            let welcome = frame::encode_json(
+                ty::WELCOME,
+                0,
+                &serde_json::json!({
+                    "proto": [1, 11],
+                    "daemon": "fake-termd",
+                    "engine": "mock",
+                    "instance": "inst-1",
+                    "generation": 1,
+                    "conn": 1,
+                    "features": ["state_table", "suspend"],
+                    "max_frame": 16_777_216
+                }),
+            );
+            s.write_all(&welcome).expect("write welcome");
+
+            // Answer two subscribe requests with wire `no_terminal` on the SAME connection.
+            for _ in 0..2 {
+                let Some(req_frame) = next_frame(&mut r) else {
+                    break;
+                };
+                assert_eq!(req_frame.ty, ty::REQUEST);
+                let val: serde_json::Value =
+                    serde_json::from_slice(&req_frame.payload).expect("req json");
+                let req_id = val["req"].as_u64().expect("req id");
+                let rep = frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &serde_json::json!({
+                        "req": req_id,
+                        "ok": false,
+                        "error": { "code": "no_terminal", "message": "not found" }
+                    }),
+                );
+                s.write_all(&rep).expect("write reply");
+            }
+        });
+
+        let mut hub = TerminalHub::offline_with_wake("rs-stage", Arc::new(|| {}));
+        let mut next_sid = 1u64;
+        let mut alloc = || {
+            let id = SurfaceId(next_sid);
+            next_sid += 1;
+            id
+        };
+
+        let e1 = hub
+            .spawn_remote(
+                &mut alloc,
+                "box/default/missing-1",
+                None,
+                None,
+                Some(sock.clone()),
+            )
+            .err()
+            .expect("missing-1 must fail");
+        assert!(
+            e1.contains("no_terminal") || e1.contains("not found"),
+            "{e1}"
+        );
+        assert_eq!(
+            hub.remote_hubs.len(),
+            1,
+            "wire error must NOT evict healthy cached hub"
+        );
+
+        let e2 = hub
+            .spawn_remote(
+                &mut alloc,
+                "box/default/missing-2",
+                None,
+                None,
+                Some(sock.clone()),
+            )
+            .err()
+            .expect("missing-2 must fail");
+        assert!(
+            e2.contains("no_terminal") || e2.contains("not found"),
+            "{e2}"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "second remote call must reuse the cached stream.sock hub"
+        );
+
+        drop(hub);
+        srv.join().expect("join fake stream server");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

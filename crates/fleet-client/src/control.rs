@@ -1,4 +1,4 @@
-//! The wall's client for the local bus's `<bus_dir>/control.sock` (rmuxai `agent bus run`).
+//! Persistent client for the local bus's `<bus_dir>/control.sock` (`rmuxai` `agent bus run`).
 //!
 //! One persistent Unix-socket connection carries every fleet read, action, event and focus
 //! update as newline-delimited JSON ([`agent_wire::ControlRequest`] out;
@@ -7,7 +7,7 @@
 //! them.
 //!
 //! Liveness is event-driven with zero timers and zero polling:
-//! - one reader thread (`wall-control-sock`) blocks in `read(2)` while connected;
+//! - one reader thread (`fleet-control-sock`) blocks in `read(2)` while connected;
 //! - on EOF it reports [`ControlNote::Down`], answers every pending request with an error so no
 //!   caller waits forever, and blocks in a kernel [`SocketWatcher`] (`inotify`/`kqueue`) on the
 //!   socket's directory until the socket is created, replaced or `chmod`ed again. The bus
@@ -15,7 +15,7 @@
 //!   event; there is no retry timer.
 //! - after every (re)connect it sends `hello`, then replays the wanted state the bus dropped
 //!   with the old connection: the `events_subscribe` filter and this client's focus (which the
-//!   bus clears on EOF by design, so a quitting wall needs no clear);
+//!   bus clears on EOF by design, so a quitting client needs no clear);
 //! - a write that fails (a dead or wedged bus) ends the connection the same way, so nothing
 //!   waits on a connection no one reads; requests made meanwhile wait for the redial.
 //!
@@ -24,6 +24,7 @@
 //! socket event, so a refusing bus can't spin it.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -37,9 +38,8 @@ use agent_wire::{
     parse_control_line_bytes, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
     ControlOp, ControlRequest, ControlResponse,
 };
+use local_sock::{check_socket_parent, current_uid, verify_peer_uid};
 use term_session::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
-use termd_client::paths::{check_socket_parent, current_uid, verify_peer_uid};
-use wall_core::focus_publish::FocusRecord;
 
 /// Socket file name inside the bus directory.
 pub const CONTROL_SOCKET_FILE: &str = "control.sock";
@@ -55,10 +55,47 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The `hello` capability of a bus that can end a subscription without ending the connection.
 const CAP_EVENTS_UNSUBSCRIBE: &str = "events_unsubscribe";
 
-/// The client name the wall sends in `hello`.
+/// Default client name sent in `hello` when callers use [`ControlClient::start`].
 pub const CLIENT_NAME: &str = "wall";
 
+/// One `focus_set` record as `control.sock` accepts it. Empty strings are omitted on the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FocusRecord {
+    /// The host the focused thing is on; empty for this host.
+    pub target_host: String,
+    /// The termd namespace; empty lets the bus pick (an agent's own).
+    pub ns: String,
+    /// The bare termd terminal id; empty for an agent (the bus fills it in).
+    pub terminal: String,
+    /// The agent, by its name on `target_host`.
+    pub agent: Option<String>,
+    /// The bot this focus is meant for.
+    pub for_bot: Option<String>,
+}
+
+impl FocusRecord {
+    /// A short human form for reports: `helper@laptop-2 for voicebot`,
+    /// `terminal clock-1 in rs-wall on peer-a`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut out = match &self.agent {
+            Some(a) => a.clone(),
+            None => format!("terminal {} in {}", self.terminal, self.ns),
+        };
+        if !self.target_host.is_empty() {
+            out.push_str(if self.agent.is_some() { "@" } else { " on " });
+            out.push_str(&self.target_host);
+        }
+        if let Some(b) = &self.for_bot {
+            out.push_str(" for ");
+            out.push_str(b);
+        }
+        out
+    }
+}
+
 /// `<agent dir>/.rmuxai/bus/control.sock` for `agent_program` (or `~/.local/bin/agent`).
+#[must_use]
 pub fn default_control_socket_path(agent_program: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = agent_program
         .and_then(Path::parent)
@@ -72,6 +109,50 @@ pub fn default_control_socket_path(agent_program: Option<&Path>) -> Option<PathB
             .join(".local/bin/.rmuxai/bus")
             .join(CONTROL_SOCKET_FILE),
     )
+}
+
+/// The usual `control.sock` for `agent_program`: `<agent dir>/.rmuxai/bus/control.sock` beside
+/// an absolute program, else `~/.local/bin/.rmuxai/bus/control.sock`.
+#[must_use]
+pub fn control_socket_for(agent_program: &Path) -> Option<PathBuf> {
+    default_control_socket_path(Some(agent_program).filter(|p| p.is_absolute()))
+}
+
+/// `agent` on `PATH`, else `~/.local/bin/agent` if executable, else bare `agent`.
+#[must_use]
+pub fn find_agent_binary() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_agent_binary(std::env::var_os("PATH").as_deref(), home.as_deref())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Resolves the `agent` binary from an explicit `PATH` and `HOME` (exposed for unit tests).
+#[must_use]
+pub fn resolve_agent_binary(path_var: Option<&OsStr>, home: Option<&Path>) -> PathBuf {
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("agent");
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    if let Some(home) = home {
+        let local_bin = home.join(".local/bin/agent");
+        if is_executable_file(&local_bin) {
+            return local_bin;
+        }
+    }
+    PathBuf::from("agent")
 }
 
 /// What the client reports, in order, through its sink.
@@ -114,8 +195,8 @@ struct Wanted {
     focus: Option<FocusRecord>,
 }
 
-#[derive(Default)]
 struct Conn {
+    client_name: String,
     /// Write half while connected and `hello` was answered.
     writer: Option<UnixStream>,
     /// Ids of caller requests awaiting replies on the current connection.
@@ -138,7 +219,7 @@ struct Conn {
     focus_sent: Option<FocusRecord>,
     /// A focus request is in flight; the next goes out when it is answered (newest wins).
     focus_in_flight: bool,
-    /// Send the wanted focus even if it equals `focus_sent` (a retry the wall asked for).
+    /// Send the wanted focus even if it equals `focus_sent` (a retry the caller asked for).
     focus_force: bool,
     /// What the window thread reads without locking `Conn` (which a blocking write holds).
     board: Arc<Board>,
@@ -155,6 +236,25 @@ struct Board {
 }
 
 impl Conn {
+    fn new(client_name: String, board: Arc<Board>) -> Self {
+        Self {
+            client_name,
+            writer: None,
+            pending: Vec::new(),
+            redialing: false,
+            queued: Vec::new(),
+            subscribed: None,
+            kill: None,
+            internal: HashMap::new(),
+            next_id: 1,
+            wanted: Wanted::default(),
+            focus_sent: None,
+            focus_in_flight: false,
+            focus_force: false,
+            board,
+        }
+    }
+
     fn set_writer(&mut self, writer: Option<UnixStream>) {
         self.board.up.store(writer.is_some(), Ordering::SeqCst);
         self.writer = writer;
@@ -163,6 +263,7 @@ impl Conn {
 
 struct Shared {
     socket_path: PathBuf,
+    client_name: String,
     sink: ControlSink,
     conn: Mutex<Conn>,
     /// The same board `Conn` writes: read without `conn`.
@@ -192,18 +293,27 @@ pub struct ControlClient {
 }
 
 impl ControlClient {
-    /// Starts the reader thread for `socket_path`, reporting through `sink`.
+    /// Starts the reader thread for `socket_path` with the default client name ([`CLIENT_NAME`]),
+    /// reporting through `sink`.
     pub fn start(socket_path: PathBuf, sink: ControlSink) -> io::Result<Self> {
+        Self::start_with_client_name(socket_path, CLIENT_NAME, sink)
+    }
+
+    /// Starts the reader thread for `socket_path` sending `client_name` in `hello` and focus ops,
+    /// reporting through `sink`.
+    pub fn start_with_client_name(
+        socket_path: PathBuf,
+        client_name: impl Into<String>,
+        sink: ControlSink,
+    ) -> io::Result<Self> {
+        let client_name = client_name.into();
         let (watcher, wake) = SocketWatcher::new(socket_path.clone(), None)?;
         let board = Arc::new(Board::default());
         let shared = Arc::new(Shared {
             socket_path,
+            client_name: client_name.clone(),
             sink,
-            conn: Mutex::new(Conn {
-                next_id: 1,
-                board: Arc::clone(&board),
-                ..Conn::default()
-            }),
+            conn: Mutex::new(Conn::new(client_name, Arc::clone(&board))),
             board,
             shutdown: Mutex::new(None),
             wake: Mutex::new(Some(wake)),
@@ -214,7 +324,7 @@ impl ControlClient {
         });
         let t_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
-            .name("wall-control-sock".into())
+            .name("fleet-control-sock".into())
             .spawn(move || run(&t_shared, watcher))?;
         Ok(Self {
             shared,
@@ -223,6 +333,7 @@ impl ControlClient {
     }
 
     /// The socket this client dials.
+    #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.shared.socket_path
     }
@@ -320,6 +431,7 @@ impl ControlClient {
     }
 
     /// The last focus answer and its counter (`0` before any).
+    #[must_use]
     pub fn focus_outcome(&self) -> (u64, Option<FocusOutcome>) {
         self.shared
             .board
@@ -343,6 +455,7 @@ impl ControlClient {
     }
 
     /// The last `hello` the bus answered, if it ever did.
+    #[must_use]
     pub fn hello(&self) -> Option<ControlHelloData> {
         self.shared
             .hello
@@ -352,6 +465,7 @@ impl ControlClient {
     }
 
     /// Whether the client is connected and `hello` was answered.
+    #[must_use]
     pub fn is_up(&self) -> bool {
         self.shared.board.up.load(Ordering::SeqCst)
     }
@@ -395,10 +509,10 @@ impl Drop for ControlClient {
     }
 }
 
-fn focus_op(f: Option<FocusRecord>) -> ControlOp {
+fn focus_op(client_name: &str, f: Option<FocusRecord>) -> ControlOp {
     match f {
         Some(f) => ControlOp::FocusSet {
-            client: CLIENT_NAME.to_string(),
+            client: client_name.to_string(),
             target_host: f.target_host,
             ns: f.ns,
             terminal: f.terminal,
@@ -407,7 +521,7 @@ fn focus_op(f: Option<FocusRecord>) -> ControlOp {
             for_bot: f.for_bot,
         },
         None => ControlOp::FocusClear {
-            client: CLIENT_NAME.to_string(),
+            client: client_name.to_string(),
         },
     }
 }
@@ -422,7 +536,8 @@ fn pump_focus(conn: &mut Conn) {
     }
     conn.focus_force = false;
     let want = conn.wanted.focus.clone();
-    match send_locked(conn, focus_op(want.clone())) {
+    let op = focus_op(&conn.client_name, want.clone());
+    match send_locked(conn, op) {
         Ok(id) => {
             conn.internal.insert(id, INTERNAL_FOCUS);
             conn.focus_in_flight = true;
@@ -597,7 +712,7 @@ fn serve(shared: &Shared, sock: UnixStream) -> Ended {
     let hello = ControlRequest {
         id: 0,
         op: ControlOp::Hello {
-            client: CLIENT_NAME.to_string(),
+            client: shared.client_name.clone(),
         },
     };
     if let Err(e) = write_line(&mut writer, &hello) {

@@ -1,202 +1,35 @@
-//! Remote surfaces: `ssh -tt` terminals hosted in [`TerminalHub`] ([`spawn_remote_tty`]) and
-//! [`RemoteStreamProvider`], a pixel stream backed by [`glyph_port::remote::RemoteStreamClient`].
+//! Remote surfaces: terminals on other hosts hosted in [`TerminalHub`] ([`spawn_remote_tty`],
+//! dialed through the local bus's `stream.sock`) and [`RemoteStreamProvider`], a pixel stream
+//! backed by [`glyph_port::remote::RemoteStreamClient`].
 //!
-//! Wire framing uses `glyph_port::remote`'s `[len: u32 BE][kind: u8][body...]` codec (JSON
-//! control packets capped at `MAX_REMOTE_JSON_BYTES`, compact binary headers for `Raw`/`Rle4`
-//! frames). All framing, RLE4 decoding, and latest-frame coalescing run on `RemoteStreamClient`'s
-//! background threads so the compositor UI thread never decodes frames or blocks on peer I/O.
+//! The pixel stream's wire codec, address rules and RLE4 decoding are `glyph_port::remote`'s
+//! alone; framing, decoding and latest-frame coalescing run on `RemoteStreamClient`'s background
+//! threads so the compositor UI thread never decodes frames or blocks on peer I/O.
 
-use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use glyph_port::remote::{RemoteStreamClient, RemoteStreamEvent};
+use glyph_port::remote::{validate_remote_addr, RemoteStreamClient, RemoteStreamEvent};
 use glyph_port::{
-    CompositorMessage, ContentKind, FrameEncoding, PixelFormat, PixelFrame, RemotePacket,
-    SurfaceMessage, SurfaceMeta, SurfaceProvider,
+    CompositorMessage, ContentKind, PixelFrame, RemotePacket, SurfaceMessage, SurfaceMeta,
+    SurfaceProvider,
 };
 use glyph_wm::SurfaceId;
 
-use super::pixels::{validate_frame, AckMode, PixelSurface, MAX_PIXEL_DIM};
+use super::pixels::{validate_frame, AckMode, PixelSurface};
 use super::terminal::{TerminalHub, TerminalProvider};
 
-const MAX_SSH_HOST_LEN: usize = 255;
-
-/// Validate an ssh destination (`[user@]host`): non-empty, allowed hostname/user characters
-/// `[A-Za-z0-9._:@\-\[\]]` only, and no leading `-` on either the whole string or the host part
-/// after `@` (blocks OpenSSH `-oProxyCommand=...` and `ProxyCommand` `%h`/`%r` metacharacters).
-pub fn validate_ssh_host(host: &str) -> Result<&str, String> {
-    if host.is_empty() {
-        return Err("remote tty: empty host".to_owned());
-    }
-    if host.len() > MAX_SSH_HOST_LEN {
-        return Err("remote tty: host name too long".to_owned());
-    }
-    if host.starts_with('-') {
-        return Err(format!("remote tty: host {host:?} may not start with '-'"));
-    }
-    if !host.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-' | b'[' | b']')
-    }) {
-        return Err(format!(
-            "remote tty: host {host:?} contains disallowed characters"
-        ));
-    }
-    if let Some((user, hostname)) = host.split_once('@') {
-        if user.is_empty() || hostname.is_empty() || hostname.contains('@') {
-            return Err(format!("remote tty: malformed user@host {host:?}"));
-        }
-        if hostname.starts_with('-') {
-            return Err(format!(
-                "remote tty: hostname part of {host:?} may not start with '-'"
-            ));
-        }
-    }
-    Ok(host)
-}
-
-/// `ssh -tt -- <host> [command...]`; `--` ends ssh's options before the destination.
-pub fn remote_tty_argv(host: &str, command: Option<&[String]>) -> Result<Vec<String>, String> {
-    let host = validate_ssh_host(host)?;
-    let mut argv = vec![
-        "ssh".to_owned(),
-        "-tt".to_owned(),
-        "--".to_owned(),
-        host.to_owned(),
-    ];
-    if let Some(cmd) = command {
-        argv.extend(cmd.iter().cloned());
-    }
-    Ok(argv)
-}
-
-/// Launch `ssh -tt <host> [command...]` as a terminal in `hub`.
+/// Open a remote terminal at `dest` (`<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`)
+/// through the local bus's `stream.sock` ([`TerminalHub::spawn_remote`]).
 pub fn spawn_remote_tty(
     hub: &mut TerminalHub,
     alloc_surface: &mut impl FnMut() -> SurfaceId,
-    host: &str,
+    dest: &str,
     command: Option<Vec<String>>,
     title: Option<String>,
+    bus_stream_socket: Option<PathBuf>,
 ) -> Result<TerminalProvider, String> {
-    let argv = remote_tty_argv(host, command.as_deref())?;
-    let title = title
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| format!("ssh {host}"));
-    hub.spawn_terminal(alloc_surface, Some(title), Some(argv))
-}
-
-/// A remote stream endpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RemoteAddr {
-    /// `host:port`.
-    Tcp(String),
-    /// `unix:/path` or a bare absolute `/path`.
-    Unix(PathBuf),
-}
-
-pub fn parse_remote_addr(addr: &str) -> Result<RemoteAddr, String> {
-    let addr = addr.trim();
-    if let Some(path) = addr.strip_prefix("unix:") {
-        if path.is_empty() {
-            return Err("remote stream: empty unix socket path".to_owned());
-        }
-        return Ok(RemoteAddr::Unix(PathBuf::from(path)));
-    }
-    if addr.starts_with('/') {
-        return Ok(RemoteAddr::Unix(PathBuf::from(addr)));
-    }
-    match addr.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
-            Ok(RemoteAddr::Tcp(addr.to_owned()))
-        }
-        _ => Err(format!(
-            "remote stream: {addr:?} is neither host:port, unix:/path nor /path"
-        )),
-    }
-}
-
-/// Write one length-prefixed packet using `glyph_port::remote`'s canonical wire codec.
-pub fn write_packet(w: &mut impl Write, packet: &RemotePacket) -> io::Result<()> {
-    glyph_port::remote::write_packet(w, packet).map_err(io::Error::other)
-}
-
-/// Read one length-prefixed packet using `glyph_port::remote`'s canonical wire codec;
-/// `Ok(None)` on a clean end of stream between packets.
-pub fn read_packet(r: &mut impl Read) -> io::Result<Option<RemotePacket>> {
-    struct PrefixReader<'a, R> {
-        first: Option<u8>,
-        inner: &'a mut R,
-    }
-    impl<R: Read> Read for PrefixReader<'_, R> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            if let Some(b) = self.first.take() {
-                buf[0] = b;
-                return Ok(1);
-            }
-            self.inner.read(buf)
-        }
-    }
-    let mut first = [0u8; 1];
-    loop {
-        match r.read(&mut first) {
-            Ok(0) => return Ok(None),
-            Ok(_) => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let mut prefixed = PrefixReader {
-        first: Some(first[0]),
-        inner: r,
-    };
-    glyph_port::remote::read_packet(&mut prefixed)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-/// Expand `Rle4` runs (`[count 1..=255, 4 pixel bytes]`) via `glyph_port::remote::decode_rle4`.
-pub fn decode_rle4(payload: &[u8], expected: usize) -> Result<Vec<u8>, String> {
-    glyph_port::remote::decode_rle4(payload, expected)
-}
-
-/// Decode a `RemotePacket::Frame` body into a tightly packed [`PixelFrame`].
-pub fn decode_remote_frame(
-    width: u32,
-    height: u32,
-    format: PixelFormat,
-    premultiplied: bool,
-    encoding: FrameEncoding,
-    payload: Vec<u8>,
-) -> Result<PixelFrame, String> {
-    if width == 0 || height == 0 || width > MAX_PIXEL_DIM || height > MAX_PIXEL_DIM {
-        return Err(format!("remote frame {width}x{height} out of range"));
-    }
-    let expected = width as usize * height as usize * 4;
-    let data = match encoding {
-        FrameEncoding::Raw => {
-            if payload.len() != expected {
-                return Err(format!(
-                    "raw frame {} bytes, {width}x{height} needs {expected}",
-                    payload.len()
-                ));
-            }
-            payload
-        }
-        FrameEncoding::Rle4 => decode_rle4(&payload, expected)?,
-    };
-    let frame = PixelFrame {
-        width,
-        height,
-        stride: width * 4,
-        format,
-        premultiplied,
-        data,
-    };
-    validate_frame(&frame)?;
-    Ok(frame)
+    hub.spawn_remote(alloc_surface, dest, command, title, bus_stream_socket)
 }
 
 /// A remote pixel stream presented as an [`ContentKind::ExternalTexture`] surface.
@@ -226,7 +59,7 @@ impl RemoteStreamProvider {
         title: Option<String>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
-        let _ = parse_remote_addr(addr)?;
+        validate_remote_addr(addr)?;
         let client = RemoteStreamClient::connect_background(addr, wake)?;
         let title = title
             .filter(|t| !t.trim().is_empty())
@@ -379,145 +212,125 @@ impl SurfaceProvider for RemoteStreamProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
     use std::os::unix::net::UnixListener;
     use std::sync::{mpsc, Mutex};
     use std::time::Duration;
 
-    use glyph_port::{Modifiers, SurfaceInput, MAX_REMOTE_PACKET_BYTES, REMOTE_PROTOCOL_VERSION};
+    use glyph_port::remote::{read_packet, write_packet};
+    use glyph_port::{
+        FrameEncoding, Modifiers, PixelFormat, SurfaceInput, REMOTE_PROTOCOL_VERSION,
+    };
     use glyph_wm::{ConfigureSerial, WindowConfigure, WindowStateFlags};
 
+    use super::super::terminal::{parse_remote_tty_target, DEFAULT_REMOTE_NAMESPACE};
     use super::*;
 
-    #[test]
-    fn remote_tty_refuses_option_injection_and_passes_double_dash() {
-        assert!(validate_ssh_host("-oProxyCommand=touch /tmp/pwned").is_err());
-        assert!(validate_ssh_host("user@-evil").is_err());
-        assert!(validate_ssh_host("host;id").is_err());
-        assert!(validate_ssh_host("host$(id)").is_err());
-        assert!(validate_ssh_host("host`id`").is_err());
-        assert!(remote_tty_argv("-oProxyCommand=sh", None).is_err());
-        assert!(validate_ssh_host("").is_err());
-        assert!(validate_ssh_host("host name").is_err());
-        assert!(validate_ssh_host("host\nname").is_err());
-        assert!(validate_ssh_host(&"a".repeat(300)).is_err());
-        assert_eq!(validate_ssh_host("alice@box"), Ok("alice@box"));
-        assert_eq!(
-            validate_ssh_host("build-01.example"),
-            Ok("build-01.example")
-        );
-
-        let argv = remote_tty_argv("user@box", Some(&["htop".to_owned()])).expect("argv");
-        assert_eq!(argv, vec!["ssh", "-tt", "--", "user@box", "htop"]);
-        assert_eq!(
-            remote_tty_argv("box", None).expect("argv"),
-            vec!["ssh", "-tt", "--", "box"]
-        );
-
-        let mut hub = TerminalHub::offline("test-ns");
+    fn alloc() -> impl FnMut() -> SurfaceId {
         let mut next = 1u64;
-        let mut alloc = || {
+        move || {
             let id = SurfaceId(next);
             next += 1;
             id
-        };
-        assert!(spawn_remote_tty(&mut hub, &mut alloc, "-oProxyCommand=x", None, None).is_err());
-        let p = spawn_remote_tty(&mut hub, &mut alloc, "box", None, None).expect("offline tty");
-        assert_eq!(p.meta().title, "ssh box");
-    }
-
-    #[test]
-    fn remote_addr_parsing() {
-        assert_eq!(
-            parse_remote_addr("unix:/run/x.sock"),
-            Ok(RemoteAddr::Unix(PathBuf::from("/run/x.sock")))
-        );
-        assert_eq!(
-            parse_remote_addr("/run/x.sock"),
-            Ok(RemoteAddr::Unix(PathBuf::from("/run/x.sock")))
-        );
-        assert_eq!(
-            parse_remote_addr("10.0.0.2:7000"),
-            Ok(RemoteAddr::Tcp("10.0.0.2:7000".to_owned()))
-        );
-        assert!(parse_remote_addr("unix:").is_err());
-        assert!(parse_remote_addr("nohostport").is_err());
-        assert!(parse_remote_addr("host:notaport").is_err());
-        assert!(parse_remote_addr(":80").is_err());
-    }
-
-    #[test]
-    fn packet_framing_roundtrip_and_limits() {
-        let packets = vec![
-            RemotePacket::Ping { nonce: 9 },
-            RemotePacket::Frame {
-                serial: 1,
-                width: 1,
-                height: 1,
-                format: PixelFormat::Rgba8,
-                premultiplied: false,
-                encoding: FrameEncoding::Raw,
-                payload: vec![1, 2, 3, 4],
-            },
-            RemotePacket::Close,
-        ];
-        let mut wire = Vec::new();
-        for p in &packets {
-            write_packet(&mut wire, p).expect("write");
         }
-        let mut r = Cursor::new(wire.clone());
-        for p in &packets {
-            assert_eq!(read_packet(&mut r).expect("read").as_ref(), Some(p));
-        }
-        assert!(read_packet(&mut r).expect("eof").is_none());
-
-        // Truncated mid-header and mid-payload are errors, not clean EOFs.
-        assert!(read_packet(&mut Cursor::new(wire[..2].to_vec())).is_err());
-        assert!(read_packet(&mut Cursor::new(wire[..6].to_vec())).is_err());
-        // Oversized and zero lengths are refused before allocating.
-        let huge = (MAX_REMOTE_PACKET_BYTES as u32 + 1).to_be_bytes();
-        assert!(read_packet(&mut Cursor::new(huge.to_vec())).is_err());
-        assert!(read_packet(&mut Cursor::new(vec![0, 0, 0, 0])).is_err());
     }
 
     #[test]
-    fn rle4_and_raw_frame_decoding() {
-        let rle = [2, 1, 2, 3, 4, 1, 9, 9, 9, 9];
-        let px = decode_rle4(&rle, 12).expect("rle");
-        assert_eq!(px, vec![1, 2, 3, 4, 1, 2, 3, 4, 9, 9, 9, 9]);
-        assert!(decode_rle4(&rle, 8).is_err());
-        assert!(decode_rle4(&rle, 16).is_err());
-        assert!(decode_rle4(&[0, 1, 2, 3, 4], 4).is_err());
-        assert!(decode_rle4(&[1, 2, 3], 4).is_err());
+    fn remote_tty_targets_parse_and_refuse_unsafe_segments() {
+        let t = parse_remote_tty_target("build-01").expect("bare host");
+        assert_eq!(
+            (t.host.as_str(), t.ns.as_str(), t.term_id.as_deref()),
+            ("build-01", DEFAULT_REMOTE_NAMESPACE, None)
+        );
+        let t = parse_remote_tty_target(" box/rs-wall ").expect("host/ns");
+        assert_eq!((t.host.as_str(), t.ns.as_str()), ("box", "rs-wall"));
+        let t = parse_remote_tty_target("box/agents/agent-lead").expect("host/ns/id");
+        assert_eq!(t.term_id.as_deref(), Some("agent-lead"));
+        assert_eq!(t.label(), "box/agents/agent-lead");
+        for bad in [
+            "",
+            "/",
+            "box/",
+            "/agents",
+            "box//x",
+            "box/agents/x/y",
+            "-oProxyCommand=sh",
+            "box/-ns",
+            "box/agents/-id",
+            "./agents",
+            "box/..",
+            "box/agents/.",
+            "user@box",
+            "box/ns;id",
+            "box name",
+            "box\nname",
+        ] {
+            assert!(
+                parse_remote_tty_target(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert!(parse_remote_tty_target(&"a".repeat(65)).is_err());
+    }
 
-        let f = decode_remote_frame(
-            3,
-            1,
-            PixelFormat::Bgra8,
-            true,
-            FrameEncoding::Rle4,
-            rle.to_vec(),
+    /// Remote terminals never fall back to `ssh` or a local demo: no terminal connection, no
+    /// `stream.sock`, or a dial that fails is an error naming what to fix.
+    #[test]
+    fn remote_tty_fails_loud_without_a_bus_stream() {
+        let mut offline = TerminalHub::offline("test-ns");
+        let err = spawn_remote_tty(&mut offline, &mut alloc(), "box", None, None, None)
+            .err()
+            .expect("offline hub");
+        assert!(err.contains("offline"), "{err}");
+        assert!(
+            spawn_remote_tty(&mut offline, &mut alloc(), "-x", None, None, None)
+                .err()
+                .expect("bad host")
+                .contains("host")
+        );
+
+        let dir = PathBuf::from(format!("/tmp/ghr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let mut hub = TerminalHub::offline_with_wake("test-ns", Arc::new(|| {}));
+        let err = spawn_remote_tty(&mut hub, &mut alloc(), "box/agents", None, None, None)
+            .err()
+            .expect("no stream.sock");
+        assert!(err.contains("stream.sock"), "{err}");
+        let missing = dir.join("stream.sock");
+        let err = spawn_remote_tty(
+            &mut hub,
+            &mut alloc(),
+            "box/agents",
+            None,
+            None,
+            Some(missing.clone()),
         )
-        .expect("frame");
-        assert_eq!((f.width, f.height, f.stride), (3, 1, 12));
-        assert!(decode_remote_frame(
-            2,
-            1,
-            PixelFormat::Rgba8,
-            false,
-            FrameEncoding::Raw,
-            vec![0; 7]
+        .err()
+        .expect("absent stream.sock");
+        assert!(
+            err.contains("box/agents")
+                && err.contains(&missing.display().to_string())
+                && !err.contains("unsafe mode"),
+            "expected ENOENT dial error (not parent-dir error): {err}"
+        );
+        let err = spawn_remote_tty(
+            &mut hub,
+            &mut alloc(),
+            "box/agents/agent-lead",
+            Some(vec!["htop".to_owned()]),
+            None,
+            Some(missing),
         )
-        .is_err());
-        assert!(decode_remote_frame(
-            MAX_PIXEL_DIM + 1,
-            1,
-            PixelFormat::Rgba8,
-            false,
-            FrameEncoding::Raw,
-            Vec::new()
-        )
-        .is_err());
+        .err()
+        .expect("attach takes no command");
+        assert!(err.contains("no command"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Drive a provider against an in-process Unix-socket producer. Waits are on the
@@ -561,7 +374,7 @@ mod tests {
             .expect("frame");
             // Collect what the host sends until it closes.
             let mut got = Vec::new();
-            while let Ok(Some(p)) = read_packet(&mut s) {
+            while let Ok(p) = read_packet(&mut s) {
                 let done = matches!(p, RemotePacket::Close);
                 got.push(p);
                 if done {

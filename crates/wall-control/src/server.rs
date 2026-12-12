@@ -1,20 +1,24 @@
 //! Control socket server owned by the native wall window.
 
-use std::collections::BTreeSet;
-use std::fs::File;
-use std::fs::TryLockError;
-use std::io::{self, BufReader};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::paths::{current_uid, ensure_socket_parent, verify_peer_uid, Target};
+use local_sock::{
+    run_accept_loop, AcceptConfig, AcceptHandler, AcceptLoopHandle, BindError, BindOptions,
+    BoundSocket, ClientSlotGuard, LockOptions,
+};
+
+use crate::paths::{current_uid, Target};
 use crate::wire::{read_request_line, write_reply_frame, Error, InboundLine, MAX_REQUEST_BYTES};
+
+/// Maximum number of concurrent local `wallctl` / control-socket client threads.
+const MAX_CONCURRENT_CLIENTS: usize = 64;
 
 /// Callback invoked on a background connection thread each time a new [`Request`] is
 /// queued for the wall's main thread (matches `Arc<dyn Fn() + Send + Sync>` in `native`).
@@ -93,235 +97,111 @@ impl ServerBuilder {
     /// if a live wall already listens there) and start the accept thread.
     pub fn bind(self) -> Result<Server, Error> {
         let socket_path = self.target.resolve_socket().map_err(Error::InvalidTarget)?;
-        let owner_uid = current_uid();
-        ensure_socket_parent(&socket_path, owner_uid)?;
+        let namespace = self.target.namespace_name().map(str::to_string);
+        let mut bound = BoundSocket::bind_private(
+            &socket_path,
+            BindOptions {
+                owner_uid: current_uid(),
+                lock: LockOptions::wall_compat(),
+                probe_timeout: Duration::from_secs(1),
+            },
+        )
+        .map_err(|err| map_bind_error(err, namespace.as_deref()))?;
+        let listener = bound
+            .take_listener()
+            .ok_or_else(|| Error::Io(std::io::Error::other("bound socket missing listener")))?;
 
-        let namespace_lock = lock_namespace(&socket_path, self.target.namespace_name())?;
-        let listener = bind_or_replace_stale(&socket_path, self.target.namespace_name())?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-        let bound_ino = std::fs::symlink_metadata(&socket_path)?.ino();
-
+        let (accept_handle, accept_state) = AcceptLoopHandle::pair().map_err(Error::Io)?;
+        let shutdown = accept_handle.shutdown_flag();
         let (req_tx, req_rx) = mpsc::channel::<Request>();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_accept = Arc::clone(&shutdown);
         let wake = self.wake.unwrap_or_else(|| Arc::new(|| {}));
         let expected_uid = self.expected_uid;
 
         let accept_thread = thread::Builder::new()
             .name("wall-control-accept".into())
-            .spawn(move || accept_loop(listener, req_tx, wake, expected_uid, shutdown_accept))
+            .spawn(move || {
+                let mut handler = WallAcceptHandler {
+                    req_tx,
+                    wake,
+                    shutdown,
+                    clients: Vec::new(),
+                };
+                run_accept_loop(
+                    listener,
+                    accept_state,
+                    AcceptConfig {
+                        expected_uid,
+                        max_clients: Some(MAX_CONCURRENT_CLIENTS),
+                        nonblocking_streams: false,
+                    },
+                    &mut handler,
+                );
+            })
             .map_err(Error::Io)?;
 
         Ok(Server {
-            socket_path,
-            bound_ino,
             req_rx,
-            shutdown,
+            accept_handle,
             accept_thread: Some(accept_thread),
-            _namespace_lock: namespace_lock,
+            bound,
         })
     }
 }
 
-/// Takes the lock beside `socket_path` (`<socket>.lock`, never removed; made `0644`, as
-/// flock needs only read access to it) that a
-/// wall holds for as long as its [`Server`] lives: held by another process, that
-/// process holds the namespace ([`Error::AlreadyRunning`]), whether or not it answers
-/// (stopped, starved, its listen backlog full); free, no live wall does, as the kernel
-/// releases it with the process. It is taken without waiting, so two walls binding at
-/// once get one each way, and no bind waits on another's probe.
-fn lock_namespace(socket_path: &Path, namespace: Option<&str>) -> Result<File, Error> {
-    let mut lock_path = socket_path.as_os_str().to_owned();
-    lock_path.push(".lock");
-    let lock_path = PathBuf::from(lock_path);
-    // flock needs no write access, so an existing lock file is opened read-only: one a
-    // `sudo` run left, owned by root, still locks. A new one is made readable for that
-    // reason; it holds nothing, and its directory is `0700`.
-    let file = std::fs::File::open(&lock_path)
-        .or_else(|err| match err.kind() {
-            io::ErrorKind::NotFound => std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o644)
-                .open(&lock_path),
-            _ => Err(err),
-        })
-        .map_err(|source| Error::Lock {
-            path: lock_path.clone(),
-            source,
-        })?;
-    // A process this one or the wall holding the lock forks shares the lock until it
-    // execs (descriptors close on exec), so a lock held only that long is waited out.
-    let until = Instant::now() + Duration::from_millis(100);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) if Instant::now() < until => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(Error::AlreadyRunning {
-                    path: socket_path.to_path_buf(),
-                    namespace: namespace.map(str::to_string),
-                })
-            }
-            Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(TryLockError::Error(source)) => {
-                return Err(Error::Lock {
-                    path: lock_path,
-                    source,
-                })
-            }
-        }
-    }
-}
-
-/// What a connect to an existing socket file says about it.
-enum Probe {
-    /// Something accepted: a wall from a build before the namespace lock.
-    Live,
-    /// Refused or gone: no listener, a socket left by a wall that died.
-    Dead,
-    /// No answer in time: something holds it, so it is not taken for dead.
-    Unanswered,
-    Failed(io::Error),
-}
-
-/// Connects to `socket_path` on a thread of its own, waiting at most `wait`: a full
-/// listen backlog blocks a connect on Linux, and the namespace lock is held meanwhile.
-/// One probe at a time per socket path: one still blocked (a stopped wall from before
-/// the lock) answers every later bind of that path as unanswered rather than leave a
-/// thread per retry. Other paths probe as usual: a probe blocked on one namespace never
-/// makes another's dead socket look alive (it did while the flag was one per process).
-fn probe(socket_path: &Path, wait: Duration) -> Probe {
-    if !claim_probe(socket_path) {
-        return Probe::Unanswered;
-    }
-    let (tx, rx) = mpsc::channel();
-    let path = socket_path.to_path_buf();
-    let spawned = thread::Builder::new()
-        .name("wall-control-probe".into())
-        .spawn(move || {
-            let _ = tx.send(UnixStream::connect(&path));
-            release_probe(&path);
-        });
-    if spawned.is_err() {
-        release_probe(socket_path);
-        return Probe::Unanswered;
-    }
-    match rx.recv_timeout(wait) {
-        Ok(Ok(_live)) => Probe::Live,
-        Ok(Err(err))
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
-            Probe::Dead
-        }
-        Ok(Err(err)) => Probe::Failed(err),
-        Err(_) => Probe::Unanswered,
-    }
-}
-
-/// The socket paths with a probe in flight ([`probe`]).
-static PROBING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-
-/// Mark `path` as probed; `false` when a probe of it is already in flight.
-fn claim_probe(path: &Path) -> bool {
-    PROBING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(path.to_path_buf())
-}
-
-fn release_probe(path: &Path) {
-    PROBING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(path);
-}
-
-/// Binds `socket_path` with the namespace lock held. A socket file already there is
-/// one a dead wall left, unless a wall from a build before the lock (which holds
-/// none) still answers on it: that one is probed for, and anything that answers or
-/// does not answer in time is left alone.
-fn bind_or_replace_stale(
-    socket_path: &Path,
-    namespace: Option<&str>,
-) -> Result<UnixListener, Error> {
-    match UnixListener::bind(socket_path) {
-        Ok(listener) => return Ok(listener),
-        Err(err) if err.kind() != io::ErrorKind::AddrInUse => return Err(Error::Io(err)),
-        Err(_) => {}
-    }
-
-    let meta = match std::fs::symlink_metadata(socket_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return UnixListener::bind(socket_path).map_err(Error::Io);
-        }
-        Err(err) => return Err(Error::Io(err)),
-    };
-    if !meta.file_type().is_socket() {
-        return Err(Error::NotASocket(socket_path.to_path_buf()));
-    }
-
-    match probe(socket_path, Duration::from_secs(1)) {
-        Probe::Live | Probe::Unanswered => Err(Error::AlreadyRunning {
-            path: socket_path.to_path_buf(),
+fn map_bind_error(err: BindError, namespace: Option<&str>) -> Error {
+    match err {
+        BindError::UnsafeParent(source) | BindError::Io(source) => Error::Io(source),
+        BindError::NotASocket(path) => Error::NotASocket(path),
+        BindError::AlreadyRunning { path } => Error::AlreadyRunning {
+            path,
             namespace: namespace.map(str::to_string),
-        }),
-        Probe::Dead => {
-            match std::fs::remove_file(socket_path) {
-                Ok(()) => {}
-                Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {}
-                Err(rm_err) => return Err(Error::Io(rm_err)),
-            }
-            UnixListener::bind(socket_path).map_err(Error::Io)
-        }
-        Probe::Failed(err) => Err(Error::Io(err)),
+        },
+        BindError::Lock { path, source } => Error::Lock { path, source },
     }
 }
 
-fn accept_loop(
-    listener: UnixListener,
+struct WallAcceptHandler {
     req_tx: Sender<Request>,
     wake: WakeFn,
-    expected_uid: u32,
     shutdown: Arc<AtomicBool>,
-) {
-    let mut clients: Vec<JoinHandle<()>> = Vec::new();
-    for incoming in listener.incoming() {
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        let stream = match incoming {
-            Ok(s) => s,
-            Err(_) => {
-                if shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-                continue;
-            }
-        };
-        if verify_peer_uid(&stream, expected_uid).is_err() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            continue;
-        }
+    clients: Vec<JoinHandle<()>>,
+}
 
-        // Reap any finished client threads so long-lived sessions never accumulate handles.
-        clients.retain(|h| !h.is_finished());
-
-        let tx = req_tx.clone();
-        let wake_clone = Arc::clone(&wake);
-        let shutdown_clone = Arc::clone(&shutdown);
+impl AcceptHandler for WallAcceptHandler {
+    fn on_accept(&mut self, stream: UnixStream, slot: ClientSlotGuard) {
+        // On macOS/BSD, accepted streams can inherit O_NONBLOCK from the non-blocking listener.
+        let _ = stream.set_nonblocking(false);
+        let tx = self.req_tx.clone();
+        let wake_clone = Arc::clone(&self.wake);
+        let shutdown_clone = Arc::clone(&self.shutdown);
         if let Ok(handle) = thread::Builder::new()
             .name("wall-control-client".into())
-            .spawn(move || handle_client(stream, tx, wake_clone, shutdown_clone))
+            .spawn(move || handle_client(stream, tx, wake_clone, shutdown_clone, slot))
         {
-            clients.push(handle);
+            self.clients.push(handle);
+        }
+    }
+
+    fn on_overflow(&mut self, mut stream: UnixStream) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        let _ = write_reply_frame(&mut stream, "ERR: too many control clients");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn on_warn(&mut self, msg: &str) {
+        eprintln!("wall-control: {msg}");
+    }
+
+    fn on_reap(&mut self) {
+        let mut idx = 0;
+        while idx < self.clients.len() {
+            if self.clients[idx].is_finished() {
+                let finished = self.clients.swap_remove(idx);
+                let _ = finished.join();
+            } else {
+                idx += 1;
+            }
         }
     }
 }
@@ -331,6 +211,7 @@ fn handle_client(
     req_tx: Sender<Request>,
     wake: WakeFn,
     shutdown: Arc<AtomicBool>,
+    _slot: ClientSlotGuard,
 ) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -338,7 +219,7 @@ fn handle_client(
     let mut reader = BufReader::new(stream);
 
     loop {
-        if shutdown.load(Ordering::SeqCst) {
+        if shutdown.load(Ordering::Acquire) {
             break;
         }
         match read_request_line(&mut reader) {
@@ -375,19 +256,17 @@ fn handle_client(
 
 /// Local Unix-socket control server owned by the wall application.
 ///
-/// It holds its namespace by the lock beside the socket for as long as it lives.
-/// Dropping it signals its accept loop to stop and, while the path is still its own
-/// socket (by inode), wakes `accept()` through it and unlinks it, then joins the
-/// accept thread and releases the lock. A path another wall has taken is left alone,
-/// and the accept thread is detached rather than waited on.
+/// It holds its namespace by the advisory lock beside the socket (`<socket>.lock`) for as
+/// long as it lives. Dropping it wakes the `poll(2)` accept loop via its shutdown self-pipe
+/// with zero sleep, joins the accept thread, unlinks the socket only if its `(dev, ino)`
+/// still matches what this server bound, and releases the lock afterwards.
 pub struct Server {
-    socket_path: PathBuf,
-    bound_ino: u64,
     req_rx: Receiver<Request>,
-    shutdown: Arc<AtomicBool>,
+    accept_handle: AcceptLoopHandle,
     accept_thread: Option<JoinHandle<()>>,
-    /// Released after `drop` has unlinked the socket.
-    _namespace_lock: File,
+    /// Dropped after `Server::drop` joins `accept_thread`: unlinks the socket iff `(dev, ino)`
+    /// still matches, then releases `<socket>.lock`.
+    bound: BoundSocket,
 }
 
 impl Server {
@@ -409,7 +288,12 @@ impl Server {
 
     /// Resolved filesystem path of the bound Unix domain socket.
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.bound.path()
+    }
+
+    /// Returns `true` while the accept thread is still running.
+    pub fn is_accepting(&self) -> bool {
+        self.accept_handle.is_alive()
     }
 
     /// Channel receiver yielding inbound [`Request`] items in arrival order.
@@ -419,41 +303,28 @@ impl Server {
 
     /// Non-blocking poll returning the next queued [`Request`], if any.
     pub fn try_recv(&self) -> Option<Request> {
+        self.accept_handle.rearm_if_paused();
         self.req_rx.try_recv().ok()
     }
 
     /// Block until the next [`Request`] arrives or all senders close.
     pub fn recv(&self) -> Result<Request, RecvError> {
+        self.accept_handle.rearm_if_paused();
         self.req_rx.recv()
     }
 
     /// Block up to `timeout` waiting for the next [`Request`].
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Request, RecvTimeoutError> {
+        self.accept_handle.rearm_if_paused();
         self.req_rx.recv_timeout(timeout)
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let mut wake = None;
-        let ours = std::fs::symlink_metadata(&self.socket_path)
-            .is_ok_and(|meta| meta.ino() == self.bound_ino);
-        if ours {
-            // Our own listener is still open, so this lands in its backlog and
-            // unblocks its `accept()`.
-            wake = UnixStream::connect(&self.socket_path).ok();
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-        // Wait for the accept thread only when it was woken, and not for good.
-        if let (Some(handle), Some(_wake)) = (self.accept_thread.take(), wake) {
-            let until = Instant::now() + Duration::from_secs(2);
-            while !handle.is_finished() && Instant::now() < until {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+        self.accept_handle.signal_shutdown();
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -461,20 +332,32 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
 
     #[test]
-    fn a_probe_in_flight_holds_back_only_its_own_path() {
-        let dir = std::env::temp_dir().join(format!("wc-probe-{}", std::process::id()));
-        let (busy, dead) = (dir.join("busy.sock"), dir.join("dead.sock"));
-        // A probe of `busy` still blocked (as on a stopped wall's full backlog).
-        assert!(claim_probe(&busy));
-        assert!(matches!(
-            probe(&busy, Duration::from_millis(50)),
-            Probe::Unanswered
-        ));
-        // Another path is probed as usual: nothing listens there, so it is dead.
-        assert!(matches!(probe(&dead, Duration::from_secs(5)), Probe::Dead));
-        release_probe(&busy);
-        assert!(matches!(probe(&busy, Duration::from_secs(5)), Probe::Dead));
+    fn bind_refuses_non_socket_without_creating_lock_file() {
+        let dir = PathBuf::from(format!("/tmp/g3d-wc-srv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target = Target::namespace_in(&dir, "regfile");
+        let sock_path = target.resolve_socket().unwrap();
+        std::fs::write(&sock_path, b"not-a-socket").unwrap();
+
+        let err = match Server::bind_without_wake(&target) {
+            Ok(_) => panic!("non-socket path must be refused"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::NotASocket(_)), "got {err:?}");
+        assert!(!local_sock::lock_file_path(&sock_path).exists());
+        assert_eq!(std::fs::read(&sock_path).unwrap(), b"not-a-socket");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

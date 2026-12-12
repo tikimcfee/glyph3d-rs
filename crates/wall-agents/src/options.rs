@@ -1,7 +1,6 @@
 //! Where the wall finds rmuxai ([`WallAgentsOptions`]), and the termd metadata the wall hands in
 //! per live terminal ([`LiveTerminalMeta`]).
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::hosts::HostFilter;
@@ -34,7 +33,7 @@ impl Default for WallAgentsOptions {
 /// The usual `control.sock` for `agent_program`: `<agent dir>/.rmuxai/bus/control.sock` beside
 /// an absolute program, else `~/.local/bin/.rmuxai/bus/control.sock`.
 pub fn control_socket_for(agent_program: &Path) -> Option<PathBuf> {
-    crate::control::default_control_socket_path(Some(agent_program).filter(|p| p.is_absolute()))
+    fleet_client::control_socket_for(agent_program)
 }
 
 /// The `agent` binary named by the launch config (`~` expanded), or the one found on `PATH`, then
@@ -48,7 +47,7 @@ pub fn agent_binary(configured: Option<&Path>) -> PathBuf {
 
 /// `agent` on `PATH`, else `~/.local/bin/agent` if it exists, else bare `agent`.
 pub fn find_agent_binary() -> PathBuf {
-    resolve_agent_binary(std::env::var_os("PATH").as_deref(), home_dir().as_deref())
+    fleet_client::find_agent_binary()
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -71,32 +70,6 @@ fn expand_home(path: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-fn resolve_agent_binary(path_var: Option<&OsStr>, home: Option<&Path>) -> PathBuf {
-    if let Some(paths) = path_var {
-        for dir in std::env::split_paths(paths) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let candidate = dir.join("agent");
-            if is_executable_file(&candidate) {
-                return candidate;
-            }
-        }
-    }
-    if let Some(home) = home {
-        let local_bin = home.join(".local/bin/agent");
-        if is_executable_file(&local_bin) {
-            return local_bin;
-        }
-    }
-    PathBuf::from("agent")
-}
-
 /// Live per-terminal metadata sampled from [`term_session::Sessions`] on the window thread.
 ///
 /// Enriches `wall.termd()` (and stands in for it until `DaemonEvent::Status` is surfaced in
@@ -115,6 +88,7 @@ pub struct LiveTerminalMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_client::resolve_agent_binary;
 
     #[test]
     fn agent_binary_prefers_path_then_local_bin_then_bare_name() {

@@ -3,64 +3,53 @@
 //!
 //! Kept strictly inside `glyph-host` so `glyph-wm` and `glyph-port` remain 100% agent-agnostic.
 //!
-//! ## Event-Driven Transport (`control.sock`)
-//! Connects directly to the local fleet bus Unix socket (`<bus_dir>/control.sock`) using the
-//! `agent-wire` NDJSON protocol (`hello` -> `events_subscribe` -> `rpc fleet`) with zero polling
-//! timers and zero subprocess spawning:
-//! - Connected I/O blocks on `poll([sock_fd, wake_rd], -1)`, applying pushed `StatusEvent` updates
-//!   in-place instantaneously and re-fetching `rpc fleet` snapshots on `AgentChangeEvent` /
-//!   `ChangedEvent` / `request_refresh()`.
-//! - Disconnected waits use kernel `inotify` / `kqueue` via [`term_session::fs_watch::SocketWatcher`]
-//!   (parking on `wake_rd` if the bus parent directory does not yet exist) so rebinds reconnect
-//!   immediately with zero idle wakeups.
-//! - Degrades to a zero-thread, zero-overhead no-op when `GLYPH_NO_FLEET=1` (or
-//!   `GLYPH_STAGE_NO_FLEET=1`) or when no `control.sock` is discovered at startup.
+//! ## Transport and model
+//! - [`fleet_client::ControlClient`] owns the one `<bus_dir>/control.sock` connection: the
+//!   socket-parent and peer-UID checks, NDJSON framing, `hello`, the `events_subscribe` replay
+//!   and the zero-timer `SocketWatcher` reconnect. This module never touches the socket.
+//! - [`agent_manager_core::Model`] owns the fleet view and its ordering: `rpc view`
+//!   (`Slice::Agents`) answers, pushed bus events (`Model::on_bus_at` with the event's
+//!   `(bus_instance, host_ver)`) and the read sequence that keeps an older answer from replacing
+//!   a newer one. This module only carries notes into it and projects its view.
+//! - One worker thread (`glyph-fleet-bridge`) is the model's single writer. It blocks on a
+//!   condvar until the client reports a note or a caller asks for a refresh: no timers, no
+//!   polling. Queued events are bounded ([`MAX_QUEUED_EVENTS`]); past that they are dropped and
+//!   the agents slice is read afresh.
+//! - After every change the worker publishes a [`FleetAgent`] projection (live agents only) and
+//!   calls the host's `wake`.
+//! - Degrades to a zero-thread no-op when `GLYPH_NO_FLEET=1` (or `GLYPH_STAGE_NO_FLEET=1`) or
+//!   when no bus installation is found at startup ([`discover_control_socket`]).
 //! - **Namespace scope:** [`match_terminal_to_agent`] requires an exact match on the terminal's
 //!   `termd_id` (or exact title match against an agent's session/name) to avoid false-positive
 //!   status pills.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+use agent_manager_core::follow::{BusLine, Ended, HostRead, ViewRead};
+use agent_manager_core::state::Effect;
+use agent_manager_core::{Model, Slice, View};
+use agent_wire::{
+    ControlEvent, ControlHelloData, ControlOp, ControlResponse, ManageRequest, ManageViewRequest,
+    OP_VIEW,
+};
+use fleet_client::{ControlClient, ControlNote, ControlSink};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[cfg(unix)]
-use std::io::{ErrorKind, Read, Write};
-#[cfg(unix)]
-use std::net::Shutdown;
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-#[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-#[cfg(unix)]
-use std::time::{Duration, Instant};
+/// Client name this bridge sends in `hello`.
+const CLIENT_NAME: &str = "stage";
 
-#[cfg(unix)]
-use agent_wire::{
-    parse_control_line_bytes, ControlHelloData, ControlHostResult, ControlLine, ControlOp,
-    ControlRequest, FleetHost, FleetView, KindedEvent, StatusEvent, AGENT_CHANGE_REMOVED,
-    CHANGED_AGENTS, CHANGED_STATE, CHANGED_STORE, CONNECTED_START, OP_FLEET,
-};
-#[cfg(unix)]
-use term_session::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
+/// Most `rpc`s in flight on the connection at once (the bus refuses the 17th concurrent one on a
+/// connection); the rest wait here, in order.
+const MAX_RPC_IN_FLIGHT: usize = 12;
 
-/// Maximum accepted NDJSON line from `control.sock` (matches the bus's 16 MiB cap).
-#[cfg(unix)]
-const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024 * 1024;
-
-/// Syscall write ceiling against a wedged bus (not a polling timer).
-#[cfg(unix)]
-const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Client identifier advertised in `ControlOp::Hello`.
-#[cfg(unix)]
-const CONTROL_CLIENT_NAME: &str = "glyph-stage";
+/// Bus events queued before the worker counts as too far behind to catch up one by one: past
+/// this they are dropped and the agents slice is read afresh, as on a new subscription.
+pub const MAX_QUEUED_EVENTS: usize = 2048;
 
 /// Lifecycle state reported for a fleet agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,180 +139,6 @@ pub fn status_pill(status: &AgentStatus) -> (String, [f32; 4]) {
             (label, [0.58, 0.60, 0.65, 1.0])
         }
     }
-}
-
-#[cfg(unix)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HostStamp {
-    bus_instance: String,
-    host_ver: u64,
-}
-
-#[cfg(unix)]
-impl HostStamp {
-    fn from_raw(bus_instance: &str, host_ver: u64) -> Option<Self> {
-        if host_ver == 0 {
-            return None;
-        }
-        Some(Self {
-            bus_instance: bus_instance.trim().to_owned(),
-            host_ver,
-        })
-    }
-
-    /// Returns `true` when `incoming` is strictly older than `self` on the same bus instance.
-    fn is_newer_than(&self, incoming: &Self) -> bool {
-        if !self.bus_instance.is_empty()
-            && !incoming.bus_instance.is_empty()
-            && self.bus_instance != incoming.bus_instance
-        {
-            // Different bus_instance means a bus restart; never treat the new instance as stale.
-            return false;
-        }
-        incoming.host_ver < self.host_ver
-    }
-}
-
-#[cfg(unix)]
-struct ParsedHostSnapshot {
-    host: String,
-    stamp: Option<HostStamp>,
-    agents: Vec<FleetAgent>,
-}
-
-#[cfg(unix)]
-fn flatten_wire_agents(
-    wire_agents: &[agent_wire::FleetAgent],
-    host: &str,
-    depth: usize,
-    out: &mut Vec<FleetAgent>,
-) {
-    if depth > 32 {
-        return;
-    }
-    for wa in wire_agents {
-        let name = wa.name.trim();
-        if wa.live && !name.is_empty() {
-            out.push(FleetAgent {
-                name: name.to_owned(),
-                host: host.to_owned(),
-                status: AgentStatus::parse(&wa.status),
-                session: wa.session.clone(),
-                backend: wa.backend.clone(),
-            });
-        }
-        if !wa.children.is_empty() {
-            flatten_wire_agents(&wa.children, host, depth + 1, out);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn parse_fleet_rpc_hosts(raw: &str, default_host: &str) -> Result<Vec<ParsedHostSnapshot>, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("invalid fleet RPC JSON: {e}"))?;
-    let Some(map) = val.as_object() else {
-        return Err("expected JSON object in fleet RPC reply".to_owned());
-    };
-    if map.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let is_host_result_map = map.values().all(|v| {
-        v.as_object()
-            .is_some_and(|o| o.get("ok").is_some_and(serde_json::Value::is_boolean))
-    });
-
-    let mut hosts = Vec::new();
-    if is_host_result_map {
-        let by_host: BTreeMap<String, ControlHostResult> = serde_json::from_value(val)
-            .map_err(|e| format!("invalid fleet host-map reply: {e}"))?;
-        for (host_key, res) in by_host {
-            if !res.ok {
-                continue;
-            }
-            let Some(data) = res.data else {
-                continue;
-            };
-            // Skip one undecodable peer host rather than poisoning the entire multi-host snapshot.
-            let fh: FleetHost = match serde_json::from_str(data.get()) {
-                Ok(fh) => fh,
-                Err(e) => {
-                    log::warn!(
-                        "glyph-host fleet bridge: skipping invalid FleetHost for {host_key}: {e}"
-                    );
-                    continue;
-                }
-            };
-            let host_name = if fh.host.trim().is_empty() {
-                host_key.as_str()
-            } else {
-                fh.host.trim()
-            };
-            let mut agents = Vec::new();
-            flatten_wire_agents(&fh.agents, host_name, 0, &mut agents);
-            hosts.push(ParsedHostSnapshot {
-                host: host_name.to_owned(),
-                stamp: HostStamp::from_raw(&fh.bus_instance, fh.host_ver),
-                agents,
-            });
-        }
-        return Ok(hosts);
-    }
-
-    if map.get("hosts").is_some_and(serde_json::Value::is_array) {
-        let view: FleetView =
-            serde_json::from_value(val).map_err(|e| format!("invalid FleetView reply: {e}"))?;
-        for fh in &view.hosts {
-            let host_name = if fh.host.trim().is_empty() {
-                default_host
-            } else {
-                fh.host.trim()
-            };
-            let mut agents = Vec::new();
-            flatten_wire_agents(&fh.agents, host_name, 0, &mut agents);
-            hosts.push(ParsedHostSnapshot {
-                host: host_name.to_owned(),
-                stamp: HostStamp::from_raw(&fh.bus_instance, fh.host_ver),
-                agents,
-            });
-        }
-        return Ok(hosts);
-    }
-
-    let fh: FleetHost =
-        serde_json::from_value(val).map_err(|e| format!("invalid FleetHost reply: {e}"))?;
-    let host_name = if fh.host.trim().is_empty() {
-        default_host
-    } else {
-        fh.host.trim()
-    };
-    let mut agents = Vec::new();
-    flatten_wire_agents(&fh.agents, host_name, 0, &mut agents);
-    hosts.push(ParsedHostSnapshot {
-        host: host_name.to_owned(),
-        stamp: HostStamp::from_raw(&fh.bus_instance, fh.host_ver),
-        agents,
-    });
-    Ok(hosts)
-}
-
-/// Parse an `agent-wire` `OP_FLEET` reply payload (`ControlResponse.data`) into a flattened list
-/// of [`FleetAgent`]s.
-///
-/// Handles:
-/// - `target: "all"` map (`BTreeMap<String, ControlHostResult>`) where each host's `data` is a
-///   [`agent_wire::FleetHost`] with nested `children` trees;
-/// - single-host [`agent_wire::FleetHost`] objects;
-/// - combined [`agent_wire::FleetView`] (`{"hosts": [...]}`) documents.
-#[cfg(unix)]
-pub fn parse_fleet_rpc_data(raw: &str, default_host: &str) -> Result<Vec<FleetAgent>, String> {
-    let hosts = parse_fleet_rpc_hosts(raw, default_host)?;
-    let mut out = Vec::new();
-    for h in hosts {
-        out.extend(h.agents);
-    }
-    Ok(out)
 }
 
 #[inline]
@@ -470,32 +285,20 @@ fn is_truthy_flag(val: &str) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true")
 }
 
-fn find_agent_bin_dir(path_env: Option<&OsStr>) -> Option<PathBuf> {
-    let path_env = path_env?;
-    for dir in std::env::split_paths(path_env) {
-        let candidate = dir.join("agent");
-        if candidate.is_file() {
-            // Match `wall-agents` discovery: use the PATH entry's own parent directory (do not
-            // canonicalize symlinks away from `~/.local/bin/.rmuxai/bus/control.sock`).
-            return Some(dir);
-        }
-    }
-    None
-}
-
 /// Pure, testable `<bus_dir>/control.sock` discovery matching [`discover_control_socket`]'s rules:
 /// 1. Disabled (`None`) when `no_fleet` is `"1"` or `"true"`.
 /// 2. Explicit `GLYPH_BUS_CONTROL_SOCKET` if non-empty (returned even before the socket exists so
-///    `SocketWatcher` connects automatically once the bus binds; rejected only if an existing
-///    non-socket file occupies that path).
-/// 3. `<agent binary dir>/.rmuxai/bus/control.sock` when an `agent` binary directory is found.
-/// 4. Default `$HOME/.local/bin/.rmuxai/bus/control.sock` when `$HOME/.local/bin/.rmuxai` or
+///    the client connects once the bus binds; rejected only if an existing non-socket file
+///    occupies that path).
+/// 3. Beside an absolute `agent` program: [`fleet_client::control_socket_for`]
+///    (`<agent dir>/.rmuxai/bus/control.sock`).
+/// 4. `$HOME/.local/bin/.rmuxai/bus/control.sock` when `$HOME/.local/bin/.rmuxai` or
 ///    `$HOME/.local/bin/agent` exists (even if `control.sock` is not yet bound).
 #[must_use]
 pub fn discover_control_socket_with(
     no_fleet: Option<&str>,
     explicit_socket: Option<&OsStr>,
-    agent_bin_dir: Option<&Path>,
+    agent_program: Option<&Path>,
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     if no_fleet.is_some_and(is_truthy_flag) {
@@ -503,7 +306,6 @@ pub fn discover_control_socket_with(
     }
     if let Some(explicit) = explicit_socket.filter(|s| !s.is_empty()) {
         let p = PathBuf::from(explicit);
-        #[cfg(unix)]
         if let Ok(meta) = std::fs::symlink_metadata(&p) {
             if !meta.file_type().is_socket() {
                 return None;
@@ -511,21 +313,19 @@ pub fn discover_control_socket_with(
         }
         return Some(p);
     }
-    if let Some(bin_dir) = agent_bin_dir.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(bin_dir.join(".rmuxai").join("bus").join("control.sock"));
+    if let Some(program) = agent_program.filter(|p| p.is_absolute()) {
+        return fleet_client::control_socket_for(program);
     }
-    if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
-        let local_bin = home.join(".local").join("bin");
-        let rmux_dir = local_bin.join(".rmuxai");
-        if rmux_dir.is_dir() || local_bin.join("agent").is_file() {
-            return Some(rmux_dir.join("bus").join("control.sock"));
-        }
-    }
-    None
+    let local_bin = home_dir
+        .filter(|p| !p.as_os_str().is_empty())?
+        .join(".local/bin");
+    let rmux_dir = local_bin.join(".rmuxai");
+    (rmux_dir.is_dir() || local_bin.join("agent").is_file())
+        .then(|| rmux_dir.join("bus").join(fleet_client::CONTROL_SOCKET_FILE))
 }
 
-/// Discover the optional fleet bus `control.sock` from environment variables and installed `agent`
-/// binary location.
+/// Discover the optional fleet bus `control.sock` from the environment and the installed `agent`
+/// program ([`fleet_client::find_agent_binary`]).
 ///
 /// Returns `None` (zero-thread no-op) when `GLYPH_NO_FLEET` (or `GLYPH_STAGE_NO_FLEET`) is
 /// `"1"`/`"true"` or when no fleet bus installation is present.
@@ -536,1134 +336,423 @@ pub fn discover_control_socket() -> Option<PathBuf> {
         .filter(|v| !v.trim().is_empty())
         .or_else(|| std::env::var("GLYPH_STAGE_NO_FLEET").ok());
     let explicit_socket = std::env::var_os("GLYPH_BUS_CONTROL_SOCKET");
-    let agent_bin_dir = find_agent_bin_dir(std::env::var_os("PATH").as_deref());
+    let agent_program = fleet_client::find_agent_binary();
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     discover_control_socket_with(
         no_fleet.as_deref(),
         explicit_socket.as_deref(),
-        agent_bin_dir.as_deref(),
+        Some(&agent_program),
         home_dir.as_deref(),
     )
 }
 
-#[derive(Default)]
+/// Live agents of the local host (even across a transient failed read) plus every reachable peer
+/// host in `view`, in the model's order.
+fn project_agents(view: &View, local_host: Option<&str>) -> Vec<FleetAgent> {
+    let local = local_host.filter(|h| !h.is_empty());
+    view.hosts
+        .iter()
+        .filter(|hv| hv.reachable || local.is_some_and(|l| hv.host == l))
+        .flat_map(|hv| {
+            hv.agents
+                .iter()
+                .filter(|a| a.live && !a.name.trim().is_empty())
+                .map(move |a| FleetAgent {
+                    name: a.name.trim().to_owned(),
+                    host: hv.host.clone(),
+                    status: AgentStatus::parse(&a.status),
+                    session: a.session.clone(),
+                    backend: a.backend.clone(),
+                })
+        })
+        .collect()
+}
+
+/// What the worker publishes for the window thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SharedState {
     agents: Vec<FleetAgent>,
     local_host: Option<String>,
     connected: bool,
     last_error: Option<String>,
+    stream_socket: Option<PathBuf>,
+}
+
+/// One item queued for the worker in strict FIFO order.
+enum InboxItem {
+    Note(ControlNote),
+    EventsDropped,
+}
+
+/// What wakes the worker.
+#[derive(Default)]
+struct Inbox {
+    notes: VecDeque<InboxItem>,
+    /// `ControlNote::Event`s in `notes` (bounded by [`MAX_QUEUED_EVENTS`]).
+    queued_events: usize,
+    refresh: bool,
+    stopped: bool,
+}
+
+/// Queues a client note. Events past [`MAX_QUEUED_EVENTS`] are all stripped and replaced with a
+/// single [`InboxItem::EventsDropped`] appended at the back of the queue (preserving strict FIFO
+/// ordering relative to earlier `Up`, `Down`, and `Reply` notes).
+fn queue_note(inbox: &mut Inbox, note: ControlNote) {
+    if !matches!(note, ControlNote::Event(_)) {
+        inbox.notes.push_back(InboxItem::Note(note));
+        return;
+    }
+    if inbox.queued_events >= MAX_QUEUED_EVENTS {
+        inbox
+            .notes
+            .retain(|n| !matches!(n, InboxItem::Note(ControlNote::Event(_))));
+        inbox.queued_events = 0;
+        if !matches!(inbox.notes.back(), Some(InboxItem::EventsDropped)) {
+            inbox.notes.push_back(InboxItem::EventsDropped);
+        }
+        return;
+    }
+    inbox.queued_events += 1;
+    inbox.notes.push_back(InboxItem::Note(note));
 }
 
 struct Shared {
     state: Mutex<SharedState>,
-    stop: AtomicBool,
-    refresh_requested: AtomicBool,
-    #[cfg(unix)]
-    wake_wr: Mutex<Option<OwnedFd>>,
-    #[cfg(unix)]
-    watch_wake: Mutex<Option<WatchWake>>,
+    inbox: Mutex<Inbox>,
+    ready: Condvar,
 }
 
 impl Shared {
-    fn new(
-        initial: SharedState,
-        #[cfg(unix)] wake_wr: Option<OwnedFd>,
-        #[cfg(unix)] watch_wake: Option<WatchWake>,
-    ) -> Self {
+    fn new(state: SharedState) -> Self {
         Self {
-            state: Mutex::new(initial),
-            stop: AtomicBool::new(false),
-            refresh_requested: AtomicBool::new(false),
-            #[cfg(unix)]
-            wake_wr: Mutex::new(wake_wr),
-            #[cfg(unix)]
-            watch_wake: Mutex::new(watch_wake),
+            state: Mutex::new(state),
+            inbox: Mutex::new(Inbox::default()),
+            ready: Condvar::new(),
         }
     }
 
-    #[cfg(unix)]
-    fn signal_worker(&self) {
-        if let Ok(guard) = self.wake_wr.lock() {
-            if let Some(wr) = guard.as_ref() {
-                signal_pipe(wr.as_raw_fd());
-            }
-        }
-        if let Ok(guard) = self.watch_wake.lock() {
-            if let Some(ww) = guard.as_ref() {
-                ww.trigger();
-            }
-        }
+    fn state(&self) -> MutexGuard<'_, SharedState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(unix)]
-    fn shutdown_worker(&self) {
-        self.stop.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.wake_wr.lock() {
-            if let Some(wr) = guard.take() {
-                signal_pipe(wr.as_raw_fd());
-                drop(wr);
-            }
-        }
-        if let Ok(mut guard) = self.watch_wake.lock() {
-            guard.take();
-        }
+    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push_note(&self, note: ControlNote) {
+        queue_note(&mut self.inbox(), note);
+        self.ready.notify_one();
+    }
+
+    fn ask_refresh(&self) {
+        self.inbox().refresh = true;
+        self.ready.notify_one();
+    }
+
+    fn stop(&self) {
+        self.inbox().stopped = true;
+        self.ready.notify_one();
     }
 }
 
-#[cfg(unix)]
-fn make_nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `fds` is a valid 2-element `c_int` array for atomic `pipe2(2)`.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: Both descriptors are newly created and uniquely owned here.
-        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+/// What the worker needs of the bus connection: [`ControlClient`] in production, a scripted
+/// stand-in in tests that drive the model's ordering without a socket.
+trait BusPort {
+    fn request(&self, op: ControlOp) -> Result<u64, String>;
+    fn subscribe(&self, hosts: Vec<String>);
+}
+
+impl BusPort for Arc<ControlClient> {
+    fn request(&self, op: ControlOp) -> Result<u64, String> {
+        ControlClient::request(self, op)
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `fds[0]` is a newly created pipe descriptor uniquely owned here.
-        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: `fds[1]` is a newly created pipe descriptor uniquely owned here.
-        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
-            // SAFETY: `fd` is a live descriptor owned by `rd`/`wr`.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is live and `F_SETFL` sets `O_NONBLOCK`.
-            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is live and `F_GETFD` reads descriptor flags.
-            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if fd_flags < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is live and `F_SETFD` sets `FD_CLOEXEC`.
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok((rd, wr))
+
+    fn subscribe(&self, hosts: Vec<String>) {
+        // `false` means already subscribed (or down: the next connection replays it).
+        let _ = ControlClient::subscribe(self, hosts);
     }
 }
 
-#[cfg(unix)]
-fn signal_pipe(fd: RawFd) {
-    let byte: u8 = 1;
-    // SAFETY: `fd` is a valid non-blocking pipe write descriptor and `&byte` is 1 readable byte.
-    unsafe {
-        let _ = libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1);
-    }
+/// An `rpc view` in flight.
+enum Pending {
+    Full(ViewRead),
+    Host(HostRead),
 }
 
-#[cfg(unix)]
-fn drain_pipe(fd: RawFd) -> bool {
-    let mut buf = [0u8; 64];
-    let mut read_any = false;
-    loop {
-        // SAFETY: `fd` is a valid non-blocking pipe read descriptor and `buf` is writable.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
-        if n > 0 {
-            read_any = true;
-            continue;
-        }
-        if n == 0 {
-            return !read_any;
-        }
-        if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-            continue;
-        }
-        return false;
-    }
-}
-
-#[cfg(unix)]
-fn current_euid() -> u32 {
-    // SAFETY: POSIX `geteuid` reads kernel credentials and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
+/// The `rpc view` payload for `slices` of `hosts` (empty: every host the bus follows).
+fn view_payload(slices: &[Slice], fresh: bool, hosts: Vec<String>) -> serde_json::Value {
+    let req = ManageViewRequest {
+        manage: ManageRequest {
+            only: slices.to_vec(),
+            fresh,
+            ..ManageRequest::default()
+        },
+        hosts,
+        local: false,
     };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream` owns an open Unix socket fd, `cred` is writable storage of `len` bytes.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if len as usize != std::mem::size_of::<libc::ucred>() {
-        return Err(std::io::Error::other("unexpected SO_PEERCRED length"));
-    }
-    Ok(cred.uid)
+    serde_json::to_value(req).unwrap_or(serde_json::Value::Null)
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
-fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `stream` owns an open Unix socket fd and out-pointers are valid and aligned.
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(euid)
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))
-))]
-fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
-    Err(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "peer UID verification is not supported on this platform",
-    ))
-}
-
-#[cfg(unix)]
-fn socket_dev_ino(path: &Path) -> Option<(u64, u64)> {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.file_type().is_socket())
-        .map(|m| (m.dev(), m.ino()))
-}
-
-#[cfg(unix)]
-enum DialError {
-    /// Socket path does not exist on disk yet (clean disconnected state, not an error).
-    Absent,
-    /// Socket exists but connecting or UID verification failed.
-    Failed(String),
-}
-
-#[cfg(unix)]
-fn dial_control_socket(path: &Path) -> Result<(UnixStream, Option<(u64, u64)>), DialError> {
-    let inode = socket_dev_ino(path);
-    let stream = UnixStream::connect(path).map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            DialError::Absent
-        } else {
-            DialError::Failed(format!("{}: {e}", path.display()))
-        }
-    })?;
-    let expected = current_euid();
-    match peer_uid(&stream) {
-        Ok(actual) if actual == expected => {}
-        Ok(actual) => {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Err(DialError::Failed(format!(
-                "{}: peer uid {actual} does not match expected uid {expected}",
-                path.display()
-            )));
-        }
-        Err(e) => {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Err(DialError::Failed(format!(
-                "{}: peer UID check failed: {e}",
-                path.display()
-            )));
-        }
-    }
-    stream.set_nonblocking(true).map_err(|e| {
-        DialError::Failed(format!(
-            "{}: failed setting nonblocking: {e}",
-            path.display()
-        ))
-    })?;
-    Ok((stream, inode))
-}
-
-#[cfg(unix)]
-fn write_all_interruptible(
-    stream: &mut UnixStream,
-    wake_rd: RawFd,
-    stop: &AtomicBool,
-    mut bytes: &[u8],
-) -> Result<(), String> {
-    let deadline = Instant::now() + CONTROL_WRITE_TIMEOUT;
-    while !bytes.is_empty() {
-        if stop.load(Ordering::Acquire) {
-            return Err("fleet bridge stopping".to_owned());
-        }
-        match stream.write(bytes) {
-            Ok(0) => return Err("control.sock closed during write".to_owned()),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err("control.sock write timed out".to_owned());
-                }
-                let rem_ms = deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .clamp(1, i32::MAX as u128) as libc::c_int;
-                let mut fds = [
-                    libc::pollfd {
-                        fd: stream.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: wake_rd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                // SAFETY: `fds` points to 2 valid `pollfd` structs holding live file descriptors.
-                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, rem_ms) };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(format!("control.sock poll(POLLOUT) failed: {err}"));
-                }
-                if rc == 0 {
-                    return Err("control.sock write timed out".to_owned());
-                }
-                if fds[1].revents != 0 {
-                    let eof = drain_pipe(wake_rd);
-                    if eof || stop.load(Ordering::Acquire) {
-                        return Err("fleet bridge stopping".to_owned());
-                    }
-                    // Refresh bytes are tracked via `shared.refresh_requested`; draining `wake_rd`
-                    // prevents a level-triggered POLLIN busy-spin while waiting for POLLOUT.
-                }
-                if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    return Err("control.sock disconnected during write".to_owned());
-                }
-            }
-            Err(e) => return Err(format!("writing to control.sock: {e}")),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn send_control_request(
-    stream: &mut UnixStream,
-    wake_rd: RawFd,
-    stop: &AtomicBool,
-    req: &ControlRequest,
-) -> Result<(), String> {
-    let mut line = serde_json::to_vec(req).map_err(|e| format!("encoding control request: {e}"))?;
-    line.push(b'\n');
-    write_all_interruptible(stream, wake_rd, stop, &line)
-}
-
-/// Blocks in `poll([wake_rd], -1)` until woken (returns `true`) or stopped/EOF (returns `false`).
-#[cfg(unix)]
-fn wait_on_wake_pipe(wake_rd: RawFd, stop: &AtomicBool) -> bool {
-    let mut pfd = libc::pollfd {
-        fd: wake_rd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        pfd.revents = 0;
-        // SAFETY: `pfd` is a valid stack `pollfd` referencing live `wake_rd`; timeout `-1`
-        // blocks in the kernel with zero timers.
-        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            let eof = drain_pipe(wake_rd);
-            if eof || stop.load(Ordering::Acquire) {
-                return false;
-            }
-            return true;
-        }
-    }
-}
-
-#[cfg(unix)]
-fn set_disconnected(shared: &Shared, err: Option<String>, wake: &Arc<dyn Fn() + Send + Sync>) {
-    let should_wake = match shared.state.lock() {
-        Ok(mut st) => {
-            let changed = st.connected || !st.agents.is_empty();
-            st.connected = false;
-            st.local_host = None;
-            st.agents.clear();
-            st.last_error = err;
-            changed
-        }
-        Err(_) => false,
-    };
-    if should_wake {
-        wake();
-    }
-}
-
-#[cfg(unix)]
-fn apply_status_event(agents: &mut [FleetAgent], ev: &StatusEvent) -> (bool, bool) {
-    let target_name = ev.agent.trim();
-    if target_name.is_empty() {
-        return (false, false);
-    }
-    let target_host = ev.host.trim();
-    let next_status = AgentStatus::parse(&ev.status);
-    let mut matched = false;
-    let mut changed = false;
-    for agent in agents.iter_mut() {
-        let host_ok = target_host.is_empty() || agent.host.is_empty() || agent.host == target_host;
-        if agent.name == target_name && host_ok {
-            matched = true;
-            if agent.status != next_status {
-                agent.status = next_status.clone();
-                changed = true;
-            }
-        }
-    }
-    (matched, changed)
-}
-
-#[cfg(unix)]
-fn remove_agent_in_place(agents: &mut Vec<FleetAgent>, host: &str, name: &str) -> bool {
-    let target_name = name.trim();
-    if target_name.is_empty() {
-        return false;
-    }
-    let target_host = host.trim();
-    let before = agents.len();
-    agents.retain(|a| {
-        let host_ok = target_host.is_empty() || a.host.is_empty() || a.host == target_host;
-        !(a.name == target_name && host_ok)
-    });
-    agents.len() != before
-}
-
-#[cfg(unix)]
-struct SessionEnded {
-    was_up: bool,
-    snapshot_succeeded: bool,
-    received_closing: bool,
-    clean_eof: bool,
-    connected_inode: Option<(u64, u64)>,
-    reason: String,
-}
-
-#[cfg(unix)]
-struct ActiveSession {
-    next_id: u64,
-    hello_id: Option<u64>,
-    sub_id: Option<u64>,
-    hello_done: bool,
-    snapshot_succeeded: bool,
-    local_host: String,
-    fleet_rpc_id: Option<u64>,
-    fleet_refresh_queued: bool,
-    /// Highest `(bus_instance, host_ver)` applied per host from events or snapshots.
-    applied_ver: HashMap<String, HostStamp>,
-    /// Per `(host, agent_name)` stamp of the latest in-place `StatusEvent`, used during stale
-    /// snapshot merges so newly spawned agents appear immediately while newer pushed status
-    /// fields never regress.
-    status_ver: HashMap<(String, String), HostStamp>,
-    /// Caps follow-up refreshes on stale snapshots to at most 1 per `(host, watermark)` so a
-    /// persistently lagging peer can never trigger an unbounded `OP_FLEET` RPC storm.
-    stale_refresh_watermark: HashMap<String, HostStamp>,
-    received_closing: bool,
+/// The model's single writer: carries client notes into [`Model`] and its effects out as
+/// `rpc view` requests.
+struct Worker<B: BusPort> {
+    bus: B,
+    model: Model,
+    pending: HashMap<u64, Pending>,
+    deferred: VecDeque<(serde_json::Value, Pending)>,
+    hello: Option<ControlHelloData>,
+    down_reason: Option<String>,
     closing_reason: Option<String>,
-}
-
-#[cfg(unix)]
-impl ActiveSession {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            hello_id: None,
-            sub_id: None,
-            hello_done: false,
-            snapshot_succeeded: false,
-            local_host: String::new(),
-            fleet_rpc_id: None,
-            fleet_refresh_queued: false,
-            applied_ver: HashMap::new(),
-            status_ver: HashMap::new(),
-            stale_refresh_watermark: HashMap::new(),
-            received_closing: false,
-            closing_reason: None,
-        }
-    }
-
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        id
-    }
-
-    fn resolved_host<'a>(&'a self, host: &'a str) -> &'a str {
-        let trimmed = host.trim();
-        if trimmed.is_empty() {
-            self.local_host.as_str()
-        } else {
-            trimmed
-        }
-    }
-
-    fn accept_event_stamp(&mut self, host: &str, bus_instance: &str, host_ver: u64) -> bool {
-        let key = self.resolved_host(host).to_owned();
-        let Some(inc) = HostStamp::from_raw(bus_instance, host_ver) else {
-            return true;
-        };
-        if key.is_empty() {
-            return true;
-        }
-        if let Some(cur) = self.applied_ver.get(&key) {
-            if cur.is_newer_than(&inc) {
-                return false;
-            }
-        }
-        self.applied_ver.insert(key.clone(), inc);
-        self.stale_refresh_watermark.remove(&key);
-        true
-    }
-
-    fn request_fleet_snapshot(
-        &mut self,
-        stream: &mut UnixStream,
-        wake_rd: RawFd,
-        stop: &AtomicBool,
-    ) -> Result<(), String> {
-        if !self.hello_done {
-            self.fleet_refresh_queued = true;
-            return Ok(());
-        }
-        if self.fleet_rpc_id.is_some() {
-            self.fleet_refresh_queued = true;
-            return Ok(());
-        }
-        let id = self.alloc_id();
-        send_control_request(
-            stream,
-            wake_rd,
-            stop,
-            &ControlRequest {
-                id,
-                op: ControlOp::Rpc {
-                    target: "all".to_owned(),
-                    rpc: OP_FLEET.to_owned(),
-                    payload: None,
-                },
-            },
-        )?;
-        self.fleet_rpc_id = Some(id);
-        Ok(())
-    }
-
-    fn handle_line(
-        &mut self,
-        line: &[u8],
-        stream: &mut UnixStream,
-        wake_rd: RawFd,
-        shared: &Shared,
-        wake: &Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<bool, String> {
-        match parse_control_line_bytes(line) {
-            ControlLine::Reply(resp) => {
-                if Some(resp.id) == self.hello_id {
-                    self.hello_id = None;
-                    if !resp.ok {
-                        return Err(format!("control.sock hello failed: {}", resp.error));
-                    }
-                    if let Some(raw) = resp.data.as_deref() {
-                        if let Ok(hello) = serde_json::from_str::<ControlHelloData>(raw.get()) {
-                            self.local_host = hello.local_host;
-                        }
-                    }
-                    self.hello_done = true;
-                    let local_host_opt =
-                        (!self.local_host.is_empty()).then(|| self.local_host.clone());
-                    let should_wake = shared.state.lock().is_ok_and(|mut st| {
-                        let changed = !st.connected || st.local_host != local_host_opt;
-                        st.connected = true;
-                        st.local_host = local_host_opt;
-                        st.last_error = None;
-                        changed
-                    });
-                    if should_wake {
-                        wake();
-                    }
-                    let sub_id = self.alloc_id();
-                    self.sub_id = Some(sub_id);
-                    send_control_request(
-                        stream,
-                        wake_rd,
-                        &shared.stop,
-                        &ControlRequest {
-                            id: sub_id,
-                            op: ControlOp::EventsSubscribe { hosts: Vec::new() },
-                        },
-                    )?;
-                    self.fleet_refresh_queued = false;
-                    self.request_fleet_snapshot(stream, wake_rd, &shared.stop)?;
-                    return Ok(true);
-                }
-
-                if Some(resp.id) == self.sub_id {
-                    self.sub_id = None;
-                    if !resp.ok {
-                        return Err(format!(
-                            "control.sock events_subscribe failed: {}",
-                            resp.error
-                        ));
-                    }
-                    return Ok(true);
-                }
-
-                if Some(resp.id) == self.fleet_rpc_id {
-                    self.fleet_rpc_id = None;
-                    if resp.ok {
-                        let parsed = match resp.data.as_deref() {
-                            Some(raw) => parse_fleet_rpc_hosts(raw.get(), &self.local_host),
-                            None => Ok(Vec::new()),
-                        };
-                        match parsed {
-                            Ok(host_snaps) => {
-                                self.snapshot_succeeded = true;
-                                let mut queue_stale_refresh = false;
-                                let should_wake = shared.state.lock().is_ok_and(|mut st| {
-                                    st.last_error = None;
-                                    let mut merged = Vec::new();
-                                    for hs in host_snaps {
-                                        // Unstamped replies (`host_ver == 0`, i.e. `None`) from
-                                        // older peers are always applied without gating or
-                                        // re-queuing refreshes.
-                                        let cur_newer =
-                                            match (self.applied_ver.get(&hs.host), &hs.stamp) {
-                                                (Some(cur), Some(inc))
-                                                    if cur.is_newer_than(inc) =>
-                                                {
-                                                    Some((cur.clone(), inc.clone()))
-                                                }
-                                                _ => None,
-                                            };
-                                        if let Some((cur_stamp, inc_stamp)) = cur_newer {
-                                            // Per-agent merge: apply the snapshot's membership
-                                            // (newly spawned agents appear immediately, removed
-                                            // agents clear) while preserving any in-place status
-                                            // whose event stamp is strictly newer than this
-                                            // snapshot.
-                                            for mut agent in hs.agents {
-                                                let key = (hs.host.clone(), agent.name.clone());
-                                                let keep_live_status =
-                                                    self.status_ver.get(&key).is_some_and(|ev_s| {
-                                                        ev_s.is_newer_than(&inc_stamp)
-                                                    });
-                                                if keep_live_status {
-                                                    if let Some(existing) =
-                                                        st.agents.iter().find(|a| {
-                                                            a.host == hs.host
-                                                                && a.name == agent.name
-                                                        })
-                                                    {
-                                                        agent.status = existing.status.clone();
-                                                    }
-                                                }
-                                                merged.push(agent);
-                                            }
-                                            // Cap follow-up refresh to at most 1 per host
-                                            // watermark so a persistently lagging peer never
-                                            // triggers an unbounded RPC storm.
-                                            if self.stale_refresh_watermark.get(&hs.host)
-                                                != Some(&cur_stamp)
-                                            {
-                                                self.stale_refresh_watermark
-                                                    .insert(hs.host.clone(), cur_stamp);
-                                                queue_stale_refresh = true;
-                                            }
-                                        } else {
-                                            if let Some(inc) = hs.stamp {
-                                                self.applied_ver
-                                                    .insert(hs.host.clone(), inc.clone());
-                                                self.stale_refresh_watermark.remove(&hs.host);
-                                                self.status_ver.retain(|(h, _), s| {
-                                                    h != &hs.host || s.is_newer_than(&inc)
-                                                });
-                                            } else {
-                                                self.stale_refresh_watermark.remove(&hs.host);
-                                            }
-                                            merged.extend(hs.agents);
-                                        }
-                                    }
-                                    if st.agents != merged {
-                                        st.agents = merged;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                });
-                                if queue_stale_refresh {
-                                    self.fleet_refresh_queued = true;
-                                }
-                                if should_wake {
-                                    wake();
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut st) = shared.state.lock() {
-                                    st.last_error = Some(err);
-                                }
-                            }
-                        }
-                    } else if let Ok(mut st) = shared.state.lock() {
-                        st.last_error = Some(format!("fleet rpc error: {}", resp.error));
-                    }
-                    if self.fleet_refresh_queued {
-                        self.fleet_refresh_queued = false;
-                        self.request_fleet_snapshot(stream, wake_rd, &shared.stop)?;
-                    }
-                    return Ok(true);
-                }
-
-                if !resp.ok {
-                    log::debug!(
-                        "glyph-host fleet bridge: control reply error: {}",
-                        resp.error
-                    );
-                }
-                Ok(true)
-            }
-            ControlLine::Event(ev) => {
-                match &ev.event {
-                    KindedEvent::Status(st_ev) => {
-                        if !self.accept_event_stamp(&st_ev.host, &ev.bus_instance, ev.host_ver) {
-                            return Ok(true);
-                        }
-                        let host_key = self.resolved_host(&st_ev.host).to_owned();
-                        let agent_key = st_ev.agent.trim().to_owned();
-                        if let Some(inc) = HostStamp::from_raw(&ev.bus_instance, ev.host_ver) {
-                            if !host_key.is_empty() && !agent_key.is_empty() {
-                                self.status_ver.insert((host_key, agent_key), inc);
-                            }
-                        }
-                        let (matched, changed) = shared
-                            .state
-                            .lock()
-                            .map(|mut st| apply_status_event(&mut st.agents, st_ev))
-                            .unwrap_or((false, false));
-                        if changed {
-                            wake();
-                        }
-                        // Only re-fetch on an unknown agent, or when an unstamped remote status
-                        // event arrives while an RPC is already in flight (stamped events are
-                        // preserved across in-flight snapshots via `status_ver` without extra
-                        // fan-out amplification).
-                        if !matched || (ev.host_ver == 0 && self.fleet_rpc_id.is_some()) {
-                            self.request_fleet_snapshot(stream, wake_rd, &shared.stop)?;
-                        }
-                    }
-                    KindedEvent::Agent(ag_ev) => {
-                        if !self.accept_event_stamp(&ag_ev.host, &ev.bus_instance, ev.host_ver) {
-                            return Ok(true);
-                        }
-                        if ag_ev.change == AGENT_CHANGE_REMOVED {
-                            let removed = shared.state.lock().is_ok_and(|mut st| {
-                                remove_agent_in_place(&mut st.agents, &ag_ev.host, &ag_ev.agent)
-                            });
-                            if removed {
-                                wake();
-                            }
-                        }
-                        self.request_fleet_snapshot(stream, wake_rd, &shared.stop)?;
-                    }
-                    KindedEvent::Changed(ch_ev) => {
-                        if matches!(
-                            ch_ev.what.as_str(),
-                            CHANGED_AGENTS | CHANGED_STATE | CHANGED_STORE
-                        ) {
-                            self.request_fleet_snapshot(stream, wake_rd, &shared.stop)?;
-                        }
-                    }
-                    KindedEvent::Connected { reason, .. } => {
-                        if reason != CONNECTED_START {
-                            self.request_fleet_snapshot(stream, wake_rd, &shared.stop)?;
-                        }
-                    }
-                    KindedEvent::Alive { .. } => {
-                        self.request_fleet_snapshot(stream, wake_rd, &shared.stop)?;
-                    }
-                    KindedEvent::Waiting { .. }
-                    | KindedEvent::Session(_)
-                    | KindedEvent::Message(_)
-                    | KindedEvent::Focus(_)
-                    | KindedEvent::ClientFocus(_) => {}
-                }
-                Ok(true)
-            }
-            ControlLine::Closing(c) => {
-                self.received_closing = true;
-                self.closing_reason = Some(format!(
-                    "control.sock closing ({}): {}",
-                    c.reason, c.message
-                ));
-                Ok(false)
-            }
-            ControlLine::UnknownEvent(ev_name) => {
-                log::debug!("glyph-host fleet bridge: ignoring unknown bus event {ev_name:?}");
-                Ok(true)
-            }
-            ControlLine::Other(why) => {
-                log::debug!("glyph-host fleet bridge: skipping unparsed control line: {why}");
-                Ok(true)
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn serve_session(
-    shared: &Shared,
-    mut stream: UnixStream,
-    connected_inode: Option<(u64, u64)>,
-    wake_rd: RawFd,
-    wake: &Arc<dyn Fn() + Send + Sync>,
-) -> SessionEnded {
-    let mut sess = ActiveSession::new();
-    let hello_id = sess.alloc_id();
-    sess.hello_id = Some(hello_id);
-    if let Err(err) = send_control_request(
-        &mut stream,
-        wake_rd,
-        &shared.stop,
-        &ControlRequest {
-            id: hello_id,
-            op: ControlOp::Hello {
-                client: CONTROL_CLIENT_NAME.to_owned(),
-            },
-        },
-    ) {
-        return SessionEnded {
-            was_up: false,
-            snapshot_succeeded: false,
-            received_closing: false,
-            clean_eof: false,
-            connected_inode,
-            reason: err,
-        };
-    }
-
-    let mut read_buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut fds = [
-        libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake_rd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-
-    let mut clean_eof = false;
-    let end_reason = loop {
-        if shared.stop.load(Ordering::Acquire) {
-            break "fleet bridge stopping".to_owned();
-        }
-
-        // Process any complete NDJSON lines already buffered (O(n) cursor + single drain).
-        let mut line_stop_reason: Option<String> = None;
-        let mut cursor = 0usize;
-        while let Some(rel) = read_buf[cursor..].iter().position(|&b| b == b'\n') {
-            let line_end = cursor + rel;
-            if rel > MAX_CONTROL_LINE_BYTES {
-                line_stop_reason = Some("control.sock line exceeded 16 MiB cap".to_owned());
-                break;
-            }
-            let mut slice = &read_buf[cursor..line_end];
-            if slice.last() == Some(&b'\r') {
-                slice = &slice[..slice.len() - 1];
-            }
-            cursor = line_end + 1;
-            if slice.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            match sess.handle_line(slice, &mut stream, wake_rd, shared, wake) {
-                Ok(true) => {}
-                Ok(false) => {
-                    line_stop_reason = Some(
-                        sess.closing_reason
-                            .take()
-                            .unwrap_or_else(|| "control.sock closing".to_owned()),
-                    );
-                    break;
-                }
-                Err(err) => {
-                    line_stop_reason = Some(err);
-                    break;
-                }
-            }
-        }
-        if cursor > 0 {
-            read_buf.drain(..cursor);
-        }
-        if let Some(reason) = line_stop_reason {
-            break reason;
-        }
-        if read_buf.len() > MAX_CONTROL_LINE_BYTES {
-            break "control.sock line exceeded 16 MiB cap".to_owned();
-        }
-
-        // Honor any refresh requested while `write_all_interruptible` drained `wake_rd`.
-        if shared.refresh_requested.swap(false, Ordering::AcqRel) {
-            if let Err(err) = sess.request_fleet_snapshot(&mut stream, wake_rd, &shared.stop) {
-                break err;
-            }
-        }
-
-        fds[0].revents = 0;
-        fds[1].revents = 0;
-        // SAFETY: `fds` points to 2 valid `pollfd` structs holding live file descriptors;
-        // timeout `-1` sleeps in the kernel with zero timer wakeups.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            break format!("control.sock poll failed: {err}");
-        }
-
-        if fds[1].revents != 0 {
-            let eof = drain_pipe(wake_rd);
-            if eof || shared.stop.load(Ordering::Acquire) {
-                break "fleet bridge stopping".to_owned();
-            }
-            if shared.refresh_requested.swap(false, Ordering::AcqRel) {
-                if let Err(err) = sess.request_fleet_snapshot(&mut stream, wake_rd, &shared.stop) {
-                    break err;
-                }
-            }
-        }
-
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            let mut hit_eof = false;
-            let mut read_err: Option<String> = None;
-            let mut unterminated_len = read_buf.len();
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => {
-                        hit_eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        let data = &chunk[..n];
-                        read_buf.extend_from_slice(data);
-                        // Track trailing unterminated line length in O(n) so giant lines never
-                        // rescan `read_buf` quadratically and multi-line bursts drain cleanly.
-                        if let Some(pos) = data.iter().rposition(|&b| b == b'\n') {
-                            unterminated_len = n - pos - 1;
-                            break;
-                        }
-                        unterminated_len = unterminated_len.saturating_add(n);
-                        if unterminated_len > MAX_CONTROL_LINE_BYTES {
-                            read_err = Some("control.sock line exceeded 16 MiB cap".to_owned());
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        read_err = Some(format!("reading control.sock: {e}"));
-                        break;
-                    }
-                }
-            }
-            if let Some(err) = read_err {
-                break err;
-            }
-            // Drain any complete lines received right before EOF (e.g. a `closing` frame
-            // written immediately before the bus closed the socket).
-            if hit_eof {
-                let mut eof_cursor = 0usize;
-                while let Some(rel) = read_buf[eof_cursor..].iter().position(|&b| b == b'\n') {
-                    let line_end = eof_cursor + rel;
-                    let mut slice = &read_buf[eof_cursor..line_end];
-                    if slice.last() == Some(&b'\r') {
-                        slice = &slice[..slice.len() - 1];
-                    }
-                    eof_cursor = line_end + 1;
-                    if slice.iter().all(u8::is_ascii_whitespace) {
-                        continue;
-                    }
-                    if let Ok(false) | Err(_) =
-                        sess.handle_line(slice, &mut stream, wake_rd, shared, wake)
-                    {
-                        break;
-                    }
-                }
-                clean_eof = true;
-                break sess
-                    .closing_reason
-                    .take()
-                    .unwrap_or_else(|| "control.sock closed".to_owned());
-            }
-        } else if fds[0].revents & libc::POLLNVAL != 0 {
-            break "control.sock descriptor invalidated".to_owned();
-        }
-    };
-
-    let _ = stream.shutdown(Shutdown::Both);
-    SessionEnded {
-        was_up: sess.hello_done,
-        snapshot_succeeded: sess.snapshot_succeeded,
-        received_closing: sess.received_closing,
-        clean_eof,
-        connected_inode,
-        reason: end_reason,
-    }
-}
-
-#[cfg(unix)]
-fn run_worker(
-    socket_path: PathBuf,
     shared: Arc<Shared>,
-    wake_rd: OwnedFd,
-    mut watcher: Option<SocketWatcher>,
     wake: Arc<dyn Fn() + Send + Sync>,
-) {
-    let mut consecutive_immediate_redials: u8 = 0;
+}
 
-    loop {
-        if shared.stop.load(Ordering::Acquire) {
+impl<B: BusPort> Worker<B> {
+    fn new(bus: B, shared: Arc<Shared>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let mut model = Model::with_slices([Slice::Agents]);
+        // Follow from the start; the first read comes with the subscription's `connected` event.
+        let _ = model.start_follow();
+        Self {
+            bus,
+            model,
+            pending: HashMap::new(),
+            deferred: VecDeque::new(),
+            hello: None,
+            down_reason: None,
+            closing_reason: None,
+            shared,
+            wake,
+        }
+    }
+
+    fn handle_note(&mut self, note: ControlNote) {
+        match note {
+            ControlNote::Up(hello) => {
+                self.model.bus_started();
+                self.hello = Some(hello);
+                self.down_reason = None;
+                self.closing_reason = None;
+                // The client replays this on every reconnect; the bus answers each subscription
+                // with a `connected` event, which reads the agents slice.
+                self.bus.subscribe(self.model.follow_hosts());
+            }
+            ControlNote::Down(reason) => {
+                let was_up = self.hello.take().is_some();
+                let effective_reason = self.closing_reason.take().unwrap_or(reason);
+                let _ = self.model.bus_ended(&Ended {
+                    why: effective_reason.clone(),
+                    connected: was_up,
+                });
+                self.down_reason = Some(effective_reason);
+            }
+            ControlNote::Reply(resp) => self.handle_reply(resp),
+            ControlNote::Event(ev) => self.on_event(&ev),
+            ControlNote::Closing(c) => {
+                let msg = if c.message.is_empty() {
+                    format!("control.sock closing ({})", c.reason)
+                } else {
+                    format!("control.sock closing ({}): {}", c.reason, c.message)
+                };
+                log::warn!("glyph-host: {msg}");
+                self.closing_reason = Some(msg);
+            }
+            ControlNote::FocusAnswered => {}
+        }
+        self.publish();
+    }
+
+    fn on_event(&mut self, ev: &ControlEvent) {
+        let Some(line) = BusLine::from_kinded(&ev.event) else {
             return;
-        }
-
-        // Arm kernel directory watch (handles missing parent directories via nearest_existing_dir)
-        // before dialing so any bind/mkdir/chmod racing with dial stays queued in the OS watcher.
-        if let Some(w) = watcher.as_mut() {
-            w.arm();
-        }
-        shared.refresh_requested.store(false, Ordering::Release);
-
-        let ended = match dial_control_socket(&socket_path) {
-            Ok((sock, inode)) => serve_session(&shared, sock, inode, wake_rd.as_raw_fd(), &wake),
-            Err(DialError::Absent) => SessionEnded {
-                was_up: false,
-                snapshot_succeeded: false,
-                received_closing: false,
-                clean_eof: true,
-                connected_inode: None,
-                reason: String::new(),
-            },
-            Err(DialError::Failed(reason)) => SessionEnded {
-                was_up: false,
-                snapshot_succeeded: false,
-                received_closing: false,
-                clean_eof: false,
-                connected_inode: None,
-                reason,
-            },
         };
-        if shared.stop.load(Ordering::Acquire) {
-            return;
-        }
+        let eff = self.model.on_bus_at(&line, &ev.bus_instance, ev.host_ver);
+        self.dispatch(eff);
+    }
 
-        if ended.snapshot_succeeded {
-            consecutive_immediate_redials = 0;
-        }
+    /// A caller's refresh: read the agents slice using the bus's cached view (`fresh: false`).
+    fn refresh(&mut self) {
+        self.dispatch(Effect::Refresh {
+            slices: vec![Slice::Agents],
+            fresh: false,
+        });
+        self.publish();
+    }
 
-        let disconnect_err = if ended.received_closing || !ended.clean_eof {
-            (!ended.reason.is_empty()).then_some(ended.reason)
-        } else {
-            None
-        };
-        set_disconnected(&shared, disconnect_err, &wake);
+    /// Events were dropped for coming faster than they were handled: read afresh, as a new
+    /// subscription does.
+    fn resync(&mut self) {
+        log::warn!("glyph-host: too many fleet events queued; dropped them and reading afresh");
+        let eff = self.model.on_bus(&BusLine::Connected);
+        self.dispatch(eff);
+        self.publish();
+    }
 
-        // After any healthy session (whether mid-session `closing{slow_subscriber}` where the
-        // bus never touches `control.sock`'s inode, OR unexpected EOF), try at most one immediate
-        // redial before parking on the kernel watcher (prevents spinning on a flapping bus while
-        // recovering immediately from `slow_subscriber`). Pre-hello refusals (`!was_up`, e.g.
-        // `too_many_connections`) skip immediate redial and park cleanly.
-        if ended.was_up && consecutive_immediate_redials == 0 {
-            consecutive_immediate_redials = 1;
-            continue;
-        }
-
-        // If the bus already replaced `control.sock` with a newer inode before we park, connect now.
-        if let Some(old_ino) = ended.connected_inode {
-            if let Some(cur_ino) = socket_dev_ino(&socket_path) {
-                if cur_ino != old_ino {
-                    consecutive_immediate_redials = 0;
-                    continue;
+    fn dispatch(&mut self, eff: Effect) {
+        match eff {
+            // `Run` jobs belong to the manager's CLI runner; task and decision items are slices
+            // this bridge never wants.
+            Effect::None | Effect::Run(_) | Effect::ReadItems(_) => {}
+            Effect::Refresh { slices, fresh } => {
+                if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
+                    let payload = view_payload(&read.slices, read.fresh, Vec::new());
+                    self.request(payload, Pending::Full(read));
+                }
+            }
+            Effect::ReadHosts(reads) => {
+                for read in reads {
+                    let payload = view_payload(&read.slices, read.fresh, vec![read.host.clone()]);
+                    self.request(payload, Pending::Host(read));
+                }
+            }
+            Effect::RestartFollow { hosts } => self.bus.subscribe(hosts),
+            Effect::Batch(effects) => {
+                for e in effects {
+                    self.dispatch(e);
                 }
             }
         }
+    }
 
-        if let Some(w) = watcher.as_mut() {
-            w.arm();
-            match w.wait() {
-                WatchEvent::Closed => return,
-                WatchEvent::Changed | WatchEvent::Woken => {
-                    consecutive_immediate_redials = 0;
-                }
-            }
-        } else if !wait_on_wake_pipe(wake_rd.as_raw_fd(), &shared.stop) {
+    /// Sends one `rpc view` (or queues it while [`MAX_RPC_IN_FLIGHT`] are out); an immediate
+    /// failure (bus down) completes the read with it.
+    fn request(&mut self, payload: serde_json::Value, pending: Pending) {
+        if self.pending.len() >= MAX_RPC_IN_FLIGHT {
+            self.deferred.push_back((payload, pending));
             return;
+        }
+        let sent = self.bus.request(ControlOp::Rpc {
+            target: String::new(),
+            rpc: OP_VIEW.to_owned(),
+            payload: Some(payload),
+        });
+        match sent {
+            Ok(id) => {
+                self.pending.insert(id, pending);
+            }
+            Err(e) => self.complete(pending, Err(e)),
+        }
+    }
+
+    fn handle_reply(&mut self, resp: ControlResponse) {
+        let Some(pending) = self.pending.remove(&resp.id) else {
+            return;
+        };
+        let result = if resp.ok {
+            match resp.data {
+                Some(raw) => serde_json::from_str::<View>(raw.get())
+                    .map_err(|e| format!("the bus's `view` answer didn't parse: {e}")),
+                None => Err("the bus answered `view` without data".to_owned()),
+            }
         } else {
-            consecutive_immediate_redials = 0;
+            Err(resp.error)
+        };
+        self.complete(pending, result);
+        while self.pending.len() < MAX_RPC_IN_FLIGHT {
+            let Some((payload, pending)) = self.deferred.pop_front() else {
+                break;
+            };
+            self.request(payload, pending);
+        }
+    }
+
+    fn complete(&mut self, pending: Pending, result: Result<View, String>) {
+        let now = chrono::Utc::now();
+        let eff = match pending {
+            Pending::Full(read) => self.model.full_read_done(&read, result, now),
+            Pending::Host(read) => self.model.host_read_done(&read, result, now),
+        };
+        self.dispatch(eff);
+    }
+
+    /// Projects the model for the window thread, waking it when anything changed.
+    fn publish(&self) {
+        let hello = self.hello.as_ref();
+        let local_host = hello
+            .map(|h| h.local_host.as_str())
+            .filter(|h| !h.is_empty())
+            .or_else(|| Some(self.model.view.host.as_str()).filter(|h| !h.is_empty()))
+            .map(str::to_owned);
+        let next = SharedState {
+            agents: project_agents(&self.model.view, local_host.as_deref()),
+            local_host,
+            connected: hello.is_some(),
+            last_error: self
+                .down_reason
+                .clone()
+                .or_else(|| self.model.load_error.clone()),
+            stream_socket: hello
+                .map(|h| h.stream_socket.as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        };
+        let changed = {
+            let mut state = self.shared.state();
+            if *state == next {
+                false
+            } else {
+                *state = next;
+                true
+            }
+        };
+        if changed {
+            (self.wake)();
         }
     }
 }
 
-/// Optional event-driven fleet status bridge backed by one persistent `<bus_dir>/control.sock`
-/// worker thread (zero polling timers, zero subprocesses).
+enum Work {
+    Stop,
+    Note(ControlNote),
+    EventsDropped,
+    Refresh,
+}
+
+fn next_work(shared: &Shared) -> Work {
+    let mut inbox = shared.inbox();
+    loop {
+        if inbox.stopped {
+            return Work::Stop;
+        }
+        if let Some(item) = inbox.notes.pop_front() {
+            return match item {
+                InboxItem::Note(note) => {
+                    if matches!(note, ControlNote::Event(_)) {
+                        inbox.queued_events = inbox.queued_events.saturating_sub(1);
+                    }
+                    Work::Note(note)
+                }
+                InboxItem::EventsDropped => Work::EventsDropped,
+            };
+        }
+        if std::mem::take(&mut inbox.refresh) {
+            return Work::Refresh;
+        }
+        inbox = shared.ready.wait(inbox).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn run_worker(client: Arc<ControlClient>, shared: Arc<Shared>, wake: Arc<dyn Fn() + Send + Sync>) {
+    let mut worker = Worker::new(client, Arc::clone(&shared), wake);
+    loop {
+        match next_work(&shared) {
+            Work::Stop => break,
+            Work::Note(note) => worker.handle_note(note),
+            Work::EventsDropped => worker.resync(),
+            Work::Refresh => worker.refresh(),
+        }
+    }
+}
+
+/// Optional event-driven fleet status bridge over the local bus's `control.sock`
+/// ([`fleet_client::ControlClient`] + [`agent_manager_core::Model`], one worker thread, zero
+/// polling timers, zero subprocesses).
 ///
 /// Degrades to a zero-thread, zero-overhead no-op when `control.sock` is unavailable or disabled
 /// via `GLYPH_NO_FLEET=1` (or `GLYPH_STAGE_NO_FLEET=1`).
 pub struct FleetBridge {
     enabled: bool,
     shared: Arc<Shared>,
+    bus: Option<Arc<ControlClient>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -1681,17 +770,9 @@ impl FleetBridge {
     /// [`Self::disabled`] (zero threads) if unavailable or opted out via `GLYPH_NO_FLEET`.
     #[must_use]
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        #[cfg(not(unix))]
-        {
-            let _ = wake;
-            return Self::disabled();
-        }
-        #[cfg(unix)]
-        {
-            let Some(socket_path) = discover_control_socket() else {
-                return Self::disabled();
-            };
-            Self::start_with_socket(socket_path, wake)
+        match discover_control_socket() {
+            Some(socket_path) => Self::start_with_socket(socket_path, wake),
+            None => Self::disabled(),
         }
     }
 
@@ -1699,41 +780,29 @@ impl FleetBridge {
     /// locations and hermetic tests).
     #[must_use]
     pub fn start_with_socket(socket_path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        #[cfg(not(unix))]
-        {
-            let _ = (socket_path, wake);
-            return Self::disabled();
-        }
-        #[cfg(unix)]
-        {
-            let Ok((wake_rd, wake_wr)) = make_nonblocking_pipe() else {
+        let shared = Arc::new(Shared::new(SharedState::default()));
+        let sink_shared = Arc::clone(&shared);
+        let sink: ControlSink = Arc::new(move |note| sink_shared.push_note(note));
+        let client = match ControlClient::start_with_client_name(socket_path, CLIENT_NAME, sink) {
+            Ok(client) => Arc::new(client),
+            Err(err) => {
+                log::warn!("glyph-host: fleet bridge disabled: control.sock client failed ({err})");
                 return Self::disabled();
-            };
-            let (watcher, watch_wake) = match SocketWatcher::new(socket_path.clone(), None) {
-                Ok((w, ww)) => (Some(w), Some(ww)),
-                Err(err) => {
-                    log::warn!(
-                        "glyph-host: fleet bridge SocketWatcher unavailable ({err}); falling back to wake-only reconnect"
-                    );
-                    (None, None)
-                }
-            };
-            let shared = Arc::new(Shared::new(
-                SharedState::default(),
-                Some(wake_wr),
-                watch_wake,
-            ));
-            let bg = Arc::clone(&shared);
-            let worker = thread::Builder::new()
-                .name("glyph-fleet-bridge".to_owned())
-                .spawn(move || run_worker(socket_path, bg, wake_rd, watcher, wake))
-                .ok();
-            let enabled = worker.is_some();
-            Self {
-                enabled,
-                shared,
-                worker,
             }
+        };
+        let bg = Arc::clone(&shared);
+        let worker_client = Arc::clone(&client);
+        let worker = thread::Builder::new()
+            .name("glyph-fleet-bridge".to_owned())
+            .spawn(move || run_worker(worker_client, bg, wake))
+            .map_err(|err| log::warn!("glyph-host: fleet bridge worker failed to start ({err})"))
+            .ok();
+        let enabled = worker.is_some();
+        Self {
+            enabled,
+            shared,
+            bus: enabled.then_some(client),
+            worker,
         }
     }
 
@@ -1742,13 +811,8 @@ impl FleetBridge {
     pub fn disabled() -> Self {
         Self {
             enabled: false,
-            shared: Arc::new(Shared::new(
-                SharedState::default(),
-                #[cfg(unix)]
-                None,
-                #[cfg(unix)]
-                None,
-            )),
+            shared: Arc::new(Shared::new(SharedState::default())),
+            bus: None,
             worker: None,
         }
     }
@@ -1771,18 +835,12 @@ impl FleetBridge {
     pub fn from_static_with_host(agents: Vec<FleetAgent>, local_host: Option<String>) -> Self {
         Self {
             enabled: true,
-            shared: Arc::new(Shared::new(
-                SharedState {
-                    agents,
-                    local_host,
-                    connected: false,
-                    last_error: None,
-                },
-                #[cfg(unix)]
-                None,
-                #[cfg(unix)]
-                None,
-            )),
+            shared: Arc::new(Shared::new(SharedState {
+                agents,
+                local_host,
+                ..SharedState::default()
+            })),
+            bus: None,
             worker: None,
         }
     }
@@ -1793,45 +851,60 @@ impl FleetBridge {
         self.enabled
     }
 
-    /// Local host name reported by the fleet bus hello handshake, if connected.
+    /// Local host name reported by the fleet bus `hello` (or its view), if known.
     #[must_use]
     pub fn local_host(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        self.shared
-            .state
-            .lock()
-            .ok()
-            .and_then(|s| s.local_host.clone())
+        self.shared.state().local_host.clone()
     }
 
-    /// Snapshot clone of the latest known fleet agents.
+    /// The bus's `stream.sock` as its `hello` names it, while connected.
+    #[must_use]
+    pub fn stream_socket(&self) -> Option<PathBuf> {
+        if !self.enabled {
+            return None;
+        }
+        self.shared.state().stream_socket.clone()
+    }
+
+    /// Snapshot clone of the latest known live fleet agents.
     #[must_use]
     pub fn agents(&self) -> Vec<FleetAgent> {
         if !self.enabled {
             return Vec::new();
         }
-        self.shared
-            .state
-            .lock()
-            .map(|s| s.agents.clone())
-            .unwrap_or_default()
+        self.shared.state().agents.clone()
     }
 
-    /// Wake the background worker to issue an immediate `rpc fleet` refresh (or retry connect if
-    /// disconnected). No-op when disabled or static.
+    /// Snapshot clone of known live fleet agents while connected to `control.sock` (or backed by a
+    /// static test fixture). Returns empty while a live worker is disconnected so palette entries
+    /// never display stale agent statuses.
+    #[must_use]
+    pub fn live_agents(&self) -> Vec<FleetAgent> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let guard = self.shared.state();
+        if self.worker.is_some() && !guard.connected {
+            return Vec::new();
+        }
+        guard.agents.clone()
+    }
+
+    /// Ask the worker to read the agents slice afresh. No-op when disabled or static. A bus that
+    /// is down reconnects on its own (the client watches the socket); nothing here retries.
     pub fn request_refresh(&self) {
         if !self.enabled || self.worker.is_none() {
             return;
         }
-        self.shared.refresh_requested.store(true, Ordering::Release);
-        #[cfg(unix)]
-        self.shared.signal_worker();
+        self.shared.ask_refresh();
     }
 
     /// Resolve a titlebar status pill `(label, sRGB color)` for a local terminal window, if it
-    /// matches a known fleet agent on the local host.
+    /// matches a known fleet agent on the local host while connected (or in static test fixtures).
+    /// Suppresses stale pills while a live bridge is disconnected from `control.sock`.
     #[must_use]
     pub fn badge_for_terminal(
         &self,
@@ -1841,7 +914,10 @@ impl FleetBridge {
         if !self.enabled {
             return None;
         }
-        let guard = self.shared.state.lock().ok()?;
+        let guard = self.shared.state();
+        if self.worker.is_some() && !guard.connected {
+            return None;
+        }
         let agent = match_terminal_to_agent_scoped(
             &guard.agents,
             guard.local_host.as_deref(),
@@ -1854,32 +930,28 @@ impl FleetBridge {
     /// JSON response payload for `ControlCommand::QueryAdapter { name: "fleet" }`.
     #[must_use]
     pub fn query_json(&self) -> serde_json::Value {
-        let (agents, connected, last_error) = match self.shared.state.lock() {
-            Ok(s) => (s.agents.clone(), s.connected, s.last_error.clone()),
-            Err(_) => (
-                Vec::new(),
-                false,
-                Some("fleet bridge state lock poisoned".to_owned()),
-            ),
-        };
+        let state = self.shared.state().clone();
         serde_json::json!({
             "adapter": "fleet",
             "enabled": self.enabled,
-            "connected": connected,
+            "connected": state.connected,
             "transport": "control.sock",
-            "count": agents.len(),
-            "agents": agents,
-            "last_error": last_error,
+            "local_host": state.local_host,
+            "count": state.agents.len(),
+            "agents": state.agents,
+            "last_error": state.last_error,
         })
     }
 }
 
 impl Drop for FleetBridge {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        self.shared.shutdown_worker();
-        #[cfg(not(unix))]
-        self.shared.stop.store(true, Ordering::Release);
+        // Close the socket first so any blocked `write_line` fails immediately instead of stalling
+        // teardown up to `WRITE_TIMEOUT`.
+        if let Some(bus) = self.bus.take() {
+            bus.close();
+        }
+        self.shared.stop();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -1888,35 +960,15 @@ impl Drop for FleetBridge {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use agent_manager_core::{AgentRow, HostView};
+    use agent_wire::{AgentChangeEvent, KindedEvent, StatusEvent, CONTROL_EV_BUS};
+    use fleet_client::fake_bus::FakeBus;
 
     use super::*;
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            // Keep path short under `/tmp` so Unix socket paths stay well within macOS 104-byte sun_path.
-            let path = PathBuf::from(format!("/tmp/gfb-{prefix}-{}-{n}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create temp test dir");
-            Self { path }
-        }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 
     fn sample_agent(name: &str, status: AgentStatus) -> FleetAgent {
         FleetAgent {
@@ -1956,89 +1008,6 @@ mod tests {
         let json = serde_json::to_string(&agent).expect("serialize");
         let parsed: FleetAgent = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, agent);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn parse_fleet_rpc_data_flattens_all_hosts_and_single_host_nested_trees() {
-        let all_hosts = serde_json::json!({
-            "node-a": {
-                "ok": true,
-                "data": {
-                    "host": "node-a",
-                    "reachable": true,
-                    "agents": [
-                        {
-                            "name": "lead",
-                            "session": "agent-lead",
-                            "backend": "agy",
-                            "status": "processing",
-                            "children": [
-                                {
-                                    "name": "lead-worker",
-                                    "session": "agent-lead-worker",
-                                    "backend": "claude",
-                                    "status": "waiting",
-                                    "children": [
-                                        {
-                                            "name": "lead-worker-sub",
-                                            "session": "agent-lead-worker-sub",
-                                            "backend": "agy",
-                                            "status": "idle"
-                                        }
-                                    ]
-                                },
-                                {
-                                    "name": "departed-old",
-                                    "status": "ended",
-                                    "live": false
-                                }
-                            ]
-                        }
-                    ]
-                }
-            },
-            "node-b": {
-                "ok": false,
-                "error": "unreachable"
-            },
-            "node-corrupt": {
-                "ok": true,
-                "data": "not-an-object"
-            }
-        });
-        let flat = parse_fleet_rpc_data(&all_hosts.to_string(), "fallback").expect("parse all");
-        assert_eq!(flat.len(), 3);
-        assert_eq!(flat[0].name, "lead");
-        assert_eq!(flat[0].host, "node-a");
-        assert_eq!(flat[0].status, AgentStatus::Processing);
-        assert_eq!(flat[1].name, "lead-worker");
-        assert_eq!(flat[1].host, "node-a");
-        assert_eq!(flat[1].status, AgentStatus::Waiting);
-        assert_eq!(flat[2].name, "lead-worker-sub");
-        assert_eq!(flat[2].status, AgentStatus::Idle);
-
-        let single_host = serde_json::json!({
-            "host": "node-solo",
-            "reachable": true,
-            "agents": [
-                {
-                    "name": "solo-lead",
-                    "session": "agent-solo-lead",
-                    "backend": "agy",
-                    "status": "idle",
-                    "children": [
-                        { "name": "solo-child", "status": "processing" }
-                    ]
-                }
-            ]
-        });
-        let single_flat =
-            parse_fleet_rpc_data(&single_host.to_string(), "fallback").expect("parse single");
-        assert_eq!(single_flat.len(), 2);
-        assert_eq!(single_flat[0].host, "node-solo");
-        assert_eq!(single_flat[1].name, "solo-child");
-        assert_eq!(single_flat[1].host, "node-solo");
     }
 
     #[test]
@@ -2154,843 +1123,605 @@ mod tests {
         assert_eq!(dj["count"], 0);
     }
 
-    #[cfg(unix)]
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(format!("/tmp/gfb-{prefix}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     #[test]
-    fn socket_discovery_respects_no_fleet_explicit_agent_bin_and_home_before_bind() {
+    fn socket_discovery_respects_no_fleet_explicit_agent_program_and_home_before_bind() {
         use std::os::unix::net::UnixListener;
 
         let tmp = TempDir::new("disc");
-        let explicit_sock = tmp.path().join("explicit.sock");
+        let explicit_sock = tmp.path.join("explicit.sock");
         let _l1 = UnixListener::bind(&explicit_sock).expect("bind explicit");
-
-        let bin_dir = tmp.path().join("custom-bin");
-        std::fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
-
-        let home_dir = tmp.path().join("home");
+        let agent_program = tmp.path.join("custom-bin/agent");
+        let home_dir = tmp.path.join("home");
         let home_rmux = home_dir.join(".local/bin/.rmuxai");
         std::fs::create_dir_all(&home_rmux).expect("mkdir home .rmuxai");
-
-        let reg_file = tmp.path().join("not-a-socket");
+        let reg_file = tmp.path.join("not-a-socket");
         std::fs::write(&reg_file, b"text").expect("write regular file");
+        let disc = |no: Option<&str>, explicit: Option<&Path>, prog: Option<&Path>, home| {
+            discover_control_socket_with(no, explicit.map(Path::as_os_str), prog, home)
+        };
 
-        // GLYPH_NO_FLEET=1 / true disables discovery cleanly.
+        // GLYPH_NO_FLEET=1 / true disables discovery outright.
+        for no in ["1", "TRUE"] {
+            assert_eq!(
+                disc(
+                    Some(no),
+                    Some(&explicit_sock),
+                    Some(&agent_program),
+                    Some(&home_dir)
+                ),
+                None
+            );
+        }
+        // An explicit socket wins over the agent program and HOME, even before bind.
         assert_eq!(
-            discover_control_socket_with(
-                Some("1"),
-                Some(explicit_sock.as_os_str()),
-                Some(&bin_dir),
-                Some(&home_dir),
-            ),
-            None
-        );
-        assert_eq!(
-            discover_control_socket_with(
-                Some("TRUE"),
-                Some(explicit_sock.as_os_str()),
-                Some(&bin_dir),
-                Some(&home_dir),
-            ),
-            None
-        );
-
-        // Explicit GLYPH_BUS_CONTROL_SOCKET wins over agent_bin_dir and HOME, even before bind.
-        assert_eq!(
-            discover_control_socket_with(
+            disc(
                 Some("0"),
-                Some(explicit_sock.as_os_str()),
-                Some(&bin_dir),
-                Some(&home_dir),
+                Some(&explicit_sock),
+                Some(&agent_program),
+                Some(&home_dir)
             ),
-            Some(explicit_sock)
+            Some(explicit_sock.clone())
         );
-        let future_sock = tmp.path().join("future.sock");
+        let future_sock = tmp.path.join("future.sock");
         assert_eq!(
-            discover_control_socket_with(
-                None,
-                Some(future_sock.as_os_str()),
-                Some(&bin_dir),
-                Some(&home_dir),
-            ),
+            disc(None, Some(&future_sock), None, Some(&home_dir)),
             Some(future_sock)
         );
-        // Existing non-socket regular file is still rejected cleanly.
+        // An existing non-socket file is refused.
+        assert_eq!(disc(None, Some(&reg_file), None, Some(&home_dir)), None);
+        // Beside an absolute agent program (fleet-client's rule), even before bind.
         assert_eq!(
-            discover_control_socket_with(
-                None,
-                Some(reg_file.as_os_str()),
-                Some(&bin_dir),
-                Some(&home_dir),
-            ),
-            None
+            disc(None, None, Some(&agent_program), Some(&home_dir)),
+            Some(tmp.path.join("custom-bin/.rmuxai/bus/control.sock"))
         );
-
-        // Installed agent_bin_dir resolves `<bin_dir>/.rmuxai/bus/control.sock` even before bind.
+        // A bare (PATH-less) `agent` falls through to HOME/.local/bin/.rmuxai.
         assert_eq!(
-            discover_control_socket_with(None, None, Some(&bin_dir), Some(&home_dir)),
-            Some(bin_dir.join(".rmuxai/bus/control.sock"))
-        );
-
-        // HOME/.local/bin/.rmuxai resolves even if bus/control.sock has not been created yet.
-        assert_eq!(
-            discover_control_socket_with(None, None, None, Some(&home_dir)),
+            disc(None, None, Some(Path::new("agent")), Some(&home_dir)),
             Some(home_rmux.join("bus/control.sock"))
         );
-
-        // Vanilla home without rmuxai installed returns None (zero-thread no-op).
-        let empty_home = tmp.path().join("empty-home");
+        // A home without rmuxai installed: zero-thread no-op.
         assert_eq!(
-            discover_control_socket_with(None, None, None, Some(&empty_home)),
+            disc(None, None, None, Some(&tmp.path.join("empty-home"))),
             None
         );
     }
 
-    #[cfg(unix)]
-    mod control_sock_tests {
-        use std::io::{BufRead, BufReader};
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
-        use std::sync::mpsc;
+    // ── The worker over a scripted bus: the model's ordering, without a socket ──────────────
 
-        use super::*;
+    /// Records what the worker sends; ids count from 1.
+    #[derive(Default)]
+    struct ScriptBus {
+        sent: RefCell<Vec<(u64, ControlOp)>>,
+        subscribed: RefCell<Vec<Vec<String>>>,
+        next: Cell<u64>,
+        down: Cell<bool>,
+    }
 
-        const CEILING: Duration = Duration::from_secs(5);
-
-        fn bind_bus(path: &Path) -> UnixListener {
-            let _ = std::fs::remove_file(path);
-            let l = UnixListener::bind(path).expect("bind fake control.sock");
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .expect("chmod 0600");
-            l
+    impl BusPort for ScriptBus {
+        fn request(&self, op: ControlOp) -> Result<u64, String> {
+            if self.down.get() {
+                return Err("the local bus (control.sock) is not connected".to_owned());
+            }
+            let id = self.next.get() + 1;
+            self.next.set(id);
+            self.sent.borrow_mut().push((id, op));
+            Ok(id)
         }
 
-        struct FakeBusPeer {
-            w: UnixStream,
-            r: BufReader<UnixStream>,
+        fn subscribe(&self, hosts: Vec<String>) {
+            self.subscribed.borrow_mut().push(hosts);
         }
+    }
 
-        impl FakeBusPeer {
-            fn try_accept(listener: &UnixListener, timeout: Duration) -> Option<Self> {
-                let mut pfd = libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-                // SAFETY: `pfd` is a valid stack `pollfd` referencing live `listener`.
-                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-                if rc <= 0 {
-                    return None;
-                }
-                let (s, _) = listener.accept().expect("accept client");
-                s.set_read_timeout(Some(CEILING)).expect("read timeout");
-                Some(Self {
-                    w: s.try_clone().expect("clone"),
-                    r: BufReader::new(s),
+    impl ScriptBus {
+        /// The `view` payloads sent so far, with their ids.
+        fn views(&self) -> Vec<(u64, serde_json::Value)> {
+            self.sent
+                .borrow()
+                .iter()
+                .filter_map(|(id, op)| match op {
+                    ControlOp::Rpc { rpc, payload, .. } if rpc == OP_VIEW => {
+                        Some((*id, payload.clone().unwrap_or_default()))
+                    }
+                    _ => None,
                 })
-            }
-
-            fn accept(listener: &UnixListener) -> Self {
-                Self::try_accept(listener, CEILING)
-                    .expect("timed out waiting for FleetBridge to connect")
-            }
-
-            fn read_req(&mut self) -> ControlRequest {
-                let mut line = String::new();
-                let n = self.r.read_line(&mut line).expect("read req");
-                assert!(n > 0, "expected request, got EOF");
-                serde_json::from_str(&line)
-                    .unwrap_or_else(|e| panic!("invalid request {line:?}: {e}"))
-            }
-
-            fn send(&mut self, value: serde_json::Value) {
-                let mut line = serde_json::to_vec(&value).expect("serialize");
-                line.push(b'\n');
-                self.w.write_all(&line).expect("write");
-                self.w.flush().expect("flush");
-            }
-
-            fn handshake_and_send_fleet(&mut self, inst: &str, fleet_data: serde_json::Value) {
-                let hello = self.read_req();
-                assert!(matches!(
-                    hello.op,
-                    ControlOp::Hello { ref client } if client == "glyph-stage"
-                ));
-                self.send(serde_json::json!({
-                    "id": hello.id,
-                    "ok": true,
-                    "bus_instance": inst,
-                    "host_ver": 1,
-                    "data": {
-                        "local_host": "node-1",
-                        "bus_instance": inst,
-                        "host_ver": 1,
-                        "capabilities": ["rpc", "events"]
-                    }
-                }));
-
-                let sub = self.read_req();
-                assert!(
-                    matches!(sub.op, ControlOp::EventsSubscribe { ref hosts } if hosts.is_empty())
-                );
-                self.send(serde_json::json!({ "id": sub.id, "ok": true }));
-
-                let rpc = self.read_req();
-                assert!(matches!(
-                    rpc.op,
-                    ControlOp::Rpc { ref target, ref rpc, .. } if target == "all" && rpc == "fleet"
-                ));
-                self.send(serde_json::json!({
-                    "id": rpc.id,
-                    "ok": true,
-                    "data": fleet_data
-                }));
-            }
+                .collect()
         }
+    }
 
-        fn wait_until<F>(wake_rx: &mpsc::Receiver<()>, mut pred: F)
-        where
-            F: FnMut() -> bool,
+    fn row(name: &str, status: &str) -> AgentRow {
+        AgentRow {
+            name: name.to_owned(),
+            backend: "agy".to_owned(),
+            status: status.to_owned(),
+            live: true,
+            session: format!("agent-{name}"),
+            session_id: format!("sess-{name}"),
+            ..AgentRow::default()
+        }
+    }
+
+    fn view(host: &str, inst: &str, host_ver: u64, agents: Vec<AgentRow>) -> View {
+        View {
+            host: host.to_owned(),
+            hosts: vec![HostView {
+                host: host.to_owned(),
+                reachable: true,
+                bus_instance: inst.to_owned(),
+                host_ver,
+                agents,
+                ..HostView::default()
+            }],
+            ..View::default()
+        }
+    }
+
+    fn event(inst: &str, host_ver: u64, event: KindedEvent) -> ControlNote {
+        ControlNote::Event(Box::new(ControlEvent {
+            ev: CONTROL_EV_BUS.to_owned(),
+            bus_instance: inst.to_owned(),
+            host_ver,
+            event,
+        }))
+    }
+
+    fn connected() -> KindedEvent {
+        KindedEvent::Connected {
+            at: agent_wire::Time::default(),
+            reason: agent_wire::CONNECTED_START.to_owned(),
+        }
+    }
+
+    fn status(host: &str, agent: &str, status: &str, hook: &str) -> KindedEvent {
+        KindedEvent::Status(StatusEvent {
+            host: host.to_owned(),
+            agent: agent.to_owned(),
+            status: status.to_owned(),
+            event: hook.to_owned(),
+            ..StatusEvent::default()
+        })
+    }
+
+    fn reply(id: u64, answer: &View) -> ControlNote {
+        let data = serde_json::value::to_raw_value(answer).expect("view json");
+        ControlNote::Reply(ControlResponse {
+            id,
+            ok: true,
+            data: Some(data),
+            ..ControlResponse::default()
+        })
+    }
+
+    fn hello(local_host: &str) -> ControlNote {
+        ControlNote::Up(ControlHelloData {
+            local_host: local_host.to_owned(),
+            stream_socket: "/tmp/bus/stream.sock".to_owned(),
+            ..ControlHelloData::default()
+        })
+    }
+
+    fn scripted() -> (Worker<ScriptBus>, Arc<Shared>, Arc<AtomicUsize>) {
+        let shared = Arc::new(Shared::new(SharedState::default()));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = Arc::clone(&wakes);
+        let worker = Worker::new(
+            ScriptBus::default(),
+            Arc::clone(&shared),
+            Arc::new(move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        (worker, shared, wakes)
+    }
+
+    fn statuses(shared: &Shared) -> Vec<(String, AgentStatus)> {
+        shared
+            .state()
+            .agents
+            .iter()
+            .map(|a| (a.name.clone(), a.status.clone()))
+            .collect()
+    }
+
+    /// `hello` subscribes; the bus's `connected` reads the agents slice of every host; the
+    /// answer is projected and wakes the host.
+    #[test]
+    fn connected_reads_the_agents_slice_and_projects_live_agents() {
+        let (mut w, shared, wakes) = scripted();
+        w.handle_note(hello("node-1"));
+        assert_eq!(*w.bus.subscribed.borrow(), vec![Vec::<String>::new()]);
+        assert!(w.bus.views().is_empty(), "the read waits for `connected`");
+        w.handle_note(event("i1", 1, connected()));
+        let views = w.bus.views();
+        assert_eq!(views.len(), 1);
+        let payload = &views[0].1;
+        assert_eq!(payload["only"], serde_json::json!(["agents"]));
+        assert!(payload.get("hosts").is_none(), "{payload}");
+        assert!(payload.get("local").is_none(), "{payload}");
+
+        let mut gone = row("gone", "ended");
+        gone.live = false;
+        let before = wakes.load(Ordering::SeqCst);
+        w.handle_note(reply(
+            views[0].0,
+            &view("node-1", "i1", 1, vec![row("builder", "processing"), gone]),
+        ));
+        assert_eq!(
+            statuses(&shared),
+            vec![("builder".to_owned(), AgentStatus::Processing)]
+        );
+        assert!(wakes.load(Ordering::SeqCst) > before);
+        let st = shared.state().clone();
+        assert!(st.connected);
+        assert_eq!(st.local_host.as_deref(), Some("node-1"));
+        assert_eq!(
+            st.stream_socket.as_deref(),
+            Some(Path::new("/tmp/bus/stream.sock"))
+        );
+        assert_eq!(st.agents[0].session, "agent-builder");
+        assert_eq!(st.agents[0].host, "node-1");
+    }
+
+    /// Answers can land out of order: a host read started after a whole read answers first, and
+    /// the older whole read landing after it does not replace the newer agents slice.
+    #[test]
+    fn an_older_view_answer_landing_after_a_newer_one_does_not_clobber_it() {
+        let (mut w, shared, _) = scripted();
+        w.handle_note(hello("node-1"));
+        w.handle_note(event("i1", 1, connected()));
+        let first = w.bus.views()[0].0;
+        w.handle_note(reply(
+            first,
+            &view("node-1", "i1", 1, vec![row("builder", "processing")]),
+        ));
+
+        // A turn ends (`Stop` reads that host again) ...
+        w.handle_note(event("i1", 3, status("node-1", "builder", "idle", "Stop")));
+        let host_read = w.bus.views()[1].clone();
+        assert_eq!(host_read.1["hosts"], serde_json::json!(["node-1"]));
+        assert_eq!(
+            statuses(&shared),
+            vec![("builder".to_owned(), AgentStatus::Idle)],
+            "a status event applies in place at once"
+        );
+        // ... then a person's refresh reads every host.
+        w.refresh();
+        let whole = w.bus.views()[2].0;
+        // The whole read (newer) answers first: builder went on to work.
+        w.handle_note(reply(
+            whole,
+            &view("node-1", "i1", 5, vec![row("builder", "processing")]),
+        ));
+        assert_eq!(
+            statuses(&shared),
+            vec![("builder".to_owned(), AgentStatus::Processing)]
+        );
+        // The host read (older, stamped before it) lands last and changes nothing.
+        w.handle_note(reply(
+            host_read.0,
+            &view("node-1", "i1", 3, vec![row("builder", "idle")]),
+        ));
+        assert_eq!(
+            statuses(&shared),
+            vec![("builder".to_owned(), AgentStatus::Processing)],
+            "the older answer must not replace the newer one"
+        );
+    }
+
+    /// A slice that changed while a whole read ran is read again once that read lands, so the
+    /// whole read's older rows never stay.
+    #[test]
+    fn an_event_during_a_whole_read_reads_that_host_again_after_it() {
+        let (mut w, shared, _) = scripted();
+        w.handle_note(hello("node-1"));
+        w.handle_note(event("i1", 1, connected()));
+        let first = w.bus.views()[0].0;
+        w.handle_note(reply(
+            first,
+            &view("node-1", "i1", 1, vec![row("builder", "processing")]),
+        ));
+        w.refresh();
+        let whole = w.bus.views()[1].0;
+        w.handle_note(event("i1", 3, status("node-1", "builder", "idle", "Stop")));
+        assert_eq!(
+            w.bus.views().len(),
+            2,
+            "the host read waits for the whole one"
+        );
+        w.handle_note(reply(
+            whole,
+            &view("node-1", "i1", 2, vec![row("builder", "processing")]),
+        ));
+        let views = w.bus.views();
+        assert_eq!(views.len(), 3, "the changed host is read again");
+        assert_eq!(views[2].1["hosts"], serde_json::json!(["node-1"]));
+        w.handle_note(reply(
+            views[2].0,
+            &view("node-1", "i1", 3, vec![row("builder", "idle")]),
+        ));
+        assert_eq!(
+            statuses(&shared),
+            vec![("builder".to_owned(), AgentStatus::Idle)]
+        );
+    }
+
+    /// Down keeps the last agents, reports why, and a failed read leaves nothing waiting;
+    /// the next `hello` subscribes again.
+    #[test]
+    fn down_reports_why_and_a_failed_read_leaves_nothing_in_flight() {
+        let (mut w, shared, _) = scripted();
+        w.handle_note(hello("node-1"));
+        w.handle_note(event("i1", 1, connected()));
+        let first = w.bus.views()[0].0;
+        w.handle_note(reply(
+            first,
+            &view("node-1", "i1", 1, vec![row("builder", "idle")]),
+        ));
+        w.bus.down.set(true);
+        w.handle_note(ControlNote::Down("control.sock closed".to_owned()));
+        let st = shared.state().clone();
+        assert!(!st.connected);
+        assert_eq!(st.last_error.as_deref(), Some("control.sock closed"));
+        assert_eq!(st.agents.len(), 1, "the last agents stay while down");
+        w.refresh();
+        assert!(w.pending.is_empty() && w.deferred.is_empty());
+        w.bus.down.set(false);
+        w.handle_note(hello("node-1"));
+        assert_eq!(w.bus.subscribed.borrow().len(), 2);
+        assert!(shared.state().connected);
+        // The failed read's error shows until the reconnect's own read lands.
+        assert!(shared.state().last_error.is_some());
+        w.handle_note(event("i2", 1, connected()));
+        let again = w.bus.views().last().expect("the reconnect's read").0;
+        w.handle_note(reply(
+            again,
+            &view("node-1", "i2", 1, vec![row("builder", "idle")]),
+        ));
+        assert_eq!(shared.state().last_error, None);
+    }
+
+    /// Events past the bound are stripped and replaced with one `EventsDropped` marker appended
+    /// AFTER existing non-event notes, preserving strict FIFO order relative to `Up`/`Down`/`Reply`.
+    #[test]
+    fn queued_events_are_bounded_and_preserve_fifo_behind_up_down() {
+        let shared = Shared::new(SharedState::default());
         {
-            let deadline = Instant::now() + CEILING;
+            let mut inbox = shared.inbox();
+            queue_note(&mut inbox, ControlNote::Down("x".to_owned()));
+            for v in 0..MAX_QUEUED_EVENTS as u64 {
+                queue_note(&mut inbox, event("i1", v + 1, connected()));
+            }
+            assert_eq!(inbox.queued_events, MAX_QUEUED_EVENTS);
+            queue_note(&mut inbox, event("i1", 9999, connected()));
+            assert_eq!(inbox.queued_events, 0);
+            assert_eq!(inbox.notes.len(), 2, "Down kept ahead of EventsDropped");
+        }
+        // `Down` must be dequeued strictly BEFORE `EventsDropped`.
+        assert!(matches!(
+            next_work(&shared),
+            Work::Note(ControlNote::Down(_))
+        ));
+        assert!(matches!(next_work(&shared), Work::EventsDropped));
+    }
+
+    #[test]
+    fn unreachable_peer_agents_are_omitted_and_closing_reason_surfaces_in_last_error() {
+        let shared = Arc::new(Shared::new(SharedState::default()));
+        let mut w = Worker::new(ScriptBus::default(), Arc::clone(&shared), Arc::new(|| {}));
+        w.handle_note(ControlNote::Up(ControlHelloData {
+            local_host: "node-1".to_owned(),
+            bus_instance: "i1".to_owned(),
+            host_ver: 1,
+            ..ControlHelloData::default()
+        }));
+        w.handle_note(event("i1", 1, connected()));
+        let req_id = w.bus.views().last().expect("read").0;
+        let mixed = View {
+            host: "node-1".to_owned(),
+            hosts: vec![
+                HostView {
+                    host: "node-1".to_owned(),
+                    // Local host stays visible even if a transient read marked reachable=false.
+                    reachable: false,
+                    agents: vec![row("local-a", "idle")],
+                    ..HostView::default()
+                },
+                HostView {
+                    host: "peer-live".to_owned(),
+                    reachable: true,
+                    agents: vec![row("live-remote", "idle")],
+                    ..HostView::default()
+                },
+                HostView {
+                    host: "peer-dead".to_owned(),
+                    reachable: false,
+                    agents: vec![row("stale-remote", "processing")],
+                    ..HostView::default()
+                },
+            ],
+            ..View::default()
+        };
+        w.handle_note(reply(req_id, &mixed));
+        let names: Vec<_> = shared
+            .state()
+            .agents
+            .iter()
+            .map(|a| a.name.clone())
+            .collect();
+        assert_eq!(names, vec!["local-a", "live-remote"]);
+
+        // Closing reason is preferred over generic "control.sock closed" on the following Down.
+        w.handle_note(ControlNote::Closing(agent_wire::ControlClosingEvent {
+            ev: "closing".to_owned(),
+            reason: "too_many_connections".to_owned(),
+            message: "cap 64 reached".to_owned(),
+            limit_bytes: 0,
+        }));
+        w.handle_note(ControlNote::Down("control.sock closed".to_owned()));
+        assert_eq!(
+            shared.state().last_error.as_deref(),
+            Some("control.sock closing (too_many_connections): cap 64 reached")
+        );
+    }
+
+    // ── End to end over fleet-client's FakeBus ──────────────────────────────────────────────
+
+    /// Counts wakes so a test can wait on the bridge (a condvar with a ceiling, never a sleep).
+    #[derive(Default)]
+    struct Wakes {
+        n: Mutex<u64>,
+        cv: Condvar,
+    }
+
+    impl Wakes {
+        fn callback(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+            let me = Arc::clone(self);
+            Arc::new(move || {
+                *me.n.lock().expect("wakes") += 1;
+                me.cv.notify_all();
+            })
+        }
+
+        fn wait_for(&self, what: &str, mut pred: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut n = self.n.lock().expect("wakes");
             while !pred() {
-                let rem = deadline
-                    .checked_duration_since(Instant::now())
-                    .expect("timed out waiting for FleetBridge wake condition");
-                wake_rx
-                    .recv_timeout(rem)
-                    .expect("expected wake notification before timeout");
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "timed out waiting for {what}");
+                n = self.cv.wait_timeout(n, left).expect("wakes").0;
             }
         }
+    }
 
-        #[test]
-        fn connects_populates_nested_agents_and_applies_live_status_events_instantly() {
-            let tmp = TempDir::new("live");
-            let sock = tmp.path().join("control.sock");
-            let listener = bind_bus(&sock);
-
-            let (wake_tx, wake_rx) = mpsc::channel::<()>();
-            let wake_tx = Mutex::new(wake_tx);
-            let bridge = FleetBridge::start_with_socket(
-                sock,
-                Arc::new(move || {
-                    let _ = wake_tx.lock().unwrap().send(());
-                }),
-            );
-            assert!(bridge.is_enabled());
-
-            let mut peer = FakeBusPeer::accept(&listener);
-            peer.handshake_and_send_fleet(
-                "inst-1",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "reachable": true,
-                            "agents": [
-                                {
-                                    "name": "lead",
-                                    "session": "agent-lead",
-                                    "backend": "agy",
-                                    "status": "idle",
-                                    "children": [
-                                        {
-                                            "name": "helper",
-                                            "session": "agent-helper",
-                                            "backend": "claude",
-                                            "status": "processing"
-                                        }
-                                    ]
-                                }
-                            ]
-                        }
-                    }
-                }),
-            );
-
-            wait_until(&wake_rx, || bridge.agents().len() == 2);
-            let agents = bridge.agents();
-            assert_eq!(agents[0].name, "lead");
-            assert_eq!(agents[0].status, AgentStatus::Idle);
-            assert_eq!(agents[1].name, "helper");
-            assert_eq!(agents[1].status, AgentStatus::Processing);
-
-            let q = bridge.query_json();
-            assert_eq!(q["adapter"], "fleet");
-            assert_eq!(q["enabled"], true);
-            assert_eq!(q["connected"], true);
-            assert_eq!(q["transport"], "control.sock");
-            assert_eq!(q["count"], 2);
-            assert_eq!(q["last_error"], serde_json::Value::Null);
-
-            let (badge_before, _) = bridge
-                .badge_for_terminal(Some("agent-lead"), "zsh")
-                .expect("lead badge");
-            assert_eq!(badge_before, "lead: IDLE");
-
-            // Push live StatusEvent -> updates in-place instantaneously without an RPC round-trip.
-            peer.send(serde_json::json!({
-                "ev": "bus",
-                "bus_instance": "inst-1",
-                "host_ver": 2,
-                "kind": "status",
-                "host": "node-1",
-                "agent": "lead",
-                "status": "waiting"
-            }));
-
-            wait_until(&wake_rx, || {
-                bridge
-                    .agents()
-                    .iter()
-                    .any(|a| a.name == "lead" && a.status == AgentStatus::Waiting)
-            });
-            let (badge_after, _) = bridge
-                .badge_for_terminal(Some("agent-lead"), "zsh")
-                .expect("updated lead badge");
-            assert_eq!(badge_after, "lead: WAIT");
-
-            // Push AgentChangeEvent(removed) -> removes in-place and triggers fresh rpc fleet.
-            peer.send(serde_json::json!({
-                "ev": "bus",
-                "bus_instance": "inst-1",
-                "host_ver": 3,
-                "kind": "agent",
-                "host": "node-1",
-                "agent": "helper",
-                "change": "removed"
-            }));
-            let refresh_rpc = peer.read_req();
-            assert!(matches!(
-                refresh_rpc.op,
-                ControlOp::Rpc { ref target, ref rpc, .. } if target == "all" && rpc == "fleet"
-            ));
-            peer.send(serde_json::json!({
-                "id": refresh_rpc.id,
-                "ok": true,
-                "data": {
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "reachable": true,
-                            "agents": [
-                                {
-                                    "name": "lead",
-                                    "session": "agent-lead",
-                                    "backend": "agy",
-                                    "status": "waiting"
-                                }
-                            ]
-                        }
-                    }
-                }
-            }));
-            wait_until(&wake_rx, || bridge.agents().len() == 1);
-            assert_eq!(bridge.agents()[0].name, "lead");
-
-            // Drop joins cleanly via self-pipe (bounded by CEILING, no flaky wall-clock race).
-            let (drop_tx, drop_rx) = mpsc::channel::<()>();
-            thread::spawn(move || {
-                drop(bridge);
-                let _ = drop_tx.send(());
-            });
-            drop_rx
-                .recv_timeout(CEILING)
-                .expect("FleetBridge::drop must join cleanly via self-pipe");
+    fn fake_view(agents: Vec<AgentRow>) -> View {
+        View {
+            host: "node-1".to_owned(),
+            hosts: vec![HostView {
+                host: "node-1".to_owned(),
+                reachable: true,
+                agents,
+                ..HostView::default()
+            }],
+            ..View::default()
         }
+    }
 
-        #[test]
-        fn late_snapshot_preserves_newer_status_merges_membership_and_caps_stale_refreshes() {
-            let tmp = TempDir::new("stalever");
-            let sock = tmp.path().join("control.sock");
-            let listener = bind_bus(&sock);
+    fn status_of(bridge: &FleetBridge, name: &str) -> Option<AgentStatus> {
+        bridge
+            .agents()
+            .into_iter()
+            .find(|a| a.name == name)
+            .map(|a| a.status)
+    }
 
-            let (wake_tx, wake_rx) = mpsc::channel::<()>();
-            let wake_tx = Mutex::new(wake_tx);
-            let bridge = FleetBridge::start_with_socket(
-                sock,
-                Arc::new(move || {
-                    let _ = wake_tx.lock().unwrap().send(());
-                }),
-            );
+    #[test]
+    fn fake_bus_connects_reads_view_and_applies_live_events() {
+        let bus = FakeBus::start("node-1");
+        bus.set_view(fake_view(vec![row("builder", "processing")]));
+        let wakes = Arc::new(Wakes::default());
+        let bridge = FleetBridge::start_with_socket(bus.control_path(), wakes.callback());
+        assert!(bridge.is_enabled());
+        wakes.wait_for("the first view", || bridge.agents().len() == 1);
+        assert_eq!(bridge.local_host().as_deref(), Some("node-1"));
+        assert_eq!(bridge.stream_socket(), Some(bus.stream_path()));
+        let q = bridge.query_json();
+        assert_eq!(q["connected"], true);
+        assert_eq!(q["transport"], "control.sock");
+        assert_eq!(q["count"], 1);
+        assert_eq!(q["agents"][0]["name"], "builder");
+        assert_eq!(q["agents"][0]["status"], "processing");
+        let reads = bus.requests_of(OP_VIEW);
+        assert_eq!(reads[0].payload["only"], serde_json::json!(["agents"]));
+        assert_eq!(bus.subscriber_count(), 1);
 
-            // 1. Initial host_ver=1 snapshot (`lead` = processing).
-            let mut peer = FakeBusPeer::accept(&listener);
-            peer.handshake_and_send_fleet(
-                "inst-1",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "bus_instance": "inst-1",
-                            "host_ver": 1,
-                            "reachable": true,
-                            "agents": [
-                                { "name": "lead", "session": "agent-lead", "status": "processing" }
-                            ]
-                        }
-                    }
-                }),
-            );
-            wait_until(&wake_rx, || {
-                bridge
-                    .agents()
-                    .iter()
-                    .any(|a| a.name == "lead" && a.status == AgentStatus::Processing)
-            });
+        // An in-place status event updates the pill without a read.
+        bus.push_event(status("node-1", "builder", "processing", "PostToolUse"));
+        bus.edit_view(|v| v.hosts[0].agents[0].status = "waiting".to_owned());
+        bus.push_event(status("node-1", "builder", "waiting", "PermissionRequest"));
+        wakes.wait_for("waiting", || {
+            status_of(&bridge, "builder") == Some(AgentStatus::Waiting)
+        });
+        assert_eq!(
+            bridge.badge_for_terminal(Some("agent-builder"), "zsh"),
+            Some(format_agent_badge(&bridge.agents()[0], "zsh"))
+        );
 
-            // 2. Start an in-flight `rpc fleet`, then push a newer StatusEvent (host_ver=5,
-            //    `waiting`) BEFORE the slow reply (host_ver=4, `lead` = processing + `new-worker`
-            //    = idle) arrives.
-            bridge.request_refresh();
-            let slow_rpc = peer.read_req();
-            peer.send(serde_json::json!({
-                "ev": "bus",
-                "bus_instance": "inst-1",
-                "host_ver": 5,
-                "kind": "status",
-                "host": "node-1",
-                "agent": "lead",
-                "status": "waiting"
-            }));
-            wait_until(&wake_rx, || {
-                bridge
-                    .agents()
-                    .iter()
-                    .any(|a| a.name == "lead" && a.status == AgentStatus::Waiting)
-            });
+        // A spawned agent is read in.
+        bus.edit_view(|v| v.hosts[0].agents.push(row("helper", "idle")));
+        bus.push_event(KindedEvent::Agent(AgentChangeEvent {
+            host: "node-1".to_owned(),
+            agent: "helper".to_owned(),
+            change: "spawned".to_owned(),
+            ..AgentChangeEvent::default()
+        }));
+        wakes.wait_for("the spawned agent", || {
+            status_of(&bridge, "helper") == Some(AgentStatus::Idle)
+        });
+    }
 
-            // Deliver stale snapshot (host_ver=4): `lead` MUST stay Waiting, AND `new-worker`
-            // MUST appear immediately (no livelock!).
-            peer.send(serde_json::json!({
-                "id": slow_rpc.id,
-                "ok": true,
-                "data": {
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "bus_instance": "inst-1",
-                            "host_ver": 4,
-                            "reachable": true,
-                            "agents": [
-                                { "name": "lead", "session": "agent-lead", "status": "processing" },
-                                { "name": "new-worker", "session": "agent-new-worker", "status": "idle" }
-                            ]
-                        }
-                    }
-                }
-            }));
-            // Exactly ONE follow-up refresh RPC is sent for watermark host_ver=5.
-            let followup_rpc = peer.read_req();
-            let agents_now = bridge.agents();
-            assert_eq!(agents_now.len(), 2, "new-worker must be merged immediately");
-            assert_eq!(
-                agents_now.iter().find(|a| a.name == "lead").unwrap().status,
-                AgentStatus::Waiting
-            );
-            assert_eq!(
-                agents_now
-                    .iter()
-                    .find(|a| a.name == "new-worker")
-                    .unwrap()
-                    .status,
-                AgentStatus::Idle
-            );
+    #[test]
+    fn fake_bus_drop_and_return_resubscribes_and_reads_afresh() {
+        let mut bus = FakeBus::start("node-1");
+        bus.set_view(fake_view(vec![row("builder", "idle")]));
+        let wakes = Arc::new(Wakes::default());
+        let bridge = FleetBridge::start_with_socket(bus.control_path(), wakes.callback());
+        wakes.wait_for("the first view", || bridge.agents().len() == 1);
+        let reads = bus.requests_of(OP_VIEW).len();
 
-            // If the peer STILL returns a stale reply (host_ver=4) for the same watermark, it
-            // must NOT trigger an unbounded RPC storm (no second follow-up RPC!).
-            peer.send(serde_json::json!({
-                "id": followup_rpc.id,
-                "ok": true,
-                "data": {
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "bus_instance": "inst-1",
-                            "host_ver": 4,
-                            "reachable": true,
-                            "agents": [
-                                { "name": "lead", "session": "agent-lead", "status": "processing" },
-                                { "name": "new-worker", "session": "agent-new-worker", "status": "idle" }
-                            ]
-                        }
-                    }
-                }
-            }));
-            peer.w.flush().unwrap();
-            let mut pfd = libc::pollfd {
-                fd: peer.r.get_ref().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: valid stack `pollfd` referencing live peer socket.
-            let rc = unsafe { libc::poll(&mut pfd, 1, 120) };
-            assert_eq!(
-                rc, 0,
-                "persistently stale host_ver must not trigger an unbounded RPC loop"
-            );
-            assert_eq!(
-                bridge
-                    .agents()
-                    .iter()
-                    .find(|a| a.name == "lead")
-                    .unwrap()
-                    .status,
-                AgentStatus::Waiting
-            );
+        bus.go_down();
+        wakes.wait_for("down", || {
+            !bridge.query_json()["connected"].as_bool().unwrap_or(true)
+        });
+        assert!(bridge.query_json()["last_error"].is_string());
+        assert_eq!(bridge.agents().len(), 1, "the last agents stay while down");
+        assert!(
+            bridge.live_agents().is_empty(),
+            "live_agents() suppresses stale palette entries while disconnected"
+        );
+        assert_eq!(
+            bridge.badge_for_terminal(Some("agent-builder"), "zsh"),
+            None,
+            "live badges are suppressed while disconnected so pills never go stale"
+        );
 
-            // 3. Unstamped reply (`host_ver: 0` / omitted from an older peer) applies cleanly
-            //    with zero follow-up RPC loop.
-            bridge.request_refresh();
-            let unstamped_rpc = peer.read_req();
-            peer.send(serde_json::json!({
-                "id": unstamped_rpc.id,
-                "ok": true,
-                "data": {
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "reachable": true,
-                            "agents": [
-                                { "name": "lead", "session": "agent-lead", "status": "idle" }
-                            ]
-                        }
-                    }
-                }
-            }));
-            wait_until(&wake_rx, || {
-                bridge.agents().len() == 1 && bridge.agents()[0].status == AgentStatus::Idle
-            });
-            pfd.revents = 0;
-            // SAFETY: valid stack `pollfd` referencing live peer socket.
-            let rc = unsafe { libc::poll(&mut pfd, 1, 120) };
-            assert_eq!(
-                rc, 0,
-                "unstamped host_ver==0 reply must not trigger an unrequested RPC loop"
-            );
+        bus.edit_view(|v| v.hosts[0].agents.push(row("helper", "processing")));
+        bus.come_up();
+        wakes.wait_for("the new bus's view", || bridge.agents().len() == 2);
+        assert_eq!(bridge.live_agents().len(), 2);
+        assert!(bridge.query_json()["connected"].as_bool().unwrap_or(false));
+        assert_eq!(bridge.query_json()["last_error"], serde_json::Value::Null);
+        assert!(bus.hellos() >= 2);
+        assert_eq!(bus.subscriber_count(), 1);
+        assert!(bus.requests_of(OP_VIEW).len() > reads);
 
-            drop(bridge);
-            drop(peer);
-            drop(listener);
-        }
-
-        #[test]
-        fn slow_subscriber_closing_redials_same_listener_without_refresh_wake() {
-            // Standalone test that NEVER calls `request_refresh()` so `SocketWatcher`'s wake pipe
-            // has zero stale bytes: proves `closing{slow_subscriber}` redials immediately on the
-            // same unchanged listener rather than parking forever.
-            let tmp = TempDir::new("slowsub");
-            let sock = tmp.path().join("control.sock");
-            let listener = bind_bus(&sock);
-
-            let (wake_tx, wake_rx) = mpsc::channel::<()>();
-            let wake_tx = Mutex::new(wake_tx);
-            let bridge = FleetBridge::start_with_socket(
-                sock,
-                Arc::new(move || {
-                    let _ = wake_tx.lock().unwrap().send(());
-                }),
-            );
-
-            let mut peer1 = FakeBusPeer::accept(&listener);
-            peer1.handshake_and_send_fleet(
-                "inst-1",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "bus_instance": "inst-1",
-                            "host_ver": 1,
-                            "reachable": true,
-                            "agents": [
-                                { "name": "lead", "session": "agent-lead", "status": "processing" }
-                            ]
-                        }
-                    }
-                }),
-            );
-            wait_until(&wake_rx, || {
-                bridge.query_json()["connected"] == true && bridge.agents().len() == 1
-            });
-
-            // Bus sends `closing{slow_subscriber}` WITHOUT unlinking or touching `control.sock`.
-            peer1.send(serde_json::json!({
-                "ev": "closing",
-                "reason": "slow_subscriber",
-                "message": "event queue exceeded 256 KiB"
-            }));
-            drop(peer1);
-
-            let mut peer2 = FakeBusPeer::accept(&listener);
-            peer2.handshake_and_send_fleet(
-                "inst-1",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "bus_instance": "inst-1",
-                            "host_ver": 2,
-                            "reachable": true,
-                            "agents": [
-                                { "name": "lead", "session": "agent-lead", "status": "idle" }
-                            ]
-                        }
-                    }
-                }),
-            );
-            wait_until(&wake_rx, || {
-                bridge.query_json()["connected"] == true
-                    && bridge
-                        .agents()
-                        .iter()
-                        .any(|a| a.name == "lead" && a.status == AgentStatus::Idle)
-            });
-
-            drop(bridge);
-            drop(peer2);
-            drop(listener);
-        }
-
-        #[test]
-        fn flapping_post_hello_eof_redials_at_most_once_and_parks_without_spinning() {
-            let tmp = TempDir::new("flap");
-            let sock = tmp.path().join("control.sock");
-            let listener = bind_bus(&sock);
-
-            let (wake_tx, _wake_rx) = mpsc::channel::<()>();
-            let wake_tx = Mutex::new(wake_tx);
-            let bridge = FleetBridge::start_with_socket(
-                sock,
-                Arc::new(move || {
-                    let _ = wake_tx.lock().unwrap().send(());
-                }),
-            );
-
-            // Twice in a row: accept, complete hello (was_up = true), immediately drop before
-            // sending a fleet snapshot (snapshot_succeeded = false).
-            for _ in 0..2 {
-                let mut peer = FakeBusPeer::accept(&listener);
-                let hello = peer.read_req();
-                peer.send(serde_json::json!({
-                    "id": hello.id,
-                    "ok": true,
-                    "data": { "local_host": "node-1", "bus_instance": "inst-flap", "host_ver": 1 }
-                }));
-                drop(peer);
-            }
-
-            // Third connection must NOT spin immediately (worker parked on SocketWatcher).
-            assert!(
-                FakeBusPeer::try_accept(&listener, Duration::from_millis(150)).is_none(),
-                "flapping bus must not cause unbounded immediate redials"
-            );
-            // Waking via `request_refresh()` proves the worker was parked on SocketWatcher (not
-            // dead or hung) and accepts exactly one fresh dial.
-            bridge.request_refresh();
-            let _peer3 = FakeBusPeer::accept(&listener);
-            drop(bridge);
-        }
-
-        #[test]
-        fn handles_closing_disconnect_and_socket_recreation_via_watcher() {
-            let tmp = TempDir::new("recon");
-            let sock = tmp.path().join("control.sock");
-            let listener1 = bind_bus(&sock);
-
-            let (wake_tx, wake_rx) = mpsc::channel::<()>();
-            let wake_tx = Mutex::new(wake_tx);
-            let bridge = FleetBridge::start_with_socket(
-                sock.clone(),
-                Arc::new(move || {
-                    let _ = wake_tx.lock().unwrap().send(());
-                }),
-            );
-
-            let mut peer1 = FakeBusPeer::accept(&listener1);
-            peer1.handshake_and_send_fleet(
-                "inst-1",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "reachable": true,
-                            "agents": [
-                                { "name": "alpha", "session": "agent-alpha", "status": "idle" }
-                            ]
-                        }
-                    }
-                }),
-            );
-            wait_until(&wake_rx, || {
-                bridge.query_json()["connected"] == true && bridge.agents().len() == 1
-            });
-
-            // Bus sends `closing`, drops listener and unlinks socket.
-            peer1.send(serde_json::json!({
-                "ev": "closing",
-                "reason": "too_many_connections",
-                "message": "bus restarting"
-            }));
-            drop(listener1);
-            let _ = std::fs::remove_file(&sock);
-            drop(peer1);
-
-            wait_until(&wake_rx, || {
-                bridge.query_json()["connected"] == false && bridge.agents().is_empty()
-            });
-
-            // Recreate control.sock -> kernel watcher wakes worker and reconnects with zero timers.
-            let listener2 = bind_bus(&sock);
-            let mut peer2 = FakeBusPeer::accept(&listener2);
-            peer2.handshake_and_send_fleet(
-                "inst-2",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "reachable": true,
-                            "agents": [
-                                { "name": "beta", "session": "agent-beta", "status": "processing" }
-                            ]
-                        }
-                    }
-                }),
-            );
-
-            wait_until(&wake_rx, || {
-                bridge.query_json()["connected"] == true
-                    && bridge
-                        .agents()
-                        .iter()
-                        .any(|a| a.name == "beta" && a.status == AgentStatus::Processing)
-            });
-
-            drop(bridge);
-            drop(peer2);
-            drop(listener2);
-        }
-
-        #[test]
-        fn missing_parent_dir_connects_automatically_when_dir_and_socket_appear() {
-            let tmp = TempDir::new("lateparent");
-            let late_dir = tmp.path().join("missing-bus");
-            let sock = late_dir.join("control.sock");
-
-            let (wake_tx, wake_rx) = mpsc::channel::<()>();
-            let wake_tx = Mutex::new(wake_tx);
-            let bridge = FleetBridge::start_with_socket(
-                sock.clone(),
-                Arc::new(move || {
-                    let _ = wake_tx.lock().unwrap().send(());
-                }),
-            );
-            assert!(bridge.is_enabled());
-            assert_eq!(bridge.query_json()["connected"], false);
-
-            // Create the missing parent dir and socket WITHOUT calling request_refresh():
-            // SocketWatcher watches nearest_existing_dir and wakes the worker automatically.
-            std::fs::create_dir_all(&late_dir).expect("mkdir late_dir");
-            let listener = bind_bus(&sock);
-
-            let mut peer = FakeBusPeer::accept(&listener);
-            peer.handshake_and_send_fleet(
-                "inst-late",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "reachable": true,
-                            "agents": [
-                                { "name": "gamma", "session": "agent-gamma", "status": "idle" }
-                            ]
-                        }
-                    }
-                }),
-            );
-
-            wait_until(&wake_rx, || {
-                bridge.query_json()["connected"] == true && bridge.agents().len() == 1
-            });
-            assert_eq!(bridge.agents()[0].name, "gamma");
-
-            // Calling request_refresh() while connected issues a fresh rpc fleet snapshot.
-            bridge.request_refresh();
-            let refresh_req = peer.read_req();
-            assert!(matches!(
-                refresh_req.op,
-                ControlOp::Rpc { ref target, ref rpc, .. } if target == "all" && rpc == "fleet"
-            ));
-            peer.send(serde_json::json!({
-                "id": refresh_req.id,
-                "ok": true,
-                "data": {
-                    "host": "node-1",
-                    "reachable": true,
-                    "agents": [
-                        { "name": "gamma", "session": "agent-gamma", "status": "waiting" }
-                    ]
-                }
-            }));
-            wait_until(&wake_rx, || {
-                bridge
-                    .agents()
-                    .iter()
-                    .any(|a| a.name == "gamma" && a.status == AgentStatus::Waiting)
-            });
-
-            drop(bridge);
-        }
-
-        #[test]
-        fn starts_before_socket_exists_and_connects_automatically_on_bind() {
-            let tmp = TempDir::new("prebind");
-            let sock = tmp.path().join("control.sock");
-
-            let (wake_tx, wake_rx) = mpsc::channel::<()>();
-            let wake_tx = Mutex::new(wake_tx);
-            let bridge = FleetBridge::start_with_socket(
-                sock.clone(),
-                Arc::new(move || {
-                    let _ = wake_tx.lock().unwrap().send(());
-                }),
-            );
-            assert!(bridge.is_enabled());
-            assert_eq!(bridge.query_json()["connected"], false);
-
-            // Bind socket AFTER bridge started -> kernel watcher wakes and connects with zero timers.
-            let listener = bind_bus(&sock);
-            let mut peer = FakeBusPeer::accept(&listener);
-            peer.handshake_and_send_fleet(
-                "inst-pre",
-                serde_json::json!({
-                    "node-1": {
-                        "ok": true,
-                        "data": {
-                            "host": "node-1",
-                            "reachable": true,
-                            "agents": [
-                                { "name": "delta", "session": "agent-delta", "status": "idle" }
-                            ]
-                        }
-                    }
-                }),
-            );
-
-            wait_until(&wake_rx, || {
-                bridge.query_json()["connected"] == true && bridge.agents().len() == 1
-            });
-            assert_eq!(bridge.agents()[0].name, "delta");
-            drop(bridge);
-        }
+        // A caller's refresh reads again.
+        let before = bus.requests_of(OP_VIEW).len();
+        bridge.request_refresh();
+        bus.wait_requests("a refresh read", |r| {
+            r.iter().filter(|x| x.rpc == OP_VIEW).count() > before
+        });
+        drop(bridge);
+        bus.wait_subscribers(0);
     }
 }

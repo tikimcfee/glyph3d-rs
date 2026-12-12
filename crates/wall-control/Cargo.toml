@@ -9,6 +9,7 @@ name = "wallctl"
 path = "src/bin/wallctl.rs"
 
 [dependencies]
+local-sock = { path = "../local-sock" }
 wall-core = { path = "../wall-core" }
 
 [lints]

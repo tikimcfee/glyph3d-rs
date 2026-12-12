@@ -20,20 +20,21 @@ use super::pixels::{validate_frame, AckMode, PixelSurface, MAX_PIXEL_DIM};
 
 /// Default per-process SurfacePort socket inside the user's private `0o700` runtime directory
 /// (`$XDG_RUNTIME_DIR/glyph-stage/glyph-stage-<pid>-surface.sock` or `/tmp/glyph-stage-uid-<uid>/...`).
-#[must_use]
-pub fn default_surface_socket_path() -> PathBuf {
+///
+/// Fails explicitly if the private runtime directory cannot be verified or created rather than
+/// falling back to a shared world-writable `/tmp` path (which `SurfacePortServer::bind` refuses).
+pub fn default_surface_socket_path() -> Result<PathBuf, String> {
     let file = format!("glyph-stage-{}-surface.sock", std::process::id());
-    match glyph_port::frame_ring::private_runtime_dir() {
-        Ok(dir) => dir.join(file),
-        Err(_) => PathBuf::from(format!("/tmp/{file}")),
-    }
+    glyph_port::frame_ring::private_runtime_dir().map(|dir| dir.join(file))
 }
 
 /// The SurfacePort socket to host: the explicit `--stage-surface-socket`, else the default
-/// per-process path.
-#[must_use]
-pub fn resolve_surface_socket(explicit: Option<&Path>) -> PathBuf {
-    explicit.map_or_else(default_surface_socket_path, Path::to_path_buf)
+/// per-process path under the user's private `0o700` runtime directory.
+pub fn resolve_surface_socket(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    match explicit {
+        Some(path) => Ok(path.to_path_buf()),
+        None => default_surface_socket_path(),
+    }
 }
 
 /// Where one [`ExternalSurfaceEvent`] goes, resolved by [`FrameRingManager::route`].
@@ -389,13 +390,13 @@ mod tests {
 
     #[test]
     fn default_socket_path_is_per_process_under_private_runtime_dir() {
-        let p = default_surface_socket_path();
+        let p = default_surface_socket_path().expect("default surface socket path");
         assert!(p
             .to_string_lossy()
             .ends_with(&format!("glyph-stage-{}-surface.sock", std::process::id())));
-        assert_eq!(resolve_surface_socket(None), p);
+        assert_eq!(resolve_surface_socket(None).expect("resolve default"), p);
         assert_eq!(
-            resolve_surface_socket(Some(Path::new("/tmp/x.sock"))),
+            resolve_surface_socket(Some(Path::new("/tmp/x.sock"))).expect("resolve explicit"),
             PathBuf::from("/tmp/x.sock")
         );
     }
@@ -540,9 +541,34 @@ mod tests {
             .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
     }
 
+    struct PrivateTestDir(PathBuf);
+
+    impl PrivateTestDir {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = PathBuf::from(format!("/tmp/ghfr-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("mkdir");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for PrivateTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn manager_routes_gpu_frames_to_bound_surfaces_only() {
-        let sock = PathBuf::from(format!("/tmp/ghfr-gpu-{}.sock", std::process::id()));
+        let dir = PrivateTestDir::new("gpu");
+        let sock = dir.join("s.sock");
         let mut m = FrameRingManager::bind(sock, Arc::new(|| {})).expect("bind");
         assert!(matches!(
             m.route(gpu_event(1, 8, 8, None)),
@@ -612,8 +638,7 @@ mod tests {
 
     #[test]
     fn manager_maps_port_ids_and_cleans_socket_on_drop() {
-        let dir = PathBuf::from(format!("/tmp/ghfr-map-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = PrivateTestDir::new("map");
         let path = dir.join("s.sock");
         let mut m = FrameRingManager::bind(path.clone(), Arc::new(|| {})).expect("bind");
         assert_eq!(m.socket_path(), path.as_path());
@@ -647,13 +672,11 @@ mod tests {
         // Dropping the manager drops `SurfacePortServer`, which removes its bound socket inode.
         drop(m);
         assert!(!path.exists());
-        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
     fn manager_drop_does_not_unlink_replaced_socket_path() {
-        let dir = PathBuf::from(format!("/tmp/ghfr-ino-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = PrivateTestDir::new("ino");
         let path = dir.join("s.sock");
         let m = FrameRingManager::bind(path.clone(), Arc::new(|| {})).expect("bind");
         // Replace the path with a different file/inode before dropping `m`.
@@ -664,7 +687,5 @@ mod tests {
             std::fs::read(&path).expect("replacement must remain intact"),
             b"other-owner"
         );
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
     }
 }

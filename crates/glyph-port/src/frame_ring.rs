@@ -15,8 +15,8 @@ use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Once};
@@ -24,6 +24,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glyph_wm::{SurfaceId, WindowConfigure};
+use local_sock::{
+    check_socket_parent, current_euid, ensure_socket_dir, run_accept_loop, verify_peer_uid,
+    AcceptConfig, AcceptHandler, AcceptLoopHandle, BindOptions, BoundSocket, ClientSlotGuard,
+};
 use memmap2::{MmapMut, MmapOptions};
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +60,6 @@ pub const MAX_SURFACE_PORT_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_CONCURRENT_PRODUCERS: usize = 32;
 
 const DEFAULT_SURFACE_ID_START: u64 = 1_000_000;
-const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(10);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(50);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_QUEUE_CAP: usize = 256;
@@ -244,49 +247,6 @@ fn unpack_latest(packed: u64) -> Option<(u64, usize)> {
     (slot < RING_SLOTS).then_some((serial, slot))
 }
 
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid` is always safe to call on Unix.
-    unsafe { libc::geteuid() }
-}
-
-fn peer_matches_euid(stream: &UnixStream) -> bool {
-    use std::os::unix::io::AsRawFd;
-    let euid = current_euid();
-    #[cfg(target_os = "linux")]
-    {
-        let mut cred: libc::ucred = libc::ucred {
-            pid: 0,
-            uid: u32::MAX,
-            gid: u32::MAX,
-        };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: `stream` is an open AF_UNIX socket and `cred` has exact `ucred` size.
-        let r = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut cred).cast(),
-                &raw mut len,
-            )
-        };
-        r == 0 && cred.uid == euid
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut uid: libc::uid_t = u32::MAX;
-        let mut gid: libc::gid_t = u32::MAX;
-        // SAFETY: `stream` is an open AF_UNIX socket; `getpeereid` writes valid uid/gid pointers.
-        let r = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) };
-        r == 0 && uid == euid
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (stream, euid);
-        true
-    }
-}
-
 /// Private `0o700` directory owned by the current user for ring files and default sockets.
 pub fn private_runtime_dir() -> Result<PathBuf, String> {
     let uid = current_euid();
@@ -294,31 +254,8 @@ pub fn private_runtime_dir() -> Result<PathBuf, String> {
         Some(base) => PathBuf::from(base).join("glyph-stage"),
         None => PathBuf::from(format!("/tmp/glyph-stage-uid-{uid}")),
     };
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed creating private runtime dir {}: {e}", dir.display()))?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed setting 0o700 permissions on {}: {e}", dir.display()))?;
-    }
-    let meta = std::fs::symlink_metadata(&dir)
-        .map_err(|e| format!("failed inspecting runtime dir {}: {e}", dir.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing unsafe non-directory/symlink runtime dir {}",
-            dir.display()
-        ));
-    }
-    if meta.uid() != uid {
-        return Err(format!(
-            "refusing runtime dir {} owned by uid {} (expected {uid})",
-            dir.display(),
-            meta.uid()
-        ));
-    }
-    if (meta.permissions().mode() & 0o077) != 0 {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed tightening permissions on {}: {e}", dir.display()))?;
-    }
+    ensure_socket_dir(&dir, uid)
+        .map_err(|e| format!("refusing unsafe runtime dir {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
@@ -1391,13 +1328,14 @@ fn read_line_persistent<R: BufRead>(
 
 /// Unix-socket + SHM ring listener hosted by `glyph-host` (`--stage-surface-socket`).
 pub struct SurfacePortServer {
-    socket_path: PathBuf,
-    bound_inode: Option<(u64, u64)>,
-    shutdown: Arc<AtomicBool>,
+    accept_handle: AcceptLoopHandle,
     events: Arc<(Mutex<SurfaceEventQueue>, Condvar)>,
     clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>>,
     client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept_thread: Option<JoinHandle<()>>,
+    /// Dropped last (after `Drop` joins `accept_thread` and `client_threads`): unlinks the
+    /// socket iff `(dev, ino)` still matches and releases `<socket>.lock` afterwards.
+    bound: BoundSocket,
 }
 
 impl SurfacePortServer {
@@ -1418,183 +1356,66 @@ impl SurfacePortServer {
         first_surface_id: u64,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
-        let socket_path = socket_path.as_ref().to_path_buf();
-        if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(lmeta) = std::fs::symlink_metadata(parent) {
-                    let meta = if lmeta.file_type().is_symlink() {
-                        // Allow OS-owned root symlinks like macOS `/tmp -> private/tmp`,
-                        // while rejecting any user-owned symlink parent.
-                        if lmeta.uid() != 0 {
-                            return Err(format!(
-                                "refusing to bind SurfacePort inside symlink parent {}",
-                                parent.display()
-                            ));
-                        }
-                        std::fs::metadata(parent).map_err(|e| {
-                            format!(
-                                "failed inspecting SurfacePort parent {}: {e}",
-                                parent.display()
-                            )
-                        })?
-                    } else {
-                        lmeta
-                    };
-                    if !meta.is_dir() {
-                        return Err(format!(
-                            "refusing to bind SurfacePort inside non-directory parent {}",
-                            parent.display()
-                        ));
-                    }
-                    let mode = meta.permissions().mode() & 0o777;
-                    let euid = current_euid();
-                    // Allow root-owned sticky shared temp dirs (`/tmp`, `/private/tmp`) or our own dir.
-                    let is_sticky_tmp =
-                        meta.uid() == 0 && (meta.permissions().mode() & 0o1000) != 0;
-                    if meta.uid() != euid && !is_sticky_tmp {
-                        return Err(format!(
-                            "SurfacePort parent dir {} is owned by uid {} (expected {euid}, mode {mode:#o})",
-                            parent.display(),
-                            meta.uid()
-                        ));
-                    }
-                } else {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        format!(
-                            "failed creating SurfacePort parent dir {}: {e}",
-                            parent.display()
-                        )
-                    })?;
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|e| {
-                            format!(
-                                "failed securing SurfacePort parent dir {}: {e}",
-                                parent.display()
-                            )
-                        })?;
-                }
-            }
-        }
+        let mut bound = BoundSocket::bind_private(socket_path.as_ref(), BindOptions::default())
+            .map_err(|e| format!("failed binding SurfacePort socket: {e}"))?;
+        let listener = bound
+            .take_listener()
+            .ok_or_else(|| "bound SurfacePort socket missing listener".to_owned())?;
+        let (accept_handle, accept_state) = AcceptLoopHandle::pair()
+            .map_err(|e| format!("failed creating SurfacePort accept pipes: {e}"))?;
+        let shutdown = accept_handle.shutdown_flag();
 
-        match std::fs::symlink_metadata(&socket_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "refusing to bind SurfacePort over symlink {}",
-                        socket_path.display()
-                    ));
-                }
-                if !meta.file_type().is_socket() {
-                    return Err(format!(
-                        "refusing to replace non-socket path at {}",
-                        socket_path.display()
-                    ));
-                }
-                match UnixStream::connect(&socket_path) {
-                    Ok(_) => {
-                        return Err(format!(
-                            "SurfacePort socket already has an active listener at {}",
-                            socket_path.display()
-                        ));
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                        ) =>
-                    {
-                        std::fs::remove_file(&socket_path).map_err(|rm| {
-                            format!(
-                                "failed removing stale SurfacePort socket {}: {rm}",
-                                socket_path.display()
-                            )
-                        })?;
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "refusing to unlink SurfacePort socket {} (probe error: {e})",
-                            socket_path.display()
-                        ));
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed inspecting SurfacePort socket path {}: {e}",
-                    socket_path.display()
-                ));
-            }
-        }
-
-        let listener = UnixListener::bind(&socket_path).map_err(|e| {
-            format!(
-                "failed binding SurfacePort socket {}: {e}",
-                socket_path.display()
-            )
-        })?;
-        if let Err(e) =
-            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-        {
-            let _ = std::fs::remove_file(&socket_path);
-            return Err(format!(
-                "failed setting 0o600 permissions on SurfacePort socket {}: {e}",
-                socket_path.display()
-            ));
-        }
-        let bound_inode = std::fs::symlink_metadata(&socket_path)
-            .ok()
-            .map(|m| (m.dev(), m.ino()));
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("failed setting SurfacePort listener nonblocking: {e}"))?;
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let active_clients = Arc::new(AtomicUsize::new(0));
         let next_surface_id = Arc::new(AtomicU64::new(first_surface_id));
         let events = Arc::new((Mutex::new(SurfaceEventQueue::default()), Condvar::new()));
         let clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let client_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
-        let shutdown_bg = Arc::clone(&shutdown);
         let events_bg = Arc::clone(&events);
         let clients_bg = Arc::clone(&clients);
         let threads_bg = Arc::clone(&client_threads);
         let accept_thread = thread::Builder::new()
             .name("glyph-port-surface-accept".to_owned())
             .spawn(move || {
-                accept_loop(
-                    listener,
-                    shutdown_bg,
-                    active_clients,
+                let mut handler = SurfaceAcceptHandler {
+                    shutdown,
                     next_surface_id,
-                    events_bg,
-                    clients_bg,
-                    threads_bg,
+                    events: events_bg,
+                    clients: clients_bg,
+                    client_threads: threads_bg,
                     wake,
+                };
+                run_accept_loop(
+                    listener,
+                    accept_state,
+                    AcceptConfig {
+                        expected_uid: current_euid(),
+                        max_clients: Some(MAX_CONCURRENT_PRODUCERS),
+                        nonblocking_streams: false,
+                    },
+                    &mut handler,
                 );
             })
             .map_err(|e| format!("failed spawning SurfacePort accept thread: {e}"))?;
 
         Ok(Self {
-            socket_path,
-            bound_inode,
-            shutdown,
+            accept_handle,
             events,
             clients,
             client_threads,
             accept_thread: Some(accept_thread),
+            bound,
         })
     }
 
     #[must_use]
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.bound.path()
     }
 
     /// Non-blockingly drain all pending external surface events (coalesced latest frame per surface).
     pub fn drain_events(&self) -> Vec<ExternalSurfaceEvent> {
+        self.accept_handle.rearm_if_paused();
         let mut q = self
             .events
             .0
@@ -1605,6 +1426,7 @@ impl SurfacePortServer {
 
     /// Wait up to `timeout` for the next [`ExternalSurfaceEvent`] (useful in dedicated loops and tests).
     pub fn recv_event_timeout(&self, timeout: Duration) -> Option<ExternalSurfaceEvent> {
+        self.accept_handle.rearm_if_paused();
         let deadline = Instant::now() + timeout;
         let mut q = self
             .events
@@ -1657,7 +1479,7 @@ impl SurfacePortServer {
 
 impl Drop for SurfacePortServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.accept_handle.signal_shutdown();
         if let Ok(mut clients) = self.clients.lock() {
             for (_, outbox) in clients.drain() {
                 outbox.close();
@@ -1673,9 +1495,6 @@ impl Drop for SurfacePortServer {
             .unwrap_or_default();
         for h in handles {
             let _ = h.join();
-        }
-        if let Some(expected) = self.bound_inode {
-            unlink_if_same_inode(&self.socket_path, expected);
         }
     }
 }
@@ -1696,94 +1515,73 @@ fn push_surface_event(
     events.1.notify_one();
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal accept loop passing shared server state handles"
-)]
-fn accept_loop(
-    listener: UnixListener,
+struct SurfaceAcceptHandler {
     shutdown: Arc<AtomicBool>,
-    active_clients: Arc<AtomicUsize>,
     next_surface_id: Arc<AtomicU64>,
     events: Arc<(Mutex<SurfaceEventQueue>, Condvar)>,
     clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>>,
     client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-) {
-    while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                if !peer_matches_euid(&stream) {
-                    let mut s = stream;
-                    let _ = write_json_line(
-                        &mut s,
-                        &SurfacePortResponse::Error {
-                            message: "SurfacePort peer UID mismatch".to_owned(),
-                        },
-                    );
-                    continue;
-                }
-                // Reap finished client thread handles before spawning new ones.
-                if let Ok(mut handles) = client_threads.lock() {
-                    let mut i = 0;
-                    while i < handles.len() {
-                        if handles[i].is_finished() {
-                            let h = handles.swap_remove(i);
-                            let _ = h.join();
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_PRODUCERS {
-                    active_clients.fetch_sub(1, Ordering::AcqRel);
-                    let mut s = stream;
-                    let _ = write_json_line(
-                        &mut s,
-                        &SurfacePortResponse::Error {
-                            message: "too many concurrent SurfacePort producers".to_owned(),
-                        },
-                    );
-                    continue;
-                }
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
-                let shutdown_c = Arc::clone(&shutdown);
-                let counter_c = Arc::clone(&active_clients);
-                let id_alloc_c = Arc::clone(&next_surface_id);
-                let events_c = Arc::clone(&events);
-                let clients_c = Arc::clone(&clients);
-                let wake_c = Arc::clone(&wake);
-                match thread::Builder::new()
-                    .name("glyph-port-surface-client".to_owned())
-                    .spawn(move || {
-                        handle_producer(
-                            stream, shutdown_c, id_alloc_c, events_c, clients_c, wake_c,
-                        );
-                        counter_c.fetch_sub(1, Ordering::AcqRel);
-                    }) {
-                    Ok(handle) => {
-                        if let Ok(mut handles) = client_threads.lock() {
-                            handles.push(handle);
-                        }
-                    }
-                    Err(_) => {
-                        active_clients.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
+}
+
+impl AcceptHandler for SurfaceAcceptHandler {
+    fn on_accept(&mut self, stream: UnixStream, slot: ClientSlotGuard) {
+        // On macOS/BSD, accepted streams can inherit O_NONBLOCK from the non-blocking listener.
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+        let shutdown_c = Arc::clone(&self.shutdown);
+        let id_alloc_c = Arc::clone(&self.next_surface_id);
+        let events_c = Arc::clone(&self.events);
+        let clients_c = Arc::clone(&self.clients);
+        let wake_c = Arc::clone(&self.wake);
+        if let Ok(handle) = thread::Builder::new()
+            .name("glyph-port-surface-client".to_owned())
+            .spawn(move || {
+                let _slot = slot;
+                handle_producer(stream, shutdown_c, id_alloc_c, events_c, clients_c, wake_c);
+            })
+        {
+            if let Ok(mut handles) = self.client_threads.lock() {
+                handles.push(handle);
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL_SLEEP);
-            }
-            Err(_) => {
-                if shutdown.load(Ordering::Acquire) {
-                    break;
+        }
+    }
+
+    fn on_overflow(&mut self, mut stream: UnixStream) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        let _ = write_json_line(
+            &mut stream,
+            &SurfacePortResponse::Error {
+                message: "too many concurrent SurfacePort producers".to_owned(),
+            },
+        );
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn on_reject(&mut self, mut stream: UnixStream, _err: std::io::Error) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        let _ = write_json_line(
+            &mut stream,
+            &SurfacePortResponse::Error {
+                message: "SurfacePort peer UID mismatch".to_owned(),
+            },
+        );
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn on_reap(&mut self) {
+        if let Ok(mut handles) = self.client_threads.lock() {
+            let mut i = 0;
+            while i < handles.len() {
+                if handles[i].is_finished() {
+                    let h = handles.swap_remove(i);
+                    let _ = h.join();
+                } else {
+                    i += 1;
                 }
-                thread::sleep(ACCEPT_POLL_SLEEP);
             }
         }
     }
@@ -2176,9 +1974,22 @@ impl SurfacePortClient {
         let ring_inode = writer.inode();
 
         let connect_res = (|| -> Result<Self, String> {
+            let euid = current_euid();
+            check_socket_parent(socket_path.as_ref(), euid).map_err(|e| {
+                format!(
+                    "refusing SurfacePort socket {}: {e}",
+                    socket_path.as_ref().display()
+                )
+            })?;
             let mut stream = UnixStream::connect(socket_path.as_ref()).map_err(|e| {
                 format!(
                     "failed connecting to SurfacePort socket {}: {e}",
+                    socket_path.as_ref().display()
+                )
+            })?;
+            verify_peer_uid(&stream, euid).map_err(|e| {
+                format!(
+                    "refusing SurfacePort peer {}: {e}",
                     socket_path.as_ref().display()
                 )
             })?;
@@ -2639,20 +2450,50 @@ mod tests {
         let _ = std::fs::remove_file(&real);
     }
 
+    struct PrivateTestDir(PathBuf);
+
+    impl PrivateTestDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = PathBuf::from(format!("/tmp/gp-fr-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir private test dir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+            Self(dir)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for PrivateTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn surface_port_server_rejects_symlink_regular_file_and_active_socket() {
+        let dir = PrivateTestDir::new("sec");
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
 
-        let reg = temp_path("reg-file", "txt");
+        let reg = dir.join("reg-file.txt");
         std::fs::write(&reg, b"keep").expect("write");
         assert!(SurfacePortServer::bind(&reg, Arc::clone(&wake)).is_err());
         assert_eq!(std::fs::read(&reg).expect("still intact"), b"keep");
+        assert!(
+            !local_sock::lock_file_path(&reg).exists(),
+            "rejecting a regular file must not create a lock file"
+        );
 
-        let link = temp_path("sock-link", "sock");
+        let link = dir.join("sock-link.sock");
         symlink(&reg, &link).expect("symlink");
         assert!(SurfacePortServer::bind(&link, Arc::clone(&wake)).is_err());
 
-        let sock = temp_path("active", "sock");
+        let sock = dir.join("active.sock");
         let s1 = SurfacePortServer::bind(&sock, Arc::clone(&wake)).expect("bind s1");
         let mode = std::fs::symlink_metadata(&sock)
             .expect("stat")
@@ -2660,17 +2501,58 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        assert!(
+            local_sock::lock_file_path(&sock).exists(),
+            "SurfacePortServer must hold <sock>.lock"
+        );
         assert!(SurfacePortServer::bind(&sock, Arc::clone(&wake)).is_err());
 
         drop(s1);
         assert!(!sock.exists(), "socket path must be unlinked on Drop");
-        let _ = std::fs::remove_file(&link);
-        let _ = std::fs::remove_file(&reg);
+    }
+
+    #[test]
+    fn surface_port_server_uses_lock_refuses_permissive_parent_and_drops_fast() {
+        let dir = PrivateTestDir::new("lockperm");
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        // Permissive 0750 parent directory must be refused without silently chmodding it.
+        let loose = dir.join("loose");
+        std::fs::create_dir(&loose).expect("mkdir loose");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod 0750");
+        let loose_sock = loose.join("surface.sock");
+        assert!(
+            SurfacePortServer::bind(&loose_sock, Arc::clone(&wake)).is_err(),
+            "SurfacePortServer must reject 0750 parent directory"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&loose)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750,
+            "refused parent directory mode must remain unchanged"
+        );
+
+        // Clean bind acquires <sock>.lock and shuts down promptly via self-pipe on Drop.
+        let sock = dir.join("clean.sock");
+        let srv = SurfacePortServer::bind(&sock, wake).expect("bind clean");
+        assert!(local_sock::lock_file_path(&sock).exists());
+        let t0 = Instant::now();
+        drop(srv);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "SurfacePortServer::drop must wake poll(2) immediately without sleep"
+        );
+        assert!(!sock.exists());
     }
 
     #[test]
     fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
-        let sock = temp_path("e2e", "sock");
+        let dir = PrivateTestDir::new("e2e");
+        let sock = dir.join("e2e.sock");
         let wake_count = Arc::new(AtomicUsize::new(0));
         let wake_bg = Arc::clone(&wake_count);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -2841,7 +2723,8 @@ mod tests {
 
     #[test]
     fn surface_port_server_rejects_symlink_ring_in_hello_and_supports_multiple_producers() {
-        let sock = temp_path("multi-sec", "sock");
+        let dir = PrivateTestDir::new("multi");
+        let sock = dir.join("multi-sec.sock");
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let server = SurfacePortServer::bind(&sock, wake).expect("bind server");
 
@@ -3014,13 +2897,29 @@ mod tests {
 mod gpu_frame_tests {
     use super::*;
 
-    fn temp_sock(label: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        PathBuf::from(format!(
-            "/tmp/glyph-port-gpu-{label}-{}-{n}.sock",
-            std::process::id()
-        ))
+    struct PrivateGpuDir(PathBuf);
+
+    impl PrivateGpuDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = PathBuf::from(format!("/tmp/gp-gpu-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir private gpu dir");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+            Self(dir)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for PrivateGpuDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn gpu_frame(surface: u64, id: u32, serial: u64, ack: Option<u64>) -> ExternalSurfaceEvent {
@@ -3136,7 +3035,8 @@ mod gpu_frame_tests {
     /// host is not draining. Waits on the server's wake callback, never on a clock.
     #[test]
     fn surface_port_gpu_frames_reach_the_host_coalesced() {
-        let sock = temp_sock("e2e");
+        let dir = PrivateGpuDir::new("e2e");
+        let sock = dir.join("e2e.sock");
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
         let wake_tx = Mutex::new(wake_tx);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -3212,9 +3112,10 @@ mod gpu_frame_tests {
     /// the next delivered frame.
     #[test]
     fn surface_port_server_validates_gpu_frames_and_carries_stale_acks() {
-        let sock = temp_sock("raw");
+        let dir = PrivateGpuDir::new("raw");
+        let sock = dir.join("raw.sock");
         let server = SurfacePortServer::bind(&sock, Arc::new(|| {})).expect("bind");
-        let ring = temp_sock("raw-ring").with_extension("shm");
+        let ring = dir.join("raw-ring.shm");
         let _w = FrameRingWriter::create(&ring, 4, 4, PixelFormat::Bgra8).expect("ring");
         let mut raw = UnixStream::connect(&sock).expect("connect");
         let send = |raw: &mut UnixStream, req: &SurfacePortRequest| {

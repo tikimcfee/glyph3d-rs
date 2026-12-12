@@ -1,0 +1,11 @@
+[package]
+name = "local-sock"
+version = "0.1.0"
+edition = "2021"
+description = "Hardened local Unix-domain socket primitives: peer-UID verification, fd-based private directory checks, advisory locks, (dev, ino)-guarded bind/unlink, self-pipes, and EMFILE-safe poll accept loops."
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

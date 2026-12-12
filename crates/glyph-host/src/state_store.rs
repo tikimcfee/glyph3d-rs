@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,8 +137,7 @@ fn default_state_path_with_env(
     }
     #[cfg(unix)]
     let fallback_dir = {
-        // SAFETY: `geteuid` is always safe to call on Unix.
-        let uid = unsafe { libc::geteuid() };
+        let uid = local_sock::current_euid();
         std::env::temp_dir().join(format!("glyph-stage-uid-{uid}"))
     };
     #[cfg(not(unix))]
@@ -174,7 +173,7 @@ pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), Strin
         ));
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_private_parent_dir(parent)?;
+        local_sock::ensure_private_dir(parent, "stage state parent")?;
     }
 
     let payload = serde_json::to_string_pretty(state)
@@ -229,112 +228,6 @@ pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), Strin
     Ok(())
 }
 
-fn ensure_private_parent_dir(parent: &Path) -> Result<(), String> {
-    if let Ok(lmeta) = fs::symlink_metadata(parent) {
-        #[cfg(unix)]
-        let meta = {
-            use std::os::unix::fs::MetadataExt;
-            if lmeta.file_type().is_symlink() {
-                // Allow OS-owned root symlinks (e.g. macOS `/tmp -> private/tmp`), while
-                // rejecting any user-owned symlink parent.
-                if lmeta.uid() != 0 {
-                    return Err(format!(
-                        "stage state parent {} is a symlink",
-                        parent.display()
-                    ));
-                }
-                fs::metadata(parent).map_err(|e| {
-                    format!(
-                        "failed inspecting stage state parent {}: {e}",
-                        parent.display()
-                    )
-                })?
-            } else {
-                lmeta
-            }
-        };
-        #[cfg(not(unix))]
-        let meta = {
-            if lmeta.file_type().is_symlink() {
-                return Err(format!(
-                    "stage state parent {} is a symlink",
-                    parent.display()
-                ));
-            }
-            lmeta
-        };
-        if !meta.is_dir() {
-            return Err(format!(
-                "stage state parent {} is not a real directory",
-                parent.display()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            // SAFETY: `geteuid` is always safe to call on Unix.
-            let euid = unsafe { libc::geteuid() };
-            let is_sticky_tmp = meta.uid() == 0 && (meta.permissions().mode() & 0o1000) != 0;
-            if meta.uid() != euid && !is_sticky_tmp {
-                return Err(format!(
-                    "stage state parent {} is owned by uid {} (expected {euid})",
-                    parent.display(),
-                    meta.uid()
-                ));
-            }
-        }
-        return Ok(());
-    }
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(parent).map_err(|e| {
-        format!(
-            "failed creating stage state directory {}: {e}",
-            parent.display()
-        )
-    })
-}
-
-fn sweep_stale_tmp_files(path: &Path) {
-    let (Some(parent), Some(base_name)) = (
-        path.parent().filter(|p| !p.as_os_str().is_empty()),
-        path.file_name().and_then(|n| n.to_str()),
-    ) else {
-        return;
-    };
-    let prefix = format!("{base_name}.tmp.");
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with(&prefix) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_file()
-            && meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age >= STALE_TMP_AGE)
-        {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
 /// Rename a malformed state file aside to `<path>.corrupt.<unix_secs>` so a bad edit or crash
 /// is preserved for inspection rather than silently overwritten.
 pub fn quarantine_corrupt_state(path: &Path) -> Result<PathBuf, String> {
@@ -362,7 +255,7 @@ pub fn quarantine_corrupt_state(path: &Path) -> Result<PathBuf, String> {
 /// Opens non-blockingly without following symlinks, refuses non-regular files and files over
 /// [`MAX_STATE_FILE_BYTES`], and opportunistically sweeps stale sibling `.tmp.*` files.
 pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, LoadStateError> {
-    sweep_stale_tmp_files(path);
+    local_sock::sweep_stale_tmp_files(path, STALE_TMP_AGE);
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -869,6 +762,24 @@ mod tests {
         ));
         let backup = quarantine_corrupt_state(&path).expect("quarantine backup");
         assert!(backup.exists());
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_stage_state_rejects_group_writable_0770_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("gw");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let path = dir.join("state.json");
+        let state = sample_state();
+        assert!(
+            save_stage_state(&path, &state).is_err(),
+            "group-writable 0o770 parent dir must be rejected"
+        );
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }

@@ -8,31 +8,34 @@
 //! verified against the expected UID (`SO_PEERCRED` on Linux, `getpeereid` on macOS/BSD), and
 //! binding is serialized by an advisory `flock` on `<socket>.lock`.
 
-use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use glyph_port::control::{MAX_CONTROL_LINE_BYTES, MAX_CONTROL_RESPONSE_BYTES};
 use glyph_port::{
     decode_request, encode_line, ControlCommand, ControlRequest, ControlResponse, WmEvent,
     CONTROL_VERSION,
 };
 use glyph_wm::WmState;
+use local_sock::{
+    current_euid, drain_fd, run_accept_loop, signal_fd, AcceptConfig, AcceptHandler,
+    AcceptLoopHandle, BindOptions, BoundSocket, ClientSlotGuard, SelfPipe,
+};
 
 const REQUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on a stalled socket write into a non-reading client (syscall bound, not a timer).
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum inbound NDJSON line length (1 MiB, accommodating inline WGSL shaders and config patches).
-pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_LINE_BYTES: usize = MAX_CONTROL_LINE_BYTES;
 /// Maximum outbound serialized NDJSON reply length (16 MiB).
-pub const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_REPLY_BYTES: usize = MAX_CONTROL_RESPONSE_BYTES;
 const SUB_QUEUE_CAP: usize = 256;
 const MAX_CONCURRENT_CLIENTS: usize = 32;
 
@@ -78,237 +81,17 @@ impl Drop for SubscriberGuard {
     }
 }
 
-/// Releases a `MAX_CONCURRENT_CLIENTS` slot unconditionally on thread exit or unwind and wakes
-/// `accept_loop` via `client_done_wr` so paused EMFILE listeners re-arm without timers.
-struct ClientSlotGuard {
-    active_clients: Arc<AtomicUsize>,
-    client_done_wr: Arc<OwnedFd>,
-}
-
-impl Drop for ClientSlotGuard {
-    fn drop(&mut self) {
-        self.active_clients.fetch_sub(1, Ordering::AcqRel);
-        signal_pipe(self.client_done_wr.as_raw_fd());
-    }
-}
-
-/// Unlinks a freshly bound socket path if setup fails before `ControlServer` takes ownership.
-struct BindUnlinkGuard<'a> {
-    path: &'a Path,
-    armed: bool,
-}
-
-impl Drop for BindUnlinkGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(self.path);
-        }
-    }
-}
-
 /// Threaded Unix-socket `ControlPort` server with automatic socket cleanup on drop.
 pub struct ControlServer {
-    socket_path: PathBuf,
-    bound_inode: Option<(u64, u64)>,
-    shutdown: Arc<AtomicBool>,
-    accept_alive: Arc<AtomicBool>,
-    accept_paused: Arc<AtomicBool>,
-    shutdown_wr: Option<OwnedFd>,
-    rearm_wr: Arc<OwnedFd>,
+    accept_handle: AcceptLoopHandle,
     requests_rx: Option<mpsc::Receiver<PendingControlRequest>>,
     subscribers: Arc<Mutex<Vec<SubscriberEntry>>>,
     #[cfg(test)]
     sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     accept_thread: Option<JoinHandle<()>>,
-    /// Advisory exclusive `flock` on `<socket>.lock`, held until after `Drop` unlinks `socket_path`.
-    _lock_file: File,
-}
-
-fn current_euid() -> u32 {
-    // SAFETY: POSIX `geteuid` takes no arguments, reads kernel credentials, and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-#[cfg(target_os = "linux")]
-fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `stream` owns an open Unix domain socket fd, `cred` is writable storage of
-    // `len` bytes, and `len` is validated after `getsockopt` returns 0.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if len as usize != std::mem::size_of::<libc::ucred>() {
-        return Err(std::io::Error::other("unexpected SO_PEERCRED length"));
-    }
-    Ok(cred.uid)
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
-fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: `stream` owns an open Unix domain socket fd, and `&mut euid`/`&mut egid` are
-    // valid aligned out-pointers for `getpeereid`.
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(euid)
-}
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-)))]
-fn peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
-    Err(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "peer UID verification is not supported on this platform",
-    ))
-}
-
-fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> std::io::Result<()> {
-    let actual = peer_uid(stream)?;
-    if actual != expected_uid {
-        return Err(std::io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("control peer uid {actual} does not match expected uid {expected_uid}"),
-        ));
-    }
-    Ok(())
-}
-
-fn make_nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `fds` is a valid 2-element `c_int` array for atomic `pipe2(2)`.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: Both descriptors are newly created and uniquely owned here.
-        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `fds[0]` is a newly created pipe descriptor uniquely owned here.
-        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: `fds[1]` is a newly created pipe descriptor uniquely owned here.
-        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
-            // SAFETY: `fd` is a live descriptor owned by `rd`/`wr`.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is live and `F_SETFL` sets `O_NONBLOCK`.
-            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is live and `F_GETFD` reads descriptor flags.
-            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if fd_flags < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is live and `F_SETFD` sets `FD_CLOEXEC`.
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok((rd, wr))
-    }
-}
-
-fn signal_pipe(fd: RawFd) {
-    let byte: u8 = 1;
-    // SAFETY: `fd` is a live non-blocking pipe write descriptor and `&byte` is 1 readable byte.
-    unsafe {
-        let _ = libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1);
-    }
-}
-
-fn drain_pipe(fd: RawFd) {
-    let mut buf = [0u8; 64];
-    loop {
-        // SAFETY: `fd` is a live non-blocking pipe read descriptor and `buf` is writable.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
-        if n > 0 {
-            continue;
-        }
-        if n < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-            continue;
-        }
-        break;
-    }
-}
-
-fn lock_file_path(socket_path: &Path) -> PathBuf {
-    let mut os = socket_path.as_os_str().to_owned();
-    os.push(".lock");
-    PathBuf::from(os)
-}
-
-fn acquire_socket_lock(socket_path: &Path) -> Result<File, String> {
-    let lock_path = lock_file_path(socket_path);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .map_err(|e| format!("failed opening control lock {}: {e}", lock_path.display()))?;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-
-    loop {
-        // SAFETY: `file` owns an open descriptor and `LOCK_EX | LOCK_NB` is a valid `flock` op.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(file);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == ErrorKind::Interrupted {
-            continue;
-        }
-        if err.kind() == ErrorKind::WouldBlock {
-            return Err(format!(
-                "control socket already has an active listener (lock held at {})",
-                lock_path.display()
-            ));
-        }
-        return Err(format!("failed locking {}: {err}", lock_path.display()));
-    }
+    /// Dropped last (after `Drop` joins `accept_thread`): unlinks `socket_path` iff `(dev, ino)`
+    /// matches, then releases the advisory `<socket>.lock` `flock`.
+    bound: BoundSocket,
 }
 
 impl ControlServer {
@@ -328,186 +111,83 @@ impl ControlServer {
         wake: Arc<dyn Fn() + Send + Sync>,
         expected_uid: u32,
     ) -> Result<Self, String> {
-        let socket_path = socket_path.as_ref().to_path_buf();
-        if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "failed creating control socket parent dir {}: {e}",
-                        parent.display()
-                    )
-                })?;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
+        let mut bound = BoundSocket::bind_private(socket_path.as_ref(), BindOptions::default())
+            .map_err(|e| format!("failed binding control socket: {e}"))?;
+        let listener = bound
+            .take_listener()
+            .ok_or_else(|| "bound control socket missing listener".to_owned())?;
+        let (accept_handle, accept_state) = AcceptLoopHandle::pair()
+            .map_err(|e| format!("failed creating control accept pipes: {e}"))?;
 
-        // Reject an existing non-socket before touching `<socket>.lock` so we do not create a
-        // lock file beside an unrelated regular file or symlink.
-        if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
-            if !meta.file_type().is_socket() {
-                return Err(format!(
-                    "refusing to replace non-socket path at {}",
-                    socket_path.display()
-                ));
-            }
-        }
-
-        let lock_file = acquire_socket_lock(&socket_path)?;
-
-        match std::fs::symlink_metadata(&socket_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_socket() {
-                    return Err(format!(
-                        "refusing to replace non-socket path at {}",
-                        socket_path.display()
-                    ));
-                }
-                match UnixStream::connect(&socket_path) {
-                    Ok(_) => {
-                        return Err(format!(
-                            "control socket already has an active listener at {}",
-                            socket_path.display()
-                        ));
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                        ) =>
-                    {
-                        std::fs::remove_file(&socket_path).map_err(|rm| {
-                            format!(
-                                "failed removing stale control socket {}: {rm}",
-                                socket_path.display()
-                            )
-                        })?;
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "refusing to unlink control socket {} (probe error: {e})",
-                            socket_path.display()
-                        ));
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed inspecting control socket path {}: {e}",
-                    socket_path.display()
-                ));
-            }
-        }
-
-        let listener = UnixListener::bind(&socket_path).map_err(|e| {
-            format!(
-                "failed binding control socket {}: {e}",
-                socket_path.display()
-            )
-        })?;
-        let mut unlink_guard = BindUnlinkGuard {
-            path: &socket_path,
-            armed: true,
-        };
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| {
-                format!(
-                    "failed setting 0o600 permissions on control socket {}: {e}",
-                    socket_path.display()
-                )
-            },
-        )?;
-        let bound_inode = std::fs::symlink_metadata(&socket_path)
-            .ok()
-            .map(|m| (m.dev(), m.ino()));
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("failed setting control listener nonblocking: {e}"))?;
-
-        let (shutdown_rd, shutdown_wr) = make_nonblocking_pipe()
-            .map_err(|e| format!("failed creating control shutdown pipe: {e}"))?;
-        let shutdown_rd = Arc::new(shutdown_rd);
-        let (client_done_rd, client_done_wr) = make_nonblocking_pipe()
-            .map_err(|e| format!("failed creating control client-done pipe: {e}"))?;
-        let client_done_wr = Arc::new(client_done_wr);
-
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let accept_alive = Arc::new(AtomicBool::new(true));
-        let accept_paused = Arc::new(AtomicBool::new(false));
-        let active_clients = Arc::new(AtomicUsize::new(0));
         let (requests_tx, requests_rx) = mpsc::channel::<PendingControlRequest>();
         let subscribers: Arc<Mutex<Vec<SubscriberEntry>>> = Arc::new(Mutex::new(Vec::new()));
         #[cfg(test)]
         let sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
 
-        let shutdown_bg = Arc::clone(&shutdown);
-        let alive_bg = Arc::clone(&accept_alive);
-        let paused_bg = Arc::clone(&accept_paused);
-        let rearm_wr = Arc::clone(&client_done_wr);
+        let shutdown = accept_handle.shutdown_flag();
+        let shutdown_rd = accept_handle.shutdown_rd();
         let subs_bg = Arc::clone(&subscribers);
         #[cfg(test)]
         let prune_bg = Arc::clone(&sub_prune_tx);
         let accept_thread = thread::Builder::new()
             .name("glyph-host-control-accept".to_owned())
             .spawn(move || {
-                accept_loop(
-                    listener,
+                let mut handler = ControlAcceptHandler {
+                    shutdown: Arc::clone(&shutdown),
                     shutdown_rd,
-                    client_done_rd,
-                    client_done_wr,
-                    shutdown_bg,
-                    alive_bg,
-                    paused_bg,
-                    expected_uid,
-                    active_clients,
                     requests_tx,
-                    subs_bg,
+                    subscribers: subs_bg,
                     #[cfg(test)]
-                    prune_bg,
+                    sub_prune_tx: prune_bg,
                     wake,
+                    clients: Vec::new(),
+                };
+                run_accept_loop(
+                    listener,
+                    accept_state,
+                    AcceptConfig {
+                        expected_uid,
+                        max_clients: Some(MAX_CONCURRENT_CLIENTS),
+                        nonblocking_streams: true,
+                    },
+                    &mut handler,
                 );
+                // Only join client threads when `ControlServer::drop` has signalled shutdown (so a
+                // fatal listener error never blocks inside `join()` waiting on long-lived
+                // subscribers).
+                if shutdown.load(Ordering::Acquire) {
+                    for handle in handler.clients.drain(..) {
+                        let _ = handle.join();
+                    }
+                }
             })
             .map_err(|e| format!("failed spawning control accept thread: {e}"))?;
 
-        unlink_guard.armed = false;
-        drop(unlink_guard);
         log::info!(
             "glyph-host: ControlPort listening on {}",
-            socket_path.display()
+            bound.path().display()
         );
 
         Ok(Self {
-            socket_path,
-            bound_inode,
-            shutdown,
-            accept_alive,
-            accept_paused,
-            shutdown_wr: Some(shutdown_wr),
-            rearm_wr,
+            accept_handle,
             requests_rx: Some(requests_rx),
             subscribers,
             #[cfg(test)]
             sub_prune_tx,
             accept_thread: Some(accept_thread),
-            _lock_file: lock_file,
+            bound,
         })
     }
 
     #[must_use]
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.bound.path()
     }
 
     /// Whether the background accept thread is still running.
     #[must_use]
     pub fn is_accepting(&self) -> bool {
-        self.accept_alive.load(Ordering::Acquire)
-    }
-
-    fn rearm_if_paused(&self) {
-        if self.accept_paused.swap(false, Ordering::AcqRel) {
-            signal_pipe(self.rearm_wr.as_raw_fd());
-        }
+        self.accept_handle.is_alive()
     }
 
     #[cfg(test)]
@@ -526,7 +206,7 @@ impl ControlServer {
 
     /// Non-blockingly drain all pending control requests queued since the last drain.
     pub fn drain_requests(&self) -> Vec<PendingControlRequest> {
-        self.rearm_if_paused();
+        self.accept_handle.rearm_if_paused();
         let mut out = Vec::new();
         if let Some(rx) = self.requests_rx.as_ref() {
             while let Ok(req) = rx.try_recv() {
@@ -538,7 +218,7 @@ impl ControlServer {
 
     /// Block for one pending request (useful for dedicated responders and unit tests).
     pub fn recv_request(&self) -> Result<PendingControlRequest, mpsc::RecvError> {
-        self.rearm_if_paused();
+        self.accept_handle.rearm_if_paused();
         self.requests_rx
             .as_ref()
             .ok_or(mpsc::RecvError)
@@ -548,7 +228,7 @@ impl ControlServer {
     /// Broadcast one [`WmEvent`] to all active `SubscribeEvents` clients, waking each client's
     /// `poll(2)` loop immediately and pruning closed or full streams.
     pub fn broadcast_event(&self, event: &WmEvent) {
-        self.rearm_if_paused();
+        self.accept_handle.rearm_if_paused();
         let Ok(line) = encode_line(event) else {
             return;
         };
@@ -557,7 +237,7 @@ impl ControlServer {
         };
         subs.retain(|sub| {
             if sub.tx.try_send(line.clone()).is_ok() {
-                signal_pipe(sub.wake_wr.as_raw_fd());
+                signal_fd(sub.wake_wr.as_raw_fd());
                 true
             } else {
                 false
@@ -568,17 +248,11 @@ impl ControlServer {
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        // Write 1 byte and close the write end without draining `shutdown_rd` so every thread
-        // polling `shutdown_rd` wakes immediately (level-triggered POLLIN | POLLHUP).
-        if let Some(wr) = self.shutdown_wr.take() {
-            signal_pipe(wr.as_raw_fd());
-            drop(wr);
-        }
+        self.accept_handle.signal_shutdown();
         // Wake and drop all event subscriber channels so streaming client threads exit promptly.
         if let Ok(mut subs) = self.subscribers.lock() {
             for sub in subs.drain(..) {
-                signal_pipe(sub.wake_wr.as_raw_fd());
+                signal_fd(sub.wake_wr.as_raw_fd());
             }
         }
         // Drop `requests_rx` BEFORE joining `accept_thread` so any client thread that just sent a
@@ -588,275 +262,78 @@ impl Drop for ControlServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
-        if let Some(expected) = self.bound_inode {
-            if let Ok(meta) = std::fs::symlink_metadata(&self.socket_path) {
-                if (meta.dev(), meta.ino()) == expected {
-                    let _ = std::fs::remove_file(&self.socket_path);
-                }
-            }
-        }
     }
 }
 
-fn open_reserve_fd() -> Option<OwnedFd> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open("/dev/null")
-        .ok()
-        .map(OwnedFd::from)
-}
-
-fn is_fatal_listener_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
-    )
-}
-
-fn is_transient_peer_accept_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
-    ) || matches!(
-        err.raw_os_error(),
-        Some(libc::ECONNABORTED | libc::ECONNRESET | libc::EPROTO)
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "accept_loop owns the listener, shutdown/client-done pipes, credentials policy, and shared channels"
-)]
-fn accept_loop(
-    listener: UnixListener,
-    shutdown_rd: Arc<OwnedFd>,
-    client_done_rd: OwnedFd,
-    client_done_wr: Arc<OwnedFd>,
+struct ControlAcceptHandler {
     shutdown: Arc<AtomicBool>,
-    accept_alive: Arc<AtomicBool>,
-    accept_paused: Arc<AtomicBool>,
-    expected_uid: u32,
-    active_clients: Arc<AtomicUsize>,
+    shutdown_rd: Arc<OwnedFd>,
     requests_tx: mpsc::Sender<PendingControlRequest>,
     subscribers: Arc<Mutex<Vec<SubscriberEntry>>>,
-    #[cfg(test)] sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    #[cfg(test)]
+    sub_prune_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-) {
-    let mut clients: Vec<JoinHandle<()>> = Vec::new();
-    let mut reserve_fd: Option<OwnedFd> = open_reserve_fd();
-    let mut resource_warned = false;
-    let mut listener_paused = false;
-    let mut fds = [
-        libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: shutdown_rd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: client_done_rd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
+    clients: Vec<JoinHandle<()>>,
+}
 
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        // When FDs/buffers are temporarily exhausted and no reserve FD could be reopened, pause
-        // polling the listener (0 events) instead of exiting or busy-spinning; `client_done_rd`
-        // wakes this loop as soon as any client exits and frees FDs.
-        fds[0].events = if listener_paused { 0 } else { libc::POLLIN };
-        fds[0].revents = 0;
-        fds[1].revents = 0;
-        fds[2].revents = 0;
-        // SAFETY: `fds` points to 3 valid `pollfd` structs holding live file descriptors;
-        // timeout `-1` sleeps in the kernel with zero timer wakeups.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            log::error!("glyph-host: control accept thread exiting on poll error: {err}");
-            break;
-        }
-        if fds[1].revents != 0 || shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        if fds[2].revents != 0 {
-            drain_pipe(client_done_rd.as_raw_fd());
-            clients.retain(|h| !h.is_finished());
-            if reserve_fd.is_none() {
-                reserve_fd = open_reserve_fd();
-            }
-            if listener_paused {
-                listener_paused = false;
-                accept_paused.store(false, Ordering::Release);
-                resource_warned = false;
-            }
-        }
-        if fds[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
-            log::error!(
-                "glyph-host: control accept thread exiting on listener revents=0x{:x}",
-                fds[0].revents
-            );
-            break;
-        }
-        if listener_paused || fds[0].revents & libc::POLLIN == 0 {
-            continue;
-        }
-
-        // Drain all queued incoming connections until EAGAIN / WouldBlock.
-        let mut fatal_listener = false;
-        loop {
-            if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    resource_warned = false;
-                    if reserve_fd.is_none() {
-                        reserve_fd = open_reserve_fd();
-                    }
-                    if shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Err(err) = verify_peer_uid(&stream, expected_uid) {
-                        log::warn!("glyph-host: rejecting unauthorized control peer: {err}");
-                        let _ = stream.shutdown(Shutdown::Both);
-                        continue;
-                    }
-                    if stream.set_nonblocking(true).is_err() {
-                        let _ = stream.shutdown(Shutdown::Both);
-                        continue;
-                    }
-                    if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
-                        active_clients.fetch_sub(1, Ordering::AcqRel);
-                        let mut s = stream;
-                        let _ = write_response(
-                            &mut s,
-                            shutdown_rd.as_raw_fd(),
-                            &shutdown,
-                            &ControlResponse::err(0, "too many concurrent control clients"),
-                        );
-                        let _ = s.shutdown(Shutdown::Both);
-                        continue;
-                    }
-
-                    // Reap finished client threads so handles never accumulate.
-                    clients.retain(|h| !h.is_finished());
-
-                    let req_tx = requests_tx.clone();
-                    let subs = Arc::clone(&subscribers);
-                    let wake_client = Arc::clone(&wake);
-                    let shutdown_client = Arc::clone(&shutdown);
-                    let shutdown_rd_client = Arc::clone(&shutdown_rd);
-                    let slot_guard = ClientSlotGuard {
-                        active_clients: Arc::clone(&active_clients),
-                        client_done_wr: Arc::clone(&client_done_wr),
-                    };
+impl AcceptHandler for ControlAcceptHandler {
+    fn on_accept(&mut self, stream: UnixStream, slot: ClientSlotGuard) {
+        let req_tx = self.requests_tx.clone();
+        let subs = Arc::clone(&self.subscribers);
+        let wake_client = Arc::clone(&self.wake);
+        let shutdown_client = Arc::clone(&self.shutdown);
+        let shutdown_rd_client = Arc::clone(&self.shutdown_rd);
+        #[cfg(test)]
+        let prune_client = Arc::clone(&self.sub_prune_tx);
+        if let Ok(handle) = thread::Builder::new()
+            .name("glyph-host-control-client".to_owned())
+            .spawn(move || {
+                let _slot = slot;
+                handle_client(
+                    stream,
+                    shutdown_rd_client,
+                    shutdown_client,
+                    req_tx,
+                    subs,
                     #[cfg(test)]
-                    let prune_client = Arc::clone(&sub_prune_tx);
-                    match thread::Builder::new()
-                        .name("glyph-host-control-client".to_owned())
-                        .spawn(move || {
-                            let _slot_guard = slot_guard;
-                            handle_client(
-                                stream,
-                                shutdown_rd_client,
-                                shutdown_client,
-                                req_tx,
-                                subs,
-                                #[cfg(test)]
-                                prune_client,
-                                wake_client,
-                            );
-                        }) {
-                        Ok(handle) => clients.push(handle),
-                        Err(_) => {
-                            // `slot_guard` was not moved into a thread; its Drop releases the slot.
-                        }
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if is_transient_peer_accept_error(&e) => continue,
-                Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-                    clients.retain(|h| !h.is_finished());
-                    if !resource_warned {
-                        log::warn!("glyph-host: control accept descriptor exhaustion ({e})");
-                        resource_warned = true;
-                    }
-                    // Reserve-fd pattern: drop our spare fd, accept and shut down one queued
-                    // connection, then try opening `/dev/null` while still holding `s`. If FDs
-                    // are still exhausted, keep the already-owned shut-down socket `s` as our
-                    // spare fd so concurrent threads cannot steal the reserve slot. If no spare
-                    // fd exists at all, unconditionally pause listener POLLIN until a client exits
-                    // or the main loop wakes (`rearm_if_paused`), preventing any 100% CPU spin.
-                    if let Some(spare) = reserve_fd.take() {
-                        drop(spare);
-                        match listener.accept() {
-                            Ok((s, _)) => {
-                                let _ = s.shutdown(Shutdown::Both);
-                                reserve_fd =
-                                    Some(open_reserve_fd().unwrap_or_else(|| OwnedFd::from(s)));
-                            }
-                            Err(_) => {
-                                reserve_fd = open_reserve_fd();
-                            }
-                        }
-                    }
-                    if reserve_fd.is_none() {
-                        listener_paused = true;
-                        accept_paused.store(true, Ordering::Release);
-                    }
-                    break;
-                }
-                Err(e) if is_fatal_listener_error(&e) => {
-                    if !shutdown.load(Ordering::Acquire) {
-                        log::error!(
-                            "glyph-host: control listener fatal error ({e}); stopping accept loop"
-                        );
-                    }
-                    fatal_listener = true;
-                    break;
-                }
-                Err(e) => {
-                    // Transient resource/policy errors (e.g. ENOMEM/ENOBUFS/EPERM): log once and
-                    // pause listener POLLIN until a client exits or the main loop wakes, rather
-                    // than spinning at 100% CPU or permanently killing the control port.
-                    if shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !resource_warned {
-                        log::warn!("glyph-host: transient control accept error ({e})");
-                        resource_warned = true;
-                    }
-                    listener_paused = true;
-                    accept_paused.store(true, Ordering::Release);
-                    break;
-                }
-            }
-        }
-        if fatal_listener {
-            break;
+                    prune_client,
+                    wake_client,
+                );
+            })
+        {
+            self.clients.push(handle);
         }
     }
 
-    accept_alive.store(false, Ordering::Release);
-    // Only join client threads when `ControlServer::drop` has signalled shutdown (so a fatal
-    // listener error never blocks inside `join()` waiting on long-lived subscribers).
-    if shutdown.load(Ordering::Acquire) {
-        for handle in clients.drain(..) {
-            let _ = handle.join();
+    fn on_overflow(&mut self, mut stream: UnixStream) {
+        let _ = write_response(
+            &mut stream,
+            self.shutdown_rd.as_raw_fd(),
+            &self.shutdown,
+            &ControlResponse::err(0, "too many concurrent control clients"),
+        );
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn on_reject(&mut self, stream: UnixStream, err: std::io::Error) {
+        log::warn!("glyph-host: rejecting unauthorized control peer: {err}");
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn on_reap(&mut self) {
+        let mut idx = 0;
+        while idx < self.clients.len() {
+            if self.clients[idx].is_finished() {
+                let finished = self.clients.swap_remove(idx);
+                let _ = finished.join();
+            } else {
+                idx += 1;
+            }
         }
+    }
+
+    fn on_warn(&mut self, msg: &str) {
+        log::warn!("glyph-host: control {msg}");
     }
 }
 
@@ -1085,9 +562,10 @@ fn handle_client(
         };
 
         if matches!(request.command, ControlCommand::SubscribeEvents) {
-            let Ok((sub_wake_rd, sub_wake_wr)) = make_nonblocking_pipe() else {
+            let Ok(sub_pipe) = SelfPipe::new() else {
                 break;
             };
+            let (sub_wake_rd, sub_wake_wr) = sub_pipe.into_parts();
             let (ev_tx, ev_rx) = mpsc::sync_channel::<String>(SUB_QUEUE_CAP);
             let sub_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
             {
@@ -1241,7 +719,7 @@ fn run_subscriber_loop(
             break;
         }
         if fds[0].revents != 0 {
-            drain_pipe(sub_wake_rd.as_raw_fd());
+            drain_fd(sub_wake_rd.as_raw_fd());
         }
         if fds[2].revents != 0 {
             if fds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -1331,10 +809,14 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
     use glyph_port::{decode_response, ShaderSource, StageShaderKind};
     use glyph_wm::{CameraProjection, OutputId, WmAction, WmSnapshot};
+    use local_sock::lock_file_path;
 
     use super::*;
 
@@ -1349,6 +831,8 @@ mod tests {
             let path = PathBuf::from(format!("/tmp/ghcs-{label}-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("create temp test dir");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 temp test dir");
             Self { path }
         }
 
@@ -1817,5 +1301,34 @@ mod tests {
             "disconnected subscribers must be pruned immediately without needing broadcasts"
         );
         drop(server);
+    }
+
+    #[test]
+    fn bind_rejects_permissive_0750_parent_directory() {
+        let tmp = TempDir::new("perm");
+        let loose = tmp.join("loose");
+        std::fs::create_dir(&loose).expect("mkdir loose");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod 0750");
+        let sock = loose.join("ctrl.sock");
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let err = match ControlServer::bind(&sock, wake) {
+            Ok(_) => panic!("ControlServer::bind must reject 0750 parent dir"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("unsafe") || err.contains("parent"),
+            "unexpected error for 0750 parent: {err:?}"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&loose)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750,
+            "refused parent directory permissions must not be silently changed"
+        );
     }
 }

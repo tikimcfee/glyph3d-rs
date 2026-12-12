@@ -24,6 +24,7 @@ glyph-port = { path = "../glyph-port" }
 glyph-ui = { path = "../glyph-ui" }
 glyph-scene-graph = { path = "../glyph-scene-graph" }
 glyph-font = { path = "../glyph-font" }
+glyph-text = { path = "../glyph-text", default-features = false }
 glyph-gpu = { path = "../glyph-gpu", default-features = false }
 glyph-engine = { path = "../glyph-engine", default-features = false }
 term-cells = { path = "../term-cells" }

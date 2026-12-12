@@ -824,7 +824,13 @@ impl WorkerState {
                     if resend {
                         bus.resend_focus();
                     }
-                    bus.set_focus(want);
+                    bus.set_focus(want.map(|f| crate::control::FocusRecord {
+                        target_host: f.target_host,
+                        ns: f.ns,
+                        terminal: f.terminal,
+                        agent: f.agent,
+                        for_bot: f.for_bot,
+                    }));
                 }
             }
             WorkerCmd::SetHostFilter(filter) => {
