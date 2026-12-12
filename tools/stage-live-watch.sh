@@ -60,12 +60,13 @@ cd "$REPO"
 # Artifacts must land in <repo>/target, where they are looked up below.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET
 
+PLUGIN_RUSTFLAGS="${RUSTFLAGS:-}"
 case "$(uname -s)" in
     Darwin) DYLIB=libglyph_ui_live.dylib ;;
     *)
         DYLIB=libglyph_ui_live.so
         if [ "$USE_LLD" -eq 1 ] && command -v ld.lld >/dev/null 2>&1; then
-            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+            PLUGIN_RUSTFLAGS="${PLUGIN_RUSTFLAGS:+$PLUGIN_RUSTFLAGS }-C link-arg=-fuse-ld=lld"
         fi
         ;;
 esac
@@ -79,8 +80,13 @@ SCRATCH=""
 cleanup() {
     local pid
     for pid in "$CHILD_PID" "$WATCH_PID"; do
-        [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+        if [ -n "$pid" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
     done
+    CHILD_PID=""
+    WATCH_PID=""
     [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
@@ -97,7 +103,7 @@ run_child() {
 }
 
 now_ms() {
-    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+    python3 -I -c 'import time; print(int(time.monotonic() * 1000))'
 }
 
 # A stagectl that knows `plugin reload`; a binary from before that command is skipped.
@@ -123,9 +129,18 @@ fi
 build_and_reload() {
     local start built done_at reply status gen
     start="$(now_ms)"
-    if ! run_child cargo build --profile "$PROFILE" -p glyph-ui-live; then
-        echo "stage-live-watch: build failed" >&2
-        return 1
+    # Scope PLUGIN_RUSTFLAGS strictly to glyph-ui-live so stagectl's default target/debug cache
+    # is never invalidated.
+    if [ -n "$PLUGIN_RUSTFLAGS" ]; then
+        if ! run_child env RUSTFLAGS="$PLUGIN_RUSTFLAGS" cargo build --profile "$PROFILE" -p glyph-ui-live; then
+            echo "stage-live-watch: build failed" >&2
+            return 1
+        fi
+    else
+        if ! run_child cargo build --profile "$PROFILE" -p glyph-ui-live; then
+            echo "stage-live-watch: build failed" >&2
+            return 1
+        fi
     fi
     built="$(now_ms)"
     status=0
@@ -172,14 +187,18 @@ def walk():
 
 
 class Inotify:
-    CLOSE_WRITE, MOVED_TO, CREATE = 0x8, 0x80, 0x100
-    Q_OVERFLOW, ISDIR = 0x4000, 0x40000000
+    CLOSE_WRITE, MOVED_FROM, MOVED_TO, CREATE, DELETE = 0x8, 0x40, 0x80, 0x100, 0x200
+    Q_OVERFLOW, IGNORED, ISDIR = 0x4000, 0x8000, 0x40000000
 
     def __init__(self):
         import ctypes
 
         self.ctypes = ctypes
         self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.inotify_init1.argtypes = [ctypes.c_int]
+        self.libc.inotify_init1.restype = ctypes.c_int
+        self.libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self.libc.inotify_add_watch.restype = ctypes.c_int
         self.fd = self.libc.inotify_init1(os.O_CLOEXEC)
         if self.fd < 0:
             raise OSError(ctypes.get_errno(), "inotify_init1")
@@ -188,7 +207,13 @@ class Inotify:
             self.add(directory)
 
     def add(self, directory):
-        mask = self.CLOSE_WRITE | self.MOVED_TO | self.CREATE
+        mask = (
+            self.CLOSE_WRITE
+            | self.MOVED_FROM
+            | self.MOVED_TO
+            | self.CREATE
+            | self.DELETE
+        )
         wd = self.libc.inotify_add_watch(self.fd, os.fsencode(directory), mask)
         if wd < 0:
             raise OSError(self.ctypes.get_errno(), "inotify_add_watch " + directory)
@@ -197,22 +222,38 @@ class Inotify:
     def relevant(self, wd, mask, name):
         if mask & self.Q_OVERFLOW:
             return True
+        if mask & self.IGNORED:
+            self.dirs.pop(wd, None)
+            return False
         directory = self.dirs.get(wd)
         if directory is None:
             return False
         path = os.path.join(directory, name)
         if mask & self.ISDIR:
+            if mask & (self.DELETE | self.MOVED_FROM):
+                return True
             # A new or moved-in directory: watch it, and rebuild if it brought sources.
             found = False
-            for sub, _, names in os.walk(path):
-                self.add(sub)
-                found = found or any(map(is_source, names))
+            try:
+                for sub, _, names in os.walk(path):
+                    try:
+                        self.add(sub)
+                    except OSError:
+                        continue
+                    found = found or any(map(is_source, names))
+            except OSError:
+                return False
             return found
         if not is_source(name):
             return False
-        if mask & self.CREATE and not mask & (self.CLOSE_WRITE | self.MOVED_TO):
+        if mask & self.CREATE and not mask & (
+            self.CLOSE_WRITE | self.MOVED_TO | self.DELETE | self.MOVED_FROM
+        ):
             # A file still being written reports CLOSE_WRITE next; a link never does.
-            return os.path.islink(path) or (os.path.isfile(path) and os.stat(path).st_nlink > 1)
+            try:
+                return os.path.islink(path) or (os.path.isfile(path) and os.stat(path).st_nlink > 1)
+            except OSError:
+                return False
         return True
 
     def wait(self):
@@ -237,12 +278,12 @@ class Kqueue:
         self.last = self.arm()
 
     def arm(self):
-        """Watch every directory and source file, then describe what is there."""
+        """Watch every directory and source file BEFORE reading post-arm metadata."""
         for fd in self.fds:
             os.close(fd)
         self.fds = []
+        opened = []
         events = []
-        state = {}
         flags = getattr(os, "O_EVTONLY", os.O_RDONLY)
         notes = (
             select.KQ_NOTE_WRITE
@@ -254,9 +295,10 @@ class Kqueue:
             for path in [directory] + files:
                 try:
                     fd = os.open(path, flags)
-                except FileNotFoundError:
+                except OSError:
                     continue
                 self.fds.append(fd)
+                opened.append((path, fd, path != directory))
                 events.append(
                     select.kevent(
                         fd,
@@ -265,10 +307,18 @@ class Kqueue:
                         fflags=notes,
                     )
                 )
-                if path != directory:
-                    info = os.fstat(fd)
-                    state[path] = (info.st_mtime_ns, info.st_size, info.st_ino)
-        self.kq.control(events, 0, 0)
+        # Register kevents FIRST so any edit after this point is guaranteed to wake wait().
+        if events:
+            self.kq.control(events, 0, 0)
+        state = {}
+        for path, fd, is_file in opened:
+            if not is_file:
+                continue
+            try:
+                info = os.fstat(fd)
+                state[path] = (info.st_mtime_ns, info.st_size, info.st_ino)
+            except OSError:
+                continue
         return state
 
     def wait(self):

@@ -10,12 +10,30 @@ use crate::theme::ThemeTokens;
 
 /// Maximum logical canvas extent accepted from a plugin draw list (px).
 pub const MAX_PLUGIN_CANVAS_PX: f32 = 16_384.0;
+/// Maximum absolute coordinate / size / radius / border / max_width magnitude (prevents f32
+/// overflow to `Inf`/`NaN` in `glyph-compose` rect/center math).
+pub const MAX_PLUGIN_COORD_PX: f32 = MAX_PLUGIN_CANVAS_PX * 4.0;
+/// Maximum absolute local sub-layer `z` accepted from a plugin or template draw list.
+pub const MAX_PLUGIN_Z_ABS: f32 = 4_000.0;
+/// Minimum font size accepted from a plugin or template draw list (prevents near-zero advance
+/// underflow bypassing `max_width` clipping in `glyph-compose`).
+pub const MIN_PLUGIN_FONT_PX: f32 = 4.0;
+/// Maximum font size accepted from a plugin or template draw list (matches `MAX_THEME_FONT_PX`).
+pub const MAX_PLUGIN_FONT_PX: f32 = 256.0;
 /// Maximum number of SDF rects accepted from one plugin invocation.
 pub const MAX_PLUGIN_RECTS: usize = 4_096;
 /// Maximum number of text runs accepted from one plugin invocation.
 pub const MAX_PLUGIN_TEXTS: usize = 4_096;
+/// Maximum UTF-8 byte length of a single [`crate::draw::UiText::text`] run.
+pub const MAX_PLUGIN_TEXT_RUN_BYTES: usize = 4_096;
+/// Maximum summed UTF-8 byte length across all [`crate::draw::UiText::text`] runs in one draw list.
+pub const MAX_PLUGIN_TOTAL_TEXT_BYTES: usize = 65_536;
 /// Maximum number of hit boxes accepted from one plugin invocation.
 pub const MAX_PLUGIN_HIT_BOXES: usize = 2_048;
+/// Maximum byte length of a [`crate::draw::UiHitBox::id`].
+pub const MAX_PLUGIN_HIT_ID_BYTES: usize = 256;
+/// Valid corner bitmask (`0` = all corners, bits `1=BL, 2=BR, 4=TR, 8=TL`).
+pub const MAX_PLUGIN_CORNER_MASK: u32 = 0b1111;
 
 /// Input payload for `OP_UI_STATUS_BAR`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,39 +120,91 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
         ));
     }
     for (idx, r) in dl.rects.iter().enumerate() {
-        if r.rect.iter().any(|v| !v.is_finite()) || r.rect[2] < 0.0 || r.rect[3] < 0.0 {
+        if r.rect
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > MAX_PLUGIN_COORD_PX)
+            || r.rect[2] < 0.0
+            || r.rect[3] < 0.0
+        {
             return Err(format!("rect[{idx}] has invalid geometry {:?}", r.rect));
         }
-        if r.fill.iter().any(|v| !v.is_finite()) || r.border.iter().any(|v| !v.is_finite()) {
-            return Err(format!("rect[{idx}] has non-finite color"));
+        if r.fill
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+            || r.border
+                .iter()
+                .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+        {
+            return Err(format!("rect[{idx}] has out-of-range or non-finite color"));
         }
         if !r.radius.is_finite()
             || r.radius < 0.0
+            || r.radius > MAX_PLUGIN_COORD_PX
             || !r.border_width.is_finite()
             || r.border_width < 0.0
+            || r.border_width > MAX_PLUGIN_COORD_PX
             || !r.z.is_finite()
+            || r.z.abs() > MAX_PLUGIN_Z_ABS
         {
             return Err(format!("rect[{idx}] has invalid radius/border_width/z"));
         }
+        if r.corners > MAX_PLUGIN_CORNER_MASK {
+            return Err(format!(
+                "rect[{idx}] has invalid corner mask 0x{:x} (max 0x{:x})",
+                r.corners, MAX_PLUGIN_CORNER_MASK
+            ));
+        }
     }
+    let mut total_text_bytes: usize = 0;
     for (idx, t) in dl.texts.iter().enumerate() {
+        if t.text.len() > MAX_PLUGIN_TEXT_RUN_BYTES {
+            return Err(format!(
+                "text[{idx}] byte length {} exceeds cap {}",
+                t.text.len(),
+                MAX_PLUGIN_TEXT_RUN_BYTES
+            ));
+        }
+        total_text_bytes = total_text_bytes.saturating_add(t.text.len());
+        if total_text_bytes > MAX_PLUGIN_TOTAL_TEXT_BYTES {
+            return Err(format!(
+                "UiDrawList total text bytes {total_text_bytes} exceeds cap {MAX_PLUGIN_TOTAL_TEXT_BYTES}"
+            ));
+        }
         if !t.pos[0].is_finite()
+            || t.pos[0].abs() > MAX_PLUGIN_COORD_PX
             || !t.pos[1].is_finite()
+            || t.pos[1].abs() > MAX_PLUGIN_COORD_PX
             || !t.font_px.is_finite()
-            || t.font_px <= 0.0
+            || t.font_px < MIN_PLUGIN_FONT_PX
+            || t.font_px > MAX_PLUGIN_FONT_PX
             || !t.z.is_finite()
-            || t.color.iter().any(|v| !v.is_finite())
+            || t.z.abs() > MAX_PLUGIN_Z_ABS
+            || t.color
+                .iter()
+                .any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
         {
             return Err(format!("text[{idx}] has invalid pos/font_px/z/color"));
         }
         if let Some(mw) = t.max_width {
-            if !mw.is_finite() || mw < 0.0 {
+            if !mw.is_finite() || mw < 0.0 || mw > MAX_PLUGIN_COORD_PX {
                 return Err(format!("text[{idx}] has invalid max_width {mw}"));
             }
         }
     }
     for (idx, h) in dl.hit_boxes.iter().enumerate() {
-        if h.rect.iter().any(|v| !v.is_finite()) || h.rect[2] < 0.0 || h.rect[3] < 0.0 {
+        if h.id.len() > MAX_PLUGIN_HIT_ID_BYTES {
+            return Err(format!(
+                "hit_box[{idx}] id length {} exceeds cap {}",
+                h.id.len(),
+                MAX_PLUGIN_HIT_ID_BYTES
+            ));
+        }
+        if h.rect
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > MAX_PLUGIN_COORD_PX)
+            || h.rect[2] < 0.0
+            || h.rect[3] < 0.0
+        {
             return Err(format!("hit_box[{idx}] has invalid geometry {:?}", h.rect));
         }
     }
@@ -405,6 +475,54 @@ mod tests {
             (
                 "negative hit box h",
                 Box::new(|d| d.hit_boxes[0].rect[3] = -3.0),
+            ),
+            (
+                "tiny font_px below floor",
+                Box::new(|d| d.texts[0].font_px = 1e-6),
+            ),
+            (
+                "huge font_px above ceiling",
+                Box::new(|d| d.texts[0].font_px = 1000.0),
+            ),
+            (
+                "single text run exceeds byte cap",
+                Box::new(|d| d.texts[0].text = "x".repeat(MAX_PLUGIN_TEXT_RUN_BYTES + 1)),
+            ),
+            (
+                "total text bytes exceed cap",
+                Box::new(|d| {
+                    let base = d.texts[0].clone();
+                    d.texts = (0..17)
+                        .map(|_| UiText {
+                            text: "a".repeat(MAX_PLUGIN_TEXT_RUN_BYTES),
+                            ..base.clone()
+                        })
+                        .collect();
+                }),
+            ),
+            (
+                "extreme rect coord f32::MAX",
+                Box::new(|d| d.rects[0].rect[0] = f32::MAX),
+            ),
+            (
+                "extreme text z",
+                Box::new(|d| d.texts[0].z = MAX_PLUGIN_Z_ABS + 1.0),
+            ),
+            (
+                "out-of-range fill color > 1",
+                Box::new(|d| d.rects[0].fill[0] = 1.5),
+            ),
+            (
+                "negative text color",
+                Box::new(|d| d.texts[0].color[2] = -0.1),
+            ),
+            (
+                "invalid corner mask",
+                Box::new(|d| d.rects[0].corners = 0b1_0000),
+            ),
+            (
+                "oversize hit box id",
+                Box::new(|d| d.hit_boxes[0].id = "h".repeat(MAX_PLUGIN_HIT_ID_BYTES + 1)),
             ),
         ];
         for (why, break_it) in cases {

@@ -1978,17 +1978,10 @@ mod tests {
         // Over the cap the caller-facing baseline carries no content.
         assert_eq!(snap, vec![None]);
 
-        // Sibling churn stays silent.
+        // Sibling churn stays silent: verify via event barrier (sibling churn + atomic rename
+        // must produce exactly 1 wake, zero wall-clock sleep timers).
         fs::write(&sibling, &big).unwrap();
         fs::remove_file(&sibling).unwrap();
-        assert!(
-            matches!(
-                rx.recv_timeout(Duration::from_millis(250)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
-            "sibling churn must emit zero wakeups"
-        );
-        assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
         // An atomic rename of a new large build wakes (new inode).
         let staged = dir.0.join(".libplugin.so.new");
@@ -1998,6 +1991,11 @@ mod tests {
         fs::rename(&staged, &target).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("atomic replace of a >1 MiB file must wake watcher");
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "sibling churn must emit zero wakeups before the atomic rename"
+        );
         while rx.try_recv().is_ok() {}
 
         // An in-place append (same inode, new length and mtime) wakes too.

@@ -78,13 +78,18 @@ term-session / termd-client ────────────┘
     GPU, so a bad edit leaves the live pipelines as they were.
   - *Tier 2 (opt-in dev `cdylib`):* `plugin.rs` (`UiPluginHost`, disabled by default;
     opt in with `--stage-dev-plugins` + `--stage-plugin-dir` / `--stage-ui-plugin` or
-    `GLYPH_STAGE_DEV_PLUGINS=1`) verifies allowlisted directory ownership and
+    `GLYPH_STAGE_DEV_PLUGINS=1`) verifies allowlisted directory ownership (with
+    private-group checks on `g+w` and pre-canonicalization symlink validation) and
     `O_NOFOLLOW` regular-file metadata, copies bytes from the open fd into a private
-    `0700` per-PID staging dir, opens with `RTLD_NOW | RTLD_LOCAL` (unlinking the
-    staged file after map and intentionally never calling `dlclose`), runs a 3-op
-    smoke test + `validate_draw_list` before swapping, and auto-rolls back to the
-    previous plugin or compiled-in `glyph-ui` on any runtime error/panic. Pair with
-    `tools/stage-live-watch.sh` for event-driven `--profile hotreload` rebuilds.
+    `0700` per-PID staging dir with a post-copy `fstat` race check, bounds-checks the
+    ELF64/Mach-O 64 image before `dlopen`, opens with `RTLD_NOW | RTLD_LOCAL`
+    (unlinking the staged file after map and intentionally never calling `dlclose`),
+    runs a 3-op smoke test + `validate_draw_list` before swapping, and auto-rolls
+    back to the previous plugin or compiled-in `glyph-ui` on any runtime error/panic.
+    Auto-watching `--stage-ui-plugin` reloads only on `(dev, ino)` identity changes
+    (atomic publication). Use either `--stage-plugin-dir` + `tools/stage-live-watch.sh`
+    (push reload) OR `--stage-ui-plugin` (auto-watch) — not both on the same path, to
+    avoid mapping two generations per edit.
   - *Tier 3a (declarative live HUD & probes):* `glyph-ui::template` renders
     `<1 ms` JSON `UiTemplate` overlay cards (`Box`/`Text`/`Bar`/`Spacer`,
     `$theme.*` / hex / conditional colors, `{{expr}}` interpolation) and evaluates

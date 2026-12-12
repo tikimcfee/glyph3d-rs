@@ -88,6 +88,42 @@ struct RegisteredProbe {
     last_error: Option<String>,
 }
 
+/// Evaluate all registered probes against `inspect_json`.
+///
+/// Returns `(transition_events, active_transition)` where `active_transition` is `true` strictly
+/// when at least one probe flipped `active` state (`false -> true` or `true -> false`). Label-only
+/// changes (e.g. `{{total_frames}}` or `{{fps}}`) still update `entry.label` for the next natural
+/// frame without returning `true`, preventing `render_output -> mark_redraw_all` spin loops.
+fn evaluate_probe_map(
+    probes: &mut BTreeMap<String, RegisteredProbe>,
+    inspect_json: &serde_json::Value,
+    theme: &ThemeTokens,
+) -> (Vec<WmEvent>, bool) {
+    let mut events = Vec::new();
+    let mut active_transition = false;
+    for (id, entry) in probes.iter_mut() {
+        let eval = entry.compiled.evaluate(inspect_json, theme);
+        let was_active = entry.active;
+        if eval.active && !was_active {
+            entry.trigger_count = entry.trigger_count.saturating_add(1);
+        }
+        if eval.active != was_active {
+            events.push(WmEvent::ProbeTriggered {
+                id: id.clone(),
+                active: eval.active,
+                label: eval.label.clone(),
+                severity: entry.compiled.rule().severity.as_str().to_owned(),
+            });
+            active_transition = true;
+        }
+        entry.active = eval.active;
+        entry.label = eval.label;
+        entry.color = eval.color;
+        entry.last_error = eval.error;
+    }
+    (events, active_transition)
+}
+
 impl RegisteredProbe {
     fn status(&self) -> ProbeStatus {
         ProbeStatus {
@@ -1995,6 +2031,9 @@ impl StageApp {
                 }
                 ControlCommand::ResetPlugin => {
                     let gen = self.ui_plugins.reset_to_builtin();
+                    // Stop auto-watching until the next explicit reload so editing an old file
+                    // does not silently re-enable a plugin the user reset to built-in.
+                    self.plugin_watcher = None;
                     if let Some(srv) = self.control_server.as_ref() {
                         srv.broadcast_event(&WmEvent::PluginReloaded {
                             gen,
@@ -2062,6 +2101,9 @@ impl StageApp {
                 }
                 ControlCommand::RemoveTemplate { id } => {
                     let removed = self.remove_template_by_id(&id);
+                    if self.templates.is_empty() {
+                        self.template_pointer_captured = false;
+                    }
                     ControlResponse::ok(
                         req_id,
                         serde_json::json!({
@@ -2758,43 +2800,22 @@ impl StageApp {
     }
 
     /// Re-evaluate all registered [`ProbeRule`]s against live `Inspect` telemetry, emitting
-    /// `WmEvent::ProbeTriggered` on state transitions. Returns `true` only when a visible pill or
-    /// active state changed (preserving zero idle wakeups).
+    /// `WmEvent::ProbeTriggered` on state transitions. Returns `true` ONLY on `active` state
+    /// transitions (never on dynamic label-only changes like `{{total_frames}}` or `{{fps}}`, so
+    /// `render_output -> evaluate_probes -> mark_redraw_all` can never self-loop while idle).
     fn evaluate_probes(&mut self) -> bool {
         if self.probes.is_empty() {
             return false;
         }
         let inspect_json = self.build_inspect_json(false);
-        let mut events: Vec<WmEvent> = Vec::new();
-        let mut visual_changed = false;
-        for (id, entry) in &mut self.probes {
-            let eval = entry.compiled.evaluate(&inspect_json, &self.theme);
-            let was_active = entry.active;
-            if eval.active && !was_active {
-                entry.trigger_count = entry.trigger_count.saturating_add(1);
-            }
-            if eval.active != was_active {
-                events.push(WmEvent::ProbeTriggered {
-                    id: id.clone(),
-                    active: eval.active,
-                    label: eval.label.clone(),
-                    severity: entry.compiled.rule().severity.as_str().to_owned(),
-                });
-                visual_changed = true;
-            } else if eval.active && (entry.label != eval.label || entry.color != eval.color) {
-                visual_changed = true;
-            }
-            entry.active = eval.active;
-            entry.label = eval.label;
-            entry.color = eval.color;
-            entry.last_error = eval.error;
-        }
+        let (events, active_transition) =
+            evaluate_probe_map(&mut self.probes, &inspect_json, &self.theme);
         if let Some(srv) = self.control_server.as_ref() {
             for ev in &events {
                 srv.broadcast_event(ev);
             }
         }
-        visual_changed
+        active_transition
     }
 
     fn remove_template_by_id(&mut self, id: &str) -> bool {
@@ -2818,6 +2839,15 @@ impl StageApp {
         let res = self.ui_plugins.load_from_path(path);
         match &res {
             Ok(outcome) => {
+                // If file watching is already active (from `--stage-ui-plugin`), retarget it to
+                // the newly loaded path when an explicit path was given so it never stays pinned
+                // to a stale previous file; leave explicit `stagectl` push mode unwatched so
+                // external watchers like `stage-live-watch.sh` don't double-load two generations.
+                if path.is_some() && self.plugin_watcher.is_some() {
+                    let wake = self.make_wake_fn();
+                    self.plugin_watcher =
+                        PluginFileWatcher::start(self.ui_plugins.active_path(), move || wake());
+                }
                 if let Some(srv) = self.control_server.as_ref() {
                     srv.broadcast_event(&WmEvent::PluginReloaded {
                         gen: outcome.gen,
@@ -3862,6 +3892,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 self.swallowed_keys.clear();
                 self.left_mouse_down = false;
                 self.perf_hud_pointer_captured = false;
+                self.template_pointer_captured = false;
                 if self.pointer_output == Some(output_id) {
                     self.pointer_output = None;
                 }
@@ -4169,6 +4200,39 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     return;
                 }
 
+                // Test `template_draws` BEFORE `perf_hud_draws` to match top-to-bottom paint
+                // stacking (`build_hud_for_output` appends live templates after `PerfHud`).
+                if !pressed
+                    && btn == glyph_port::MouseButton::Left
+                    && self.template_pointer_captured
+                {
+                    self.template_pointer_captured = false;
+                    return;
+                }
+                if let Some(tpl_draws) = self.template_draws.get(&output_id) {
+                    let hit = tpl_draws.iter().rev().find_map(|rt| {
+                        let lx = logical_pt.x - rt.rect.x;
+                        let ly = logical_pt.y - rt.rect.y;
+                        if lx < 0.0 || ly < 0.0 || lx > rt.rect.width || ly > rt.rect.height {
+                            return None;
+                        }
+                        rt.draw_list
+                            .hit_test(lx, ly)
+                            .map(|hid| (rt.id.clone(), hid.to_owned()))
+                    });
+                    if let Some((tpl_id, hit_id)) = hit {
+                        if pressed && btn == glyph_port::MouseButton::Left {
+                            self.template_pointer_captured = true;
+                            if hit_id == format!("close_template:{tpl_id}")
+                                || hit_id == "close_template"
+                            {
+                                self.remove_template_by_id(&tpl_id);
+                                self.screens.mark_redraw_all();
+                            }
+                        }
+                        return;
+                    }
+                }
                 if !pressed
                     && btn == glyph_port::MouseButton::Left
                     && self.perf_hud_pointer_captured
@@ -4199,37 +4263,6 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             }
                             return;
                         }
-                    }
-                }
-                if !pressed
-                    && btn == glyph_port::MouseButton::Left
-                    && self.template_pointer_captured
-                {
-                    self.template_pointer_captured = false;
-                    return;
-                }
-                if let Some(tpl_draws) = self.template_draws.get(&output_id) {
-                    let hit = tpl_draws.iter().rev().find_map(|rt| {
-                        let lx = logical_pt.x - rt.rect.x;
-                        let ly = logical_pt.y - rt.rect.y;
-                        if lx < 0.0 || ly < 0.0 || lx > rt.rect.width || ly > rt.rect.height {
-                            return None;
-                        }
-                        rt.draw_list
-                            .hit_test(lx, ly)
-                            .map(|hid| (rt.id.clone(), hid.to_owned()))
-                    });
-                    if let Some((tpl_id, hit_id)) = hit {
-                        if pressed && btn == glyph_port::MouseButton::Left {
-                            self.template_pointer_captured = true;
-                            if hit_id == format!("close_template:{tpl_id}")
-                                || hit_id == "close_template"
-                            {
-                                self.remove_template_by_id(&tpl_id);
-                                self.screens.mark_redraw_all();
-                            }
-                        }
-                        return;
                     }
                 }
 
@@ -4658,5 +4691,74 @@ mod tests {
             HostKeyCommand::Wm(WmAction::FocusWindow(local_win)),
             "palette jump must target local window {local_win:?}, not remote {remote_win:?}"
         );
+    }
+
+    #[test]
+    fn dynamic_probe_label_does_not_self_loop_redraws() {
+        let theme = ThemeTokens::dark();
+        let rule: ProbeRule = serde_json::from_value(serde_json::json!({
+            "id": "frame-counter",
+            "expr": "total_frames > 0",
+            "label": "frames {{total_frames}}",
+            "severity": "info"
+        }))
+        .unwrap();
+        let compiled = rule.compile().unwrap();
+        let mut probes = BTreeMap::new();
+        probes.insert(
+            "frame-counter".to_owned(),
+            RegisteredProbe {
+                compiled,
+                active: false,
+                label: String::new(),
+                color: theme.accent.0,
+                trigger_count: 0,
+                last_error: None,
+            },
+        );
+
+        // Frame 1: inactive -> active requests exactly 1 follow-up redraw and emits 1 event.
+        let (ev1, redraw1) = evaluate_probe_map(
+            &mut probes,
+            &serde_json::json!({ "total_frames": 1 }),
+            &theme,
+        );
+        assert!(redraw1);
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(probes["frame-counter"].label, "frames 1");
+        assert_eq!(probes["frame-counter"].trigger_count, 1);
+
+        // Frame 2 & 3: label changes every frame, but active state is unchanged -> NO redraw loop.
+        let (ev2, redraw2) = evaluate_probe_map(
+            &mut probes,
+            &serde_json::json!({ "total_frames": 2 }),
+            &theme,
+        );
+        assert!(
+            !redraw2,
+            "dynamic label update on an already-active probe must not request a redraw"
+        );
+        assert!(ev2.is_empty());
+        assert_eq!(probes["frame-counter"].label, "frames 2");
+        assert_eq!(probes["frame-counter"].trigger_count, 1);
+
+        let (ev3, redraw3) = evaluate_probe_map(
+            &mut probes,
+            &serde_json::json!({ "total_frames": 3 }),
+            &theme,
+        );
+        assert!(!redraw3);
+        assert!(ev3.is_empty());
+        assert_eq!(probes["frame-counter"].label, "frames 3");
+
+        // Returning to inactive emits the clearing event and requests 1 redraw to clear the pill.
+        let (ev4, redraw4) = evaluate_probe_map(
+            &mut probes,
+            &serde_json::json!({ "total_frames": 0 }),
+            &theme,
+        );
+        assert!(redraw4);
+        assert_eq!(ev4.len(), 1);
+        assert!(!probes["frame-counter"].active);
     }
 }

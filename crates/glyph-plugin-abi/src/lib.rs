@@ -36,9 +36,13 @@ pub const MAX_PLUGIN_ERROR_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length of a plugin's descriptor name.
 pub const MAX_PLUGIN_NAME_BYTES: usize = 128;
 
+/// Explicit wire schema version for `glyph_ui::plugin_wire` + `UiDrawList` payloads.
+/// Bump whenever any request/response struct field changes so old plugins fail at descriptor check.
+pub const UI_CHROME_WIRE_VERSION: u32 = 1;
+
 /// Canonical versioned schema tag for `PLUGIN_KIND_UI_CHROME`.
 pub const UI_CHROME_SCHEMA_TAG: &str =
-    "glyph-ui-chrome:v1:status_bar,title_bar,minimap,palette,perf_hud,window_frame";
+    "glyph-ui-chrome:wire=1:status_bar,title_bar,minimap,palette,perf_hud,window_frame";
 
 /// Deterministic 64-bit FNV-1a hash used to stamp schema compatibility at compile time.
 #[must_use]

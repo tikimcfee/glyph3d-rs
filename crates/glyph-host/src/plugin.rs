@@ -14,8 +14,10 @@
 //!    `0700` file in a private per-PID staging directory and renames it to a unique
 //!    `ui-gen<N>.{so,dylib}` (ad-hoc `codesign`ed on macOS), so later edits to the source path
 //!    can't race the load and the dynamic loader never sees a cached path;
-//! 4. `dlopen`s it with `RTLD_NOW | RTLD_LOCAL` and unlinks the staged file at once (the mapping
-//!    keeps the inode alive; nothing is left on disk after exit or `SIGKILL`);
+//! 4. validates the staged ELF64/Mach-O 64 image bounds (plus a post-copy `fstat` race check)
+//!    before `dlopen`ing it with `RTLD_NOW | RTLD_LOCAL` and unlinks the staged file at once
+//!    (the mapping keeps the inode alive; the staged file is gone immediately even on `SIGKILL`,
+//!    while the empty `glyph-stage-plugins-<pid>` directory in `$TMPDIR` is removed on clean Drop);
 //! 5. validates the descriptor and runs three smoke invocations whose draw lists must pass
 //!    [`glyph_ui::validate_draw_list`] before the candidate replaces the active plugin.
 //!
@@ -50,6 +52,9 @@ pub const MAX_GENERATIONS_WARN: u64 = 256;
 
 /// Largest `cdylib` artifact the loader stages (`64 MiB`).
 pub const MAX_PLUGIN_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum serialized `UiDrawList` output accepted from a UI chrome plugin op (`1 MiB`).
+pub const MAX_CHROME_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Label reported in rollback messages when no plugin remains active.
 const BUILTIN_LABEL: &str = "built-in glyph-ui";
@@ -228,7 +233,7 @@ impl UiPluginHost {
             Ok((backend, target)) => {
                 let source = target.display().to_string();
                 self.last_path = Some(target);
-                Ok(self.install(backend, source, started))
+                Ok(self.install(backend, source, started, false))
             }
             Err(e) => {
                 log::warn!("stage ui plugin: load failed: {e}");
@@ -260,7 +265,14 @@ impl UiPluginHost {
                 ),
             };
         self.staged = true;
-        let plugin = unix_loader::load(&target, &allow_dir)?;
+        let mut did_dlopen = false;
+        let loaded = unix_loader::load(&target, &allow_dir, &mut did_dlopen);
+        if did_dlopen {
+            // Every successful `dlopen` remains mapped forever (no `dlclose`), even if descriptor
+            // validation or smoke checks reject it below — count it toward the generation budget.
+            self.record_mapped_generation();
+        }
+        let plugin = loaded?;
         let backend: Arc<dyn ByteSlicePlugin> = Arc::new(plugin);
         smoke_test(backend.as_ref())?;
         Ok((backend, target))
@@ -283,7 +295,7 @@ impl UiPluginHost {
     ) -> Result<PluginReloadOutcome, String> {
         let started = Instant::now();
         match smoke_test(backend.as_ref()) {
-            Ok(()) => Ok(self.install(backend, label.to_owned(), started)),
+            Ok(()) => Ok(self.install(backend, label.to_owned(), started, true)),
             Err(e) => {
                 let msg = format!("plugin {label} failed smoke test: {e}");
                 log::warn!("stage ui plugin: {msg}");
@@ -293,12 +305,23 @@ impl UiPluginHost {
         }
     }
 
+    fn record_mapped_generation(&mut self) {
+        self.generations_loaded = self.generations_loaded.saturating_add(1);
+        if self.generations_loaded == MAX_GENERATIONS_WARN {
+            log::warn!(
+                "stage ui plugin: {MAX_GENERATIONS_WARN} generations loaded; every cdylib stays \
+                 mapped until exit, restart Stage to reclaim them"
+            );
+        }
+    }
+
     /// Install a smoke-tested candidate, keeping the old active plugin as the rollback target.
     fn install(
         &mut self,
         backend: Arc<dyn ByteSlicePlugin>,
         source: String,
         started: Instant,
+        count_generation: bool,
     ) -> PluginReloadOutcome {
         let name = backend.name().to_owned();
         if let Some(old) = self.active.take() {
@@ -310,16 +333,12 @@ impl UiPluginHost {
             source: source.clone(),
         });
         self.gen = self.gen.saturating_add(1);
-        self.generations_loaded = self.generations_loaded.saturating_add(1);
+        if count_generation {
+            self.record_mapped_generation();
+        }
         let reload_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.last_reload_ms = Some(reload_ms);
         self.last_error = None;
-        if self.generations_loaded == MAX_GENERATIONS_WARN {
-            log::warn!(
-                "stage ui plugin: {MAX_GENERATIONS_WARN} generations loaded; every cdylib stays \
-                 mapped until exit, restart Stage to reclaim them"
-            );
-        }
         log::info!(
             "stage ui plugin: gen {} active: {name} ({source})",
             self.gen
@@ -360,6 +379,16 @@ impl UiPluginHost {
                 return builtin();
             }
         };
+        if bytes.len() > glyph_plugin_abi::MAX_PLUGIN_INPUT_BYTES {
+            // Host-side oversize model payload is not a plugin fault: use built-in without rollback.
+            log::warn!(
+                "stage ui plugin: {} input ({} bytes) exceeds {}; using built-in",
+                op.as_str(),
+                bytes.len(),
+                glyph_plugin_abi::MAX_PLUGIN_INPUT_BYTES
+            );
+            return builtin();
+        }
         // Each failure pops one generation (active <- previous), so this ends in at most two
         // attempts: the active plugin, then its predecessor, then the built-in builders.
         while let Some(active) = self.active.as_ref() {
@@ -565,6 +594,13 @@ fn call_plugin(
     let bytes = backend
         .invoke(op.as_u32(), input)
         .map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_CHROME_OUTPUT_BYTES {
+        return Err(format!(
+            "{} output length {} exceeds cap {MAX_CHROME_OUTPUT_BYTES}",
+            op.as_str(),
+            bytes.len()
+        ));
+    }
     let dl: UiDrawList = serde_json::from_slice(&bytes)
         .map_err(|e| format!("{} output is not a UiDrawList: {e}", op.as_str()))?;
     validate_draw_list(&dl).map_err(|e| format!("{} output rejected: {e}", op.as_str()))?;
@@ -645,29 +681,53 @@ fn smoke_test(backend: &dyn ByteSlicePlugin) -> Result<(), String> {
 
 /// Event-driven watcher over the `--stage-ui-plugin` artifact (no timers, no sleeps).
 ///
-/// The OS watch runs on [`PathWatcher`]'s thread; a change flips an atomic flag and calls the
-/// caller's `wake` (e.g. an event-loop proxy), and the main thread drains it with
-/// [`Self::take_changed`] before reloading.
+/// The OS watch runs on [`PathWatcher`]'s thread; on Unix it signals only when the file's
+/// `(dev, ino)` identity changes (atomic rename / hardlink publication, matching Cargo's artifact
+/// uplift) so in-place partial writes never trigger mid-write reloads.
 pub struct PluginFileWatcher {
     changed: Arc<AtomicBool>,
     _watcher: PathWatcher,
 }
 
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then_some((meta.dev(), meta.ino()))
+}
+
 impl PluginFileWatcher {
-    /// Watch `path` (when given), calling `wake` on every content change. Returns `None` when
-    /// `path` is `None` or the OS watcher could not start.
+    /// Watch `path` (when given), calling `wake` on atomic publication (inode change on Unix).
+    /// Returns `None` when `path` is `None` or the OS watcher could not start.
     pub fn start(path: Option<&Path>, wake: impl Fn() + Send + Sync + 'static) -> Option<Self> {
         let path = path?.to_path_buf();
         let changed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&changed);
-        let watcher = PathWatcher::start(
-            "stage-ui-plugin-watch",
-            vec![path],
+        #[cfg(unix)]
+        let cb: Arc<dyn Fn() + Send + Sync> = {
+            let watched_path = path.clone();
+            let last_id = std::sync::Mutex::new(file_identity(&watched_path));
             Arc::new(move || {
-                flag.store(true, Ordering::Release);
-                wake();
-            }),
-        )?;
+                let next = file_identity(&watched_path);
+                let mut guard = last_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if next.is_some() && next != *guard {
+                    *guard = next;
+                    drop(guard);
+                    flag.store(true, Ordering::Release);
+                    wake();
+                } else if next.is_none() {
+                    *guard = None;
+                }
+            })
+        };
+        #[cfg(not(unix))]
+        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            flag.store(true, Ordering::Release);
+            wake();
+        });
+        let watcher = PathWatcher::start("stage-ui-plugin-watch", vec![path], cb)?;
         Some(Self {
             changed,
             _watcher: watcher,
@@ -687,6 +747,8 @@ mod unix_loader {
     use std::ffi::{c_void, CStr, CString};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read as _};
+    #[cfg(not(target_os = "macos"))]
+    use std::io::{Seek as _, SeekFrom};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::{Component, Path, PathBuf};
@@ -696,12 +758,12 @@ mod unix_loader {
 
     use glyph_plugin_abi::{
         validate_descriptor_fields, ByteSlicePlugin, PluginCallError, PluginDescriptorFn,
-        PluginInvokeFn, MAX_PLUGIN_ERROR_BYTES, MAX_PLUGIN_INPUT_BYTES, MAX_PLUGIN_OUTPUT_BYTES,
-        PLUGIN_KIND_UI_CHROME, RC_DECODE_ERR, RC_OK, RC_WRITE_ERR, SYMBOL_DESCRIPTOR,
-        SYMBOL_INVOKE, UI_CHROME_SCHEMA_HASH,
+        PluginInvokeFn, MAX_PLUGIN_ERROR_BYTES, MAX_PLUGIN_INPUT_BYTES, PLUGIN_KIND_UI_CHROME,
+        RC_DECODE_ERR, RC_OK, RC_WRITE_ERR, SYMBOL_DESCRIPTOR, SYMBOL_INVOKE,
+        UI_CHROME_SCHEMA_HASH,
     };
 
-    use super::MAX_PLUGIN_ARTIFACT_BYTES;
+    use super::{MAX_CHROME_OUTPUT_BYTES, MAX_PLUGIN_ARTIFACT_BYTES};
 
     /// Serializes `dlopen`/`dlsym`/`dlerror` (`dlerror` state is not safe to interleave) and
     /// the staging directory's create/stage/unlink/remove sequence, so the directory is always
@@ -739,7 +801,7 @@ mod unix_loader {
                     ),
                 ));
             }
-            let mut out = HostSink::new(MAX_PLUGIN_OUTPUT_BYTES);
+            let mut out = HostSink::new(MAX_CHROME_OUTPUT_BYTES);
             let mut err = HostSink::new(MAX_PLUGIN_ERROR_BYTES);
             // Never hand the plugin a null pointer, even for an empty input.
             let in_ptr = if input.is_empty() {
@@ -766,7 +828,7 @@ mod unix_loader {
             if out.overflowed {
                 return Err(PluginCallError::new(
                     RC_WRITE_ERR,
-                    format!("plugin output exceeded {MAX_PLUGIN_OUTPUT_BYTES} bytes"),
+                    format!("plugin output exceeded {MAX_CHROME_OUTPUT_BYTES} bytes"),
                 ));
             }
             Ok(out.buf)
@@ -842,33 +904,54 @@ mod unix_loader {
         }
     }
 
-    /// Validate `target` under `allow_dir`, stage a private copy, `dlopen` it, and check its
-    /// descriptor.
-    pub(super) fn load(target: &Path, allow_dir: &Path) -> Result<CdylibPlugin, String> {
+    /// Validate `target` under `allow_dir`, stage a private copy, bounds-check the binary image,
+    /// `dlopen` it, and check its descriptor. Sets `*did_dlopen = true` as soon as `dlopen`
+    /// succeeds (since the mapping stays alive even if descriptor validation subsequently fails).
+    pub(super) fn load(
+        target: &Path,
+        allow_dir: &Path,
+        did_dlopen: &mut bool,
+    ) -> Result<CdylibPlugin, String> {
         let euid = local_sock::current_euid();
         let canon_allow = validate_allow_dir(allow_dir, euid)?;
-        let (file, size) = open_artifact(target, &canon_allow, euid)?;
+        let (file, meta) = open_artifact(target, &canon_allow, euid)?;
 
-        let guard = DL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let staging = staging_dir();
-        local_sock::ensure_socket_dir(&staging, euid)
-            .map_err(|e| format!("plugin staging dir {}: {e}", staging.display()))?;
-        let staged = stage_copy(&file, size, &staging)?;
+        let staged = {
+            let _guard = DL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            local_sock::ensure_socket_dir(&staging, euid)
+                .map_err(|e| format!("plugin staging dir {}: {e}", staging.display()))?;
+            stage_copy(&file, &meta, &staging)?
+        };
         drop(file);
+
+        // Validate binary headers/segments before `dlopen` (prevents SIGBUS/SIGSEGV on truncated
+        // or zero-filled images).
+        if let Err(e) = validate_staged_binary(&staged, meta.len()) {
+            let _ = fs::remove_file(&staged);
+            return Err(e);
+        }
+
+        // Run macOS ad-hoc `codesign` OUTSIDE `DL_LOCK` with a bounded timeout.
         #[cfg(target_os = "macos")]
         if let Err(e) = codesign(&staged) {
             let _ = fs::remove_file(&staged);
             return Err(e);
         }
-        let opened = dlopen_now_local(&staged);
-        // The mapping (if any) keeps the inode alive; the name must not outlive this lock.
-        if let Err(e) = fs::remove_file(&staged) {
-            log::warn!("stage ui plugin: unlinking {}: {e}", staged.display());
-        }
-        let handle = opened?;
-        let descriptor = dlsym_checked(handle, SYMBOL_DESCRIPTOR)?;
-        let invoke = dlsym_checked(handle, SYMBOL_INVOKE)?;
-        drop(guard);
+
+        let (descriptor, invoke) = {
+            let _guard = DL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            let opened = dlopen_now_local(&staged);
+            // The mapping (if any) keeps the inode alive; the name must not outlive this lock.
+            if let Err(e) = fs::remove_file(&staged) {
+                log::warn!("stage ui plugin: unlinking {}: {e}", staged.display());
+            }
+            let handle = opened?;
+            *did_dlopen = true;
+            let descriptor = dlsym_checked(handle, SYMBOL_DESCRIPTOR)?;
+            let invoke = dlsym_checked(handle, SYMBOL_INVOKE)?;
+            (descriptor, invoke)
+        };
 
         // SAFETY: the symbol named `glyph_plugin_descriptor` is, by the ABI contract, an
         // `extern "C" fn() -> PluginDescriptor`; function and data pointers share a
@@ -891,6 +974,120 @@ mod unix_loader {
         Ok(CdylibPlugin { name, invoke })
     }
 
+    /// Return `true` only when `gid` is a user-private group belonging exclusively to `euid`
+    /// (allowing `0775`/`0664` UPG Cargo targets without trusting shared groups like `users`/`staff`).
+    fn is_private_group(gid: u32, euid: u32) -> bool {
+        // SAFETY: `getegid` is thread-safe and has no preconditions.
+        let egid = unsafe { libc::getegid() };
+        if gid != egid {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS shared `wheel` (0) and `staff` (20) are never private groups.
+            if gid < 500 {
+                return false;
+            }
+        }
+        let Some(username) = lookup_username(euid) else {
+            return false;
+        };
+        if !group_has_only_user(gid, &username) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Also verify no other local user in `/etc/passwd` has `gid` as primary gid.
+            if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+                for line in passwd.lines() {
+                    let mut fields = line.split(':');
+                    let Some(_name) = fields.next() else { continue };
+                    let Some(_pw) = fields.next() else { continue };
+                    let Some(uid_s) = fields.next() else { continue };
+                    let Some(gid_s) = fields.next() else { continue };
+                    if let (Ok(u), Ok(g)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) {
+                        if g == gid && u != euid {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn lookup_username(uid: u32) -> Option<String> {
+        let mut buf = vec![0u8; 4096];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `res` are valid writable buffers passed to reentrant `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc != 0 || res.is_null() {
+            return None;
+        }
+        // SAFETY: `rc == 0 && !res.is_null()` guarantees `pwd` is initialized and `pw_name` points
+        // into `buf` as a NUL-terminated C string.
+        let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: `pw_name` is a non-null NUL-terminated string inside `buf`.
+        let name = unsafe { CStr::from_ptr(pwd.pw_name) };
+        name.to_str().ok().map(str::to_owned)
+    }
+
+    fn group_has_only_user(gid: u32, username: &str) -> bool {
+        let mut buf = vec![0u8; 8192];
+        let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `grp`, `buf`, and `res` are valid writable buffers passed to reentrant `getgrgid_r`.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc != 0 || res.is_null() {
+            return false;
+        }
+        // SAFETY: `rc == 0 && !res.is_null()` guarantees `grp` is initialized.
+        let grp = unsafe { grp.assume_init() };
+        if grp.gr_mem.is_null() {
+            return true;
+        }
+        let mut cur = grp.gr_mem;
+        loop {
+            // SAFETY: `gr_mem` is a NULL-terminated array of `char*` pointers inside `buf`.
+            let member = unsafe { *cur };
+            if member.is_null() {
+                break;
+            }
+            // SAFETY: non-null entry in `gr_mem` is a valid NUL-terminated C string.
+            let m = unsafe { CStr::from_ptr(member) };
+            if m.to_str() != Ok(username) {
+                return false;
+            }
+            // SAFETY: advancing within the NULL-terminated `gr_mem` array.
+            cur = unsafe { cur.add(1) };
+        }
+        true
+    }
+
+    fn group_write_trusted(meta: &fs::Metadata, euid: u32) -> bool {
+        meta.mode() & 0o020 == 0 || (meta.uid() == euid && is_private_group(meta.gid(), euid))
+    }
+
     /// Check one directory's metadata: real directory, owner/mode per policy.
     fn check_dir(
         path: &Path,
@@ -905,30 +1102,78 @@ mod unix_loader {
         let mode = meta.mode();
         let world_writable = mode & 0o002 != 0;
         let ok = if leaf {
-            meta.uid() == euid && !world_writable
+            meta.uid() == euid && !world_writable && group_write_trusted(meta, euid)
+        } else if meta.uid() == 0 {
+            let root_sticky = mode & 0o1000 != 0;
+            (mode & 0o022 == 0) || root_sticky
+        } else if meta.uid() == euid {
+            !world_writable && group_write_trusted(meta, euid)
         } else {
-            let root_sticky = meta.uid() == 0 && mode & 0o1000 != 0;
-            (meta.uid() == 0 || meta.uid() == euid) && (!world_writable || root_sticky)
+            false
         };
         if ok {
             Ok(())
         } else {
             Err(format!(
-                "{label} {} has untrusted owner/mode (uid {}, mode {:04o}; need uid {euid}{})",
+                "{label} {} has untrusted owner/mode (uid {}, gid {}, mode {:04o}; need uid {euid}{})",
                 path.display(),
                 meta.uid(),
+                meta.gid(),
                 mode & 0o7777,
                 if leaf {
-                    ", not world-writable"
+                    ", not group/world-writable (except private group)"
                 } else {
-                    " or root, not world-writable unless root sticky"
+                    " or root, not group/world-writable unless private group or root sticky"
                 }
             ))
         }
     }
 
+    /// Validate pre-canonicalization path components so a symlink planted by another user in a
+    /// shared ancestor cannot redirect `allow_dir` before `fs::canonicalize`.
+    fn validate_raw_path_components(dir: &Path, euid: u32) -> Result<(), String> {
+        let abs = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("plugin allow dir {}: cwd: {e}", dir.display()))?
+                .join(dir)
+        };
+        let mut prefix = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::RootDir => prefix.push(comp),
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    prefix.pop();
+                    continue;
+                }
+                Component::Normal(seg) => {
+                    prefix.push(seg);
+                    let meta = fs::symlink_metadata(&prefix).map_err(|e| {
+                        format!("plugin allow dir component {}: {e}", prefix.display())
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        if meta.uid() != 0 && meta.uid() != euid {
+                            return Err(format!(
+                                "plugin allow dir symlink {} is owned by uid {} (need root or {euid})",
+                                prefix.display(),
+                                meta.uid()
+                            ));
+                        }
+                    } else if meta.is_dir() {
+                        check_dir(&prefix, &meta, euid, false, "plugin allow dir component")?;
+                    }
+                }
+                Component::Prefix(_) => prefix.push(comp),
+            }
+        }
+        Ok(())
+    }
+
     /// Canonicalize `dir` and require it, and each of its ancestors, to be trusted.
     fn validate_allow_dir(dir: &Path, euid: u32) -> Result<PathBuf, String> {
+        validate_raw_path_components(dir, euid)?;
         let canon = fs::canonicalize(dir)
             .map_err(|e| format!("plugin allow dir {}: {e}", dir.display()))?;
         // Leaf: checked through a descriptor opened without following symlinks.
@@ -956,8 +1201,12 @@ mod unix_loader {
     }
 
     /// Open `target` (which must live under `canon_allow`) without following a leaf symlink and
-    /// validate the open descriptor. Returns the file and its size.
-    fn open_artifact(target: &Path, canon_allow: &Path, euid: u32) -> Result<(File, u64), String> {
+    /// validate the open descriptor. Returns the file and its validated metadata.
+    fn open_artifact(
+        target: &Path,
+        canon_allow: &Path,
+        euid: u32,
+    ) -> Result<(File, fs::Metadata), String> {
         let shown = target.display();
         let file_name = match target.components().next_back() {
             Some(Component::Normal(name)) => name,
@@ -1014,6 +1263,14 @@ mod unix_loader {
                 meta.mode() & 0o7777
             ));
         }
+        if !group_write_trusted(&meta, euid) {
+            return Err(format!(
+                "plugin path {} is group-writable for non-private gid {} (mode {:04o})",
+                full.display(),
+                meta.gid(),
+                meta.mode() & 0o7777
+            ));
+        }
         let size = meta.len();
         if size == 0 || size > MAX_PLUGIN_ARTIFACT_BYTES {
             return Err(format!(
@@ -1021,11 +1278,17 @@ mod unix_loader {
                 full.display()
             ));
         }
-        Ok((file, size))
+        Ok((file, meta))
     }
 
-    /// Copy the validated descriptor's bytes into a fresh staged file and return its final path.
-    fn stage_copy(file: &File, size: u64, staging: &Path) -> Result<PathBuf, String> {
+    /// Copy the validated descriptor's bytes into a fresh staged file, re-check `fstat` for
+    /// mid-copy mutations, and return the staged path.
+    fn stage_copy(
+        file: &File,
+        initial_meta: &fs::Metadata,
+        staging: &Path,
+    ) -> Result<PathBuf, String> {
+        let size = initial_meta.len();
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = staging.join(format!("ui-gen{seq}.tmp.{DYLIB_EXT}"));
         let fin = staging.join(format!("ui-gen{seq}.{DYLIB_EXT}"));
@@ -1045,6 +1308,27 @@ mod unix_loader {
                     "plugin artifact changed while staging ({copied} of {size} bytes); retry"
                 ));
             }
+            let after = file
+                .metadata()
+                .map_err(|e| format!("staging {}: post-copy fstat: {e}", tmp.display()))?;
+            if (
+                after.dev(),
+                after.ino(),
+                after.len(),
+                after.mtime(),
+                after.mtime_nsec(),
+            ) != (
+                initial_meta.dev(),
+                initial_meta.ino(),
+                initial_meta.len(),
+                initial_meta.mtime(),
+                initial_meta.mtime_nsec(),
+            ) {
+                return Err(
+                    "plugin artifact was modified while reading; retry after build finishes"
+                        .to_owned(),
+                );
+            }
             out.sync_all()
                 .map_err(|e| format!("staging {}: sync: {e}", tmp.display()))?;
             drop(out);
@@ -1059,20 +1343,387 @@ mod unix_loader {
         }
     }
 
+    /// Pre-`dlopen` structural bounds validation of the staged dynamic library image.
+    ///
+    /// Rejects truncated, corrupted, or zero-filled shared objects BEFORE `dlopen` can map past
+    /// EOF and trigger uncatchable `SIGBUS`/`SIGSEGV` in the dynamic linker.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn validate_staged_binary(path: &Path, size: u64) -> Result<(), String> {
+        let mut f =
+            File::open(path).map_err(|e| format!("validating ELF {}: {e}", path.display()))?;
+        if size < 64 {
+            return Err(format!(
+                "plugin ELF image too small ({size} bytes; truncated artifact?)"
+            ));
+        }
+        let mut ehdr = [0u8; 64];
+        f.read_exact(&mut ehdr)
+            .map_err(|e| format!("reading ELF header: {e}"))?;
+        if &ehdr[0..4] != b"\x7fELF" {
+            return Err("plugin artifact is not an ELF shared object (bad magic)".to_owned());
+        }
+        if ehdr[4] != 2 {
+            return Err(format!(
+                "plugin ELF class {} unsupported (expected 64-bit ELF)",
+                ehdr[4]
+            ));
+        }
+        let expected_data = if cfg!(target_endian = "little") {
+            1u8
+        } else {
+            2u8
+        };
+        if ehdr[5] != expected_data {
+            return Err("plugin ELF endianness does not match host".to_owned());
+        }
+        let u16_at =
+            |buf: &[u8], off: usize| -> u16 { u16::from_ne_bytes([buf[off], buf[off + 1]]) };
+        let u32_at = |buf: &[u8], off: usize| -> u32 {
+            u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        };
+        let u64_at = |buf: &[u8], off: usize| -> u64 {
+            u64::from_ne_bytes([
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ])
+        };
+
+        let e_type = u16_at(&ehdr, 16);
+        if e_type != 3 {
+            return Err(format!(
+                "plugin ELF type {e_type} is not ET_DYN (shared object)"
+            ));
+        }
+        let e_phoff = u64_at(&ehdr, 32);
+        let e_shoff = u64_at(&ehdr, 40);
+        let e_phentsize = u64::from(u16_at(&ehdr, 54));
+        let e_phnum = u64::from(u16_at(&ehdr, 56));
+        let e_shentsize = u64::from(u16_at(&ehdr, 58));
+        let e_shnum = u64::from(u16_at(&ehdr, 60));
+        let e_shstrndx = u64::from(u16_at(&ehdr, 62));
+
+        if e_phnum == 0 || e_phnum > 512 || !(56..=256).contains(&e_phentsize) {
+            return Err(format!(
+                "plugin ELF has invalid program header table (phnum={e_phnum}, phentsize={e_phentsize})"
+            ));
+        }
+        let ph_bytes = e_phnum
+            .checked_mul(e_phentsize)
+            .ok_or_else(|| "plugin ELF program header table size overflow".to_owned())?;
+        let ph_end = e_phoff
+            .checked_add(ph_bytes)
+            .ok_or_else(|| "plugin ELF program header table offset overflow".to_owned())?;
+        if ph_end > size {
+            return Err(format!(
+                "plugin ELF truncated: program header table ends at {ph_end} > file size {size}"
+            ));
+        }
+
+        let mut ph_buf = vec![0u8; ph_bytes as usize];
+        f.seek(SeekFrom::Start(e_phoff))
+            .and_then(|_| f.read_exact(&mut ph_buf))
+            .map_err(|e| format!("reading ELF program headers: {e}"))?;
+
+        let mut dynamic_range: Option<(u64, u64)> = None;
+        let mut load_count = 0u32;
+        for i in 0..e_phnum as usize {
+            let entry = &ph_buf[i * e_phentsize as usize..(i + 1) * e_phentsize as usize];
+            let p_type = u32_at(entry, 0);
+            let p_offset = u64_at(entry, 8);
+            let p_filesz = u64_at(entry, 32);
+            let end = p_offset
+                .checked_add(p_filesz)
+                .ok_or_else(|| format!("plugin ELF program header {i} offset+filesz overflow"))?;
+            if end > size {
+                return Err(format!(
+                    "plugin ELF truncated: segment {i} (type={p_type}) ends at {end} > file size {size}"
+                ));
+            }
+            if p_type == 1 {
+                load_count += 1;
+            } else if p_type == 2 {
+                dynamic_range = Some((p_offset, p_filesz));
+            }
+        }
+        if load_count == 0 {
+            return Err("plugin ELF has no PT_LOAD segments".to_owned());
+        }
+        let (dyn_off, dyn_sz) =
+            dynamic_range.ok_or_else(|| "plugin ELF is missing PT_DYNAMIC segment".to_owned())?;
+        if !(16..=1024 * 1024).contains(&dyn_sz) {
+            return Err(format!(
+                "plugin ELF PT_DYNAMIC size {dyn_sz} out of valid bounds"
+            ));
+        }
+        let mut dyn_buf = vec![0u8; dyn_sz as usize];
+        f.seek(SeekFrom::Start(dyn_off))
+            .and_then(|_| f.read_exact(&mut dyn_buf))
+            .map_err(|e| format!("reading ELF PT_DYNAMIC: {e}"))?;
+        let mut saw_null = false;
+        let mut saw_strtab = false;
+        let mut saw_symtab = false;
+        for chunk in dyn_buf.as_chunks::<16>().0 {
+            let tag = u64_at(chunk, 0);
+            let val = u64_at(chunk, 8);
+            match tag {
+                0 => {
+                    saw_null = true;
+                    break;
+                }
+                5 if val != 0 => saw_strtab = true,
+                6 if val != 0 => saw_symtab = true,
+                _ => {}
+            }
+        }
+        if !saw_null || !saw_strtab || !saw_symtab {
+            return Err(
+                "plugin ELF PT_DYNAMIC is incomplete or zero-filled (missing DT_STRTAB/DT_SYMTAB/DT_NULL)"
+                    .to_owned(),
+            );
+        }
+
+        if e_shoff != 0 || e_shnum != 0 {
+            if e_shnum == 0 || e_shnum > 4096 || !(64..=256).contains(&e_shentsize) {
+                return Err(format!(
+                    "plugin ELF has invalid section header table (shnum={e_shnum}, shentsize={e_shentsize})"
+                ));
+            }
+            let sh_bytes = e_shnum
+                .checked_mul(e_shentsize)
+                .ok_or_else(|| "plugin ELF section header table size overflow".to_owned())?;
+            let sh_end = e_shoff
+                .checked_add(sh_bytes)
+                .ok_or_else(|| "plugin ELF section header table offset overflow".to_owned())?;
+            if sh_end > size {
+                return Err(format!(
+                    "plugin ELF truncated: section header table ends at {sh_end} > file size {size}"
+                ));
+            }
+            let mut sh_buf = vec![0u8; sh_bytes as usize];
+            f.seek(SeekFrom::Start(e_shoff))
+                .and_then(|_| f.read_exact(&mut sh_buf))
+                .map_err(|e| format!("reading ELF section headers: {e}"))?;
+            let mut non_null_sections = 0u32;
+            for i in 0..e_shnum as usize {
+                let entry = &sh_buf[i * e_shentsize as usize..(i + 1) * e_shentsize as usize];
+                let sh_type = u32_at(entry, 4);
+                let sh_offset = u64_at(entry, 24);
+                let sh_size = u64_at(entry, 32);
+                if sh_type != 0 {
+                    non_null_sections += 1;
+                }
+                // SHT_NOBITS (8) occupies no file bytes.
+                if sh_type != 8 && sh_type != 0 {
+                    let end = sh_offset
+                        .checked_add(sh_size)
+                        .ok_or_else(|| format!("plugin ELF section {i} offset+size overflow"))?;
+                    if end > size {
+                        return Err(format!(
+                            "plugin ELF truncated: section {i} ends at {end} > file size {size}"
+                        ));
+                    }
+                }
+                if e_shstrndx > 0 && i == e_shstrndx as usize && (sh_type != 3 || sh_size == 0) {
+                    return Err(
+                        "plugin ELF section string table is corrupted or zero-filled".to_owned(),
+                    );
+                }
+            }
+            if non_null_sections == 0 {
+                return Err("plugin ELF section header table is zero-filled".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-`dlopen` Mach-O 64-bit structural bounds validation on macOS.
+    #[cfg(target_os = "macos")]
+    pub(super) fn validate_staged_binary(path: &Path, size: u64) -> Result<(), String> {
+        let mut f =
+            File::open(path).map_err(|e| format!("validating Mach-O {}: {e}", path.display()))?;
+        if size < 32 {
+            return Err(format!(
+                "plugin Mach-O image too small ({size} bytes; truncated artifact?)"
+            ));
+        }
+        let mut hdr = [0u8; 32];
+        f.read_exact(&mut hdr)
+            .map_err(|e| format!("reading Mach-O header: {e}"))?;
+        let u32_at = |buf: &[u8], off: usize| -> u32 {
+            u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        };
+        let u64_at = |buf: &[u8], off: usize| -> u64 {
+            u64::from_ne_bytes([
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ])
+        };
+        let magic = u32_at(&hdr, 0);
+        if magic != 0xfeed_facf {
+            return Err(format!(
+                "plugin artifact is not a 64-bit Mach-O dylib (magic 0x{magic:08x})"
+            ));
+        }
+        let filetype = u32_at(&hdr, 12);
+        // MH_DYLIB (6) or MH_BUNDLE (8)
+        if filetype != 6 && filetype != 8 {
+            return Err(format!(
+                "plugin Mach-O filetype {filetype} is not MH_DYLIB/MH_BUNDLE"
+            ));
+        }
+        let ncmds = u32_at(&hdr, 16) as usize;
+        let sizeofcmds = u64::from(u32_at(&hdr, 20));
+        if ncmds == 0 || ncmds > 4096 || sizeofcmds > 16 * 1024 * 1024 {
+            return Err(format!(
+                "plugin Mach-O load commands out of bounds (ncmds={ncmds}, sizeofcmds={sizeofcmds})"
+            ));
+        }
+        let cmd_end = 32u64
+            .checked_add(sizeofcmds)
+            .ok_or_else(|| "plugin Mach-O sizeofcmds overflow".to_owned())?;
+        if cmd_end > size {
+            return Err(format!(
+                "plugin Mach-O truncated: load commands end at {cmd_end} > file size {size}"
+            ));
+        }
+        let mut cmds = vec![0u8; sizeofcmds as usize];
+        f.read_exact(&mut cmds)
+            .map_err(|e| format!("reading Mach-O load commands: {e}"))?;
+        let mut pos = 0usize;
+        let mut seg_count = 0u32;
+        for i in 0..ncmds {
+            if pos + 8 > cmds.len() {
+                return Err(format!("plugin Mach-O truncated at load command {i}"));
+            }
+            let cmd = u32_at(&cmds, pos);
+            let cmdsize = u32_at(&cmds, pos + 4) as usize;
+            if cmdsize < 8 || pos + cmdsize > cmds.len() {
+                return Err(format!(
+                    "plugin Mach-O load command {i} has invalid cmdsize {cmdsize}"
+                ));
+            }
+            // LC_SEGMENT_64 = 0x19
+            if cmd == 0x19 {
+                if cmdsize < 72 {
+                    return Err(format!(
+                        "plugin Mach-O LC_SEGMENT_64 command {i} too small ({cmdsize})"
+                    ));
+                }
+                let fileoff = u64_at(&cmds, pos + 40);
+                let filesize = u64_at(&cmds, pos + 48);
+                let end = fileoff.checked_add(filesize).ok_or_else(|| {
+                    format!("plugin Mach-O segment {i} fileoff+filesize overflow")
+                })?;
+                if end > size {
+                    return Err(format!(
+                        "plugin Mach-O truncated: segment {i} ends at {end} > file size {size}"
+                    ));
+                }
+                let nsects = u32_at(&cmds, pos + 64) as usize;
+                let expected = 72usize.saturating_add(nsects.saturating_mul(80));
+                if expected > cmdsize {
+                    return Err(format!(
+                        "plugin Mach-O segment {i} section table exceeds cmdsize"
+                    ));
+                }
+                for s in 0..nsects {
+                    let soff = pos + 72 + s * 80;
+                    let sect_size = u64_at(&cmds, soff + 40);
+                    let sect_off = u64::from(u32_at(&cmds, soff + 48));
+                    let flags = u32_at(&cmds, soff + 64) & 0xff;
+                    // S_ZEROFILL (1) / S_GB_ZEROFILL (12) / S_THREAD_LOCAL_ZEROFILL (18)
+                    if !matches!(flags, 1 | 12 | 18) && sect_size > 0 {
+                        let send = sect_off.checked_add(sect_size).ok_or_else(|| {
+                            format!("plugin Mach-O section {s} offset+size overflow")
+                        })?;
+                        if send > size {
+                            return Err(format!(
+                                "plugin Mach-O truncated: section {s} ends at {send} > file size {size}"
+                            ));
+                        }
+                    }
+                }
+                seg_count += 1;
+            }
+            pos += cmdsize;
+        }
+        if seg_count == 0 {
+            return Err("plugin Mach-O has no LC_SEGMENT_64 segments".to_owned());
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     fn codesign(path: &Path) -> Result<(), String> {
-        let status = std::process::Command::new("codesign")
-            .args(["-s", "-", "--force"])
+        use std::sync::{Arc, Condvar};
+        use std::time::Duration;
+
+        let mut child = std::process::Command::new("/usr/bin/codesign")
+            .args(["-s", "-", "--force", "--"])
             .arg(path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| format!("running codesign: {e}"))?;
+            .spawn()
+            .map_err(|e| format!("running /usr/bin/codesign: {e}"))?;
+        let pid = child.id();
+        let done = Arc::new((
+            Mutex::new(None::<io::Result<std::process::ExitStatus>>),
+            Condvar::new(),
+        ));
+        let done_bg = Arc::clone(&done);
+        let waiter = std::thread::Builder::new()
+            .name("stage-codesign-wait".to_owned())
+            .spawn(move || {
+                let res = child.wait();
+                let (lock, cv) = &*done_bg;
+                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                *g = Some(res);
+                cv.notify_one();
+            })
+            .map_err(|e| format!("spawning codesign waiter: {e}"))?;
+
+        let (lock, cv) = &*done;
+        let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut g, timed_out) = cv
+            .wait_timeout_while(g, Duration::from_secs(5), |slot| slot.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        if timed_out.timed_out() && g.is_none() {
+            drop(g);
+            // SAFETY: `pid` is the exact child PID spawned above and not yet reaped (waiter
+            // thread holds the only `Child::wait()` call until it exits).
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = waiter.join();
+            return Err(format!(
+                "/usr/bin/codesign -s - {} timed out after 5s",
+                path.display()
+            ));
+        }
+        let res = g.take().expect("codesign slot populated");
+        drop(g);
+        let _ = waiter.join();
+        let status = res.map_err(|e| format!("waiting on /usr/bin/codesign: {e}"))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("codesign -s - {} failed: {status}", path.display()))
+            Err(format!(
+                "/usr/bin/codesign -s - {} failed: {status}",
+                path.display()
+            ))
         }
     }
 
@@ -1505,7 +2156,6 @@ pub extern "C" fn glyph_plugin_invoke(
         assert!(st.loaded);
         assert_eq!(st.name.as_deref(), Some("good_plugin"));
         assert_eq!(st.gen, 1);
-        assert_eq!(st.generations_loaded, 1);
         assert_eq!(st.last_error.as_deref(), Some(err));
     }
 
@@ -1705,22 +2355,68 @@ pub extern "C" fn glyph_plugin_invoke(
         );
     }
 
+    /// Locate `libglyph_ui_live.{so,dylib}` next to the test binary, building it fresh when
+    /// missing or older than the plugin/UI/ABI sources so this e2e test never silently skips
+    /// or validates a stale artifact.
+    fn ensure_fresh_glyph_ui_live() -> PathBuf {
+        let exe = std::env::current_exe().expect("current_exe");
+        let profile_dir = exe
+            .parent()
+            .and_then(Path::parent)
+            .expect("target/<profile> dir");
+        let built = profile_dir.join(format!("libglyph_ui_live.{EXT}"));
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let watched_sources = [
+            workspace_root.join("crates/glyph-ui-live/src/lib.rs"),
+            workspace_root.join("crates/glyph-ui/src/chrome.rs"),
+            workspace_root.join("crates/glyph-ui/src/plugin_wire.rs"),
+            workspace_root.join("crates/glyph-plugin-abi/src/lib.rs"),
+        ];
+        let fresh = fs::metadata(&built)
+            .and_then(|m| m.modified())
+            .ok()
+            .is_some_and(|so_mtime| {
+                watched_sources.iter().all(|src| {
+                    fs::metadata(src)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|src_mtime| so_mtime >= src_mtime)
+                })
+            });
+        if !fresh {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+            let mut cmd = std::process::Command::new(&cargo);
+            cmd.current_dir(workspace_root)
+                .args(["build", "-p", "glyph-ui-live"]);
+            if !cfg!(debug_assertions) {
+                cmd.arg("--release");
+            }
+            let out = cmd
+                .output()
+                .expect("failed running cargo build -p glyph-ui-live");
+            assert!(
+                out.status.success(),
+                "cargo build -p glyph-ui-live failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(
+            built.is_file(),
+            "expected freshly built {} to exist",
+            built.display()
+        );
+        built
+    }
+
     #[test]
     fn plugin_dlopen_glyph_ui_live_end_to_end() {
-        let built = std::env::current_exe().ok().and_then(|exe| {
-            Some(
-                exe.parent()?
-                    .parent()?
-                    .join(format!("libglyph_ui_live.{EXT}")),
-            )
-        });
-        let Some(built) = built.filter(|p| p.is_file()) else {
-            eprintln!(
-                "SKIP plugin_dlopen_glyph_ui_live_end_to_end: libglyph_ui_live.{EXT} not built \
-                 next to the test binary (run `cargo build -p glyph-ui-live` with this profile)"
-            );
+        if std::env::var_os("GLYPH_SKIP_DLOPEN_E2E").is_some_and(|v| v == "1") {
             return;
-        };
+        }
+        let built = ensure_fresh_glyph_ui_live();
         let dir = TestDir::new("live");
         let lib = dir.join(&format!("libglyph_ui_live.{EXT}"));
         fs::copy(&built, &lib).unwrap();
@@ -1769,7 +2465,69 @@ pub extern "C" fn glyph_plugin_invoke(
         );
         let err = host.load_from_path(Some(&bad)).unwrap_err();
         assert_baseline_kept(&host, &err, "ABI magic mismatch");
+        // The rejected `dlopen` still remains mapped forever, so `generations_loaded` counts it.
+        assert_eq!(host.generations_loaded(), 2);
         assert!(unix_loader::staged_entries().is_empty());
+    }
+
+    #[test]
+    fn plugin_truncated_and_zero_filled_artifacts_are_rejected_without_crashing() {
+        let (dir, mut host, _) = host_with_baseline("corrupt");
+        let output = good_output();
+        let good = build_cdylib(&dir, &good_spec("valid_src", &output));
+        let bytes = fs::read(&good).unwrap();
+        assert!(bytes.len() > 8192);
+
+        // 50% truncated image
+        let half = dir.join(&format!("half.{EXT}"));
+        fs::write(&half, &bytes[..bytes.len() / 2]).unwrap();
+        let err = host.load_from_path(Some(&half)).unwrap_err();
+        assert_baseline_kept(&host, &err, "truncated");
+        assert_eq!(
+            host.generations_loaded(),
+            1,
+            "rejected before dlopen: no generation mapped"
+        );
+
+        // Truncated by 4 KiB
+        let short4k = dir.join(&format!("short4k.{EXT}"));
+        fs::write(&short4k, &bytes[..bytes.len() - 4096]).unwrap();
+        let err = host.load_from_path(Some(&short4k)).unwrap_err();
+        assert_baseline_kept(&host, &err, "truncated");
+        assert_eq!(host.generations_loaded(), 1);
+
+        // Full size with second half zero-filled (preallocating writer)
+        let mut zero_tail = bytes.clone();
+        let mid = zero_tail.len() / 2;
+        zero_tail[mid..].fill(0);
+        let zfile = dir.join(&format!("zero_tail.{EXT}"));
+        fs::write(&zfile, &zero_tail).unwrap();
+        let err = host.load_from_path(Some(&zfile)).unwrap_err();
+        assert!(
+            err.contains("zero-filled") || err.contains("incomplete") || err.contains("corrupted"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(host.active_name(), Some("good_plugin"));
+        assert_eq!(host.generations_loaded(), 1);
+        assert!(unix_loader::staged_entries().is_empty());
+    }
+
+    #[test]
+    fn plugin_oversize_host_input_uses_builtin_without_rollback() {
+        let mut host = UiPluginHost::new(PluginConfig::default());
+        let theme = ThemeTokens::default();
+        let mock = Mock::new("steady", usize::MAX, Failure::Panic);
+        host.load_backend(mock.clone(), "mock:steady").unwrap();
+        let calls_after_smoke = mock.calls();
+
+        let mut huge = status_model();
+        huge.focused_title = "x".repeat(glyph_plugin_abi::MAX_PLUGIN_INPUT_BYTES + 1024);
+        let dl = host.build_status_bar(&huge, 1280.0, &theme);
+        assert_eq!(dl, build_status_bar(&huge, 1280.0, &theme));
+        // Plugin was never invoked and never rolled back.
+        assert_eq!(mock.calls(), calls_after_smoke);
+        assert_eq!(host.active_name(), Some("steady"));
+        assert!(host.take_runtime_events().is_empty());
     }
 
     #[test]
@@ -1925,32 +2683,35 @@ pub extern "C" fn glyph_plugin_invoke(
     }
 
     #[test]
-    fn plugin_file_watcher_wakes_on_rename_not_on_sibling_churn() {
+    fn plugin_file_watcher_wakes_on_rename_not_on_sibling_or_inplace_churn() {
         assert!(PluginFileWatcher::start(None, || {}).is_none());
         let dir = TestDir::new("watch");
         let lib = dir.join(&format!("libui.{EXT}"));
         // Over the watcher's 1 MiB content cap, like a real plugin build.
         let big = vec![0x11_u8; 2 * 1024 * 1024];
         fs::write(&lib, &big).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
         let (tx, rx) = mpsc::channel::<()>();
         let tx = std::sync::Mutex::new(tx);
         let watcher = PluginFileWatcher::start(Some(&lib), move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
             let _ = tx.lock().unwrap().send(());
         })
         .unwrap();
         assert!(!watcher.take_changed());
 
+        // Sibling churn and same-inode in-place writes must NOT wake the plugin watcher
+        // (verified via an event barrier: follow immediately with an atomic rename and assert
+        // total wakes == 1).
         let sibling = dir.join("libother.so");
         fs::write(&sibling, b"noise").unwrap();
         fs::remove_file(&sibling).unwrap();
-        assert!(
-            matches!(
-                rx.recv_timeout(Duration::from_millis(250)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
-            "sibling churn must not wake"
-        );
-        assert!(!watcher.take_changed());
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&lib).unwrap();
+            f.write_all(b"partial-write").unwrap();
+        }
 
         let staged = dir.join(".libui.new");
         let mut next = big;
@@ -1961,5 +2722,10 @@ pub extern "C" fn glyph_plugin_invoke(
             .expect("atomic rename must wake the plugin watcher");
         assert!(watcher.take_changed());
         assert!(!watcher.take_changed());
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "sibling churn and in-place write must emit zero wakes before the atomic rename"
+        );
     }
 }

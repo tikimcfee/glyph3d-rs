@@ -176,16 +176,40 @@ fn take_global_option(
     Ok(false)
 }
 
+fn is_subcommand_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--output"
+            | "--id"
+            | "--expr"
+            | "--label"
+            | "--severity"
+            | "--color"
+            | "--perf-hud"
+            | "--wireframe"
+            | "--clip-boxes"
+            | "--hit-boxes"
+            | "--overdraw"
+            | "--gpu-timestamps"
+    )
+}
+
 fn parse_cli(args: Vec<String>, env_socket: Option<OsString>) -> Result<CliOutcome, String> {
     let mut socket: Option<PathBuf> = None;
     let mut raw_json = false;
     let mut rest: Vec<String> = Vec::new();
     let mut literal_from: usize = usize::MAX;
     let mut after_double_dash = false;
+    let mut expect_flag_value = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         if after_double_dash {
+            rest.push(arg);
+            continue;
+        }
+        if expect_flag_value {
+            expect_flag_value = false;
             rest.push(arg);
             continue;
         }
@@ -199,6 +223,9 @@ fn parse_cli(args: Vec<String>, env_socket: Option<OsString>) -> Result<CliOutco
         }
         if take_global_option(&arg, &mut iter, &mut socket, &mut raw_json)? {
             continue;
+        }
+        if !rest.is_empty() && is_subcommand_value_flag(&arg) {
+            expect_flag_value = true;
         }
         rest.push(arg);
     }
@@ -2556,5 +2583,38 @@ mod tests {
         let sent: Vec<ControlCommand> = cases.into_iter().map(|(_, c)| c).collect();
         assert_eq!(&seen[..sent.len()], &sent[..]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subcommand_flag_values_matching_global_flags_are_not_hijacked() {
+        for val in ["-h", "--help", "--json", "--socket"] {
+            let outcome = parse_cli(
+                vec![
+                    "--socket".into(),
+                    "/tmp/s.sock".into(),
+                    "probe".into(),
+                    "set".into(),
+                    "--id".into(),
+                    "p1".into(),
+                    "--expr".into(),
+                    "fps < 30".into(),
+                    "--label".into(),
+                    val.into(),
+                ],
+                None,
+            )
+            .expect("probe set with flag-like label value should parse");
+            match outcome {
+                CliOutcome::Run {
+                    raw_json,
+                    action: ParsedAction::Command(ControlCommand::UpsertProbe { probe }),
+                    ..
+                } => {
+                    assert!(!raw_json);
+                    assert_eq!(probe["label"], serde_json::json!(val));
+                }
+                other => panic!("unexpected outcome for {val}: {other:?}"),
+            }
+        }
     }
 }

@@ -11,17 +11,28 @@ use crate::draw::{UiDrawList, UiHitBox, UiRect, UiText};
 use crate::layout::{
     clean_non_neg, find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, Walk,
 };
-use crate::plugin_wire::{validate_draw_list, MAX_PLUGIN_CANVAS_PX};
+use crate::plugin_wire::{
+    validate_draw_list, MAX_PLUGIN_CANVAS_PX, MAX_PLUGIN_FONT_PX, MIN_PLUGIN_FONT_PX,
+};
 use crate::theme::{Color, ThemeTokens};
 
 /// Maximum byte length of a template or probe identifier.
 pub const MAX_TEMPLATE_ID_LEN: usize = 64;
+/// Maximum byte length of a template box `hit_id` (allows `:` for e.g. `close_template:<id>`).
+pub const MAX_HIT_ID_LEN: usize = 128;
 /// Maximum byte length of a single probe expression string.
 pub const MAX_EXPR_LEN: usize = 1024;
 /// Maximum AST nesting depth of a probe expression.
 pub const MAX_EXPR_DEPTH: usize = 24;
 /// Maximum evaluation steps permitted per expression evaluation.
 pub const MAX_EXPR_STEPS: usize = 256;
+/// Maximum string byte length produced by any [`ProbeExpr`] value, concatenation, or `fmt()`.
+pub const MAX_EXPR_STRING_BYTES: usize = 4_096;
+/// Maximum raw byte length of one template string passed to [`validate_template_str`] /
+/// [`interpolate_template_str`].
+pub const MAX_TEMPLATE_STR_BYTES: usize = 4_096;
+/// Maximum interpolated output byte length produced by [`interpolate_template_str`].
+pub const MAX_INTERP_OUTPUT_BYTES: usize = 4_096;
 /// Maximum number of [`TemplateNode`]s in one [`UiTemplate`].
 pub const MAX_TEMPLATE_NODES: usize = 256;
 /// Maximum nesting depth of a [`UiTemplate`] node tree.
@@ -113,7 +124,7 @@ fn default_template_offset() -> [f32; 2] {
 
 /// Declarative node tree for a live [`UiTemplate`] HUD card.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TemplateNode {
     Box {
         #[serde(default)]
@@ -357,7 +368,7 @@ fn validate_node(node: &TemplateNode, depth: usize, budget: &mut NodeBudget) -> 
             check_color("box bg", bg.as_ref())?;
             check_color("box border", border.as_ref())?;
             if let Some(hit) = hit_id {
-                validate_identifier(hit).map_err(|e| format!("box hit_id: {e}"))?;
+                validate_hit_id(hit).map_err(|e| format!("box hit_id: {e}"))?;
             }
             if let Some(v) = visible_if {
                 check_expr("box visible_if", v)?;
@@ -381,9 +392,9 @@ fn validate_node(node: &TemplateNode, depth: usize, budget: &mut NodeBudget) -> 
             validate_template_str(text).map_err(|e| format!("text: {e}"))?;
             check_color("text color", color.as_ref())?;
             if let Some(px) = font_px {
-                if !(px.is_finite() && *px > 0.0) {
+                if !(px.is_finite() && *px >= MIN_PLUGIN_FONT_PX && *px <= MAX_PLUGIN_FONT_PX) {
                     return Err(format!(
-                        "text font_px must be finite and positive, got {px}"
+                        "text font_px must be in {MIN_PLUGIN_FONT_PX}..={MAX_PLUGIN_FONT_PX}, got {px}"
                     ));
                 }
             }
@@ -561,7 +572,12 @@ impl Lowering<'_> {
                 }
                 let text = interpolate_template_str(text, self.data)?;
                 let color = self.color(color.as_ref(), self.theme.text_primary.0)?;
-                let font_px = font_px.unwrap_or(theme_px);
+                let raw_px = font_px.unwrap_or(theme_px);
+                let font_px = if raw_px.is_finite() {
+                    raw_px.clamp(MIN_PLUGIN_FONT_PX, MAX_PLUGIN_FONT_PX)
+                } else {
+                    theme_px.clamp(MIN_PLUGIN_FONT_PX, MAX_PLUGIN_FONT_PX)
+                };
                 let max_width = max_width.map(clean_non_neg);
                 let text_w = approx_text_width(&text, font_px);
                 let mut walk = Walk::fit();
@@ -846,7 +862,7 @@ impl UiTemplate {
                     t,
                     theme.text_primary.0,
                     theme.font_px,
-                    None,
+                    Some(r[2]),
                     1.0,
                 );
             }
@@ -856,15 +872,19 @@ impl UiTemplate {
         }
 
         let transparent = [0.0; 4];
+        let mut paint_seq: usize = 0;
         for s in &solved {
             let Some(idx) = s.id.strip_prefix('n').and_then(|n| n.parse::<usize>().ok()) else {
                 continue;
             };
-            let Some((depth, draw)) = lowering.draws.get_mut(idx) else {
+            let Some((_depth, draw)) = lowering.draws.get_mut(idx) else {
                 continue;
             };
             let r = s.rect;
-            let z = *depth as f32;
+            // Monotonic pre-order paint sequence keeps visual stacking aligned with
+            // `UiDrawList::hit_test` reverse-order lookup even under `Flow::Overlay`.
+            paint_seq += 1;
+            let z = 1.0 + paint_seq as f32;
             match draw {
                 NodeDraw::Box {
                     bg,
@@ -952,9 +972,12 @@ impl UiTemplate {
                         );
                     }
                     if let Some(l) = label.take() {
-                        let x = r[0] + bar_size.0 + BAR_LABEL_GAP;
-                        let y = r[1] + (r[3] - *font_px).max(0.0) * 0.5;
-                        push_text(&mut dl, [x, y], l, *color, *font_px, None, z + 0.5);
+                        let x = r[0] + bw + BAR_LABEL_GAP;
+                        let room = (r[0] + r[2] - x).max(0.0);
+                        if room > 0.0 {
+                            let y = r[1] + (r[3] - *font_px).max(0.0) * 0.5;
+                            push_text(&mut dl, [x, y], l, *color, *font_px, Some(room), z + 0.5);
+                        }
                     }
                 }
                 NodeDraw::Spacer => {}
@@ -971,6 +994,7 @@ impl UiTemplate {
 /// Place a card of extent `size` along one axis of an output of extent `out`, clamped inside.
 fn anchor_axis(anchor: TemplateAnchor, horizontal: bool, out: f32, size: f32, offset: f32) -> f32 {
     let slack = (out - size).max(0.0);
+    let offset = if offset.is_finite() { offset } else { 0.0 };
     let far = match anchor {
         TemplateAnchor::TopLeft => false,
         TemplateAnchor::TopRight => horizontal,
@@ -1478,7 +1502,7 @@ fn num_val(n: f64) -> Val {
     })
 }
 
-fn resolve_path(data: &serde_json::Value, segs: &[Seg]) -> Val {
+fn resolve_path(data: &serde_json::Value, segs: &[Seg]) -> Result<Val, String> {
     use serde_json::Value as J;
     let mut cur = data;
     for seg in segs {
@@ -1491,16 +1515,24 @@ fn resolve_path(data: &serde_json::Value, segs: &[Seg]) -> Val {
         };
         match next {
             Some(v) => cur = v,
-            None => return Val::P(ProbeValue::Null),
+            None => return Ok(Val::P(ProbeValue::Null)),
         }
     }
     match cur {
-        J::Null => Val::P(ProbeValue::Null),
-        J::Bool(b) => Val::P(ProbeValue::Bool(*b)),
-        J::Number(n) => num_val(n.as_f64().unwrap_or(f64::NAN)),
-        J::String(s) => Val::P(ProbeValue::Str(s.clone())),
-        J::Array(a) => Val::Coll(a.len()),
-        J::Object(m) => Val::Coll(m.len()),
+        J::Null => Ok(Val::P(ProbeValue::Null)),
+        J::Bool(b) => Ok(Val::P(ProbeValue::Bool(*b))),
+        J::Number(n) => Ok(num_val(n.as_f64().unwrap_or(f64::NAN))),
+        J::String(s) => {
+            if s.len() > MAX_EXPR_STRING_BYTES {
+                return Err(format!(
+                    "JSON string length {} exceeds cap {MAX_EXPR_STRING_BYTES}",
+                    s.len()
+                ));
+            }
+            Ok(Val::P(ProbeValue::Str(s.clone())))
+        }
+        J::Array(a) => Ok(Val::Coll(a.len())),
+        J::Object(m) => Ok(Val::Coll(m.len())),
     }
 }
 
@@ -1550,7 +1582,7 @@ impl Evaluator<'_> {
         self.step()?;
         Ok(match e {
             Expr::Lit(v) => Val::P(v.clone()),
-            Expr::Path(segs) => resolve_path(self.data, segs),
+            Expr::Path(segs) => resolve_path(self.data, segs)?,
             Expr::Not(inner) => Val::P(ProbeValue::Bool(!self.eval(inner)?.truthy())),
             Expr::Neg(inner) => match self.eval(inner)?.num() {
                 Some(n) => num_val(-n),
@@ -1587,9 +1619,20 @@ impl Evaluator<'_> {
         let (a, b) = (lhs.into_probe(), rhs.into_probe());
         Ok(match op {
             BinOp::Add => match (&a, &b) {
-                (ProbeValue::Str(_), _) | (_, ProbeValue::Str(_)) => Val::P(ProbeValue::Str(
-                    a.to_display_string() + &b.to_display_string(),
-                )),
+                (ProbeValue::Str(_), _) | (_, ProbeValue::Str(_)) => {
+                    let sa = a.to_display_string();
+                    let sb = b.to_display_string();
+                    let total = sa.len().saturating_add(sb.len());
+                    if total > MAX_EXPR_STRING_BYTES {
+                        return Err(format!(
+                            "string concatenation length {total} exceeds cap {MAX_EXPR_STRING_BYTES}"
+                        ));
+                    }
+                    let mut combined = String::with_capacity(total);
+                    combined.push_str(&sa);
+                    combined.push_str(&sb);
+                    Val::P(ProbeValue::Str(combined))
+                }
                 _ => arith(&a, &b, |x, y| x + y),
             },
             BinOp::Sub => arith(&a, &b, |x, y| x - y),
@@ -1614,12 +1657,19 @@ impl Evaluator<'_> {
                 }
                 _ => null,
             },
-            Func::Fmt => Val::P(ProbeValue::Str(
-                match (n(0), vals.get(1).and_then(digits_arg)) {
+            Func::Fmt => {
+                let formatted = match (n(0), vals.get(1).and_then(digits_arg)) {
                     (Some(x), Some(d)) => format!("{x:.d$}"),
                     _ => "-".to_owned(),
-                },
-            )),
+                };
+                if formatted.len() > MAX_EXPR_STRING_BYTES {
+                    return Err(format!(
+                        "fmt() output length {} exceeds cap {MAX_EXPR_STRING_BYTES}",
+                        formatted.len()
+                    ));
+                }
+                Val::P(ProbeValue::Str(formatted))
+            }
             Func::Min => match (n(0), n(1)) {
                 (Some(a), Some(b)) => num_val(a.min(b)),
                 _ => null,
@@ -1717,6 +1767,7 @@ impl ProbeExpr {
 }
 
 /// One piece of a split template string.
+#[derive(Clone, Debug, PartialEq)]
 enum Piece {
     Lit(String),
     Expr(ProbeExpr),
@@ -1727,6 +1778,12 @@ enum Piece {
 /// Escapes: `\{`, `\}` and `\\` produce a literal `{`, `}` and `\`; any other backslash is kept.
 /// A lone `{` or `}` is literal; `}}` outside an expression is an error.
 fn split_template(template: &str) -> Result<Vec<Piece>, String> {
+    if template.len() > MAX_TEMPLATE_STR_BYTES {
+        return Err(format!(
+            "template string length {} exceeds cap {MAX_TEMPLATE_STR_BYTES}",
+            template.len()
+        ));
+    }
     let mut pieces = Vec::new();
     let mut lit = String::new();
     let mut segments = 0;
@@ -1808,20 +1865,42 @@ pub fn validate_template_str(template: &str) -> Result<(), String> {
     split_template(template).map(|_| ())
 }
 
+fn interpolate_pieces(pieces: &[Piece], data: &serde_json::Value) -> Result<String, String> {
+    let mut out = String::new();
+    for piece in pieces {
+        match piece {
+            Piece::Lit(s) => {
+                let next_len = out.len().saturating_add(s.len());
+                if next_len > MAX_INTERP_OUTPUT_BYTES {
+                    return Err(format!(
+                        "interpolated string length {next_len} exceeds cap {MAX_INTERP_OUTPUT_BYTES}"
+                    ));
+                }
+                out.push_str(s);
+            }
+            Piece::Expr(e) => {
+                let s = e.eval(data)?.to_display_string();
+                let next_len = out.len().saturating_add(s.len());
+                if next_len > MAX_INTERP_OUTPUT_BYTES {
+                    return Err(format!(
+                        "interpolated string length {next_len} exceeds cap {MAX_INTERP_OUTPUT_BYTES}"
+                    ));
+                }
+                out.push_str(&s);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Interpolate every `{{expr}}` segment in `template` against `data` (each segment gets its own
 /// [`MAX_EXPR_STEPS`] budget; `null` renders as `-`).
 pub fn interpolate_template_str(
     template: &str,
     data: &serde_json::Value,
 ) -> Result<String, String> {
-    let mut out = String::with_capacity(template.len());
-    for piece in split_template(template)? {
-        match piece {
-            Piece::Lit(s) => out.push_str(&s),
-            Piece::Expr(e) => out.push_str(&e.eval(data)?.to_display_string()),
-        }
-    }
-    Ok(out)
+    let pieces = split_template(template)?;
+    interpolate_pieces(&pieces, data)
 }
 
 /// Alert severity for a live [`ProbeRule`].
@@ -1874,19 +1953,24 @@ impl ProbeRule {
     pub fn compile(self) -> Result<CompiledProbe, String> {
         validate_identifier(&self.id)?;
         let expr = ProbeExpr::parse(&self.expr)?;
-        validate_template_str(&self.label)?;
+        let label_pieces = split_template(&self.label)?;
         if let Some(ref color) = self.color {
             color.validate()?;
         }
-        Ok(CompiledProbe { rule: self, expr })
+        Ok(CompiledProbe {
+            rule: self,
+            expr,
+            label_pieces,
+        })
     }
 }
 
-/// Pre-validated [`ProbeRule`] paired with its parsed [`ProbeExpr`].
+/// Pre-validated [`ProbeRule`] paired with its parsed [`ProbeExpr`] and pre-parsed label pieces.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompiledProbe {
     rule: ProbeRule,
     expr: ProbeExpr,
+    label_pieces: Vec<Piece>,
 }
 
 /// Evaluation outcome of one [`CompiledProbe`] against an `Inspect` JSON snapshot.
@@ -1915,7 +1999,7 @@ impl CompiledProbe {
             .and_then(|c| c.resolve(theme).ok())
             .unwrap_or_else(|| self.rule.severity.default_color(theme));
         match self.expr.eval_bool(data) {
-            Ok(active) => match interpolate_template_str(&self.rule.label, data) {
+            Ok(active) => match interpolate_pieces(&self.label_pieces, data) {
                 Ok(label) => ProbeEval {
                     active,
                     label,
@@ -1949,6 +2033,26 @@ pub struct ProbeStatus {
     pub trigger_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+}
+
+/// Validate a template box `hit_id` (`1..=128` ASCII `[a-zA-Z0-9._:-]`).
+pub fn validate_hit_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_HIT_ID_LEN {
+        return Err(format!(
+            "hit_id length {} out of valid range 1..={}",
+            id.len(),
+            MAX_HIT_ID_LEN
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(format!(
+            "hit_id '{id}' contains disallowed characters (expected [a-zA-Z0-9._:-])"
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a template or probe identifier (`1..=64` ASCII `[a-zA-Z0-9._-]`).
@@ -2922,5 +3026,102 @@ mod tests {
         ] {
             assert!(validate_identifier(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn string_allocation_bombs_are_rejected() {
+        // Depth-6 balanced `+` amplification over a 256-byte JSON string -> 16 KiB > 4 KiB cap.
+        fn concat_tree(depth: usize) -> String {
+            if depth == 0 {
+                "s".to_owned()
+            } else {
+                format!("({}+{})", concat_tree(depth - 1), concat_tree(depth - 1))
+            }
+        }
+        let expr = ProbeExpr::parse(&concat_tree(6)).unwrap();
+        let data = json!({ "s": "a".repeat(256) });
+        assert!(expr.eval(&data).unwrap_err().contains("cap"));
+
+        // Oversize literal template string and oversize interpolated output rejected.
+        let huge = "x".repeat(MAX_TEMPLATE_STR_BYTES + 1);
+        assert!(validate_template_str(&huge).is_err());
+        let big_interp = "{{s}}{{s}}";
+        let big_data = json!({ "s": "a".repeat(MAX_INTERP_OUTPUT_BYTES / 2 + 1) });
+        assert!(interpolate_template_str(big_interp, &big_data).is_err());
+
+        // Oversize JSON string field rejected.
+        let huge_field = json!({ "s": "a".repeat(MAX_EXPR_STRING_BYTES + 1) });
+        assert!(ProbeExpr::parse("s").unwrap().eval(&huge_field).is_err());
+    }
+
+    #[test]
+    fn hit_id_allows_colon_and_unknown_node_fields_are_rejected() {
+        validate_hit_id("close_template:card-1").unwrap();
+        assert!(validate_hit_id("bad id").is_err());
+        assert!(validate_hit_id(&"a".repeat(MAX_HIT_ID_LEN + 1)).is_err());
+
+        let bad_node: Result<TemplateNode, _> = serde_json::from_value(json!({
+            "kind": "text",
+            "text": "hi",
+            "visibleIf": "false"
+        }));
+        assert!(bad_node.is_err(), "unknown field must be rejected");
+    }
+
+    #[test]
+    fn unvalidated_nan_offset_title_bar_clipping_and_overlay_z() {
+        let theme = ThemeTokens::dark();
+        let data = inspect();
+        let tpl: UiTemplate = serde_json::from_value(json!({
+            "id": "card",
+            "title": "A very long title that should clip cleanly inside the card bounds",
+            "max_width": 160.0,
+            "root": {
+                "kind": "box",
+                "flow": "Overlay",
+                "children": [
+                    {
+                        "kind": "box",
+                        "children": [
+                            { "kind": "bar", "value": "50", "max": "100", "width": 100.0, "label": "very long bar label" }
+                        ]
+                    },
+                    {
+                        "kind": "box",
+                        "bg": "$theme.accent",
+                        "hit_id": "close_template:card"
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        tpl.validate().unwrap();
+        let mut unvalidated = tpl.clone();
+        unvalidated.offset = [f32::NAN, f32::INFINITY];
+        let (rect, dl) = unvalidated
+            .render(&data, (800.0, 600.0), &theme)
+            .unwrap()
+            .unwrap();
+        assert!(rect.iter().all(|v| v.is_finite()), "rect={rect:?}");
+        // Title text has explicit max_width bound.
+        let title_run = dl
+            .texts
+            .iter()
+            .find(|t| t.text.starts_with("A very long title"))
+            .unwrap();
+        assert!(title_run.max_width.is_some());
+        // Later overlay sibling renders with strictly higher z than earlier deeper child.
+        let accent_rect = dl.rects.iter().find(|r| r.fill == theme.accent.0).unwrap();
+        let bar_rect = dl
+            .rects
+            .iter()
+            .find(|r| r.fill == theme.bg_raised.0)
+            .unwrap();
+        assert!(
+            accent_rect.z > bar_rect.z,
+            "overlay sibling z ({}) must exceed earlier deeper child z ({})",
+            accent_rect.z,
+            bar_rect.z
+        );
     }
 }

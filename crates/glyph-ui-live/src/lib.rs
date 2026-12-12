@@ -52,7 +52,13 @@ pub fn dispatch_ui_op(op: u32, input: &[u8]) -> Result<Vec<u8>, (i32, String)> {
                 .map_err(|e| (RC_DECODE_ERR, format!("window_frame decode: {e}")))?;
             glyph_ui::build_window_frame(req.width, req.height, req.focused, req.urgent, &req.theme)
         }
-        None => return Err((RC_BAD_OP, format!("unknown UI plugin op {op}"))),
+        None => {
+            #[cfg(test)]
+            if op == TEST_PANIC_OP {
+                panic!("deliberate test panic inside glyph-ui-live");
+            }
+            return Err((RC_BAD_OP, format!("unknown UI plugin op {op}")));
+        }
     };
     serde_json::to_vec(&dl).map_err(|e| {
         (
@@ -135,14 +141,16 @@ pub unsafe extern "C" fn glyph_plugin_invoke(
     match outcome {
         Ok(rc) => rc,
         Err(_) => {
-            // A second panic here (e.g. inside a misbehaving host sink) is caught too.
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                write_to_host_cb(err_ctx, err_cb, b"panic caught inside glyph-ui-live")
-            }));
+            // Host sink is `extern "C"` (guaranteed panic-free by host contract); write static
+            // error bytes and return RC_PANIC without unwinding across FFI.
+            let _ = write_to_host_cb(err_ctx, err_cb, b"panic caught inside glyph-ui-live");
             RC_PANIC
         }
     }
 }
+
+#[cfg(test)]
+const TEST_PANIC_OP: u32 = 0xFFFF_FFFE;
 
 #[cfg(test)]
 mod tests {
@@ -429,5 +437,18 @@ mod tests {
         assert_eq!(rc, RC_WRITE_ERR);
         assert_eq!(out.calls, 1);
         assert!(err.contains("rejected"), "{err}");
+    }
+
+    #[test]
+    fn c_abi_catches_panic_and_returns_rc_panic() {
+        let (rc, out, err) = call(
+            TEST_PANIC_OP,
+            core::ptr::NonNull::<u8>::dangling().as_ptr(),
+            0,
+            sink_accept,
+        );
+        assert_eq!(rc, RC_PANIC);
+        assert_eq!(out.calls, 0);
+        assert!(err.contains("panic caught"), "{err}");
     }
 }
