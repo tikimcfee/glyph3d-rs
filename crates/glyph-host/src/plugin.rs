@@ -391,13 +391,35 @@ impl UiPluginHost {
         }
         // Each failure pops one generation (active <- previous), so this ends in at most two
         // attempts: the active plugin, then its predecessor, then the built-in builders.
+        // If a plugin output fails draw-list validation on host-supplied extreme data (e.g. a
+        // >4 KiB OSC 2 title) where the compiled-in builder would also exceed the same caps,
+        // fall back to built-in WITHOUT rolling back a faithful plugin.
+        let mut builtin_fn = Some(builtin);
+        let mut cached_fallback: Option<UiDrawList> = None;
         while let Some(active) = self.active.as_ref() {
             match call_plugin(active.backend.as_ref(), op, &bytes) {
                 Ok(dl) => return dl,
-                Err(e) => self.roll_back(op, &e),
+                Err(e) => {
+                    let fallback = cached_fallback.get_or_insert_with(|| {
+                        builtin_fn.take().expect("builtin called at most once")()
+                    });
+                    if validate_draw_list(fallback).is_err() {
+                        log::warn!(
+                            "stage ui plugin: {} input exceeds draw-list validation caps ({e}); \
+                             using built-in without rolling back plugin",
+                            op.as_str()
+                        );
+                        return cached_fallback.take().expect("fallback cached");
+                    }
+                    self.roll_back(op, &e);
+                }
             }
         }
-        builtin()
+        if let Some(fb) = cached_fallback {
+            fb
+        } else {
+            builtin_fn.take().expect("builtin available")()
+        }
     }
 
     fn roll_back(&mut self, op: UiPluginOp, err: &str) {
@@ -696,6 +718,22 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     meta.is_file().then_some((meta.dev(), meta.ino()))
 }
 
+/// Pure identity-transition filter for [`PluginFileWatcher`]: returns `true` only when `next`
+/// names a live file whose `(dev, ino)` differs from the previously observed identity (resetting
+/// to `None` when the file disappears so remove + hardlink uplift still fires).
+#[cfg(unix)]
+fn identity_changed(prev: &mut Option<(u64, u64)>, next: Option<(u64, u64)>) -> bool {
+    if next.is_some() && next != *prev {
+        *prev = next;
+        true
+    } else {
+        if next.is_none() {
+            *prev = None;
+        }
+        false
+    }
+}
+
 impl PluginFileWatcher {
     /// Watch `path` (when given), calling `wake` on atomic publication (inode change on Unix).
     /// Returns `None` when `path` is `None` or the OS watcher could not start.
@@ -709,16 +747,15 @@ impl PluginFileWatcher {
             let last_id = std::sync::Mutex::new(file_identity(&watched_path));
             Arc::new(move || {
                 let next = file_identity(&watched_path);
-                let mut guard = last_id
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if next.is_some() && next != *guard {
-                    *guard = next;
-                    drop(guard);
+                let fire = {
+                    let mut guard = last_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    identity_changed(&mut guard, next)
+                };
+                if fire {
                     flag.store(true, Ordering::Release);
                     wake();
-                } else if next.is_none() {
-                    *guard = None;
                 }
             })
         };
@@ -746,9 +783,7 @@ mod unix_loader {
 
     use std::ffi::{c_void, CStr, CString};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, Read as _};
-    #[cfg(not(target_os = "macos"))]
-    use std::io::{Seek as _, SeekFrom};
+    use std::io::{self, Read as _, Seek as _, SeekFrom};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::{Component, Path, PathBuf};
@@ -917,30 +952,30 @@ mod unix_loader {
         let (file, meta) = open_artifact(target, &canon_allow, euid)?;
 
         let staging = staging_dir();
-        let staged = {
+        let (descriptor, invoke) = {
+            // Hold `DL_LOCK` across the entire stage -> validate -> codesign -> dlopen -> unlink
+            // lifecycle so `staging_dir()` is strictly empty whenever `DL_LOCK` is free (including
+            // under multi-threaded `cargo test`).
             let _guard = DL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             local_sock::ensure_socket_dir(&staging, euid)
                 .map_err(|e| format!("plugin staging dir {}: {e}", staging.display()))?;
-            stage_copy(&file, &meta, &staging)?
-        };
-        drop(file);
+            let staged = stage_copy(&file, &meta, &staging)?;
+            drop(file);
 
-        // Validate binary headers/segments before `dlopen` (prevents SIGBUS/SIGSEGV on truncated
-        // or zero-filled images).
-        if let Err(e) = validate_staged_binary(&staged, meta.len()) {
-            let _ = fs::remove_file(&staged);
-            return Err(e);
-        }
+            // Validate binary headers/segments/tables before `dlopen` (prevents SIGBUS/SIGSEGV on
+            // truncated or zero-filled images). Note: in-place writes during `stagectl plugin
+            // reload` are unsupported; publish plugins atomically (rename/hardlink).
+            if let Err(e) = validate_staged_binary(&staged, meta.len()) {
+                let _ = fs::remove_file(&staged);
+                return Err(e);
+            }
 
-        // Run macOS ad-hoc `codesign` OUTSIDE `DL_LOCK` with a bounded timeout.
-        #[cfg(target_os = "macos")]
-        if let Err(e) = codesign(&staged) {
-            let _ = fs::remove_file(&staged);
-            return Err(e);
-        }
+            #[cfg(target_os = "macos")]
+            if let Err(e) = codesign(&staged) {
+                let _ = fs::remove_file(&staged);
+                return Err(e);
+            }
 
-        let (descriptor, invoke) = {
-            let _guard = DL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             let opened = dlopen_now_local(&staged);
             // The mapping (if any) keeps the inode alive; the name must not outlive this lock.
             if let Err(e) = fs::remove_file(&staged) {
@@ -976,7 +1011,10 @@ mod unix_loader {
 
     /// Return `true` only when `gid` is a user-private group belonging exclusively to `euid`
     /// (allowing `0775`/`0664` UPG Cargo targets without trusting shared groups like `users`/`staff`).
-    fn is_private_group(gid: u32, euid: u32) -> bool {
+    ///
+    /// Note: on Linux this checks local `/etc/passwd` entries (thread-safe, avoiding global
+    /// `getpwent` state); NSS/LDAP-only primary-gid collisions are outside local-dev scope.
+    pub(super) fn is_private_group(gid: u32, euid: u32) -> bool {
         // SAFETY: `getegid` is thread-safe and has no preconditions.
         let egid = unsafe { libc::getegid() };
         if gid != egid {
@@ -1129,9 +1167,21 @@ mod unix_loader {
         }
     }
 
+    /// Pure ownership predicate for pre-canonicalization symlinks along `allow_dir`.
+    pub(super) const fn symlink_owner_trusted(uid: u32, euid: u32) -> bool {
+        uid == 0 || uid == euid
+    }
+
     /// Validate pre-canonicalization path components so a symlink planted by another user in a
-    /// shared ancestor cannot redirect `allow_dir` before `fs::canonicalize`.
-    fn validate_raw_path_components(dir: &Path, euid: u32) -> Result<(), String> {
+    /// shared ancestor cannot redirect `allow_dir` before `fs::canonicalize`. Rejects `..`
+    /// components so lexical traversal never diverges from kernel symlink resolution.
+    pub(super) fn validate_raw_path_components(dir: &Path, euid: u32) -> Result<(), String> {
+        if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "plugin allow dir {} must not contain '..' components",
+                dir.display()
+            ));
+        }
         let abs = if dir.is_absolute() {
             dir.to_path_buf()
         } else {
@@ -1145,8 +1195,10 @@ mod unix_loader {
                 Component::RootDir => prefix.push(comp),
                 Component::CurDir => continue,
                 Component::ParentDir => {
-                    prefix.pop();
-                    continue;
+                    return Err(format!(
+                        "plugin allow dir {} must not contain '..' components",
+                        dir.display()
+                    ));
                 }
                 Component::Normal(seg) => {
                     prefix.push(seg);
@@ -1154,7 +1206,7 @@ mod unix_loader {
                         format!("plugin allow dir component {}: {e}", prefix.display())
                     })?;
                     if meta.file_type().is_symlink() {
-                        if meta.uid() != 0 && meta.uid() != euid {
+                        if !symlink_owner_trusted(meta.uid(), euid) {
                             return Err(format!(
                                 "plugin allow dir symlink {} is owned by uid {} (need root or {euid})",
                                 prefix.display(),
@@ -1573,7 +1625,8 @@ mod unix_loader {
         let magic = u32_at(&hdr, 0);
         if magic != 0xfeed_facf {
             return Err(format!(
-                "plugin artifact is not a 64-bit Mach-O dylib (magic 0x{magic:08x})"
+                "plugin artifact is not a single-arch 64-bit Mach-O dylib (magic 0x{magic:08x}; \
+                 universal/fat archives are unsupported)"
             ));
         }
         let filetype = u32_at(&hdr, 12);
@@ -1603,6 +1656,7 @@ mod unix_loader {
             .map_err(|e| format!("reading Mach-O load commands: {e}"))?;
         let mut pos = 0usize;
         let mut seg_count = 0u32;
+        let mut symtab: Option<(u64, u64, u64, u64)> = None;
         for i in 0..ncmds {
             if pos + 8 > cmds.len() {
                 return Err(format!("plugin Mach-O truncated at load command {i}"));
@@ -1614,61 +1668,134 @@ mod unix_loader {
                     "plugin Mach-O load command {i} has invalid cmdsize {cmdsize}"
                 ));
             }
-            // LC_SEGMENT_64 = 0x19
-            if cmd == 0x19 {
-                if cmdsize < 72 {
-                    return Err(format!(
-                        "plugin Mach-O LC_SEGMENT_64 command {i} too small ({cmdsize})"
-                    ));
-                }
-                let fileoff = u64_at(&cmds, pos + 40);
-                let filesize = u64_at(&cmds, pos + 48);
-                let end = fileoff.checked_add(filesize).ok_or_else(|| {
-                    format!("plugin Mach-O segment {i} fileoff+filesize overflow")
-                })?;
-                if end > size {
-                    return Err(format!(
-                        "plugin Mach-O truncated: segment {i} ends at {end} > file size {size}"
-                    ));
-                }
-                let nsects = u32_at(&cmds, pos + 64) as usize;
-                let expected = 72usize.saturating_add(nsects.saturating_mul(80));
-                if expected > cmdsize {
-                    return Err(format!(
-                        "plugin Mach-O segment {i} section table exceeds cmdsize"
-                    ));
-                }
-                for s in 0..nsects {
-                    let soff = pos + 72 + s * 80;
-                    let sect_size = u64_at(&cmds, soff + 40);
-                    let sect_off = u64::from(u32_at(&cmds, soff + 48));
-                    let flags = u32_at(&cmds, soff + 64) & 0xff;
-                    // S_ZEROFILL (1) / S_GB_ZEROFILL (12) / S_THREAD_LOCAL_ZEROFILL (18)
-                    if !matches!(flags, 1 | 12 | 18) && sect_size > 0 {
-                        let send = sect_off.checked_add(sect_size).ok_or_else(|| {
-                            format!("plugin Mach-O section {s} offset+size overflow")
-                        })?;
-                        if send > size {
-                            return Err(format!(
-                                "plugin Mach-O truncated: section {s} ends at {send} > file size {size}"
-                            ));
+            match cmd {
+                // LC_SEGMENT_64 = 0x19
+                0x19 => {
+                    if cmdsize < 72 {
+                        return Err(format!(
+                            "plugin Mach-O LC_SEGMENT_64 command {i} too small ({cmdsize})"
+                        ));
+                    }
+                    let fileoff = u64_at(&cmds, pos + 40);
+                    let filesize = u64_at(&cmds, pos + 48);
+                    let end = fileoff.checked_add(filesize).ok_or_else(|| {
+                        format!("plugin Mach-O segment {i} fileoff+filesize overflow")
+                    })?;
+                    if end > size {
+                        return Err(format!(
+                            "plugin Mach-O truncated: segment {i} ends at {end} > file size {size}"
+                        ));
+                    }
+                    let nsects = u32_at(&cmds, pos + 64) as usize;
+                    let expected = 72usize.saturating_add(nsects.saturating_mul(80));
+                    if expected > cmdsize {
+                        return Err(format!(
+                            "plugin Mach-O segment {i} section table exceeds cmdsize"
+                        ));
+                    }
+                    for s in 0..nsects {
+                        let soff = pos + 72 + s * 80;
+                        let sect_size = u64_at(&cmds, soff + 40);
+                        let sect_off = u64::from(u32_at(&cmds, soff + 48));
+                        let flags = u32_at(&cmds, soff + 64) & 0xff;
+                        // S_ZEROFILL (1) / S_GB_ZEROFILL (12) / S_THREAD_LOCAL_ZEROFILL (18)
+                        if !matches!(flags, 1 | 12 | 18) && sect_size > 0 {
+                            let send = sect_off.checked_add(sect_size).ok_or_else(|| {
+                                format!("plugin Mach-O section {s} offset+size overflow")
+                            })?;
+                            if send > size {
+                                return Err(format!(
+                                    "plugin Mach-O truncated: section {s} ends at {send} > file size {size}"
+                                ));
+                            }
                         }
                     }
+                    seg_count += 1;
                 }
-                seg_count += 1;
+                // LC_SYMTAB = 0x2
+                0x2 => {
+                    if cmdsize < 24 {
+                        return Err(format!(
+                            "plugin Mach-O LC_SYMTAB command {i} too small ({cmdsize})"
+                        ));
+                    }
+                    let symoff = u64::from(u32_at(&cmds, pos + 8));
+                    let nsyms = u64::from(u32_at(&cmds, pos + 12));
+                    let stroff = u64::from(u32_at(&cmds, pos + 16));
+                    let strsize = u64::from(u32_at(&cmds, pos + 20));
+                    symtab = Some((symoff, nsyms, stroff, strsize));
+                }
+                // LC_DYLD_EXPORTS_TRIE = 0x8000_0033 (linkedit_data_command)
+                0x8000_0033 if cmdsize >= 16 => {
+                    let dataoff = u64::from(u32_at(&cmds, pos + 8));
+                    let datasize = u64::from(u32_at(&cmds, pos + 12));
+                    let end = dataoff
+                        .checked_add(datasize)
+                        .ok_or_else(|| "plugin Mach-O exports trie overflow".to_owned())?;
+                    if end > size {
+                        return Err(format!(
+                            "plugin Mach-O truncated: exports trie ends at {end} > file size {size}"
+                        ));
+                    }
+                }
+                // LC_DYLD_INFO_ONLY = 0x8000_0022
+                0x8000_0022 if cmdsize >= 48 => {
+                    let export_off = u64::from(u32_at(&cmds, pos + 40));
+                    let export_size = u64::from(u32_at(&cmds, pos + 44));
+                    let end = export_off
+                        .checked_add(export_size)
+                        .ok_or_else(|| "plugin Mach-O dyld export overflow".to_owned())?;
+                    if end > size {
+                        return Err(format!(
+                            "plugin Mach-O truncated: dyld export ends at {end} > file size {size}"
+                        ));
+                    }
+                }
+                _ => {}
             }
             pos += cmdsize;
         }
         if seg_count == 0 {
             return Err("plugin Mach-O has no LC_SEGMENT_64 segments".to_owned());
         }
+        let (symoff, nsyms, stroff, strsize) =
+            symtab.ok_or_else(|| "plugin Mach-O is missing LC_SYMTAB".to_owned())?;
+        if nsyms == 0 || strsize == 0 {
+            return Err("plugin Mach-O symbol/string table is incomplete or empty".to_owned());
+        }
+        let sym_end = symoff
+            .checked_add(nsyms.saturating_mul(16))
+            .ok_or_else(|| "plugin Mach-O symtab overflow".to_owned())?;
+        let str_end = stroff
+            .checked_add(strsize)
+            .ok_or_else(|| "plugin Mach-O strtab overflow".to_owned())?;
+        if sym_end > size || str_end > size {
+            return Err(format!(
+                "plugin Mach-O truncated: symtab/strtab ends past file size {size}"
+            ));
+        }
+        for (label, off, len) in [
+            ("symbol table", symoff, nsyms.saturating_mul(16)),
+            ("string table", stroff, strsize),
+        ] {
+            let sample_len = (len.min(4096)) as usize;
+            let mut buf = vec![0u8; sample_len];
+            f.seek(SeekFrom::Start(off))
+                .and_then(|_| f.read_exact(&mut buf))
+                .map_err(|e| format!("reading Mach-O {label}: {e}"))?;
+            if buf.iter().all(|&b| b == 0) {
+                return Err(format!("plugin Mach-O {label} is zero-filled or corrupted"));
+            }
+        }
         Ok(())
     }
 
+    /// Ad-hoc sign `path` via `/usr/bin/codesign` with a bounded 5 s `kqueue` (`EVFILT_PROC` /
+    /// `NOTE_EXIT`) wait on the calling thread — zero background threads, zero PID-reuse race.
     #[cfg(target_os = "macos")]
     fn codesign(path: &Path) -> Result<(), String> {
-        use std::sync::{Arc, Condvar};
-        use std::time::Duration;
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        use std::time::{Duration, Instant};
 
         let mut child = std::process::Command::new("/usr/bin/codesign")
             .args(["-s", "-", "--force", "--"])
@@ -1678,45 +1805,82 @@ mod unix_loader {
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("running /usr/bin/codesign: {e}"))?;
-        let pid = child.id();
-        let done = Arc::new((
-            Mutex::new(None::<io::Result<std::process::ExitStatus>>),
-            Condvar::new(),
-        ));
-        let done_bg = Arc::clone(&done);
-        let waiter = std::thread::Builder::new()
-            .name("stage-codesign-wait".to_owned())
-            .spawn(move || {
-                let res = child.wait();
-                let (lock, cv) = &*done_bg;
-                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                *g = Some(res);
-                cv.notify_one();
-            })
-            .map_err(|e| format!("spawning codesign waiter: {e}"))?;
 
-        let (lock, cv) = &*done;
-        let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut g, timed_out) = cv
-            .wait_timeout_while(g, Duration::from_secs(5), |slot| slot.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        if timed_out.timed_out() && g.is_none() {
-            drop(g);
-            // SAFETY: `pid` is the exact child PID spawned above and not yet reaped (waiter
-            // thread holds the only `Child::wait()` call until it exits).
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            let err = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("kqueue for /usr/bin/codesign: {err}"));
+        }
+        // SAFETY: `kq_raw >= 0` is a freshly created kqueue descriptor owned solely here.
+        let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+        let change = libc::kevent {
+            ident: child.id() as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut out_ev = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut registered = false;
+        let exited = loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break false;
+            };
+            let ts = libc::timespec {
+                tv_sec: rem.as_secs() as libc::time_t,
+                tv_nsec: rem.subsec_nanos() as libc::c_long,
+            };
+            let (ch_ptr, n_ch) = if registered {
+                (std::ptr::null(), 0)
+            } else {
+                registered = true;
+                (&change as *const libc::kevent, 1)
+            };
+            // SAFETY: valid `kq_raw`, optional single `change` entry, writable `out_ev`, valid `ts`.
+            let n = unsafe { libc::kevent(kq_raw, ch_ptr, n_ch, &mut out_ev, 1, &ts) };
+            if n > 0 {
+                break true;
             }
-            let _ = waiter.join();
+            if n == 0 {
+                break false;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                // Child already exited before registration; `child.wait()` will reap it immediately.
+                break true;
+            }
+            drop(kq);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("kevent waiting on /usr/bin/codesign: {err}"));
+        };
+        drop(kq);
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(format!(
                 "/usr/bin/codesign -s - {} timed out after 5s",
                 path.display()
             ));
         }
-        let res = g.take().expect("codesign slot populated");
-        drop(g);
-        let _ = waiter.join();
-        let status = res.map_err(|e| format!("waiting on /usr/bin/codesign: {e}"))?;
+        let status = child
+            .wait()
+            .map_err(|e| format!("waiting on /usr/bin/codesign: {e}"))?;
         if status.success() {
             Ok(())
         } else {
@@ -2370,21 +2534,45 @@ pub extern "C" fn glyph_plugin_invoke(
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let watched_sources = [
-            workspace_root.join("crates/glyph-ui-live/src/lib.rs"),
-            workspace_root.join("crates/glyph-ui/src/chrome.rs"),
-            workspace_root.join("crates/glyph-ui/src/plugin_wire.rs"),
-            workspace_root.join("crates/glyph-plugin-abi/src/lib.rs"),
+        let crate_roots = [
+            workspace_root.join("crates/glyph-ui-live"),
+            workspace_root.join("crates/glyph-ui"),
+            workspace_root.join("crates/glyph-plugin-abi"),
         ];
+        fn newest_source_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+            let mut newest: Option<std::time::SystemTime> = None;
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&cur) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if meta.is_dir() {
+                        if path.file_name().and_then(|s| s.to_str()) != Some("target") {
+                            stack.push(path);
+                        }
+                    } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                        || path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml")
+                    {
+                        if let Ok(m) = meta.modified() {
+                            newest = Some(newest.map_or(m, |prev| prev.max(m)));
+                        }
+                    }
+                }
+            }
+            newest
+        }
         let fresh = fs::metadata(&built)
             .and_then(|m| m.modified())
             .ok()
             .is_some_and(|so_mtime| {
-                watched_sources.iter().all(|src| {
-                    fs::metadata(src)
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|src_mtime| so_mtime >= src_mtime)
-                })
+                crate_roots
+                    .iter()
+                    .all(|root| newest_source_mtime(root).is_some_and(|src_m| so_mtime >= src_m))
             });
         if !fresh {
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
@@ -2683,27 +2871,145 @@ pub extern "C" fn glyph_plugin_invoke(
     }
 
     #[test]
+    fn plugin_long_host_title_falls_back_without_rolling_back_faithful_plugin() {
+        if std::env::var_os("GLYPH_SKIP_DLOPEN_E2E").is_some_and(|v| v == "1") {
+            return;
+        }
+        let built = ensure_fresh_glyph_ui_live();
+        let dir = TestDir::new("longtitle");
+        let lib = dir.join(&format!("libglyph_ui_live.{EXT}"));
+        fs::copy(&built, &lib).unwrap();
+        let mut host = UiPluginHost::new(PluginConfig {
+            enabled: true,
+            allow_dir: Some(dir.0.clone()),
+            initial_plugin: Some(lib),
+        });
+        host.load_from_path(None).unwrap();
+        let theme = ThemeTokens::default();
+        // A 5 KiB window title exceeds MAX_PLUGIN_TEXT_RUN_BYTES (4 KiB) in both the plugin and
+        // the built-in builder: host must fall back cleanly WITHOUT rolling back `glyph-ui-live`.
+        let mut long_model = status_model();
+        long_model.focused_title =
+            "T".repeat(glyph_ui::plugin_wire::MAX_PLUGIN_TEXT_RUN_BYTES + 1024);
+        let dl = host.build_status_bar(&long_model, 1280.0, &theme);
+        assert_eq!(dl, build_status_bar(&long_model, 1280.0, &theme));
+        assert_eq!(host.active_name(), Some("glyph-ui-live"));
+        assert!(host.take_runtime_events().is_empty());
+        assert_eq!(host.last_error(), None);
+    }
+
+    #[test]
+    fn plugin_trust_private_group_raw_symlink_and_parent_dir_checks() {
+        let euid = local_sock::current_euid();
+        // SAFETY: `getegid` is always safe and thread-safe.
+        let egid = unsafe { libc::getegid() };
+        assert!(!unix_loader::is_private_group(egid.wrapping_add(1), euid));
+        assert!(unix_loader::symlink_owner_trusted(0, euid));
+        assert!(unix_loader::symlink_owner_trusted(euid, euid));
+        assert!(!unix_loader::symlink_owner_trusted(
+            euid.wrapping_add(1).max(1),
+            euid
+        ));
+
+        // Raw `..` in allow_dir is rejected before canonicalization.
+        let dir = TestDir::new("rawcheck");
+        fs::create_dir(dir.0.join("sub")).unwrap();
+        let with_dotdot = dir.0.join("sub").join("..");
+        let err = unix_loader::validate_raw_path_components(&with_dotdot, euid).unwrap_err();
+        assert!(err.contains("'..'"), "{err}");
+
+        // Group-writable dir/file behavior matches `is_private_group(egid, euid)`.
+        let gdir = dir.join("gwritable");
+        fs::create_dir(&gdir).unwrap();
+        fs::set_permissions(&gdir, fs::Permissions::from_mode(0o775)).unwrap();
+        let output = good_output();
+        let art = build_cdylib(&dir, &good_spec("grp_check", &output));
+        let art_in_gdir = gdir.join(format!("grp_check.{EXT}"));
+        fs::copy(&art, &art_in_gdir).unwrap();
+        fs::set_permissions(&art_in_gdir, fs::Permissions::from_mode(0o664)).unwrap();
+
+        let mut host = UiPluginHost::new(PluginConfig {
+            enabled: true,
+            allow_dir: Some(gdir.clone()),
+            initial_plugin: Some(art_in_gdir.clone()),
+        });
+        if unix_loader::is_private_group(egid, euid) {
+            host.load_from_path(None)
+                .expect("0o775/0o664 under a private group must be accepted");
+        } else {
+            let err = host.load_from_path(None).unwrap_err();
+            assert!(
+                err.contains("untrusted") || err.contains("non-private"),
+                "{err}"
+            );
+        }
+
+        // If the user belongs to any supplementary group != egid, `chown` a 0o664 artifact to it
+        // and verify it is rejected as a non-private group.
+        let mut groups = [0 as libc::gid_t; 64];
+        // SAFETY: `groups` is writable for 64 `gid_t` entries.
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        if n > 0 {
+            if let Some(&other_gid) = groups[..n as usize].iter().find(|&&g| g != egid) {
+                let sdir = TestDir::new("suppgid");
+                let sart = sdir.join(&format!("supp.{EXT}"));
+                fs::copy(&art, &sart).unwrap();
+                fs::set_permissions(&sart, fs::Permissions::from_mode(0o664)).unwrap();
+                let c_path = std::ffi::CString::new(sart.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: valid NUL-terminated path, current user owns the file and belongs to `other_gid`.
+                let rc = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, other_gid) };
+                if rc == 0 {
+                    let mut shost = UiPluginHost::new(enabled(&sdir));
+                    let err = shost.load_from_path(Some(&sart)).unwrap_err();
+                    assert!(err.contains("non-private gid"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_identity_filter_transitions_deterministically() {
+        let mut prev = Some((1, 100));
+        // Same inode (in-place write) -> ignore.
+        assert!(!identity_changed(&mut prev, Some((1, 100))));
+        assert_eq!(prev, Some((1, 100)));
+        // Missing (removed before hardlink uplift) -> reset to None without firing.
+        assert!(!identity_changed(&mut prev, None));
+        assert_eq!(prev, None);
+        // Recreated (even with same or new inode) -> fire!
+        assert!(identity_changed(&mut prev, Some((1, 200))));
+        assert_eq!(prev, Some((1, 200)));
+        // Duplicate notification on new inode -> ignore.
+        assert!(!identity_changed(&mut prev, Some((1, 200))));
+    }
+
+    #[test]
     fn plugin_file_watcher_wakes_on_rename_not_on_sibling_or_inplace_churn() {
+        use std::os::unix::fs::MetadataExt as _;
+
         assert!(PluginFileWatcher::start(None, || {}).is_none());
         let dir = TestDir::new("watch");
         let lib = dir.join(&format!("libui.{EXT}"));
         // Over the watcher's 1 MiB content cap, like a real plugin build.
         let big = vec![0x11_u8; 2 * 1024 * 1024];
         fs::write(&lib, &big).unwrap();
+        let old_ino = fs::metadata(&lib).unwrap().ino();
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
-        let (tx, rx) = mpsc::channel::<()>();
+        let lib_cb = lib.clone();
+        let (tx, rx) = mpsc::channel::<u64>();
         let tx = std::sync::Mutex::new(tx);
         let watcher = PluginFileWatcher::start(Some(&lib), move || {
             wakes_cb.fetch_add(1, Ordering::SeqCst);
-            let _ = tx.lock().unwrap().send(());
+            let ino = fs::metadata(&lib_cb).map(|m| m.ino()).unwrap_or(0);
+            let _ = tx.lock().unwrap().send(ino);
         })
         .unwrap();
         assert!(!watcher.take_changed());
 
-        // Sibling churn and same-inode in-place writes must NOT wake the plugin watcher
-        // (verified via an event barrier: follow immediately with an atomic rename and assert
-        // total wakes == 1).
+        // Sibling churn and same-inode in-place writes must NOT wake the plugin watcher.
+        // Recording the target inode inside the wake callback guarantees that if the filter is
+        // reverted, the first wake observes `old_ino != new_ino` and fails deterministically.
         let sibling = dir.join("libother.so");
         fs::write(&sibling, b"noise").unwrap();
         fs::remove_file(&sibling).unwrap();
@@ -2717,9 +3023,16 @@ pub extern "C" fn glyph_plugin_invoke(
         let mut next = big;
         next[0] = 0x22;
         fs::write(&staged, &next).unwrap();
+        let new_ino = fs::metadata(&staged).unwrap().ino();
+        assert_ne!(old_ino, new_ino);
         fs::rename(&staged, &lib).unwrap();
-        rx.recv_timeout(Duration::from_secs(5))
+        let first_wake_ino = rx
+            .recv_timeout(Duration::from_secs(5))
             .expect("atomic rename must wake the plugin watcher");
+        assert_eq!(
+            first_wake_ino, new_ino,
+            "first wake must observe renamed inode (in-place/sibling churn would report old_ino)"
+        );
         assert!(watcher.take_changed());
         assert!(!watcher.take_changed());
         assert_eq!(

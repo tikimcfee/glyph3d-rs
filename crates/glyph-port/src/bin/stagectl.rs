@@ -187,6 +187,7 @@ fn is_subcommand_value_flag(arg: &str) -> bool {
             | "--color"
             | "--perf-hud"
             | "--wireframe"
+            | "--wireframe-bounds"
             | "--clip-boxes"
             | "--hit-boxes"
             | "--overdraw"

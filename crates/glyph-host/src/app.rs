@@ -88,6 +88,21 @@ struct RegisteredProbe {
     last_error: Option<String>,
 }
 
+/// Gate probe-triggered follow-up redraws so a frame caused by a probe can NEVER schedule
+/// another probe-caused frame (even for parity expressions like
+/// `round(total_frames / 2) * 2 == total_frames` whose `active` state flips on every frame).
+#[inline]
+fn consume_probe_redraw_gate(active_transition: bool, probe_redraw_pending: &mut bool) -> bool {
+    let was_probe_redraw = *probe_redraw_pending;
+    *probe_redraw_pending = false;
+    if active_transition && !was_probe_redraw {
+        *probe_redraw_pending = true;
+        true
+    } else {
+        false
+    }
+}
+
 /// Evaluate all registered probes against `inspect_json`.
 ///
 /// Returns `(transition_events, active_transition)` where `active_transition` is `true` strictly
@@ -327,6 +342,7 @@ pub struct StageApp {
     template_draws: HashMap<OutputId, Vec<RenderedTemplate>>,
     template_pointer_captured: bool,
     probes: BTreeMap<String, RegisteredProbe>,
+    probe_redraw_pending: bool,
     debug_overlay: DebugOverlayFlags,
     env_profile_enabled: bool,
     theme: ThemeTokens,
@@ -420,6 +436,7 @@ impl StageApp {
             template_draws: HashMap::new(),
             template_pointer_captured: false,
             probes: BTreeMap::new(),
+            probe_redraw_pending: false,
             debug_overlay: DebugOverlayFlags::default(),
             env_profile_enabled: false,
             theme: ThemeTokens::default(),
@@ -2839,11 +2856,13 @@ impl StageApp {
         let res = self.ui_plugins.load_from_path(path);
         match &res {
             Ok(outcome) => {
-                // If file watching is already active (from `--stage-ui-plugin`), retarget it to
-                // the newly loaded path when an explicit path was given so it never stays pinned
-                // to a stale previous file; leave explicit `stagectl` push mode unwatched so
-                // external watchers like `stage-live-watch.sh` don't double-load two generations.
-                if path.is_some() && self.plugin_watcher.is_some() {
+                // Keep watching synchronized when `--stage-ui-plugin` was configured: retarget on
+                // explicit `path` reload, or re-arm after a prior `ResetPlugin`. Leave explicit
+                // `--stage-plugin-dir` push mode (where `opts.ui_plugin` is `None`) unwatched so
+                // `stage-live-watch.sh` never double-loads two generations per edit.
+                let should_watch = (path.is_some() && self.plugin_watcher.is_some())
+                    || (self.opts.ui_plugin.is_some() && self.plugin_watcher.is_none());
+                if should_watch {
                     let wake = self.make_wake_fn();
                     self.plugin_watcher =
                         PluginFileWatcher::start(self.ui_plugins.active_path(), move || wake());
@@ -3618,7 +3637,8 @@ impl StageApp {
         };
         self.metrics
             .record_output_frame_phases(output_id, frame_now, phases);
-        if self.evaluate_probes() {
+        let active_transition = self.evaluate_probes();
+        if consume_probe_redraw_gate(active_transition, &mut self.probe_redraw_pending) {
             self.screens.mark_redraw_all();
         }
 
@@ -4200,15 +4220,18 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     return;
                 }
 
-                // Test `template_draws` BEFORE `perf_hud_draws` to match top-to-bottom paint
-                // stacking (`build_hud_for_output` appends live templates after `PerfHud`).
+                // Clear BOTH HUD overlay pointer captures on left-release BEFORE any hit-testing,
+                // so releasing a PerfHud press over a template (or vice versa) never leaks capture.
                 if !pressed
                     && btn == glyph_port::MouseButton::Left
-                    && self.template_pointer_captured
+                    && (self.template_pointer_captured || self.perf_hud_pointer_captured)
                 {
                     self.template_pointer_captured = false;
+                    self.perf_hud_pointer_captured = false;
                     return;
                 }
+                // Test `template_draws` BEFORE `perf_hud_draws` to match top-to-bottom paint
+                // stacking (`build_hud_for_output` appends live templates after `PerfHud`).
                 if let Some(tpl_draws) = self.template_draws.get(&output_id) {
                     let hit = tpl_draws.iter().rev().find_map(|rt| {
                         let lx = logical_pt.x - rt.rect.x;
@@ -4232,13 +4255,6 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                         }
                         return;
                     }
-                }
-                if !pressed
-                    && btn == glyph_port::MouseButton::Left
-                    && self.perf_hud_pointer_captured
-                {
-                    self.perf_hud_pointer_captured = false;
-                    return;
                 }
                 if self.debug_overlay.perf_hud {
                     if let Some(perf_dl) = self.perf_hud_draws.get(&output_id) {
@@ -4760,5 +4776,54 @@ mod tests {
         assert!(redraw4);
         assert_eq!(ev4.len(), 1);
         assert!(!probes["frame-counter"].active);
+    }
+
+    #[test]
+    fn parity_probe_flipping_every_frame_is_bounded_to_one_probe_redraw() {
+        let theme = ThemeTokens::dark();
+        let rule: ProbeRule = serde_json::from_value(serde_json::json!({
+            "id": "parity",
+            "expr": "round(total_frames / 2) * 2 == total_frames",
+            "label": "even {{total_frames}}",
+            "severity": "info"
+        }))
+        .unwrap();
+        let mut probes = BTreeMap::new();
+        probes.insert(
+            "parity".to_owned(),
+            RegisteredProbe {
+                compiled: rule.compile().unwrap(),
+                active: false,
+                label: String::new(),
+                color: theme.accent.0,
+                trigger_count: 0,
+                last_error: None,
+            },
+        );
+        let mut probe_redraw_pending = false;
+
+        // One external cause produces frame 2 (active false -> true): schedules 1 follow-up redraw.
+        let (_, flip1) = evaluate_probe_map(
+            &mut probes,
+            &serde_json::json!({ "total_frames": 2 }),
+            &theme,
+        );
+        assert!(flip1);
+        assert!(consume_probe_redraw_gate(flip1, &mut probe_redraw_pending));
+        assert!(probe_redraw_pending);
+
+        // That probe-caused follow-up renders frame 3 (active true -> false): gate MUST return
+        // false so the render loop halts cleanly instead of self-looping forever.
+        let (_, flip2) = evaluate_probe_map(
+            &mut probes,
+            &serde_json::json!({ "total_frames": 3 }),
+            &theme,
+        );
+        assert!(flip2);
+        assert!(
+            !consume_probe_redraw_gate(flip2, &mut probe_redraw_pending),
+            "probe-caused frame must never schedule another probe-caused frame"
+        );
+        assert!(!probe_redraw_pending);
     }
 }

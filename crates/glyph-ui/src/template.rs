@@ -821,10 +821,17 @@ impl UiTemplate {
             card = card
                 .with_padding(Edges::all(spacing))
                 .with_gap(spacing * 0.5)
-                .with_child(LayoutNode::new("title").with_intrinsic(
-                    approx_text_width(t, theme.font_px),
-                    clean_non_neg(theme.font_px) * TEXT_LINE_HEIGHT,
-                ))
+                .with_child(
+                    LayoutNode::new("title")
+                        .with_walk(Walk {
+                            width: Size::Fill { weight: 1.0 },
+                            ..Walk::fit()
+                        })
+                        .with_intrinsic(
+                            approx_text_width(t, theme.font_px),
+                            clean_non_neg(theme.font_px) * TEXT_LINE_HEIGHT,
+                        ),
+                )
                 .with_child(LayoutNode::new("divider").with_walk(Walk {
                     width: Size::Fill { weight: 1.0 },
                     height: Size::Fixed(1.0),
@@ -856,13 +863,14 @@ impl UiTemplate {
             );
             if let Some(r) = find_rect(&solved, "title") {
                 let y = r[1] + (r[3] - theme.font_px).max(0.0) * 0.5;
+                let max_title_w = r[2].min((w - r[0] - spacing).max(0.0));
                 push_text(
                     &mut dl,
                     [r[0], y],
                     t,
                     theme.text_primary.0,
                     theme.font_px,
-                    Some(r[2]),
+                    Some(max_title_w),
                     1.0,
                 );
             }
@@ -3103,13 +3111,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rect.iter().all(|v| v.is_finite()), "rect={rect:?}");
-        // Title text has explicit max_width bound.
+        // Title text is clipped strictly inside the card's left+right padding.
         let title_run = dl
             .texts
             .iter()
             .find(|t| t.text.starts_with("A very long title"))
             .unwrap();
-        assert!(title_run.max_width.is_some());
+        let title_mw = title_run.max_width.expect("title max_width");
+        assert!(
+            title_mw <= rect[2] - 2.0 * theme.spacing + 1e-3,
+            "title max_width {title_mw} exceeds inner card width {}",
+            rect[2] - 2.0 * theme.spacing
+        );
         // Later overlay sibling renders with strictly higher z than earlier deeper child.
         let accent_rect = dl.rects.iter().find(|r| r.fill == theme.accent.0).unwrap();
         let bar_rect = dl

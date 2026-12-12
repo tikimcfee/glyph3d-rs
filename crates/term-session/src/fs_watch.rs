@@ -1957,29 +1957,34 @@ mod tests {
 
     #[test]
     fn path_watcher_wakes_on_changes_to_files_over_the_content_snapshot_cap() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let dir = TmpDir::new("path-large");
         let target = dir.0.join("libplugin.so");
         let sibling = dir.0.join("libother.so");
         let big = vec![0xA5_u8; 2 * 1024 * 1024];
         fs::write(&target, &big).unwrap();
+        let old_ino = fs::metadata(&target).unwrap().ino();
 
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
-        let (tx, rx) = mpsc::channel::<()>();
+        let target_cb = target.clone();
+        let (tx, rx) = mpsc::channel::<u64>();
         let (watcher, snap) = PathWatcher::start_with_snapshot(
             "test-path-watch-large",
             vec![target.clone()],
             Arc::new(move || {
                 wakes_cb.fetch_add(1, Ordering::SeqCst);
-                let _ = tx.send(());
+                let ino = fs::metadata(&target_cb).map(|m| m.ino()).unwrap_or(0);
+                let _ = tx.send(ino);
             }),
         )
         .expect("path watcher should start");
         // Over the cap the caller-facing baseline carries no content.
         assert_eq!(snap, vec![None]);
 
-        // Sibling churn stays silent: verify via event barrier (sibling churn + atomic rename
-        // must produce exactly 1 wake, zero wall-clock sleep timers).
+        // Sibling churn stays silent: record the target inode seen by each wake. If sibling churn
+        // spuriously woke the watcher, the first wake carries `old_ino != new_ino` and fails.
         fs::write(&sibling, &big).unwrap();
         fs::remove_file(&sibling).unwrap();
 
@@ -1988,9 +1993,16 @@ mod tests {
         let mut next = big.clone();
         next[0] = 0x5A;
         fs::write(&staged, &next).unwrap();
+        let new_ino = fs::metadata(&staged).unwrap().ino();
+        assert_ne!(old_ino, new_ino);
         fs::rename(&staged, &target).unwrap();
-        rx.recv_timeout(Duration::from_secs(5))
+        let first_wake_ino = rx
+            .recv_timeout(Duration::from_secs(5))
             .expect("atomic replace of a >1 MiB file must wake watcher");
+        assert_eq!(
+            first_wake_ino, new_ino,
+            "first wake must observe the renamed inode (sibling churn would have reported old_ino)"
+        );
         assert_eq!(
             wakes.load(Ordering::SeqCst),
             1,

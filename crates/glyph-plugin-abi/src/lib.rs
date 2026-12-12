@@ -275,6 +275,10 @@ mod tests {
     #[test]
     fn fnv1a_schema_hash_is_nonzero_and_deterministic() {
         assert_ne!(UI_CHROME_SCHEMA_HASH, 0);
+        assert!(
+            UI_CHROME_SCHEMA_TAG.contains(&format!("wire={UI_CHROME_WIRE_VERSION}:")),
+            "UI_CHROME_SCHEMA_TAG must embed UI_CHROME_WIRE_VERSION={UI_CHROME_WIRE_VERSION}"
+        );
         assert_eq!(
             UI_CHROME_SCHEMA_HASH,
             fnv1a_64(UI_CHROME_SCHEMA_TAG.as_bytes())
