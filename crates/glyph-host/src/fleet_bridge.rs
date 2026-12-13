@@ -589,7 +589,7 @@ impl<B: BusPort> Worker<B> {
 
     fn dispatch(&mut self, eff: Effect) {
         match eff {
-            // `Run` jobs belong to the manager's CLI runner; task and decision items are slices
+            // `Run` jobs belong to the manager's CLI runner; task items are slices
             // this bridge never wants.
             Effect::None | Effect::Run(_) | Effect::ReadItems(_) => {}
             Effect::Refresh { slices, fresh } => {
