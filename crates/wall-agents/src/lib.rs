@@ -149,8 +149,8 @@ pub struct WallAgents {
     live_meta: HashMap<String, LiveTerminalMeta>,
     /// The fleet last handed to the wall, as the worker published it (its `work` the window's).
     last_fleet: Option<wall_core::bus::AgentsSnapshot>,
-    /// Last projected fleet work (`tasks` / `decisions`), preserved across idle/outage transitions
-    /// (with `stale = true`) so the topbar badge keeps the last known count per hub-d17 A.
+    /// Last projected fleet work (`tasks`), preserved across idle/outage transitions (with
+    /// `stale = true`) so the last known work stays shown, dimmed, per hub-d17 A.
     last_work: FleetWork,
     last_selected_item: Option<(ItemKind, String)>,
     /// `(session_gen, change_seq)` of the last snapshot/error pulled from `feed_state`,
@@ -162,9 +162,6 @@ pub struct WallAgents {
     last_bus_reason: String,
     feed_requested: bool,
     bus_requested: bool,
-    /// Whether the topbar decision badge is currently visible on screen (only requests
-    /// `tasks`/`decisions` slices while the agent feed is also running).
-    topbar_badge_shown: bool,
     /// Whether the host window is currently visible on screen (not occluded and not
     /// minimised/zero-sized). Independent of key-window focus.
     visible: bool,
@@ -266,7 +263,6 @@ impl WallAgents {
             last_bus_reason: String::new(),
             feed_requested: false,
             bus_requested: false,
-            topbar_badge_shown: false,
             visible: true,
             visible_gen: 0,
             deferred_session_reads: Vec::new(),
@@ -387,15 +383,6 @@ impl WallAgents {
     /// or `wall.attach` when the Sidebar and Palette are closed).
     pub fn request_bus(&mut self) {
         self.bus_requested = true;
-    }
-
-    /// Record whether the topbar decision badge is currently shown on screen.
-    ///
-    /// Per `hub-d17` option A, the badge never wakes an idle feed on its own; when the feed
-    /// is already running, showing the badge enables the `tasks`/`decisions` slices so the badge
-    /// stays fresh, and while idle it dims the last known count.
-    pub fn set_topbar_badge_shown(&mut self, shown: bool) {
-        self.topbar_badge_shown = shown;
     }
 
     /// Record whether the host window is currently visible on screen (not occluded and not
@@ -658,7 +645,7 @@ impl WallAgents {
                         self.fleet_seen_at = Some(SystemTime::now());
                     }
                     // Preserve last known work (marked stale) if the new feed session has not
-                    // fetched tasks/decisions yet (hub-d17 option A).
+                    // fetched tasks yet (hub-d17 option A).
                     let effective_work = if work.known {
                         work
                     } else if self.last_work.known {
@@ -1085,10 +1072,9 @@ impl WallAgents {
         // 9. Update worker demand flags (`want_fleet`, `want_sessions`, `want_work`,
         //    `wanted_tab_slice`) and wake the worker only when commands were queued or a demand
         //    flag changed. While the window is hidden (`!self.visible`), pixel-only demand drops
-        //    to false/`None` and only `bus_requested` keeps the feed alive. `tasks`/`decisions`
-        //    slices are wanted ONLY while visible, the agent feed runs, AND something shows work
-        //    (the shell's Tasks/Decisions view or the docked tab, the topbar badge, or a team chip
-        //    on screen). Non-work tabs (`sessions`, `friction`, `history`, `data`, `usage`)
+        //    to false/`None` and only `bus_requested` keeps the feed alive. The `tasks` slice is
+        //    wanted ONLY while visible, the agent feed runs, AND something shows work (the
+        //    shell's Tasks view or the docked tab, or a team chip on screen). Non-work tabs (`sessions`, `friction`, `history`, `data`, `usage`)
         //    request their backing slice ONLY while visible and that tab shows
         //    (`Wall::fleet_tab_shown`: the shell's view, else the docked panel's tab).
         let fleet_panel_open = wall.fleet_panel().open;
@@ -1110,9 +1096,7 @@ impl WallAgents {
         };
         let want_sessions = self.visible && any_open_view;
         let tab_shown = wall.fleet_tab_shown();
-        let shows_work = tab_shown.is_some_and(FleetTab::shows_work)
-            || self.topbar_badge_shown
-            || wall.has_team_chips();
+        let shows_work = tab_shown.is_some_and(FleetTab::shows_work) || wall.has_team_chips();
         let want_work = self.visible && want_fleet && shows_work;
         let wanted_tab_slice = if self.visible {
             tab_shown.and_then(fleet_tab_slice)
@@ -1120,20 +1104,12 @@ impl WallAgents {
             None
         };
 
-        // When visible and a task's or decision's detail shows (the shell's page, or the Fleet
-        // panel's selection), request its full record (`task show` / `decide show`) once so
-        // refs, notes, and decision notes populate.
+        // When visible and a task's detail shows (the shell's page, or the Fleet panel's
+        // selection), request its full record (`task show`) once so refs and notes populate.
         let next_selected = if self.visible {
             wall.work_item_shown()
-                .filter(|(_, id)| !id.is_empty())
-                .map(|(tab, id)| {
-                    let kind = if tab == FleetTab::Tasks {
-                        ItemKind::Task
-                    } else {
-                        ItemKind::Decision
-                    };
-                    (kind, id.to_string())
-                })
+                .filter(|(tab, id)| *tab == FleetTab::Tasks && !id.is_empty())
+                .map(|(_, id)| (ItemKind::Task, id.to_string()))
         } else {
             None
         };

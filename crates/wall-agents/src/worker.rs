@@ -355,10 +355,9 @@ impl WorkerState {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let mut model = FleetModel::new();
-        // Keep closed tasks and answered decisions in the model's lines so any item's detail can
-        // be fetched whatever the Fleet panel's show-closed/show-answered toggles say.
+        // Keep closed tasks in the model's lines so any task's detail can be fetched whatever
+        // the Fleet panel's show-closed toggle says.
         model.set_task_show_closed(true);
-        model.set_decisions_show_answered(true);
         Self {
             opts,
             bus,

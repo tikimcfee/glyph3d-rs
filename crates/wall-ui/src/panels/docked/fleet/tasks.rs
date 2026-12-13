@@ -2,18 +2,18 @@
 //! selected task's detail card.
 
 use wall_core::fleet::{
-    FleetDecision, FleetPanelData, FleetTab, FleetTask, FleetTaskDetail, OfferState, TaskOffers,
+    FleetPanelData, FleetTab, FleetTask, FleetTaskDetail, OfferState, TaskOffers,
 };
 
 use crate::panels::theme::FIELD_BG;
 
-use super::super::{AMBER, BORDER, BRIGHT, ERR_RED, LABEL, MUTED, NOTICE_BG, TEXT};
+use super::super::{AMBER, BORDER, BRIGHT, ERR_RED, LABEL, MUTED, NOTICE_BG, OK_GREEN, TEXT};
 use super::logic::{
     clean_line, clean_text, folds_of, quote_verb_arg, ConfirmItemKey, PendingConfirm, LIST_ROW_H,
 };
 use super::state::{
-    block_reason_input_id, task_state_color, FleetPanelInput, FleetPanelState, AMBER_BG,
-    BLUE_ACCENT, RED_BG,
+    block_reason_input_id, resolution_input_id, task_state_color, Closing, FleetPanelInput,
+    FleetPanelState, AMBER_BG, BLUE_ACCENT, GREEN_BG, RED_BG,
 };
 use super::widgets::draw_banner;
 use crate::panels::card::Card;
@@ -92,6 +92,8 @@ pub(super) fn show_tasks_tab(
     if state.last_selected_task.as_deref() != selected_id {
         state.last_selected_task = selected_id.map(str::to_string);
         state.block_reason.clear();
+        state.closing = None;
+        state.resolution.clear();
     }
 
     let used_h = (ui.cursor().top() - start_y).max(0.0);
@@ -120,11 +122,14 @@ pub(super) fn show_tasks_tab(
             )
         });
     }
-    // The cards take the room; the selected task's block bar (when it can be blocked) sits
-    // under them.
+    // The cards take the room; the selected task's bar sits under them: its resolution while
+    // a person closes it (Done…, Cancel…), else its block reason when it can be blocked.
     let selected_task = acting_id.and_then(|id| input.work.tasks.iter().find(|t| t.id == id));
+    let closing = state
+        .closing
+        .filter(|_| selected_task.is_some_and(FleetTask::is_open));
     let blockable = selected_task.is_some_and(|t| t.is_open() && t.state != "blocked");
-    let bar_h = if blockable {
+    let bar_h = if closing.is_some() || blockable {
         state.cache.block_bar_h.unwrap_or(34.0)
     } else {
         0.0
@@ -144,7 +149,6 @@ pub(super) fn show_tasks_tab(
         task_card(
             task,
             input.data.task_details.get(task.id.as_str()),
-            &input.work.decisions,
             folds,
             selected,
         )
@@ -199,29 +203,107 @@ pub(super) fn show_tasks_tab(
         let offers = task_offers(task, input);
         if offer(&offers, action).ready {
             match action {
-                TaskAction::Cancel => {
-                    let body = if !offers.cancel_confirm.is_empty() {
-                        clean_text(&offers.cancel_confirm)
-                    } else {
-                        format!("Cancel task {}? This closes it.", task.id)
-                    };
-                    state.pending_confirm = Some(PendingConfirm {
-                        tab: FleetTab::Tasks,
-                        item_key: ConfirmItemKey::Task(task.id.clone()),
-                        title: format!("Cancel {}", clean_line(&task.id)),
-                        body,
-                        yes_label: "Cancel task".to_string(),
-                        verb: action_verb(TaskAction::Cancel, &task.id),
-                        danger: true,
-                        expires_at_ms: None,
-                    });
+                // Closing takes a resolution: the bar under the list asks for it.
+                TaskAction::Done => state.closing = Some(Closing::Done),
+                TaskAction::Cancel => state.closing = Some(Closing::Cancel),
+                other => {
+                    if let Some(verb) = action_verb(other, &task.id) {
+                        out.push(verb);
+                    }
                 }
-                other => out.push(action_verb(other, &task.id)),
             }
         }
     }
 
-    if let Some(task) = selected_task.filter(|_| blockable) {
+    if let (Some(task), Some(how)) = (selected_task, closing) {
+        let bar_top = ui.cursor().top();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let rid = resolution_input_id(&task.id);
+            rendered_input_ids.push(rid);
+            let edit = egui::TextEdit::singleline(&mut state.resolution)
+                .id(rid)
+                .hint_text(format!(
+                    "{} {}: what changed, and the rev or file…",
+                    how.verb(),
+                    clean_line(&task.id)
+                ))
+                .font(egui::FontId::proportional(11.0))
+                .desired_width((inner_w - 170.0).max(80.0))
+                .background_color(FIELD_BG);
+            if ui.add(edit).has_focus() {
+                focused = Some(rid);
+            }
+            let trimmed = state.resolution.trim().to_string();
+            let written = !trimmed.is_empty();
+            let (label, fg, bg) = match how {
+                Closing::Done => ("Done", OK_GREEN, GREEN_BG),
+                Closing::Cancel => ("Cancel task", ERR_RED, RED_BG),
+            };
+            let resp = ui.add_enabled(
+                written,
+                egui::Button::new(
+                    egui::RichText::new(label)
+                        .font(egui::FontId::proportional(11.0))
+                        .color(if written { fg } else { MUTED }),
+                )
+                .fill(if written { bg } else { NOTICE_BG })
+                .stroke(egui::Stroke::new(1.0, BORDER)),
+            );
+            if written && resp.clicked() {
+                let verb = closing_verb(how, &task.id, &trimmed);
+                match how {
+                    Closing::Done => {
+                        out.push(verb);
+                        state.closing = None;
+                        state.resolution.clear();
+                    }
+                    // Destructive: it asks first, quoting what the task store says it does.
+                    Closing::Cancel => {
+                        let offers = task_offers(task, input);
+                        let what = if offers.cancel_confirm.is_empty() {
+                            format!("Cancel task {}? This closes it.", task.id)
+                        } else {
+                            clean_text(&offers.cancel_confirm)
+                        };
+                        state.pending_confirm = Some(PendingConfirm {
+                            tab: FleetTab::Tasks,
+                            item_key: ConfirmItemKey::Task(task.id.clone()),
+                            title: format!("Cancel {}", clean_line(&task.id)),
+                            body: format!("{what}\n\nResolution: {}", clean_text(&trimmed)),
+                            yes_label: "Cancel task".to_string(),
+                            verb,
+                            danger: true,
+                            expires_at_ms: None,
+                        });
+                    }
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("Back")
+                            .font(egui::FontId::proportional(11.0))
+                            .color(MUTED),
+                    )
+                    .fill(NOTICE_BG)
+                    .stroke(egui::Stroke::new(1.0, BORDER)),
+                )
+                .clicked()
+            {
+                state.closing = None;
+            }
+        });
+        let drawn = ui.cursor().top() - bar_top;
+        if state
+            .cache
+            .block_bar_h
+            .is_none_or(|h| (h - drawn).abs() > 0.5)
+        {
+            ui.ctx().request_repaint();
+        }
+        state.cache.block_bar_h = Some(drawn);
+    } else if let Some(task) = selected_task.filter(|_| blockable) {
         let bar_top = ui.cursor().top();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -275,7 +357,7 @@ enum TaskAction {
     Claim,
     Release,
     Unblock,
-    Review,
+    Reopen,
     Done,
     Cancel,
 }
@@ -284,20 +366,20 @@ const TASK_ACTIONS: [(TaskAction, &str); 6] = [
     (TaskAction::Claim, "Claim"),
     (TaskAction::Release, "Release"),
     (TaskAction::Unblock, "Unblock"),
-    (TaskAction::Review, "Review"),
-    (TaskAction::Done, "Done"),
-    (TaskAction::Cancel, "Cancel task"),
+    (TaskAction::Reopen, "Reopen"),
+    (TaskAction::Done, "Done…"),
+    (TaskAction::Cancel, "Cancel…"),
 ];
 
-/// What can be done to `task` now: its detail's offers once loaded, else what the task and
-/// the decisions say.
+/// What can be done to `task` now: its detail's offers once loaded, else what the task's
+/// state allows.
 fn task_offers(task: &FleetTask, input: &FleetPanelInput<'_>) -> TaskOffers {
     input
         .data
         .task_details
         .get(task.id.as_str())
         .map(|d| d.offers.clone())
-        .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task, &input.work.decisions))
+        .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task))
 }
 
 fn offer(offers: &TaskOffers, action: TaskAction) -> &OfferState {
@@ -305,22 +387,34 @@ fn offer(offers: &TaskOffers, action: TaskAction) -> &OfferState {
         TaskAction::Claim => &offers.claim,
         TaskAction::Release => &offers.release,
         TaskAction::Unblock => &offers.unblock,
-        TaskAction::Review => &offers.to_review,
+        TaskAction::Reopen => &offers.reopen,
         TaskAction::Done => &offers.done,
         TaskAction::Cancel => &offers.cancel,
     }
 }
 
-/// The verb an action runs (Cancel confirms first, with its own).
-fn action_verb(action: TaskAction, id: &str) -> String {
+/// The verb an action runs at once; `None` for Done and Cancel, which take a resolution
+/// first ([`closing_verb`]).
+fn action_verb(action: TaskAction, id: &str) -> Option<String> {
     let id = quote_verb_token(id);
     match action {
-        TaskAction::Claim => format!("wall.task.claim {id}"),
-        TaskAction::Release => format!("wall.task.update {id} --release"),
-        TaskAction::Unblock => format!("wall.task.update {id} --unblock"),
-        TaskAction::Review => format!("wall.task.update {id} --state review"),
-        TaskAction::Done => format!("wall.task.done {id}"),
-        TaskAction::Cancel => format!("wall.task.update {id} --state cancelled"),
+        TaskAction::Claim => Some(format!("wall.task.claim {id}")),
+        TaskAction::Release => Some(format!("wall.task.update {id} --release")),
+        TaskAction::Unblock => Some(format!("wall.task.update {id} --unblock")),
+        TaskAction::Reopen => Some(format!("wall.task.update {id} --state open")),
+        TaskAction::Done | TaskAction::Cancel => None,
+    }
+}
+
+/// The verb closing task `id` with `resolution` runs.
+fn closing_verb(how: Closing, id: &str, resolution: &str) -> String {
+    let id = quote_verb_token(id);
+    let resolution = quote_verb_arg(resolution);
+    match how {
+        Closing::Done => format!("wall.task.done {id} --resolution {resolution}"),
+        Closing::Cancel => {
+            format!("wall.task.update {id} --state cancelled --resolution {resolution}")
+        }
     }
 }
 
@@ -336,9 +430,9 @@ fn task_row_key(
     use std::hash::Hash as _;
     row_key(|h| {
         (&task.id, &task.title, &task.state, task.priority).hash(h);
-        (&task.owner, &task.blocked_reason, task.blocked_by_decision).hash(h);
+        (&task.owner, &task.blocked_reason).hash(h);
         if let Some(d) = detail {
-            d.body.hash(h);
+            (&d.body, &d.resolution).hash(h);
             for n in &d.notes {
                 (&n.kind, &n.author, &n.created_at, &n.body).hash(h);
             }
@@ -358,12 +452,11 @@ fn task_row_key(
     })
 }
 
-/// A task's card: its state, priority, id, a blocking decision and its owner at the top,
-/// its title, why it is blocked, then its description and notes, each closed until opened.
+/// A task's card: its state, priority, id and owner at the top, its title, why it is blocked,
+/// then its description and notes, each closed until opened.
 fn task_card(
     task: &FleetTask,
     detail: Option<&FleetTaskDetail>,
-    decisions: &[FleetDecision],
     open_folds: &BTreeSet<String>,
     selected: bool,
 ) -> Card {
@@ -377,9 +470,6 @@ fn task_card(
         .mono(format!("p{} ", task.priority), 10.5, MUTED)
         .mono(clean_line(&task.id), 11.0, BRIGHT)
         .space(12.0);
-    if task.blocked_by_decision {
-        header = header.pill("dec", 10.0, AMBER, AMBER_BG);
-    }
     if !task.owner.is_empty() {
         header = header.pill(clean_line(&task.owner), 10.0, BLUE_ACCENT, FIELD_BG);
     }
@@ -395,11 +485,18 @@ fn task_card(
             AMBER,
         ));
     }
+    if let Some(d) = detail.filter(|d| !d.resolution.trim().is_empty()) {
+        card = card.text(WrapText::new().sans(
+            format!("resolved: {}", clean_line(&d.resolution)),
+            11.0,
+            MUTED,
+        ));
+    }
     if selected {
         // What can be done to it now; an action that is off says why on hover.
         let offers = detail
             .map(|d| d.offers.clone())
-            .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task, decisions));
+            .unwrap_or_else(|| FleetPanelData::fallback_task_offers(task));
         for (action, label) in TASK_ACTIONS {
             let o = offer(&offers, action);
             card = card.action_tip(label, o.ready, clean_text(&o.why_off));
@@ -722,12 +819,22 @@ mod tests {
         };
         assert_ne!(key(&with_artifact, false), key(&detail, false), "artifacts");
         assert_eq!(
-            super::action_verb(super::TaskAction::Claim, "odd id\"x"),
-            r#"wall.task.claim "odd id\"x""#
+            super::action_verb(super::TaskAction::Claim, "odd id\"x").as_deref(),
+            Some(r#"wall.task.claim "odd id\"x""#)
         );
         assert_eq!(
-            super::action_verb(super::TaskAction::Done, "hub-t8"),
-            "wall.task.done hub-t8"
+            super::action_verb(super::TaskAction::Reopen, "hub-t8").as_deref(),
+            Some("wall.task.update hub-t8 --state open")
+        );
+        // Closing takes a resolution first: no verb at once.
+        assert_eq!(super::action_verb(super::TaskAction::Done, "hub-t8"), None);
+        assert_eq!(
+            super::closing_verb(super::Closing::Done, "hub-t8", "fixed in \"abc\""),
+            r#"wall.task.done hub-t8 --resolution "fixed in \"abc\"""#
+        );
+        assert_eq!(
+            super::closing_verb(super::Closing::Cancel, "hub-t8", "dup"),
+            "wall.task.update hub-t8 --state cancelled --resolution dup"
         );
     }
 
@@ -804,6 +911,7 @@ mod tests {
                 offers: TaskOffers {
                     claim: OfferState::ready(),
                     release: OfferState::off("RELEASE_IS_OFF".to_string()),
+                    done: OfferState::ready(),
                     cancel: OfferState::ready(),
                     cancel_confirm: "Really cancel t8?".to_string(),
                     ..TaskOffers::default()
@@ -874,14 +982,7 @@ mod tests {
             let _ = frame(&mut state, &mut verbs, Vec::new());
         }
         let shown = frame(&mut state, &mut verbs, Vec::new());
-        for label in [
-            "Claim",
-            "Release",
-            "Unblock",
-            "Review",
-            "Done",
-            "Cancel task",
-        ] {
+        for label in ["Claim", "Release", "Unblock", "Reopen", "Done…", "Cancel…"] {
             let n = shown.iter().filter(|(s, _)| s == label).count();
             assert_eq!(n, 1, "{label}: on the selected card only, once: {shown:#?}");
         }
@@ -897,12 +998,42 @@ mod tests {
         // Off: nothing.
         click(&mut state, &mut verbs, at(&shown, "Release"));
         assert!(verbs.is_empty(), "{verbs:?}");
-        // Cancel asks first, in the detail's words.
+        // Done… asks for a resolution in the bar, then Done sends it.
+        click(&mut state, &mut verbs, at(&shown, "Done…"));
+        assert!(
+            verbs.is_empty(),
+            "nothing closes before a resolution: {verbs:?}"
+        );
+        assert_eq!(state.closing, Some(super::super::state::Closing::Done));
+        state.resolution = "landed in abc1234".to_string();
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        click(&mut state, &mut verbs, at(&shown, "Done"));
+        assert_eq!(
+            verbs,
+            [r#"wall.task.done hub-t8 --resolution "landed in abc1234""#]
+        );
+        assert!(state.closing.is_none() && state.resolution.is_empty());
+        verbs.clear();
+        // Cancel… asks for a resolution too, then confirms in the detail's words.
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        click(&mut state, &mut verbs, at(&shown, "Cancel…"));
+        state.resolution = "superseded".to_string();
+        let shown = frame(&mut state, &mut verbs, Vec::new());
         click(&mut state, &mut verbs, at(&shown, "Cancel task"));
+        assert!(verbs.is_empty(), "cancelling confirms first: {verbs:?}");
         let confirm = state.pending_confirm.as_ref().expect("cancel confirms");
-        assert_eq!(confirm.verb, "wall.task.update hub-t8 --state cancelled");
-        assert_eq!(confirm.body, "Really cancel t8?");
+        assert_eq!(
+            confirm.verb,
+            "wall.task.update hub-t8 --state cancelled --resolution superseded"
+        );
+        assert!(
+            confirm.body.starts_with("Really cancel t8?"),
+            "{}",
+            confirm.body
+        );
+        assert!(confirm.body.contains("superseded"), "{}", confirm.body);
         state.pending_confirm = None;
+        state.closing = None;
         // The block bar: a reason, then Block.
         state.block_reason = "waiting on \"review\"".to_string();
         let shown = frame(&mut state, &mut verbs, Vec::new());
@@ -1230,7 +1361,6 @@ mod tests {
                 owner: String::new(),
                 source: "glyph3d-rs".to_string(),
                 blocked_reason: "urgent".to_string(),
-                blocked_by_decision: false,
                 updated_at: "2026-12-05T09:05:00Z".to_string(),
             },
         );

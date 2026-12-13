@@ -1,18 +1,18 @@
 //! Projecting the bus's canonical fleet view (`agent_wire::ManageView`, held by
 //! `agent-manager-core`'s model) straight onto the wall: the bus snapshot, Agent View sessions,
-//! agent offers, the Fleet panel's data, tasks, decisions and work. Every fact is the bus's;
-//! this only reshapes it.
+//! agent offers, the Fleet panel's data, tasks and work. Every fact is the bus's; this only
+//! reshapes it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use agent_manager_core::commands::{
     agent_offers as manager_agent_offers, cleanup_confirm as manager_cleanup_confirm,
-    task_cancel_confirm, task_offers as manager_task_offers, Offer as ManagerOffer,
+    task_cancel_confirm, task_done as manager_task_done, task_offers as manager_task_offers,
+    task_update_state as manager_task_update_state, Offer as ManagerOffer,
 };
 use agent_manager_core::{
     data as manager_data, history as manager_history, human_age, human_bytes, human_tokens,
-    usage as manager_usage, AgentRow, DecisionDetail, DecisionRow, SessionRow, Slice, TaskDetail,
-    TaskRow, View,
+    usage as manager_usage, AgentRow, SessionRow, Slice, TaskDetail, TaskRow, View,
 };
 use chrono::{DateTime, Local, Utc};
 use wall_core::agent_view::{AgentSession, ParentSessionMeta, WorkgroupMeta};
@@ -20,10 +20,10 @@ use wall_core::agent_views::AgentStreamFrame;
 use wall_core::bus::{AgentRecord, AgentsSnapshot, BusHostStatus, HostUnreachable};
 use wall_core::config::AgentSide;
 use wall_core::fleet::{
-    AgentOffers, FleetDataLine, FleetDecision, FleetDecisionDetail, FleetDecisionNote,
-    FleetDecisionOption, FleetFrictionHost, FleetFrictionRow, FleetHistoryRow, FleetPanelData,
-    FleetSessionRow, FleetTab, FleetTask, FleetTaskArtifact, FleetTaskDetail, FleetTaskNote,
-    FleetTaskRef, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState, TaskOffers,
+    AgentOffers, FleetDataLine, FleetFrictionHost, FleetFrictionRow, FleetHistoryRow,
+    FleetPanelData, FleetSessionRow, FleetTab, FleetTask, FleetTaskArtifact, FleetTaskDetail,
+    FleetTaskNote, FleetTaskRef, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState,
+    TaskOffers,
 };
 use wall_core::practice::{
     FleetPractice, PracticeAgentStatus, PracticeBaseline, PracticeChangelogEntry, PracticeCommit,
@@ -519,7 +519,6 @@ pub(crate) fn project_practice(view: &View) -> Option<FleetPractice> {
 pub(crate) fn project_fleet_panel_data(
     view: &View,
     task_details: &BTreeMap<String, TaskDetail>,
-    decision_details: &BTreeMap<String, DecisionDetail>,
     loaded_slices: &HashSet<Slice>,
     load_error: Option<&str>,
 ) -> FleetPanelData {
@@ -528,17 +527,28 @@ pub(crate) fn project_fleet_panel_data(
 
     let mut td_map = BTreeMap::new();
     for (i, row) in view.tasks.iter().enumerate() {
+        if is_report(row) {
+            continue;
+        }
         let mo = manager_task_offers(view, i);
-        let cancel_confirm = task_cancel_confirm(view, i, "")
+        // Closing takes a resolution a person writes on the task's page; asking the manager
+        // with one written says whether closing is open to them at all.
+        let cancel_confirm = task_cancel_confirm(view, i, RESOLUTION_PROBE)
             .map(|c| c.body)
             .unwrap_or_default();
         let offers = TaskOffers {
             claim: offer_to_state(&mo.claim),
             release: offer_to_state(&mo.release),
             unblock: offer_to_state(&mo.unblock),
-            to_review: offer_to_state(&mo.to_review),
-            done: offer_to_state(&mo.done),
-            cancel: offer_to_state(&mo.cancel),
+            reopen: offer_to_state(&mo.reopen),
+            done: offer_to_state(&manager_task_done(view, i, RESOLUTION_PROBE)),
+            cancel: offer_to_state(&manager_task_update_state(
+                view,
+                i,
+                "cancelled",
+                RESOLUTION_PROBE,
+                "",
+            )),
             cancel_confirm,
         };
         let detail_opt = task_details.get(&row.id);
@@ -551,7 +561,10 @@ pub(crate) fn project_fleet_panel_data(
                 parent_id: src.parent_id.clone(),
                 target_hosts: src.target_hosts.clone(),
                 installed_hosts: src.installed_hosts.clone(),
-                green_revision: src.green_revision.clone(),
+                check_rev: src.check_rev.clone(),
+                landed_rev: src.landed_rev.clone(),
+                resolution: src.resolution.clone(),
+                outcome: src.outcome.clone(),
                 created_by: src.created_by.clone(),
                 created_at: src.created_at.clone(),
                 closed_at: src.closed_at.clone(),
@@ -606,58 +619,6 @@ pub(crate) fn project_fleet_panel_data(
         );
     }
 
-    let mut dd_map = BTreeMap::new();
-    for row in &view.decisions {
-        let detail_opt = decision_details.get(&row.id);
-        let src = detail_opt.map(|d| &d.decision).unwrap_or(row);
-        dd_map.insert(
-            row.id.clone(),
-            FleetDecisionDetail {
-                options: src
-                    .options
-                    .iter()
-                    .map(|o| FleetDecisionOption {
-                        key: o.key.clone(),
-                        label: o.label.clone(),
-                        detail: o.detail.clone(),
-                    })
-                    .collect(),
-                recommendation: src.recommendation.clone(),
-                needs: src.needs.clone(),
-                asked_by: src.asked_by.clone(),
-                asked_at: src.asked_at.clone(),
-                answer_verbatim: src.answer_verbatim.clone(),
-                answer_kind: src.answer_kind.clone(),
-                chosen_option: src.chosen_option.clone(),
-                answered_by: src.answered_by.clone(),
-                answered_host: src.answered_host.clone(),
-                answered_at: src.answered_at.clone(),
-                proof_kind: src.proof_kind.clone(),
-                relayed_from_host: src.relayed_from_host.clone(),
-                relayed_msg_ref: src.relayed_msg_ref.clone(),
-                recorded_after_fact: src.recorded_after_fact,
-                relayed_msg_at: src.relayed_msg_at.clone(),
-                note_count: src.note_count,
-                notes: detail_opt
-                    .map(|d| {
-                        d.notes
-                            .iter()
-                            .map(|n| FleetDecisionNote {
-                                author: n.author.clone(),
-                                host: n.host.clone(),
-                                body: n.body.clone(),
-                                created_at: n.created_at.clone(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                shared_msg_decisions: detail_opt
-                    .map(|d| d.shared_msg_decisions.clone())
-                    .unwrap_or_default(),
-            },
-        );
-    }
-
     let mut sessions = Vec::new();
     let mut sessions_omitted = 0;
     if loaded_slices.contains(&Slice::Sessions) {
@@ -704,6 +665,7 @@ pub(crate) fn project_fleet_panel_data(
                 .iter()
                 .map(|f| FleetFrictionRow {
                     id: f.id,
+                    item_id: f.item_id.clone(),
                     kind: f.kind.clone(),
                     status: f.status.clone(),
                     summary: f.summary.clone(),
@@ -712,7 +674,6 @@ pub(crate) fn project_fleet_panel_data(
                     created_at: f.created_at.clone(),
                     age: human_age(&f.created_at, now),
                     votes: f.votes,
-                    links: f.links.clone(),
                     resolution: f.resolution.clone(),
                 })
                 .collect();
@@ -849,7 +810,6 @@ pub(crate) fn project_fleet_panel_data(
     for tab in FleetTab::ALL {
         let ready = match tab {
             FleetTab::Tasks => loaded_slices.contains(&Slice::Tasks),
-            FleetTab::Decisions => loaded_slices.contains(&Slice::Decisions),
             FleetTab::Sessions => loaded_slices.contains(&Slice::Sessions),
             FleetTab::Friction => loaded_slices.contains(&Slice::Friction),
             FleetTab::Practice => loaded_slices.contains(&Slice::Practice),
@@ -864,10 +824,7 @@ pub(crate) fn project_fleet_panel_data(
 
     FleetPanelData {
         task_details: td_map,
-        decision_details: dd_map,
         tasks_error: view.tasks_error.clone(),
-        decisions_error: view.decisions_error.clone(),
-        stage_display: view.stage_display,
         sessions,
         sessions_omitted,
         friction,
@@ -909,32 +866,31 @@ pub(crate) fn task_row_to_fleet_task(row: &TaskRow) -> FleetTask {
         owner,
         source: row.source.clone(),
         blocked_reason: row.blocked_reason.clone(),
-        blocked_by_decision: row.blocked_by_decision,
         updated_at: row.updated_at.clone(),
     }
 }
 
-/// Project one `agent_manage::DecisionRow` into plain-data [`FleetDecision`].
-pub(crate) fn decision_row_to_fleet_decision(row: &DecisionRow) -> FleetDecision {
-    FleetDecision {
-        id: row.id.clone(),
-        item_id: row.item_id.clone(),
-        kind: row.kind.clone(),
-        blocking: row.blocking,
-        question: row.question.clone(),
-        status: row.status.clone(),
-    }
+/// A resolution standing in for the one a person writes, when asking the manager whether
+/// closing a task (done, cancelled) is open at all: never sent.
+const RESOLUTION_PROBE: &str = "(written on the task's page)";
+
+/// Whether `row` is a report (`kind = report`, the work store's schema v3): reports show in
+/// the Friction tab (the hub's `friction` slice) and close through `friction resolve`, so the
+/// Tasks list leaves them out.
+pub(crate) fn is_report(row: &TaskRow) -> bool {
+    row.kind == "report"
 }
 
-/// Project `agent_manager_core`'s `tasks` and `decisions` slices onto plain-data [`FleetWork`].
+/// Project `agent_manager_core`'s `tasks` slice onto plain-data [`FleetWork`] (its tasks; its
+/// reports are the Friction tab's).
 pub(crate) fn view_to_fleet_work(view: &View, known: bool, stale: bool) -> FleetWork {
     FleetWork {
         tasks_host: view.tasks_host.clone(),
-        tasks: view.tasks.iter().map(task_row_to_fleet_task).collect(),
-        decisions: view
-            .decisions
+        tasks: view
+            .tasks
             .iter()
-            .map(decision_row_to_fleet_decision)
+            .filter(|t| !is_report(t))
+            .map(task_row_to_fleet_task)
             .collect(),
         known,
         stale,

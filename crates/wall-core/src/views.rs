@@ -35,10 +35,10 @@ pub enum ShellView {
     Wall,
     /// The fleet's agents that are not on the wall, to attach.
     Agents,
-    /// The fleet's tasks, by state.
+    /// The fleet's tasks, by state. (`decisions`, a view until the work store's schema v3
+    /// removed decisions, reads back as this one from a store saved before.)
+    #[serde(alias = "decisions")]
     Tasks,
-    /// The decisions asked of a person.
-    Decisions,
     /// The agents' sessions, by host.
     Sessions,
     /// The friction agents filed about their tools.
@@ -55,11 +55,10 @@ pub enum ShellView {
 
 impl ShellView {
     /// Every view, in the activity bar's order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Wall,
         Self::Agents,
         Self::Tasks,
-        Self::Decisions,
         Self::Sessions,
         Self::Friction,
         Self::Practice,
@@ -80,7 +79,6 @@ impl ShellView {
             Self::Wall => "wall",
             Self::Agents => "agents",
             Self::Tasks => "tasks",
-            Self::Decisions => "decisions",
             Self::Sessions => "sessions",
             Self::Friction => "friction",
             Self::Practice => "practice",
@@ -96,7 +94,6 @@ impl ShellView {
             Self::Wall => "Wall",
             Self::Agents => "Agents",
             Self::Tasks => "Tasks",
-            Self::Decisions => "Decisions",
             Self::Sessions => "Sessions",
             Self::Friction => "Friction",
             Self::Practice => "Practice",
@@ -111,7 +108,6 @@ impl ShellView {
             Self::Wall => Icon::Wall,
             Self::Agents => Icon::Agents,
             Self::Tasks => Icon::Tasks,
-            Self::Decisions => Icon::Decisions,
             Self::Sessions => Icon::Sessions,
             Self::Friction => Icon::Friction,
             Self::Practice => Icon::Practice,
@@ -126,7 +122,6 @@ impl ShellView {
         match self {
             Self::Wall | Self::Agents => None,
             Self::Tasks => Some(FleetTab::Tasks),
-            Self::Decisions => Some(FleetTab::Decisions),
             Self::Sessions => Some(FleetTab::Sessions),
             Self::Friction => Some(FleetTab::Friction),
             Self::Practice => Some(FleetTab::Practice),
@@ -152,12 +147,8 @@ pub enum Confirm {
     Cleanup(String),
     /// Cancelling a task.
     Cancel(String),
-    /// Staging the drafted answer to a decision in a terminal.
-    Answer(String),
     /// Untracking a session (`<host>/<harness>:<id>`, as its detail page is named).
     Untrack(String),
-    /// Resolving a friction record linked across hosts (`<host>/<number>`), with the note.
-    Resolve(String),
     /// Pruning this host's agent data older than so many days, as the dry run showed.
     Prune(u32),
     /// Saving the edit of a practice file (its path).
@@ -168,8 +159,8 @@ pub enum Confirm {
     PracticeDecline(i64),
 }
 
-/// A note a person writes for one item (a friction record's resolution), kept by the wall
-/// while they write it.
+/// A note a person writes for one item (a friction record's or a task's resolution), kept
+/// by the wall while they write it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NoteDraft {
@@ -190,32 +181,6 @@ impl NoteDraft {
     }
 }
 
-/// A person's answer to a decision, while they write it: kept by the wall, so it survives
-/// the panel closing and a redraw, and the dialog stages exactly what they wrote.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AnswerDraft {
-    pub decision: String,
-    /// The chosen option's key, or empty.
-    pub option: String,
-    /// Verbatim, as typed.
-    pub text: String,
-}
-
-impl AnswerDraft {
-    /// This draft when it answers `decision`, else an empty one.
-    fn of(&self, decision: &str) -> Self {
-        if self.decision == decision {
-            self.clone()
-        } else {
-            Self {
-                decision: decision.to_owned(),
-                ..Self::default()
-            }
-        }
-    }
-}
-
 /// How the Agents view orders its rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -228,7 +193,7 @@ pub enum AgentSort {
 }
 
 /// What the shell shows: the open view, the item whose detail page is open, the sort, the
-/// folded sections, the filter, a dialog, and a decision's answer as it is written.
+/// folded sections, the filter, a dialog, and a resolution as it is written.
 ///
 /// The wall's store keeps it (`shell`), so the panel opens as it was left. What a person is
 /// in the middle of (the filter, a dialog, a draft) is not kept: it would come back stale.
@@ -237,7 +202,7 @@ pub enum AgentSort {
 pub struct ShellState {
     pub view: Option<ShellView>,
     /// The item whose detail page is open in the view: an agent (its `name` or `name@host`)
-    /// in the Wall's and the Agents', a task's or a decision's id in theirs.
+    /// in the Wall's and the Agents', a task's id in the Tasks'.
     pub detail: Option<String>,
     pub sort: AgentSort,
     pub folded: BTreeSet<String>,
@@ -248,10 +213,8 @@ pub struct ShellState {
     pub confirm: Option<Confirm>,
     /// The activity bar shows each view's name beside its icon.
     pub rail_wide: bool,
-    /// Tasks and Decisions list the closed and answered too.
+    /// Tasks list the closed too.
     pub show_closed: bool,
-    #[serde(skip)]
-    pub answer: AnswerDraft,
     #[serde(skip)]
     pub note: NoteDraft,
     /// A practice file's edit and a proposal, as they are written.
@@ -268,7 +231,6 @@ impl ShellState {
         Self {
             filter: String::new(),
             confirm: None,
-            answer: AnswerDraft::default(),
             note: NoteDraft::default(),
             practice: PracticeDrafts::default(),
             ..self.clone()
@@ -285,7 +247,7 @@ pub enum ShellCmd {
     Toggle(ShellView),
     /// Open an agent's detail page (its `name` or `name@host`).
     Agent(String),
-    /// Open a task's or a decision's detail page, in its view.
+    /// Open an item's detail page (a task's, a session's, …), in its view.
     Item(ShellView, String),
     /// Back from a detail page to its list.
     Back,
@@ -293,20 +255,10 @@ pub enum ShellCmd {
     /// Fold or unfold a section.
     Fold(String),
     Filter(String),
-    /// List the closed tasks and answered decisions too (`true`), or only the open.
+    /// List the closed tasks too (`true`), or only the open.
     ShowClosed(bool),
     /// Ask a person to confirm something (a dialog).
     Confirm(Confirm),
-    /// Choose an option for a decision's answer, or unchoose it when it is the chosen one.
-    AnswerOption {
-        decision: String,
-        key: String,
-    },
-    /// The answer's text, as typed.
-    AnswerText {
-        decision: String,
-        text: String,
-    },
     /// The note for an item, as typed.
     Note {
         item: String,
@@ -372,22 +324,8 @@ impl ShellState {
             ShellCmd::Width(width) => {
                 self.width = width.map(|w| w.clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH));
             }
-            ShellCmd::AnswerOption { decision, key } => {
-                let mut draft = self.answer.of(&decision);
-                draft.option = if draft.option == key {
-                    String::new()
-                } else {
-                    key
-                };
-                self.answer = draft;
-            }
             ShellCmd::Note { item, text } => self.note = NoteDraft { item, text },
             ShellCmd::Practice(cmd) => self.practice.apply(cmd),
-            ShellCmd::AnswerText { decision, text } => {
-                let mut draft = self.answer.of(&decision);
-                draft.text = text;
-                self.answer = draft;
-            }
         }
     }
 }
@@ -416,8 +354,7 @@ pub struct ShellInput<'a> {
     pub mode: Option<crate::run_mode::ModeButton>,
     pub restart: Option<crate::run_mode::ModeButton>,
     pub open_tasks: Option<usize>,
-    pub open_decisions: Option<usize>,
-    /// The fleet's tasks and decisions, once read.
+    /// The fleet's tasks, once read.
     pub work: Option<&'a FleetWork>,
     /// Their details (bodies, notes, offers, options), as far as read.
     pub work_data: &'a FleetPanelData,
@@ -960,12 +897,6 @@ fn activity_bar(input: &ShellInput<'_>) -> ActivityBar {
                 "Tasks",
                 count_badge(input.open_tasks, Tone::Neutral),
             ),
-            view_item(
-                ShellView::Decisions,
-                Icon::Decisions,
-                "Decisions",
-                count_badge(input.open_decisions, Tone::Warn),
-            ),
         ]
         .into_iter()
         .chain(
@@ -1132,35 +1063,21 @@ fn confirm_dialog(input: &ShellInput<'_>, what: &Confirm) -> ui_kit::Modal {
             Action::new("cleanup", "Clean up", verb(["wall.agent.cleanup", target]))
                 .tone(Tone::Error),
         ),
-        Confirm::Cancel(task) => (
-            format!("cancel:{task}"),
-            format!("Cancel {task}?"),
-            vec![text(work::cancel_confirm(input, task), false)],
-            Action::new(
-                "cancel-task",
-                "Cancel task",
-                verb(["wall.task.update", task, "--state", "cancelled"]),
-            )
-            .tone(Tone::Error),
-        ),
-        Confirm::Answer(decision) => {
-            let draft = input.state.answer.of(decision);
+        Confirm::Cancel(task) => {
+            let resolution = input.state.note.of(task).trim().to_owned();
             (
-                format!("answer:{decision}"),
-                format!("Stage the answer to {decision}?"),
+                format!("cancel:{task}"),
+                format!("Cancel {task}?"),
                 vec![
-                    text(crate::fleet::DECIDE_ANSWER_PERSON_NOTE.to_owned(), false),
-                    text(
-                        crate::fleet::decide_answer_preview(
-                            decision,
-                            &draft.option,
-                            draft.text.trim(),
-                        ),
-                        true,
-                    ),
+                    text(work::cancel_confirm(input, task), false),
+                    text(resolution.clone(), false),
                 ],
-                Action::new("stage", "Stage in terminal", work::answer_intent(&draft))
-                    .tone(Tone::Warn),
+                Action::new(
+                    "cancel-task",
+                    "Cancel task",
+                    work::cancel_intent(task, &resolution),
+                )
+                .tone(Tone::Error),
             )
         }
         Confirm::Untrack(id) => {
@@ -1212,45 +1129,20 @@ fn confirm_dialog(input: &ShellInput<'_>, what: &Confirm) -> ui_kit::Modal {
         Confirm::PracticeSave(path) => return practice::save_dialog(input, path),
         Confirm::PracticeAccept(id) => return practice::answer_dialog(input, *id, true),
         Confirm::PracticeDecline(id) => return practice::answer_dialog(input, *id, false),
-        Confirm::Resolve(id) => {
-            let note = input.state.note.of(id).trim().to_owned();
-            let (links, number) = ops::friction(input, id).map_or_else(
-                || (String::new(), id.clone()),
-                |(_, r)| (r.links.join(", "), r.id.to_string()),
-            );
-            (
-                format!("resolve:{id}"),
-                format!("Resolve #{number}?"),
-                vec![
-                    text(
-                        format!("It is linked across hosts ({links}); this resolves it here only."),
-                        false,
-                    ),
-                    text(note.clone(), false),
-                ],
-                Action::new("resolve", "Resolve", ops::resolve_intent(&number, &note))
-                    .tone(Tone::Ok),
-            )
-        }
     };
     // A dialog asked for by a typed verb gets the checks its page's button has: with nothing
     // to send, it says why and offers Cancel alone.
     let refusal = match what {
-        Confirm::Answer(decision) => input
+        Confirm::Cancel(task) => input
             .state
-            .answer
-            .of(decision)
-            .text
+            .note
+            .of(task)
             .trim()
             .is_empty()
-            .then_some("There is no answer written for it."),
+            .then_some("There is no resolution written for it."),
         Confirm::Untrack(item) => (!ops::session(input, item)
             .is_some_and(|s| s.local && !s.untracked && !s.session_id.is_empty()))
         .then_some("This host has no tracked session by that name."),
-        Confirm::Resolve(item) => (!ops::friction(input, item).is_some_and(|(h, r)| {
-            h.local && r.is_open() && !input.state.note.of(item).trim().is_empty()
-        }))
-        .then_some("There is no open record here by that name with a note written for it."),
         _ => None,
     };
     let (blocks, actions) = match refusal {
@@ -1274,7 +1166,6 @@ pub fn shell(input: &ShellInput<'_>) -> Shell {
         let detail = state.detail.as_deref().and_then(|id| match view {
             ShellView::Wall | ShellView::Agents => agent_detail(input, id),
             ShellView::Tasks => work::task_detail(input, id),
-            ShellView::Decisions => work::decision_detail(input, id),
             ShellView::Sessions => ops::session_detail(input, id),
             ShellView::Friction => ops::friction_detail(input, id),
             ShellView::Practice => practice::practice_detail(input, id),
@@ -1288,7 +1179,6 @@ pub fn shell(input: &ShellInput<'_>) -> Shell {
                     ShellView::Wall => wall_list(input),
                     ShellView::Agents => agents_list(input),
                     ShellView::Tasks => work::tasks_list(input),
-                    ShellView::Decisions => work::decisions_list(input),
                     ShellView::Sessions => ops::sessions_list(input),
                     ShellView::Friction => ops::friction_list(input),
                     ShellView::Practice => practice::practice_list(input),
@@ -1371,7 +1261,6 @@ mod tests {
             mode: None,
             restart: None,
             open_tasks: None,
-            open_decisions: None,
             work: None,
             work_data: &NO_WORK_DATA,
             settings_open: false,
@@ -1623,27 +1512,13 @@ mod tests {
             owner: owner.into(),
             ..crate::fleet::FleetTask::default()
         };
-        let decision =
-            |id: &str, item: &str, blocking: bool, status: &str| crate::fleet::FleetDecision {
-                id: id.into(),
-                item_id: item.into(),
-                blocking,
-                question: format!("Ship {id}?\nMore context."),
-                status: status.into(),
-                ..crate::fleet::FleetDecision::default()
-            };
         FleetWork {
             tasks_host: "hub".into(),
             tasks: vec![
                 task("hub-t1", "Fresh work", "open", ""),
-                task("hub-t2", "Being built", "in_progress", "lead@hub"),
+                task("hub-t2", "Being built", "active", "lead@hub"),
                 task("hub-t3", "Waits on a call", "blocked", "ui@hub"),
                 task("hub-t4", "Long gone", "done", "lead@hub"),
-            ],
-            decisions: vec![
-                decision("hub-d1", "hub-t3", true, "open"),
-                decision("hub-d2", "", false, "open"),
-                decision("hub-d3", "hub-t4", false, "answered"),
             ],
             known: true,
             stale: false,
@@ -1652,32 +1527,13 @@ mod tests {
 
     fn work_data() -> FleetPanelData {
         let mut data = FleetPanelData::default();
-        data.decision_details.insert(
-            "hub-d1".into(),
-            crate::fleet::FleetDecisionDetail {
-                options: vec![
-                    crate::fleet::FleetDecisionOption {
-                        key: "A".into(),
-                        label: "Ship it".into(),
-                        detail: String::new(),
-                    },
-                    crate::fleet::FleetDecisionOption {
-                        key: "B".into(),
-                        label: "Hold".into(),
-                        detail: "until review".into(),
-                    },
-                ],
-                recommendation: "A: it is green".into(),
-                ..crate::fleet::FleetDecisionDetail::default()
-            },
-        );
-        data.decision_details.insert(
-            "hub-d3".into(),
-            crate::fleet::FleetDecisionDetail {
-                answer_verbatim: "yes, ship".into(),
-                chosen_option: "A".into(),
-                answered_by: "a person".into(),
-                ..crate::fleet::FleetDecisionDetail::default()
+        data.task_details.insert(
+            "hub-t4".into(),
+            crate::fleet::FleetTaskDetail {
+                resolution: "shipped in abc1234".into(),
+                outcome: "commit".into(),
+                offers: FleetPanelData::fallback_task_offers(&work().tasks[3]),
+                ..crate::fleet::FleetTaskDetail::default()
             },
         );
         data
@@ -1713,7 +1569,7 @@ mod tests {
             titles(panel_list(&s)),
             vec![
                 ("Blocked".into(), vec!["Waits on a call".into()]),
-                ("In progress".into(), vec!["Being built".into()]),
+                ("Active".into(), vec!["Being built".into()]),
                 ("Open".into(), vec!["Fresh work".into()]),
             ]
         );
@@ -1735,7 +1591,7 @@ mod tests {
         state.apply(ShellCmd::Filter("built".into()));
         assert_eq!(
             titles(panel_list(&build(&state))),
-            vec![("In progress".into(), vec!["Being built".into()])]
+            vec![("Active".into(), vec!["Being built".into()])]
         );
 
         // Before the work is read the list says so.
@@ -1747,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_task_offers_its_decision_and_cancelling_asks_first() {
+    fn a_blocked_task_unblocks_and_closing_it_takes_a_resolution() {
         let (bus, groups, work, data) = (bus(), HashMap::new(), work(), work_data());
         let mut state = ShellState::default();
         state.apply(ShellCmd::Item(ShellView::Tasks, "hub-t3".into()));
@@ -1766,13 +1622,45 @@ mod tests {
         assert_eq!(title, "Blocked");
         assert_eq!(
             actions[0].intent,
-            Intent::verb(["wall.view.decision", "hub-d1"])
+            Intent::verb(["wall.task.update", "hub-t3", "--unblock"])
         );
+        // Done and Cancel wait on a resolution; the page asks for one.
         let ids: Vec<&str> = page.actions.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, ["release", "cancel"], "what the fallback offers allow");
-        assert!(
-            page.actions.iter().all(|a| !a.primary),
-            "no step forward to fill"
+        assert_eq!(ids, ["release"], "nothing closes before a resolution");
+        let field = page
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Field(f) => Some(f),
+                _ => None,
+            })
+            .expect("a resolution field");
+        assert_eq!(field.intent, Intent::verb(["wall.view.note", "hub-t3"]));
+
+        // A cancel dialog asked for by a typed verb before a resolution says why.
+        state.apply(ShellCmd::Confirm(Confirm::Cancel("hub-t3".into())));
+        let modal = build(&state).modal.expect("the dialog");
+        assert!(modal.actions.iter().all(|a| a.id == "cancel"));
+        state.apply(ShellCmd::Dismiss);
+
+        let words = "superseded by hub-t9  ";
+        state.apply(ShellCmd::Note {
+            item: "hub-t3".into(),
+            text: words.into(),
+        });
+        let s = build(&state);
+        let page = panel_detail(&s);
+        let ids: Vec<&str> = page.actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["done", "release", "cancel"]);
+        assert!(page.actions[0].primary, "done is the step forward");
+        assert_eq!(
+            page.actions[0].intent,
+            Intent::verb([
+                "wall.task.done",
+                "hub-t3",
+                "--resolution",
+                "superseded by hub-t9"
+            ])
         );
         let cancel = page.actions.iter().find(|a| a.id == "cancel").unwrap();
         assert_eq!(
@@ -1787,14 +1675,18 @@ mod tests {
         let yes = modal.actions.iter().find(|a| a.primary).unwrap();
         assert_eq!(
             yes.intent,
-            Intent::verb(["wall.task.update", "hub-t3", "--state", "cancelled"])
+            Intent::verb([
+                "wall.task.update",
+                "hub-t3",
+                "--state",
+                "cancelled",
+                "--resolution",
+                "superseded by hub-t9"
+            ])
         );
 
-        // A decision's link to its task opens the task's page in the Tasks view; an agent's
-        // page opens in the Wall's from it.
+        // An agent's page opens in the Wall's from a task's.
         state.apply(ShellCmd::Dismiss);
-        state.apply(ShellCmd::Item(ShellView::Decisions, "hub-d1".into()));
-        assert_eq!(state.view, Some(ShellView::Decisions));
         state.apply(ShellCmd::Agent("ui@hub".into()));
         assert_eq!(
             (state.view, state.detail.as_deref()),
@@ -1803,116 +1695,39 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_drafts_an_answer_and_stages_exactly_what_was_written() {
+    fn a_closed_task_shows_its_resolution_and_reopens() {
         let (bus, groups, work, data) = (bus(), HashMap::new(), work(), work_data());
         let mut state = ShellState::default();
-        state.apply(ShellCmd::Open(ShellView::Decisions));
-        let build = |state: &ShellState| {
-            let mut i = input(state, &bus, &[], &groups);
-            i.work = Some(&work);
-            i.work_data = &data;
-            shell(&i)
-        };
-        assert_eq!(
-            titles(panel_list(&build(&state))),
-            vec![
-                ("Blocking work".into(), vec!["Ship hub-d1?".into()]),
-                ("Open".into(), vec!["Ship hub-d2?".into()]),
-            ]
-        );
-
-        state.apply(ShellCmd::Item(ShellView::Decisions, "hub-d1".into()));
-        let s = build(&state);
-        let page = panel_detail(&s);
-        assert!(page.actions.is_empty(), "nothing to stage before words");
-        let options = page
-            .blocks
-            .iter()
-            .find_map(|b| match b {
-                Block::Rows { title, rows, .. } if title == "Options" => Some(rows),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            options[1].open,
-            Some(Intent::verb(["wall.view.answer", "option", "hub-d1", "B"]))
-        );
-        let field = page
-            .blocks
-            .iter()
-            .find_map(|b| match b {
-                Block::Field(f) => Some(f),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            field.intent,
-            Intent::verb(["wall.view.answer", "text", "hub-d1"])
-        );
-
-        state.apply(ShellCmd::AnswerOption {
-            decision: "hub-d1".into(),
-            key: "B".into(),
-        });
-        let text = "hold: \"review\" first  ";
-        state.apply(ShellCmd::AnswerText {
-            decision: "hub-d1".into(),
-            text: text.into(),
-        });
-        let s = build(&state);
-        let page = panel_detail(&s);
-        assert_eq!(
-            page.actions[0].intent,
-            Intent::verb(["wall.view.confirm", "answer", "hub-d1"])
-        );
-        state.apply(ShellCmd::Confirm(Confirm::Answer("hub-d1".into())));
-        let modal = build(&state).modal.expect("the dialog");
-        let stage = modal.actions.iter().find(|a| a.primary).unwrap();
-        assert_eq!(
-            stage.intent,
-            Intent::verb([
-                "wall.decision.answer",
-                "hub-d1",
-                "--option",
-                "B",
-                "--",
-                "hold: \"review\" first"
-            ])
-        );
-        assert_eq!(
-            crate::router::format_palette_verb_line(&stage.intent.0),
-            "wall.decision.answer hub-d1 --option B -- hold: \"review\" first",
-            "the words go unquoted after `--`"
-        );
-
-        // Choosing the chosen option again unchooses it; another decision's draft starts
-        // empty and replaces this one.
-        state.apply(ShellCmd::AnswerOption {
-            decision: "hub-d1".into(),
-            key: "B".into(),
-        });
-        assert_eq!(state.answer.option, "");
-        state.apply(ShellCmd::AnswerText {
-            decision: "hub-d2".into(),
-            text: "no".into(),
-        });
-        assert_eq!(
-            state.answer.of("hub-d1"),
-            AnswerDraft {
-                decision: "hub-d1".into(),
-                ..AnswerDraft::default()
-            }
-        );
-
-        // An answered decision shows its answer, and drafts nothing.
-        state.apply(ShellCmd::Item(ShellView::Decisions, "hub-d3".into()));
-        let s = build(&state);
+        state.apply(ShellCmd::Item(ShellView::Tasks, "hub-t4".into()));
+        let mut i = input(&state, &bus, &[], &groups);
+        i.work = Some(&work);
+        i.work_data = &data;
+        let s = shell(&i);
         let page = panel_detail(&s);
         assert!(page.blocks.iter().any(|b| matches!(
             b,
-            Block::Callout { title, body: Some(body), .. } if title == "Answered" && body == "yes, ship"
+            Block::Text { title: Some(t), body, .. }
+                if t == "Resolution · commit" && body == "shipped in abc1234"
         )));
         assert!(!page.blocks.iter().any(|b| matches!(b, Block::Field(_))));
+        let ids: Vec<&str> = page.actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["reopen"]);
+        assert_eq!(
+            page.actions[0].intent,
+            Intent::verb(["wall.task.update", "hub-t4", "--state", "open"])
+        );
+    }
+
+    /// A store saved while Decisions was a view (before the work store's schema v3) reads
+    /// back on the Tasks view rather than failing to load.
+    #[test]
+    fn a_saved_decisions_view_reads_back_as_tasks() {
+        let state: ShellState =
+            serde_json::from_str(r#"{"view":"decisions","detail":"hub-d1"}"#).unwrap();
+        assert_eq!(state.view, Some(ShellView::Tasks));
+        let tab: FleetTab = serde_json::from_str(r#""decisions""#).unwrap();
+        assert_eq!(tab, FleetTab::Tasks);
+        assert_eq!(ShellView::parse("decisions"), None, "no verb opens it");
     }
 
     /// `wall.view width` takes px within the panel's limits, or `default`; the reply says

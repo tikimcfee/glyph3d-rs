@@ -707,13 +707,8 @@ fn view_for(st: &State, payload: &serde_json::Value) -> ManageView {
             hv.roster = None;
         }
     }
-    if !only.is_empty() {
-        if !only.contains(&Slice::Tasks) {
-            view.tasks.clear();
-        }
-        if !only.contains(&Slice::Decisions) {
-            view.decisions.clear();
-        }
+    if !only.is_empty() && !only.contains(&Slice::Tasks) {
+        view.tasks.clear();
     }
     view
 }

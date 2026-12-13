@@ -80,10 +80,10 @@ fn each_fleet_verb_sends_its_typed_bus_request() {
             &["hub-t-open", "claim"],
         ),
         (
-            "wall.task.update hub-t8 --state review --note \"ready\"",
+            "wall.task.update hub-t8 --state cancelled --resolution \"superseded by hub-t9\"",
             "tasks",
             "tasks",
-            &["hub-t8", "review", "ready"],
+            &["hub-t8", "cancelled", "superseded by hub-t9"],
         ),
         (
             "wall.task.update hub-t8 --note \"just a note\"",
@@ -92,16 +92,25 @@ fn each_fleet_verb_sends_its_typed_bus_request() {
             &["hub-t8", "just a note"],
         ),
         (
-            "wall.task.done hub-t8 --note \"landed\"",
+            "wall.task.done hub-t8 --resolution \"landed in abc1234\"",
             "tasks",
             "tasks",
-            &["hub-t8", "landed"],
+            &[
+                "hub-t8",
+                r#""action":"done""#,
+                r#""resolution":"landed in abc1234""#,
+            ],
         ),
+        // A friction record resolves the hub report behind it in the task store.
         (
-            "wall.decision.answer hub-d17 --option A -- Option A stands",
-            "stage",
-            "",
-            &["agent decide answer --option=A -- hub-d17 'Option A stands'"],
+            "wall.friction.resolve 14 \"-leading dash note\"",
+            "tasks",
+            "tasks",
+            &[
+                r#""id":"hub-t14""#,
+                r#""action":"done""#,
+                "-leading dash note",
+            ],
         ),
     ];
     for (verb, op, target, wants) in cases {
@@ -115,20 +124,23 @@ fn each_fleet_verb_sends_its_typed_bus_request() {
         for want in *wants {
             assert!(payload.contains(want), "{verb}: {want} not in {payload}");
         }
-        assert!(
-            !payload.contains("\"decide_answer\""),
-            "a decision answer is staged for a person, never answered directly"
-        );
+        if req.rpc == "tasks" {
+            assert_eq!(
+                req.payload["schema"],
+                serde_json::json!(3),
+                "{verb}: a task request speaks the work store's schema v3"
+            );
+        }
     }
     rig.pump_until("the last action's words", |r| {
         r.wall.fleet_data().last_action_output.is_some()
     });
 }
 
-/// The local-only manage ops and friction resolve go to this host's bus (target local), with
-/// the dry-run flag always on the wire; the prune preview quotes what the bus says it would do.
+/// The local-only manage ops go to this host's bus (target local), with the dry-run flag always
+/// on the wire; the prune preview quotes what the bus says it would do.
 #[test]
-fn local_manage_ops_and_friction_resolve_go_to_this_hosts_bus() {
+fn local_manage_ops_go_to_this_hosts_bus() {
     let mut rig = seeded_rig();
     let cases: &[(&str, &str, &[&str])] = &[
         ("wall.fleet.backup", "manage_backup", &[]),
@@ -151,11 +163,6 @@ fn local_manage_ops_and_friction_resolve_go_to_this_hosts_bus() {
             "wall.fleet.track agy:sess-untracked",
             "manage_track",
             &["agy:sess-untracked"],
-        ),
-        (
-            "wall.friction.resolve 14 \"-leading dash note\"",
-            "friction_resolve",
-            &[r#""id":14"#, "-leading dash note"],
         ),
     ];
     for (verb, op, wants) in cases {
@@ -197,8 +204,10 @@ fn refused_verbs_ask_the_bus_nothing() {
         "wall.agent.deny --all",
         "wall.task.claim",
         "wall.task.update hub-t8",
-        "wall.decision.answer hub-d17",
-        "wall.decision.answer hub-d17 --option A missing-double-dash",
+        "wall.task.update hub-t8 --resolution no-state",
+        "wall.task.done hub-t8",
+        "wall.task.done hub-t8 --note old-flag",
+        "wall.decision.answer hub-d17 -- decisions are gone",
         "wall.friction.resolve 14",
         "wall.friction.resolve 0 zero-id",
         "wall.fleet.prune 0",
@@ -216,8 +225,15 @@ fn refused_verbs_ask_the_bus_nothing() {
             "now waiting on 'Bash'",
         ),
         ("wall.task.update hub-t8 --unblock", "not blocked"),
-        ("wall.decision.answer hub-d10 -- too late", ""),
-        ("wall.decision.answer hub-d17 --option Z -- unknown opt", ""),
+        (
+            "wall.task.update hub-t8 --state review",
+            "states are open, active",
+        ),
+        ("wall.task.update hub-t8 --state in_progress", "use active"),
+        (
+            "wall.task.update hub-t8 --state cancelled",
+            "cancel needs a resolution",
+        ),
         ("wall.agent.approve nobody@laptop-2", "unknown agent"),
     ] {
         let reply = rig.agents.run_verb(&mut rig.wall, verb);
@@ -247,33 +263,25 @@ fn refused_verbs_ask_the_bus_nothing() {
     assert!(rig.bus.requests().is_empty(), "{:?}", rig.bus.requests());
 }
 
-/// Decision answers reach the stage request verbatim, from a raw line (`--option` after `--`,
-/// quotes, backslashes, a leading `-`) and from a `call` bundle.
+/// A resolution reaches the task request verbatim, from a raw line (quotes, a leading `-`) and
+/// from a `call` bundle.
 #[test]
-fn decision_answers_are_staged_verbatim() {
+fn resolutions_go_verbatim() {
     let mut rig = seeded_rig();
     let req = sent(
         &mut rig,
-        r#"wall.decision.answer hub-d17 --option A -- -say "hi" \path --option B"#,
+        r#"wall.task.done hub-t8 --resolution "-said \"hi\" twice""#,
     );
-    assert_eq!(req.rpc, "stage");
-    assert_eq!(
-        req.payload["text"],
-        r#"agent decide answer --option=A -- hub-d17 '-say "hi" \path --option B'"#
-    );
+    assert_eq!(req.payload["resolution"], r#"-said "hi" twice"#);
     let call = wall_core::router::encode_call_invocation(&[
-        "wall.decision.answer".to_string(),
-        "hub-d17".to_string(),
-        "--option".to_string(),
-        "B".to_string(),
-        "--".to_string(),
+        "wall.task.done".to_string(),
+        "hub-t-blocked".to_string(),
+        "--resolution".to_string(),
         r#"-keep "spaces" and \slash"#.to_string(),
     ]);
     let req = sent(&mut rig, &call);
-    assert_eq!(
-        req.payload["text"],
-        r#"agent decide answer --option=B -- hub-d17 '-keep "spaces" and \slash'"#
-    );
+    assert_eq!(req.payload["id"], "hub-t-blocked");
+    assert_eq!(req.payload["resolution"], r#"-keep "spaces" and \slash"#);
 }
 
 /// What the bus answers is what the wall says: the reply's output, or its error.

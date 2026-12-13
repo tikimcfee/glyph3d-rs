@@ -17,27 +17,27 @@ fn asks_for(only: &serde_json::Value, slice: &str) -> bool {
         .is_some_and(|a| a.iter().any(|s| s == slice))
 }
 
+/// The open tasks in `rich_action_test_view` (its report left out).
+const OPEN_TASKS: usize = 3;
+
 fn work(rig: &Rig) -> wall_core::fleet::FleetWork {
     rig.wall.fleet_work().cloned().unwrap_or_default()
 }
 
-/// `tasks` and `decisions` are read only while the feed runs and something shows work (the
-/// Tasks or Decisions tab, the topbar badge, a team chip); idle reads nothing, and the last known
-/// work stays, marked stale (hub-d17 option A).
+/// `tasks` is read only while the feed runs and something shows work (the Tasks tab, a team
+/// chip); idle reads nothing, and the last known work stays, marked stale (hub-d17 option A).
 #[test]
 fn work_slices_are_read_only_while_something_shows_work() {
     let mut rig = Rig::new("laptop-2", rich_action_test_view(), HostFilter::All);
     rig.wait_up();
 
-    // 1. Idle with the badge shown: nothing is asked.
-    rig.agents.set_topbar_badge_shown(true);
+    // 1. Idle: nothing is asked.
     rig.pump();
     rig.pump();
     assert!(rig.agents.is_idle());
     assert!(rig.bus.requests().is_empty());
 
-    // 2. Sidebar, no badge, no Fleet panel: agents only.
-    rig.agents.set_topbar_badge_shown(false);
+    // 2. Sidebar, no Fleet panel: agents only.
     rig.open_sidebar();
     rig.wait_fleet();
     assert!(view_reads(&rig).iter().all(|o| !asks_for(o, "tasks")));
@@ -47,34 +47,43 @@ fn work_slices_are_read_only_while_something_shows_work() {
     assert!(!rig.wall.run("wall.fleet.open tasks hub-t8").is_err());
     rig.pump_until("fresh work", |r| {
         let w = work(r);
-        w.known && !w.stale && w.open_decisions().len() == 1
+        w.known && !w.stale && w.open_tasks().len() == OPEN_TASKS
     });
-    assert!(view_reads(&rig)
+    assert!(view_reads(&rig).iter().any(|o| asks_for(o, "tasks")));
+    assert!(
+        view_reads(&rig).iter().all(|o| !asks_for(o, "decisions")),
+        "decisions left with schema v3"
+    );
+    // The view speaks the work store's schema v3, so the hub serves it task rows (a viewer
+    // that predates v3 gets a refusal in `tasks_error` instead).
+    assert!(rig
+        .bus
+        .requests_of("view")
         .iter()
-        .any(|o| asks_for(o, "tasks") && asks_for(o, "decisions")));
+        .all(|r| r.payload["schema"] == serde_json::json!(3)));
 
     // 4. A non-work tab: work is no longer wanted; what was known stays, stale.
     assert!(!rig.wall.run("wall.fleet.open friction").is_err());
     rig.pump_until("stale work", |r| work(r).stale);
-    assert_eq!(work(&rig).open_decisions().len(), 1);
+    assert_eq!(work(&rig).open_tasks().len(), OPEN_TASKS);
     // The worker sent the friction read before publishing; the bus records it on its own thread.
     rig.bus.wait_requests("the friction read", |reqs| {
         reqs.iter()
             .any(|r| r.rpc == "view" && asks_for(&r.payload["only"], "friction"))
     });
 
-    // 5. The badge while the feed runs: work comes back fresh.
-    rig.agents.set_topbar_badge_shown(true);
+    // 5. The Tasks tab again while the feed runs: work comes back fresh.
+    assert!(!rig.wall.run("wall.fleet.open tasks").is_err());
     rig.pump_until("fresh work again", |r| !work(r).stale);
 
-    // 6. Close everything: idle even with the badge shown; known work kept, stale.
+    // 6. Close everything: idle; known work kept, stale.
     rig.close_sidebar();
     assert!(!rig.wall.run("wall.fleet.close").is_err());
     rig.wait_idle();
     rig.pump_until("idle work marked stale", |r| work(r).stale);
     let w = work(&rig);
     assert!(w.known, "d17 option A keeps known while idle");
-    assert_eq!(w.open_decisions().len(), 1);
+    assert_eq!(w.open_tasks().len(), OPEN_TASKS);
 }
 
 /// Re-wanting work keeps it stale through unrelated agents-only publishes until the fresh work
@@ -94,7 +103,7 @@ fn rewanting_work_keeps_it_stale_until_the_fresh_work_read_lands() {
 
     // Hold the bus's answers, change the task, and want work again.
     rig.bus.hold_replies(true);
-    rig.bus.edit_view(|v| v.tasks[1].state = "review".into());
+    rig.bus.edit_view(|v| v.tasks[1].state = "blocked".into());
     assert!(!rig.wall.run("wall.fleet.open tasks").is_err());
     rig.pump();
     rig.wait_feed("the work read in flight", |st| st.in_flight_reads > 0);
@@ -113,22 +122,21 @@ fn rewanting_work_keeps_it_stale_until_the_fresh_work_read_lands() {
     });
     let mid = work(&rig);
     assert!(mid.stale, "work stays stale until its own read lands");
-    assert_eq!(mid.tasks[1].state, "in_progress");
+    assert_eq!(mid.tasks[1].state, "active");
 
     rig.bus.hold_replies(false);
     rig.bus.release();
     rig.pump_until("fresh work landed", |r| {
         let w = work(r);
-        !w.stale && w.tasks[1].state == "review"
+        !w.stale && w.tasks[1].state == "blocked"
     });
 }
 
 /// Each non-work tab's slice is read only while that tab is open; leaving it stops reading it;
-/// closing the panel returns to idle even with the badge shown.
+/// closing the panel returns to idle.
 #[test]
 fn per_tab_slices_are_read_only_while_their_tab_is_open() {
     let mut rig = Rig::new("laptop-2", rich_action_test_view(), HostFilter::All);
-    rig.agents.set_topbar_badge_shown(true);
     rig.pump();
     assert!(rig.agents.is_idle());
 
@@ -179,7 +187,7 @@ fn per_tab_slices_are_read_only_while_their_tab_is_open() {
     assert!(!rig.wall.run("wall.fleet.close").is_err());
     rig.wait_idle();
     rig.pump_until("stale work", |r| work(r).stale);
-    assert_eq!(work(&rig).open_decisions().len(), 1);
+    assert_eq!(work(&rig).open_tasks().len(), OPEN_TASKS);
 }
 
 /// Friction #135: work demand bouncing `true -> false -> true` while a fresh read covering the
@@ -210,7 +218,7 @@ fn a_work_bounce_during_an_in_flight_fresh_read_ends_fresh() {
     // Bounce work demand while that read is held.
     assert!(!rig.wall.run("wall.fleet.open friction").is_err());
     rig.pump();
-    rig.agents.set_topbar_badge_shown(true);
+    assert!(!rig.wall.run("wall.fleet.open tasks").is_err());
     rig.pump();
     rig.bus.hold_replies(false);
     rig.bus.release();

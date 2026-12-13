@@ -46,7 +46,7 @@ pub fn gallery(page: &str) -> Shell {
             "Tasks",
             Some(Badge::new("4", Tone::Neutral)),
         ),
-        ("decisions", Icon::Decisions, "Decisions", None),
+        ("friction", Icon::Friction, "Friction", None),
         ("sessions", Icon::Sessions, "Sessions", None),
         ("practice", Icon::Practice, "Practice", None),
     ];

@@ -2851,7 +2851,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.fleet",
         "[toggle|open|close|left|right|float [x y]|width <px>|size <w> [h]]",
-        "Open, close, place or size the docked Fleet panel (Tasks, Decisions, Sessions, Friction, History, Data, Usage)",
+        "Open, close, place or size the docked Fleet panel (Tasks, Sessions, Friction, Practice, History, Data, Usage)",
         |args, wall| {
             place_panel(wall, PanelKind::Fleet, "fleet panel", args)?;
             let now = wall.panel(PanelKind::Fleet);
@@ -3205,18 +3205,18 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.fleet.open",
-        "<tasks|decisions|sessions|friction|practice|history|data|usage> [id]",
+        "<tasks|sessions|friction|practice|history|data|usage> [id]",
         "Open the docked Fleet panel on a tab, optionally selecting an item id",
         |args, wall| {
             let Some(tab_raw) = args.first().filter(|s| !s.is_empty()) else {
                 return Err(
-                    "wall.fleet.open takes a tab (tasks|decisions|sessions|friction|practice|history|data|usage) and optional id"
+                    "wall.fleet.open takes a tab (tasks|sessions|friction|practice|history|data|usage) and optional id"
                         .into(),
                 );
             };
             let Some(tab) = crate::fleet::FleetTab::parse(tab_raw) else {
                 return Err(format!(
-                    "wall.fleet.open takes tasks|decisions|sessions|friction|practice|history|data|usage, not '{tab_raw}'"
+                    "wall.fleet.open takes tasks|sessions|friction|practice|history|data|usage, not '{tab_raw}'"
                 ));
             };
             if args.len() > 2 {
@@ -3326,15 +3326,15 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.task.update",
-        "<id> [--state <state>|--release|--unblock|--block <reason>] [--note <note>]",
-        "Update a fleet task's state, ownership, or block reason (CLI/wallctl runs directly; UI confirms cancellation)",
+        "<id> [--state open|active|cancelled|--release|--unblock|--block <reason>] [--resolution <text>] [--note <note>]",
+        "Update a fleet task's state (open, active, cancelled: cancelling takes a resolution), ownership, or block reason (CLI/wallctl runs directly; UI confirms cancellation)",
         |args, _wall| {
             let Some(id) = args
                 .first()
                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
             else {
                 return Err(
-                    "usage: wall.task.update <id> [--state <state>|--release|--unblock|--block <reason>] [--note <note>]"
+                    "usage: wall.task.update <id> [--state open|active|cancelled|--release|--unblock|--block <reason>] [--resolution <text>] [--note <note>]"
                         .into(),
                 );
             };
@@ -3347,14 +3347,14 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.task.done",
-        "<id> [--note <note>]",
-        "Mark a fleet task done",
+        "<id> --resolution <text>",
+        "Close a fleet task as done, with a resolution (what changed, and the rev or file)",
         |args, _wall| {
             let Some(id) = args
                 .first()
                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
             else {
-                return Err("usage: wall.task.done <id> [--note <note>]".into());
+                return Err("usage: wall.task.done <id> --resolution <text>".into());
             };
             Err(format!(
                 "wall.task.done {id}: requires the wall's live agent host"
@@ -3364,24 +3364,9 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
 
     reg(
         router,
-        "wall.decision.answer",
-        "<id> [--option <key>] -- <verbatim text...>",
-        "Stage an exact `agent decide answer` command in a clean display terminal for direct person proof (options before `--`, verbatim text after `--`)",
-        |args, _wall| {
-            let Some(id) = args.first().filter(|s| !s.is_empty() && !s.starts_with('-')) else {
-                return Err("usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>".into());
-            };
-            Err(format!(
-                "wall.decision.answer {id}: requires the wall's live agent host"
-            ))
-        },
-    );
-
-    reg(
-        router,
         "wall.friction.resolve",
-        "<id> [--] <note...>",
-        "Resolve an open friction item on this host with a note (CLI/wallctl runs directly; UI confirms linked entries)",
+        "<id> [--] <resolution...>",
+        "Resolve an open friction report with a resolution (the hub task store closes it)",
         |args, _wall| {
             let Some(id) = args
                 .first()
@@ -3463,15 +3448,15 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     );
 
     const CONFIRM_USAGE: &str = "usage: wall.view.confirm cleanup <name[@host]> | cancel <task> \
-         | answer <decision> | untrack <host>/<session> | resolve <host>/<number> | prune <days> \
-         | save <practice path> | accept <proposal> | decline <proposal> | close";
+         | untrack <host>/<session> | prune <days> | save <practice path> | accept <proposal> \
+         | decline <proposal> | close";
     reg(
         router,
         "wall.view",
         "[open|toggle] <view> | close | width <px>|default",
         "Open a view of the shell's side panel (the activity bar's: wall, agents, tasks, \
-         decisions, sessions, friction, practice, history, data, usage), toggle it, close the \
-         panel, or set its width",
+         sessions, friction, practice, history, data, usage), toggle it, close the panel, or \
+         set its width",
         |args, wall| {
             use crate::views::{ShellCmd, ShellView, PANEL_MAX_WIDTH, PANEL_MIN_WIDTH};
             let view = |w: Option<&String>| {
@@ -3530,12 +3515,6 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
             "<id>",
         ),
         (
-            "wall.view.decision",
-            crate::views::ShellView::Decisions,
-            "a decision",
-            "<id>",
-        ),
-        (
             "wall.view.session",
             crate::views::ShellView::Sessions,
             "a session",
@@ -3580,7 +3559,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.view.list",
         "open|all",
-        "List only the open tasks and decisions, or the closed and answered too",
+        "List only the open tasks (and friction), or the closed too",
         |args, wall| {
             let all = match args.first().map(String::as_str) {
                 Some("open") => false,
@@ -3588,31 +3567,6 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 _ => return Err("usage: wall.view.list open|all".into()),
             };
             let data = wall.shell_cmd(crate::views::ShellCmd::ShowClosed(all))?;
-            Ok(CommandReply::ok("view", Some(data)))
-        },
-    );
-
-    reg(
-        router,
-        "wall.view.answer",
-        "option <decision> <key> | text <decision> [text…]",
-        "Draft a person's answer to a decision: choose (or unchoose) an option, or set its words",
-        |args, wall| {
-            use crate::views::ShellCmd;
-            let usage = "usage: wall.view.answer option <decision> <key> | text <decision> [text…]";
-            let decision = args.get(1).filter(|s| !s.is_empty()).ok_or(usage)?.clone();
-            let cmd = match args.first().map(String::as_str) {
-                Some("option") => ShellCmd::AnswerOption {
-                    decision,
-                    key: args.get(2).filter(|s| !s.is_empty()).ok_or(usage)?.clone(),
-                },
-                Some("text") => ShellCmd::AnswerText {
-                    decision,
-                    text: args[2..].join(" "),
-                },
-                _ => return Err(usage.into()),
-            };
-            let data = wall.shell_cmd(cmd)?;
             Ok(CommandReply::ok("view", Some(data)))
         },
     );
@@ -3735,17 +3689,15 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.view.confirm",
-        "cleanup <name[@host]> | cancel <task> | answer <decision> | untrack <host>/<session> | resolve <host>/<number> | prune <days> | save <practice path> | accept <proposal> | decline <proposal> | close",
-        "Ask a person to confirm cleaning up an agent, cancelling a task, staging an answer, untracking a session, resolving linked friction, saving a practice file or accepting or declining a practice proposal (a dialog), or close the dialog",
+        "cleanup <name[@host]> | cancel <task> | untrack <host>/<session> | prune <days> | save <practice path> | accept <proposal> | decline <proposal> | close",
+        "Ask a person to confirm cleaning up an agent, cancelling a task (with the resolution written on its page), untracking a session, saving a practice file or accepting or declining a practice proposal (a dialog), or close the dialog",
         |args, wall| {
             use crate::views::{Confirm, ShellCmd};
             let cmd = match (args.first().map(String::as_str), args.get(1)) {
                 (Some(what), Some(target)) if !target.is_empty() => match what {
                     "cleanup" => ShellCmd::Confirm(Confirm::Cleanup(target.clone())),
                     "cancel" => ShellCmd::Confirm(Confirm::Cancel(target.clone())),
-                    "answer" => ShellCmd::Confirm(Confirm::Answer(target.clone())),
                     "untrack" => ShellCmd::Confirm(Confirm::Untrack(target.clone())),
-                    "resolve" => ShellCmd::Confirm(Confirm::Resolve(target.clone())),
                     "prune" => ShellCmd::Confirm(Confirm::Prune(
                         target
                             .parse::<u32>()
@@ -3984,9 +3936,6 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                         if !t.source.is_empty() {
                             suffix.push(t.source.as_str());
                         }
-                        if t.blocked_by_decision {
-                            suffix.push("blocked-by-decision");
-                        }
                         if !t.blocked_reason.is_empty() {
                             suffix.push(t.blocked_reason.as_str());
                         }
@@ -4010,57 +3959,6 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     "known": work.known,
                     "stale": work.stale,
                     "tasks": work.tasks,
-                })),
-            })
-        },
-    );
-
-    reg(
-        router,
-        "wall.fleet.decisions",
-        "",
-        "List fleet decisions from the latest agent snapshot",
-        |args, wall| {
-            if !args.is_empty() {
-                return Err("wall.fleet.decisions takes no arguments".into());
-            }
-            let work = wall.fleet_work();
-            let text = if !work.known {
-                "(no decisions loaded yet)".to_string()
-            } else {
-                let mut lines = Vec::new();
-                if work.stale {
-                    lines.push("(stale: decisions feed is down or errored)".to_string());
-                }
-                if work.decisions.is_empty() {
-                    lines.push("(no decisions)".to_string());
-                } else {
-                    for d in &work.decisions {
-                        let task = if d.item_id.is_empty() {
-                            "-"
-                        } else {
-                            d.item_id.as_str()
-                        };
-                        let block = if d.blocking {
-                            "blocking"
-                        } else {
-                            "non-blocking"
-                        };
-                        lines.push(format!(
-                            "{}  [{}]  {}  {}  {}  {}",
-                            d.id, d.status, d.kind, block, task, d.question
-                        ));
-                    }
-                }
-                lines.join("\n")
-            };
-            Ok(CommandReply {
-                text,
-                data: Some(json!({
-                    "tasksHost": work.tasks_host,
-                    "known": work.known,
-                    "stale": work.stale,
-                    "decisions": work.decisions,
                 })),
             })
         },
@@ -5583,16 +5481,16 @@ mod tests {
         // wall.group.nest (which refuses: columns are one level deep) +
         // wall.maximize and wall.column.tabs (2026-12-11; wall.fullscreen.pane,
         // wall.group.unnest and wall.group.columns retired) + wall.clips and the ten wall.clip
-        // verbs + wall.fleet + wall.fleet.{open,close,tasks,decisions,backup,
+        // verbs + wall.fleet + wall.fleet.{open,close,tasks,backup,
         // prune,untrack,track} + wall.agent.{approve,deny,resume,revive,cleanup}
-        // + wall.task.{claim,update,done} + wall.decision.answer +
+        // + wall.task.{claim,update,done} +
         // wall.friction.resolve + wall.practice.{edit,propose,answer} +
         // wall.agent.{new,form} + wall.kit
-        // + wall.view{,.agent,.task,.decision,.session,.friction,.data,.practice,.list,
-        // .answer,.note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
+        // + wall.view{,.agent,.task,.session,.friction,.data,.practice,.list,
+        // .note,.back,.sort,.fold,.filter,.confirm,.rail,.practice.edit,
         // .practice.propose} + wall.arrange + wall.go + wall.attention + wall.column.width
         // + wall.overview + wall.pan + wall.strip.{focus,move,consume,float,sort} + call + help.
-        assert_eq!(cmds.len(), 139);
+        assert_eq!(cmds.len(), 135);
 
         let help_verbs: Vec<HelpVerb<'_>> = cmds
             .iter()

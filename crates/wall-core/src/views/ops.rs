@@ -284,7 +284,8 @@ fn friction_tone(r: &FleetFrictionRow) -> Tone {
     }
 }
 
-/// Resolving record `number` here with `note`, which goes as written.
+/// Resolving record `number` with `note` (its resolution), which goes as written: the task
+/// store closes the hub report behind it.
 pub(super) fn resolve_intent(number: &str, note: &str) -> Intent {
     verb(["wall.friction.resolve", number, "--", note])
 }
@@ -327,7 +328,6 @@ pub(super) fn friction_list(input: &ShellInput<'_>) -> ListView {
                         title: r.summary.clone(),
                         subtitle: Some(joined(&[&number, &r.kind, &votes, &r.filed_by])),
                         meta: (!r.age.is_empty()).then(|| r.age.clone()),
-                        badge: (!r.links.is_empty()).then(|| Badge::new("linked", Tone::Neutral)),
                         selected: state.detail.as_deref() == Some(item.as_str()),
                         open: Some(verb(["wall.view.friction", &item])),
                         ..Row::default()
@@ -349,8 +349,7 @@ pub(super) fn friction_list(input: &ShellInput<'_>) -> ListView {
     }
 }
 
-/// A friction record's page: what was filed, and for an open one of this host's, a note and
-/// Resolve.
+/// A friction record's page: what was filed, and for an open one, a resolution and Resolve.
 pub(super) fn friction_detail(input: &ShellInput<'_>, item: &str) -> Option<Detail> {
     let (host, r) = friction(input, item)?;
     let mut facts = vec![
@@ -370,8 +369,8 @@ pub(super) fn friction_detail(input: &ShellInput<'_>, item: &str) -> Option<Deta
             facts.push(Fact::new(label, value.clone()));
         }
     }
-    if !r.links.is_empty() {
-        facts.push(Fact::new("Linked", r.links.join(", ")).mono());
+    if !r.item_id.is_empty() {
+        facts.push(Fact::new("Report", r.item_id.clone()).mono());
     }
     let mut blocks = vec![Block::Facts(facts)];
     for (title, body) in [("Detail", &r.detail), ("Resolution", &r.resolution)] {
@@ -384,7 +383,9 @@ pub(super) fn friction_detail(input: &ShellInput<'_>, item: &str) -> Option<Deta
         }
     }
     let mut actions = Vec::new();
-    if host.local && r.is_open() {
+    // Friction is one list of hub reports: any wall resolves one (over `OP_TASKS`) once the
+    // record names the report behind it.
+    if r.is_open() && !r.item_id.is_empty() {
         let note = input.state.note.of(item);
         blocks.push(Block::Field(FieldBlock {
             id: format!("friction-note:{item}"),
@@ -395,17 +396,14 @@ pub(super) fn friction_detail(input: &ShellInput<'_>, item: &str) -> Option<Deta
             intent: verb(["wall.view.note", item]),
         }));
         if !note.trim().is_empty() {
-            let resolve = if r.links.is_empty() {
-                resolve_intent(&r.id.to_string(), note.trim())
-            } else {
-                verb(["wall.view.confirm", "resolve", item])
-            };
-            let label = if r.links.is_empty() {
-                "Resolve"
-            } else {
-                "Resolve…"
-            };
-            actions.push(Action::new("resolve", label, resolve).primary());
+            actions.push(
+                Action::new(
+                    "resolve",
+                    "Resolve",
+                    resolve_intent(&r.id.to_string(), note.trim()),
+                )
+                .primary(),
+            );
         }
     }
     Some(Detail {
@@ -468,9 +466,9 @@ pub(super) fn history_list(input: &ShellInput<'_>) -> ListView {
 mod tests {
     use std::collections::HashMap;
 
-    use ui_kit::{Block, PanelBody, Tone};
+    use ui_kit::{Block, Tone};
 
-    use super::super::{shell, Confirm, ShellCmd, ShellInput, ShellState, ShellView};
+    use super::super::{shell, Confirm, ShellCmd, ShellInput, ShellState};
     use super::{friction_detail, friction_list, session_detail, sessions_list};
     use crate::fleet::{FleetFrictionHost, FleetFrictionRow, FleetPanelData, FleetSessionRow};
     use crate::sidebar::BusSnapshot;
@@ -491,7 +489,6 @@ mod tests {
             mode: None,
             restart: None,
             open_tasks: None,
-            open_decisions: None,
             work: None,
             work_data: data,
             settings_open: false,
@@ -512,14 +509,15 @@ mod tests {
         }
     }
 
-    fn record(id: i64, status: &str, votes: i64, links: &[&str]) -> FleetFrictionRow {
+    /// A record; `item` is the hub report behind it (empty: a host before schema v3).
+    fn record(id: i64, status: &str, votes: i64, item: &str) -> FleetFrictionRow {
         FleetFrictionRow {
             id,
+            item_id: item.into(),
             kind: "bug".into(),
             status: status.into(),
             summary: format!("record {id}"),
             votes,
-            links: links.iter().map(|l| (*l).to_owned()).collect(),
             ..FleetFrictionRow::default()
         }
     }
@@ -601,16 +599,16 @@ mod tests {
                     local: true,
                     reachable: true,
                     entries: vec![
-                        record(9, "resolved", 5, &[]),
-                        record(15, "open", 1, &[]),
-                        record(14, "open", 4, &["laptop#3"]),
+                        record(9, "resolved", 5, "hub-t9"),
+                        record(15, "open", 1, "hub-t15"),
+                        record(14, "open", 4, "hub-t14"),
                     ],
                     ..FleetFrictionHost::default()
                 },
                 FleetFrictionHost {
                     host: "laptop".into(),
                     error: "laptop is unreachable".into(),
-                    entries: vec![record(3, "open", 2, &[])],
+                    entries: vec![record(3, "open", 2, "")],
                     ..FleetFrictionHost::default()
                 },
             ],
@@ -633,7 +631,8 @@ mod tests {
         let all = friction_list(&input(&state, &bus, &data, &groups));
         assert_eq!(all.sections[0].rows.len(), 3, "the resolved show under All");
 
-        // No note, no Resolve; another host's record has no note field at all.
+        // No note, no Resolve; a record naming no hub report (a host before schema v3) has no
+        // note field at all.
         let page = |state: &ShellState, item: &str| {
             friction_detail(&input(state, &bus, &data, &groups), item).expect("its page")
         };
@@ -668,33 +667,20 @@ mod tests {
         // A note for one record is not another's.
         assert!(page(&state, "hub/14").actions.is_empty());
 
-        // A linked record asks first, and the dialog resolves with the note.
+        // Any open hub report resolves straight from its page (no dialog): the task store
+        // closes it, wherever the wall runs.
         state.apply(ShellCmd::Note {
             item: "hub/14".into(),
             text: "done".into(),
         });
         assert_eq!(
             action_intents(&page(&state, "hub/14")),
-            [vec!["wall.view.confirm", "resolve", "hub/14"]]
+            [vec!["wall.friction.resolve", "14", "--", "done"]]
         );
-        state.apply(ShellCmd::Item(ShellView::Friction, "hub/14".into()));
-        state.apply(ShellCmd::Confirm(Confirm::Resolve("hub/14".into())));
-        let shell = shell(&input(&state, &bus, &data, &groups));
-        assert!(matches!(
-            shell.panel.as_ref().map(|p| &p.body),
-            Some(PanelBody::Detail(_))
-        ));
-        let yes = shell
-            .modal
-            .expect("a dialog")
-            .actions
-            .pop()
-            .expect("its yes");
-        assert_eq!(yes.intent.0, ["wall.friction.resolve", "14", "--", "done"]);
     }
 
-    /// A dialog asked for by a typed verb gets its page's checks: another host's session, a
-    /// record with no note, a gone record and an answer with no text offer Cancel alone.
+    /// A dialog asked for by a typed verb gets its page's checks: another host's session and
+    /// a cancel with no resolution offer Cancel alone.
     #[test]
     fn a_typed_confirm_with_nothing_to_send_offers_only_cancel() {
         let data = FleetPanelData {
@@ -703,7 +689,7 @@ mod tests {
                 host: "hub".into(),
                 local: true,
                 reachable: true,
-                entries: vec![record(15, "open", 1, &[])],
+                entries: vec![record(15, "open", 1, "hub-t15")],
                 ..FleetFrictionHost::default()
             }],
             ..FleetPanelData::default()
@@ -711,9 +697,7 @@ mod tests {
         let (bus, groups) = (BusSnapshot::default(), HashMap::new());
         for what in [
             Confirm::Untrack("laptop/claude:s3".into()),
-            Confirm::Resolve("hub/15".into()),
-            Confirm::Resolve("hub/99".into()),
-            Confirm::Answer("hub-d1".into()),
+            Confirm::Cancel("hub-t1".into()),
         ] {
             let mut state = ShellState::default();
             state.apply(ShellCmd::Confirm(what.clone()));

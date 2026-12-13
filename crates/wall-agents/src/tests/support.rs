@@ -277,7 +277,6 @@ pub(super) fn rich_action_test_view() -> View {
         "at": "2026-12-05T09:00:00Z",
         "host": "laptop-2",
         "tasks_host": "hub",
-        "stage_display": true,
         "hosts": [
             {
                 "host": "laptop-2",
@@ -329,6 +328,7 @@ pub(super) fn rich_action_test_view() -> View {
                 "friction": [
                     {
                         "id": 14,
+                        "item_id": "hub-t14",
                         "kind": "bug",
                         "status": "open",
                         "summary": "Reap read thread race",
@@ -372,41 +372,26 @@ pub(super) fn rich_action_test_view() -> View {
             {
                 "id": "hub-t8",
                 "title": "Docked Fleet panel",
-                "state": "in_progress",
+                "state": "active",
                 "priority": 1,
                 "owner": "coder@laptop-2",
                 "source": "glyph3d-rs"
             },
             {
                 "id": "hub-t-blocked",
-                "title": "Blocked by open decision",
+                "title": "Blocked on a review",
                 "state": "blocked",
-                "prev_state": "in_progress",
+                "prev_state": "active",
                 "priority": 1,
                 "owner": "coder@laptop-2",
                 "source": "glyph3d-rs"
-            }
-        ],
-        "decisions": [
-            {
-                "id": "hub-d17",
-                "item_id": "hub-t-blocked",
-                "kind": "design",
-                "blocking": true,
-                "question": "Topbar badge stale rule?",
-                "status": "open",
-                "options": [
-                    { "key": "A", "label": "Dim when stale" },
-                    { "key": "B", "label": "Hide when stale" }
-                ]
             },
             {
-                "id": "hub-d10",
-                "item_id": "hub-t8",
-                "kind": "design",
-                "blocking": false,
-                "question": "Already answered?",
-                "status": "answered"
+                "id": "hub-t134",
+                "title": "agent run hangs on retry",
+                "kind": "report",
+                "state": "open",
+                "priority": 2
             }
         ]
     }))

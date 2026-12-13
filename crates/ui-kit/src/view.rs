@@ -51,7 +51,6 @@ pub enum Icon {
     Agents,
     Terminals,
     Tasks,
-    Decisions,
     Sessions,
     Friction,
     Practice,

@@ -74,7 +74,7 @@ pub enum WallGoldenScene {
     /// a ribbon with tie marks along it, and a pinned clip holding nothing.
     Clips,
     /// Team chips (hub-t9): an agent team's header showing its members'
-    /// open tasks, a chip per state, one blocked on a decision, one hovered.
+    /// open tasks, a chip per state (open, active, blocked), one hovered.
     Chips,
 }
 
@@ -435,12 +435,11 @@ fn build_scene(
                 status: Some("idle".to_owned()),
                 ..AgentRecord::default()
             };
-            let task = |id: &str, title: &str, state: &str, owner: &str, blocked: bool| FleetTask {
+            let task = |id: &str, title: &str, state: &str, owner: &str| FleetTask {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 state: state.to_owned(),
                 owner: format!("{owner}@golden"),
-                blocked_by_decision: blocked,
                 ..FleetTask::default()
             };
             wall.set_bus_snapshot(
@@ -451,11 +450,11 @@ fn build_scene(
                     work: FleetWork {
                         tasks_host: "golden".to_owned(),
                         tasks: vec![
-                            task("t-1", "plan the release", "in_progress", "lead", false),
-                            task("t-2", "pick a theme", "blocked", "lead", true),
-                            task("t-3", "menu fix", "review", "ui", false),
-                            task("t-4", "panel tests", "open", "ui", false),
-                            task("t-5", "migrate the schema", "green", "db", false),
+                            task("t-1", "plan the release", "active", "lead"),
+                            task("t-2", "pick a theme", "blocked", "lead"),
+                            task("t-3", "menu fix", "active", "ui"),
+                            task("t-4", "panel tests", "open", "ui"),
+                            task("t-5", "migrate the schema", "active", "db"),
                         ],
                         known: true,
                         ..FleetWork::default()
@@ -900,7 +899,7 @@ mod tests {
                     "readable at this zoom"
                 );
                 assert!(chips.iter().any(|c| c.hovered), "one hovered");
-                assert!(chips[1].blocked_by_decision);
+                assert_eq!(chips[1].state, "blocked");
             }
             if scene == WallGoldenScene::Clips {
                 let live: Vec<_> = frame.clips.iter().filter(|c| !c.bar.ghosted).collect();

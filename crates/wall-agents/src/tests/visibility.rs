@@ -145,7 +145,7 @@ fn a_hidden_wall_still_runs_wallctl_actions_and_one_shot_bus_reads() {
     for r in rig.bus.requests_of("view").iter().skip(asked) {
         let only = r.payload["only"].to_string();
         assert!(
-            !only.contains("tasks") && !only.contains("decisions"),
+            !only.contains("tasks"),
             "a hidden wall.bus reads no pixel-only slices: {only}; asked={asked}; all: {:?}",
             rig.bus
                 .requests()

@@ -971,7 +971,7 @@ struct WallCore {
     /// Docked Fleet panel state (`wall.fleet.open <tab> [id]`).
     fleet_panel: crate::fleet::FleetPanelState,
     /// Plain-data per-tab contents for the docked Fleet panel (`sessions`, `friction`,
-    /// `history`, `data`, `usage`, plus task/decision detail maps).
+    /// `history`, `data`, `usage`, plus the task detail map).
     fleet_data: crate::fleet::FleetPanelData,
     /// Monotonic counter bumped whenever `fleet_data` changes.
     fleet_data_gen: u64,
@@ -7190,7 +7190,6 @@ impl WallCore {
                         id: t.id.clone(),
                         title: t.title.clone(),
                         state: t.state.clone(),
-                        blocked_by_decision: t.blocked_by_decision,
                     })
                     .collect();
                 (crate::team_chips::qualify(owner, &work.tasks_host), chips)
@@ -11996,7 +11995,7 @@ impl Wall {
         reason: impl Into<String>,
     ) {
         let reason = reason.into();
-        // If only `work` changed (e.g. a tasks/decisions update or stale flip) and the
+        // If only `work` changed (e.g. a tasks update or stale flip) and the
         // agents/hosts/reason are identical, update `work` in place without re-forming
         // teams or bumping `bus_gen`.
         if let (Some(prev), Some(next)) = (&mut self.router.context.bus, &snapshot) {
@@ -12025,7 +12024,7 @@ impl Wall {
         self.router.context.form_teams();
     }
 
-    /// Update only the fleet work (`tasks` / `decisions`) on the current bus snapshot
+    /// Update only the fleet work (`tasks`) on the current bus snapshot
     /// without re-forming teams or bumping `bus_gen`. Returns `true` iff `work` changed.
     pub fn set_fleet_work(&mut self, work: crate::fleet::FleetWork) -> bool {
         let Some(bus) = self.router.context.bus.as_mut() else {
@@ -12045,7 +12044,7 @@ impl Wall {
         self.router.context.bus_gen
     }
 
-    /// Monotonic counter bumped whenever fleet work (`tasks` / `decisions` / `stale`) is assigned
+    /// Monotonic counter bumped whenever fleet work (`tasks` / `stale`) is assigned
     /// or updated, including in-place `set_fleet_work` updates that intentionally leave `bus_gen`
     /// unchanged.
     pub fn work_gen(&self) -> u64 {
@@ -12323,7 +12322,7 @@ impl Wall {
         self.router.context.bus.as_ref()
     }
 
-    /// Projected fleet work (`tasks` and `decisions`) from the latest bus snapshot, if any.
+    /// Projected fleet work (`tasks`) from the latest bus snapshot, if any.
     pub fn fleet_work(&self) -> Option<&crate::fleet::FleetWork> {
         self.router.context.bus.as_ref().map(|s| &s.work)
     }
@@ -12644,8 +12643,8 @@ impl Wall {
         from_shell.or_else(|| panel.open.then_some(panel.tab))
     }
 
-    /// The task or decision whose detail page is showing (the shell's, else the Fleet
-    /// panel's selection), so its full record is read (`task show`, `decide show`).
+    /// The task whose detail page is showing (the shell's, else the Fleet panel's
+    /// selection), so its full record is read (`task show`).
     pub fn work_item_shown(&self) -> Option<(crate::fleet::FleetTab, &str)> {
         use crate::fleet::FleetTab;
         use crate::views::ShellView;
@@ -12659,7 +12658,6 @@ impl Wall {
             .and(shell.detail.as_deref())
             .and_then(|id| match shell.view {
                 Some(ShellView::Tasks) => Some((FleetTab::Tasks, id)),
-                Some(ShellView::Decisions) => Some((FleetTab::Decisions, id)),
                 _ => None,
             });
         let panel = &ctx.fleet_panel;
@@ -12716,7 +12714,6 @@ impl Wall {
             mode: ctx.run_mode.button(),
             restart: ctx.run_mode.restart_button(),
             open_tasks: known.map(|w| w.open_tasks().len()),
-            open_decisions: known.map(|w| w.open_decisions().len()),
             work: known,
             work_data: self.fleet_data(),
             settings_open: store.settings_panel().open,

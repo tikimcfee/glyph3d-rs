@@ -1,8 +1,6 @@
 //! Pure logic, text sanitization, filtering/sorting, and usage grouping for the Fleet panel (no `egui`).
 
-use wall_core::fleet::{
-    FleetDecision, FleetPanelData, FleetTab, FleetTask, FleetUsageLine, FleetWork,
-};
+use wall_core::fleet::{FleetPanelData, FleetTab, FleetTask, FleetUsageLine, FleetWork};
 
 /// The height of a one-line Fleet list row; a row whose text wraps is taller.
 pub(super) const LIST_ROW_H: f32 = 28.0;
@@ -14,7 +12,6 @@ pub(super) const USAGE_CARD_MIN_W: f32 = 240.0;
 
 pub(super) const ALL_TABS: &[FleetTab] = &[
     FleetTab::Tasks,
-    FleetTab::Decisions,
     FleetTab::Sessions,
     FleetTab::Friction,
     FleetTab::Practice,
@@ -23,14 +20,11 @@ pub(super) const ALL_TABS: &[FleetTab] = &[
     FleetTab::Usage,
 ];
 
-pub use wall_core::fleet::DECIDE_ANSWER_PERSON_NOTE;
-
 /// Item identity that a [`PendingConfirm`] belongs to; when that item leaves the open set or
 /// selection/tab changes, the confirmation is dropped automatically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmItemKey {
     Task(String),
-    Decision(String),
     Session(String),
     Friction {
         host: String,
@@ -41,7 +35,7 @@ pub enum ConfirmItemKey {
     Prune(u32),
 }
 
-/// Pending inline confirmation for destructive or terminal-staged fleet actions.
+/// Pending inline confirmation for destructive fleet actions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingConfirm {
     pub tab: FleetTab,
@@ -72,7 +66,6 @@ pub(super) use wall_core::fleet::quote_verb_arg;
 pub(super) fn tab_label(tab: FleetTab) -> &'static str {
     match tab {
         FleetTab::Tasks => "Tasks",
-        FleetTab::Decisions => "Decisions",
         FleetTab::Sessions => "Sessions",
         FleetTab::Friction => "Friction",
         FleetTab::Practice => "Practice",
@@ -83,8 +76,7 @@ pub(super) fn tab_label(tab: FleetTab) -> &'static str {
 }
 
 pub(super) use wall_core::fleet::{
-    filter_history, filter_sessions, filter_sort_decisions, filter_sort_friction,
-    filter_sort_tasks, FrictionDisplayItem,
+    filter_history, filter_sessions, filter_sort_friction, filter_sort_tasks, FrictionDisplayItem,
 };
 
 pub(super) fn confirm_still_valid(
@@ -111,23 +103,15 @@ pub(super) fn confirm_still_valid(
                 .find(|t| t.id == *id)
                 .is_some_and(FleetTask::is_open)
         }
-        ConfirmItemKey::Decision(id) => {
-            if let Some(sel) = selected {
-                if sel != id {
-                    return false;
-                }
-            }
-            work.decisions
-                .iter()
-                .find(|d| d.id == *id)
-                .is_some_and(FleetDecision::is_open)
-        }
         ConfirmItemKey::Session(key) => data
             .sessions
             .iter()
             .any(|s| s.local && !s.untracked && s.key() == *key),
         ConfirmItemKey::Friction { host, id } => data.friction.iter().any(|h| {
-            h.local && h.host == *host && h.entries.iter().any(|e| e.id == *id && e.is_open())
+            h.host == *host
+                && h.entries
+                    .iter()
+                    .any(|e| e.id == *id && e.is_open() && !e.item_id.is_empty())
         }),
         ConfirmItemKey::Practice(key) => {
             super::practice::practice_confirm_valid(data.practice.as_ref(), practice_ui, key)

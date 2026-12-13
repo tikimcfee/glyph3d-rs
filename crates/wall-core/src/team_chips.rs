@@ -19,10 +19,8 @@ use crate::teams::{TeamCell, TeamPlan};
 pub struct ChipTask {
     pub id: String,
     pub title: String,
-    /// `open`, `in_progress`, `review`, `green` or `blocked`.
+    /// `open`, `active` or `blocked`.
     pub state: String,
-    /// Waiting on a decision (drawn with a marker).
-    pub blocked_by_decision: bool,
 }
 
 /// One owner's open tasks, in the order the chips show them.
@@ -112,7 +110,6 @@ pub struct TeamChip {
     /// What hovering it shows: the full title and its owner.
     pub full: String,
     pub state: String,
-    pub blocked_by_decision: bool,
     /// The pointer is over it: its full title is shown.
     pub hovered: bool,
     /// The fleet's work is stale (its feed is not running): drawn dimmed,
@@ -225,7 +222,6 @@ pub fn layout(room: &ChipRoom, owners: &[OwnerTasks]) -> Vec<TeamChip> {
                 text_height: if with_text { text_h } else { 0.0 },
                 full: format!("{} · {} ({})", t.title, o.owner, t.state),
                 state: t.state.clone(),
-                blocked_by_decision: t.blocked_by_decision,
                 hovered: false,
                 stale: false,
             });
@@ -249,7 +245,6 @@ pub fn layout(room: &ChipRoom, owners: &[OwnerTasks]) -> Vec<TeamChip> {
                 text_height: if with_text { text_h } else { 0.0 },
                 full: format!("{left} more open task{}", if left == 1 { "" } else { "s" }),
                 state: String::new(),
-                blocked_by_decision: false,
                 hovered: false,
                 stale: false,
             });
@@ -352,8 +347,7 @@ mod tests {
         ChipTask {
             id: id.into(),
             title: title.into(),
-            state: "in_progress".into(),
-            blocked_by_decision: false,
+            state: "active".into(),
         }
     }
 

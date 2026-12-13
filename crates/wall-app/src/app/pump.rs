@@ -1595,7 +1595,6 @@ impl App {
                     agents.sync_sessions(sessions);
                 }
             }
-            agents.set_topbar_badge_shown(!wall.fullscreen().active());
             agents.set_visible(visible);
             agents_changed = agents.pump(wall, now_ms);
             if let Some(msg) = agents.take_notice() {

@@ -443,7 +443,6 @@ mod tests {
             mode: None,
             restart: None,
             open_tasks: None,
-            open_decisions: None,
             work: None,
             work_data: data,
             settings_open: false,

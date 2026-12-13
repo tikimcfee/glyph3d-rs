@@ -1,13 +1,12 @@
-//! Docked/floating Fleet panel (`Tasks`, `Decisions`, `Sessions`, `Friction`, `History`, `Data`,
+//! Docked/floating Fleet panel (`Tasks`, `Sessions`, `Friction`, `Practice`, `History`, `Data`,
 //! `Usage`) driven by plain-data snapshots built in `wall_core::fleet` and projected by
 //! `wall::agents` (never borrowing `agent_manager_core::Model` into egui).
 //!
 //! Stateless draw contract: `show(ctx, state, input, out) -> bool` reads `FleetPanelInput`, keeps
 //! view-only filter/draft/confirm/cache state in `FleetPanelState`, and emits first-class `wall.*`
-//! verbs (`wall.fleet.*`, `wall.task.*`, `wall.decision.answer`, `wall.friction.resolve`).
+//! verbs (`wall.fleet.*`, `wall.task.*`, `wall.friction.resolve`).
 
 mod data;
-mod decisions;
 mod logic;
 mod ops;
 mod practice;
@@ -16,10 +15,10 @@ mod tasks;
 mod usage;
 mod widgets;
 
-pub use logic::{ConfirmItemKey, PendingConfirm, DECIDE_ANSWER_PERSON_NOTE};
+pub use logic::{ConfirmItemKey, PendingConfirm};
 pub(crate) use state::{
-    block_reason_input_id, decision_answer_input_id, filter_input_id, fleet_panel_bg,
-    friction_note_input_id, prune_days_input_id,
+    block_reason_input_id, filter_input_id, fleet_panel_bg, friction_note_input_id,
+    prune_days_input_id, resolution_input_id,
 };
 pub use state::{FleetPanelInput, FleetPanelState};
 
@@ -37,7 +36,6 @@ use super::{
 };
 use crate::panels::text::WrapText;
 use data::show_data_tab;
-use decisions::show_decisions_tab;
 use logic::{clean_line, clean_text, confirm_still_valid, tab_label, ALL_TABS};
 use ops::{show_friction_tab, show_history_tab, show_sessions_tab};
 use practice::show_practice_tab;
@@ -64,7 +62,6 @@ pub fn show(
         state.keyboard_capture_hold = false;
         let prev_focus = state.focused_input_id.take();
         let last_task = state.last_selected_task.clone();
-        let last_dec = state.last_selected_decision.clone();
         ctx.memory_mut(|m| {
             if let Some(id) = prev_focus {
                 m.surrender_focus(id);
@@ -74,9 +71,7 @@ pub fn show(
             m.surrender_focus(prune_days_input_id());
             if let Some(tid) = last_task.as_deref() {
                 m.surrender_focus(block_reason_input_id(tid));
-            }
-            if let Some(did) = last_dec.as_deref() {
-                m.surrender_focus(decision_answer_input_id(did));
+                m.surrender_focus(resolution_input_id(tid));
             }
         });
     }
@@ -148,7 +143,6 @@ pub fn show(
         PanelSide::Left | PanelSide::Right => egui::Stroke::NONE,
     };
 
-    let open_decisions = input.work.open_decisions().len();
     let active_tab = input.placement.tab;
 
     // Promote a newly completed `wall.fleet.prune <days> --dry-run --preview` into the inline
@@ -310,7 +304,7 @@ pub fn show(
                     egui::Stroke::new(1.0, HEAD_BORDER),
                 );
 
-                // ── 7-tab strip ──────────────────────────────────────────
+                // ── The tab strip ──────────────────────────────────────────
                 let tab_rect = egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
@@ -322,19 +316,9 @@ pub fn show(
                                 if !is_active && input.data.unavailable_tabs.contains(&tab) {
                                     continue;
                                 }
-                                let label = if tab == FleetTab::Decisions && open_decisions > 0 {
-                                    format!("Decisions ({open_decisions})")
-                                } else {
-                                    tab_label(tab).to_string()
-                                };
+                                let label = tab_label(tab).to_string();
                                 let (fg, bg, stroke_col) = if is_active {
                                     (BRIGHT, ACTIVE_ROW_BG, BLUE_ACCENT)
-                                } else if tab == FleetTab::Decisions && open_decisions > 0 {
-                                    if input.work.stale {
-                                        (MUTED, BTN_ON_BG, BORDER)
-                                    } else {
-                                        (AMBER, AMBER_BG, AMBER)
-                                    }
                                 } else {
                                     (DESC_TEXT, BTN_ON_BG, BORDER)
                                 };
@@ -386,24 +370,13 @@ pub fn show(
                             {
                                 state.filter.clear();
                             }
-                            match active_tab {
-                                FleetTab::Tasks => {
-                                    ui.checkbox(
-                                        &mut state.show_closed_tasks,
-                                        egui::RichText::new("closed")
-                                            .font(egui::FontId::proportional(11.0))
-                                            .color(DESC_TEXT),
-                                    );
-                                }
-                                FleetTab::Decisions => {
-                                    ui.checkbox(
-                                        &mut state.show_answered_decisions,
-                                        egui::RichText::new("answered")
-                                            .font(egui::FontId::proportional(11.0))
-                                            .color(DESC_TEXT),
-                                    );
-                                }
-                                _ => {}
+                            if active_tab == FleetTab::Tasks {
+                                ui.checkbox(
+                                    &mut state.show_closed_tasks,
+                                    egui::RichText::new("closed")
+                                        .font(egui::FontId::proportional(11.0))
+                                        .color(DESC_TEXT),
+                                );
                             }
                         });
                     })
@@ -457,19 +430,6 @@ pub fn show(
                         match active_tab {
                             FleetTab::Tasks => {
                                 if let Some(id) = show_tasks_tab(
-                                    ui,
-                                    state,
-                                    input,
-                                    inner_w,
-                                    body_h - 12.0,
-                                    &mut rendered_input_ids,
-                                    out,
-                                ) {
-                                    focused_id = Some(id);
-                                }
-                            }
-                            FleetTab::Decisions => {
-                                if let Some(id) = show_decisions_tab(
                                     ui,
                                     state,
                                     input,
@@ -616,10 +576,9 @@ pub fn show(
 #[cfg(test)]
 pub(crate) mod test_fixtures {
     use wall_core::fleet::{
-        FleetDataLine, FleetDecision, FleetDecisionDetail, FleetDecisionNote, FleetDecisionOption,
-        FleetFrictionHost, FleetFrictionRow, FleetHistoryRow, FleetPanelData, FleetSessionRow,
-        FleetTask, FleetTaskArtifact, FleetTaskDetail, FleetTaskNote, FleetTaskRef,
-        FleetUsageLevel, FleetUsageLine, FleetWork, OfferState, TaskOffers,
+        FleetDataLine, FleetFrictionHost, FleetFrictionRow, FleetHistoryRow, FleetPanelData,
+        FleetSessionRow, FleetTask, FleetTaskArtifact, FleetTaskDetail, FleetTaskNote,
+        FleetTaskRef, FleetUsageLevel, FleetUsageLine, FleetWork, OfferState, TaskOffers,
     };
 
     use super::logic::ALL_TABS;
@@ -631,12 +590,11 @@ pub(crate) mod test_fixtures {
                 FleetTask {
                     id: "hub-t8".to_string(),
                     title: "Docked Fleet panel".to_string(),
-                    state: "in_progress".to_string(),
+                    state: "active".to_string(),
                     priority: 1,
                     owner: "wall-ui-agy@host-a".to_string(),
                     source: "glyph3d-rs".to_string(),
                     blocked_reason: String::new(),
-                    blocked_by_decision: false,
                     updated_at: "2026-12-05T09:00:00Z".to_string(),
                 },
                 FleetTask {
@@ -647,26 +605,7 @@ pub(crate) mod test_fixtures {
                     owner: "wall-ui-agy@host-a".to_string(),
                     source: "glyph3d-rs".to_string(),
                     blocked_reason: String::new(),
-                    blocked_by_decision: false,
                     updated_at: "2026-12-05T08:00:00Z".to_string(),
-                },
-            ],
-            decisions: vec![
-                FleetDecision {
-                    id: "hub-d17".to_string(),
-                    item_id: "hub-t8".to_string(),
-                    kind: "design".to_string(),
-                    blocking: true,
-                    question: "Topbar badge stale rule?".to_string(),
-                    status: "open".to_string(),
-                },
-                FleetDecision {
-                    id: "hub-d10".to_string(),
-                    item_id: "hub-t31".to_string(),
-                    kind: "architecture".to_string(),
-                    blocking: false,
-                    question: "Relay provenance rule?".to_string(),
-                    status: "answered".to_string(),
                 },
             ],
             known: true,
@@ -709,58 +648,12 @@ pub(crate) mod test_fixtures {
                     claim: OfferState::off("already owned"),
                     release: OfferState::ready(),
                     unblock: OfferState::off("not blocked"),
-                    to_review: OfferState::ready(),
+                    reopen: OfferState::off("hub-t8 is active: only closed tasks can be reopened"),
                     done: OfferState::ready(),
                     cancel: OfferState::ready(),
                     cancel_confirm: "Cancel hub-t8 permanently?".to_string(),
                 },
                 ..FleetTaskDetail::default()
-            },
-        );
-        data.decision_details.insert(
-            "hub-d17".to_string(),
-            FleetDecisionDetail {
-                needs: "person".to_string(),
-                proof_kind: "cli_unverified_person".to_string(),
-                answer_kind: "verbatim".to_string(),
-                recommendation: "A".to_string(),
-                options: vec![
-                    FleetDecisionOption {
-                        key: "A".to_string(),
-                        label: "Last known count, dimmed when stale".to_string(),
-                        detail: String::new(),
-                    },
-                    FleetDecisionOption {
-                        key: "B".to_string(),
-                        label: "Hide when stale".to_string(),
-                        detail: String::new(),
-                    },
-                ],
-                notes: vec![FleetDecisionNote {
-                    author: "m2-lead".to_string(),
-                    host: "host-a".to_string(),
-                    body: "waiting on the owner".to_string(),
-                    created_at: "08:40".to_string(),
-                }],
-                ..FleetDecisionDetail::default()
-            },
-        );
-        data.decision_details.insert(
-            "hub-d10".to_string(),
-            FleetDecisionDetail {
-                needs: "person".to_string(),
-                proof_kind: "relayed".to_string(),
-                answer_kind: "verbatim".to_string(),
-                answer_verbatim: "Always show provenance".to_string(),
-                chosen_option: "A".to_string(),
-                answered_by: "owner".to_string(),
-                answered_host: "hub".to_string(),
-                answered_at: "2026-12-04T20:00:00Z".to_string(),
-                relayed_from_host: "hub".to_string(),
-                relayed_msg_ref: "msg-42".to_string(),
-                relayed_msg_at: "2026-12-04T19:59:00Z".to_string(),
-                recorded_after_fact: true,
-                ..FleetDecisionDetail::default()
             },
         );
         data.sessions.push(FleetSessionRow {
@@ -788,7 +681,7 @@ pub(crate) mod test_fixtures {
                 status: "open".to_string(),
                 summary: "Reap finished reads race".to_string(),
                 votes: 3,
-                links: vec!["14@hub".to_string()],
+                item_id: "hub-t14".to_string(),
                 ..FleetFrictionRow::default()
             }],
         });
@@ -797,7 +690,7 @@ pub(crate) mod test_fixtures {
             at: "2026-12-05T09:00:00Z".to_string(),
             age: "1m".to_string(),
             agent: "wall-ui-agy".to_string(),
-            command_line: "agent task update hub-t31 --state review".to_string(),
+            command_line: "agent task done hub-t31 --resolution shipped".to_string(),
             exit_code: 0,
             duration: "48ms".to_string(),
             error: String::new(),
@@ -904,7 +797,7 @@ mod tests {
     use super::{show, FleetPanelInput, FleetPanelState};
 
     #[test]
-    fn all_seven_tabs_render_on_frame_zero_and_clicking_tab_emits_fleet_open() {
+    fn every_tab_renders_on_frame_zero_and_clicking_tab_emits_fleet_open() {
         let ctx = make_ctx();
         let (work, data) = sample_work_and_data();
 
@@ -943,7 +836,7 @@ mod tests {
             assert!(verbs.is_empty());
         }
 
-        // Clicking Decisions tab emits `wall.fleet.open decisions`.
+        // Clicking the Friction tab emits `wall.fleet.open friction`.
         let mut state = FleetPanelState::default();
         let placement = FleetPanelPlacement {
             open: true,
@@ -969,11 +862,15 @@ mod tests {
         let _ = run_headless(&ctx, raw_viewport(1280.0, 800.0), |ctx| {
             let _ = show(ctx, &mut state, &input, &mut verbs);
         });
-        let dec_pos = state.tab_rects["decisions"].center();
-        click_point(&ctx, dec_pos, 1280.0, 800.0, &mut state, &input, &mut verbs);
         assert!(
-            verbs.iter().any(|v| v == "wall.fleet.open decisions"),
-            "expected tab click to emit wall.fleet.open decisions, got {verbs:?}"
+            !state.tab_rects.contains_key("decisions"),
+            "no Decisions tab"
+        );
+        let pos = state.tab_rects["friction"].center();
+        click_point(&ctx, pos, 1280.0, 800.0, &mut state, &input, &mut verbs);
+        assert!(
+            verbs.iter().any(|v| v == "wall.fleet.open friction"),
+            "expected tab click to emit wall.fleet.open friction, got {verbs:?}"
         );
     }
 

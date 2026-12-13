@@ -910,10 +910,9 @@ pub struct TeamChipDesc<'a> {
     /// Its text (empty: a bare pill) and that text's world height.
     pub label: &'a str,
     pub text_height: f32,
-    /// The task's state (`open`, `in_progress`, `review`, `green`, `blocked`;
-    /// empty for the "+N" chip).
+    /// The task's state (`open`, `active`, `blocked`; empty for the "+N"
+    /// chip).
     pub state: &'a str,
-    pub blocked_by_decision: bool,
     /// Hovered: its `full` title is shown above it.
     pub hovered: bool,
     pub full: &'a str,
@@ -928,17 +927,14 @@ pub fn team_chip_fill(state: &str) -> [f32; 4] {
         "tab" => [0.20, 0.22, 0.27, 0.9],
         "tab-shown" => [0.33, 0.43, 0.62, 0.97],
         "open" => [0.36, 0.42, 0.52, 0.95],
-        "in_progress" => [0.24, 0.45, 0.80, 0.95],
-        "review" => [0.52, 0.36, 0.80, 0.95],
-        "green" => [0.24, 0.62, 0.38, 0.95],
+        "active" => [0.24, 0.45, 0.80, 0.95],
         "blocked" => [0.78, 0.30, 0.28, 0.95],
         _ => [0.30, 0.32, 0.36, 0.9],
     }
 }
 
 /// Append a team header's chips: a rounded pill per chip, filled by its
-/// task's state, its label, an amber dot when it waits on a decision, and the
-/// full title above a hovered one.
+/// task's state, its label, and the full title above a hovered one.
 pub fn push_team_chips(
     shapes: &mut Vec<Shape>,
     labels: &mut Vec<Label<'static>>,
@@ -979,14 +975,6 @@ pub fn push_team_chips(
                 )
                 .with_clip(c.rect),
             );
-        }
-        if c.blocked_by_decision {
-            shapes.push(Shape::Dot(DotShape {
-                center: Vec2::new(c.rect.max.x, c.rect.max.y),
-                z: z + 0.003,
-                color: [0.98, 0.74, 0.24, 1.0],
-                radius_px: view.phys_px(3.0),
-            }));
         }
         if c.hovered && !c.full.is_empty() {
             // The full title in a pill just above the chip, a fixed size on
@@ -3431,18 +3419,17 @@ mod tests {
     }
 
     #[test]
-    fn team_chips_draw_a_pill_per_chip_a_label_a_decision_dot_and_a_hover_title() {
+    fn team_chips_draw_a_pill_per_chip_a_label_and_a_hover_title() {
         let (metrics, mut atlas, family) = load_test_atlas();
         let mut fonts = ChromeFonts::new(metrics, &mut atlas, family);
         let view = ChromeView::new(20.0, 2.0);
-        let chip = |label, state, blocked, hovered| TeamChipDesc {
+        let chip = |label, state, hovered| TeamChipDesc {
             rect: WorldRect::new(Vec2::new(0.0, 0.0), Vec2::new(4.0, 1.0)),
             label,
             text_height: 0.6,
             state,
-            blocked_by_decision: blocked,
             hovered,
-            full: "plan the release · lead@m2 (review)",
+            full: "plan the release · lead@m2 (active)",
             stale: false,
         };
         let (mut shapes, mut labels) = (Vec::new(), Vec::new());
@@ -3451,28 +3438,29 @@ mod tests {
             &mut labels,
             &mut fonts,
             view,
-            &[chip("plan", "review", false, false)],
+            &[chip("plan", "active", false)],
             5.0,
         );
         assert_eq!((shapes.len(), labels.len()), (1, 1));
         let Shape::Rect(pill) = &shapes[0] else {
             panic!("{:?}", shapes[0])
         };
-        assert_eq!(pill.fill, Some(team_chip_fill("review")));
-        assert_ne!(team_chip_fill("review"), team_chip_fill("blocked"));
+        assert_eq!(pill.fill, Some(team_chip_fill("active")));
+        assert_ne!(team_chip_fill("active"), team_chip_fill("blocked"));
+        assert_ne!(team_chip_fill("active"), team_chip_fill("open"));
         let (mut shapes, mut labels) = (Vec::new(), Vec::new());
         push_team_chips(
             &mut shapes,
             &mut labels,
             &mut fonts,
             view,
-            &[chip("", "blocked", true, true)],
+            &[chip("", "blocked", true)],
             5.0,
         );
-        // Pill, decision dot, hover pill; only the hover title is text.
-        assert_eq!((shapes.len(), labels.len()), (3, 1));
-        assert!(matches!(shapes[1], Shape::Dot(_)));
-        assert_eq!(labels[0].text, "plan the release · lead@m2 (review)");
+        // Pill and hover pill; only the hover title is text.
+        assert_eq!((shapes.len(), labels.len()), (2, 1));
+        assert!(matches!(shapes[1], Shape::Rect(_)));
+        assert_eq!(labels[0].text, "plan the release · lead@m2 (active)");
         // The tooltip's text is a fixed size on screen, whatever the chip's.
         let LabelHeight::World(tip_h) = labels[0].height else {
             panic!("{:?}", labels[0].height)
@@ -3480,13 +3468,13 @@ mod tests {
         assert!((tip_h - view.css_to_world(12.0)).abs() < 1e-6);
         // Stale work is drawn dimmed.
         let (mut shapes, mut labels) = (Vec::new(), Vec::new());
-        let mut stale = chip("plan", "review", false, false);
+        let mut stale = chip("plan", "active", false);
         stale.stale = true;
         push_team_chips(&mut shapes, &mut labels, &mut fonts, view, &[stale], 5.0);
         let Shape::Rect(dim) = &shapes[0] else {
             panic!("{:?}", shapes[0])
         };
-        assert!(dim.fill.unwrap()[3] < team_chip_fill("review")[3]);
+        assert!(dim.fill.unwrap()[3] < team_chip_fill("active")[3]);
     }
 
     #[test]

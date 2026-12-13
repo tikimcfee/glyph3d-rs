@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_fleet_panel_and_topbar_decision_badge_offscreen_to_png() {
+    fn renders_fleet_panel_and_topbar_offscreen_to_png() {
         use wall_core::dock::{dock_layout, DockPanel, DockSide, DockState};
         use wall_core::fleet::FleetTab;
         use wall_core::store::FleetPanelPlacement;
@@ -750,144 +750,65 @@ mod tests {
             egui::vec2(dock.widths.fleet as f32, 820.0),
         ));
 
-        // 1. Fresh topbar decision badge (amber) + docked Fleet panel on Tasks tab.
-        let fresh_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/glyph-scratch/wall-fleet-panel-proof.png");
-        let mut fleet_state = FleetPanelState::default();
-        let mut topbar_state_fresh = TopbarState::default();
-        let tasks_place = FleetPanelPlacement {
-            open: true,
-            side: PanelSide::Right,
-            tab: FleetTab::Tasks,
-            ..FleetPanelPlacement::default()
-        };
-        render_panel_to_png(&gpu, (1280, 820), 1.0, &fresh_path, |ctx| {
-            let mut verbs = Vec::new();
-            let _ = topbar::show(
-                ctx,
-                &mut topbar_state_fresh,
-                &TopbarInput {
-                    wall_name: "rs-wall",
-                    platform: Platform::Mac,
-                    inset: dock.inset,
-                    fleet_open: false,
-                    open_decisions: Some(work.open_decisions().len()),
-                    decisions_stale: false,
-                    ..TopbarInput::default()
-                },
-                &mut verbs,
-            );
-            let _ = fleet::show(
-                ctx,
-                &mut fleet_state,
-                &FleetPanelInput {
-                    placement: &tasks_place,
-                    work: &work,
-                    data: &data,
-                    work_gen: 1,
-                    data_gen: 1,
-                    now_ms: 0.0,
-                    selected: Some("hub-t8"),
-                    dock_rect,
-                    platform: Platform::Mac,
-                },
-                &mut verbs,
-            );
-        });
-
-        // 2. Stale topbar decision badge (dimmed amber, hub-d17 A) + Decisions tab.
-        let stale_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/glyph-scratch/wall-fleet-decisions-stale-proof.png");
-        let mut stale_work = work.clone();
-        stale_work.stale = true;
-        let mut fleet_state_dec = FleetPanelState::default();
-        fleet_state_dec.show_answered_decisions = true;
-        let mut topbar_state_stale = TopbarState::default();
-        let dec_place = FleetPanelPlacement {
-            open: true,
-            side: PanelSide::Right,
-            tab: FleetTab::Decisions,
-            ..FleetPanelPlacement::default()
-        };
-        render_panel_to_png(&gpu, (1280, 820), 1.0, &stale_path, |ctx| {
-            let mut verbs = Vec::new();
-            let _ = topbar::show(
-                ctx,
-                &mut topbar_state_stale,
-                &TopbarInput {
-                    wall_name: "rs-wall",
-                    platform: Platform::Mac,
-                    inset: dock.inset,
-                    fleet_open: false,
-                    open_decisions: Some(stale_work.open_decisions().len()),
-                    decisions_stale: true,
-                    ..TopbarInput::default()
-                },
-                &mut verbs,
-            );
-            let _ = fleet::show(
-                ctx,
-                &mut fleet_state_dec,
-                &FleetPanelInput {
-                    placement: &dec_place,
-                    work: &stale_work,
-                    data: &data,
-                    work_gen: 2,
-                    data_gen: 1,
-                    now_ms: 0.0,
-                    selected: Some("hub-d17"),
-                    dock_rect,
-                    platform: Platform::Mac,
-                },
-                &mut verbs,
-            );
-        });
-
-        for p in [&fresh_path, &stale_path] {
-            let meta = std::fs::metadata(p).expect("rendered Fleet proof PNG must exist");
+        // The topbar beside the docked Fleet panel, on its Tasks tab and its Friction tab.
+        for (name, tab, selected) in [
+            (
+                "wall-fleet-panel-proof.png",
+                FleetTab::Tasks,
+                Some("hub-t8"),
+            ),
+            ("wall-fleet-friction-proof.png", FleetTab::Friction, None),
+        ] {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/glyph-scratch")
+                .join(name);
+            let mut fleet_state = FleetPanelState::default();
+            let mut topbar_state = TopbarState::default();
+            let place = FleetPanelPlacement {
+                open: true,
+                side: PanelSide::Right,
+                tab,
+                ..FleetPanelPlacement::default()
+            };
+            render_panel_to_png(&gpu, (1280, 820), 1.0, &path, |ctx| {
+                let mut verbs = Vec::new();
+                let _ = topbar::show(
+                    ctx,
+                    &mut topbar_state,
+                    &TopbarInput {
+                        wall_name: "rs-wall",
+                        platform: Platform::Mac,
+                        inset: dock.inset,
+                        fleet_open: true,
+                        ..TopbarInput::default()
+                    },
+                    &mut verbs,
+                );
+                let _ = fleet::show(
+                    ctx,
+                    &mut fleet_state,
+                    &FleetPanelInput {
+                        placement: &place,
+                        work: &work,
+                        data: &data,
+                        work_gen: 1,
+                        data_gen: 1,
+                        now_ms: 0.0,
+                        selected,
+                        dock_rect,
+                        platform: Platform::Mac,
+                    },
+                    &mut verbs,
+                );
+            });
+            let meta = std::fs::metadata(&path).expect("rendered Fleet proof PNG must exist");
             assert!(
                 meta.len() > 4_096,
                 "PNG {} unexpectedly small: {} B",
-                p.display(),
+                path.display(),
                 meta.len()
             );
+            assert!(topbar_state.button_rects.contains_key("fleet"));
         }
-
-        // Compare badge luminance: fresh amber badge must be noticeably brighter than stale dimmed badge.
-        let fresh_img = image::open(&fresh_path).expect("open fresh PNG").to_rgba8();
-        let stale_img = image::open(&stale_path).expect("open stale PNG").to_rgba8();
-        let mean_red = |img: &image::RgbaImage, r: egui::Rect| -> f64 {
-            let mut sum = 0u64;
-            let mut n = 0u64;
-            let x0 = (r.min.x.max(0.0) as u32).min(img.width());
-            let x1 = (r.max.x.ceil() as u32).min(img.width());
-            let y0 = (r.min.y.max(0.0) as u32).min(img.height());
-            let y1 = (r.max.y.ceil() as u32).min(img.height());
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    sum += u64::from(img.get_pixel(x, y)[0]);
-                    n += 1;
-                }
-            }
-            if n == 0 {
-                0.0
-            } else {
-                sum as f64 / n as f64
-            }
-        };
-        let fresh_badge_r = *topbar_state_fresh
-            .button_rects
-            .get("fleet")
-            .expect("fresh badge rect");
-        let stale_badge_r = *topbar_state_stale
-            .button_rects
-            .get("fleet")
-            .expect("stale badge rect");
-        let fresh_luma = mean_red(&fresh_img, fresh_badge_r);
-        let stale_luma = mean_red(&stale_img, stale_badge_r);
-        assert!(
-            fresh_luma > stale_luma + 10.0,
-            "fresh amber decision badge ({fresh_luma:.1}) must be brighter than dimmed stale badge ({stale_luma:.1})"
-        );
     }
 }

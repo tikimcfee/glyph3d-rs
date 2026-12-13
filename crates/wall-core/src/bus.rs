@@ -254,7 +254,7 @@ impl AgentRecord {
 }
 
 /// Snapshot of rmuxai agents across one or more hosts, plus projected fleet work
-/// (`tasks` / `decisions` slices when wanted).
+/// (the `tasks` slice when wanted).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsSnapshot {
     #[serde(default)]

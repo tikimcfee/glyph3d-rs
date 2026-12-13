@@ -1,7 +1,7 @@
 //! Projections of the bus's view onto the wall: the snapshot is a straight copy of the bus's
 //! facts; work, clocks and offers.
 
-use agent_manager_core::{AgentRow, DecisionRow, SessionRow, TaskRow};
+use agent_manager_core::{AgentRow, SessionRow, TaskRow};
 
 use super::*;
 use crate::projection::{
@@ -29,7 +29,7 @@ fn local_clock_is_an_hh_mm_of_this_machines_zone() {
 }
 
 #[test]
-fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
+fn fleet_work_projection_maps_task_rows_leaves_reports_out_and_falls_back_to_the_claim() {
     let view = View {
         at: "2026-12-05T09:00:00Z".to_string(),
         host: "host-a".to_string(),
@@ -38,7 +38,7 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
             TaskRow {
                 id: "hub-t31".to_string(),
                 title: "Shared fleet base".to_string(),
-                state: "in_progress".to_string(),
+                state: "active".to_string(),
                 priority: 2,
                 owner: "lead@host-a".to_string(),
                 source: "glyph3d-rs".to_string(),
@@ -48,21 +48,20 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
             TaskRow {
                 id: "hub-t9".to_string(),
                 title: "GPU team chips".to_string(),
-                state: "review".to_string(),
+                state: "blocked".to_string(),
                 priority: 1,
                 owner: String::new(),
                 claim_agent: "wall-ui".to_string(),
                 claim_host: "host-a".to_string(),
                 source: "glyph3d-rs".to_string(),
                 blocked_reason: "needs t31".to_string(),
-                blocked_by_decision: true,
                 updated_at: "2026-12-05T08:55:00Z".to_string(),
                 ..TaskRow::default()
             },
             TaskRow {
                 id: "hub-t7".to_string(),
                 title: "Feed swap".to_string(),
-                state: "landed".to_string(),
+                state: "done".to_string(),
                 priority: 2,
                 owner: "lead@host-a".to_string(),
                 source: "glyph3d-rs".to_string(),
@@ -77,25 +76,13 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
                 claim_host: String::new(),
                 ..TaskRow::default()
             },
-        ],
-        decisions: vec![
-            DecisionRow {
-                id: "hub-d17".to_string(),
-                item_id: "hub-t8".to_string(),
-                kind: "design".to_string(),
-                blocking: true,
-                question: "Topbar badge stale rule?".to_string(),
-                status: "open".to_string(),
-                ..DecisionRow::default()
-            },
-            DecisionRow {
-                id: "hub-d10".to_string(),
-                item_id: String::new(),
-                kind: "install".to_string(),
-                blocking: false,
-                question: "Install now?".to_string(),
-                status: "answered".to_string(),
-                ..DecisionRow::default()
+            TaskRow {
+                id: "hub-t134".to_string(),
+                title: "agent run hangs on retry".to_string(),
+                state: "open".to_string(),
+                kind: "report".to_string(),
+                owner: "lead@host-a".to_string(),
+                ..TaskRow::default()
             },
         ],
         ..View::default()
@@ -105,9 +92,13 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
     assert_eq!(work.tasks_host, "hub");
     assert!(work.known);
     assert!(!work.stale);
-    assert_eq!(work.tasks.len(), 4);
+    assert_eq!(
+        work.tasks.len(),
+        4,
+        "the report is the Friction tab's, not a task"
+    );
+    assert!(work.tasks.iter().all(|t| t.id != "hub-t134"));
     assert_eq!(work.tasks[1].owner, "wall-ui@host-a");
-    assert!(work.tasks[1].blocked_by_decision);
     assert_eq!(work.tasks[1].blocked_reason, "needs t31");
     assert_eq!(
         work.tasks[3].owner, "",
@@ -137,12 +128,6 @@ fn fleet_work_projection_maps_task_and_decision_rows_and_owner_fallback() {
             .collect::<Vec<_>>(),
         vec!["hub-t9"]
     );
-
-    let open_dec = work.open_decisions();
-    assert_eq!(open_dec.len(), 1);
-    assert_eq!(open_dec[0].id, "hub-d17");
-    assert_eq!(open_dec[0].item_id, "hub-t8");
-    assert!(open_dec[0].blocking);
 }
 
 /// The snapshot copies the bus's facts as served (status, end reason, namespace, session,

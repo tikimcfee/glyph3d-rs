@@ -467,10 +467,6 @@ impl Panels {
         } else {
             measure_termd_chip_width(ctx, wall.termd())
         };
-        let (open_decisions, decisions_stale) = match wall.fleet_work() {
-            Some(work) if work.known => (Some(work.open_decisions().len()), work.stale),
-            _ => (None, false),
-        };
         // The shell (`uiShell`) takes the top bar's place, and the sidebar's.
         // It stays in fullscreen and maximize (2026-12-11), which keep clear
         // of its rail, side panel, and status bar (`Wall::set_ui_covers`).
@@ -492,8 +488,6 @@ impl Panels {
                     palette_open: described.palette_open || self.palette.open,
                     sidebar_open: described.panels.sidebar.open,
                     fleet_open: described.panels.fleet_panel.open,
-                    open_decisions,
-                    decisions_stale,
                     status_open: described.panels.status_window.open,
                     settings_open: described.panels.settings_panel.open,
                     help_open: described.panels.help_panel.open,

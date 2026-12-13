@@ -1351,12 +1351,13 @@ mod tests {
         let input = sample_input();
         let vp = egui::vec2(1000.0, 700.0);
 
-        // 1. `wall.decision.answer` with a lone quote emits verbatim (no extra quoting/escaping).
+        // 1. A `--`-tail verb (`wall.practice.propose`, which runs without a confirm) with a
+        //    lone quote emits verbatim (no extra quoting/escaping).
         let mut state = PaletteState::default();
         state.open_find();
         state
             .palette
-            .set_query("wall.decision.answer d1 -- use 5\" pipe");
+            .set_query("wall.practice.propose rules/a.md -- use 5\" pipe");
         let mut out = Vec::new();
         let _ = crate::ui::headless_pass(
             &ctx,
@@ -1365,7 +1366,10 @@ mod tests {
         );
         assert_eq!(state.error, None);
         assert!(!state.open);
-        assert_eq!(out, vec!["wall.decision.answer d1 -- use 5\" pipe"]);
+        assert_eq!(
+            out,
+            vec!["wall.practice.propose rules/a.md -- use 5\" pipe"]
+        );
 
         // 2. `wall.friction.resolve` (both bare and `--` forms) with a lone quote confirms and
         //    emits the exact verbatim line without corrupting the lone quote.

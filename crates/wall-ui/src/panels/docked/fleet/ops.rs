@@ -170,7 +170,7 @@ pub(super) fn show_friction_tab(
         return None;
     }
 
-    // Inline resolve note box for local open friction rows.
+    // Inline resolution box for open friction reports (the hub's task store closes them).
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("resolve note:")
@@ -203,7 +203,6 @@ pub(super) fn show_friction_tab(
     let used_h = (ui.cursor().top() - start_y).max(0.0);
     let list_h = (avail_h - used_h - 4.0).max(60.0);
     let row_w = (inner_w - 10.0).max(100.0);
-    let mut new_confirm: Option<PendingConfirm> = None;
     let mut clear_note = false;
     let note_trimmed = state.friction_note.trim().to_string();
     let can_resolve = !note_trimmed.is_empty();
@@ -275,38 +274,16 @@ pub(super) fn show_friction_tab(
         }
     }
     if let Some((hi, ei)) = resolve {
-        let host = &input.data.friction[hi];
-        let r = &host.entries[ei];
-        // Preserve the note verbatim after `--` (matching decision answers).
-        let verb = format!("wall.friction.resolve {} -- {}", r.id, note_trimmed);
-        if !r.links.is_empty() {
-            new_confirm = Some(PendingConfirm {
-                tab: FleetTab::Friction,
-                item_key: ConfirmItemKey::Friction {
-                    host: host.host.clone(),
-                    id: r.id,
-                },
-                title: format!("Resolve #{} (linked across hosts)", r.id),
-                body: format!(
-                    "Linked records: {}. Resolving locally with note: {}",
-                    clean_text(&r.links.join(", ")),
-                    clean_text(&note_trimmed)
-                ),
-                yes_label: "Resolve".to_string(),
-                verb,
-                danger: false,
-                expires_at_ms: None,
-            });
-        } else {
-            out.push(verb);
-            clear_note = true;
-        }
+        let r = &input.data.friction[hi].entries[ei];
+        // Preserve the resolution verbatim after `--`.
+        out.push(format!(
+            "wall.friction.resolve {} -- {}",
+            r.id, note_trimmed
+        ));
+        clear_note = true;
     }
     if clear_note {
         state.friction_note.clear();
-    }
-    if let Some(c) = new_confirm {
-        state.pending_confirm = Some(c);
     }
     focused
 }
@@ -406,13 +383,7 @@ fn friction_row_key(
                 "entry", &host.host, host.local, r.id, &r.status, r.votes, &r.kind,
             )
                 .hash(h);
-            (
-                r.links.len(),
-                r.age.chars().count(),
-                &r.filed_by,
-                &r.summary,
-            )
-                .hash(h);
+            (&r.item_id, r.age.chars().count(), &r.filed_by, &r.summary).hash(h);
             (&r.detail, &r.resolution).hash(h);
             folds_of(folds, &format!("friction:{}:{}:", host.host, r.id)).hash(h);
         }
@@ -545,9 +516,9 @@ fn friction_row_text(input: &FleetPanelInput<'_>, item: &FrictionDisplayItem) ->
     }
 }
 
-/// A friction record's card: its number, status, votes, kind, links, age and who filed it
-/// at the top, its summary, then its detail and resolution, each closed until opened, and
-/// `Resolve` (with the note above) on an open record of this host.
+/// A friction record's card: its number, status, votes, kind, age and who filed it at the
+/// top, its summary, then its detail and resolution, each closed until opened, and `Resolve`
+/// (with the note above) on an open record naming its hub report.
 fn friction_card(
     host: &FleetFrictionHost,
     r: &FleetFrictionRow,
@@ -570,9 +541,6 @@ fn friction_card(
         )
         .pill(format!("+{}", r.votes), 10.0, BLUE_ACCENT, FIELD_BG)
         .pill(clean_line(&r.kind), 10.0, DESC_TEXT, FIELD_BG);
-    if !r.links.is_empty() {
-        header = header.pill(format!("links:{}", r.links.len()), 10.0, MUTED, FIELD_BG);
-    }
     let meta: Vec<String> = [&r.age, &r.filed_by]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -604,7 +572,8 @@ fn friction_card(
             open_folds.contains(&key(fold)),
         );
     }
-    if host.local && open {
+    // Any open report naming its hub item resolves from here (over `OP_TASKS`).
+    if open && !r.item_id.is_empty() {
         card = card.action_enabled("Resolve", can_resolve);
     }
     card
@@ -656,7 +625,7 @@ mod tests {
     use crate::test_support::run_headless;
 
     /// t97: a friction record is a card: its detail closed until opened, and Resolve off
-    /// until there is a note, then staging the resolve (a linked record asks first).
+    /// until there is a note, then resolving the hub report behind it at once.
     #[test]
     fn a_friction_card_folds_its_detail_and_resolves_with_the_note() {
         let ctx = make_ctx();
@@ -760,18 +729,16 @@ mod tests {
         let _ = frame(&mut state, &mut verbs, click(detail, false));
         let shown = frame(&mut state, &mut verbs, Vec::new());
         assert!(has(&shown, "DETAIL_TEXT"), "{shown:#?}");
-        // With a note, Resolve is on and stages it; the record is linked, so it asks first.
+        // With a note, Resolve is on and sends it, as written.
         state.friction_note = "fixed in abc123".to_string();
         assert_eq!(resolve_color(&mut state, &mut verbs), TEXT);
         let shown = frame(&mut state, &mut verbs, Vec::new());
         let resolve = find(&shown, "Resolve");
         let _ = frame(&mut state, &mut verbs, click(resolve, true));
         let _ = frame(&mut state, &mut verbs, click(resolve, false));
-        let confirm = state
-            .pending_confirm
-            .as_ref()
-            .expect("a linked record asks first");
-        assert_eq!(confirm.verb, "wall.friction.resolve 14 -- fixed in abc123");
+        assert!(state.pending_confirm.is_none(), "no dialog: {verbs:?}");
+        assert_eq!(verbs, ["wall.friction.resolve 14 -- fixed in abc123"]);
+        assert!(state.friction_note.is_empty(), "the note clears once sent");
     }
 
     /// One frame of `input` with `events`: each text painted and where.
@@ -896,58 +863,6 @@ mod tests {
             has(&shown, "HISTORY_ERROR") && has(&shown, "exit 2"),
             "{shown:#?}"
         );
-    }
-
-    /// t97 cut 2: opening a fold of a decision without its detail asks for it (and drops a
-    /// confirm left from another record, as selecting does).
-    #[test]
-    fn a_decision_cards_fold_asks_for_the_detail() {
-        let ctx = make_ctx();
-        let (work, mut data) = sample_work_and_data();
-        data.decision_details.clear();
-        let place = placement(FleetTab::Decisions);
-        let input = input_for(FleetTab::Decisions, &place, &work, &data);
-        let mut state = FleetPanelState::default();
-        let mut verbs = Vec::new();
-        for _ in 0..5 {
-            let _ = texts_of(&ctx, &mut state, &mut verbs, &input, Vec::new());
-        }
-        let shown = texts_of(&ctx, &mut state, &mut verbs, &input, Vec::new());
-        assert!(
-            shown.iter().any(|(s, _)| s == "Topbar badge stale rule?"),
-            "the question is the title: {shown:#?}"
-        );
-        state.pending_confirm = Some(super::super::PendingConfirm {
-            tab: FleetTab::Decisions,
-            item_key: super::super::ConfirmItemKey::Decision("hub-d17".to_string()),
-            title: "left over".to_string(),
-            body: String::new(),
-            yes_label: "Yes".to_string(),
-            verb: "wall.noop".to_string(),
-            danger: false,
-            expires_at_ms: None,
-        });
-        // The confirm shows above the list: read where the fold is now.
-        let mut shown = Vec::new();
-        for _ in 0..3 {
-            shown = texts_of(&ctx, &mut state, &mut verbs, &input, Vec::new());
-        }
-        assert!(
-            state.pending_confirm.is_some(),
-            "the confirm stands until something drops it"
-        );
-        let fold = shown
-            .iter()
-            .find(|(s, _)| s.starts_with("▸ options") && s.contains("opens the decision"))
-            .map(|(_, r)| *r)
-            .unwrap_or_else(|| panic!("an options fold without its detail: {shown:#?}"));
-        click_on(&ctx, &mut state, &mut verbs, &input, fold);
-        assert_eq!(verbs.len(), 1, "{verbs:?}");
-        assert!(
-            verbs[0].starts_with("wall.fleet.open decisions hub-d"),
-            "{verbs:?}"
-        );
-        assert!(state.pending_confirm.is_none());
     }
 
     /// t97 cut 2 review: a session's row key changes only with what changes its card's

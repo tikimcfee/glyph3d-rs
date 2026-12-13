@@ -75,7 +75,6 @@ const fn glyph(icon: Icon) -> char {
         Icon::Agents => '\u{eb08}',
         Icon::Terminals => '\u{ea85}',
         Icon::Tasks => '\u{eb67}',
-        Icon::Decisions => '\u{eb12}',
         Icon::Sessions => '\u{ea82}',
         Icon::Friction => '\u{eaf2}',
         Icon::Practice => '\u{eaa4}',

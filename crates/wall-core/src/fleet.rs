@@ -2,7 +2,8 @@
 //! and canvas team chips (`t9`), with zero `rmuxai` dependencies in `wall-core`.
 //!
 //! Projected by `crates/wall-agents/src/projection.rs` from `agent-manager-core`'s `tasks`
-//! and `decisions` slices and carried on [`crate::bus::AgentsSnapshot::work`].
+//! slice and carried on [`crate::bus::AgentsSnapshot::work`]. Task states follow the work
+//! store's schema v3: `open`, `active`, `blocked`, `done`, `cancelled`.
 
 use std::collections::BTreeMap;
 
@@ -12,9 +13,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FleetTab {
+    /// (`decisions`, a tab until the work store's schema v3 removed decisions, reads back
+    /// as this one from a store saved before.)
     #[default]
+    #[serde(alias = "decisions")]
     Tasks,
-    Decisions,
     Sessions,
     Friction,
     Practice,
@@ -25,9 +28,8 @@ pub enum FleetTab {
 
 impl FleetTab {
     /// Every tab in display order.
-    pub const ALL: [FleetTab; 8] = [
+    pub const ALL: [FleetTab; 7] = [
         FleetTab::Tasks,
-        FleetTab::Decisions,
         FleetTab::Sessions,
         FleetTab::Friction,
         FleetTab::Practice,
@@ -40,7 +42,6 @@ impl FleetTab {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "tasks" => Some(Self::Tasks),
-            "decisions" => Some(Self::Decisions),
             "sessions" => Some(Self::Sessions),
             "friction" => Some(Self::Friction),
             "practice" => Some(Self::Practice),
@@ -55,7 +56,6 @@ impl FleetTab {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tasks => "tasks",
-            Self::Decisions => "decisions",
             Self::Sessions => "sessions",
             Self::Friction => "friction",
             Self::Practice => "practice",
@@ -65,9 +65,9 @@ impl FleetTab {
         }
     }
 
-    /// Whether this tab displays fleet work (`tasks` / `decisions` slices).
+    /// Whether this tab displays fleet work (the `tasks` slice).
     pub const fn shows_work(self) -> bool {
-        matches!(self, Self::Tasks | Self::Decisions)
+        matches!(self, Self::Tasks)
     }
 }
 
@@ -76,7 +76,7 @@ impl FleetTab {
 pub struct FleetPanelState {
     pub open: bool,
     pub tab: FleetTab,
-    /// Selected task, decision, or item id when opened with `[id]`.
+    /// Selected task or item id when opened with `[id]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<String>,
 }
@@ -97,46 +97,19 @@ pub struct FleetTask {
     #[serde(default)]
     pub blocked_reason: String,
     #[serde(default)]
-    pub blocked_by_decision: bool,
-    #[serde(default)]
     pub updated_at: String,
 }
 
 impl FleetTask {
-    /// Whether this task is open (`open`, `in_progress`, `review`, `green`, or `blocked`).
+    /// Whether this task is still open: anything but `done` and `cancelled` (`open`,
+    /// `active`, `blocked`).
     pub fn is_open(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "open" | "in_progress" | "review" | "green" | "blocked"
-        )
+        !matches!(self.state.as_str(), "done" | "cancelled")
     }
 }
 
-/// One operator decision projected from `agent_manage::DecisionRow`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FleetDecision {
-    pub id: String,
-    /// Linked task id (e.g. `"hub-t8"`), or `""`.
-    #[serde(default)]
-    pub item_id: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub blocking: bool,
-    pub question: String,
-    #[serde(default)]
-    pub status: String,
-}
-
-impl FleetDecision {
-    /// Whether this decision is still open (`status == "open"`).
-    pub fn is_open(&self) -> bool {
-        self.status == "open"
-    }
-}
-
-/// Fleet tasks and decisions carried on [`crate::bus::AgentsSnapshot::work`].
+/// Fleet tasks carried on [`crate::bus::AgentsSnapshot::work`] (reports live in the
+/// Friction tab, not here).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetWork {
@@ -144,18 +117,16 @@ pub struct FleetWork {
     pub tasks_host: String,
     #[serde(default)]
     pub tasks: Vec<FleetTask>,
-    #[serde(default)]
-    pub decisions: Vec<FleetDecision>,
-    /// `false` until the first tasks/decisions slice read completes.
+    /// `false` until the first tasks slice read completes.
     #[serde(default)]
     pub known: bool,
-    /// `true` when the last tasks/decisions read failed or the feed is down/idle.
+    /// `true` when the last tasks read failed or the feed is down/idle.
     #[serde(default)]
     pub stale: bool,
 }
 
 impl FleetWork {
-    /// Every task whose state is in `{open, in_progress, review, green, blocked}`.
+    /// Every task still open (`open`, `active`, `blocked`).
     pub fn open_tasks(&self) -> Vec<&FleetTask> {
         self.tasks.iter().filter(|t| t.is_open()).collect()
     }
@@ -171,21 +142,12 @@ impl FleetWork {
         }
         by_owner
     }
-
-    /// Every decision whose status is `"open"`.
-    pub fn open_decisions(&self) -> Vec<&FleetDecision> {
-        self.decisions.iter().filter(|d| d.is_open()).collect()
-    }
 }
 
-// ── Ordering and filtering tasks and decisions (both layouts list them so) ──
-
-/// Inline note shown when confirming a terminal-staged decision answer (`TASKS.md §5`).
-pub const DECIDE_ANSWER_PERSON_NOTE: &str =
-    "Decision answers require direct person proof in a clean terminal. Confirming stages the exact `agent decide answer` command in a display terminal for you to inspect and press Enter.";
+// ── Ordering and filtering tasks (both layouts list them so) ──
 
 /// Quote a single argument for fleet verb lines (`wall_core::router::tokenize_whitespace_line`) and
-/// human-readable CLI previews (the Decisions views); keeps its own contract (distinct from
+/// human-readable previews; keeps its own contract (distinct from
 /// `wall_core::router::quote_verb_token`) because it lossily flattens `\n`/`\r` to spaces and
 /// quotes single quotes for single-line preview display.
 pub fn quote_verb_arg(raw: &str) -> String {
@@ -210,34 +172,15 @@ pub fn quote_verb_arg(raw: &str) -> String {
     out
 }
 
-/// The `agent decide answer` command staging an answer runs, as a person reads it before
-/// confirming (`option` empty: none chosen).
-pub fn decide_answer_preview(id: &str, option: &str, text: &str) -> String {
-    use crate::router::quote_verb_token;
-    if option.is_empty() {
-        format!(
-            "agent decide answer -- {} {}",
-            quote_verb_token(id),
-            quote_verb_arg(text)
-        )
-    } else {
-        format!(
-            "agent decide answer --option={} -- {} {}",
-            quote_verb_token(option),
-            quote_verb_token(id),
-            quote_verb_arg(text)
-        )
-    }
-}
-
-/// How a task's state ranks in a list: blocked first, then in progress, review, green, open.
+/// How a task's state ranks in a list: blocked first, then active, open, done, cancelled
+/// (the order `agent_manager_core::tasks::state_rank` lists them).
 pub fn task_state_rank(state: &str) -> u8 {
     match state {
         "blocked" => 0,
-        "in_progress" => 1,
-        "review" => 2,
-        "green" => 3,
-        "open" => 4,
+        "active" => 1,
+        "open" => 2,
+        "done" => 3,
+        "cancelled" => 4,
         _ => 5,
     }
 }
@@ -271,43 +214,9 @@ pub fn filter_sort_tasks(tasks: &[FleetTask], filter: &str, show_closed: bool) -
     indices
 }
 
-/// The decisions to list (open ones unless `show_answered`) matching `filter`, as indices
-/// into `decisions`: open first, blocking first, then by id.
-pub fn filter_sort_decisions(
-    decisions: &[FleetDecision],
-    filter: &str,
-    show_answered: bool,
-) -> Vec<usize> {
-    let needle = filter.trim().to_ascii_lowercase();
-    let mut indices: Vec<usize> = decisions
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| show_answered || d.is_open())
-        .filter(|(_, d)| {
-            needle.is_empty()
-                || d.id.to_ascii_lowercase().contains(&needle)
-                || d.question.to_ascii_lowercase().contains(&needle)
-                || d.item_id.to_ascii_lowercase().contains(&needle)
-                || d.kind.to_ascii_lowercase().contains(&needle)
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-    indices.sort_by(|&ai, &bi| {
-        let a = &decisions[ai];
-        let b = &decisions[bi];
-        let a_open = u8::from(!a.is_open());
-        let b_open = u8::from(!b.is_open());
-        a_open
-            .cmp(&b_open)
-            .then_with(|| b.blocking.cmp(&a.blocking))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    indices
-}
-
 // ── Offers & rich per-tab Fleet panel data (plain data, zero rmuxai types) ──
 
-/// Whether an action offered for an agent, task, or decision is ready to run or disabled with why.
+/// Whether an action offered for an agent or a task is ready to run or disabled with why.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfferState {
@@ -348,85 +257,23 @@ pub struct AgentOffers {
     pub cleanup_confirm: String,
 }
 
-/// Action offers for one task row (projected from `agent_manager_core::commands::task_offers`).
+/// Action offers for one task row (projected from `agent_manager_core::commands::task_offers`,
+/// with `done` and `cancel` from `task_update_state`).
+///
+/// `done` and `cancel` close the task and need a resolution (what changed, and the rev or
+/// file): ready here means ready once a person writes one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskOffers {
     pub claim: OfferState,
     pub release: OfferState,
     pub unblock: OfferState,
-    pub to_review: OfferState,
+    /// `done` / `cancelled` → `open`.
+    pub reopen: OfferState,
     pub done: OfferState,
     pub cancel: OfferState,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cancel_confirm: String,
-}
-
-/// One selectable option on a decision.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FleetDecisionOption {
-    pub key: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub detail: String,
-}
-
-/// One non-closing note on a decision.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FleetDecisionNote {
-    pub author: String,
-    pub host: String,
-    pub body: String,
-    pub created_at: String,
-}
-
-/// Extended detail & provenance for one [`FleetDecision`] (carried on [`FleetPanelData`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FleetDecisionDetail {
-    #[serde(default)]
-    pub options: Vec<FleetDecisionOption>,
-    #[serde(default)]
-    pub recommendation: String,
-    /// Required trust level (`relay`, `person`, `signed`).
-    #[serde(default)]
-    pub needs: String,
-    #[serde(default)]
-    pub asked_by: String,
-    #[serde(default)]
-    pub asked_at: String,
-    #[serde(default)]
-    pub answer_verbatim: String,
-    /// `verbatim` or `summary`.
-    #[serde(default)]
-    pub answer_kind: String,
-    #[serde(default)]
-    pub chosen_option: String,
-    #[serde(default)]
-    pub answered_by: String,
-    #[serde(default)]
-    pub answered_host: String,
-    #[serde(default)]
-    pub answered_at: String,
-    /// `cli_unverified_person`, `ui_direct`, `relayed`, `signed_presence`, or `""`.
-    #[serde(default)]
-    pub proof_kind: String,
-    #[serde(default)]
-    pub relayed_from_host: String,
-    #[serde(default)]
-    pub relayed_msg_ref: String,
-    #[serde(default)]
-    pub recorded_after_fact: bool,
-    #[serde(default)]
-    pub relayed_msg_at: String,
-    #[serde(default)]
-    pub note_count: i64,
-    #[serde(default)]
-    pub notes: Vec<FleetDecisionNote>,
-    #[serde(default)]
-    pub shared_msg_decisions: Vec<String>,
 }
 
 /// One verified revision ref on a task detail.
@@ -477,8 +324,18 @@ pub struct FleetTaskDetail {
     pub target_hosts: Vec<String>,
     #[serde(default)]
     pub installed_hosts: Vec<String>,
+    /// The revision `agent run --task` last passed its check at (the `check` badge).
     #[serde(default)]
-    pub green_revision: String,
+    pub check_rev: String,
+    /// The revision it landed at (the `landed` badge).
+    #[serde(default)]
+    pub landed_rev: String,
+    /// How it closed (`done` / `cancelled` carry one).
+    #[serde(default)]
+    pub resolution: String,
+    /// `commit`, `config`, `no_change`, … when it closed with one.
+    #[serde(default)]
+    pub outcome: String,
     #[serde(default)]
     pub created_by: String,
     #[serde(default)]
@@ -533,6 +390,8 @@ impl FleetSessionRow {
 #[serde(rename_all = "camelCase")]
 pub struct FleetFrictionRow {
     pub id: i64,
+    /// The hub report backing it (`<hub>-t<n>`): what resolving closes over `OP_TASKS`.
+    pub item_id: String,
     pub kind: String,
     pub status: String,
     pub summary: String,
@@ -541,13 +400,13 @@ pub struct FleetFrictionRow {
     pub created_at: String,
     pub age: String,
     pub votes: i64,
-    pub links: Vec<String>,
     pub resolution: String,
 }
 
 impl FleetFrictionRow {
+    /// Open unless resolved, won't-fix or a duplicate (`agent_manager_core::friction::is_open`).
     pub fn is_open(&self) -> bool {
-        self.status != "resolved"
+        !matches!(self.status.as_str(), "resolved" | "wontfix" | "duplicate")
     }
 }
 
@@ -679,13 +538,7 @@ pub struct FleetPanelData {
     #[serde(default)]
     pub task_details: BTreeMap<String, FleetTaskDetail>,
     #[serde(default)]
-    pub decision_details: BTreeMap<String, FleetDecisionDetail>,
-    #[serde(default)]
     pub tasks_error: String,
-    #[serde(default)]
-    pub decisions_error: String,
-    #[serde(default)]
-    pub stage_display: Option<bool>,
     #[serde(default)]
     pub sessions: Vec<FleetSessionRow>,
     #[serde(default)]
@@ -732,26 +585,17 @@ impl FleetPanelData {
     }
 
     /// Fallback pure-data [`TaskOffers`] computation when `task_details` does not carry
-    /// manager-projected offers (used by headless panel tests without `rmuxai`).
-    pub fn fallback_task_offers(task: &FleetTask, decisions: &[FleetDecision]) -> TaskOffers {
-        let blocking: Vec<&str> = decisions
-            .iter()
-            .filter(|d| d.item_id == task.id && d.blocking && d.is_open())
-            .map(|d| d.id.as_str())
-            .collect();
-        let terminal = matches!(task.state.as_str(), "done" | "cancelled");
-        let claim = if task.state != "open" {
+    /// manager-projected offers (used by headless panel tests without `rmuxai`), following
+    /// the schema v3 state machine of `agent_manager_core::commands::task_update_state`.
+    pub fn fallback_task_offers(task: &FleetTask) -> TaskOffers {
+        let terminal = !task.is_open();
+        let claim = if task.state == "open" {
+            OfferState::ready()
+        } else {
             OfferState::off(format!(
                 "{} is {}: only open tasks can be claimed",
                 task.id, task.state
             ))
-        } else if !blocking.is_empty() {
-            OfferState::off(format!(
-                "blocked by open decision(s): {}",
-                blocking.join(", ")
-            ))
-        } else {
-            OfferState::ready()
         };
         let release = if terminal {
             OfferState::off(format!("{} is already {}", task.id, task.state))
@@ -760,46 +604,27 @@ impl FleetPanelData {
         } else {
             OfferState::ready()
         };
-        let unblock = if task.state != "blocked" {
+        let unblock = if task.state == "blocked" {
+            OfferState::ready()
+        } else {
             OfferState::off(format!("{} is {}, not blocked", task.id, task.state))
-        } else if !blocking.is_empty() {
-            OfferState::off(format!(
-                "still blocked by open decision(s): {}",
-                blocking.join(", ")
-            ))
-        } else {
-            OfferState::ready()
         };
-        let to_review = if task.state == "in_progress" || task.state == "green" {
+        let reopen = if terminal {
             OfferState::ready()
         } else {
             OfferState::off(format!(
-                "cannot move {} from {} to review",
+                "{} is {}: only closed tasks can be reopened",
                 task.id, task.state
             ))
         };
-        let done = if matches!(
-            task.state.as_str(),
-            "in_progress" | "review" | "green" | "landed" | "installed"
-        ) {
-            OfferState::ready()
-        } else {
-            OfferState::off(format!(
-                "cannot move {} from {} to done",
-                task.id, task.state
-            ))
+        let close = || {
+            if terminal {
+                OfferState::off(format!("{} is already {}", task.id, task.state))
+            } else {
+                OfferState::ready()
+            }
         };
-        let cancel = if matches!(
-            task.state.as_str(),
-            "open" | "in_progress" | "review" | "green" | "blocked"
-        ) {
-            OfferState::ready()
-        } else {
-            OfferState::off(format!(
-                "{} cannot be cancelled from {}",
-                task.id, task.state
-            ))
-        };
+        let (done, cancel) = (close(), close());
         let cancel_confirm = if cancel.ready {
             format!("Cancels {} ({}): {}", task.id, task.state, task.title)
         } else {
@@ -809,7 +634,7 @@ impl FleetPanelData {
             claim,
             release,
             unblock,
-            to_review,
+            reopen,
             done,
             cancel,
             cancel_confirm,
@@ -915,19 +740,8 @@ mod tests {
         }
     }
 
-    fn decision(id: &str, item_id: &str, status: &str, blocking: bool) -> FleetDecision {
-        FleetDecision {
-            id: id.to_string(),
-            item_id: item_id.to_string(),
-            kind: "design".to_string(),
-            blocking,
-            question: format!("Question {id}?"),
-            status: status.to_string(),
-        }
-    }
-
     #[test]
-    fn fleet_tab_parses_all_seven_tabs_and_identifies_work_tabs() {
+    fn fleet_tab_parses_every_tab_and_identifies_work_tabs() {
         for tab in FleetTab::ALL {
             assert_eq!(FleetTab::parse(tab.as_str()), Some(tab));
             assert_eq!(FleetTab::parse(&tab.as_str().to_uppercase()), Some(tab));
@@ -936,7 +750,6 @@ mod tests {
         assert_eq!(FleetTab::parse(""), None);
 
         assert!(FleetTab::Tasks.shows_work());
-        assert!(FleetTab::Decisions.shows_work());
         assert!(!FleetTab::Sessions.shows_work());
         assert!(!FleetTab::Friction.shows_work());
         assert!(!FleetTab::History.shows_work());
@@ -950,19 +763,12 @@ mod tests {
             tasks_host: "hub".to_string(),
             tasks: vec![
                 task("t1", "open", "lead@host-a"),
-                task("t2", "in_progress", "lead@host-a"),
-                task("t3", "review", "wall-ui@host-a"),
-                task("t4", "green", "wall-ui@host-a"),
+                task("t2", "active", "lead@host-a"),
+                task("t3", "active", "wall-ui@host-a"),
+                task("t4", "blocked", "wall-ui@host-a"),
                 task("t5", "blocked", ""),
-                task("t6", "landed", "lead@host-a"),
-                task("t7", "installed", "lead@host-a"),
                 task("t8", "done", "wall-ui@host-a"),
                 task("t9", "cancelled", "wall-ui@host-a"),
-            ],
-            decisions: vec![
-                decision("d1", "t5", "open", true),
-                decision("d2", "", "answered", false),
-                decision("d3", "t3", "open", false),
             ],
             known: true,
             stale: false,
@@ -987,12 +793,22 @@ mod tests {
                 ("wall-ui@host-a", vec!["t3", "t4"]),
             ])
         );
+    }
 
-        let dec_ids: Vec<&str> = work
-            .open_decisions()
-            .into_iter()
-            .map(|d| d.id.as_str())
-            .collect();
-        assert_eq!(dec_ids, vec!["d1", "d3"]);
+    #[test]
+    fn fallback_offers_follow_the_v3_state_machine() {
+        let offers = |state: &str| FleetPanelData::fallback_task_offers(&task("t1", state, "a@h"));
+        let open = offers("open");
+        assert!(open.claim.ready && open.done.ready && open.cancel.ready && !open.reopen.ready);
+        let active = offers("active");
+        assert!(!active.claim.ready && active.release.ready && active.done.ready);
+        let blocked = offers("blocked");
+        assert!(blocked.unblock.ready && blocked.done.ready && !blocked.claim.ready);
+        for closed in ["done", "cancelled"] {
+            let o = offers(closed);
+            assert!(o.reopen.ready && !o.done.ready && !o.cancel.ready && !o.release.ready);
+        }
+        assert!(task_state_rank("blocked") < task_state_rank("active"));
+        assert!(task_state_rank("active") < task_state_rank("open"));
     }
 }

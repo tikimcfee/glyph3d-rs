@@ -10,8 +10,8 @@ use wall_core::store::FleetPanelPlacement;
 use super::super::super::resize::ResizeState;
 use super::super::{HeadDragState, AMBER, ERR_RED, MUTED, OK_GREEN};
 use super::logic::{
-    filter_history, filter_sessions, filter_sort_decisions, filter_sort_friction,
-    filter_sort_tasks, FrictionDisplayItem, PendingConfirm,
+    filter_history, filter_sessions, filter_sort_friction, filter_sort_tasks, FrictionDisplayItem,
+    PendingConfirm,
 };
 
 /// Opaque `#10141c` background for the Fleet panel so terminals behind it never ghost through.
@@ -35,10 +35,27 @@ pub(crate) fn block_reason_input_id(task_id: &str) -> egui::Id {
     egui::Id::new(("wall_fleet_block_reason", task_id))
 }
 
-/// Stable `egui::Id` for a decision's verbatim answer input, keyed by decision id so arriving rows
-/// never shift widget IDs and leak typing/Enter into a terminal.
-pub(crate) fn decision_answer_input_id(decision_id: &str) -> egui::Id {
-    egui::Id::new(("wall_fleet_decision_answer", decision_id))
+/// Stable `egui::Id` for a task's resolution input (closing it as done or cancelled), keyed by
+/// task id so arriving rows never shift widget IDs and leak typing/Enter into a terminal.
+pub(crate) fn resolution_input_id(task_id: &str) -> egui::Id {
+    egui::Id::new(("wall_fleet_task_resolution", task_id))
+}
+
+/// How the selected task is being closed while its resolution is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closing {
+    Done,
+    Cancel,
+}
+
+impl Closing {
+    /// The verb word the resolution field's hint opens with.
+    pub(super) const fn verb(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Cancel => "cancel",
+        }
+    }
 }
 
 /// Stable `egui::Id` for the Friction tab's resolve-note input.
@@ -75,8 +92,6 @@ pub struct FleetPanelInput<'a> {
 pub(super) struct FleetListCache {
     tasks_key: Option<(u64, String, bool, usize)>,
     pub(super) tasks: Vec<usize>,
-    decisions_key: Option<(u64, String, bool, usize)>,
-    pub(super) decisions: Vec<usize>,
     sessions_key: Option<(u64, String, usize)>,
     pub(super) sessions: Vec<usize>,
     friction_key: Option<(u64, String, usize)>,
@@ -88,11 +103,9 @@ pub(super) struct FleetListCache {
     /// Counts rebuilds of the filtered rows: part of each list's generation
     /// (`RowHeights::sync`), with the data generation and the open folds.
     pub(super) epoch: u64,
-    /// The height the Tasks block bar and the Decisions answer bar took when last drawn
-    /// (the list under which they sit takes the rest).
+    /// The height the Tasks bar (block reason or resolution) took when last drawn (the list
+    /// above it takes the rest).
     pub(super) block_bar_h: Option<f32>,
-    pub(super) answer_bar_h: Option<f32>,
-    pub(super) decisions_rows: RowHeights,
     pub(super) sessions_rows: RowHeights,
     pub(super) friction_rows: RowHeights,
     pub(super) history_rows: RowHeights,
@@ -110,10 +123,10 @@ pub struct FleetPanelState {
     pub tab_rects: BTreeMap<&'static str, egui::Rect>,
     pub filter: String,
     pub show_closed_tasks: bool,
-    pub show_answered_decisions: bool,
     pub block_reason: String,
-    pub decision_option: String,
-    pub decision_answer_text: String,
+    /// The selected task being closed (Done…, Cancel…), and the resolution as written.
+    pub closing: Option<Closing>,
+    pub resolution: String,
     pub friction_note: String,
     pub prune_days: String,
     pub collapsed_hosts: BTreeSet<String>,
@@ -130,7 +143,6 @@ pub struct FleetPanelState {
     pub prune_preview_expired: bool,
     pub(super) last_promoted_prune_preview: Option<FleetPrunePreview>,
     pub(super) last_selected_task: Option<String>,
-    pub(super) last_selected_decision: Option<String>,
     pub(super) focused_input_id: Option<egui::Id>,
     /// Latched when a focused Fleet text input disappears mid-typing (for example a task turns
     /// blocked or gets filtered out) so subsequent keystrokes/Enter never leak into a terminal
@@ -153,10 +165,9 @@ impl Default for FleetPanelState {
             tab_rects: BTreeMap::new(),
             filter: String::new(),
             show_closed_tasks: false,
-            show_answered_decisions: false,
             block_reason: String::new(),
-            decision_option: String::new(),
-            decision_answer_text: String::new(),
+            closing: None,
+            resolution: String::new(),
             friction_note: String::new(),
             prune_days: "30".to_string(),
             collapsed_hosts: BTreeSet::new(),
@@ -167,7 +178,6 @@ impl Default for FleetPanelState {
             prune_preview_expired: false,
             last_promoted_prune_preview: None,
             last_selected_task: None,
-            last_selected_decision: None,
             focused_input_id: None,
             keyboard_capture_hold: false,
             blurred: false,
@@ -205,29 +215,6 @@ impl FleetPanelState {
         self.cache.tasks =
             filter_sort_tasks(&input.work.tasks, &self.filter, self.show_closed_tasks);
         self.cache.tasks_key = Some(key);
-        self.cache.epoch += 1;
-        #[cfg(test)]
-        {
-            self.cache_rebuilds += 1;
-        }
-    }
-
-    pub(super) fn ensure_decisions_cache(&mut self, input: &FleetPanelInput<'_>) {
-        let key = (
-            input.work_gen,
-            self.filter.clone(),
-            self.show_answered_decisions,
-            input.work.decisions.len(),
-        );
-        if self.cache.decisions_key.as_ref() == Some(&key) {
-            return;
-        }
-        self.cache.decisions = filter_sort_decisions(
-            &input.work.decisions,
-            &self.filter,
-            self.show_answered_decisions,
-        );
-        self.cache.decisions_key = Some(key);
         self.cache.epoch += 1;
         #[cfg(test)]
         {
@@ -289,8 +276,8 @@ impl FleetPanelState {
 
 pub(super) fn task_state_color(state: &str) -> egui::Color32 {
     match state {
-        "in_progress" => BLUE_ACCENT,
-        "review" | "green" => OK_GREEN,
+        "active" => BLUE_ACCENT,
+        "done" => OK_GREEN,
         "blocked" => ERR_RED,
         "open" => AMBER,
         _ => MUTED,

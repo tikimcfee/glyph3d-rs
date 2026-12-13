@@ -6,8 +6,7 @@ use std::collections::HashSet;
 
 use agent_manager_core::commands::{
     agent_offers as manager_agent_offers, backup as manager_backup,
-    decide_answer as manager_decide_answer, friction_resolve as manager_friction_resolve,
-    practice_edit as manager_practice_edit,
+    friction_resolve as manager_friction_resolve, practice_edit as manager_practice_edit,
     practice_proposal_answer as manager_practice_proposal_answer,
     practice_propose as manager_practice_propose, prune as manager_prune,
     prune_dry_run as manager_prune_dry_run, task_block as manager_task_block,
@@ -102,7 +101,7 @@ impl WallAgents {
     }
 
     /// Execute a verb line, handling fleet action verbs (`wall.agent.{approve,deny,resume,revive,cleanup}`,
-    /// `wall.task.{claim,update,done}`, `wall.decision.answer`, `wall.friction.resolve`,
+    /// `wall.task.{claim,update,done}`, `wall.friction.resolve`,
     /// `wall.fleet.{backup,prune,untrack,track}`), stream-backed `wall.agent.*` verbs (`expand`,
     /// `collapse`, `show`, `jump`, `earlier`) against [`AgentViews`](wall_core::agent_views::AgentViews), and forwarding all other
     /// verbs to `wall`, then pumping any resulting state/effect transitions immediately.
@@ -233,7 +232,7 @@ impl WallAgents {
         }
     }
 
-    /// First-class `wall.*` fleet/agent/task/decision/friction action verbs (replacing the
+    /// First-class `wall.*` fleet/agent/task/friction action verbs (replacing the
     /// retired `wall.agent.manage` and `MANAGE_ACTIONS` — zero aliases).
     ///
     /// Decodes `call <b64>` bundles first, validates every action against the live
@@ -472,7 +471,7 @@ enum DecodedVerb {
     /// item with no extra quote stripping.
     Argv(Vec<String>),
     /// Came from a raw command line string; preserves the raw line so verbatim tails after `--`
-    /// (e.g. `wall.decision.answer <id> [--option <key>] -- <verbatim text>`) keep quotes,
+    /// (e.g. `wall.practice.edit <path> [--why <why>] -- <verbatim content>`) keep quotes,
     /// backslashes, whitespace, and leading `-` intact.
     RawLine { words: Vec<String>, raw: String },
 }
@@ -492,7 +491,7 @@ impl DecodedVerb {
 /// `"ERR: call cannot wrap call"`).
 ///
 /// Rejects an unclosed `"` with `Err("unclosed quote")`, except inside the raw verbatim prose
-/// tail of `wall.decision.answer` (after `--`, with prefix options before `--` still checked by
+/// tail of a `--`-tail verb such as `wall.practice.edit` (after `--`, with prefix options before `--` still checked by
 /// [`split_before_double_dash`]) and `wall.friction.resolve` (after `<id>` or `<id> --`, with
 /// `<id>` still checked by [`split_first_verb_word`]).
 fn decode_verb_line(line: &str) -> Result<DecodedVerb, String> {
@@ -576,7 +575,6 @@ fn match_fleet_action_verb(words: &[String]) -> Option<(&'static str, usize)> {
         "wall.task.claim" => Some(("wall.task.claim", 1)),
         "wall.task.update" => Some(("wall.task.update", 1)),
         "wall.task.done" => Some(("wall.task.done", 1)),
-        "wall.decision.answer" => Some(("wall.decision.answer", 1)),
         "wall.friction.resolve" => Some(("wall.friction.resolve", 1)),
         "wall.practice.edit" => Some(("wall.practice.edit", 1)),
         "wall.practice.propose" => Some(("wall.practice.propose", 1)),
@@ -597,7 +595,6 @@ fn match_fleet_action_verb(words: &[String]) -> Option<(&'static str, usize)> {
             (Some("task"), Some("claim")) => Some(("wall.task.claim", 3)),
             (Some("task"), Some("update")) => Some(("wall.task.update", 3)),
             (Some("task"), Some("done")) => Some(("wall.task.done", 3)),
-            (Some("decision"), Some("answer")) => Some(("wall.decision.answer", 3)),
             (Some("friction"), Some("resolve")) => Some(("wall.friction.resolve", 3)),
             (Some("practice"), Some("edit")) => Some(("wall.practice.edit", 3)),
             (Some("practice"), Some("propose")) => Some(("wall.practice.propose", 3)),
@@ -653,22 +650,13 @@ fn skip_verb_words(raw: &str, count: usize) -> &str {
     ""
 }
 
-fn split_double_dash_decision_message(err: SplitDoubleDashError) -> String {
-    match err {
-        SplitDoubleDashError::MissingDelimiter => {
-            "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>".to_string()
-        }
-        SplitDoubleDashError::UnclosedQuote => "unclosed quote".to_string(),
-    }
-}
-
 enum FleetVerbDispatch {
     NotHandled,
     Immediate(CommandReply),
     Deferred,
 }
 
-/// Syntactically parsed first-class fleet/agent/task/decision/friction action, independent of
+/// Syntactically parsed first-class fleet/agent/task/friction action, independent of
 /// whether validation runs against an already-loaded live [`View`] or an on-demand bounded read.
 #[derive(Clone, Debug)]
 pub(crate) enum ParsedFleetAction {
@@ -693,16 +681,13 @@ pub(crate) enum ParsedFleetAction {
         release: bool,
         unblock: bool,
         block_reason: Option<String>,
+        /// How it closed, when `state` closes it (`cancelled`).
+        resolution: Option<String>,
         note: Option<String>,
     },
     TaskDone {
         id: String,
-        note: Option<String>,
-    },
-    DecisionAnswer {
-        id: String,
-        option: String,
-        verbatim_text: String,
+        resolution: String,
     },
     FrictionResolve {
         id: u64,
@@ -749,9 +734,8 @@ impl ParsedFleetAction {
             | Self::FleetBackup
             | Self::FleetPrune { .. } => vec![Slice::Agents],
             Self::TaskClaim { .. } | Self::TaskUpdate { .. } | Self::TaskDone { .. } => {
-                vec![Slice::Tasks, Slice::Decisions]
+                vec![Slice::Tasks]
             }
-            Self::DecisionAnswer { .. } => vec![Slice::Decisions],
             Self::FrictionResolve { .. } => vec![Slice::Friction],
             Self::PracticeEdit { .. }
             | Self::PracticePropose { .. }
@@ -765,10 +749,7 @@ impl ParsedFleetAction {
     fn needs_fresh_work(&self) -> bool {
         matches!(
             self,
-            Self::TaskClaim { .. }
-                | Self::TaskUpdate { .. }
-                | Self::TaskDone { .. }
-                | Self::DecisionAnswer { .. }
+            Self::TaskClaim { .. } | Self::TaskUpdate { .. } | Self::TaskDone { .. }
         )
     }
 
@@ -784,7 +765,6 @@ impl ParsedFleetAction {
             } => format!("task block {id}"),
             Self::TaskUpdate { id, .. } => format!("task update {id}"),
             Self::TaskDone { id, .. } => format!("task done {id}"),
-            Self::DecisionAnswer { id, .. } => format!("stage decision answer {id}"),
             Self::FrictionResolve { id, .. } => format!("friction resolve #{id}"),
             Self::PracticeEdit { path, .. } => format!("practice edit {path}"),
             Self::PracticePropose { path, .. } => format!("practice propose {path}"),
@@ -909,9 +889,7 @@ fn require_work_view<'a>(
 ) -> Result<&'a View, String> {
     let view = require_healthy_view(ctx)?;
     if ctx.work_stale || !ctx.loaded_slices.contains(&slice) {
-        return Err(
-            "tasks/decisions view is stale or not loaded yet; wait for refresh".to_string(),
-        );
+        return Err("tasks view is stale or not loaded yet; wait for refresh".to_string());
     }
     Ok(view)
 }
@@ -999,7 +977,7 @@ fn resolve_session_lines(view: &View, keys: &[String]) -> Result<Vec<SessionLine
     Ok(lines)
 }
 
-/// Parse a first-class fleet/agent/task/decision/friction action verb syntactically (before
+/// Parse a first-class fleet/agent/task/friction action verb syntactically (before
 /// model validation) so malformed arguments always fail synchronously with zero I/O.
 fn parse_fleet_action(
     verb: &'static str,
@@ -1088,15 +1066,13 @@ fn parse_fleet_action(
                 .first()
                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
             else {
-                return Err(
-                    "usage: wall.task.update <id> [--state <state>|--release|--unblock|--block <reason>] [--note <note>]"
-                        .to_string(),
-                );
+                return Err(TASK_UPDATE_USAGE.to_string());
             };
             let mut state: Option<String> = None;
             let mut release = false;
             let mut unblock = false;
             let mut block_reason: Option<String> = None;
+            let mut resolution: Option<String> = None;
             let mut note: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
@@ -1130,6 +1106,18 @@ fn parse_fleet_action(
                         return Err("wall.task.update: --block requires a reason".to_string());
                     }
                     block_reason = Some(val.to_string());
+                    i += 1;
+                } else if a == "--resolution" {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                        return Err("wall.task.update: --resolution requires text".to_string());
+                    };
+                    resolution = Some(val.clone());
+                    i += 2;
+                } else if let Some(val) = a.strip_prefix("--resolution=") {
+                    if val.is_empty() {
+                        return Err("wall.task.update: --resolution requires text".to_string());
+                    }
+                    resolution = Some(val.to_string());
                     i += 1;
                 } else if a == "--note" {
                     let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
@@ -1166,12 +1154,19 @@ fn parse_fleet_action(
             if block_reason.is_some() && note.is_some() {
                 return Err("wall.task.update: --block cannot be combined with --note".to_string());
             }
+            if resolution.is_some() && state.is_none() {
+                return Err(
+                    "wall.task.update: --resolution goes with --state cancelled (or use wall.task.done)"
+                        .to_string(),
+                );
+            }
             Ok(ParsedFleetAction::TaskUpdate {
                 id: id.clone(),
                 state,
                 release,
                 unblock,
                 block_reason,
+                resolution,
                 note,
             })
         }
@@ -1180,99 +1175,35 @@ fn parse_fleet_action(
                 .first()
                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
             else {
-                return Err("usage: wall.task.done <id> [--note <note>]".to_string());
+                return Err(TASK_DONE_USAGE.to_string());
             };
-            let mut note: Option<String> = None;
+            let mut resolution: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "--note" {
+                if args[i] == "--resolution" {
                     let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
-                        return Err("wall.task.done: --note requires text".to_string());
+                        return Err("wall.task.done: --resolution requires text".to_string());
                     };
-                    note = Some(val.clone());
+                    resolution = Some(val.clone());
                     i += 2;
-                } else if let Some(val) = args[i].strip_prefix("--note=") {
+                } else if let Some(val) = args[i].strip_prefix("--resolution=") {
                     if val.is_empty() {
-                        return Err("wall.task.done: --note requires text".to_string());
+                        return Err("wall.task.done: --resolution requires text".to_string());
                     }
-                    note = Some(val.to_string());
+                    resolution = Some(val.to_string());
                     i += 1;
                 } else {
                     return Err(format!("wall.task.done: unexpected argument '{}'", args[i]));
                 }
             }
+            let Some(resolution) = resolution else {
+                return Err(format!(
+                    "{TASK_DONE_USAGE} (done needs a resolution: what changed, and the rev or file)"
+                ));
+            };
             Ok(ParsedFleetAction::TaskDone {
                 id: id.clone(),
-                note,
-            })
-        }
-        "wall.decision.answer" => {
-            // Options are parsed strictly before `--`; everything after `--` is verbatim answer
-            // text with quotes, backslashes, whitespace, and leading `-` preserved.
-            let (prefix_words, verbatim_text): (Vec<String>, String) = if let Some(after_verb) =
-                raw_after_verb
-            {
-                let (pre, tail) = split_before_double_dash(after_verb)
-                    .map_err(split_double_dash_decision_message)?;
-                (pre, tail.to_string())
-            } else {
-                let Some(sep) = find_decision_answer_double_dash(args) else {
-                    return Err(
-                        "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
-                            .to_string(),
-                    );
-                };
-                let pre = args[..sep].to_vec();
-                let tail_slice = &args[sep + 1..];
-                if tail_slice.is_empty() {
-                    return Err("wall.decision.answer: enter verbatim answer text".to_string());
-                }
-                if tail_slice.len() > 1 {
-                    return Err(
-                            "wall.decision.answer: in a call bundle, pass the verbatim answer as a single argument after `--`"
-                                .to_string(),
-                        );
-                }
-                (pre, tail_slice[0].clone())
-            };
-            let Some(id) = prefix_words
-                .first()
-                .filter(|s| !s.is_empty() && !s.starts_with('-'))
-            else {
-                return Err(
-                    "usage: wall.decision.answer <id> [--option <key>] -- <verbatim text...>"
-                        .to_string(),
-                );
-            };
-            let mut option = String::new();
-            let mut i = 1;
-            while i < prefix_words.len() {
-                if prefix_words[i] == "--option" {
-                    let Some(val) = prefix_words.get(i + 1).filter(|s| !s.is_empty()) else {
-                        return Err("wall.decision.answer: --option requires a key".to_string());
-                    };
-                    option = val.clone();
-                    i += 2;
-                } else if let Some(val) = prefix_words[i].strip_prefix("--option=") {
-                    if val.is_empty() {
-                        return Err("wall.decision.answer: --option requires a key".to_string());
-                    }
-                    option = val.to_string();
-                    i += 1;
-                } else {
-                    return Err(format!(
-                        "wall.decision.answer: unexpected argument '{}' before `--`",
-                        prefix_words[i]
-                    ));
-                }
-            }
-            if verbatim_text.trim().is_empty() {
-                return Err("wall.decision.answer: enter verbatim answer text".to_string());
-            }
-            Ok(ParsedFleetAction::DecisionAnswer {
-                id: id.clone(),
-                option,
-                verbatim_text,
+                resolution,
             })
         }
         "wall.practice.edit" => {
@@ -1557,11 +1488,9 @@ pub(crate) fn validate_parsed_fleet_action(
                 return Err(format!("wall.task.claim: unknown task '{id}'"));
             };
             match manager_task_claim(view, idx, as_owner.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
-                    parsed.human_label(),
-                    &cmd,
-                    vec![Slice::Tasks, Slice::Decisions],
-                ),
+                ManagerOffer::Ready(cmd) => {
+                    BuiltFleetAction::from_command(parsed.human_label(), &cmd, vec![Slice::Tasks])
+                }
                 ManagerOffer::Off(why) => Err(format!("wall.task.claim {id}: {why}")),
             }
         }
@@ -1571,6 +1500,7 @@ pub(crate) fn validate_parsed_fleet_action(
             release,
             unblock,
             block_reason,
+            resolution,
             note,
         } => {
             let view = require_work_view(ctx, Slice::Tasks)?;
@@ -1583,7 +1513,7 @@ pub(crate) fn validate_parsed_fleet_action(
                     ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                         parsed.human_label(),
                         &cmd,
-                        vec![Slice::Tasks, Slice::Decisions],
+                        vec![Slice::Tasks],
                     ),
                     ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
                 };
@@ -1597,16 +1527,19 @@ pub(crate) fn validate_parsed_fleet_action(
                         view.tasks[idx].id, view.tasks[idx].state
                     ))
                 } else {
-                    manager_task_update_state(view, idx, "unblock", note_str)
+                    manager_task_update_state(view, idx, "unblock", "", note_str)
                 }
             } else if let Some(st) = state {
-                manager_task_update_state(view, idx, st, note_str)
+                manager_task_update_state(
+                    view,
+                    idx,
+                    st,
+                    resolution.as_deref().unwrap_or(""),
+                    note_str,
+                )
             } else {
                 let t = &view.tasks[idx];
-                if matches!(
-                    t.state.as_str(),
-                    "done" | "cancelled" | "landed" | "installed"
-                ) {
+                if matches!(t.state.as_str(), "done" | "cancelled") {
                     ManagerOffer::Off(format!("{} is already {}", t.id, t.state))
                 } else {
                     let trimmed = note_str.trim();
@@ -1619,50 +1552,28 @@ pub(crate) fn validate_parsed_fleet_action(
                                 id: id.clone(),
                                 note: trimmed.to_string(),
                             },
-                            vec![Slice::Tasks, Slice::Decisions],
+                            vec![Slice::Tasks],
                         ));
                     }
                 }
             };
             match offer {
-                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
-                    parsed.human_label(),
-                    &cmd,
-                    vec![Slice::Tasks, Slice::Decisions],
-                ),
+                ManagerOffer::Ready(cmd) => {
+                    BuiltFleetAction::from_command(parsed.human_label(), &cmd, vec![Slice::Tasks])
+                }
                 ManagerOffer::Off(why) => Err(format!("wall.task.update {id}: {why}")),
             }
         }
-        ParsedFleetAction::TaskDone { id, note } => {
+        ParsedFleetAction::TaskDone { id, resolution } => {
             let view = require_work_view(ctx, Slice::Tasks)?;
             let Some(idx) = view.tasks.iter().position(|t| t.id == *id) else {
                 return Err(format!("wall.task.done: unknown task '{id}'"));
             };
-            match manager_task_update_state(view, idx, "done", note.as_deref().unwrap_or("")) {
-                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
-                    parsed.human_label(),
-                    &cmd,
-                    vec![Slice::Tasks, Slice::Decisions],
-                ),
+            match manager_task_update_state(view, idx, "done", resolution, "") {
+                ManagerOffer::Ready(cmd) => {
+                    BuiltFleetAction::from_command(parsed.human_label(), &cmd, vec![Slice::Tasks])
+                }
                 ManagerOffer::Off(why) => Err(format!("wall.task.done {id}: {why}")),
-            }
-        }
-        ParsedFleetAction::DecisionAnswer {
-            id,
-            option,
-            verbatim_text,
-        } => {
-            let view = require_work_view(ctx, Slice::Decisions)?;
-            let Some(idx) = view.decisions.iter().position(|d| d.id == *id) else {
-                return Err(format!("wall.decision.answer: unknown decision '{id}'"));
-            };
-            match manager_decide_answer(view, idx, option, verbatim_text) {
-                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
-                    parsed.human_label(),
-                    &cmd,
-                    vec![Slice::Decisions, Slice::Tasks],
-                ),
-                ManagerOffer::Off(why) => Err(format!("wall.decision.answer {id}: {why}")),
             }
         }
         ParsedFleetAction::PracticeEdit {
@@ -1727,15 +1638,13 @@ pub(crate) fn validate_parsed_fleet_action(
                     "wall.friction.resolve: unknown friction item #{id}"
                 ));
             };
+            // The manager closes the hub report behind the record over `OP_TASKS`.
             match manager_friction_resolve(view, hi, fi, note) {
-                ManagerOffer::Ready(_) => Ok(BuiltFleetAction::new(
+                ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                     parsed.human_label(),
-                    Action::FrictionResolve {
-                        id: id_i64,
-                        note: note.trim().to_string(),
-                    },
-                    vec![Slice::Friction],
-                )),
+                    &cmd,
+                    vec![Slice::Friction, Slice::Tasks],
+                ),
                 ManagerOffer::Off(why) => Err(format!("wall.friction.resolve #{id}: {why}")),
             }
         }
@@ -1815,6 +1724,9 @@ pub(crate) fn validate_parsed_fleet_action(
     }
 }
 
+const TASK_UPDATE_USAGE: &str = "usage: wall.task.update <id> [--state open|active|cancelled|--release|--unblock|--block <reason>] [--resolution <text>] [--note <note>]";
+const TASK_DONE_USAGE: &str = "usage: wall.task.done <id> --resolution <text>";
+
 /// A practice verb's words before `--` and its verbatim tail after it (`None` without `--`).
 /// A typed line keeps the tail's bytes; a `call` bundle passes it as one argument.
 fn split_practice_args(
@@ -1886,26 +1798,6 @@ fn practice_path_and_opts(
     Ok((path.clone(), opts))
 }
 
-/// Locate the `--` delimiter in a `DecodedVerb::Argv` `wall.decision.answer` argument slice,
-/// stepping past `--option <key>` when `<key>` is literal `"--"` and another `--` delimiter follows.
-fn find_decision_answer_double_dash(args: &[String]) -> Option<usize> {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--" {
-            return Some(i);
-        }
-        if args[i] == "--option"
-            && i + 1 < args.len()
-            && (args[i + 1] != "--" || args[i + 2..].iter().any(|a| a == "--"))
-        {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
 // ── Background worker loop (`wall-agents-worker`) ────────────────────────────
 
 #[cfg(test)]
@@ -1972,15 +1864,15 @@ mod tests {
             Err(SplitDoubleDashError::UnclosedQuote)
         );
         assert_eq!(
-            decode_verb_line("wall.decision.answer \"d1 -- yes").unwrap_err(),
+            decode_verb_line("wall.practice.edit \"rules/a.md -- yes").unwrap_err(),
             "unclosed quote"
         );
         // Raw verbatim prose AFTER `--` may still contain an unmatched literal quote.
-        let verbatim = decode_verb_line("wall.decision.answer d1 -- use 5\" pipe")
+        let verbatim = decode_verb_line("wall.practice.edit rules/a.md -- use 5\" pipe")
             .expect("verbatim tail after `--` may contain a literal quote");
         assert_eq!(
             verbatim.words(),
-            &["wall.decision.answer", "d1", "--", "use 5\" pipe"]
+            &["wall.practice.edit", "rules/a.md", "--", "use 5\" pipe"]
         );
         // `wall.friction.resolve` has an optional `--`: a lone quote in a `--`-less note
         // (and after `--`, and with space-separated `wall friction resolve` or quoted head)
@@ -2076,19 +1968,19 @@ mod tests {
 
         for (line, expected_text) in [
             (
-                "wall.decision.answer d1 -- use 5\" pipe  ",
+                "wall.practice.edit rules/a.md -- use 5\" pipe  ",
                 "use 5\" pipe  ",
             ),
             (
-                "  wall.decision.answer d1 --option A -- use 5\" pipe  ",
+                "  wall.practice.edit rules/a.md --why A -- use 5\" pipe  ",
                 "use 5\" pipe  ",
             ),
             (
-                "wall.decision.answer d1 -- use 5in pipe  ",
+                "wall.practice.edit rules/a.md -- use 5in pipe  ",
                 "use 5in pipe  ",
             ),
         ] {
-            let decoded = decode_verb_line(line).expect("decision line must decode");
+            let decoded = decode_verb_line(line).expect("practice line must decode");
             let raw = match &decoded {
                 DecodedVerb::RawLine { raw, .. } => raw.as_str(),
                 DecodedVerb::Argv(_) => panic!("expected RawLine for `{line}`"),
@@ -2098,16 +1990,16 @@ mod tests {
                 "decode_verb_line must store untrimmed raw line for `{line}`"
             );
             let parsed = parse_fleet_action(
-                "wall.decision.answer",
+                "wall.practice.edit",
                 &decoded.words()[1..],
                 Some(skip_verb_words(raw, 1)),
             )
-            .expect("decision answer must parse");
+            .expect("practice edit must parse");
             match parsed {
-                ParsedFleetAction::DecisionAnswer { verbatim_text, .. } => {
-                    assert_eq!(verbatim_text, expected_text);
+                ParsedFleetAction::PracticeEdit { content, .. } => {
+                    assert_eq!(content, expected_text);
                 }
-                other => panic!("expected DecisionAnswer, got {other:?}"),
+                other => panic!("expected PracticeEdit, got {other:?}"),
             }
         }
     }
@@ -2130,53 +2022,49 @@ mod tests {
                 .unwrap_or_else(|e| panic!("parse_fleet_action failed for `{line}`: {e}"))
         };
 
-        // 1. Literal `"--"` option value before `--` delimiter in `wall.decision.answer`.
+        // 1. Literal `"--"` option value before the `--` delimiter of a `--`-tail verb.
         let dd_opt = format_palette_verb_line(&[
-            "wall.decision.answer",
-            "d1",
-            "--option",
+            "wall.practice.edit",
+            "rules/a.md",
+            "--why",
             "--",
             "--",
             "use 5\" pipe",
         ]);
         assert_eq!(
             dd_opt,
-            "wall.decision.answer d1 --option \"--\" -- use 5\" pipe"
+            "wall.practice.edit rules/a.md --why \"--\" -- use 5\" pipe"
         );
         match parse_formatted(&dd_opt) {
-            ParsedFleetAction::DecisionAnswer {
-                id,
-                option,
-                verbatim_text,
+            ParsedFleetAction::PracticeEdit {
+                path, why, content, ..
             } => {
-                assert_eq!(id, "d1");
-                assert_eq!(option, "--");
-                assert_eq!(verbatim_text, "use 5\" pipe");
+                assert_eq!(path, "rules/a.md");
+                assert_eq!(why, "--");
+                assert_eq!(content, "use 5\" pipe");
             }
-            other => panic!("expected DecisionAnswer, got {other:?}"),
+            other => panic!("expected PracticeEdit, got {other:?}"),
         }
 
         // 2. Multi-line verbatim tails survive verbatim via `call <base64>` without being
         //    rewritten into quoted `\\n` text.
-        let multiline_dec = format_palette_verb_line(&[
-            "wall.decision.answer",
-            "d1",
-            "--option",
+        let multiline = format_palette_verb_line(&[
+            "wall.practice.edit",
+            "rules/a.md",
+            "--why",
             "--",
             "--",
             "line1\nline2",
         ]);
-        match parse_formatted(&multiline_dec) {
-            ParsedFleetAction::DecisionAnswer {
-                id,
-                option,
-                verbatim_text,
+        match parse_formatted(&multiline) {
+            ParsedFleetAction::PracticeEdit {
+                path, why, content, ..
             } => {
-                assert_eq!(id, "d1");
-                assert_eq!(option, "--");
-                assert_eq!(verbatim_text, "line1\nline2");
+                assert_eq!(path, "rules/a.md");
+                assert_eq!(why, "--");
+                assert_eq!(content, "line1\nline2");
             }
-            other => panic!("expected DecisionAnswer, got {other:?}"),
+            other => panic!("expected PracticeEdit, got {other:?}"),
         }
 
         for argv in [

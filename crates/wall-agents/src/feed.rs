@@ -3,7 +3,6 @@
 
 use std::time::SystemTime;
 
-use agent_manager_core::decisions::DecisionLine;
 use agent_manager_core::follow::{BusLine, Follow, HostRead, ItemKind, ViewRead};
 use agent_manager_core::state::Effect as ModelEffect;
 use agent_manager_core::tasks::TaskLine;
@@ -57,7 +56,6 @@ impl WorkerState {
             self.work_fresh = false;
             if !d.want_work {
                 self.loaded_slices.remove(&Slice::Tasks);
-                self.loaded_slices.remove(&Slice::Decisions);
             }
         }
         if tab_changed {
@@ -328,19 +326,6 @@ impl WorkerState {
                 self.pending_detail_item = None;
                 self.model.select_task_line(i)
             }
-            ItemKind::Decision => {
-                if self.model.decision_details.contains_key(&id) {
-                    self.pending_detail_item = None;
-                    return;
-                }
-                let Some(i) = self.model.decision_lines.iter().position(|line| {
-                    matches!(line, DecisionLine::Item { index } if self.model.view.decisions.get(*index).is_some_and(|d| d.id == id))
-                }) else {
-                    return;
-                };
-                self.pending_detail_item = None;
-                self.model.select_decision_line(i)
-            }
         };
         self.dispatch_effect(eff);
     }
@@ -472,11 +457,7 @@ impl WorkerState {
         work_want_gen: u64,
     ) {
         let had_sessions = is_all_slices(&read.slices) || read.slices.contains(&Slice::Sessions);
-        let had_work = is_all_slices(&read.slices)
-            || read.slices.contains(&Slice::Tasks)
-            || read.slices.contains(&Slice::Decisions);
-        let had_both_work = is_all_slices(&read.slices)
-            || (read.slices.contains(&Slice::Tasks) && read.slices.contains(&Slice::Decisions));
+        let had_work = is_all_slices(&read.slices) || read.slices.contains(&Slice::Tasks);
         if !ok {
             self.view_fresh = false;
             if had_work {
@@ -502,24 +483,19 @@ impl WorkerState {
             self.view_fresh = true;
         }
         let view = &self.model.view;
-        if had_work && (view.tasks_error.is_empty() || view.decisions_error.is_empty()) {
+        if had_work && view.tasks_error.is_empty() {
             self.work_known = true;
         }
-        // Accept a fresh read covering both work slices even if `work_want_gen` moved during a
+        // Accept a fresh read covering the work slice even if `work_want_gen` moved during a
         // `true -> false -> true` bounce: the model reuses that in-flight read instead of
         // queueing a duplicate, so rejecting it would leave work stale for good (friction #135).
         let authoritative = work_want_gen == self.work_want_gen
             || (read.fresh
                 && view_fresh_gen == self.view_fresh_gen
-                && !effect_refreshes_both_work(&eff));
-        if had_both_work && authoritative {
-            self.work_fresh = self.active_want_work
-                && self.model.view.tasks_error.is_empty()
-                && self.model.view.decisions_error.is_empty();
-        } else if had_work
-            && (!self.model.view.tasks_error.is_empty()
-                || !self.model.view.decisions_error.is_empty())
-        {
+                && !effect_refreshes_work(&eff));
+        if had_work && authoritative {
+            self.work_fresh = self.active_want_work && self.model.view.tasks_error.is_empty();
+        } else if had_work && !self.model.view.tasks_error.is_empty() {
             self.work_fresh = false;
         }
         self.dispatch_effect(eff);
@@ -652,8 +628,7 @@ impl WorkerState {
             && self.hello.is_some()
             && self.view_fresh
             && self.model.load_error.is_none();
-        let work_err =
-            !self.model.view.tasks_error.is_empty() || !self.model.view.decisions_error.is_empty();
+        let work_err = !self.model.view.tasks_error.is_empty();
         let work_stale =
             self.work_known && (!healthy || work_err || !self.active_want_work || !self.work_fresh);
         let work = view_to_fleet_work(&self.model.view, self.work_known, work_stale);
@@ -664,7 +639,6 @@ impl WorkerState {
         let mut panel_data = project_fleet_panel_data(
             &self.model.view,
             &self.model.task_details,
-            &self.model.decision_details,
             &self.loaded_slices,
             self.model.load_error.as_deref(),
         );
@@ -728,13 +702,12 @@ impl WorkerState {
     }
 }
 
-fn effect_refreshes_both_work(effect: &ModelEffect) -> bool {
+fn effect_refreshes_work(effect: &ModelEffect) -> bool {
     match effect {
         ModelEffect::Refresh { slices, .. } => {
-            is_all_slices(slices)
-                || (slices.contains(&Slice::Tasks) && slices.contains(&Slice::Decisions))
+            is_all_slices(slices) || slices.contains(&Slice::Tasks)
         }
-        ModelEffect::Batch(items) => items.iter().any(effect_refreshes_both_work),
+        ModelEffect::Batch(items) => items.iter().any(effect_refreshes_work),
         _ => false,
     }
 }

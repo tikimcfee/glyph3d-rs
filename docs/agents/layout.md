@@ -370,9 +370,10 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     the Wall list (the wall by group, an agent's terminal as its agent's
     row), the Agents list (the fleet's agents not on the wall), the "needs
     you" sort, an agent's detail page; `views/work.rs`: the Tasks list (by
-    state) and Decisions list, a task's page acting on its offers, a
-    decision's page drafting a person's answer (`wall.view.answer`) and
-    staging it; the status bar, confirm dialogs; `wall.view*`, 2026-12-09), `graph` (who is related to whom: spawn edges from the fleet,
+    the work store's states: open, active, blocked, done, cancelled), a
+    task's page acting on its offers, closing it (done, cancelled) with the
+    resolution a person writes there (decisions left with the store's schema
+    v3, 2026-12-12); the status bar, confirm dialogs; `wall.view*`, 2026-12-09), `graph` (who is related to whom: spawn edges from the fleet,
     message edges from the fleet feed's message lines, every host's, links
     drawn with `wall.graph.link`;
     `wall.graph`, 2026-11-28; a live message is an event that travels its
@@ -435,7 +436,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     same directory as `termd-<ns>.sock` (`$G3D_TERMD_DIR`, else
     `/run/user/<uid>/g3d`, else `/tmp/g3d-<uid>`; default namespace `rs-wall`).
     For fleet/agent action verbs (`wall.agent.*`, `wall.task.*`,
-    `wall.decision.answer`, `wall.friction.resolve`, `wall.fleet.*`),
+    `wall.friction.resolve`, `wall.fleet.*`),
     `wallctl` waits for the action to finish (no client timeout) and returns
     its real `OK`/`ERR` reply; closing the wall leaves a running action to
     finish in its own process group, and `wallctl` sees the connection close.

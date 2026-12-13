@@ -460,7 +460,7 @@ fn build_actions(
         RawAction {
             id: "fleet".to_string(),
             label: "toggle the fleet panel".to_string(),
-            detail: "tasks · decisions · sessions".to_string(),
+            detail: "tasks · sessions · friction".to_string(),
             effect: run_cmd(["wall.fleet", "toggle"], true),
         },
         RawAction {
@@ -1327,16 +1327,16 @@ mod tests {
                 "wall.friction.resolve 14 -- fixed the 5\" pipe",
             ),
             (
-                "wall.decision.answer d1 -- use 5\" pipe",
-                "wall.decision.answer d1 -- use 5\" pipe",
+                "wall.practice.edit rules/a.md -- use 5\" pipe",
+                "wall.practice.edit rules/a.md -- use 5\" pipe",
             ),
             (
-                "wall decision answer d1 --option A -- use 5\" pipe",
-                "wall decision answer d1 --option A -- use 5\" pipe",
+                "wall practice edit rules/a.md --why A -- use 5\" pipe",
+                "wall practice edit rules/a.md --why A -- use 5\" pipe",
             ),
             (
-                "wall.decision.answer d1 --option \"--\" -- use 5\" pipe",
-                "wall.decision.answer d1 --option \"--\" -- use 5\" pipe",
+                "wall.practice.edit rules/a.md --why \"--\" -- use 5\" pipe",
+                "wall.practice.edit rules/a.md --why \"--\" -- use 5\" pipe",
             ),
         ] {
             let mut pal = Palette::new(PaletteMode::Find);
@@ -1370,10 +1370,10 @@ mod tests {
             "wall.friction.resolve \"14 fixed",
             "wall.friction.resolve \"\" fixed 5\" pipe",
             "wall.friction.resolve -- fixed 5\" pipe",
-            "wall.decision.answer \"d1 -- use 5",
-            "wall.decision.answer d1 --option \"A -- use 5",
-            "wall.decision.answer d1 use 5\" pipe",
-            "wall.decision.answer -- use 5\" pipe",
+            "wall.practice.edit \"rules -- use 5",
+            "wall.practice.edit rules/a.md --why \"A -- use 5",
+            "wall.practice.edit rules/a.md use 5\" pipe",
+            "wall.practice.edit -- use 5\" pipe",
         ] {
             let mut pal = Palette::new(PaletteMode::Find);
             pal.set_query(bad);

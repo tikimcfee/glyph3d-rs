@@ -6922,8 +6922,8 @@ fn a_teams_header_shows_its_members_open_tasks_as_chips() {
         snap.work = wall_core::fleet::FleetWork {
             tasks_host: "host-a".to_owned(),
             tasks: vec![
-                fleet_task("t-3", "menu fix", "review", "ui@host-a"),
-                fleet_task("t-1", "plan the release", "in_progress", "lead@host-a"),
+                fleet_task("t-3", "menu fix", "blocked", "ui@host-a"),
+                fleet_task("t-1", "plan the release", "active", "lead@host-a"),
                 fleet_task("t-2", "old work", "done", "lead@host-a"),
                 fleet_task("t-9", "solo's own", "open", "solo@host-a"),
             ],
@@ -7002,7 +7002,7 @@ fn team_chips_hover_redraws_answer_from_the_top_and_want_the_screen() {
         tasks_host: "host-a".to_owned(),
         tasks: vec![
             fleet_task("ta", "a's task", "open", "a"),
-            fleet_task("ta2", "a's second", "review", "a"),
+            fleet_task("ta2", "a's second", "active", "a"),
             fleet_task("tb", "b's task", "open", "b"),
         ],
         known: true,
@@ -7442,7 +7442,7 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
 
 #[test]
 fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
-    use wall_core::fleet::{FleetDecision, FleetPanelState, FleetTab, FleetTask, FleetWork};
+    use wall_core::fleet::{FleetPanelState, FleetTab, FleetTask, FleetWork};
 
     let mut h = Harness::new();
 
@@ -7462,15 +7462,10 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
         "{}",
         empty_tasks.text
     );
-    let empty_dec = h.wall.run("wall.fleet.decisions");
-    assert!(!empty_dec.is_err(), "{}", empty_dec.text);
-    assert!(
-        empty_dec.text.contains("no decisions loaded yet"),
-        "{}",
-        empty_dec.text
-    );
+    // Decisions left with the work store's schema v3: no verb lists them.
+    assert!(h.wall.run("wall.fleet.decisions").is_err());
 
-    // `wall.fleet.open <tab> [id]` supports all 7 tabs with optional item id.
+    // `wall.fleet.open <tab> [id]` supports every tab with optional item id.
     for tab in FleetTab::ALL {
         let r = h.wall.run(["wall.fleet.open", tab.as_str()]);
         assert!(!r.is_err(), "{}: {}", tab.as_str(), r.text);
@@ -7483,29 +7478,30 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
             }
         );
     }
-    let with_id = h.wall.run("wall.fleet.open decisions hub-d17");
+    let with_id = h.wall.run("wall.fleet.open tasks hub-t8");
     assert!(!with_id.is_err(), "{}", with_id.text);
     assert_eq!(
         h.wall.fleet_panel(),
         &FleetPanelState {
             open: true,
-            tab: FleetTab::Decisions,
-            selected: Some("hub-d17".to_string()),
+            tab: FleetTab::Tasks,
+            selected: Some("hub-t8".to_string()),
         }
     );
     assert_eq!(
         with_id.data.as_ref().and_then(|d| d["selected"].as_str()),
-        Some("hub-d17")
+        Some("hub-t8")
     );
 
     // Invalid tabs / missing args / extra args are refused cleanly without mutating panel state.
     assert!(h.wall.run("wall.fleet.open").is_err());
     assert!(h.wall.run("wall.fleet.open agents").is_err());
     assert!(h.wall.run("wall.fleet.open tasks a b").is_err());
-    assert_eq!(h.wall.fleet_panel().tab, FleetTab::Decisions);
-    assert_eq!(h.wall.fleet_panel().selected.as_deref(), Some("hub-d17"));
+    assert!(h.wall.run("wall.fleet.open decisions").is_err());
+    assert_eq!(h.wall.fleet_panel().tab, FleetTab::Tasks);
+    assert_eq!(h.wall.fleet_panel().selected.as_deref(), Some("hub-t8"));
 
-    // Populate `AgentsSnapshot.work` and verify `wall.fleet.tasks` + `wall.fleet.decisions` output.
+    // Populate `AgentsSnapshot.work` and verify `wall.fleet.tasks` output.
     h.wall.set_bus_snapshot(
         Some(AgentsSnapshot {
             gen: 1,
@@ -7516,12 +7512,11 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
                     FleetTask {
                         id: "hub-t31".to_string(),
                         title: "Shared fleet work base".to_string(),
-                        state: "in_progress".to_string(),
+                        state: "active".to_string(),
                         priority: 2,
                         owner: "lead@host-a".to_string(),
                         source: "glyph3d-rs".to_string(),
                         blocked_reason: String::new(),
-                        blocked_by_decision: false,
                         updated_at: "2026-12-05T08:47:56Z".to_string(),
                     },
                     FleetTask {
@@ -7532,18 +7527,9 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
                         owner: String::new(),
                         source: "glyph3d-rs".to_string(),
                         blocked_reason: "waiting on t31".to_string(),
-                        blocked_by_decision: true,
                         updated_at: "2026-12-05T08:48:00Z".to_string(),
                     },
                 ],
-                decisions: vec![FleetDecision {
-                    id: "hub-d17".to_string(),
-                    item_id: "hub-t8".to_string(),
-                    kind: "design".to_string(),
-                    blocking: true,
-                    question: "Topbar badge stale behaviour?".to_string(),
-                    status: "open".to_string(),
-                }],
                 known: true,
                 stale: true,
             },
@@ -7558,25 +7544,16 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
     assert!(
         tasks_out
             .text
-            .contains("hub-t31  [in_progress]  p2  lead@host-a"),
+            .contains("hub-t31  [active]  p2  lead@host-a"),
         "{}",
         tasks_out.text
     );
     assert!(
-        tasks_out.text.contains("blocked-by-decision"),
-        "{}",
-        tasks_out.text
-    );
-
-    let dec_out = h.wall.run("wall.fleet.decisions");
-    assert!(!dec_out.is_err(), "{}", dec_out.text);
-    assert!(dec_out.text.contains("stale"), "{}", dec_out.text);
-    assert!(
-        dec_out
+        tasks_out
             .text
-            .contains("hub-d17  [open]  design  blocking  hub-t8"),
+            .contains("hub-t8  [blocked]  p1  -  Docked Fleet panel · glyph3d-rs · waiting on t31"),
         "{}",
-        dec_out.text
+        tasks_out.text
     );
 
     // Flipping only `work` (e.g. stale bit) must not bump `bus_gen` or re-form teams.
@@ -7598,7 +7575,7 @@ fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
     let closed = h.wall.run("wall.fleet.close");
     assert!(!closed.is_err(), "{}", closed.text);
     assert!(!h.wall.fleet_panel().open);
-    assert_eq!(h.wall.fleet_panel().tab, FleetTab::Decisions);
+    assert_eq!(h.wall.fleet_panel().tab, FleetTab::Tasks);
 }
 
 #[test]

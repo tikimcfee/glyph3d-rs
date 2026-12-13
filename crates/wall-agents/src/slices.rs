@@ -9,7 +9,7 @@ use super::worker::WorkerState;
 
 pub(super) fn fleet_tab_slice(tab: FleetTab) -> Option<Slice> {
     match tab {
-        FleetTab::Tasks | FleetTab::Decisions => None,
+        FleetTab::Tasks => None,
         FleetTab::Sessions => Some(Slice::Sessions),
         FleetTab::Friction => Some(Slice::Friction),
         FleetTab::Practice => Some(Slice::Practice),
@@ -32,7 +32,6 @@ impl WorkerState {
         }
         if self.active_want_work {
             slices.push(Slice::Tasks);
-            slices.push(Slice::Decisions);
         }
         if let Some(tab_slice) = self.active_tab_slice {
             // An older bus can't parse a slice it doesn't offer.

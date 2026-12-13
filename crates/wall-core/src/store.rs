@@ -2662,7 +2662,7 @@ mod tests {
                 item: "hub/14".into(),
                 text: "fixed".into(),
             });
-            sh.apply(ShellCmd::Confirm(Confirm::Resolve("hub/14".into())));
+            sh.apply(ShellCmd::Confirm(Confirm::Cancel("hub-t14".into())));
         });
         let back = WallStore::open(&dir.0, "8102");
         let shell = back.shell();

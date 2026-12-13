@@ -1255,22 +1255,17 @@ pub fn split_friction_resolve_raw(
     Ok(Some((id, false, rest_after_sep)))
 }
 
-/// Verbs whose text after `--` is kept verbatim, with options before it (`wall.decision.answer`
-/// and the `wall.practice.*` verbs).
+/// Verbs whose text after `--` is kept verbatim, with options before it (`wall.agent.new` and
+/// the `wall.practice.*` verbs).
 pub fn is_dd_tail_verb(canonical: &str) -> bool {
     matches!(
         canonical,
-        "wall.decision.answer"
-            | "wall.agent.new"
-            | "wall.practice.edit"
-            | "wall.practice.propose"
-            | "wall.practice.answer"
+        "wall.agent.new" | "wall.practice.edit" | "wall.practice.propose" | "wall.practice.answer"
     )
 }
 
 fn match_verbatim_note_head<S: AsRef<str>>(words: &[S]) -> Option<(&'static str, usize)> {
     match words.first()?.as_ref() {
-        "wall.decision.answer" => Some(("wall.decision.answer", 1)),
         "wall.friction.resolve" => Some(("wall.friction.resolve", 1)),
         "wall.practice.edit" => Some(("wall.practice.edit", 1)),
         "wall.practice.propose" => Some(("wall.practice.propose", 1)),
@@ -1280,7 +1275,6 @@ fn match_verbatim_note_head<S: AsRef<str>>(words: &[S]) -> Option<(&'static str,
             words.get(1).map(AsRef::as_ref),
             words.get(2).map(AsRef::as_ref),
         ) {
-            (Some("decision"), Some("answer")) => Some(("wall.decision.answer", 3)),
             (Some("friction"), Some("resolve")) => Some(("wall.friction.resolve", 3)),
             (Some("practice"), Some("edit")) => Some(("wall.practice.edit", 3)),
             (Some("practice"), Some("propose")) => Some(("wall.practice.propose", 3)),
@@ -1292,7 +1286,7 @@ fn match_verbatim_note_head<S: AsRef<str>>(words: &[S]) -> Option<(&'static str,
 }
 
 /// Tokenize a typed palette `wall.*` / `wall ...` command line, allowing literal lone quotes
-/// inside the verbatim tail of `wall.decision.answer <id> [--option <key>] -- <text...>` and
+/// inside the verbatim tail of a `--`-tail verb (`wall.practice.edit <path> [--why <why>] -- <text...>`) and
 /// `wall.friction.resolve <id> [--] <note...>` when the verb head and `<id>` (and prefix tokens
 /// before `--`) are well formed.
 pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String> {
@@ -1353,10 +1347,10 @@ pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String>
 }
 
 /// Format a palette `PaletteEffect::Run` argv into a command line while keeping the verbatim prose
-/// tail of `wall.decision.answer` (after `--`) and `wall.friction.resolve` (after `<id>` or
+/// tail of a `--`-tail verb (after `--`) and `wall.friction.resolve` (after `<id>` or
 /// `<id> --`) raw instead of wrapping/escaping it with [`quote_verb_token`].
 ///
-/// Prefix tokens equal to `"--"` before the `wall.decision.answer` delimiter are quoted as `"--"`
+/// Prefix tokens equal to `"--"` before a `--`-tail verb's delimiter are quoted as `"--"`
 /// so downstream [`split_before_double_dash`] does not split early. Multi-line verbatim tails
 /// (`\n` or `\r`) are encoded via [`encode_call_invocation`] so downstream decoders receive the
 /// exact multi-line argument verbatim.
@@ -2534,16 +2528,16 @@ mod tests {
             );
         }
 
-        // Bug #2: a literal `"--"` token before the `wall.decision.answer` `--` delimiter must be
+        // Bug #2: a literal `"--"` token before a `--`-tail verb's `--` delimiter must be
         // re-quoted as `"--"` so downstream `split_before_double_dash` does not split early.
-        let line = "wall.decision.answer d1 --option \"--\" -- use 5\" pipe";
+        let line = "wall.practice.edit rules/a.md --why \"--\" -- use 5\" pipe";
         let parsed = parse_palette_verb_line(line).expect("quoted `--` option value must parse");
         assert_eq!(
             parsed,
             vec![
-                "wall.decision.answer",
-                "d1",
-                "--option",
+                "wall.practice.edit",
+                "rules/a.md",
+                "--why",
                 "--",
                 "--",
                 "use 5\" pipe",
@@ -2552,29 +2546,33 @@ mod tests {
         let formatted = format_palette_verb_line(&parsed);
         assert_eq!(formatted, line);
         let after_verb = formatted
-            .strip_prefix("wall.decision.answer")
+            .strip_prefix("wall.practice.edit")
             .expect("verb prefix");
         assert_eq!(
             split_before_double_dash(after_verb).unwrap(),
             (
-                vec!["d1".to_string(), "--option".to_string(), "--".to_string()],
+                vec![
+                    "rules/a.md".to_string(),
+                    "--why".to_string(),
+                    "--".to_string()
+                ],
                 "use 5\" pipe"
             )
         );
 
         // Empty tail after `--` with a literal `"--"` prefix token must not masquerade as tail `"--"`.
-        let empty_tail_line = "wall.decision.answer d1 \"--\" --";
+        let empty_tail_line = "wall.practice.edit rules/a.md \"--\" --";
         let empty_parsed = parse_palette_verb_line(empty_tail_line).expect("empty tail parses");
         assert_eq!(format_palette_verb_line(&empty_parsed), empty_tail_line);
 
         // Risk #3: multi-line verbatim tails encode via `call <base64>` instead of `format_verb_line`
         // escaping (`"line1\\nline2"`), so downstream `DecodedVerb::Argv` preserves exact newlines.
         for argv in [
-            vec!["wall.decision.answer", "d1", "--", "line1\nline2"],
+            vec!["wall.practice.edit", "rules/a.md", "--", "line1\nline2"],
             vec![
-                "wall.decision.answer",
-                "d1",
-                "--option",
+                "wall.practice.edit",
+                "rules/a.md",
+                "--why",
                 "--",
                 "--",
                 "line1\r\nline2",
