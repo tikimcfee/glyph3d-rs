@@ -432,9 +432,10 @@ impl StageFont {
     ) {
         let cols = usize::from(screen.cols);
         let rows = usize::from(screen.rows);
+        let default_bg_opaque = screen.default_bg | 0xFF00_0000;
         out.push(CellInstance::fill(
             [0.0, 0.0, cols as f32, rows as f32],
-            screen.default_bg | 0xFF00_0000,
+            default_bg_opaque,
             z::TERM_PANEL,
         ));
 
@@ -466,7 +467,7 @@ impl StageFont {
             for (col, cell) in cells.iter().enumerate() {
                 let (x, y) = (col as f32, row as f32);
                 let span = f32::from(cell.width.max(1));
-                if cell.bg >> 24 != 0 {
+                if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
                     out.push(CellInstance::fill([x, y, span, 1.0], cell.bg, z::TERM_FILL));
                 }
                 if cell.width == 0 {

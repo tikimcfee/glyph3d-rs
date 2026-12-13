@@ -181,18 +181,38 @@ fn vs_cell(@builtin(vertex_index) vi: u32, inst: CellIn) -> VsOut {
     var out: VsOut;
     out.kind = inst.kind;
     out.color = unpack_rgba8(inst.color);
-    out.glyph_uv = vec2<f32>(corner.x, 1.0 - corner.y);
+    out.color = vec4<f32>(srgb_to_output(out.color.rgb), out.color.a);
     out.glyph_meta = vec4<u32>(0u);
 
+    var u0 = 0.0;
+    var u1 = 1.0;
+    var v0 = 0.0;
+    var v1 = 1.0;
     var visible = inst.rect.z > 0.0 && inst.rect.w > 0.0 && out.color.a > 0.0;
     if inst.kind == KIND_GLYPH {
         let m = textureLoad(glyphmap, vec2<i32>(i32(inst.slot % TEX_W), i32(inst.slot / TEX_W)), 0);
         out.glyph_meta = m;
         // Blank slots, empty outlines and colour-emoji bitmaps (no emoji sheet here) draw nothing.
         visible = visible && inst.slot != 0u && m.y > 0u && m.z != MODE_BITMAP;
+        // Tight glyph bounding-box quad cropping (outline glyphs: m.z == 0, packed u8 bbox in m.w).
+        // Cuts empty ascender/descender/sidebearing fragment area by ~50-65% while keeping AA fringe.
+        if visible && m.z == 0u {
+            let bx0 = f32(m.w & 0xFFu) / 255.0;
+            let by0 = f32((m.w >> 8u) & 0xFFu) / 255.0;
+            let bx1 = f32((m.w >> 16u) & 0xFFu) / 255.0;
+            let by1 = f32((m.w >> 24u) & 0xFFu) / 255.0;
+            let pad = 0.06;
+            u0 = clamp(bx0 - pad, 0.0, 1.0);
+            u1 = clamp(bx1 + pad, u0, 1.0);
+            v0 = clamp(by0 - pad, 0.0, 1.0);
+            v1 = clamp(by1 + pad, v0, 1.0);
+        }
     }
 
-    let grid = inst.rect.xy + corner * inst.rect.zw;
+    let uv = vec2<f32>(mix(u0, u1, corner.x), mix(v0, v1, 1.0 - corner.y));
+    out.glyph_uv = uv;
+    let grid_corner = vec2<f32>(uv.x, 1.0 - uv.y);
+    let grid = inst.rect.xy + grid_corner * inst.rect.zw;
     let local = vec4<f32>(draw.rect.xy + grid * draw.aux.xy, draw.params.y + inst.z, 1.0);
     let world = draw.model * local;
     out.world = world.xyz / world.w;
@@ -219,7 +239,6 @@ fn fs_cell(in: VsOut) -> @location(0) vec4<f32> {
     var cov = 1.0;
     if in.kind == KIND_GLYPH {
         let curve_start = in.glyph_meta.x;
-        let curve_count = in.glyph_meta.y;
         let is_sprite = in.glyph_meta.z == MODE_SPRITE;
 
         var at = in.glyph_uv;
@@ -231,19 +250,73 @@ fn fs_cell(in: VsOut) -> @location(0) vec4<f32> {
             at = clamp(at, vec2<f32>(1e-4), vec2<f32>(1.0 - 1e-4));
         }
         let inv_w = vec2<f32>(1.0) / max(hi - lo, vec2<f32>(1e-6));
+        let lo_abs = lo;
         lo = lo - at;
 
+        // 4x4 banded Slug (16 B / 1 texel per curve, descending max_x/max_y early-out).
+        let bbox_packed = select(in.glyph_meta.w, 0xFFFF0000u, is_sprite);
+        let bx0 = f32(bbox_packed & 0xFFu) / 255.0;
+        let by0 = f32((bbox_packed >> 8u) & 0xFFu) / 255.0;
+        let bx1 = f32((bbox_packed >> 16u) & 0xFFu) / 255.0;
+        let by1 = f32((bbox_packed >> 24u) & 0xFFu) / 255.0;
+
         var coverage = 0.0;
-        let n = min(curve_count, MAX_CURVES);
-        for (var i = 0u; i < n; i = i + 1u) {
-            let ci = (curve_start + i) * 2u;
-            let t0 = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
-            let t1 = textureLoad(curves, vec2<i32>(i32((ci + 1u) % TEX_W), i32((ci + 1u) / TEX_W)), 0);
-            let p0 = vec2<f32>(f32(t0.x), f32(t0.y)) / 65535.0 - at;
-            let p1 = vec2<f32>(f32(t0.z), f32(t0.w)) / 65535.0 - at;
-            let p2 = vec2<f32>(f32(t1.x), f32(t1.y)) / 65535.0 - at;
-            coverage += compute_coverage(lo.x, inv_w.x, p0, p1, p2);
-            coverage += compute_coverage(lo.y, inv_w.y, rot90(p0), rot90(p1), rot90(p2));
+        if hi.x >= bx0 && lo_abs.x <= bx1 && hi.y >= by0 && lo_abs.y <= by1 {
+            let h_hdr = textureLoad(
+                curves,
+                vec2<i32>(i32(curve_start % TEX_W), i32(curve_start / TEX_W)),
+                0,
+            );
+            let v_hdr = textureLoad(
+                curves,
+                vec2<i32>(i32((curve_start + 1u) % TEX_W), i32((curve_start + 1u) / TEX_W)),
+                0,
+            );
+            let data_base = curve_start + 2u;
+
+            let bh = max(by1 - by0, 1.0 / 255.0);
+            let hb = u32(clamp(floor((at.y - by0) / bh * 4.0), 0.0, 3.0));
+            let h_entry = select(
+                select(h_hdr.x, h_hdr.y, hb == 1u),
+                select(h_hdr.z, h_hdr.w, hb == 3u),
+                hb >= 2u,
+            );
+            let h_start = data_base + (h_entry & 0xFFFFu);
+            let h_cnt = min(h_entry >> 16u, MAX_CURVES);
+            for (var i = 0u; i < h_cnt; i = i + 1u) {
+                let ci = h_start + i;
+                let t = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
+                let max_x = f32(t.w & 0xFFFFu) / 65535.0;
+                if max_x <= lo_abs.x {
+                    break;
+                }
+                let p0 = vec2<f32>(f32(t.x & 0xFFFFu), f32(t.x >> 16u)) / 65535.0 - at;
+                let p1 = vec2<f32>(f32(t.y & 0xFFFFu), f32(t.y >> 16u)) / 65535.0 - at;
+                let p2 = vec2<f32>(f32(t.z & 0xFFFFu), f32(t.z >> 16u)) / 65535.0 - at;
+                coverage += compute_coverage(lo.x, inv_w.x, p0, p1, p2);
+            }
+
+            let bw = max(bx1 - bx0, 1.0 / 255.0);
+            let vb = u32(clamp(floor((at.x - bx0) / bw * 4.0), 0.0, 3.0));
+            let v_entry = select(
+                select(v_hdr.x, v_hdr.y, vb == 1u),
+                select(v_hdr.z, v_hdr.w, vb == 3u),
+                vb >= 2u,
+            );
+            let v_start = data_base + (v_entry & 0xFFFFu);
+            let v_cnt = min(v_entry >> 16u, MAX_CURVES);
+            for (var i = 0u; i < v_cnt; i = i + 1u) {
+                let ci = v_start + i;
+                let t = textureLoad(curves, vec2<i32>(i32(ci % TEX_W), i32(ci / TEX_W)), 0);
+                let max_y = f32(t.w >> 16u) / 65535.0;
+                if max_y <= lo_abs.y {
+                    break;
+                }
+                let p0 = vec2<f32>(f32(t.x & 0xFFFFu), f32(t.x >> 16u)) / 65535.0 - at;
+                let p1 = vec2<f32>(f32(t.y & 0xFFFFu), f32(t.y >> 16u)) / 65535.0 - at;
+                let p2 = vec2<f32>(f32(t.z & 0xFFFFu), f32(t.z >> 16u)) / 65535.0 - at;
+                coverage += compute_coverage(lo.y, inv_w.y, rot90(p0), rot90(p1), rot90(p2));
+            }
         }
         cov = clamp(abs(coverage) * 0.5, 0.0, 1.0);
         if is_sprite {
@@ -258,5 +331,5 @@ fn fs_cell(in: VsOut) -> @location(0) vec4<f32> {
     if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
         return OVERDRAW_HEAT;
     }
-    return vec4<f32>(srgb_to_output(in.color.rgb) * a, a);
+    return vec4<f32>(in.color.rgb * a, a);
 }

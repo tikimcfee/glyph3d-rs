@@ -562,10 +562,14 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
         test_device::held_here(),
         "a unit test makes its device through crate::gpu::test_device::context(), which holds the GPU test lock"
     );
-    // wgpu 30: takes the descriptor by value.
+    // wgpu 30: takes the descriptor by value. Honor `WGPU_BACKEND` when set;
+    // otherwise allow PRIMARY (Vulkan/Metal/DX12) and GL (GLES 3.1 on GPUs
+    // without Vulkan such as Adreno 509 / freedreno FD509).
+    let backends = wgpu::Backends::from_env()
+        .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        // PRIMARY backends on macOS resolve to Metal.
-        backends: wgpu::Backends::PRIMARY,
+        backends,
+        flags: wgpu::InstanceFlags::from_env_or_default(),
         // wgpu 30: InstanceDescriptor has no Default impl; start from the
         // no-display-handle constructor and override what we need.
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -598,16 +602,20 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
     // glyphs). Request the adapter's FULL headroom; the scene chunks the
     // arena so no single binding exceeds max_storage_buffer_binding_size, so
     // any adapter value works — but the bigger the limit, the fewer chunks.
-    // max_storage_buffers_per_shader_stage and the compute-grid cap are
-    // requested at the adapter's value too (the retired CubeCL chain needed
-    // them; asking costs nothing and leaves headroom for compute work).
+    // On GLES 3.1 adapters (where downlevel caps such as 0 vertex storage
+    // blocks sit below WebGPU defaults), request the adapter's exact supported
+    // limits so device creation stays downlevel-safe.
     let supported = adapter.limits();
-    let limits = wgpu::Limits {
-        max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-        max_buffer_size: supported.max_buffer_size,
-        max_storage_buffers_per_shader_stage: supported.max_storage_buffers_per_shader_stage,
-        max_compute_workgroups_per_dimension: supported.max_compute_workgroups_per_dimension,
-        ..Default::default()
+    let limits = if info.backend == wgpu::Backend::Gl {
+        supported.clone()
+    } else {
+        wgpu::Limits {
+            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+            max_buffer_size: supported.max_buffer_size,
+            max_storage_buffers_per_shader_stage: supported.max_storage_buffers_per_shader_stage,
+            max_compute_workgroups_per_dimension: supported.max_compute_workgroups_per_dimension,
+            ..Default::default()
+        }
     };
 
     // Stage F: multi_draw_indirect is CORE in wgpu 30 (per-chunk indirect
