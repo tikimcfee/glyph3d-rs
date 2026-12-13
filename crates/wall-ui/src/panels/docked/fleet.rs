@@ -82,6 +82,7 @@ pub fn show(
         state.head_drag = HeadDragState::default();
         state.resize = ResizeState::default();
         state.pending_confirm = None;
+        state.end_closing();
         state.waiting_prune_dry_run = None;
         state.prune_preview_expired = false;
         state.focused_input_id = None;
@@ -194,6 +195,22 @@ pub fn show(
                 state.prune_preview_expired = true;
             }
         }
+    }
+
+    // Esc leaves closing a task: the resolution bar, its text and its armed confirm go. The
+    // field's focus goes with them, so its vanishing holds no keys.
+    let mut closing_dismissed = false;
+    if state.closing.is_some()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        if let Some(tid) = state.last_selected_task.as_deref() {
+            let rid = resolution_input_id(tid);
+            ctx.memory_mut(|m| m.surrender_focus(rid));
+        }
+        state.end_closing();
+        state.pending_confirm = None;
+        state.keyboard_capture_hold = false;
+        closing_dismissed = true;
     }
 
     if state.keyboard_capture_hold {
@@ -335,6 +352,7 @@ pub fn show(
                                 state.tab_rects.insert(tab.as_str(), resp.rect);
                                 if resp.clicked() {
                                     state.pending_confirm = None;
+                                    state.end_closing();
                                     state.keyboard_capture_hold = false;
                                     out.push(format!("wall.fleet.open {}", tab.as_str()));
                                 }
@@ -407,7 +425,14 @@ pub fn show(
                     draw_banner(ui, width, &clean_msg, fg, bg);
                 }
                 if let Some(confirm) = state.pending_confirm.clone() {
-                    draw_confirm_box(ui, width, &confirm, &mut state.pending_confirm, out);
+                    let answered =
+                        draw_confirm_box(ui, width, &confirm, &mut state.pending_confirm, out);
+                    // A confirmed cancel closes the task: its resolution bar is done. A
+                    // dismissed one keeps the bar and its text, to try again.
+                    if answered == Some(true) && matches!(confirm.item_key, ConfirmItemKey::Task(_))
+                    {
+                        state.end_closing();
+                    }
                 }
                 if state.keyboard_capture_hold {
                     draw_banner(
@@ -561,7 +586,10 @@ pub fn show(
 
     if focused_id.is_some() {
         state.keyboard_capture_hold = false;
-    } else if !do_blur && prev_focused_id.is_some_and(|pid| !rendered_input_ids.contains(&pid)) {
+    } else if !do_blur
+        && !closing_dismissed
+        && prev_focused_id.is_some_and(|pid| !rendered_input_ids.contains(&pid))
+    {
         // E2: The focused text field disappeared mid-typing (e.g. task turned blocked or was
         // filtered out). Keep capturing keyboard events until explicit blur, Esc, or click so
         // trailing keystrokes and Enter never leak into a focused terminal.

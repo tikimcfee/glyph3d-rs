@@ -8401,6 +8401,10 @@ impl WallApi for WallCore {
             .unwrap_or_default()
     }
 
+    fn fleet_tasks_error(&self) -> String {
+        self.fleet_data.tasks_error.clone()
+    }
+
     fn agent_form_open(
         &mut self,
         place: crate::new_agent::AgentPlace,
@@ -12010,6 +12014,7 @@ impl Wall {
                     prev.work = next.work.clone();
                     self.router.context.work_gen += 1;
                     self.router.context.model.notify_changed();
+                    self.drop_closed_task_note();
                 }
                 return;
             }
@@ -12022,6 +12027,26 @@ impl Wall {
         self.router.context.model.notify_changed();
         self.router.context.teams_due = true;
         self.router.context.form_teams();
+        self.drop_closed_task_note();
+    }
+
+    /// The shell's resolution draft for a task the work now shows closed (done or cancelled,
+    /// from this wall or elsewhere) has done its job: dropped, so reopening the task starts
+    /// with an empty field. A close the store refused leaves the task open and the draft kept.
+    fn drop_closed_task_note(&mut self) {
+        let ctx = &mut self.router.context;
+        let item = &ctx.model.store().shell().note.item;
+        let closed = !item.is_empty()
+            && ctx
+                .bus
+                .as_ref()
+                .and_then(|b| b.work.tasks.iter().find(|t| t.id == *item))
+                .is_some_and(|t| !t.is_open());
+        if closed {
+            ctx.model
+                .store_mut()
+                .update_shell(|sh| sh.note = crate::views::NoteDraft::default());
+        }
     }
 
     /// Update only the fleet work (`tasks`) on the current bus snapshot
@@ -12036,6 +12061,7 @@ impl Wall {
         bus.work = work;
         self.router.context.work_gen += 1;
         self.router.context.model.notify_changed();
+        self.drop_closed_task_note();
         true
     }
 
@@ -12408,7 +12434,7 @@ impl Wall {
     }
 
     /// Record concise output from the latest Fleet action verb (`wall.agent.*`, `wall.task.*`,
-    /// `wall.decision.*`, `wall.friction.*`) so the docked Fleet panel can display it.
+    /// `wall.friction.*`) so the docked Fleet panel can display it.
     pub fn set_fleet_action_output(&mut self, output: Option<String>) {
         if self.router.context.fleet_data.last_action_output != output {
             self.router.context.fleet_data.last_action_output = output;

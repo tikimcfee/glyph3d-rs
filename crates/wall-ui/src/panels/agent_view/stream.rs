@@ -611,7 +611,7 @@ mod tests {
         let mut state = AgentViewPanelState::new();
         let vp = egui::vec2(900.0, 600.0);
         let mut view = sample_descriptor("t1");
-        let long = "Read the fleet panel's tasks, decisions and sessions lists, then the \
+        let long = "Read the fleet panel's tasks, friction and sessions lists, then the \
                     agent view's stream, and wrote down every place a line is cut short";
         view.rows[0].summary.summary = long.to_string();
         view.rows[1].summary.summary = "ok".to_string();

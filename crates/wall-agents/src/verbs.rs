@@ -690,7 +690,8 @@ pub(crate) enum ParsedFleetAction {
         resolution: String,
     },
     FrictionResolve {
-        id: u64,
+        /// The hub report's item id (`hub-t14`), or a record's number (`14`).
+        id: String,
         note: String,
     },
     PracticeEdit {
@@ -765,7 +766,10 @@ impl ParsedFleetAction {
             } => format!("task block {id}"),
             Self::TaskUpdate { id, .. } => format!("task update {id}"),
             Self::TaskDone { id, .. } => format!("task done {id}"),
-            Self::FrictionResolve { id, .. } => format!("friction resolve #{id}"),
+            Self::FrictionResolve { id, .. } if is_friction_number(id) => {
+                format!("friction resolve #{id}")
+            }
+            Self::FrictionResolve { id, .. } => format!("friction resolve {id}"),
             Self::PracticeEdit { path, .. } => format!("practice edit {path}"),
             Self::PracticePropose { path, .. } => format!("practice propose {path}"),
             Self::PracticeAnswer { id, action, .. } => format!("practice {action} #{id}"),
@@ -1108,13 +1112,13 @@ fn parse_fleet_action(
                     block_reason = Some(val.to_string());
                     i += 1;
                 } else if a == "--resolution" {
-                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.trim().is_empty()) else {
                         return Err("wall.task.update: --resolution requires text".to_string());
                     };
                     resolution = Some(val.clone());
                     i += 2;
                 } else if let Some(val) = a.strip_prefix("--resolution=") {
-                    if val.is_empty() {
+                    if val.trim().is_empty() {
                         return Err("wall.task.update: --resolution requires text".to_string());
                     }
                     resolution = Some(val.to_string());
@@ -1181,13 +1185,13 @@ fn parse_fleet_action(
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--resolution" {
-                    let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
+                    let Some(val) = args.get(i + 1).filter(|s| !s.trim().is_empty()) else {
                         return Err("wall.task.done: --resolution requires text".to_string());
                     };
                     resolution = Some(val.clone());
                     i += 2;
                 } else if let Some(val) = args[i].strip_prefix("--resolution=") {
-                    if val.is_empty() {
+                    if val.trim().is_empty() {
                         return Err("wall.task.done: --resolution requires text".to_string());
                     }
                     resolution = Some(val.to_string());
@@ -1282,7 +1286,7 @@ fn parse_fleet_action(
             let (id_str, note): (String, String) = if let Some(after_verb) = raw_after_verb {
                 let Some((id_str, had_dd, raw_tail)) = split_friction_resolve_raw(after_verb)?
                 else {
-                    return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+                    return Err(FRICTION_RESOLVE_USAGE.to_string());
                 };
                 let note_text =
                     if !had_dd && args.len() == 2 && raw_tail.trim_start().starts_with('"') {
@@ -1293,7 +1297,7 @@ fn parse_fleet_action(
                 (id_str, note_text)
             } else {
                 let Some(first) = args.first() else {
-                    return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+                    return Err(FRICTION_RESOLVE_USAGE.to_string());
                 };
                 let rest = if args.get(1).is_some_and(|s| s == "--") {
                     &args[2..]
@@ -1302,27 +1306,38 @@ fn parse_fleet_action(
                 };
                 if rest.is_empty() {
                     return Err(
-                        "wall.friction.resolve: write a note saying how it was resolved"
+                        "wall.friction.resolve: write a resolution saying how it was resolved"
                             .to_string(),
                     );
                 }
                 if rest.len() > 1 {
                     return Err(
-                        "wall.friction.resolve: in a call bundle, pass the note as a single verbatim argument"
+                        "wall.friction.resolve: in a call bundle, pass the resolution as a single verbatim argument"
                             .to_string(),
                     );
                 }
                 (first.clone(), rest[0].clone())
             };
-            let Some(id) = id_str.parse::<u64>().ok().filter(|&n| n > 0) else {
-                return Err("usage: wall.friction.resolve <id> [--] <note...>".to_string());
+            // A record's number (not 0), or the hub report's item id (`hub-t14`).
+            let id = id_str.trim();
+            let valid = if id.bytes().all(|b| b.is_ascii_digit()) {
+                id.parse::<u64>().is_ok_and(|n| n > 0)
+            } else {
+                !id.starts_with('-')
             };
+            if id.is_empty() || !valid {
+                return Err(FRICTION_RESOLVE_USAGE.to_string());
+            }
             if note.trim().is_empty() {
                 return Err(
-                    "wall.friction.resolve: write a note saying how it was resolved".to_string(),
+                    "wall.friction.resolve: write a resolution saying how it was resolved"
+                        .to_string(),
                 );
             }
-            Ok(ParsedFleetAction::FrictionResolve { id, note })
+            Ok(ParsedFleetAction::FrictionResolve {
+                id: id.to_string(),
+                note,
+            })
         }
         "wall.fleet.backup" => {
             if !args.is_empty() {
@@ -1611,41 +1626,25 @@ pub(crate) fn validate_parsed_fleet_action(
         }
         ParsedFleetAction::FrictionResolve { id, note } => {
             let view = require_slice(ctx, Slice::Friction, "friction")?;
-            let id_i64 = i64::try_from(*id)
-                .map_err(|_| format!("wall.friction.resolve: invalid friction id '{id}'"))?;
-            let local = local_host_of(view);
-            let mut found: Option<(usize, usize)> = None;
-            for (hi, hv) in view.hosts.iter().enumerate() {
-                if hv.host == local {
-                    if let Some(fi) = hv.friction.iter().position(|f| f.id == id_i64) {
-                        found = Some((hi, fi));
-                        break;
-                    }
-                }
-            }
-            if found.is_none() {
-                for (hi, hv) in view.hosts.iter().enumerate() {
-                    if hv.host != local {
-                        if let Some(fi) = hv.friction.iter().position(|f| f.id == id_i64) {
-                            found = Some((hi, fi));
-                            break;
-                        }
-                    }
-                }
-            }
-            let Some((hi, fi)) = found else {
+            let shown = if is_friction_number(id) {
+                format!("#{id}")
+            } else {
+                id.clone()
+            };
+            let Some((hi, fi)) = find_friction_record(view, id) else {
                 return Err(format!(
-                    "wall.friction.resolve: unknown friction item #{id}"
+                    "wall.friction.resolve: unknown friction item {shown}"
                 ));
             };
-            // The manager closes the hub report behind the record over `OP_TASKS`.
+            // The manager closes the hub report behind the record over `OP_TASKS` (and refuses
+            // a closed record, or one with no hub report).
             match manager_friction_resolve(view, hi, fi, note) {
                 ManagerOffer::Ready(cmd) => BuiltFleetAction::from_command(
                     parsed.human_label(),
                     &cmd,
                     vec![Slice::Friction, Slice::Tasks],
                 ),
-                ManagerOffer::Off(why) => Err(format!("wall.friction.resolve #{id}: {why}")),
+                ManagerOffer::Off(why) => Err(format!("wall.friction.resolve {shown}: {why}")),
             }
         }
         ParsedFleetAction::FleetBackup => {
@@ -1726,6 +1725,42 @@ pub(crate) fn validate_parsed_fleet_action(
 
 const TASK_UPDATE_USAGE: &str = "usage: wall.task.update <id> [--state open|active|cancelled|--release|--unblock|--block <reason>] [--resolution <text>] [--note <note>]";
 const TASK_DONE_USAGE: &str = "usage: wall.task.done <id> --resolution <text>";
+
+const FRICTION_RESOLVE_USAGE: &str =
+    "usage: wall.friction.resolve <item-id|id> [--] <resolution...>";
+
+/// A friction target given as a record's number (`14`) rather than its hub report (`hub-t14`).
+fn is_friction_number(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The friction record `id` names: by its hub report (`hub-t14`, unique across the fleet), or
+/// by its number, which every task store counts on its own. A number prefers an open record
+/// backed by a hub report (this host's first), then any record of that number (this host's
+/// first), whose refusal then says why it can't be resolved.
+fn find_friction_record(view: &View, id: &str) -> Option<(usize, usize)> {
+    let local = local_host_of(view);
+    let mut hosts: Vec<usize> = (0..view.hosts.len()).collect();
+    hosts.sort_by_key(|&hi| view.hosts[hi].host != local);
+    let records = hosts.iter().flat_map(|&hi| {
+        view.hosts[hi]
+            .friction
+            .iter()
+            .enumerate()
+            .map(move |(fi, f)| (hi, fi, f))
+    });
+    let matching: Vec<_> = if is_friction_number(id) {
+        let n: i64 = id.parse().ok()?;
+        records.filter(|(_, _, f)| f.id == n).collect()
+    } else {
+        records.filter(|(_, _, f)| f.item_id.trim() == id).collect()
+    };
+    matching
+        .iter()
+        .find(|(_, _, f)| agent_manager_core::friction::is_open(f) && !f.item_id.trim().is_empty())
+        .or_else(|| matching.first())
+        .map(|&(hi, fi, _)| (hi, fi))
+}
 
 /// A practice verb's words before `--` and its verbatim tail after it (`None` without `--`).
 /// A typed line keeps the tail's bytes; a `call` bundle passes it as one argument.
@@ -1959,7 +1994,7 @@ mod tests {
             .expect("friction resolve must parse");
             match parsed {
                 ParsedFleetAction::FrictionResolve { id, note } => {
-                    assert_eq!(id, 14);
+                    assert_eq!(id, "14");
                     assert_eq!(note, expected_note);
                 }
                 other => panic!("expected FrictionResolve, got {other:?}"),
@@ -2074,7 +2109,7 @@ mod tests {
             let line = format_palette_verb_line(&argv);
             match parse_formatted(&line) {
                 ParsedFleetAction::FrictionResolve { id, note } => {
-                    assert_eq!(id, 14);
+                    assert_eq!(id, "14");
                     assert_eq!(note, "line1\nline2");
                 }
                 other => panic!("expected FrictionResolve, got {other:?}"),
@@ -2089,7 +2124,7 @@ mod tests {
             let line = format_palette_verb_line(&argv);
             match parse_formatted(&line) {
                 ParsedFleetAction::FrictionResolve { id, note } => {
-                    assert_eq!(id, 14);
+                    assert_eq!(id, "14");
                     assert_eq!(note, expected_note);
                 }
                 other => panic!("expected FrictionResolve, got {other:?}"),

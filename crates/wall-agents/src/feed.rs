@@ -368,6 +368,13 @@ impl WorkerState {
         // Follow-up reads go out before waiters see the event, so `in_flight_reads` already
         // counts them.
         self.dispatch_effect(eff);
+        // Friction records are hub reports in the task store (schema v3): every report write
+        // says `changed{tasks}` and never `changed{friction}`, and the model refreshes only
+        // `Slice::Tasks` on it. The Friction tab reads the compat friction slice, so it is
+        // read again here while it is wanted.
+        if matches!(&line, BusLine::Changed { what, .. } if what == "tasks") {
+            self.refresh_after_action(vec![Slice::Friction]);
+        }
 
         let mut should_wake = self.drain_model_messages();
         let local_host = self.effective_local_host();

@@ -2693,6 +2693,33 @@ mod tests {
         );
     }
 
+    /// A store saved before the work store's schema v3, with the Fleet panel and the shell on
+    /// the Decisions view (since retired), opens on Tasks with nothing else lost: the panel
+    /// stays open, the shell keeps its page id (it finds no task, and lists them), and the
+    /// rest of the store reads as saved.
+    #[test]
+    fn a_store_saved_on_the_decisions_view_opens_on_tasks() {
+        use crate::fleet::FleetTab;
+        use crate::views::ShellView;
+
+        let dir = ScratchDir::new("decisions");
+        let mut s = WallStore::open(&dir.0, "8103");
+        s.set_name("term-1", "lead");
+        let path = s.path().expect("a disk store").to_path_buf();
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        doc["fleet"] = serde_json::json!({"open": true, "tab": "decisions"});
+        doc["shell"] = serde_json::json!({"view": "decisions", "detail": "hub-d1"});
+        fs::write(&path, doc.to_string()).unwrap();
+
+        let back = WallStore::open(&dir.0, "8103");
+        assert!(back.fleet_panel().open, "the panel stays open");
+        assert_eq!(back.fleet_panel().tab, FleetTab::Tasks);
+        assert_eq!(back.shell().view, Some(ShellView::Tasks));
+        assert_eq!(back.shell().detail.as_deref(), Some("hub-d1"));
+        assert_eq!(back.name("term-1"), Some("lead"), "the rest reads as saved");
+    }
+
     #[test]
     fn panel_sizes_round_trip_per_panel_and_a_bad_one_reads_as_the_default() {
         use crate::dock::DOCK_WIDTHS;

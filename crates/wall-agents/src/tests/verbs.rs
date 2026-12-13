@@ -263,6 +263,110 @@ fn refused_verbs_ask_the_bus_nothing() {
     assert!(rig.bus.requests().is_empty(), "{:?}", rig.bus.requests());
 }
 
+/// A rig like [`seeded_rig`] over `view`.
+fn rig_over(view: View) -> Rig {
+    let rig = Rig::new("laptop-2", view.clone(), HostFilter::All);
+    rig.wait_up();
+    seed_test_view(
+        &rig.agents,
+        view,
+        true,
+        false,
+        &agent_manager_core::Slice::ALL,
+    );
+    rig
+}
+
+/// The rich view with this host's friction records `local` and the hub's `hub`, each
+/// `(number, hub item id)`, all open.
+fn friction_view(local: &[(i64, &str)], hub: &[(i64, &str)]) -> View {
+    let mut view = rich_action_test_view();
+    let template = view.hosts[0].friction[0].clone();
+    let rows = |rows: &[(i64, &str)]| {
+        rows.iter()
+            .map(|&(id, item)| agent_manager_core::FrictionRow {
+                id,
+                item_id: item.to_string(),
+                ..template.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    view.hosts[0].friction = rows(local);
+    view.hosts[1].friction = rows(hub);
+    view
+}
+
+/// Record numbers repeat across task stores; hub item ids don't. Resolving by item id closes
+/// exactly that report wherever it is listed; a bare number prefers an open record that names
+/// a hub report over an older (pre-v3) record with none, and one with none is refused.
+#[test]
+fn friction_resolves_the_report_it_names_when_numbers_collide() {
+    // (a) Both hosts have #14: each item id resolves its own report, the remote one too.
+    let mut rig = rig_over(friction_view(&[(14, "peer-t14")], &[(14, "hub-t14")]));
+    for target in ["hub-t14", "peer-t14"] {
+        let req = sent(
+            &mut rig,
+            &format!("wall.friction.resolve {target} -- fixed"),
+        );
+        assert_eq!(
+            (req.rpc.as_str(), req.payload["id"].as_str()),
+            ("tasks", Some(target)),
+            "{target}: {}",
+            req.payload
+        );
+    }
+
+    // (b) This host's #14 is a pre-v3 record (no hub item); the hub's #14 is a report: the
+    // number resolves the report.
+    let mut rig = rig_over(friction_view(&[(14, "")], &[(14, "hub-t14")]));
+    let req = sent(&mut rig, "wall.friction.resolve 14 -- fixed");
+    assert_eq!(req.payload["id"], "hub-t14", "{}", req.payload);
+
+    // (c) A record with no hub item is refused, asking the bus nothing; so is an item id no
+    // host lists.
+    let mut rig = rig_over(friction_view(&[(14, "")], &[]));
+    for (verb, why) in [
+        ("wall.friction.resolve 14 -- fixed", "has no hub item id"),
+        (
+            "wall.friction.resolve hub-t99 -- fixed",
+            "unknown friction item hub-t99",
+        ),
+    ] {
+        let reply = rig.agents.run_verb(&mut rig.wall, verb);
+        assert!(
+            reply.is_err() && reply.text.contains(why),
+            "{verb}: {}",
+            reply.text
+        );
+    }
+    for _ in 0..3 {
+        rig.pump();
+    }
+    assert!(rig.bus.requests().is_empty(), "{:?}", rig.bus.requests());
+}
+
+/// A blank resolution is refused as the verb is parsed: with every panel closed, not even the
+/// on-demand view read goes out.
+#[test]
+fn a_blank_resolution_is_refused_before_any_bus_read() {
+    let mut rig = Rig::new("laptop-2", rich_action_test_view(), HostFilter::All);
+    rig.wait_up();
+    for verb in [
+        r#"wall.task.done hub-t8 --resolution "   ""#,
+        r#"wall.task.done hub-t8 "--resolution=  ""#,
+        r#"wall.task.update hub-t8 --state cancelled --resolution "   ""#,
+        r#"wall.task.update hub-t8 --state cancelled "--resolution= ""#,
+    ] {
+        let reply = rig.agents.run_control_verb_blocking(&mut rig.wall, verb);
+        assert!(
+            reply.is_err() && reply.text.contains("--resolution requires text"),
+            "{verb}: {}",
+            reply.text
+        );
+    }
+    assert!(rig.bus.requests().is_empty(), "{:?}", rig.bus.requests());
+}
+
 /// A resolution reaches the task request verbatim, from a raw line (quotes, a leading `-`) and
 /// from a `call` bundle.
 #[test]

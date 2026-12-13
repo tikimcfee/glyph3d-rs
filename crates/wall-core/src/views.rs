@@ -895,7 +895,15 @@ fn activity_bar(input: &ShellInput<'_>) -> ActivityBar {
                 ShellView::Tasks,
                 Icon::Tasks,
                 "Tasks",
-                count_badge(input.open_tasks, Tone::Neutral),
+                // A count from a read that has since gone stale is dimmed.
+                count_badge(
+                    input.open_tasks,
+                    if input.work.is_some_and(|w| w.stale) {
+                        Tone::Idle
+                    } else {
+                        Tone::Neutral
+                    },
+                ),
             ),
         ]
         .into_iter()
@@ -1599,6 +1607,59 @@ mod tests {
         assert_eq!(
             panel_list(&unread).empty.as_deref(),
             Some("Reading the tasks…")
+        );
+    }
+
+    /// The task store refusing the read (a schema it won't serve, an unreachable store) is said
+    /// where the tasks would be: in place of "Reading…" before any read, and over the list and
+    /// a task's page when the tasks shown are from an earlier read.
+    #[test]
+    fn a_task_store_error_is_shown_before_and_over_the_tasks() {
+        let (bus, groups, work) = (bus(), HashMap::new(), work());
+        let mut data = work_data();
+        data.tasks_error = "task store refused schema 3".into();
+        let mut state = ShellState::default();
+        state.apply(ShellCmd::Open(ShellView::Tasks));
+        let mut unread = input(&state, &bus, &[], &groups);
+        unread.work_data = &data;
+        let s = shell(&unread);
+        assert_eq!(
+            panel_list(&s).empty.as_deref(),
+            Some("Couldn't read the tasks: task store refused schema 3")
+        );
+
+        let mut stale_work = work.clone();
+        stale_work.stale = true;
+        let mut known = input(&state, &bus, &[], &groups);
+        known.work = Some(&stale_work);
+        known.work_data = &data;
+        known.open_tasks = Some(3);
+        let s = shell(&known);
+        let tasks_item = s.activity.top.iter().find(|i| i.id == "tasks").unwrap();
+        assert_eq!(
+            tasks_item.badge.as_ref().map(|b| (b.text.as_str(), b.tone)),
+            Some(("3", Tone::Idle)),
+            "a stale count is dimmed"
+        );
+        let first = &panel_list(&s).sections[0];
+        assert_eq!(first.title, "Task store");
+        assert_eq!(first.rows[0].dot, Some(Tone::Error));
+        assert_eq!(
+            first.rows[0].subtitle.as_deref(),
+            Some("task store refused schema 3")
+        );
+
+        state.apply(ShellCmd::Item(ShellView::Tasks, "hub-t1".into()));
+        let mut page = input(&state, &bus, &[], &groups);
+        page.work = Some(&work);
+        page.work_data = &data;
+        let s = shell(&page);
+        let Block::Callout { tone, body, .. } = &panel_detail(&s).blocks[0] else {
+            panic!("the error first: {:?}", panel_detail(&s).blocks[0]);
+        };
+        assert_eq!(
+            (*tone, body.as_deref()),
+            (Tone::Error, Some("task store refused schema 3"))
         );
     }
 

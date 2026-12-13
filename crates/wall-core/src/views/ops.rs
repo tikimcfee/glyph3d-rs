@@ -1,7 +1,7 @@
 //! The Sessions, Friction and History views: the agents' sessions by host, the friction they
 //! filed about their tools, and the commands they ran. A session's page tracks or untracks it
-//! (untracking asks first); a friction record's page resolves it with a person's note (one
-//! linked across hosts asks first).
+//! (untracking asks first); a friction record's page resolves its hub report with a person's
+//! resolution.
 
 use ui_kit::{
     Action, Badge, Block, Choice, Detail, Fact, FieldBlock, Intent, ListView, Row, SearchField,
@@ -284,10 +284,11 @@ fn friction_tone(r: &FleetFrictionRow) -> Tone {
     }
 }
 
-/// Resolving record `number` with `note` (its resolution), which goes as written: the task
-/// store closes the hub report behind it.
-pub(super) fn resolve_intent(number: &str, note: &str) -> Intent {
-    verb(["wall.friction.resolve", number, "--", note])
+/// Resolving the record behind hub report `item` (`hub-t14`, unique across hosts, where record
+/// numbers are not) with `note` (its resolution), which goes as written: the task store closes
+/// the report.
+pub(super) fn resolve_intent(item: &str, note: &str) -> Intent {
+    verb(["wall.friction.resolve", item, "--", note])
 }
 
 /// The Friction view: one section a host (its error first), its records the open first and
@@ -400,7 +401,7 @@ pub(super) fn friction_detail(input: &ShellInput<'_>, item: &str) -> Option<Deta
                 Action::new(
                     "resolve",
                     "Resolve",
-                    resolve_intent(&r.id.to_string(), note.trim()),
+                    resolve_intent(&r.item_id, note.trim()),
                 )
                 .primary(),
             );
@@ -630,6 +631,16 @@ mod tests {
         state.apply(ShellCmd::ShowClosed(true));
         let all = friction_list(&input(&state, &bus, &data, &groups));
         assert_eq!(all.sections[0].rows.len(), 3, "the resolved show under All");
+        // The filter finds a record by its hub report too (a host's error stays in view).
+        let mut by_report = state.clone();
+        by_report.apply(ShellCmd::Filter("HUB-T15".into()));
+        assert_eq!(
+            sections(&friction_list(&input(&by_report, &bus, &data, &groups))),
+            [
+                ("hub".into(), vec!["record 15".into()]),
+                ("laptop".into(), vec!["laptop is unreachable".into()]),
+            ]
+        );
 
         // No note, no Resolve; a record naming no hub report (a host before schema v3) has no
         // note field at all.
@@ -655,14 +666,14 @@ mod tests {
             resolve,
             &[
                 "wall.friction.resolve",
-                "15",
+                "hub-t15",
                 "--",
                 "fixed: \"quoted\" -- and all"
             ]
         );
         assert_eq!(
             crate::router::format_palette_verb_line(resolve),
-            "wall.friction.resolve 15 -- fixed: \"quoted\" -- and all"
+            "wall.friction.resolve hub-t15 -- fixed: \"quoted\" -- and all"
         );
         // A note for one record is not another's.
         assert!(page(&state, "hub/14").actions.is_empty());
@@ -675,7 +686,7 @@ mod tests {
         });
         assert_eq!(
             action_intents(&page(&state, "hub/14")),
-            [vec!["wall.friction.resolve", "14", "--", "done"]]
+            [vec!["wall.friction.resolve", "hub-t14", "--", "done"]]
         );
     }
 

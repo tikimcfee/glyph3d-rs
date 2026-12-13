@@ -333,7 +333,7 @@ pub struct FleetTaskDetail {
     /// How it closed (`done` / `cancelled` carry one).
     #[serde(default)]
     pub resolution: String,
-    /// `commit`, `config`, `no_change`, … when it closed with one.
+    /// `commit`, `note`, `action`, `wontfix` or `duplicate`, when it closed with one.
     #[serde(default)]
     pub outcome: String,
     #[serde(default)]
@@ -693,6 +693,7 @@ pub fn filter_sort_friction(
                     || r.summary.to_ascii_lowercase().contains(&needle)
                     || r.kind.to_ascii_lowercase().contains(&needle)
                     || r.id.to_string().contains(&needle)
+                    || r.item_id.to_ascii_lowercase().contains(&needle)
             })
             .map(|(ei, _)| ei)
             .collect();

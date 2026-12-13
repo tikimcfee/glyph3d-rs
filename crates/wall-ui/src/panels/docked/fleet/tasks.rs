@@ -42,11 +42,14 @@ pub(super) fn show_tasks_tab(
         );
     }
     if !input.work.known && input.work.tasks.is_empty() {
-        ui.label(
-            egui::RichText::new("Loading tasks…")
-                .font(egui::FontId::proportional(11.5))
-                .color(MUTED),
-        );
+        // While the store's read has failed, its error (above) says why there is no list.
+        if input.data.tasks_error.is_empty() {
+            ui.label(
+                egui::RichText::new("Loading tasks…")
+                    .font(egui::FontId::proportional(11.5))
+                    .color(MUTED),
+            );
+        }
         return None;
     }
 
@@ -125,9 +128,12 @@ pub(super) fn show_tasks_tab(
     // The cards take the room; the selected task's bar sits under them: its resolution while
     // a person closes it (Done…, Cancel…), else its block reason when it can be blocked.
     let selected_task = acting_id.and_then(|id| input.work.tasks.iter().find(|t| t.id == id));
-    let closing = state
-        .closing
-        .filter(|_| selected_task.is_some_and(FleetTask::is_open));
+    // A task closed (here or elsewhere) is no longer being closed: reopening it later starts
+    // without the old bar or its text.
+    if state.closing.is_some() && !selected_task.is_some_and(FleetTask::is_open) {
+        state.end_closing();
+    }
+    let closing = state.closing;
     let blockable = selected_task.is_some_and(|t| t.is_open() && t.state != "blocked");
     let bar_h = if closing.is_some() || blockable {
         state.cache.block_bar_h.unwrap_or(34.0)
@@ -255,8 +261,7 @@ pub(super) fn show_tasks_tab(
                 match how {
                     Closing::Done => {
                         out.push(verb);
-                        state.closing = None;
-                        state.resolution.clear();
+                        state.end_closing();
                     }
                     // Destructive: it asks first, quoting what the task store says it does.
                     Closing::Cancel => {
@@ -291,7 +296,8 @@ pub(super) fn show_tasks_tab(
                 )
                 .clicked()
             {
-                state.closing = None;
+                state.end_closing();
+                state.pending_confirm = None;
             }
         });
         let drawn = ui.cursor().top() - bar_top;
@@ -432,7 +438,14 @@ fn task_row_key(
         (&task.id, &task.title, &task.state, task.priority).hash(h);
         (&task.owner, &task.blocked_reason).hash(h);
         if let Some(d) = detail {
-            (&d.body, &d.resolution).hash(h);
+            (
+                &d.body,
+                &d.resolution,
+                &d.outcome,
+                &d.check_rev,
+                &d.landed_rev,
+            )
+                .hash(h);
             for n in &d.notes {
                 (&n.kind, &n.author, &n.created_at, &n.body).hash(h);
             }
@@ -486,11 +499,29 @@ fn task_card(
         ));
     }
     if let Some(d) = detail.filter(|d| !d.resolution.trim().is_empty()) {
+        let head = if d.outcome.trim().is_empty() {
+            "resolved".to_string()
+        } else {
+            format!("resolved · {}", clean_line(&d.outcome))
+        };
         card = card.text(WrapText::new().sans(
-            format!("resolved: {}", clean_line(&d.resolution)),
+            format!("{head}: {}", clean_line(&d.resolution)),
             11.0,
             MUTED,
         ));
+    }
+    if let Some(d) = detail {
+        let revs: Vec<String> = [
+            ("check passed at", &d.check_rev),
+            ("landed at", &d.landed_rev),
+        ]
+        .into_iter()
+        .filter(|(_, rev)| !rev.trim().is_empty())
+        .map(|(what, rev)| format!("{what} {}", clean_line(rev)))
+        .collect();
+        if !revs.is_empty() {
+            card = card.text(WrapText::new().mono(revs.join(" · "), 10.5, MUTED));
+        }
     }
     if selected {
         // What can be done to it now; an action that is off says why on hover.
@@ -1032,8 +1063,16 @@ mod tests {
             confirm.body
         );
         assert!(confirm.body.contains("superseded"), "{}", confirm.body);
-        state.pending_confirm = None;
-        state.closing = None;
+        // The confirm's own yes (drawn above the list, so the first label of that text) sends
+        // it, and the bar is done.
+        let shown = frame(&mut state, &mut verbs, Vec::new());
+        click(&mut state, &mut verbs, at(&shown, "Cancel task"));
+        assert_eq!(
+            verbs,
+            ["wall.task.update hub-t8 --state cancelled --resolution superseded"]
+        );
+        assert!(state.closing.is_none() && state.resolution.is_empty());
+        verbs.clear();
         // The block bar: a reason, then Block.
         state.block_reason = "waiting on \"review\"".to_string();
         let shown = frame(&mut state, &mut verbs, Vec::new());
@@ -1042,6 +1081,211 @@ mod tests {
             verbs,
             [r#"wall.task.update hub-t8 --block "waiting on \"review\"""#]
         );
+    }
+
+    /// The resolution bar ends with what ends closing the task, and takes its text with it: a
+    /// dismissed confirm keeps both, to try again; Back, Esc, another tab, closing the panel and
+    /// the task closing elsewhere each end it, so reopening never brings back an old bar.
+    #[test]
+    fn the_resolution_bar_ends_with_the_close_and_takes_its_text() {
+        use super::super::state::Closing;
+        use wall_core::fleet::{FleetTaskDetail, OfferState, TaskOffers};
+        let ctx = make_ctx();
+        let (work, mut data) = sample_work_and_data();
+        data.task_details.insert(
+            "hub-t8".to_string(),
+            FleetTaskDetail {
+                offers: TaskOffers {
+                    done: OfferState::ready(),
+                    cancel: OfferState::ready(),
+                    cancel_confirm: "Really cancel t8?".to_string(),
+                    ..TaskOffers::default()
+                },
+                ..Default::default()
+            },
+        );
+        let placement = FleetPanelPlacement {
+            open: true,
+            side: PanelSide::Right,
+            tab: FleetTab::Tasks,
+            ..FleetPanelPlacement::default()
+        };
+        let closed = FleetPanelPlacement {
+            open: false,
+            ..placement.clone()
+        };
+        let mut closed_work = work.clone();
+        closed_work.tasks[0].state = "done".to_string();
+        let dock = egui::Rect::from_min_size(egui::pos2(880.0, 0.0), egui::vec2(400.0, 800.0));
+        let input_of = |placement, work| FleetPanelInput {
+            placement,
+            work,
+            data: &data,
+            work_gen: 1,
+            data_gen: 1,
+            now_ms: 0.0,
+            selected: Some("hub-t8"),
+            dock_rect: Some(dock),
+            platform: Platform::Mac,
+        };
+        let open = input_of(&placement, &work);
+        let frame_of = |state: &mut FleetPanelState,
+                        verbs: &mut Vec<String>,
+                        input: &FleetPanelInput<'_>,
+                        events: Vec<egui::Event>| {
+            let mut raw = raw_viewport(1280.0, 800.0);
+            raw.events = events;
+            let out = run_headless(&ctx, raw, |ctx| {
+                let _ = show(ctx, state, input, verbs);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let frame = |state: &mut FleetPanelState, verbs: &mut Vec<String>| {
+            frame_of(state, verbs, &open, Vec::new())
+        };
+        let click = |state: &mut FleetPanelState, verbs: &mut Vec<String>, r: egui::Rect| {
+            for pressed in [true, false] {
+                let events = vec![
+                    egui::Event::PointerMoved(r.center()),
+                    egui::Event::PointerButton {
+                        pos: r.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let _ = frame_of(state, verbs, &open, events);
+            }
+        };
+        // Every label of `t`, top first.
+        let all = |shown: &[(String, egui::Rect)], t: &str| {
+            let mut rects: Vec<egui::Rect> = shown
+                .iter()
+                .filter(|(s, _)| s == t)
+                .map(|(_, r)| *r)
+                .collect();
+            rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            assert!(!rects.is_empty(), "no {t:?}: {shown:#?}");
+            rects
+        };
+        // Opens the bar the `how` way and writes `text` in it.
+        let start =
+            |state: &mut FleetPanelState, verbs: &mut Vec<String>, how: &str, text: &str| {
+                let shown = frame(state, verbs);
+                click(state, verbs, all(&shown, how)[0]);
+                assert!(state.closing.is_some(), "{how} opens the bar");
+                state.resolution = text.to_string();
+                frame(state, verbs)
+            };
+        let ended = |state: &FleetPanelState, why: &str| {
+            assert!(
+                state.closing.is_none() && state.resolution.is_empty(),
+                "{why}: closing {:?}, resolution {:?}",
+                state.closing,
+                state.resolution
+            );
+        };
+        let mut state = FleetPanelState::default();
+        let mut verbs = Vec::new();
+        for _ in 0..5 {
+            let _ = frame(&mut state, &mut verbs);
+        }
+
+        // A dismissed confirm keeps the bar and its text; its yes ends both.
+        let shown = start(&mut state, &mut verbs, "Cancel…", "superseded");
+        click(&mut state, &mut verbs, all(&shown, "Cancel task")[0]);
+        assert!(state.pending_confirm.is_some(), "cancelling confirms first");
+        let shown = frame(&mut state, &mut verbs);
+        click(&mut state, &mut verbs, all(&shown, "Cancel")[0]);
+        assert!(state.pending_confirm.is_none(), "dismissed");
+        assert_eq!(
+            (state.closing, state.resolution.as_str()),
+            (Some(Closing::Cancel), "superseded"),
+            "a dismissed confirm keeps the bar and its text"
+        );
+        assert!(verbs.is_empty(), "{verbs:?}");
+        let shown = frame(&mut state, &mut verbs);
+        click(&mut state, &mut verbs, all(&shown, "Cancel task")[0]);
+        let shown = frame(&mut state, &mut verbs);
+        let both = all(&shown, "Cancel task");
+        assert_eq!(both.len(), 2, "the confirm's yes and the bar's button");
+        click(&mut state, &mut verbs, both[0]);
+        assert_eq!(
+            verbs,
+            ["wall.task.update hub-t8 --state cancelled --resolution superseded"]
+        );
+        ended(&state, "a confirmed cancel");
+        verbs.clear();
+
+        // Back ends the bar, its text and an armed confirm.
+        let shown = start(&mut state, &mut verbs, "Cancel…", "never mind");
+        click(&mut state, &mut verbs, all(&shown, "Cancel task")[0]);
+        assert!(state.pending_confirm.is_some());
+        let shown = frame(&mut state, &mut verbs);
+        click(&mut state, &mut verbs, all(&shown, "Back")[0]);
+        ended(&state, "Back");
+        assert!(state.pending_confirm.is_none(), "Back drops the confirm");
+        let shown = frame(&mut state, &mut verbs);
+        click(&mut state, &mut verbs, all(&shown, "Done…")[0]);
+        assert_eq!(state.resolution, "", "the next bar starts empty");
+        let _ = frame(&mut state, &mut verbs);
+
+        // Esc ends it, with the field focused, and holds no keys after.
+        state.resolution = "typed then thought better".to_string();
+        ctx.memory_mut(|m| m.request_focus(super::super::state::resolution_input_id("hub-t8")));
+        let _ = frame(&mut state, &mut verbs);
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame_of(&mut state, &mut verbs, &open, vec![esc]);
+        ended(&state, "Esc");
+        assert!(!state.keyboard_capture_hold && !state.wants_keyboard());
+
+        // Another tab ends it.
+        let _ = start(&mut state, &mut verbs, "Done…", "half written");
+        let friction = state.tab_rects["friction"];
+        click(&mut state, &mut verbs, friction);
+        assert_eq!(verbs, ["wall.fleet.open friction"]);
+        ended(&state, "a tab switch");
+        verbs.clear();
+
+        // Closing the panel ends it.
+        let _ = start(&mut state, &mut verbs, "Done…", "half written");
+        let _ = frame_of(
+            &mut state,
+            &mut verbs,
+            &input_of(&closed, &work),
+            Vec::new(),
+        );
+        ended(&state, "the panel closing");
+
+        // The task closing elsewhere ends it; reopened, it has no bar.
+        let _ = start(&mut state, &mut verbs, "Done…", "half written");
+        let _ = frame_of(
+            &mut state,
+            &mut verbs,
+            &input_of(&placement, &closed_work),
+            Vec::new(),
+        );
+        ended(&state, "the task closing elsewhere");
+        let shown = frame(&mut state, &mut verbs);
+        assert!(
+            !shown.iter().any(|(s, _)| s == "Back"),
+            "the reopened task has no bar: {shown:#?}"
+        );
+        assert!(verbs.is_empty(), "{verbs:?}");
     }
 
     /// t97 review: in a scrolled list of cards, a height measured ahead of the view is the
@@ -1267,11 +1511,11 @@ mod tests {
         );
         assert_eq!(state.cache.tasks, vec![0]);
 
-        // E1: Mutate work keeping the exact same task count (flip t8->done, t31->in_progress)
+        // E1: Mutate work keeping the exact same task count (flip t8->done, t31->active)
         // through `wall.set_fleet_work`: `bus_gen()` stays constant, `work_gen()` bumps, and the
         // Fleet list cache rebuilds to show `t31` (index 1).
         work.tasks[0].state = "done".to_string();
-        work.tasks[1].state = "in_progress".to_string();
+        work.tasks[1].state = "active".to_string();
         wall.set_fleet_work(work);
         assert_eq!(
             wall.bus_gen(),

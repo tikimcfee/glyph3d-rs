@@ -96,13 +96,16 @@ pub(super) fn draw_banner(
         });
 }
 
+/// Draws `confirm`; `Some(true)` when its yes button ran the verb this frame, `Some(false)` when
+/// it was dismissed, `None` while it waits.
 pub(super) fn draw_confirm_box(
     ui: &mut egui::Ui,
     width: f32,
     confirm: &PendingConfirm,
     slot: &mut Option<PendingConfirm>,
     out: &mut Vec<String>,
-) {
+) -> Option<bool> {
+    let mut answered = None;
     let (accent, bg) = if confirm.danger {
         (ERR_RED, RED_BG)
     } else {
@@ -131,10 +134,13 @@ pub(super) fn draw_confirm_box(
                 if small_button(ui, &confirm.yes_label, BRIGHT, accent) {
                     out.push(confirm.verb.clone());
                     *slot = None;
+                    answered = Some(true);
                 }
                 if small_button(ui, "Cancel", TEXT, BTN_ON_BG) {
                     *slot = None;
+                    answered = Some(false);
                 }
             });
         });
+    answered
 }

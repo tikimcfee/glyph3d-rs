@@ -137,8 +137,6 @@ def view_for(raw_view, local_host, payload):
     if only:
         if "tasks" not in only:
             view["tasks"] = []
-        if "decisions" not in only:
-            view["decisions"] = []
 
     return view
 

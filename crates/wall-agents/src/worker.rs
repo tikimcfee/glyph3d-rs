@@ -133,7 +133,7 @@ pub(crate) enum WorkerCmd {
     RunBuilt {
         built: Box<BuiltFleetAction>,
     },
-    /// Fetch full detail (`task show` / `decide show`) for an item selected in the Fleet panel.
+    /// Fetch full detail (`task show`) for an item selected in the Fleet panel.
     ReadItemDetail {
         kind: ItemKind,
         id: String,

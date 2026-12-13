@@ -63,11 +63,22 @@ fn toolbar(input: &ShellInput<'_>, id: &str, placeholder: &str, all: &str) -> To
     }
 }
 
+/// Why the task store's last read failed (a refused schema, an unreachable store), if it did.
+fn tasks_error<'a>(input: &ShellInput<'a>) -> Option<&'a str> {
+    Some(input.work_data.tasks_error.trim()).filter(|e| !e.is_empty())
+}
+
+/// What the read failure says over tasks still shown from an earlier read.
+const TASKS_STALE: &str = "Couldn't refresh the tasks; these may be out of date";
+
 /// What a list says before the fleet's work has been read, or when nothing matches.
 fn empty_note(input: &ShellInput<'_>, what: &str) -> String {
     match input.work {
-        None if input.bus.reason.is_empty() => format!("Reading the {what}…"),
-        None => input.bus.reason.clone(),
+        None if !input.bus.reason.is_empty() => input.bus.reason.clone(),
+        None => match tasks_error(input) {
+            Some(err) => format!("Couldn't read the {what}: {err}"),
+            None => format!("Reading the {what}…"),
+        },
         Some(_) if !input.state.filter.trim().is_empty() => format!("No {what} match"),
         Some(_) if input.state.show_closed => format!("No {what} yet"),
         Some(_) => format!("No open {what}"),
@@ -87,6 +98,18 @@ pub(super) fn tasks_list(input: &ShellInput<'_>) -> ListView {
     let state = input.state;
     let mut sections: Vec<Section> = Vec::new();
     if let Some(work) = input.work {
+        if let Some(err) = tasks_error(input) {
+            sections.push(Section {
+                rows: vec![Row {
+                    id: "tasks-error".to_owned(),
+                    dot: Some(Tone::Error),
+                    title: TASKS_STALE.to_owned(),
+                    subtitle: Some(err.to_owned()),
+                    ..Row::default()
+                }],
+                ..section(state, "tasks-error", "Task store", Vec::new())
+            });
+        }
         let mut by_state: Vec<(String, Vec<Row>)> = Vec::new();
         for i in filter_sort_tasks(&work.tasks, &state.filter, state.show_closed) {
             let task = &work.tasks[i];
@@ -115,10 +138,11 @@ pub(super) fn tasks_list(input: &ShellInput<'_>) -> ListView {
                 None => by_state.push((task.state.clone(), vec![row])),
             }
         }
-        sections = by_state
-            .into_iter()
-            .map(|(st, rows)| section(state, &format!("state:{st}"), &state_title(&st), rows))
-            .collect();
+        sections.extend(
+            by_state
+                .into_iter()
+                .map(|(st, rows)| section(state, &format!("state:{st}"), &state_title(&st), rows)),
+        );
     }
     ListView {
         toolbar: toolbar(input, "tasks-filter", "Filter tasks", "All"),
@@ -170,6 +194,15 @@ pub(super) fn task_detail(input: &ShellInput<'_>, id: &str) -> Option<Detail> {
     let detail = input.work_data.task_details.get(id);
     let offers = task_offers(input, task);
     let mut blocks = Vec::new();
+    if let Some(err) = tasks_error(input) {
+        blocks.push(Block::Callout {
+            tone: Tone::Error,
+            title: TASKS_STALE.to_owned(),
+            body: Some(err.to_owned()),
+            mono: true,
+            actions: Vec::new(),
+        });
+    }
     if task.state == "blocked" {
         let mut actions = Vec::new();
         if offers.unblock.ready {

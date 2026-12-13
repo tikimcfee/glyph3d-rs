@@ -196,7 +196,7 @@ fn classify_person_destructive(cmd: &[String]) -> Option<DestructiveRoute> {
         "wall.friction.resolve" => Some(DestructiveRoute::Confirm {
             title: "Resolve friction item?".to_string(),
             body: format!(
-                "Runs `{}` (also resolves any linked cross-host friction entries).",
+                "Runs `{}`: the hub task store closes the report with that resolution.",
                 format_palette_verb_line(cmd)
             ),
         }),

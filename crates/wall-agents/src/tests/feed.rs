@@ -528,3 +528,36 @@ fn a_backlog_of_bus_events_is_dropped_for_a_fresh_read() {
     assert_eq!(ctrl.notes.len(), 1, "only the non-event note is kept");
     assert!(matches!(ctrl.notes[0], ControlNote::Down(_)));
 }
+
+/// Friction records are hub reports in the task store: a report written elsewhere says only
+/// `changed{tasks}`, and the open Friction tab reads its slice again on it.
+#[test]
+fn a_tasks_change_reads_the_open_friction_tab_again() {
+    let mut rig = Rig::new("laptop-2", rich_action_test_view(), HostFilter::All);
+    rig.open_sidebar();
+    rig.wait_fleet();
+    assert!(!rig.wall.run("wall.fleet.open friction").is_err());
+    let entries = |r: &Rig| -> usize {
+        r.wall
+            .fleet_data()
+            .friction
+            .iter()
+            .map(|h| h.entries.len())
+            .sum()
+    };
+    rig.pump_until("the friction tab", |r| entries(r) == 1);
+    rig.bus.edit_view(|v| {
+        let mut row = v.hosts[0].friction[0].clone();
+        row.id = 15;
+        row.item_id = "hub-t15".into();
+        row.summary = "a report filed elsewhere".into();
+        v.hosts[0].friction.push(row);
+    });
+    rig.bus.push_event(KindedEvent::Changed(ChangedEvent {
+        host: "hub".into(),
+        what: "tasks".into(),
+        id: "hub-t15".into(),
+        ..ChangedEvent::default()
+    }));
+    rig.pump_until("the new report", |r| entries(r) == 2);
+}

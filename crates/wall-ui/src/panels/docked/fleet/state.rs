@@ -189,6 +189,13 @@ impl Default for FleetPanelState {
 }
 
 impl FleetPanelState {
+    /// Leave closing the selected task: the resolution bar goes, and so does what was written
+    /// in it (the next Done…/Cancel… starts empty).
+    pub(super) fn end_closing(&mut self) {
+        self.closing = None;
+        self.resolution.clear();
+    }
+
     /// Whether an inline text input in the Fleet panel currently claims keyboard events.
     pub const fn wants_keyboard(&self) -> bool {
         self.wants_keyboard

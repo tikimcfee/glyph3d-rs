@@ -1,6 +1,7 @@
 //! Fleet operational list tabs: Sessions, Friction, and Command History.
 
 use std::collections::BTreeSet;
+use wall_core::router::quote_verb_token;
 
 use wall_core::fleet::{
     FleetFrictionHost, FleetFrictionRow, FleetHistoryRow, FleetSessionRow, FleetTab,
@@ -275,10 +276,12 @@ pub(super) fn show_friction_tab(
     }
     if let Some((hi, ei)) = resolve {
         let r = &input.data.friction[hi].entries[ei];
-        // Preserve the resolution verbatim after `--`.
+        // By its hub report (record numbers repeat across hosts); the resolution goes
+        // verbatim after `--`.
         out.push(format!(
             "wall.friction.resolve {} -- {}",
-            r.id, note_trimmed
+            quote_verb_token(&r.item_id),
+            note_trimmed
         ));
         clear_note = true;
     }
@@ -541,7 +544,7 @@ fn friction_card(
         )
         .pill(format!("+{}", r.votes), 10.0, BLUE_ACCENT, FIELD_BG)
         .pill(clean_line(&r.kind), 10.0, DESC_TEXT, FIELD_BG);
-    let meta: Vec<String> = [&r.age, &r.filed_by]
+    let meta: Vec<String> = [&r.item_id, &r.age, &r.filed_by]
         .into_iter()
         .filter(|s| !s.is_empty())
         .map(|s| clean_line(s))
@@ -737,7 +740,7 @@ mod tests {
         let _ = frame(&mut state, &mut verbs, click(resolve, true));
         let _ = frame(&mut state, &mut verbs, click(resolve, false));
         assert!(state.pending_confirm.is_none(), "no dialog: {verbs:?}");
-        assert_eq!(verbs, ["wall.friction.resolve 14 -- fixed in abc123"]);
+        assert_eq!(verbs, ["wall.friction.resolve hub-t14 -- fixed in abc123"]);
         assert!(state.friction_note.is_empty(), "the note clears once sent");
     }
 

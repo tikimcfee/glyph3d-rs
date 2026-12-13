@@ -7440,6 +7440,100 @@ fn agent_teams_group_who_spawned_whom_and_a_persons_move_out_sticks() {
     );
 }
 
+/// The shell's resolution draft goes once its task is seen closed, so reopening the task starts
+/// empty; while the task stays open (a refused close), the draft is kept.
+#[test]
+fn a_task_resolution_draft_goes_once_the_task_is_closed() {
+    use wall_core::fleet::{FleetTask, FleetWork};
+
+    let mut h = Harness::new();
+    let snapshot = |state: &str| AgentsSnapshot {
+        gen: 1,
+        host: Some("host-a".to_string()),
+        work: FleetWork {
+            tasks_host: "hub".to_string(),
+            tasks: vec![FleetTask {
+                id: "hub-t8".to_string(),
+                title: "Docked Fleet panel".to_string(),
+                state: state.to_string(),
+                ..FleetTask::default()
+            }],
+            known: true,
+            stale: false,
+        },
+        ..AgentsSnapshot::default()
+    };
+    h.wall.set_bus_snapshot(Some(snapshot("active")), "");
+    let r = h
+        .wall
+        .run(["wall.view.note", "hub-t8", "landed in abc1234"]);
+    assert!(!r.is_err(), "{}", r.text);
+    assert_eq!(h.wall.shell_state().note.of("hub-t8"), "landed in abc1234");
+
+    // Still open (the close was refused, or not sent yet): kept.
+    let mut touched = snapshot("active");
+    touched.work.tasks[0].title = "Docked Fleet panel (renamed)".to_string();
+    h.wall.set_bus_snapshot(Some(touched), "");
+    assert_eq!(h.wall.shell_state().note.of("hub-t8"), "landed in abc1234");
+
+    // Closed: gone, and still gone once it reopens.
+    h.wall.set_bus_snapshot(Some(snapshot("done")), "");
+    assert_eq!(h.wall.shell_state().note.of("hub-t8"), "");
+    h.wall.set_bus_snapshot(Some(snapshot("open")), "");
+    assert_eq!(h.wall.shell_state().note.of("hub-t8"), "");
+}
+
+/// `wall.fleet.tasks` says why the task store's read failed: before any read, and over the
+/// tasks still listed from an earlier one.
+#[test]
+fn wall_fleet_tasks_says_why_the_task_store_read_failed() {
+    use wall_core::fleet::{FleetPanelData, FleetTask, FleetWork};
+
+    let mut h = Harness::new();
+    h.wall.set_fleet_data(FleetPanelData {
+        tasks_error: "task store refused schema 3".into(),
+        ..FleetPanelData::default()
+    });
+    let unread = h.wall.run("wall.fleet.tasks");
+    assert!(!unread.is_err(), "{}", unread.text);
+    assert_eq!(
+        unread.text,
+        "(couldn't read the tasks: task store refused schema 3)"
+    );
+
+    h.wall.set_bus_snapshot(
+        Some(AgentsSnapshot {
+            gen: 1,
+            host: Some("host-a".to_string()),
+            work: FleetWork {
+                tasks_host: "hub".to_string(),
+                tasks: vec![FleetTask {
+                    id: "hub-t31".to_string(),
+                    title: "Shared fleet work base".to_string(),
+                    state: "active".to_string(),
+                    ..FleetTask::default()
+                }],
+                known: true,
+                stale: true,
+            },
+            ..AgentsSnapshot::default()
+        }),
+        "",
+    );
+    let stale = h.wall.run("wall.fleet.tasks");
+    assert!(
+        stale.text.starts_with(
+            "(stale: couldn't refresh the tasks: task store refused schema 3)\nhub-t31"
+        ),
+        "{}",
+        stale.text
+    );
+    assert_eq!(
+        stale.data.as_ref().map(|d| d["tasksError"].clone()),
+        Some(serde_json::json!("task store refused schema 3"))
+    );
+}
+
 #[test]
 fn wall_fleet_open_and_listing_verbs_update_panel_state_and_format_work() {
     use wall_core::fleet::{FleetPanelState, FleetTab, FleetTask, FleetWork};

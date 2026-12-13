@@ -26,10 +26,6 @@ pub(super) const ALL_TABS: &[FleetTab] = &[
 pub enum ConfirmItemKey {
     Task(String),
     Session(String),
-    Friction {
-        host: String,
-        id: i64,
-    },
     /// `edit:<path>` (the open draft) or `proposal:<id>`.
     Practice(String),
     Prune(u32),
@@ -107,12 +103,6 @@ pub(super) fn confirm_still_valid(
             .sessions
             .iter()
             .any(|s| s.local && !s.untracked && s.key() == *key),
-        ConfirmItemKey::Friction { host, id } => data.friction.iter().any(|h| {
-            h.host == *host
-                && h.entries
-                    .iter()
-                    .any(|e| e.id == *id && e.is_open() && !e.item_id.is_empty())
-        }),
         ConfirmItemKey::Practice(key) => {
             super::practice::practice_confirm_valid(data.practice.as_ref(), practice_ui, key)
         }

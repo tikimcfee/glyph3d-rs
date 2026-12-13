@@ -1010,6 +1010,10 @@ pub trait WallApi {
     fn fleet_work(&self) -> crate::fleet::FleetWork {
         crate::fleet::FleetWork::default()
     }
+    /// Why the task store's last read failed (empty when it didn't).
+    fn fleet_tasks_error(&self) -> String {
+        String::new()
+    }
     fn terminals_attached_to(&self, target: &str) -> Vec<String>;
 
     /// Change what the shell shows (`wall.view*`).
@@ -3365,17 +3369,21 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
     reg(
         router,
         "wall.friction.resolve",
-        "<id> [--] <resolution...>",
-        "Resolve an open friction report with a resolution (the hub task store closes it)",
+        "<item-id|id> [--] <resolution...>",
+        "Resolve an open friction report (its hub item id, e.g. hub-t14, or its number) with a resolution; the hub task store closes it",
         |args, _wall| {
-            let Some(id) = args
-                .first()
-                .filter(|s| s.parse::<u64>().ok().is_some_and(|n| n > 0))
-            else {
-                return Err("usage: wall.friction.resolve <id> [--] <note...>".into());
+            const USAGE: &str = "usage: wall.friction.resolve <item-id|id> [--] <resolution...>";
+            let Some(id) = args.first().filter(|s| {
+                if s.bytes().all(|b| b.is_ascii_digit()) {
+                    s.parse::<u64>().ok().is_some_and(|n| n > 0)
+                } else {
+                    !s.is_empty() && !s.starts_with('-')
+                }
+            }) else {
+                return Err(USAGE.into());
             };
             if args.len() < 2 {
-                return Err("usage: wall.friction.resolve <id> [--] <note...>".into());
+                return Err(USAGE.into());
             }
             Err(format!(
                 "wall.friction.resolve {id}: requires the wall's live agent host"
@@ -3575,7 +3583,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
         router,
         "wall.view.note",
         "<item> [text…]",
-        "Draft a person's note for an item in the shell (a friction record's resolution)",
+        "Draft a person's note for an item in the shell (a task's or a friction record's resolution)",
         |args, wall| {
             let item = args
                 .first()
@@ -3916,11 +3924,19 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                 return Err("wall.fleet.tasks takes no arguments".into());
             }
             let work = wall.fleet_work();
+            let error = wall.fleet_tasks_error();
+            let error = error.trim();
             let text = if !work.known {
-                "(no tasks loaded yet)".to_string()
+                if error.is_empty() {
+                    "(no tasks loaded yet)".to_string()
+                } else {
+                    format!("(couldn't read the tasks: {error})")
+                }
             } else {
                 let mut lines = Vec::new();
-                if work.stale {
+                if !error.is_empty() {
+                    lines.push(format!("(stale: couldn't refresh the tasks: {error})"));
+                } else if work.stale {
                     lines.push("(stale: tasks feed is down or errored)".to_string());
                 }
                 if work.tasks.is_empty() {
@@ -3958,6 +3974,7 @@ pub fn register_wall_commands<W: WallApi + 'static>(router: &mut CommandRouter<W
                     "tasksHost": work.tasks_host,
                     "known": work.known,
                     "stale": work.stale,
+                    "tasksError": error,
                     "tasks": work.tasks,
                 })),
             })
