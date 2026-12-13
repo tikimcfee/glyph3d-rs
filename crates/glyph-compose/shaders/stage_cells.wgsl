@@ -1,14 +1,21 @@
 // stage_cells.wgsl — 3D Slug text and terminal cells for glyph-compose.
 //
 // One instance is either a solid fill (terminal panel, per-cell background, cursor, style
-// lines) or one Slug glyph sampled from glyph-font's `FontAtlas` textures:
-//   - `glyphmap` (RGBA32Uint, 1024 wide): texel `slot` = [curve_start, curve_count, mode, arg]
-//   - `curves`   (RGBA32Uint, 1024 wide): curve c = texels 2c, 2c+1 =
-//                 [P0.x, P0.y, P1.x, P1.y], [P2.x, P2.y, 0, 0] as u16-in-u32, normalised to
-//                 the glyph's cell: x over one advance, y from descender (0) to ascender (1),
-//                 Y UP (`assets/atlas/FORMAT.md`).
-// Coverage is the analytic two-axis Slug evaluation the wall uses (`wall_cells.wgsl`,
-// un-banded path), non-zero winding via abs(coverage).
+// lines) or one Slug glyph sampled from `StageCompositor`'s 4x4 banded Slug textures
+// (re-encoded from glyph-font's `FontAtlas` on upload):
+//   - `glyphmap` (RGBA32Uint, 1024 wide): texel `slot` = [band_start, curve_count, mode, extra],
+//                 where `extra` is the packed u8 tight glyph bbox `[bx0, by0, bx1, by1]` for
+//                 outline glyphs (`mode == 0`) or `arg` for sprites (`mode == MODE_SPRITE`).
+//   - `curves`   (RGBA32Uint, 1024 wide): at `band_start`:
+//                 - texel +0 = 4 H-band headers, texel +1 = 4 V-band headers
+//                   (each u32 = `(offset_from_data_base & 0xFFFF) | (count << 16)`),
+//                 - texel +(2 + i) = 1 curve entry packed into 16 B:
+//                   `[p0x | p0y<<16, p1x | p1y<<16, p2x | p2y<<16, max_x | max_y<<16]`
+//                   as u16-in-u32 normalised to the glyph's cell (x over one advance, y from
+//                   descender 0 to ascender 1, Y UP, `assets/atlas/FORMAT.md`), sorted by
+//                   descending `max_x` (H-bands) or `max_y` (V-bands) for early-out.
+// Coverage is the analytic two-axis Slug evaluation (`wall_cells.wgsl`), non-zero winding
+// via abs(coverage).
 //
 // Instance rects are in "grid units" scaled by `draw.aux.xy` and offset by `draw.rect.xy`
 // (terminals: one unit = one cell; UI text: one unit = one logical px), so a terminal's
@@ -68,7 +75,7 @@ struct VsOut {
     @location(0) glyph_uv: vec2<f32>,
     @location(1) world: vec3<f32>,
     @location(2) @interpolate(flat) color: vec4<f32>,
-    // curve_start, curve_count, mode, arg (glyphs) / zeros (fills).
+    // band_start, curve_count, mode, packed u8 bbox (outlines) or arg (sprites) / zeros (fills).
     @location(3) @interpolate(flat) glyph_meta: vec4<u32>,
     @location(4) @interpolate(flat) kind: u32,
 };
@@ -201,11 +208,13 @@ fn vs_cell(@builtin(vertex_index) vi: u32, inst: CellIn) -> VsOut {
             let by0 = f32((m.w >> 8u) & 0xFFu) / 255.0;
             let bx1 = f32((m.w >> 16u) & 0xFFu) / 255.0;
             let by1 = f32((m.w >> 24u) & 0xFFu) / 255.0;
-            let pad = 0.06;
-            u0 = clamp(bx0 - pad, 0.0, 1.0);
-            u1 = clamp(bx1 + pad, u0, 1.0);
-            v0 = clamp(by0 - pad, 0.0, 1.0);
-            v1 = clamp(by1 + pad, v0, 1.0);
+            // Keep at least 1 local px of AA fringe so small (<16 px) cells never clip.
+            let cell_px = max(abs(inst.rect.zw * draw.aux.xy), vec2<f32>(1.0));
+            let pad = max(vec2<f32>(0.06), vec2<f32>(1.0) / cell_px);
+            u0 = clamp(bx0 - pad.x, 0.0, 1.0);
+            u1 = clamp(bx1 + pad.x, u0, 1.0);
+            v0 = clamp(by0 - pad.y, 0.0, 1.0);
+            v1 = clamp(by1 + pad.y, v0, 1.0);
         }
     }
 

@@ -554,6 +554,25 @@ fn required_device_features(
 /// storage-buffer/buffer-size headroom (repo-scale arenas need it) and, only
 /// under GLYPH_PROFILE=1, TIMESTAMP_QUERY_INSIDE_PASSES. Panics when no adapter
 /// is found — there is no CPU fallback to recover to.
+/// Ordered backend sets tried by [`init`].
+///
+/// Honors `WGPU_BACKEND` when explicitly set. Otherwise tries `PRIMARY`
+/// (Vulkan/Metal/DX12) first so hosts with working Vulkan — including software
+/// Vulkan beside hardware GL — never silently fall onto GL; only headless
+/// callers (`compatible_surface.is_none()`, which do not need a native EGL
+/// display handle) fall back to `GL` (GLES 3.1 on GPUs without Vulkan such as
+/// Adreno 509 / freedreno FD509) when `PRIMARY` yields no adapter.
+fn backend_candidates(env: Option<wgpu::Backends>, headless: bool) -> Vec<wgpu::Backends> {
+    if let Some(backends) = env {
+        return vec![backends];
+    }
+    if headless {
+        vec![wgpu::Backends::PRIMARY, wgpu::Backends::GL]
+    } else {
+        vec![wgpu::Backends::PRIMARY]
+    }
+}
+
 pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext {
     // A unit test that made its own device would tear it down beside the
     // others (`test_device`): refused, so no new GPU test can forget the lock.
@@ -562,28 +581,31 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
         test_device::held_here(),
         "a unit test makes its device through crate::gpu::test_device::context(), which holds the GPU test lock"
     );
-    // wgpu 30: takes the descriptor by value. Honor `WGPU_BACKEND` when set;
-    // otherwise allow PRIMARY (Vulkan/Metal/DX12) and GL (GLES 3.1 on GPUs
-    // without Vulkan such as Adreno 509 / freedreno FD509).
-    let backends = wgpu::Backends::from_env()
-        .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL);
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        flags: wgpu::InstanceFlags::from_env_or_default(),
+    let flags = wgpu::InstanceFlags::from_env_or_default();
+    let candidates = backend_candidates(wgpu::Backends::from_env(), compatible_surface.is_none());
+    let mut chosen = None;
+    for backends in candidates {
         // wgpu 30: InstanceDescriptor has no Default impl; start from the
         // no-display-handle constructor and override what we need.
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        })
-        .await
-        .expect("no suitable wgpu adapter found");
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        if let Ok(adapter) = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+        {
+            chosen = Some((instance, adapter));
+            break;
+        }
+    }
+    let (instance, adapter) = chosen.expect("no suitable wgpu adapter found");
 
     let info = adapter.get_info();
     log::info!(
@@ -1241,6 +1263,27 @@ fn main() {
         assert!(
             message.contains("GPU wait timed out after 0.001 s: the busy test dispatch"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn backend_candidates_prefers_primary_and_falls_back_to_gl_when_headless() {
+        use super::backend_candidates;
+        assert_eq!(
+            backend_candidates(None, true),
+            vec![wgpu::Backends::PRIMARY, wgpu::Backends::GL]
+        );
+        assert_eq!(
+            backend_candidates(None, false),
+            vec![wgpu::Backends::PRIMARY]
+        );
+        assert_eq!(
+            backend_candidates(Some(wgpu::Backends::GL), false),
+            vec![wgpu::Backends::GL]
+        );
+        assert_eq!(
+            backend_candidates(Some(wgpu::Backends::VULKAN), true),
+            vec![wgpu::Backends::VULKAN]
         );
     }
 }

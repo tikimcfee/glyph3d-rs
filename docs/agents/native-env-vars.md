@@ -243,4 +243,9 @@ documentation.
   `crates/wall-render/src/renderer/tests/{cells,chrome}.rs` `#[cfg(test)]` only: optional PNG dump paths
   for the offscreen edge-glyph, OSC-8 link underline, and scroll-upload GPU
   unit tests.
+- `WGPU_BACKEND`, `WGPU_*` (`wgpu::InstanceFlags::from_env_or_default()`) —
+  standard `wgpu` backend/instance overrides honored by `glyph_gpu::init`. When
+  `WGPU_BACKEND` is unset, `init` tries `PRIMARY` (Vulkan/Metal/DX12) first and
+  falls back to `GL` (GLES 3.1 downlevel limits) only for headless callers
+  (`compatible_surface == None`) when `PRIMARY` yields no adapter.
 
