@@ -1238,9 +1238,11 @@ mod tests {
         assert_eq!(state.resolution, "", "the next bar starts empty");
         let _ = frame(&mut state, &mut verbs);
 
-        // Esc ends it, with the field focused, and holds no keys after.
-        state.resolution = "typed then thought better".to_string();
-        ctx.memory_mut(|m| m.request_focus(super::super::state::resolution_input_id("hub-t8")));
+        // Esc with the resolution field UNFOCUSED does NOT close the bar or steal Esc from
+        // the palette / settings / terminals.
+        state.resolution = "typed then clicked elsewhere".to_string();
+        let rid = super::super::state::resolution_input_id("hub-t8");
+        ctx.memory_mut(|m| m.surrender_focus(rid));
         let _ = frame(&mut state, &mut verbs);
         let esc = egui::Event::Key {
             key: egui::Key::Escape,
@@ -1249,9 +1251,56 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let _ = frame_of(&mut state, &mut verbs, &open, vec![esc]);
+        let mut esc_left_for_downstream = false;
+        let mut raw = raw_viewport(1280.0, 800.0);
+        raw.events = vec![esc.clone()];
+        let _ = run_headless(&ctx, raw, |ctx| {
+            let _ = show(ctx, &mut state, &open, &mut verbs);
+            // Downstream widgets drawn after Fleet (palette, settings) must still see Esc.
+            esc_left_for_downstream =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        });
+        assert!(
+            state.closing.is_some(),
+            "unfocused Esc must keep the resolution bar open"
+        );
+        assert_eq!(state.resolution, "typed then clicked elsewhere");
+        assert!(
+            esc_left_for_downstream,
+            "unfocused Esc must remain available for palette/settings"
+        );
+
+        // Esc ends it, with the field focused, and holds no keys after.
+        state.resolution = "typed then thought better".to_string();
+        ctx.memory_mut(|m| m.request_focus(rid));
+        let _ = frame(&mut state, &mut verbs);
+        let _ = frame_of(&mut state, &mut verbs, &open, vec![esc.clone()]);
         ended(&state, "Esc");
         assert!(!state.keyboard_capture_hold && !state.wants_keyboard());
+
+        // Verb-driven tab switch (`wall.fleet.open friction`, changing `placement.tab` without
+        // clicking the tab button) ends the bar, holds no keys, and never resurrects on return
+        // or lets Esc on another tab clear that tab's confirm.
+        let _ = start(&mut state, &mut verbs, "Done…", "half written via verb");
+        ctx.memory_mut(|m| m.request_focus(rid));
+        let _ = frame(&mut state, &mut verbs);
+        let friction_placement = FleetPanelPlacement {
+            tab: FleetTab::Friction,
+            ..placement.clone()
+        };
+        let _ = frame_of(
+            &mut state,
+            &mut verbs,
+            &input_of(&friction_placement, &work),
+            Vec::new(),
+        );
+        ended(&state, "a verb-driven tab switch");
+        assert!(!state.keyboard_capture_hold && !state.wants_keyboard());
+        let shown = frame(&mut state, &mut verbs);
+        assert!(
+            !shown.iter().any(|(s, _)| s == "Back"),
+            "returning to Tasks after a verb-driven switch must not resurrect the bar"
+        );
 
         // Another tab ends it.
         let _ = start(&mut state, &mut verbs, "Done…", "half written");

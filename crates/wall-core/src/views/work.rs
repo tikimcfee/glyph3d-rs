@@ -100,6 +100,7 @@ pub(super) fn tasks_list(input: &ShellInput<'_>) -> ListView {
     if let Some(work) = input.work {
         if let Some(err) = tasks_error(input) {
             sections.push(Section {
+                count: None,
                 rows: vec![Row {
                     id: "tasks-error".to_owned(),
                     dot: Some(Tone::Error),

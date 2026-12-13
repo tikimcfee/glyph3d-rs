@@ -1643,6 +1643,7 @@ mod tests {
         );
         let first = &panel_list(&s).sections[0];
         assert_eq!(first.title, "Task store");
+        assert_eq!(first.count, None, "error section carries no numeric count");
         assert_eq!(first.rows[0].dot, Some(Tone::Error));
         assert_eq!(
             first.rows[0].subtitle.as_deref(),

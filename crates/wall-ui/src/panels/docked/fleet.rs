@@ -197,10 +197,32 @@ pub fn show(
         }
     }
 
-    // Esc leaves closing a task: the resolution bar, its text and its armed confirm go. The
-    // field's focus goes with them, so its vanishing holds no keys.
+    // Switching off Tasks via verb (`wall.fleet.open <other>`) ends any open task resolution
+    // bar just like clicking a tab button, so it never resurrects on return or holds keys.
     let mut closing_dismissed = false;
-    if state.closing.is_some()
+    if active_tab != FleetTab::Tasks && state.closing.is_some() {
+        if let Some(tid) = state.last_selected_task.as_deref() {
+            let rid = resolution_input_id(tid);
+            ctx.memory_mut(|m| m.surrender_focus(rid));
+        }
+        state.end_closing();
+        state.keyboard_capture_hold = false;
+        closing_dismissed = true;
+    }
+
+    // Esc leaves closing a task only while the resolution field itself has focus, so Esc
+    // still closes the palette/settings or passes through to terminals when unfocused.
+    // Check both live focus and `prev_focused_id` (when egui's pass setup just cleared
+    // focus on Escape with nothing else focused).
+    let resolution_focused = active_tab == FleetTab::Tasks
+        && !do_blur
+        && state.closing.is_some()
+        && state.last_selected_task.as_deref().is_some_and(|tid| {
+            let rid = resolution_input_id(tid);
+            ctx.memory(|m| m.has_focus(rid))
+                || (prev_focused_id == Some(rid) && ctx.memory(|m| m.focused().is_none()))
+        });
+    if resolution_focused
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         if let Some(tid) = state.last_selected_task.as_deref() {

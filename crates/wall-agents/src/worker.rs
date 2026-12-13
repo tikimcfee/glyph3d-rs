@@ -342,6 +342,9 @@ pub(crate) struct WorkerState {
     pub(crate) last_sessions: Option<Vec<AgentSession>>,
     pub(crate) sessions_loaded: bool,
     pub(crate) pending_restart_follows: bool,
+    /// A `changed{tasks}` event arrived while a full read was already in flight and
+    /// `Slice::Friction` was wanted; drained in `after_full_read` once `reads.full` clears.
+    pub(crate) pending_friction_refresh: bool,
 }
 
 impl WorkerState {
@@ -393,6 +396,7 @@ impl WorkerState {
             last_sessions: None,
             sessions_loaded: false,
             pending_restart_follows: false,
+            pending_friction_refresh: false,
         }
     }
 

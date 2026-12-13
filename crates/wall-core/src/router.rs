@@ -1287,7 +1287,7 @@ fn match_verbatim_note_head<S: AsRef<str>>(words: &[S]) -> Option<(&'static str,
 
 /// Tokenize a typed palette `wall.*` / `wall ...` command line, allowing literal lone quotes
 /// inside the verbatim tail of a `--`-tail verb (`wall.practice.edit <path> [--why <why>] -- <text...>`) and
-/// `wall.friction.resolve <id> [--] <note...>` when the verb head and `<id>` (and prefix tokens
+/// `wall.friction.resolve <id> [--] <resolution...>` when the verb head and `<id>` (and prefix tokens
 /// before `--`) are well formed.
 pub(crate) fn parse_palette_verb_line(line: &str) -> Result<Vec<String>, String> {
     let mut head_words = Vec::with_capacity(3);

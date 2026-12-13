@@ -560,4 +560,131 @@ fn a_tasks_change_reads_the_open_friction_tab_again() {
         ..ChangedEvent::default()
     }));
     rig.pump_until("the new report", |r| entries(r) == 2);
+
+    // Back-to-back `changed{tasks}` while the first friction read is still in flight: the
+    // second event queues in `pending_friction_refresh` and drains once the first read lands.
+    rig.wait_feed("reads settled", |st| st.in_flight_reads == 0);
+    let before_held = rig.bus.requests_of("view").len();
+    rig.bus.hold_replies(true);
+    rig.bus.edit_view(|v| {
+        let mut row = v.hosts[0].friction[0].clone();
+        row.id = 16;
+        row.item_id = "hub-t16".into();
+        row.summary = "report #16".into();
+        v.hosts[0].friction.push(row);
+    });
+    rig.bus.push_event(KindedEvent::Changed(ChangedEvent {
+        host: "hub".into(),
+        what: "tasks".into(),
+        id: "hub-t16".into(),
+        ..ChangedEvent::default()
+    }));
+    // Wait until the bus has received and serialized Read #1 (3 rows) before adding #17
+    // (4 rows), so #17 can ONLY arrive via the queued Read #2.
+    rig.bus
+        .wait_requests("first friction read held at bus", |reqs| {
+            reqs.iter().filter(|r| r.rpc == "view").count() > before_held
+        });
+    rig.bus.edit_view(|v| {
+        let mut row = v.hosts[0].friction[0].clone();
+        row.id = 17;
+        row.item_id = "hub-t17".into();
+        row.summary = "report #17 while first read held".into();
+        v.hosts[0].friction.push(row);
+    });
+    let target_notes = rig.agents.feed_state.lock().unwrap().handled_notes + 1;
+    rig.bus.push_event(KindedEvent::Changed(ChangedEvent {
+        host: "hub".into(),
+        what: "tasks".into(),
+        id: "hub-t17".into(),
+        ..ChangedEvent::default()
+    }));
+    rig.wait_feed("second tasks event handled", |st| {
+        st.handled_notes >= target_notes
+    });
+    rig.bus.hold_replies(false);
+    rig.bus.release();
+    rig.pump_until("both back-to-back reports arrive (#14..#17)", |r| {
+        entries(r) == 4
+    });
+
+    // When both Tasks (e.g. team chips on screen) and Friction are wanted, an empty-id
+    // `changed{tasks}` starts a Tasks full read first; the Friction refresh queues behind it
+    // instead of being dropped.
+    let target_seq = {
+        let (lock, cv) = &*rig.agents.control;
+        let mut ctrl = lock.lock().unwrap();
+        ctrl.want_work = true;
+        ctrl.demand_seq = ctrl.demand_seq.wrapping_add(1);
+        let seq = ctrl.demand_seq;
+        cv.notify_one();
+        seq
+    };
+    rig.wait_feed("tasks+friction demand settled", |st| {
+        st.handled_demand_seq >= target_seq && st.in_flight_reads == 0
+    });
+    let before_overlap = rig.bus.requests_of("view").len();
+    rig.bus.edit_view(|v| {
+        let mut row = v.hosts[0].friction[0].clone();
+        row.id = 18;
+        row.item_id = "hub-t18".into();
+        row.summary = "report #18 with chips+friction wanted".into();
+        v.hosts[0].friction.push(row);
+    });
+    let target_notes = rig.agents.feed_state.lock().unwrap().handled_notes + 1;
+    rig.bus.push_event(KindedEvent::Changed(ChangedEvent {
+        host: "hub".into(),
+        what: "tasks".into(),
+        id: String::new(),
+        ..ChangedEvent::default()
+    }));
+    rig.wait_feed("empty-id tasks event handled", |st| {
+        st.handled_notes >= target_notes
+    });
+    rig.bus
+        .wait_requests("friction refresh queued behind tasks", |reqs| {
+            reqs.iter()
+                .filter(|r| r.rpc == "view")
+                .skip(before_overlap)
+                .any(|r| {
+                    r.payload["only"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "friction"))
+                })
+        });
+    rig.wait_feed("overlapping reads settled", |st| st.in_flight_reads == 0);
+    rig.pump_until("report arrives alongside Tasks refresh (#14..#18)", |r| {
+        entries(r) == 5
+    });
+
+    // Negative check: when Friction tab is closed (not wanted), `changed{tasks}` does not
+    // issue extra friction reads.
+    assert!(!rig.wall.run("wall.fleet.open tasks").is_err());
+    rig.pump();
+    let seq = rig.agents.control.0.lock().unwrap().demand_seq;
+    rig.wait_feed("settled on tasks tab", |st| {
+        st.handled_demand_seq >= seq && st.in_flight_reads == 0
+    });
+    let before = rig.bus.requests_of("view").len();
+    let target_notes = rig.agents.feed_state.lock().unwrap().handled_notes + 1;
+    rig.bus.push_event(KindedEvent::Changed(ChangedEvent {
+        host: "hub".into(),
+        what: "tasks".into(),
+        id: "hub-t19".into(),
+        ..ChangedEvent::default()
+    }));
+    rig.wait_feed("tasks event handled off friction", |st| {
+        st.handled_notes >= target_notes
+    });
+    rig.wait_feed("off-friction reads settled", |st| st.in_flight_reads == 0);
+    assert!(
+        rig.bus
+            .requests_of("view")
+            .iter()
+            .skip(before)
+            .all(|r| !r.payload["only"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "friction"))),
+        "friction should not be read when its tab is not wanted"
+    );
 }

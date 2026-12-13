@@ -59,6 +59,9 @@ impl WorkerState {
             }
         }
         if tab_changed {
+            if self.active_tab_slice != Some(Slice::Friction) {
+                self.pending_friction_refresh = false;
+            }
             if let Some(old) = prev_tab {
                 if old != Slice::Sessions || !d.want_sessions {
                     self.loaded_slices.remove(&old);
@@ -128,6 +131,7 @@ impl WorkerState {
         self.sessions_loaded = false;
         self.last_sessions = None;
         self.pending_restart_follows = d.want_sessions;
+        self.pending_friction_refresh = false;
         let _ = self.model.set_wanted_slices(self.desired_slices());
         {
             let mut state = self.feed_state.lock().expect("feed state mutex poisoned");
@@ -172,6 +176,7 @@ impl WorkerState {
         self.active_tab_slice = None;
         self.loaded_slices.clear();
         self.pending_detail_item = None;
+        self.pending_friction_refresh = false;
         self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
         self.view_fresh = false;
         self.work_known = false;
@@ -288,6 +293,23 @@ impl WorkerState {
         self.request("", OP_VIEW, payload, Pending::Host { read });
     }
 
+    /// Request a fresh read of `Slice::Friction` if it is currently wanted, queueing it in
+    /// `pending_friction_refresh` when a full read is already in flight so back-to-back
+    /// `changed{tasks}` events or simultaneous `Tasks`+`Friction` refreshes are never dropped.
+    fn request_friction_refresh(&mut self) {
+        if !self.active_want_fleet || !self.desired_slices().contains(&Slice::Friction) {
+            self.pending_friction_refresh = false;
+            return;
+        }
+        if let Some(read) = self.model.begin_refresh_with(&[Slice::Friction], true) {
+            self.pending_friction_refresh = false;
+            self.read_view(read);
+            self.sync_reads_state();
+        } else {
+            self.pending_friction_refresh = true;
+        }
+    }
+
     pub(crate) fn refresh_after_action(&mut self, refresh_slices: Vec<Slice>) {
         if !self.active_want_fleet || refresh_slices.is_empty() {
             return;
@@ -356,12 +378,14 @@ impl WorkerState {
                 self.view_fresh = false;
                 self.work_want_gen = self.work_want_gen.wrapping_add(1);
                 self.work_fresh = false;
+                self.pending_friction_refresh = false;
             }
             BusLine::Connected => {
                 // A (re)connected subscription: what changed meanwhile is unknown, so only the
                 // read this event starts can mark the view fresh.
                 self.view_fresh_gen = self.view_fresh_gen.wrapping_add(1);
                 self.view_fresh = false;
+                self.pending_friction_refresh = false;
             }
             _ => {}
         }
@@ -371,9 +395,9 @@ impl WorkerState {
         // Friction records are hub reports in the task store (schema v3): every report write
         // says `changed{tasks}` and never `changed{friction}`, and the model refreshes only
         // `Slice::Tasks` on it. The Friction tab reads the compat friction slice, so it is
-        // read again here while it is wanted.
+        // read again here while it is wanted (queued if a full read is already in flight).
         if matches!(&line, BusLine::Changed { what, .. } if what == "tasks") {
-            self.refresh_after_action(vec![Slice::Friction]);
+            self.request_friction_refresh();
         }
 
         let mut should_wake = self.drain_model_messages();
@@ -467,6 +491,7 @@ impl WorkerState {
         let had_work = is_all_slices(&read.slices) || read.slices.contains(&Slice::Tasks);
         if !ok {
             self.view_fresh = false;
+            self.pending_friction_refresh = false;
             if had_work {
                 self.work_fresh = false;
             }
@@ -506,6 +531,9 @@ impl WorkerState {
             self.work_fresh = false;
         }
         self.dispatch_effect(eff);
+        if self.pending_friction_refresh {
+            self.request_friction_refresh();
+        }
         self.flush_pending_detail_item();
         let mut should_wake = self.drain_model_messages();
         should_wake |= self.publish_snapshot(true);
