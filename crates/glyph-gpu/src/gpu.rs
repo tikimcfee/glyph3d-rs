@@ -550,29 +550,32 @@ fn required_device_features(
     required
 }
 
-/// Create the instance/adapter/device/queue. Requests the adapter's FULL
-/// storage-buffer/buffer-size headroom (repo-scale arenas need it) and, only
-/// under GLYPH_PROFILE=1, TIMESTAMP_QUERY_INSIDE_PASSES. Panics when no adapter
-/// is found — there is no CPU fallback to recover to.
 /// Ordered backend sets tried by [`init`].
 ///
 /// Honors `WGPU_BACKEND` when explicitly set. Otherwise tries `PRIMARY`
 /// (Vulkan/Metal/DX12) first so hosts with working Vulkan — including software
-/// Vulkan beside hardware GL — never silently fall onto GL; only headless
-/// callers (`compatible_surface.is_none()`, which do not need a native EGL
-/// display handle) fall back to `GL` (GLES 3.1 on GPUs without Vulkan such as
-/// Adreno 509 / freedreno FD509) when `PRIMARY` yields no adapter.
-fn backend_candidates(env: Option<wgpu::Backends>, headless: bool) -> Vec<wgpu::Backends> {
+/// Vulkan beside hardware GL — never silently fall onto GL. When
+/// `allow_gl_fallback` is true (`compatible_surface.is_none()`), falls back to
+/// `GL` (GLES 3.1 on GPUs with no Vulkan ICD such as Adreno 509 / freedreno
+/// FD509) only if `PRIMARY` yields no adapter. Note that callers passing `None`
+/// and creating a window surface afterwards cannot present on a surfaceless EGL
+/// instance (windowed GL presentation requires an `InstanceDescriptor` with a
+/// native display handle).
+fn backend_candidates(env: Option<wgpu::Backends>, allow_gl_fallback: bool) -> Vec<wgpu::Backends> {
     if let Some(backends) = env {
         return vec![backends];
     }
-    if headless {
+    if allow_gl_fallback {
         vec![wgpu::Backends::PRIMARY, wgpu::Backends::GL]
     } else {
         vec![wgpu::Backends::PRIMARY]
     }
 }
 
+/// Create the instance/adapter/device/queue. Requests the adapter's FULL
+/// storage-buffer/buffer-size headroom (repo-scale arenas need it) and, only
+/// under GLYPH_PROFILE=1, TIMESTAMP_QUERY_INSIDE_PASSES. Panics when no adapter
+/// is found — there is no CPU fallback to recover to.
 pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext {
     // A unit test that made its own device would tear it down beside the
     // others (`test_device`): refused, so no new GPU test can forget the lock.
@@ -1267,7 +1270,7 @@ fn main() {
     }
 
     #[test]
-    fn backend_candidates_prefers_primary_and_falls_back_to_gl_when_headless() {
+    fn backend_candidates_prefers_primary_and_falls_back_to_gl_when_allowed() {
         use super::backend_candidates;
         assert_eq!(
             backend_candidates(None, true),

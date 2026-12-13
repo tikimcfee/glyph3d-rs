@@ -2663,6 +2663,35 @@ mod unit {
                     }
                 }
             }
+            // Also probe directly beside every H/V band boundary and bbox edge at a fine
+            // footprint so tight band EPS or rounded-up bbox bounds cannot hide between grid taps.
+            let fine_fw: V = (0.002, 0.002);
+            let bw = (bx1 - bx0).max(1.0 / 255.0);
+            let bh = (by1 - by0).max(1.0 / 255.0);
+            let deltas = [-2e-3f32, -1e-3, -1e-5, 1e-5, 1e-3, 2e-3];
+            let sweep = 23usize;
+            for k in 0..=4usize {
+                let y_edge = by0 + (k as f32) * 0.25 * bh;
+                let x_edge = bx0 + (k as f32) * 0.25 * bw;
+                for &d in &deltas {
+                    let y = (y_edge + d).clamp(1e-5, 1.0 - 1e-5);
+                    let x = (x_edge + d).clamp(1e-5, 1.0 - 1e-5);
+                    for s in 0..sweep {
+                        let t = (s as f32 + 0.31) / sweep as f32;
+                        for at in [(bx0 + t * bw, y), (x, by0 + t * bh)] {
+                            let at = (at.0.clamp(1e-5, 1.0 - 1e-5), at.1.clamp(1e-5, 1.0 - 1e-5));
+                            let old = eval_unbanded(&raw, start, count, at, fine_fw, sprite);
+                            let banded = eval_banded(&words, bbox, at, fine_fw, sprite);
+                            let diff = (old - banded).abs();
+                            worst_diff = worst_diff.max(diff);
+                            assert!(
+                                diff < 1e-4,
+                                "boundary probe {ch:?} (sprite={sprite}) k={k} d={d} at={at:?}: old={old} banded={banded} diff={diff}"
+                            );
+                        }
+                    }
+                }
+            }
         }
         assert!(
             tested_glyphs >= 20,

@@ -208,7 +208,8 @@ fn vs_cell(@builtin(vertex_index) vi: u32, inst: CellIn) -> VsOut {
             let by0 = f32((m.w >> 8u) & 0xFFu) / 255.0;
             let bx1 = f32((m.w >> 16u) & 0xFFu) / 255.0;
             let by1 = f32((m.w >> 24u) & 0xFFu) / 255.0;
-            // Keep at least 1 local px of AA fringe so small (<16 px) cells never clip.
+            // Keep at least 1 local px of AA fringe so small (<16 local px) 2D/UI cells never clip
+            // (projected 3D slabs shrunk below ~0.5 screen px/local px would need screen-space pad).
             let cell_px = max(abs(inst.rect.zw * draw.aux.xy), vec2<f32>(1.0));
             let pad = max(vec2<f32>(0.06), vec2<f32>(1.0) / cell_px);
             u0 = clamp(bx0 - pad.x, 0.0, 1.0);
