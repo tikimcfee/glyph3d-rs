@@ -32,10 +32,12 @@ mod gates;
 mod golden;
 mod manifest;
 mod paths;
+mod private_names;
 mod products;
 mod relax;
 mod schedule;
 mod test_build;
+mod worktree;
 
 use clap::{Parser, Subcommand};
 use std::ffi::OsStr;
@@ -122,6 +124,21 @@ enum Cmd {
     /// The renderer's terminal launcher: `run --launcher` (C27, 2026-10-10;
     /// the launcher is part of the renderer now, `native/src/launcher/`).
     Tui,
+    /// Manage seeded copy-on-write worktrees (`<repo>-<4char>`).
+    Wt {
+        #[command(subcommand)]
+        cmd: crate::worktree::WtCmd,
+    },
+    /// Guard tracked text files against private host names, accounts, and home paths.
+    #[command(alias = "check-private-names")]
+    PrivateNames {
+        /// Repository root to scan (default: workspace root).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Patterns file (default: $PUSH_SCAN_PATTERNS or ~/.config/push-scan/patterns.txt).
+        #[arg(long)]
+        patterns: Option<PathBuf>,
+    },
 }
 
 /// `run`: the renderer, current, in YOUR directory. Until C27 (2026-10-10)
@@ -424,6 +441,13 @@ fn main() -> ExitCode {
     // Before anything can rebuild us out from under ourselves; see self_exe.
     let _ = self_exe();
     let cli = Cli::parse_from(strip_doubled_alias(std::env::args_os().collect()));
+    match cli.cmd {
+        Cmd::PrivateNames { root, patterns } => {
+            return crate::private_names::run_private_names(root, patterns);
+        }
+        Cmd::Wt { cmd } => return crate::worktree::run_wt(cmd),
+        _ => {}
+    }
     if let Err(msg) = check_cargo_target_dir() {
         eprintln!("FAIL  {msg}");
         return ExitCode::from(1);
@@ -544,6 +568,7 @@ fn main() -> ExitCode {
             }
             true
         }
+        Cmd::Wt { .. } | Cmd::PrivateNames { .. } => unreachable!(),
     };
     if ok {
         ExitCode::SUCCESS
@@ -751,5 +776,15 @@ mod tests {
         let err = check_cargo_target_dir_at(Some(OsStr::new("")), &repo, &repo)
             .expect_err("empty CARGO_TARGET_DIR must be refused");
         assert!(err.contains("unset CARGO_TARGET_DIR"), "{err}");
+    }
+
+    #[test]
+    fn wt_and_private_names_subcommands_parse() {
+        assert!(Cli::try_parse_from(["glyph", "wt", "start", "ab12"]).is_ok());
+        assert!(Cli::try_parse_from(["glyph", "wt", "start", "ab12", "HEAD"]).is_ok());
+        assert!(Cli::try_parse_from(["glyph", "wt", "clean", "ab12"]).is_ok());
+        assert!(Cli::try_parse_from(["glyph", "wt", "seed-refresh"]).is_ok());
+        assert!(Cli::try_parse_from(["glyph", "private-names", "--root", "/tmp/r"]).is_ok());
+        assert!(Cli::try_parse_from(["glyph", "check-private-names"]).is_ok());
     }
 }

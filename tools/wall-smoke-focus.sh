@@ -3,7 +3,7 @@
 # bus for a voice bot (`wall.focus.publish`; voicebot's docs/research/wall-focus-voice-contract.md).
 #
 # Starts an isolated scratch g3d-termd + glyph3d-native --wall in namespace `focus` under
-# /tmp/g3d-focus-$$, with a fake control.sock (`tools/fake-bus.py`) that records every
+# /tmp/g3d-focus-$$, with a fake control.sock (`fake-bus`) that records every
 # `focus_set`, `focus_clear`, and client disconnect as NDJSON, holds replies while
 # `$D/data/hold-focus` exists, and answers `focus_set` with an error while `$D/data/reject`
 # exists. It checks that publishing is off by default; publishes a raw terminal and an agent's
@@ -24,12 +24,16 @@ export PATH="${HOME}/.local/bin:${PATH}"
 
 BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
 WALLCTL="${WALLCTL:-$REPO_ROOT/target/release/wallctl}"
+FAKE_BUS="${FAKE_BUS:-$REPO_ROOT/target/release/fake-bus}"
 G3D="${HOME}/.local/bin/g3d"
 NS="focus"
 
 if [[ ! -x "$BIN" || ! -x "$WALLCTL" ]]; then
     echo "ERR: missing $BIN or $WALLCTL (build --release -p glyph3d-native -p wall-control first)" >&2
     exit 1
+fi
+if [[ ! -x "$FAKE_BUS" ]]; then
+    (unset CARGO_TARGET_DIR; cargo build --quiet --release -p fleet-client --features test-support --bin fake-bus) >&2 || exit 1
 fi
 
 D="/tmp/g3d-focus-$$"
@@ -98,7 +102,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 BUS_DIR="$D/bin/.rmuxai/bus"
-python3 -I "$REPO_ROOT/tools/fake-bus.py" \
+"$FAKE_BUS" \
     --bus-dir "$BUS_DIR" \
     --view "$D/data/view.json" \
     --focus-log "$FOCUS_LOG" \

@@ -1590,6 +1590,7 @@ name = "fleet-client"
 version = "0.1.0"
 dependencies = [
  "agent-wire",
+ "libc",
  "local-sock",
  "log",
  "serde",
@@ -1831,6 +1832,7 @@ dependencies = [
  "glob",
  "libc",
  "png",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

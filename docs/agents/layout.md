@@ -460,7 +460,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   scratch daemon, typed into `cat` or the shell, read from `app.latency`;
   its window must be on screen and uncovered, or it measures the
   compositor's throttling instead),
-  `tools/fake-bus.py` (2026-12-09: the wall smokes' stand-in for `agent bus
+  `crates/fleet-client/src/bin/fake_bus.rs` (`fake-bus` binary built under
+  `fleet-client`'s `test-support` feature; the wall smokes' stand-in for `agent bus
   run`: serves `control.sock` and `stream.sock` beside the stub `agent` from the
   smoke's fixture files and records what the wall asked; the wall smokes feed
   the wall through it), `tools/wall-smoke-focus.sh` (2026-11-28: focus

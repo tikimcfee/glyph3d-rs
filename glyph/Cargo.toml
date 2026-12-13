@@ -29,6 +29,8 @@ serde_json = "1"
 # kill(2): `bounded.rs` ends a timed-out process and everything under it,
 # and aborts the bottom ones for a core's stacks first. Already in the lock.
 libc = "0.2"
+# Tracked private-name scan and seed-refresh path-leak scan. Already in the lock.
+regex = "1"
 
 
 [lints]

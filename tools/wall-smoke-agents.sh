@@ -42,6 +42,7 @@ source "$REPO_ROOT/tools/lib/window-note.sh"
 
 BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
 WALLCTL="${WALLCTL:-$REPO_ROOT/target/release/wallctl}"
+FAKE_BUS="${FAKE_BUS:-$REPO_ROOT/target/release/fake-bus}"
 G3D="${HOME}/.local/bin/g3d"
 G3D_TERMD="${HOME}/.local/bin/g3d-termd"
 NS="probe"
@@ -50,6 +51,9 @@ EXTRA_NS="probe2"
 if [[ ! -x "$BIN" || ! -x "$WALLCTL" ]]; then
     echo "ERR: missing $BIN or $WALLCTL (build --release -p glyph3d-native -p wall-control first)" >&2
     exit 1
+fi
+if [[ ! -x "$FAKE_BUS" ]]; then
+    (unset CARGO_TARGET_DIR; cargo build --quiet --release -p fleet-client --features test-support --bin fake-bus) >&2 || exit 1
 fi
 
 START_EPOCH="$(python3 -c 'import time; print(f"{time.time():.2f}")')"
@@ -469,7 +473,7 @@ warm_up_exec "$D/bin/agent"
 export PATH="$D/bin:${HOME}/.local/bin:${PATH}"
 
 BUS_DIR="$D/bin/.rmuxai/bus"
-python3 -I "$REPO_ROOT/tools/fake-bus.py" \
+"$FAKE_BUS" \
     --bus-dir "$BUS_DIR" \
     --view "$VIEW_JSON" \
     --events "$EVENTS_STREAM" \

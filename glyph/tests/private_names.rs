@@ -20,8 +20,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn script_path() -> PathBuf {
-    repo_root().join("tools/check-private-names.sh")
+fn glyph_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_glyph"))
 }
 
 struct ScratchRepo(PathBuf);
@@ -81,8 +81,8 @@ fn git_ok(dir: &Path, args: &[&str]) {
 #[test]
 fn tracked_files_contain_no_private_names() {
     let out = run_bounded(
-        Command::new("bash")
-            .arg(script_path())
+        Command::new(glyph_bin())
+            .arg("private-names")
             .arg("--root")
             .arg(repo_root()),
         Duration::from_secs(30),
@@ -146,8 +146,8 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     //    print only `file:line (kind)` (never echo the matched private text), honor the
     //    `out/` and `pixi.toml` exclusions, and scan `crates/wall-ui/`.
     let fail = run_bounded(
-        Command::new("bash")
-            .arg(script_path())
+        Command::new(glyph_bin())
+            .arg("private-names")
             .arg("--root")
             .arg(&repo.0)
             .arg("--patterns")
@@ -194,8 +194,8 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     )
     .unwrap();
     let pass = run_bounded(
-        Command::new("bash")
-            .arg(script_path())
+        Command::new(glyph_bin())
+            .arg("private-names")
             .arg("--root")
             .arg(&repo.0)
             .arg("--patterns")
@@ -213,8 +213,8 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
     //    not silently skip.
     let missing_pat = pat_dir.0.join("does-not-exist.txt");
     let missing = run_bounded(
-        Command::new("bash")
-            .arg(script_path())
+        Command::new(glyph_bin())
+            .arg("private-names")
             .arg("--root")
             .arg(&repo.0)
             .env("PUSH_SCAN_PATTERNS", &missing_pat),
@@ -228,31 +228,36 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
         String::from_utf8_lossy(&missing.stderr)
     );
 
-    // 4. A broken regex in the patterns file must fail with grep error (exit 2), never fail open.
+    // 4. A broken regex in the patterns file must fail with error (exit 2), never fail open,
+    //    and never echo the raw pattern text from the file.
     let bad_pat_file = pat_dir.0.join("bad.txt");
     fs::write(&bad_pat_file, "[unclosed-regex\n").unwrap();
     let bad_rx = run_bounded(
-        Command::new("bash")
-            .arg(script_path())
+        Command::new(glyph_bin())
+            .arg("private-names")
             .arg("--root")
             .arg(&repo.0)
             .arg("--patterns")
             .arg(&bad_pat_file),
         Duration::from_secs(30),
     );
+    let bad_stderr = String::from_utf8_lossy(&bad_rx.stderr);
+    let bad_stdout = String::from_utf8_lossy(&bad_rx.stdout);
     assert_eq!(
         bad_rx.status.code(),
         Some(2),
-        "bad regex in patterns file must exit 2 (not fail open); stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&bad_rx.stdout),
-        String::from_utf8_lossy(&bad_rx.stderr)
+        "bad regex in patterns file must exit 2 (not fail open); stdout:\n{bad_stdout}\nstderr:\n{bad_stderr}"
+    );
+    assert!(
+        !bad_stderr.contains("unclosed-regex") && !bad_stdout.contains("unclosed-regex"),
+        "bad regex error must not echo raw private pattern text:\nstdout:\n{bad_stdout}\nstderr:\n{bad_stderr}"
     );
 
     // 5. Only when the default patterns path is absent does the guard skip with a notice (exit 0).
     let empty_home = ScratchRepo::new("empty-home");
     let skip = run_bounded(
-        Command::new("bash")
-            .arg(script_path())
+        Command::new(glyph_bin())
+            .arg("private-names")
             .arg("--root")
             .arg(&repo.0)
             .env("HOME", &empty_home.0)
@@ -264,5 +269,116 @@ fn private_names_guard_fails_on_synthetic_hit_and_skips_when_absent() {
         skip.status.success() && skip_stdout.contains("skipped ("),
         "missing default patterns file must skip with notice; stdout:\n{skip_stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&skip.stderr)
+    );
+
+    // 6. Unset/empty HOME must never resolve a CWD-relative `.config/push-scan/patterns.txt`.
+    let cwd_trap = ScratchRepo::new("cwd-home-trap");
+    fs::create_dir_all(cwd_trap.0.join(".config/push-scan")).unwrap();
+    fs::write(
+        cwd_trap.0.join(".config/push-scan/patterns.txt"),
+        "host-a\n",
+    )
+    .unwrap();
+    for home_val in [None, Some("")] {
+        let mut cmd = Command::new(glyph_bin());
+        cmd.current_dir(&cwd_trap.0)
+            .arg("private-names")
+            .arg("--root")
+            .arg(&repo.0)
+            .env_remove("PUSH_SCAN_PATTERNS");
+        match home_val {
+            Some(v) => {
+                cmd.env("HOME", v);
+            }
+            None => {
+                cmd.env_remove("HOME");
+            }
+        }
+        let res = run_bounded(&mut cmd, Duration::from_secs(30));
+        let out = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            res.status.success() && out.contains("skipped ("),
+            "unset/empty HOME must skip instead of loading CWD-relative patterns; home={home_val:?} stdout:\n{out}\nstderr:\n{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 7. Tracked symlinks (both valid and broken): scan the symlink target string without
+    //    following external files or skipping broken symlinks.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = ScratchRepo::new("outside-target");
+        let outside_file = outside.0.join("secret-host-42-file.txt");
+        fs::write(&outside_file, "clean body\n").unwrap();
+        // Valid symlink whose target path contains a private name (body is clean).
+        symlink(&outside_file, repo.0.join("src/valid_link")).unwrap();
+        // Broken symlink whose target path contains a non-generic home path.
+        let broken_target = format!("{bad_home_lin}/missing");
+        symlink(&broken_target, repo.0.join("src/broken_link")).unwrap();
+        // Clean symlink pointing outside to a file with private body: must NOT follow outside.
+        let outside_secret_body = outside.0.join("neutral.txt");
+        fs::write(&outside_secret_body, "secret-host-42\n").unwrap();
+        symlink(&outside_secret_body, repo.0.join("src/neutral_link")).unwrap();
+        git_ok(
+            &repo.0,
+            &[
+                "add",
+                "src/valid_link",
+                "src/broken_link",
+                "src/neutral_link",
+            ],
+        );
+
+        let link_scan = run_bounded(
+            Command::new(glyph_bin())
+                .arg("private-names")
+                .arg("--root")
+                .arg(&repo.0)
+                .arg("--patterns")
+                .arg(&pat_file),
+            Duration::from_secs(30),
+        );
+        let link_err = String::from_utf8_lossy(&link_scan.stderr);
+        assert_eq!(
+            link_scan.status.code(),
+            Some(1),
+            "symlink target hits must exit 1; stderr:\n{link_err}"
+        );
+        assert!(
+            link_err.contains("src/valid_link:1 (private pattern)"),
+            "valid symlink target must be scanned:\n{link_err}"
+        );
+        assert!(
+            link_err.contains("src/broken_link:1 (non-generic home path)"),
+            "broken symlink target must be scanned:\n{link_err}"
+        );
+        assert!(
+            !link_err.contains("src/neutral_link"),
+            "symlink must not follow outside target file body:\n{link_err}"
+        );
+        assert!(
+            !link_err.contains("secret-host-42") && !link_err.contains("alice"),
+            "symlink scan must never echo matched private text:\n{link_err}"
+        );
+    }
+
+    // 8. Wrapper script `tools/check-private-names.sh` honors `--root <target>` (scanning
+    //    the target repo rather than compile-time `CARGO_MANIFEST_DIR`).
+    let wrapper_out = run_bounded(
+        Command::new("bash")
+            .arg(repo_root().join("tools/check-private-names.sh"))
+            .arg("--root")
+            .arg(&repo.0)
+            .arg("--patterns")
+            .arg(&pat_file),
+        Duration::from_secs(60),
+    );
+    assert_eq!(
+        wrapper_out.status.code(),
+        Some(1),
+        "wrapper must scan target --root repo (not workspace root); stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&wrapper_out.stdout),
+        String::from_utf8_lossy(&wrapper_out.stderr)
     );
 }

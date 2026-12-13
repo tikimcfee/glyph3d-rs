@@ -43,6 +43,7 @@ source "$REPO_ROOT/tools/lib/window-note.sh"
 
 BIN="${GLYPH_RENDERER:-$REPO_ROOT/target/release/glyph3d-native}"
 WALLCTL="${WALLCTL:-$REPO_ROOT/target/release/wallctl}"
+FAKE_BUS="${FAKE_BUS:-$REPO_ROOT/target/release/fake-bus}"
 G3D="${G3D_BIN:-${HOME}/.local/bin/g3d}"
 G3D_TERMD="${G3D_TERMD_BIN:-${HOME}/.local/bin/g3d-termd}"
 NS="wsexit"
@@ -50,6 +51,9 @@ NS="wsexit"
 if [[ ! -x "$BIN" || ! -x "$WALLCTL" ]]; then
     echo "ERR: missing $BIN or $WALLCTL (build --release -p glyph3d-native -p wall-control first)" >&2
     exit 1
+fi
+if [[ ! -x "$FAKE_BUS" ]]; then
+    (unset CARGO_TARGET_DIR; cargo build --quiet --release -p fleet-client --features test-support --bin fake-bus) >&2 || exit 1
 fi
 if [[ ! -x "$G3D" || ! -x "$G3D_TERMD" ]]; then
     echo "ERR: missing $G3D or $G3D_TERMD (the g3d CLI that stops and upgrades the scratch daemon, and the daemon)" >&2
@@ -111,7 +115,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 BUS_DIR="$D/bin/.rmuxai/bus"
-python3 -I "$REPO_ROOT/tools/fake-bus.py" --bus-dir "$BUS_DIR" --host smoke >"$SHOT_DIR/fake-bus.log" 2>&1 &
+"$FAKE_BUS" --bus-dir "$BUS_DIR" --host smoke >"$SHOT_DIR/fake-bus.log" 2>&1 &
 FAKE_BUS_PID=$!
 BUS_READY=0
 for _ in $(seq 1 100); do
