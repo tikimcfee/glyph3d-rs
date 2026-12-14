@@ -33,7 +33,7 @@ use term_cells::Screen;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
 use crate::anim::WindowAnimator;
@@ -46,9 +46,8 @@ use crate::dock::{
 use crate::drag::{DragController, DragCursorHint};
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
 use crate::input::{
-    apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, modifiers_from_winit,
-    mouse_button_from_winit, HostKeyCommand, HoverOwner, HudHitRegion, PointerRouter,
-    PopupHitRegion,
+    apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, mouse_button_from_winit,
+    HostKeyCommand, HoverOwner, HudHitRegion, ModifierTracker, PointerRouter, PopupHitRegion,
 };
 use crate::keybinds::KeybindRegistry;
 use crate::launcher::{parse_command_line, AppLauncher};
@@ -75,7 +74,7 @@ use crate::state_store::{
     resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
     WindowBinding, WindowBindingKind,
 };
-use crate::StageOptions;
+use crate::{StageModKey, StageOptions};
 
 /// Command palette card size (logical px) and its top offset as a fraction of output height.
 const PALETTE_SIZE: (f32, f32) = (560.0, 360.0);
@@ -392,6 +391,7 @@ pub struct StageApp {
     frame_ring: Option<FrameRingManager>,
     palette: CommandPalette,
     palette_layer: LayerSurfaceId,
+    wm_mod_cli_override: Option<StageModKey>,
     keybinds: KeybindRegistry,
     settings: SettingsWindow,
     settings_layer: LayerSurfaceId,
@@ -401,7 +401,7 @@ pub struct StageApp {
     fleet_dirty: Arc<AtomicBool>,
     /// Keys whose press the host consumed (WM binding or palette): their release is consumed too.
     swallowed_keys: HashSet<KeyCode>,
-    modifiers: ModifiersState,
+    modifiers: ModifierTracker,
     cursor_pos: HashMap<WinitWindowId, Vec2>,
     pointer_output: Option<OutputId>,
     left_mouse_down: bool,
@@ -424,6 +424,7 @@ impl StageApp {
     pub fn new(opts: StageOptions, proxy: EventLoopProxy<HostUserEvent>) -> Self {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
+        let wm_mod_cli_override = opts.wm_mod_explicit.then_some(opts.wm_mod);
         let keybinds = KeybindRegistry::default_for(opts.wm_mod);
         let state_path = resolve_state_path(opts.state_path.as_deref(), &opts.termd_ns);
         let config_path = opts.config_path.clone().or_else(default_live_config_path);
@@ -490,6 +491,7 @@ impl StageApp {
             frame_ring: None,
             palette,
             palette_layer: LayerSurfaceId(u64::MAX),
+            wm_mod_cli_override,
             keybinds,
             settings: SettingsWindow::new(),
             settings_layer: LayerSurfaceId(u64::MAX - 2),
@@ -498,7 +500,7 @@ impl StageApp {
             fleet: FleetBridge::disabled(),
             fleet_dirty: Arc::new(AtomicBool::new(false)),
             swallowed_keys: HashSet::new(),
-            modifiers: ModifiersState::empty(),
+            modifiers: ModifierTracker::new(),
             cursor_pos: HashMap::new(),
             pointer_output: None,
             left_mouse_down: false,
@@ -650,7 +652,7 @@ impl StageApp {
             {
                 self.dock_config_from_explicit_config = true;
             }
-            self.apply_watched_config_text(&initial_cfg);
+            self.apply_watched_config_text(&initial_cfg, true);
         }
         let initial_shaders = self
             .watchers
@@ -3208,6 +3210,15 @@ impl StageApp {
     }
 
     fn apply_live_config(&mut self, next: StageLiveConfig, persist: bool) -> Result<u64, String> {
+        self.apply_live_config_inner(next, persist, false)
+    }
+
+    fn apply_live_config_inner(
+        &mut self,
+        next: StageLiveConfig,
+        persist: bool,
+        from_initial_boot: bool,
+    ) -> Result<u64, String> {
         next.validate()?;
         // Persist FIRST before mutating any in-memory subsystem so a failed `--persist` leaves
         // live WM/animator/compositor state and `GetConfig` 100% consistent.
@@ -3264,7 +3275,13 @@ impl StageApp {
             comp.set_theme(self.theme.clone());
             comp.set_floor_grid(next.compose.floor_grid);
         }
-        self.keybinds.set_config(next.keybinds.clone());
+        if !from_initial_boot && next.keybinds.wm_mod != self.live_config.keybinds.wm_mod {
+            self.wm_mod_cli_override = None;
+        }
+        let effective_wm_mod =
+            KeybindRegistry::resolve_wm_mod(self.wm_mod_cli_override, next.keybinds.wm_mod);
+        self.keybinds
+            .set_wm_mod_and_config(effective_wm_mod, next.keybinds.clone());
         self.palette.refresh_shortcuts(&self.keybinds);
         self.live_config = next;
         self.config_error = None;
@@ -3279,8 +3296,9 @@ impl StageApp {
         Ok(self.config_gen)
     }
 
-    fn apply_watched_config_text(&mut self, raw: &str) {
-        match StageLiveConfig::from_json_str(raw).and_then(|cfg| self.apply_live_config(cfg, false))
+    fn apply_watched_config_text(&mut self, raw: &str, from_initial_boot: bool) {
+        match StageLiveConfig::from_json_str(raw)
+            .and_then(|cfg| self.apply_live_config_inner(cfg, false, from_initial_boot))
         {
             Ok(gen) => {
                 log::info!("glyph-host: live config reloaded (gen={gen})");
@@ -3391,7 +3409,7 @@ impl StageApp {
         }
         if let Some(raw_cfg) = self.watchers.take_changed_config() {
             changed = true;
-            self.apply_watched_config_text(&raw_cfg);
+            self.apply_watched_config_text(&raw_cfg, false);
         }
         if self
             .plugin_watcher
@@ -4237,7 +4255,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 }
             }
             WindowEvent::Focused(false) => {
-                self.modifiers = ModifiersState::empty();
+                self.modifiers.clear();
                 self.swallowed_keys.clear();
                 self.left_mouse_down = false;
                 self.perf_hud_pointer_captured = false;
@@ -4347,17 +4365,16 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
-                self.modifiers = new_mods.state();
-                if self
-                    .settings
-                    .handle_modifiers(modifiers_from_winit(self.modifiers))
-                {
+                self.modifiers.on_modifiers_changed(new_mods.state());
+                if self.settings.handle_modifiers(self.modifiers.modifiers()) {
                     self.screens.mark_redraw_all();
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let mods = modifiers_from_winit(self.modifiers);
                 let pressed = event.state == ElementState::Pressed;
+                self.modifiers
+                    .on_key_event(event.physical_key, &event.logical_key, pressed);
+                let mods = self.modifiers.modifiers();
                 let code = match event.physical_key {
                     PhysicalKey::Code(c) => Some(c),
                     PhysicalKey::Unidentified(_) => None,
@@ -4744,7 +4761,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     && self.active_overlay_output() == Some(output_id)
                 {
                     if let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) {
-                        let mods = modifiers_from_winit(self.modifiers);
+                        let mods = self.modifiers.modifiers();
                         let (consumed, outcome) = self.settings.handle_mouse_press(
                             logical_pt,
                             viewport,
@@ -4882,7 +4899,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     .get(&output_id)
                     .cloned()
                     .unwrap_or_default();
-                let mods = modifiers_from_winit(self.modifiers);
+                let mods = self.modifiers.modifiers();
 
                 let popups = self.active_popup_hit_regions(output_id);
                 let over_popup = hit_popup_region(
@@ -4907,7 +4924,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                         self.theme.titlebar_height,
                         btn,
                         mods,
-                        self.opts.wm_mod,
+                        self.keybinds.wm_mod(),
                     );
                     if ev.consumed {
                         self.dismiss_grabbing_popups_except(None);

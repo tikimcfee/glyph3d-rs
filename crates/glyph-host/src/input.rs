@@ -47,7 +47,7 @@ pub enum HostKeyCommand {
     TogglePerfHud,
     /// Open or close the native floating Stage Settings window (`Mod+,`).
     ToggleSettings,
-    /// Collapse or expand the Stage dock sidebar (`Mod+\`).
+    /// Collapse or expand the Stage dock sidebar (`Mod+B` or `Mod+\`).
     ToggleDock,
     /// Show or hide the Stage minimap overlay (`Mod+M`).
     ToggleMinimap,
@@ -64,6 +64,141 @@ pub fn modifiers_from_winit(state: ModifiersState) -> Modifiers {
     }
 }
 
+/// Live modifier tracker combining `WindowEvent::ModifiersChanged` with physical modifier
+/// press/release transitions (matching `wall-app/src/keys.rs`), so fast `Super+<key>` taps
+/// arriving before `ModifiersChanged` never miss and window blur clears cleanly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModifierTracker {
+    winit_mods: ModifiersState,
+    held_mod_codes: Vec<KeyCode>,
+}
+
+impl ModifierTracker {
+    /// Create an empty modifier tracker with no modifiers held.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Synchronize authoritative OS modifier state from `WindowEvent::ModifiersChanged`.
+    pub fn on_modifiers_changed(&mut self, state: ModifiersState) {
+        self.winit_mods = state;
+        self.held_mod_codes.retain(|&c| match c {
+            KeyCode::ControlLeft | KeyCode::ControlRight => state.control_key(),
+            KeyCode::AltLeft | KeyCode::AltRight => state.alt_key(),
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => state.shift_key(),
+            KeyCode::SuperLeft | KeyCode::SuperRight => state.super_key(),
+            _ => false,
+        });
+    }
+
+    /// Reflect a physical/logical modifier press or release immediately before `ModifiersChanged`.
+    pub fn on_key_event(&mut self, physical: PhysicalKey, logical: &Key, pressed: bool) {
+        match physical {
+            PhysicalKey::Code(c)
+                if matches!(
+                    c,
+                    KeyCode::ShiftLeft
+                        | KeyCode::ShiftRight
+                        | KeyCode::ControlLeft
+                        | KeyCode::ControlRight
+                        | KeyCode::AltLeft
+                        | KeyCode::AltRight
+                        | KeyCode::SuperLeft
+                        | KeyCode::SuperRight
+                ) =>
+            {
+                if pressed {
+                    if !self.held_mod_codes.contains(&c) {
+                        self.held_mod_codes.push(c);
+                    }
+                } else {
+                    self.held_mod_codes.retain(|&held| held != c);
+                    self.clear_winit_bit_if_unheld(c);
+                }
+            }
+            PhysicalKey::Unidentified(_) => match logical {
+                Key::Named(NamedKey::Shift) => self.winit_mods.set(ModifiersState::SHIFT, pressed),
+                Key::Named(NamedKey::Control) => {
+                    self.winit_mods.set(ModifiersState::CONTROL, pressed);
+                }
+                Key::Named(NamedKey::Alt) => self.winit_mods.set(ModifiersState::ALT, pressed),
+                Key::Named(NamedKey::Super | NamedKey::Meta) => {
+                    self.winit_mods.set(ModifiersState::SUPER, pressed);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Current effective [`Modifiers`] combining `ModifiersChanged` and live held modifier keys.
+    #[must_use]
+    pub fn modifiers(&self) -> Modifiers {
+        let mut m = modifiers_from_winit(self.winit_mods);
+        for &c in &self.held_mod_codes {
+            match c {
+                KeyCode::ControlLeft | KeyCode::ControlRight => m.ctrl = true,
+                KeyCode::AltLeft | KeyCode::AltRight => m.alt = true,
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => m.shift = true,
+                KeyCode::SuperLeft | KeyCode::SuperRight => m.super_key = true,
+                _ => {}
+            }
+        }
+        m
+    }
+
+    /// Whether `Alt` is currently held.
+    #[must_use]
+    pub fn alt_key(&self) -> bool {
+        self.modifiers().alt
+    }
+
+    /// Clear all held modifiers (call on `WindowEvent::Focused(false)`).
+    pub fn clear(&mut self) {
+        self.winit_mods = ModifiersState::empty();
+        self.held_mod_codes.clear();
+    }
+
+    fn clear_winit_bit_if_unheld(&mut self, released: KeyCode) {
+        match released {
+            KeyCode::ControlLeft | KeyCode::ControlRight
+                if !self
+                    .held_mod_codes
+                    .iter()
+                    .any(|c| matches!(c, KeyCode::ControlLeft | KeyCode::ControlRight)) =>
+            {
+                self.winit_mods.remove(ModifiersState::CONTROL);
+            }
+            KeyCode::AltLeft | KeyCode::AltRight
+                if !self
+                    .held_mod_codes
+                    .iter()
+                    .any(|c| matches!(c, KeyCode::AltLeft | KeyCode::AltRight)) =>
+            {
+                self.winit_mods.remove(ModifiersState::ALT);
+            }
+            KeyCode::ShiftLeft | KeyCode::ShiftRight
+                if !self
+                    .held_mod_codes
+                    .iter()
+                    .any(|c| matches!(c, KeyCode::ShiftLeft | KeyCode::ShiftRight)) =>
+            {
+                self.winit_mods.remove(ModifiersState::SHIFT);
+            }
+            KeyCode::SuperLeft | KeyCode::SuperRight
+                if !self
+                    .held_mod_codes
+                    .iter()
+                    .any(|c| matches!(c, KeyCode::SuperLeft | KeyCode::SuperRight)) =>
+            {
+                self.winit_mods.remove(ModifiersState::SUPER);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Whether `mods` hold exactly the WM chord `wm_mod` (Shift is free; it selects variants).
 #[must_use]
 pub fn wm_chord_held(mods: Modifiers, wm_mod: StageModKey) -> bool {
@@ -76,16 +211,17 @@ pub fn wm_chord_held(mods: Modifiers, wm_mod: StageModKey) -> bool {
 /// Match a WM keybinding from a physical key code, current modifiers, and the configured
 /// WM chord (`Mod` = `Super`/`⌘`, or `Ctrl+Alt` where the desktop owns `Super`).
 ///
-/// Bindings follow clean-room niri ergonomics:
+/// Bindings combine clean-room niri + wall muscle-memory ergonomics:
 /// - `Mod+←/→/↑/↓`: focus neighbor; `Mod+Shift+←/→/↑/↓`: move window
 /// - `Mod+[` / `Mod+]`: consume or expel left/right
 /// - `Mod+R` / `Mod+Shift+R`: cycle width preset forward / backward
 /// - `Mod+F`: toggle full width; `Mod+Shift+F` or `Mod+V`: toggle floating; `Mod+↵`: toggle fullscreen
-/// - `Mod+T` or `Mod+E`: toggle tabbed (`T` stays clear of KDE's `Super+E`)
+/// - `Mod+E`: toggle tabbed column
 /// - `Mod+O`: toggle overview; `Mod+Shift+O`: open a second output window
-/// - `Mod+3` or `Mod+P`: toggle Ortho ↔ Perspective 3D (`3` stays clear of KDE's `Super+P`)
+/// - `Mod+3` or `Mod+P`: toggle Ortho ↔ Perspective 3D
 /// - `Mod+K` or `Mod+Space`: toggle the command palette
-/// - `Mod+N`: spawn terminal; `Mod+B`: spawn 3D Repo window; `Mod+W`: close focused
+/// - `Mod+T` or `Mod+N`: spawn terminal; `Mod+B` or `Mod+\`: toggle dock sidebar; `Mod+Shift+B`: open 3D Repo; `Mod+W`: close focused
+/// - `Mod+,`: toggle floating Settings window; `Mod+M`: toggle minimap
 /// - `Mod+1..9`: switch workspace (`Mod+Shift+3` reaches workspace 3 while `Mod+3` toggles 3D)
 /// - `Mod+0`: reset camera
 #[must_use]
@@ -961,11 +1097,19 @@ mod tests {
             Some(HostKeyCommand::Wm(WmAction::ToggleProjection))
         );
         assert_eq!(
+            match_wm_keybind(KeyCode::KeyT, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::SpawnTerminal)
+        );
+        assert_eq!(
             match_wm_keybind(KeyCode::KeyN, super_only(), StageModKey::Super),
             Some(HostKeyCommand::SpawnTerminal)
         );
         assert_eq!(
             match_wm_keybind(KeyCode::KeyB, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ToggleDock)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyB, super_shift(), StageModKey::Super),
             Some(HostKeyCommand::SpawnRepoScene)
         );
         assert_eq!(
@@ -1004,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn kde_safe_aliases_and_palette_binds() {
+    fn wall_muscle_memory_aliases_and_palette_binds() {
         for wm_mod in [StageModKey::Super, StageModKey::CtrlAlt] {
             let m = match wm_mod {
                 StageModKey::Super => super_only(),
@@ -1014,10 +1158,22 @@ mod tests {
                     ..Modifiers::default()
                 },
             };
-            for code in [KeyCode::KeyT, KeyCode::KeyE] {
+            assert_eq!(
+                match_wm_keybind(KeyCode::KeyE, m, wm_mod),
+                Some(HostKeyCommand::Wm(WmAction::ToggleTabbed)),
+                "KeyE under {wm_mod:?}"
+            );
+            for code in [KeyCode::KeyT, KeyCode::KeyN] {
                 assert_eq!(
                     match_wm_keybind(code, m, wm_mod),
-                    Some(HostKeyCommand::Wm(WmAction::ToggleTabbed)),
+                    Some(HostKeyCommand::SpawnTerminal),
+                    "{code:?} under {wm_mod:?}"
+                );
+            }
+            for code in [KeyCode::KeyB, KeyCode::Backslash] {
+                assert_eq!(
+                    match_wm_keybind(code, m, wm_mod),
+                    Some(HostKeyCommand::ToggleDock),
                     "{code:?} under {wm_mod:?}"
                 );
             }
@@ -1034,6 +1190,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn modifier_tracker_handles_fast_super_tap_twin_keys_and_blur_cleanup() {
+        let mut tracker = ModifierTracker::new();
+        // Fast SuperLeft press arrives BEFORE ModifiersChanged -> Super+T matches immediately!
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::SuperLeft),
+            &Key::Named(NamedKey::Super),
+            true,
+        );
+        let mods = tracker.modifiers();
+        assert!(mods.super_key);
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyT, mods, StageModKey::Super),
+            Some(HostKeyCommand::SpawnTerminal)
+        );
+
+        // Twin SuperRight press + SuperLeft release keeps super_key held until both release.
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::SuperRight),
+            &Key::Named(NamedKey::Super),
+            true,
+        );
+        tracker.on_modifiers_changed(ModifiersState::SUPER);
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::SuperLeft),
+            &Key::Named(NamedKey::Super),
+            false,
+        );
+        assert!(tracker.modifiers().super_key);
+
+        // Releasing the last held Super clears super_key even before ModifiersChanged(empty).
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::SuperRight),
+            &Key::Named(NamedKey::Super),
+            false,
+        );
+        assert!(!tracker.modifiers().super_key);
+
+        // Blur (`Focused(false)`) clears both physical codes and winit modifier state cleanly.
+        tracker.on_key_event(
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            &Key::Named(NamedKey::Control),
+            true,
+        );
+        tracker.on_modifiers_changed(ModifiersState::CONTROL | ModifiersState::ALT);
+        assert!(tracker.alt_key());
+        tracker.clear();
+        assert_eq!(tracker.modifiers(), Modifiers::default());
+        assert!(!tracker.alt_key());
     }
 
     #[test]

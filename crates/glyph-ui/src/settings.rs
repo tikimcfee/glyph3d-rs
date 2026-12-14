@@ -870,6 +870,17 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     dl
 }
 
+/// Platform-appropriate ASCII label for the 4th live modifier keycap pill
+/// (`"Cmd"` on macOS, `"Super"` on Linux and other platforms).
+#[must_use]
+pub const fn super_pill_label(is_macos: bool) -> &'static str {
+    if is_macos {
+        "Cmd"
+    } else {
+        "Super"
+    }
+}
+
 fn draw_recorder_banner(
     dl: &mut UiDrawList,
     rect: [f32; 4],
@@ -974,7 +985,7 @@ fn draw_recorder_banner(
         z: 0.22,
     });
 
-    // Bottom row: 4 live modifier keycaps (`Ctrl`, `Alt`, `Shift`, `Super`) + live chord preview.
+    // Bottom row: 4 live modifier keycaps (`Ctrl`, `Alt`, `Shift`, `Super`/`Cmd`) + live chord preview.
     let caps_y = banner[1] + 38.0;
     let caps_h = 28.0;
     let mut cx = banner[0] + pad_x;
@@ -982,7 +993,11 @@ fn draw_recorder_banner(
         ("Ctrl", rec.ctrl_held, 44.0),
         ("Alt", rec.alt_held, 38.0),
         ("Shift", rec.shift_held, 48.0),
-        ("Super", rec.super_held, 52.0),
+        (
+            super_pill_label(cfg!(target_os = "macos")),
+            rec.super_held,
+            52.0,
+        ),
     ];
     for (label, held, pw) in mod_specs {
         let pr = [cx, caps_y, pw, caps_h];
@@ -1820,5 +1835,11 @@ mod tests {
             }
             assert_eq!(shell_rects[0].fill[0..3], theme.bg_panel.0[0..3]);
         }
+    }
+
+    #[test]
+    fn super_pill_label_matches_platform_conventions() {
+        assert_eq!(super_pill_label(true), "Cmd");
+        assert_eq!(super_pill_label(false), "Super");
     }
 }

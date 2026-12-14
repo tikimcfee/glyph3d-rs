@@ -34,6 +34,7 @@ pub enum CliCommand {
         wayland_display: Option<String>,
         launch_apps: Vec<String>,
         wm_mod: String,
+        wm_mod_explicit: bool,
         state_path: Option<PathBuf>,
         shader_dir: Option<PathBuf>,
         config_path: Option<PathBuf>,
@@ -239,6 +240,7 @@ impl Cli {
                 wayland_display: self.stage_wayland.clone(),
                 launch_apps: self.stage_app.clone(),
                 wm_mod: self.stage_mod.clone().unwrap_or_else(|| "super".to_owned()),
+                wm_mod_explicit: self.stage_mod.is_some(),
                 state_path: self.stage_state.clone(),
                 shader_dir: self.stage_shader_dir.clone().or_else(|| {
                     std::env::var_os("GLYPH_STAGE_SHADER_DIR")
