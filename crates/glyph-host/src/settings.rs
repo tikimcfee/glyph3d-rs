@@ -117,14 +117,16 @@ impl SettingsTab {
         }
     }
 
-    /// Searchable category keywords associated with this tab.
+    /// Concise category tags matched only by prefix (length >= 3) so category queries like
+    /// `"keybind"`, `"color"`, `"theme"`, `"geom"`, or `"behavior"` work without introducing
+    /// cross-word fuzzy subsequence noise into unrelated searches such as `"dock"` or `"minimap"`.
     #[must_use]
-    const fn search_keywords(self) -> &'static str {
+    const fn category_tags(self) -> &'static [&'static str] {
         match self {
-            Self::Keybindings => "keybindings keybinds shortcuts hotkeys keys",
-            Self::Colors => "colors theme appearance palette",
-            Self::Geometry => "geometry layout spacing sizes padding margin",
-            Self::Behavior => "behavior dock sidebar minimap animation modifier",
+            Self::Keybindings => &["keybindings", "keybinds"],
+            Self::Colors => &["colors", "theme"],
+            Self::Geometry => &["geometry", "layout"],
+            Self::Behavior => &["behavior"],
         }
     }
 
@@ -414,9 +416,7 @@ impl PropId {
             Self::ThemeRadiusMd => "Corner rounding radius for floating panels and cards",
             Self::ThemeBorderWidth => "Stroke thickness for window and panel borders",
             Self::ComposeFloorGrid => "Render the procedural reference floor grid in 3D mode",
-            Self::KeybindWmMod => {
-                "Primary modifier key for Stage shortcuts and window drag (Super/Cmd or Ctrl+Alt)"
-            }
+            Self::KeybindWmMod => "Primary modifier key for Stage shortcuts and drag",
             Self::DockSide => "Screen edge where the Stage dock sidebar attaches",
             Self::DockWidth => "Expanded width of the Stage dock sidebar in logical pixels",
             Self::DockCollapsed => "Collapse the dock sidebar to its compact edge pull-tab",
@@ -935,9 +935,9 @@ impl PropId {
                     _ => false,
                 };
                 if on {
-                    "on true enabled".to_owned()
+                    "on true".to_owned()
                 } else {
-                    "off false disabled".to_owned()
+                    "off false".to_owned()
                 }
             }
             PropKind::Enum => match self {
@@ -948,20 +948,24 @@ impl PropId {
                         "warm" => "Warm",
                         _ => "Dark",
                     };
-                    format!("{disp} {raw}")
+                    if disp.eq_ignore_ascii_case(raw) {
+                        disp.to_owned()
+                    } else {
+                        format!("{disp} {raw}")
+                    }
                 }
                 Self::KeybindWmMod => match active_wm_mod {
-                    StageModKey::Super => "Super Cmd Meta super".to_owned(),
+                    StageModKey::Super => "Super Cmd Meta".to_owned(),
                     StageModKey::CtrlAlt => "Ctrl+Alt ctrl-alt".to_owned(),
                 },
                 Self::DockSide => match cfg.dock.side {
-                    DockSide::Left => "Left left".to_owned(),
-                    DockSide::Right => "Right right".to_owned(),
+                    DockSide::Left => "Left".to_owned(),
+                    DockSide::Right => "Right".to_owned(),
                 },
                 Self::WmCentering => match cfg.wm.centering {
-                    Centering::Never => "Never never".to_owned(),
+                    Centering::Never => "Never".to_owned(),
                     Centering::OnOverflow => "On Overflow on_overflow".to_owned(),
-                    Centering::Always => "Always always".to_owned(),
+                    Centering::Always => "Always".to_owned(),
                 },
                 _ => String::new(),
             },
@@ -1085,16 +1089,41 @@ fn is_boundary(chars: &[char], idx: usize) -> bool {
     idx == 0 || is_word_separator(chars[idx - 1])
 }
 
-/// Score a single lowercase query token against one lowercase candidate field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchMode {
+    /// Full structured fuzzy match (exact > prefix > word-boundary > substring > subsequence DP).
+    Fuzzy,
+    /// Contiguous match only (exact > prefix > word-boundary > substring); used for prose
+    /// descriptions so unrelated queries cannot match scattered characters across a sentence.
+    Substring,
+    /// Prefix-only match for tokens of length >= 3; used for category tags (`colors`, `keybinds`,
+    /// `geometry`, `behavior`) to prevent false-positive category dumps.
+    CategoryPrefix,
+}
+
+/// Score a single lowercase query token against one lowercase candidate field using `mode`.
 ///
 /// Strict tier hierarchy (invariant for any token length):
 /// exact (`10_000`) > prefix (`8_000`) > word-boundary substring (`6_000`) >
 /// arbitrary substring (`4_000`) > optimal fuzzy subsequence (`1..=2_500`).
-fn score_token_against_field(token: &[char], field: &[char]) -> Option<i32> {
+fn score_token_with_mode(token: &[char], field: &[char], mode: MatchMode) -> Option<i32> {
     if token.is_empty() {
         return Some(0);
     }
     if token.len() > field.len() {
+        return None;
+    }
+    if mode == MatchMode::CategoryPrefix {
+        if token.len() < 3 {
+            return None;
+        }
+        if token == field {
+            return Some(10_000);
+        }
+        if field.starts_with(token) {
+            let excess = (field.len() - token.len()).min(500) as i32;
+            return Some(8_000 - excess);
+        }
         return None;
     }
     if token == field {
@@ -1123,6 +1152,9 @@ fn score_token_against_field(token: &[char], field: &[char]) -> Option<i32> {
     }
     if let Some(score) = best_substr {
         return Some(score);
+    }
+    if mode == MatchMode::Substring {
+        return None;
     }
 
     // Optimal O(m * n) fuzzy subsequence alignment with consecutive and word-boundary bonuses.
@@ -1181,21 +1213,15 @@ fn score_token_against_field(token: &[char], field: &[char]) -> Option<i32> {
     (best > NEG_INF).then_some(best.clamp(1, 2_500))
 }
 
-/// Multi-token case-insensitive fuzzy scorer across weighted candidate fields.
-///
-/// Every whitespace-separated query token must match at least one field; returns `Some(score)`
-/// combining per-token best field scores (plus a whole-query match bonus when applicable) or
-/// `None` if any token fails to match.
-#[must_use]
-pub fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
+fn score_search_fields(query: &str, fields: &[(&str, i32, MatchMode)]) -> Option<i32> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Some(0);
     }
-    let lowered_fields: Vec<(Vec<char>, i32)> = fields
+    let lowered_fields: Vec<(Vec<char>, i32, MatchMode)> = fields
         .iter()
-        .filter(|(text, _)| !text.is_empty())
-        .map(|(text, weight)| (text.to_lowercase().chars().collect(), *weight))
+        .filter(|(text, _, _)| !text.is_empty())
+        .map(|(text, weight, mode)| (text.to_lowercase().chars().collect(), *weight, *mode))
         .collect();
     if lowered_fields.is_empty() {
         return None;
@@ -1209,8 +1235,8 @@ pub fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
     for tok in &tokens {
         let best_for_tok = lowered_fields
             .iter()
-            .filter_map(|(fchars, weight)| {
-                score_token_against_field(tok, fchars).map(|s| s + *weight)
+            .filter_map(|(fchars, weight, mode)| {
+                score_token_with_mode(tok, fchars, *mode).map(|s| s + *weight)
             })
             .max()?;
         total = total.saturating_add(best_for_tok);
@@ -1221,8 +1247,8 @@ pub fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
         let full: Vec<char> = trimmed.to_lowercase().chars().collect();
         if let Some(full_bonus) = lowered_fields
             .iter()
-            .filter_map(|(fchars, weight)| {
-                score_token_against_field(&full, fchars).map(|s| (s + *weight) / 2)
+            .filter_map(|(fchars, weight, mode)| {
+                score_token_with_mode(&full, fchars, *mode).map(|s| (s + *weight) / 2)
             })
             .max()
         {
@@ -1231,6 +1257,20 @@ pub fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
     }
 
     Some(total)
+}
+
+/// Multi-token case-insensitive fuzzy scorer across weighted candidate fields.
+///
+/// Every whitespace-separated query token must match at least one field; returns `Some(score)`
+/// combining per-token best field scores (plus a whole-query match bonus when applicable) or
+/// `None` if any token fails to match.
+#[must_use]
+pub fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
+    let weighted: Vec<(&str, i32, MatchMode)> = fields
+        .iter()
+        .map(|&(text, weight)| (text, weight, MatchMode::Fuzzy))
+        .collect();
+    score_search_fields(query, &weighted)
 }
 
 /// Pure, headless-testable state machine for the native floating two-pane Settings window.
@@ -1599,21 +1639,21 @@ impl SettingsWindow {
         let alias_canonical = keybinds
             .alias_chord(action)
             .map_or_else(String::new, KeyChord::format_canonical);
-        fuzzy_match_score(
-            query,
-            &[
-                (action.label(), 600),
-                (&display, 580),
-                (&canonical, 540),
-                (&mac_display, 520),
-                (&alias_display, 440),
-                (&alias_canonical, 420),
-                (action.id(), 400),
-                (action.group(), 260),
-                (SettingsTab::Keybindings.search_keywords(), 120),
-                (action.description(), 160),
-            ],
-        )
+        let mut fields = vec![
+            (action.label(), 600, MatchMode::Fuzzy),
+            (display.as_str(), 580, MatchMode::Fuzzy),
+            (canonical.as_str(), 540, MatchMode::Fuzzy),
+            (mac_display.as_str(), 520, MatchMode::Fuzzy),
+            (alias_display.as_str(), 440, MatchMode::Fuzzy),
+            (alias_canonical.as_str(), 420, MatchMode::Fuzzy),
+            (action.id(), 400, MatchMode::Fuzzy),
+            (action.group(), 260, MatchMode::Fuzzy),
+            (action.description(), 160, MatchMode::Substring),
+        ];
+        for &tag in SettingsTab::Keybindings.category_tags() {
+            fields.push((tag, 120, MatchMode::CategoryPrefix));
+        }
+        score_search_fields(query, &fields)
     }
 
     fn score_property(
@@ -1624,17 +1664,16 @@ impl SettingsWindow {
         active_wm_mod: StageModKey,
     ) -> Option<i32> {
         let value_text = prop.search_value_text(cfg, active_wm_mod);
-        fuzzy_match_score(
-            query,
-            &[
-                (prop.label(), 600),
-                (prop.key(), 540),
-                (tab.label(), 280),
-                (tab.search_keywords(), 220),
-                (&value_text, 260),
-                (prop.description(), 160),
-            ],
-        )
+        let mut fields = vec![
+            (prop.label(), 600, MatchMode::Fuzzy),
+            (prop.key(), 540, MatchMode::Fuzzy),
+            (value_text.as_str(), 260, MatchMode::Fuzzy),
+            (prop.description(), 160, MatchMode::Substring),
+        ];
+        for &tag in tab.category_tags() {
+            fields.push((tag, 220, MatchMode::CategoryPrefix));
+        }
+        score_search_fields(query, &fields)
     }
 
     fn matched_keybinds_ranked(
@@ -2357,12 +2396,16 @@ impl SettingsWindow {
             self.scroll_offset = 0;
             self.search_scope_all = true;
             self.search_focused = true;
+            self.recorder = None;
+            self.editing = None;
             return SettingsOutcome::Redraw;
         }
         if hit == "settings:search:scope_all" {
             self.search_scope_all = true;
             self.scroll_offset = 0;
             self.search_focused = true;
+            self.recorder = None;
+            self.editing = None;
             return SettingsOutcome::Redraw;
         }
         if let Some(tab_id) = hit.strip_prefix("settings:tab:") {
@@ -2456,9 +2499,8 @@ impl SettingsWindow {
         }
         if let Some(action_id) = hit.strip_prefix("settings:kb:reset:") {
             if let Some(action) = KeybindAction::from_id(action_id) {
-                if self.recorder.as_ref().is_some_and(|r| r.target() == action) {
-                    self.recorder = None;
-                }
+                self.recorder = None;
+                self.editing = None;
                 let mut next = cfg.clone();
                 next.keybinds.reset_action(action);
                 self.dirty = true;
@@ -2502,6 +2544,7 @@ impl SettingsWindow {
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:toggle:") {
             if let Some(prop) = PropId::from_key(prop_key) {
+                self.recorder = None;
                 self.editing = None;
                 let mut next = cfg.clone();
                 if prop.toggle_bool(&mut next) {
@@ -2533,9 +2576,8 @@ impl SettingsWindow {
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:reset:") {
             if let Some(prop) = PropId::from_key(prop_key) {
-                if self.editing.as_ref().is_some_and(|e| e.prop == prop) {
-                    self.editing = None;
-                }
+                self.recorder = None;
+                self.editing = None;
                 let mut next = cfg.clone();
                 let defaults = StageLiveConfig::default();
                 prop.reset_to_default(&mut next, &defaults);
@@ -2628,6 +2670,7 @@ impl SettingsWindow {
         let Some(prop) = PropId::from_key(prop_key) else {
             return SettingsOutcome::Ignored;
         };
+        self.recorder = None;
         self.editing = None;
         let mut next = cfg.clone();
         if prop.cycle_enum(&mut next, forward, active_wm_mod) {
@@ -2654,6 +2697,7 @@ impl SettingsWindow {
         let Some(prop) = PropId::from_key(prop_key) else {
             return SettingsOutcome::Ignored;
         };
+        self.recorder = None;
         self.editing = None;
         let mut next = cfg.clone();
         match prop.step_float(&mut next, dir) {
@@ -4077,5 +4121,156 @@ mod tests {
             SettingsOutcome::Closed
         );
         assert!(!win.is_open());
+    }
+
+    #[test]
+    fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let mut reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Colors);
+
+        // 1. `"minimap"` matches ONLY the 2 minimap items (Toggle Minimap + Show Minimap),
+        // never dumping all 16 Behavior properties via loose category keywords.
+        win.handle_text("minimap");
+        let m_mini = win.model(&cfg, &reg, None);
+        assert_eq!(m_mini.search.match_count, 2);
+        let kb_tab = m_mini.tabs.iter().find(|t| t.id == "keybindings").unwrap();
+        let behav_tab = m_mini.tabs.iter().find(|t| t.id == "behavior").unwrap();
+        assert_eq!(kb_tab.count, 1);
+        assert_eq!(behav_tab.count, 1);
+
+        // 2. Starting recording inside SearchResults while underlying tab is Colors, then
+        // clicking `[×]` clear must clear `recorder` so it never invisibly hijacks keys on Colors.
+        let _ = click_hit(
+            &mut win,
+            "settings:kb:rec:toggle_minimap",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_recording());
+        let (_, cleared) = click_hit(
+            &mut win,
+            "settings:search:clear",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert_eq!(cleared, SettingsOutcome::Redraw);
+        assert!(!win.is_recording());
+        assert!(!win.is_editing_text());
+
+        // 3. `"dock"` matches only actual dock items (1 keybind + 4 dock properties = 5),
+        // never matching all 38 keybindings or all 16 Behavior properties.
+        win.handle_text("dock");
+        let m_dock = win.model(&cfg, &reg, None);
+        let kb_dock = m_dock.tabs.iter().find(|t| t.id == "keybindings").unwrap();
+        let behav_dock = m_dock.tabs.iter().find(|t| t.id == "behavior").unwrap();
+        assert_eq!(kb_dock.count, 1);
+        assert_eq!(behav_dock.count, 4);
+        assert_eq!(m_dock.search.match_count, 5);
+
+        // Category prefix queries still match their whole category cleanly.
+        win.open_tab(SettingsTab::Colors);
+        win.handle_text("behavior");
+        assert_eq!(
+            win.model(&cfg, &reg, None).search.match_count,
+            PropId::for_tab(SettingsTab::Behavior).len()
+        );
+        win.open_tab(SettingsTab::Colors);
+        win.handle_text("keybind");
+        let m_kb = win.model(&cfg, &reg, None);
+        let kb_only = m_kb.tabs.iter().find(|t| t.id == "keybindings").unwrap();
+        let behav_kb = m_kb.tabs.iter().find(|t| t.id == "behavior").unwrap();
+        assert_eq!(kb_only.count, KeybindAction::ALL.len());
+        // `keybinds.wm_mod` (Primary Modifier) also legitimately matches `"keybind"`.
+        assert_eq!(behav_kb.count, 1);
+        assert_eq!(m_kb.search.match_count, KeybindAction::ALL.len() + 1);
+
+        // 4. Clicking any property control (`toggle`, `next`, `inc`, `reset`) inside unified
+        // SearchResults cancels active recording; clicking `kb:reset` cancels active text edit;
+        // clicking `scope_all` cancels active recording/editing.
+        win.open_tab(SettingsTab::Keybindings);
+        win.handle_text("dock");
+        for hit_id in [
+            "settings:prop:toggle:dock.collapsed",
+            "settings:prop:next:dock.side",
+            "settings:prop:inc:dock.width",
+            "settings:prop:reset:dock.width",
+        ] {
+            let _ = click_hit(
+                &mut win,
+                "settings:kb:rec:toggle_dock",
+                viewport,
+                &cfg,
+                &reg,
+                &theme,
+            );
+            assert!(win.is_recording(), "recorder active before {hit_id}");
+            let (_, out) = click_hit(&mut win, hit_id, viewport, &cfg, &reg, &theme);
+            if let SettingsOutcome::ApplyConfig { next, .. } = out {
+                cfg = *next;
+            }
+            assert!(!win.is_recording(), "{hit_id} must clear active recorder");
+        }
+
+        // Active text editor is cleared by clicking a keybind reset button.
+        cfg.keybinds.set_for(
+            KeybindAction::ToggleDock,
+            KeyChord::parse("Ctrl+Alt+D").unwrap(),
+            StageModKey::Super,
+        );
+        reg.set_config(cfg.keybinds.clone());
+        let _ = click_hit(
+            &mut win,
+            "settings:prop:edit:dock.width",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_editing_text());
+        let _ = click_hit(
+            &mut win,
+            "settings:kb:reset:toggle_dock",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(!win.is_editing_text());
+
+        // Clicking `scope_all` clears active editing on a scoped tab.
+        let _ = click_hit(
+            &mut win,
+            "settings:tab:behavior",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let _ = click_hit(
+            &mut win,
+            "settings:prop:edit:dock.width",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_editing_text());
+        let _ = click_hit(
+            &mut win,
+            "settings:search:scope_all",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(!win.is_editing_text());
     }
 }
