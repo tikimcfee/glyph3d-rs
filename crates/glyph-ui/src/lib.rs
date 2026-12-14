@@ -4,6 +4,7 @@
 //! used by both screen-space HUD layer surfaces and in-world window chrome/panels.
 
 pub mod chrome;
+pub mod dock;
 pub mod draw;
 pub mod layout;
 pub mod plugin_wire;
@@ -14,6 +15,10 @@ pub use chrome::{
     build_minimap, build_palette, build_perf_hud, build_status_bar, build_status_bar_ext,
     build_title_bar, build_window_frame, MinimapModel, MinimapWindow, MinimapWorkspace,
     PaletteModel, PerfHudModel, StatusBarModel, TitleBarModel,
+};
+pub use dock::{
+    build_dock_collapsed_tab, build_dock_sidebar, clamp_surface_scroll, DockSide, DockSidebarModel,
+    DockSurfaceEntry, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
 };
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};

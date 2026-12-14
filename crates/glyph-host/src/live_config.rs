@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use term_session::fs_watch::PathWatcher;
 
 use crate::anim::{AnimConfig, AnimConfigPatch};
+use crate::dock::{DockConfig, DockConfigPatch};
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
 pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
@@ -173,6 +174,7 @@ pub struct StageLiveConfig {
     pub wm: WmConfig,
     pub anim: AnimConfig,
     pub compose: ComposeConfig,
+    pub dock: DockConfig,
 }
 
 impl Default for StageLiveConfig {
@@ -183,12 +185,13 @@ impl Default for StageLiveConfig {
             wm: WmConfig::default(),
             anim: AnimConfig::default(),
             compose: ComposeConfig::default(),
+            dock: DockConfig::default(),
         }
     }
 }
 
 impl StageLiveConfig {
-    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`).
+    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`, `dock`).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref preset) = self.theme_preset {
             let _ = resolve_theme_preset(preset)?;
@@ -197,6 +200,7 @@ impl StageLiveConfig {
         self.wm.validate()?;
         self.anim.validate()?;
         self.compose.validate()?;
+        self.dock.validate()?;
         Ok(())
     }
 
@@ -217,6 +221,7 @@ pub struct StageConfigPatch {
     pub wm: Option<WmConfigPatch>,
     pub anim: Option<AnimConfigPatch>,
     pub compose: Option<ComposeConfigPatch>,
+    pub dock: Option<DockConfigPatch>,
 }
 
 impl StageConfigPatch {
@@ -252,6 +257,9 @@ impl StageConfigPatch {
         }
         if let Some(ref compose_patch) = self.compose {
             next.compose = compose_patch.apply_to(&next.compose)?;
+        }
+        if let Some(ref dock_patch) = self.dock {
+            next.dock = dock_patch.apply_to(&next.dock)?;
         }
         next.validate()?;
         Ok(next)
@@ -795,6 +803,7 @@ mod tests {
         assert!(StageConfigPatch::from_json_str(r#"{"anim": {"bogus": 1}}"#).is_err());
         assert!(StageConfigPatch::from_json_str(r#"{"theme": {"bogus": 1}}"#).is_err());
         assert!(StageConfigPatch::from_json_str(r#"{"compose": {"bogus": 1}}"#).is_err());
+        assert!(StageConfigPatch::from_json_str(r#"{"dock": {"bogus": 1}}"#).is_err());
 
         // Patch JSON rejecting invalid preset and invalid numeric values on apply.
         let invalid_preset = StageConfigPatch::from_json_str(r#"{"theme_preset": "nope"}"#)
@@ -812,6 +821,10 @@ mod tests {
         let invalid_anim = StageConfigPatch::from_json_str(r#"{"anim": {"pose_ease_rate": 0.0}}"#)
             .expect("parses as patch");
         assert!(invalid_anim.apply_to(&base).is_err());
+
+        let invalid_dock = StageConfigPatch::from_json_str(r#"{"dock": {"width": 999.0}}"#)
+            .expect("parses as patch");
+        assert!(invalid_dock.apply_to(&base).is_err());
     }
 
     #[test]
@@ -834,6 +847,12 @@ mod tests {
             "compose": {
                 "clear_color": "#101820",
                 "floor_grid": false
+            },
+            "dock": {
+                "side": "right",
+                "width": 310.0,
+                "collapsed": false,
+                "minimap_visible": false
             }
         }))
         .expect("parse patch");
@@ -852,6 +871,10 @@ mod tests {
             Color::parse_hex("#101820").unwrap().0
         );
         assert!(!merged.compose.floor_grid);
+        assert_eq!(merged.dock.side, glyph_ui::DockSide::Right);
+        assert_eq!(merged.dock.width, 310.0);
+        assert!(!merged.dock.collapsed);
+        assert!(!merged.dock.minimap_visible);
 
         // Subsequent partial theme patch preserves preset tokens and updates only specified key.
         let patch2 = StageConfigPatch::from_json_str(

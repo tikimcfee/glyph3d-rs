@@ -7,6 +7,7 @@ pub mod anim;
 pub mod app;
 pub mod clipboard;
 pub mod control_server;
+pub mod dock;
 pub mod drag;
 pub mod fleet_bridge;
 pub mod input;

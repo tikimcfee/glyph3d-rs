@@ -1,0 +1,1270 @@
+//! Host-side Stage dock sidebar configuration, WM layer synchronization, open-surface enumeration,
+//! and pointer interaction controller (resize-edge drag, left/right move drag, scroll, and clicks).
+
+use std::collections::HashSet;
+
+use glam::Vec2;
+use glyph_port::MouseButton;
+use glyph_ui::{
+    DockSide, DockSurfaceEntry, UiDrawList, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
+};
+use glyph_wm::{
+    LayerAnchor, LayerSurfaceId, OutputId, Rect2D, Window, WindowId, WmAction, WmState,
+};
+use serde::{Deserialize, Serialize};
+use winit::window::CursorIcon;
+
+use crate::input::parse_hud_hit_action;
+use crate::providers::HostProvider;
+
+/// Minimum expanded dock sidebar width in logical pixels.
+pub const DOCK_MIN_WIDTH: f32 = 180.0;
+/// Maximum expanded dock sidebar width in logical pixels.
+pub const DOCK_MAX_WIDTH: f32 = 480.0;
+/// Default expanded dock sidebar width in logical pixels.
+pub const DOCK_DEFAULT_WIDTH: f32 = 240.0;
+/// Maximum share of output logical width the expanded dock may occupy on narrow viewports.
+pub const DOCK_MAX_VIEWPORT_FRACTION: f32 = 0.45;
+/// Pointer drag distance (logical px) before a header press becomes a Left <-> Right move drag.
+pub const DOCK_MOVE_DEADZONE_PX: f32 = 6.0;
+
+/// Live-patchable and persistable configuration for the Stage dock sidebar and minimap toggle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    /// Which screen edge the dock sidebar attaches to (`left` or `right`).
+    pub side: DockSide,
+    /// Expanded sidebar width in logical pixels (`180.0..=480.0`).
+    pub width: f32,
+    /// Whether the dock sidebar is collapsed to its compact edge pull-tab.
+    pub collapsed: bool,
+    /// Whether the Stage minimap overlay is visible.
+    pub minimap_visible: bool,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            side: DockSide::Left,
+            width: DOCK_DEFAULT_WIDTH,
+            collapsed: false,
+            minimap_visible: true,
+        }
+    }
+}
+
+impl DockConfig {
+    /// Validate that `width` is finite and within [`DOCK_MIN_WIDTH`]..=[`DOCK_MAX_WIDTH`].
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.width.is_finite() || self.width < DOCK_MIN_WIDTH || self.width > DOCK_MAX_WIDTH {
+            return Err(format!(
+                "dock.width must be finite and in [{DOCK_MIN_WIDTH}, {DOCK_MAX_WIDTH}] (got {})",
+                self.width
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Partial JSON patch for [`DockConfig`] (`StageConfigPatch::dock`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DockConfigPatch {
+    pub side: Option<DockSide>,
+    pub width: Option<f32>,
+    pub collapsed: Option<bool>,
+    pub minimap_visible: Option<bool>,
+}
+
+impl DockConfigPatch {
+    /// Merge present fields onto `base` and validate the resulting [`DockConfig`].
+    pub fn apply_to(&self, base: &DockConfig) -> Result<DockConfig, String> {
+        let mut next = base.clone();
+        if let Some(side) = self.side {
+            next.side = side;
+        }
+        if let Some(width) = self.width {
+            next.width = width;
+        }
+        if let Some(collapsed) = self.collapsed {
+            next.collapsed = collapsed;
+        }
+        if let Some(minimap_visible) = self.minimap_visible {
+            next.minimap_visible = minimap_visible;
+        }
+        next.validate()?;
+        Ok(next)
+    }
+}
+
+/// Effective upper width limit for an output of logical width `viewport_width`.
+#[must_use]
+pub fn max_dock_width_for_viewport(viewport_width: f32) -> f32 {
+    if !viewport_width.is_finite() || viewport_width <= 0.0 {
+        return DOCK_MAX_WIDTH;
+    }
+    let viewport_cap = (viewport_width * DOCK_MAX_VIEWPORT_FRACTION).min(DOCK_MAX_WIDTH);
+    if viewport_width * 0.8 < DOCK_MIN_WIDTH {
+        (viewport_width * 0.8).max(1.0)
+    } else {
+        viewport_cap.max(DOCK_MIN_WIDTH)
+    }
+}
+
+/// Effective rendered/exclusive width for `configured_width` on an output of `viewport_width`.
+#[must_use]
+pub fn effective_dock_width(configured_width: f32, viewport_width: f32) -> f32 {
+    let base = if configured_width.is_finite() {
+        configured_width.clamp(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH)
+    } else {
+        DOCK_DEFAULT_WIDTH
+    };
+    let hi = max_dock_width_for_viewport(viewport_width);
+    let lo = DOCK_MIN_WIDTH.min(hi);
+    base.clamp(lo, hi)
+}
+
+/// Compute `(anchor, size, exclusive_zone)` for the dock's `LayerSurface` on an output of
+/// `viewport_width`.
+#[must_use]
+pub fn dock_layer_layout(cfg: &DockConfig, viewport_width: f32) -> (LayerAnchor, (f32, f32), f32) {
+    if cfg.collapsed {
+        let anchor = LayerAnchor {
+            top: false,
+            bottom: false,
+            left: cfg.side == DockSide::Left,
+            right: cfg.side == DockSide::Right,
+        };
+        (anchor, DOCK_COLLAPSED_TAB_SIZE, 0.0)
+    } else {
+        let anchor = match cfg.side {
+            DockSide::Left => LayerAnchor::LEFT_RAIL,
+            DockSide::Right => LayerAnchor::RIGHT_RAIL,
+        };
+        let w = effective_dock_width(cfg.width, viewport_width);
+        (anchor, (w, 0.0), w)
+    }
+}
+
+/// Synchronize one output's dock and minimap `LayerSurface` entries in `wm` to match `cfg`.
+///
+/// Returns `true` when any layer geometry or visibility changed.
+pub fn sync_output_dock_and_minimap_layers(
+    wm: &mut WmState,
+    dock_layer_id: LayerSurfaceId,
+    minimap_layer_id: LayerSurfaceId,
+    cfg: &DockConfig,
+) -> bool {
+    let mut changed = false;
+
+    if let Some(output_id) = wm.layers.get(&dock_layer_id).map(|l| l.output) {
+        let viewport_w = wm
+            .outputs
+            .get(&output_id)
+            .map_or(1600.0, |o| o.logical_size.0);
+        let (anchor, size, exclusive_zone) = dock_layer_layout(cfg, viewport_w);
+        if let Some(layer) = wm.layers.get_mut(&dock_layer_id) {
+            let geom_changed = layer.anchor != anchor
+                || (layer.size.0 - size.0).abs() > 1e-3
+                || (layer.size.1 - size.1).abs() > 1e-3
+                || (layer.exclusive_zone - exclusive_zone).abs() > 1e-3
+                || !layer.visible;
+            if geom_changed {
+                layer.anchor = anchor;
+                layer.size = size;
+                layer.exclusive_zone = exclusive_zone;
+                layer.visible = true;
+                changed = true;
+            }
+        }
+    }
+
+    if wm
+        .layers
+        .get(&minimap_layer_id)
+        .is_some_and(|l| l.visible != cfg.minimap_visible)
+    {
+        wm.dispatch(WmAction::SetLayerVisible {
+            id: minimap_layer_id,
+            visible: cfg.minimap_visible,
+        });
+        changed = true;
+    }
+
+    if changed {
+        wm.relayout_all();
+    }
+    changed
+}
+
+/// Compact uppercase kind badge for a host surface provider.
+#[must_use]
+pub fn provider_kind_badge(provider: Option<&HostProvider>, app_id: &str) -> String {
+    match provider {
+        Some(HostProvider::Terminal(t)) => {
+            if t.remote().is_some() {
+                "RMT".to_owned()
+            } else {
+                "TERM".to_owned()
+            }
+        }
+        Some(HostProvider::Scene3D(_)) => "REPO".to_owned(),
+        Some(HostProvider::Wayland(_)) => "APP".to_owned(),
+        Some(HostProvider::ExternalRing(_)) => "RING".to_owned(),
+        Some(HostProvider::RemoteStream(_)) => "STRM".to_owned(),
+        None => {
+            let clean: String = app_id
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(4)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if clean.is_empty() {
+                "WIN".to_owned()
+            } else {
+                clean
+            }
+        }
+    }
+}
+
+/// Enumerate every open window/surface hosted on `output_id` (across all workspaces, including
+/// inactive tabs in tabbed columns and floating windows) in deterministic workspace order.
+#[must_use]
+pub fn collect_dock_surfaces<F>(
+    wm: &WmState,
+    output_id: OutputId,
+    mut describe: F,
+) -> Vec<DockSurfaceEntry>
+where
+    F: FnMut(&Window) -> (String, Option<(String, [f32; 4])>),
+{
+    let Some(out) = wm.outputs.get(&output_id) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    let mut seen: HashSet<WindowId> = HashSet::new();
+
+    for &ws_id in &out.workspaces {
+        let Some(ws) = wm.workspaces.get(&ws_id) else {
+            continue;
+        };
+        let on_active_workspace = ws_id == out.active_workspace;
+
+        for wid in ws.layout.windows() {
+            if !seen.insert(wid) {
+                continue;
+            }
+            let Some(win) = wm.windows.get(&wid) else {
+                continue;
+            };
+            let (kind_badge, status_badge) = describe(win);
+            entries.push(DockSurfaceEntry {
+                window_id: wid.0,
+                workspace_id: ws_id.0,
+                workspace_name: ws.name.clone(),
+                on_active_workspace,
+                title: win.title.clone(),
+                kind_badge,
+                focused: win.flags.focused,
+                urgent: win.flags.urgent,
+                floating: false,
+                inactive_tab: !win.visible,
+                status_badge,
+            });
+        }
+
+        for &wid in &ws.floating {
+            if !seen.insert(wid) {
+                continue;
+            }
+            let Some(win) = wm.windows.get(&wid) else {
+                continue;
+            };
+            let (kind_badge, status_badge) = describe(win);
+            entries.push(DockSurfaceEntry {
+                window_id: wid.0,
+                workspace_id: ws_id.0,
+                workspace_name: ws.name.clone(),
+                on_active_workspace,
+                title: win.title.clone(),
+                kind_badge,
+                focused: win.flags.focused,
+                urgent: win.flags.urgent,
+                floating: true,
+                inactive_tab: false,
+                status_badge,
+            });
+        }
+    }
+
+    entries
+}
+
+/// High-level action emitted by [`DockController`] in response to pointer clicks/drags.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DockAction {
+    Wm(WmAction),
+    FocusSurface(WindowId),
+    CloseSurface(WindowId),
+    ToggleCollapse,
+    FlipSide,
+    SetSide(DockSide),
+    SetWidth(f32),
+    ToggleMinimap,
+    ToggleSettings,
+    SpawnTerminal,
+    SpawnRepoScene,
+    TogglePalette,
+}
+
+/// Outcome of routing one pointer event through [`DockController`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DockPointerOutcome {
+    pub consumed: bool,
+    pub actions: Vec<DockAction>,
+    pub cursor: Option<CursorIcon>,
+    pub config_mutated: bool,
+    pub redraw: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DockDragState {
+    Idle,
+    /// Press landed inside the dock on a non-drag region; swallow matching release.
+    ButtonCapture {
+        output: OutputId,
+        button: MouseButton,
+    },
+    /// Dragging the inner vertical edge to adjust sidebar width live.
+    Resize {
+        output: OutputId,
+        side: DockSide,
+        start_x: f32,
+        start_width: f32,
+        original_width: f32,
+    },
+    /// Left press landed on the header move grip; promotes to `MoveSide` past deadzone.
+    PendingMove {
+        output: OutputId,
+        start_pt: Vec2,
+        original_side: DockSide,
+    },
+    /// Actively dragging the dock across the viewport midpoint to snap Left <-> Right.
+    MoveSide {
+        output: OutputId,
+        original_side: DockSide,
+    },
+}
+
+/// Pure, deterministic Stage dock sidebar controller (config + resize/move drag + scroll).
+#[derive(Clone, Debug)]
+pub struct DockController {
+    config: DockConfig,
+    surface_scroll: usize,
+    drag: DockDragState,
+}
+
+impl Default for DockController {
+    fn default() -> Self {
+        Self::new(DockConfig::default())
+    }
+}
+
+/// Test whether `screen_px` lies on the expanded dock's inner resize edge.
+#[must_use]
+pub fn is_on_dock_resize_edge(side: DockSide, dock_rect: Rect2D, screen_px: Vec2) -> bool {
+    if !dock_rect.contains(screen_px) || dock_rect.width <= 0.0 || dock_rect.height <= 0.0 {
+        return false;
+    }
+    let edge_w = DOCK_RESIZE_EDGE_PX.min(dock_rect.width * 0.25);
+    match side {
+        DockSide::Left => screen_px.x >= dock_rect.right() - edge_w,
+        DockSide::Right => screen_px.x <= dock_rect.x + edge_w,
+    }
+}
+
+/// Parse a dock hit-box id emitted by `glyph_ui::build_dock_sidebar` / `build_dock_collapsed_tab`.
+#[must_use]
+pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
+    match hit_id {
+        "dock:toggle_collapse" => return Some(DockAction::ToggleCollapse),
+        "dock:flip_side" => return Some(DockAction::FlipSide),
+        "dock:toggle_minimap" => return Some(DockAction::ToggleMinimap),
+        "dock:toggle_settings" => return Some(DockAction::ToggleSettings),
+        "dock:spawn_terminal" => return Some(DockAction::SpawnTerminal),
+        "dock:spawn_repo" => return Some(DockAction::SpawnRepoScene),
+        "dock:toggle_palette" => return Some(DockAction::TogglePalette),
+        _ => {}
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:win:") {
+        let id = rest.parse::<u64>().ok()?;
+        return Some(DockAction::FocusSurface(WindowId(id)));
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:close:") {
+        let id = rest.parse::<u64>().ok()?;
+        return Some(DockAction::CloseSurface(WindowId(id)));
+    }
+    parse_hud_hit_action(hit_id).map(DockAction::Wm)
+}
+
+impl DockController {
+    /// Construct a dock controller from initial validated [`DockConfig`].
+    #[must_use]
+    pub fn new(config: DockConfig) -> Self {
+        Self {
+            config,
+            surface_scroll: 0,
+            drag: DockDragState::Idle,
+        }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &DockConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: DockConfig) {
+        if config != self.config {
+            self.drag = DockDragState::Idle;
+        }
+        self.config = config;
+    }
+
+    #[must_use]
+    pub fn surface_scroll(&self) -> usize {
+        self.surface_scroll
+    }
+
+    /// Whether a dock pointer capture, resize drag, or side-move drag is active.
+    #[must_use]
+    pub fn is_pointer_active(&self) -> bool {
+        !matches!(self.drag, DockDragState::Idle)
+    }
+
+    /// Whether a resize or Left <-> Right move drag is actively underway (cancellable by `Escape`).
+    #[must_use]
+    pub fn is_dragging(&self) -> bool {
+        matches!(
+            self.drag,
+            DockDragState::Resize { .. }
+                | DockDragState::PendingMove { .. }
+                | DockDragState::MoveSide { .. }
+        )
+    }
+
+    /// Whether the user is actively moving the dock Left <-> Right.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        matches!(self.drag, DockDragState::MoveSide { .. })
+    }
+
+    /// Whether the user is actively dragging the inner resize edge.
+    #[must_use]
+    pub fn is_resizing(&self) -> bool {
+        matches!(self.drag, DockDragState::Resize { .. })
+    }
+
+    /// Toggle dock collapsed <-> expanded.
+    pub fn toggle_collapsed(&mut self) -> bool {
+        self.config.collapsed = !self.config.collapsed;
+        self.drag = DockDragState::Idle;
+        self.config.collapsed
+    }
+
+    /// Toggle minimap visibility.
+    pub fn toggle_minimap(&mut self) -> bool {
+        self.config.minimap_visible = !self.config.minimap_visible;
+        self.config.minimap_visible
+    }
+
+    /// Flip docked side (`Left <-> Right`).
+    pub fn flip_side(&mut self) -> DockSide {
+        self.config.side = self.config.side.flipped();
+        self.config.side
+    }
+
+    /// Cancel an active resize/move drag (e.g. on `Escape`) and restore the pre-drag width/side.
+    /// Returns `true` if a drag was active and cancelled.
+    pub fn cancel_drag_revert(&mut self) -> bool {
+        match std::mem::replace(&mut self.drag, DockDragState::Idle) {
+            DockDragState::Resize { original_width, .. } => {
+                self.config.width = original_width;
+                true
+            }
+            DockDragState::PendingMove { original_side, .. }
+            | DockDragState::MoveSide { original_side, .. } => {
+                self.config.side = original_side;
+                true
+            }
+            DockDragState::ButtonCapture { .. } | DockDragState::Idle => false,
+        }
+    }
+
+    /// Clear any active pointer capture/drag on window blur or output close (keeping current width/side).
+    pub fn clear_interaction(&mut self) -> bool {
+        let was_active = self.is_pointer_active();
+        self.drag = DockDragState::Idle;
+        was_active
+    }
+
+    /// Clear active interaction if it belonged to a closed `output_id`.
+    pub fn clear_output(&mut self, output_id: OutputId) {
+        let matches = match self.drag {
+            DockDragState::Idle => false,
+            DockDragState::ButtonCapture { output, .. }
+            | DockDragState::Resize { output, .. }
+            | DockDragState::PendingMove { output, .. }
+            | DockDragState::MoveSide { output, .. } => output == output_id,
+        };
+        if matches {
+            self.drag = DockDragState::Idle;
+        }
+    }
+
+    /// Cursor icon hint when hovering `screen_px` over `dock_rect` (or during an active dock drag).
+    /// Returns `None` when idle and outside `dock_rect`.
+    #[must_use]
+    pub fn hover_cursor(
+        &self,
+        dock_rect: Option<Rect2D>,
+        dock_draw_list: Option<&UiDrawList>,
+        screen_px: Vec2,
+    ) -> Option<CursorIcon> {
+        match self.drag {
+            DockDragState::Resize { .. } => return Some(CursorIcon::EwResize),
+            DockDragState::MoveSide { .. } => return Some(CursorIcon::Grabbing),
+            DockDragState::PendingMove { .. } => return Some(CursorIcon::Grab),
+            DockDragState::ButtonCapture { .. } => return Some(CursorIcon::Default),
+            DockDragState::Idle => {}
+        }
+        let rect = dock_rect?;
+        if !rect.contains(screen_px) {
+            return None;
+        }
+        if !self.config.collapsed && is_on_dock_resize_edge(self.config.side, rect, screen_px) {
+            return Some(CursorIcon::EwResize);
+        }
+        if let Some(dl) = dock_draw_list {
+            let lx = screen_px.x - rect.x;
+            let ly = screen_px.y - rect.y;
+            match dl.hit_test(lx, ly) {
+                Some("dock:resize_edge") if !self.config.collapsed => {
+                    return Some(CursorIcon::EwResize);
+                }
+                Some("dock:drag_move") => return Some(CursorIcon::Grab),
+                Some(id) if id != "dock:surface_list" => return Some(CursorIcon::Pointer),
+                _ => {}
+            }
+        }
+        Some(CursorIcon::Default)
+    }
+
+    /// Handle a mouse button press at `screen_px`.
+    pub fn on_mouse_press(
+        &mut self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        dock_rect: Option<Rect2D>,
+        dock_draw_list: Option<&UiDrawList>,
+        button: MouseButton,
+    ) -> DockPointerOutcome {
+        if self.is_pointer_active() {
+            let captured_btn = match self.drag {
+                DockDragState::ButtonCapture { button: b, .. } => b,
+                _ => MouseButton::Left,
+            };
+            return DockPointerOutcome {
+                consumed: button == captured_btn,
+                cursor: self.hover_cursor(dock_rect, dock_draw_list, screen_px),
+                ..DockPointerOutcome::default()
+            };
+        }
+        let Some(rect) = dock_rect else {
+            return DockPointerOutcome::default();
+        };
+        if !rect.contains(screen_px) {
+            return DockPointerOutcome::default();
+        }
+        // Any click inside the dock surface is captured so neither press nor release leaks below.
+        if button != MouseButton::Left {
+            self.drag = DockDragState::ButtonCapture {
+                output: output_id,
+                button,
+            };
+            return DockPointerOutcome {
+                consumed: true,
+                ..DockPointerOutcome::default()
+            };
+        }
+
+        let lx = screen_px.x - rect.x;
+        let ly = screen_px.y - rect.y;
+        let hit_id = dock_draw_list.and_then(|dl| dl.hit_test(lx, ly));
+
+        if !self.config.collapsed
+            && (is_on_dock_resize_edge(self.config.side, rect, screen_px)
+                || hit_id == Some("dock:resize_edge"))
+        {
+            let start_width = effective_dock_width(self.config.width, viewport.0);
+            self.drag = DockDragState::Resize {
+                output: output_id,
+                side: self.config.side,
+                start_x: screen_px.x,
+                start_width,
+                original_width: self.config.width,
+            };
+            return DockPointerOutcome {
+                consumed: true,
+                actions: Vec::new(),
+                cursor: Some(CursorIcon::EwResize),
+                config_mutated: false,
+                redraw: true,
+            };
+        }
+
+        if hit_id == Some("dock:drag_move") && !self.config.collapsed {
+            self.drag = DockDragState::PendingMove {
+                output: output_id,
+                start_pt: screen_px,
+                original_side: self.config.side,
+            };
+            return DockPointerOutcome {
+                consumed: true,
+                actions: Vec::new(),
+                cursor: Some(CursorIcon::Grab),
+                config_mutated: false,
+                redraw: false,
+            };
+        }
+
+        self.drag = DockDragState::ButtonCapture {
+            output: output_id,
+            button: MouseButton::Left,
+        };
+        let mut actions = Vec::new();
+        let mut config_mutated = false;
+
+        if let Some(action) = hit_id.and_then(parse_dock_hit_action) {
+            match &action {
+                DockAction::ToggleCollapse => {
+                    self.config.collapsed = !self.config.collapsed;
+                    config_mutated = true;
+                }
+                DockAction::FlipSide => {
+                    self.config.side = self.config.side.flipped();
+                    config_mutated = true;
+                }
+                DockAction::ToggleMinimap => {
+                    self.config.minimap_visible = !self.config.minimap_visible;
+                    config_mutated = true;
+                }
+                _ => {}
+            }
+            actions.push(action);
+        }
+
+        DockPointerOutcome {
+            consumed: true,
+            actions,
+            cursor: Some(CursorIcon::Default),
+            config_mutated,
+            redraw: true,
+        }
+    }
+
+    /// Handle cursor motion while a dock interaction may be active.
+    pub fn on_mouse_move(
+        &mut self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+    ) -> DockPointerOutcome {
+        match self.drag {
+            DockDragState::Idle => DockPointerOutcome::default(),
+            DockDragState::ButtonCapture { output, .. } if output == output_id => {
+                DockPointerOutcome {
+                    consumed: true,
+                    cursor: Some(CursorIcon::Default),
+                    ..DockPointerOutcome::default()
+                }
+            }
+            DockDragState::Resize {
+                output,
+                side,
+                start_x,
+                start_width,
+                ..
+            } if output == output_id => {
+                let dx = screen_px.x - start_x;
+                let raw = match side {
+                    DockSide::Left => start_width + dx,
+                    DockSide::Right => start_width - dx,
+                };
+                let max_w = max_dock_width_for_viewport(viewport.0);
+                let min_w = DOCK_MIN_WIDTH.min(max_w);
+                let next_w = raw.clamp(min_w, max_w).round();
+                let mut actions = Vec::new();
+                let mut config_mutated = false;
+                if (next_w - self.config.width).abs() > 0.25 {
+                    self.config.width = next_w;
+                    config_mutated = true;
+                    actions.push(DockAction::SetWidth(next_w));
+                }
+                DockPointerOutcome {
+                    consumed: true,
+                    actions,
+                    cursor: Some(CursorIcon::EwResize),
+                    config_mutated,
+                    redraw: true,
+                }
+            }
+            DockDragState::PendingMove {
+                output,
+                start_pt,
+                original_side,
+            } if output == output_id => {
+                if (screen_px - start_pt).length() < DOCK_MOVE_DEADZONE_PX {
+                    return DockPointerOutcome {
+                        consumed: true,
+                        cursor: Some(CursorIcon::Grab),
+                        ..DockPointerOutcome::default()
+                    };
+                }
+                self.drag = DockDragState::MoveSide {
+                    output,
+                    original_side,
+                };
+                self.apply_move_side(screen_px, viewport)
+            }
+            DockDragState::MoveSide { output, .. } if output == output_id => {
+                self.apply_move_side(screen_px, viewport)
+            }
+            _ => DockPointerOutcome {
+                consumed: true,
+                ..DockPointerOutcome::default()
+            },
+        }
+    }
+
+    fn apply_move_side(&mut self, screen_px: Vec2, viewport: (f32, f32)) -> DockPointerOutcome {
+        let mid_x = viewport.0 * 0.5;
+        let target_side = if screen_px.x < mid_x {
+            DockSide::Left
+        } else {
+            DockSide::Right
+        };
+        let mut actions = Vec::new();
+        let mut config_mutated = false;
+        if target_side != self.config.side {
+            self.config.side = target_side;
+            config_mutated = true;
+            actions.push(DockAction::SetSide(target_side));
+        }
+        DockPointerOutcome {
+            consumed: true,
+            actions,
+            cursor: Some(CursorIcon::Grabbing),
+            config_mutated,
+            redraw: true,
+        }
+    }
+
+    /// Handle mouse button release.
+    pub fn on_mouse_release(&mut self, button: MouseButton) -> DockPointerOutcome {
+        if !self.is_pointer_active() {
+            return DockPointerOutcome::default();
+        }
+        let expected_button = match self.drag {
+            DockDragState::ButtonCapture { button: b, .. } => b,
+            _ => MouseButton::Left,
+        };
+        if button != expected_button {
+            return DockPointerOutcome::default();
+        }
+        let was_drag = self.is_dragging();
+        self.drag = DockDragState::Idle;
+        DockPointerOutcome {
+            consumed: true,
+            actions: Vec::new(),
+            cursor: Some(CursorIcon::Default),
+            config_mutated: false,
+            redraw: was_drag,
+        }
+    }
+
+    /// Handle mouse wheel over the dock surface: scrolls the open-surfaces list and consumes
+    /// scroll events over the dock so they never leak to windows behind it.
+    pub fn on_mouse_wheel(
+        &mut self,
+        screen_px: Vec2,
+        dock_rect: Option<Rect2D>,
+        dy: f32,
+        total_surfaces: usize,
+    ) -> bool {
+        let Some(rect) = dock_rect else {
+            return false;
+        };
+        if !rect.contains(screen_px) {
+            return false;
+        }
+        if !self.config.collapsed && total_surfaces > 0 && dy.is_finite() && dy.abs() > 1e-4 {
+            let step = dy.abs().ceil().clamp(1.0, 4.0) as usize;
+            if dy < 0.0 {
+                self.surface_scroll = self
+                    .surface_scroll
+                    .saturating_add(step)
+                    .min(total_surfaces.saturating_sub(1));
+            } else {
+                self.surface_scroll = self.surface_scroll.saturating_sub(step);
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glyph_ui::{build_dock_collapsed_tab, build_dock_sidebar, DockSidebarModel, ThemeTokens};
+    use glyph_wm::{KeyboardInteractivity, LayerZ, SurfaceId, WindowSpec, WmState, WorkspaceId};
+
+    use super::*;
+
+    fn test_wm_with_dock_and_minimap() -> (WmState, OutputId, LayerSurfaceId, LayerSurfaceId) {
+        let mut wm = WmState::new();
+        let (out, _ws) = wm.add_output("DP-1", (1440.0, 900.0), 1.0);
+        let cfg = DockConfig::default();
+        let (anchor, size, excl) = dock_layer_layout(&cfg, 1440.0);
+        let dock_id = wm
+            .add_layer_surface(
+                out,
+                SurfaceId(1001),
+                LayerZ::Top,
+                anchor,
+                size,
+                [0.0; 4],
+                excl,
+                KeyboardInteractivity::None,
+            )
+            .expect("dock layer");
+        let minimap_id = wm
+            .add_layer_surface(
+                out,
+                SurfaceId(1002),
+                LayerZ::Overlay,
+                LayerAnchor {
+                    top: false,
+                    bottom: true,
+                    left: false,
+                    right: true,
+                },
+                (240.0, 128.0),
+                [0.0, 12.0, 12.0, 0.0],
+                0.0,
+                KeyboardInteractivity::None,
+            )
+            .expect("minimap layer");
+        (wm, out, dock_id, minimap_id)
+    }
+
+    #[test]
+    fn dock_config_validation_and_patch_round_trip() {
+        let base = DockConfig::default();
+        assert!(base.validate().is_ok());
+
+        let mut bad_low = base.clone();
+        bad_low.width = DOCK_MIN_WIDTH - 1.0;
+        assert!(bad_low.validate().is_err());
+
+        let mut bad_high = base.clone();
+        bad_high.width = DOCK_MAX_WIDTH + 1.0;
+        assert!(bad_high.validate().is_err());
+
+        let mut bad_nan = base.clone();
+        bad_nan.width = f32::NAN;
+        assert!(bad_nan.validate().is_err());
+
+        let patch: DockConfigPatch = serde_json::from_str(
+            r#"{"side": "right", "width": 320.0, "collapsed": true, "minimap_visible": false}"#,
+        )
+        .expect("valid patch");
+        let next = patch.apply_to(&base).expect("apply patch");
+        assert_eq!(next.side, DockSide::Right);
+        assert_eq!(next.width, 320.0);
+        assert!(next.collapsed);
+        assert!(!next.minimap_visible);
+
+        // Unknown field must be rejected (`deny_unknown_fields`).
+        assert!(serde_json::from_str::<DockConfigPatch>(r#"{"bogus": 1}"#).is_err());
+    }
+
+    #[test]
+    fn layer_sync_updates_working_area_shifts_minimap_and_toggles_visibility() {
+        let (mut wm, out, dock_id, minimap_id) = test_wm_with_dock_and_minimap();
+
+        // Default Left 240px: working area starts at x=240, width=1200; minimap at right edge.
+        let (wa, placed) = wm.layers_for_output(out);
+        assert_eq!(wa, Rect2D::new(240.0, 0.0, 1200.0, 900.0));
+        let map_left = placed.iter().find(|p| p.id == minimap_id).unwrap();
+        assert!((map_left.rect.x - (1440.0 - 12.0 - 240.0)).abs() < 1e-3);
+
+        // Dock Right 300px: working area x=0, width=1140; minimap shifts left of right dock!
+        let mut cfg = DockConfig {
+            side: DockSide::Right,
+            width: 300.0,
+            collapsed: false,
+            minimap_visible: true,
+        };
+        assert!(sync_output_dock_and_minimap_layers(
+            &mut wm, dock_id, minimap_id, &cfg
+        ));
+        let (wa, placed) = wm.layers_for_output(out);
+        assert_eq!(wa, Rect2D::new(0.0, 0.0, 1140.0, 900.0));
+        let map_right = placed.iter().find(|p| p.id == minimap_id).unwrap();
+        assert!(
+            (map_right.rect.x - (1440.0 - 300.0 - 12.0 - 240.0)).abs() < 1e-3,
+            "minimap must clear right dock: {:?}",
+            map_right.rect
+        );
+
+        // Hide minimap: minimap disappears from placed layers completely.
+        cfg.minimap_visible = false;
+        assert!(sync_output_dock_and_minimap_layers(
+            &mut wm, dock_id, minimap_id, &cfg
+        ));
+        let (_, placed) = wm.layers_for_output(out);
+        assert!(placed.iter().all(|p| p.id != minimap_id));
+
+        // Collapse dock: full 1440x900 working area reclaimed, pull-tab vertically centered on right.
+        cfg.collapsed = true;
+        assert!(sync_output_dock_and_minimap_layers(
+            &mut wm, dock_id, minimap_id, &cfg
+        ));
+        let (wa, placed) = wm.layers_for_output(out);
+        assert_eq!(wa, Rect2D::new(0.0, 0.0, 1440.0, 900.0));
+        let tab = placed.iter().find(|p| p.id == dock_id).unwrap();
+        assert!((tab.rect.width - DOCK_COLLAPSED_TAB_SIZE.0).abs() < 1e-3);
+        assert!((tab.rect.height - DOCK_COLLAPSED_TAB_SIZE.1).abs() < 1e-3);
+        assert!((tab.rect.x - (1440.0 - DOCK_COLLAPSED_TAB_SIZE.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn resize_drag_clamps_width_both_sides_and_escape_reverts() {
+        let mut ctrl = DockController::new(DockConfig::default());
+        let out = OutputId(1);
+        let viewport = (1440.0, 900.0);
+        let dock_rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
+
+        // Hover on right inner edge of left dock shows EwResize.
+        assert_eq!(
+            ctrl.hover_cursor(Some(dock_rect), None, Vec2::new(238.0, 400.0)),
+            Some(CursorIcon::EwResize)
+        );
+
+        // Press on inner edge starts resize drag.
+        let ev = ctrl.on_mouse_press(
+            out,
+            Vec2::new(238.0, 400.0),
+            viewport,
+            Some(dock_rect),
+            None,
+            MouseButton::Left,
+        );
+        assert!(ev.consumed);
+        assert!(ctrl.is_resizing());
+
+        // Drag right by +100px -> width 340.
+        let mv = ctrl.on_mouse_move(out, Vec2::new(338.0, 400.0), viewport);
+        assert!(mv.consumed && mv.config_mutated);
+        assert_eq!(ctrl.config().width, 340.0);
+
+        // Drag way past max -> clamps to DOCK_MAX_WIDTH (480).
+        let _ = ctrl.on_mouse_move(out, Vec2::new(900.0, 400.0), viewport);
+        assert_eq!(ctrl.config().width, DOCK_MAX_WIDTH);
+
+        // Escape cancels and reverts to pre-drag width (240).
+        assert!(ctrl.cancel_drag_revert());
+        assert!(!ctrl.is_pointer_active());
+        assert_eq!(ctrl.config().width, 240.0);
+
+        // Right-docked resize: dragging LEFT widens the sidebar.
+        ctrl.flip_side();
+        let right_rect = Rect2D::new(1440.0 - 240.0, 0.0, 240.0, 900.0);
+        let ev = ctrl.on_mouse_press(
+            out,
+            Vec2::new(1440.0 - 238.0, 300.0),
+            viewport,
+            Some(right_rect),
+            None,
+            MouseButton::Left,
+        );
+        assert!(ev.consumed && ctrl.is_resizing());
+        let mv = ctrl.on_mouse_move(out, Vec2::new(1440.0 - 318.0, 300.0), viewport);
+        assert!(mv.config_mutated);
+        assert_eq!(ctrl.config().width, 320.0);
+        let rel = ctrl.on_mouse_release(MouseButton::Left);
+        assert!(rel.consumed && !ctrl.is_pointer_active());
+        assert_eq!(ctrl.config().width, 320.0);
+    }
+
+    #[test]
+    fn header_drag_moves_dock_left_and_right_across_midpoint() {
+        let theme = ThemeTokens::dark();
+        let mut ctrl = DockController::new(DockConfig::default());
+        let out = OutputId(1);
+        let viewport = (1440.0, 900.0);
+        let dock_rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
+        let dl = build_dock_sidebar(&DockSidebarModel::default(), (240.0, 900.0), &theme);
+        let grip = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:drag_move")
+            .unwrap();
+        let start = Vec2::new(grip.rect[0] + 20.0, grip.rect[1] + grip.rect[3] * 0.5);
+
+        assert_eq!(
+            ctrl.hover_cursor(Some(dock_rect), Some(&dl), start),
+            Some(CursorIcon::Grab)
+        );
+        let ev = ctrl.on_mouse_press(
+            out,
+            start,
+            viewport,
+            Some(dock_rect),
+            Some(&dl),
+            MouseButton::Left,
+        );
+        assert!(ev.consumed);
+
+        // Moving past viewport midpoint snaps to Right.
+        let mv = ctrl.on_mouse_move(out, Vec2::new(900.0, start.y), viewport);
+        assert!(mv.consumed && mv.config_mutated);
+        assert_eq!(ctrl.config().side, DockSide::Right);
+        assert_eq!(mv.actions, vec![DockAction::SetSide(DockSide::Right)]);
+        assert!(ctrl.is_moving());
+
+        // Moving back left of midpoint snaps back to Left.
+        let mv2 = ctrl.on_mouse_move(out, Vec2::new(300.0, start.y), viewport);
+        assert!(mv2.config_mutated);
+        assert_eq!(ctrl.config().side, DockSide::Left);
+
+        let _ = ctrl.on_mouse_release(MouseButton::Left);
+        assert!(!ctrl.is_pointer_active());
+    }
+
+    #[test]
+    fn dock_button_clicks_and_collapsed_tab_expand_dispatch_cleanly() {
+        let theme = ThemeTokens::dark();
+        let mut ctrl = DockController::new(DockConfig::default());
+        let out = OutputId(1);
+        let viewport = (1440.0, 900.0);
+        let dock_rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
+        let model = DockSidebarModel {
+            workspaces: vec![(1, "main".into(), true, false)],
+            minimap_visible: true,
+            surfaces: vec![DockSurfaceEntry {
+                window_id: 42,
+                workspace_id: 1,
+                workspace_name: "main".into(),
+                on_active_workspace: true,
+                title: "shell".into(),
+                kind_badge: "TERM".into(),
+                focused: true,
+                ..DockSurfaceEntry::default()
+            }],
+            ..DockSidebarModel::default()
+        };
+        let dl = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+
+        let click_id = |ctrl: &mut DockController, id: &str| {
+            let hb = dl.hit_boxes.iter().find(|h| h.id == id).expect(id);
+            let pt = Vec2::new(hb.rect[0] + hb.rect[2] * 0.5, hb.rect[1] + hb.rect[3] * 0.5);
+            let res = ctrl.on_mouse_press(
+                out,
+                pt,
+                viewport,
+                Some(dock_rect),
+                Some(&dl),
+                MouseButton::Left,
+            );
+            let _ = ctrl.on_mouse_release(MouseButton::Left);
+            res
+        };
+
+        let r = click_id(&mut ctrl, "dock:toggle_minimap");
+        assert_eq!(r.actions, vec![DockAction::ToggleMinimap]);
+        assert!(!ctrl.config().minimap_visible);
+
+        let r = click_id(&mut ctrl, "dock:toggle_settings");
+        assert_eq!(r.actions, vec![DockAction::ToggleSettings]);
+
+        let r = click_id(&mut ctrl, "dock:close:42");
+        assert_eq!(r.actions, vec![DockAction::CloseSurface(WindowId(42))]);
+
+        let r = click_id(&mut ctrl, "ws:1");
+        assert_eq!(
+            r.actions,
+            vec![DockAction::Wm(WmAction::SwitchWorkspace(WorkspaceId(1)))]
+        );
+
+        let r = click_id(&mut ctrl, "dock:toggle_collapse");
+        assert_eq!(r.actions, vec![DockAction::ToggleCollapse]);
+        assert!(ctrl.config().collapsed);
+
+        // Clicking collapsed pull-tab expands dock back.
+        let tab_dl =
+            build_dock_collapsed_tab(DockSide::Left, false, DOCK_COLLAPSED_TAB_SIZE, &theme);
+        let tab_rect = Rect2D::new(
+            0.0,
+            422.0,
+            DOCK_COLLAPSED_TAB_SIZE.0,
+            DOCK_COLLAPSED_TAB_SIZE.1,
+        );
+        let exp = ctrl.on_mouse_press(
+            out,
+            Vec2::new(11.0, 450.0),
+            viewport,
+            Some(tab_rect),
+            Some(&tab_dl),
+            MouseButton::Left,
+        );
+        assert_eq!(exp.actions, vec![DockAction::ToggleCollapse]);
+        assert!(!ctrl.config().collapsed);
+        let _ = ctrl.on_mouse_release(MouseButton::Left);
+    }
+
+    #[test]
+    fn wheel_scroll_advances_and_clamps_without_leaking() {
+        let mut ctrl = DockController::new(DockConfig::default());
+        let rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
+
+        assert!(!ctrl.on_mouse_wheel(Vec2::new(400.0, 400.0), Some(rect), -1.0, 10));
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -2.0, 10));
+        assert_eq!(ctrl.surface_scroll(), 2);
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 1.0, 10));
+        assert_eq!(ctrl.surface_scroll(), 1);
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 5.0, 10));
+        assert_eq!(ctrl.surface_scroll(), 0);
+    }
+
+    #[test]
+    fn collect_dock_surfaces_enumerates_tiled_tabs_floating_and_multiple_workspaces() {
+        let mut wm = WmState::new();
+        let (out, _ws) = wm.add_output("DP-1", (1440.0, 900.0), 1.0);
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(1), "shell-1", "term"))
+            .unwrap();
+        let w2 = wm
+            .open_window(WindowSpec::new(SurfaceId(2), "shell-2", "term"))
+            .unwrap();
+        // Stack w2 into w1's column and enable tabbed mode so one becomes an inactive tab.
+        wm.dispatch(WmAction::ConsumeOrExpel(glyph_wm::Side::Left));
+        wm.dispatch(WmAction::ToggleTabbed);
+
+        // Add a floating window on workspace 2.
+        wm.dispatch(WmAction::CreateWorkspace {
+            output: out,
+            name: "work".into(),
+        });
+        let w3 = wm
+            .open_window(WindowSpec::new(SurfaceId(3), "repo", "glyph.repo"))
+            .unwrap();
+        wm.dispatch(WmAction::ToggleFloating);
+
+        let surfaces = collect_dock_surfaces(&wm, out, |w| (w.app_id.to_uppercase(), None));
+        assert_eq!(surfaces.len(), 3);
+        let ids: Vec<u64> = surfaces.iter().map(|s| s.window_id).collect();
+        assert!(ids.contains(&w1.0));
+        assert!(ids.contains(&w2.0));
+        assert!(ids.contains(&w3.0));
+        assert!(
+            surfaces.iter().any(|s| s.inactive_tab),
+            "inactive tab must still appear in open surfaces list"
+        );
+        let s3 = surfaces.iter().find(|s| s.window_id == w3.0).unwrap();
+        assert!(s3.floating);
+        assert!(s3.on_active_workspace);
+        let s1 = surfaces.iter().find(|s| s.window_id == w1.0).unwrap();
+        assert!(!s1.on_active_workspace);
+    }
+
+    #[test]
+    fn focus_loss_escape_move_revert_narrow_viewport_and_non_left_capture() {
+        let theme = ThemeTokens::dark();
+        let mut ctrl = DockController::new(DockConfig::default());
+        let out = OutputId(1);
+        let viewport = (1440.0, 900.0);
+        let dock_rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
+        let dl = build_dock_sidebar(&DockSidebarModel::default(), (240.0, 900.0), &theme);
+        let grip = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:drag_move")
+            .unwrap();
+        let start = Vec2::new(grip.rect[0] + 20.0, grip.rect[1] + grip.rect[3] * 0.5);
+
+        // Start header move, drag across midpoint to Right, then cancel via Escape -> reverts Left.
+        let _ = ctrl.on_mouse_press(
+            out,
+            start,
+            viewport,
+            Some(dock_rect),
+            Some(&dl),
+            MouseButton::Left,
+        );
+        let _ = ctrl.on_mouse_move(out, Vec2::new(1000.0, start.y), viewport);
+        assert_eq!(ctrl.config().side, DockSide::Right);
+        assert!(ctrl.cancel_drag_revert());
+        assert_eq!(ctrl.config().side, DockSide::Left);
+        assert!(!ctrl.is_pointer_active());
+
+        // Blur / focus-loss (`clear_interaction`) cleanly cancels resize drag keeping current width.
+        let _ = ctrl.on_mouse_press(
+            out,
+            Vec2::new(238.0, 400.0),
+            viewport,
+            Some(dock_rect),
+            None,
+            MouseButton::Left,
+        );
+        let _ = ctrl.on_mouse_move(out, Vec2::new(300.0, 400.0), viewport);
+        assert!(ctrl.is_resizing());
+        assert!(ctrl.clear_interaction());
+        assert!(!ctrl.is_pointer_active());
+        assert_eq!(ctrl.config().width, 302.0);
+
+        // Output close clears drag scoped to that output only.
+        let _ = ctrl.on_mouse_press(
+            out,
+            Vec2::new(238.0, 400.0),
+            viewport,
+            Some(dock_rect),
+            None,
+            MouseButton::Left,
+        );
+        ctrl.clear_output(OutputId(99));
+        assert!(ctrl.is_pointer_active());
+        ctrl.clear_output(out);
+        assert!(!ctrl.is_pointer_active());
+
+        // Right-click inside dock captures press AND matching release so nothing leaks.
+        let rc = ctrl.on_mouse_press(
+            out,
+            Vec2::new(80.0, 200.0),
+            viewport,
+            Some(dock_rect),
+            Some(&dl),
+            MouseButton::Right,
+        );
+        assert!(rc.consumed && ctrl.is_pointer_active());
+        assert!(!ctrl.on_mouse_release(MouseButton::Left).consumed);
+        assert!(ctrl.on_mouse_release(MouseButton::Right).consumed);
+        assert!(!ctrl.is_pointer_active());
+
+        // Narrow viewport caps effective dock width cleanly so windows keep workspace area.
+        assert!(effective_dock_width(480.0, 600.0) <= 600.0 * DOCK_MAX_VIEWPORT_FRACTION + 1e-3);
+        assert_eq!(provider_kind_badge(None, "firefox"), "FIRE");
+        assert_eq!(provider_kind_badge(None, ""), "WIN");
+    }
+}

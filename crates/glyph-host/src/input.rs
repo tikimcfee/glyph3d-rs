@@ -45,6 +45,12 @@ pub enum HostKeyCommand {
     KillApp(u32),
     /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
     TogglePerfHud,
+    /// Collapse or expand the Stage dock sidebar (`Mod+\`).
+    ToggleDock,
+    /// Show or hide the Stage minimap overlay (`Mod+M`).
+    ToggleMinimap,
+    /// Open or close the floating Stage Settings window (`Mod+,`).
+    ToggleSettings,
 }
 
 /// Convert `winit::keyboard::ModifiersState` into `glyph_port::Modifiers`.
@@ -138,6 +144,9 @@ pub fn match_wm_keybind(
 
         (KeyCode::Digit0, false) => HostKeyCommand::ResetCamera,
         (KeyCode::F1, false) => HostKeyCommand::TogglePerfHud,
+        (KeyCode::Backslash, false) => HostKeyCommand::ToggleDock,
+        (KeyCode::KeyM, false) => HostKeyCommand::ToggleMinimap,
+        (KeyCode::Comma, false) => HostKeyCommand::ToggleSettings,
 
         _ => return None,
     };
@@ -1031,6 +1040,18 @@ mod tests {
         assert_eq!(
             match_wm_keybind(KeyCode::Digit0, super_only(), StageModKey::Super),
             Some(HostKeyCommand::ResetCamera)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Backslash, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ToggleDock)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyM, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ToggleMinimap)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::Comma, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::ToggleSettings)
         );
         // Plain keys without Super are never intercepted as WM bindings.
         assert_eq!(
