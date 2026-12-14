@@ -6,6 +6,8 @@
 //! and acts on the returned [`PaletteOutcome`]; [`CommandPalette::model`] is what
 //! `glyph_ui::build_palette` draws.
 
+use std::path::{Path, PathBuf};
+
 use glyph_port::SurfaceInput;
 use glyph_ui::PaletteModel;
 use glyph_wm::WmAction;
@@ -182,6 +184,38 @@ pub fn builtin_commands(wm_mod: StageModKey) -> Vec<PaletteCommand> {
     builtin_commands_with_dmabuf(wm_mod, false)
 }
 
+/// Expand a leading `~` or `~/` using `$HOME` (also stripping matching outer quotes).
+#[must_use]
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    expand_tilde_path_with_home(raw, home.as_deref())
+}
+
+/// Parameterized counterpart to [`expand_tilde_path`] for deterministic tests.
+#[must_use]
+pub fn expand_tilde_path_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim();
+    let unquoted = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if let Some(home_dir) = home {
+        if unquoted == "~" {
+            return home_dir.to_path_buf();
+        }
+        if let Some(rest) = unquoted.strip_prefix("~/") {
+            return home_dir.join(rest);
+        }
+    }
+    PathBuf::from(unquoted)
+}
+
 /// Parse a `glyph_ui::build_palette` hit id (`palette:<idx>` or `palette:<idx>:name|hint`)
 /// into the filtered-row index.
 #[must_use]
@@ -331,6 +365,13 @@ impl CommandPalette {
         self.selected = 0;
     }
 
+    /// Open pre-populated with `prefix` (e.g. `"repo "` when `+Repo` has no default git root).
+    pub fn open_prefilled(&mut self, prefix: &str) {
+        self.open = true;
+        self.query = prefix.to_owned();
+        self.selected = 0;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.query.clear();
@@ -444,6 +485,27 @@ impl CommandPalette {
             let words: Vec<String> = rest.split_whitespace().map(str::to_lowercase).collect();
             self.append_catalog_matches(&words, &mut rows);
             return rows;
+        }
+
+        // Explicit `repo <path>` prefix (case-insensitive `repo `, UTF-8 boundary safe).
+        if trimmed_start
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("repo "))
+        {
+            let rest = trimmed_start[5..].trim();
+            if !rest.is_empty() {
+                let expanded = expand_tilde_path(rest);
+                return vec![ResolvedRow {
+                    label: format!("Open 3D Repo: {}", expanded.display()),
+                    shortcut: "repo".to_owned(),
+                    action: ResolvedAction::Execute(HostKeyCommand::SpawnRepoAt(expanded)),
+                }];
+            }
+            return vec![ResolvedRow {
+                label: "Open 3D Repo: <path> (e.g. ~/dev/my-repo)".to_owned(),
+                shortcut: "hint".to_owned(),
+                action: ResolvedAction::HintOnly,
+            }];
         }
 
         // Explicit `run <cmd>` prefix (case-insensitive `run `, UTF-8 boundary safe).
@@ -843,6 +905,7 @@ mod tests {
                 keywords: vec!["internet".to_owned(), "mozilla".to_owned()],
                 terminal: false,
                 source_path: None,
+                working_dir: None,
             },
             AppEntry {
                 id: "gimp.desktop".to_owned(),
@@ -852,6 +915,7 @@ mod tests {
                 keywords: vec!["graphics".to_owned()],
                 terminal: false,
                 source_path: None,
+                working_dir: None,
             },
         ]);
         p.set_dynamic_commands(vec![
@@ -861,6 +925,7 @@ mod tests {
                 argv: vec!["firefox".to_owned()],
                 launched_at_unix_ms: 1,
                 isolated_profile: None,
+                log_path: None,
                 terminating: false,
             }),
             PaletteCommand {
@@ -1006,6 +1071,7 @@ mod tests {
             keywords: vec![],
             terminal: true,
             source_path: None,
+            working_dir: None,
         };
         assert_eq!(
             app_entry_command(&term_app),
@@ -1029,6 +1095,68 @@ mod tests {
                 "No match — type '> a😀b' to run".to_owned(),
                 "hint".to_owned()
             )]
+        );
+    }
+
+    #[test]
+    fn repo_command_prefill_and_tilde_expansion() {
+        let home = Path::new("/tmp/test-home");
+        assert_eq!(
+            expand_tilde_path_with_home("~/dev/project", Some(home)),
+            PathBuf::from("/tmp/test-home/dev/project")
+        );
+        assert_eq!(
+            expand_tilde_path_with_home("~", Some(home)),
+            PathBuf::from("/tmp/test-home")
+        );
+        assert_eq!(
+            expand_tilde_path_with_home("\"/tmp/my repo\"", Some(home)),
+            PathBuf::from("/tmp/my repo")
+        );
+        assert_eq!(
+            expand_tilde_path_with_home("'/var/src/app'", Some(home)),
+            PathBuf::from("/var/src/app")
+        );
+
+        let mut p = CommandPalette::new(StageModKey::Super);
+        p.open_prefilled("repo ");
+        assert!(p.is_open());
+        assert_eq!(p.query(), "repo ");
+        assert_eq!(p.model().items.len(), 1);
+        assert_eq!(p.model().items[0].1, "hint");
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Ignored,
+            "empty `repo ` must show hint only and not execute on Enter"
+        );
+
+        type_str(&mut p, "/tmp/demo-repo");
+        assert_eq!(
+            p.model().items,
+            vec![("Open 3D Repo: /tmp/demo-repo".to_owned(), "repo".to_owned())]
+        );
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Execute(HostKeyCommand::SpawnRepoAt(PathBuf::from("/tmp/demo-repo")))
+        );
+        assert!(!p.is_open());
+
+        // Case-insensitive `REPO ` prefix works too; bare `repo` still matches built-in command.
+        p.open_prefilled("REPO ");
+        type_str(&mut p, "/opt/code");
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Execute(HostKeyCommand::SpawnRepoAt(PathBuf::from("/opt/code")))
+        );
+
+        p.open();
+        type_str(&mut p, "repo");
+        assert!(
+            p.model()
+                .items
+                .iter()
+                .any(|(label, _)| label == "Open 3D Repo"),
+            "bare `repo` query must still match built-in Open 3D Repo entry"
         );
     }
 }

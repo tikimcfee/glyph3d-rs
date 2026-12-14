@@ -116,6 +116,25 @@ pub fn load_repo_from_walk(
     load_repo_from_prefetched(root, prefetched, params, strategy, home, arena, folds)
 }
 
+/// Fallible counterpart to [`load_repo_from_prefetched`]: propagates memory-budget
+/// refusals and layout errors as `Err` instead of panicking (used by Stage's `+Repo`
+/// host path so an oversized directory can never bring down the compositor).
+pub fn try_load_repo_from_prefetched(
+    root: &Path,
+    prefetched: PrefetchedRepo,
+    params: &RepoParams,
+    strategy: Strategy,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+    arena: GlyphArena,
+    folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
+) -> Result<RepoLoad, String> {
+    let plan = ViewPlan {
+        buffer_of_view: (0..prefetched.walk.files.len() as u32).collect(),
+        placement: Placement::Controller,
+    };
+    try_load_views(root, prefetched, plan, params, strategy, home, arena, folds)
+}
+
 pub fn load_repo_from_prefetched(
     root: &Path,
     prefetched: PrefetchedRepo,
@@ -125,11 +144,8 @@ pub fn load_repo_from_prefetched(
     arena: GlyphArena,
     folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
 ) -> RepoLoad {
-    let plan = ViewPlan {
-        buffer_of_view: (0..prefetched.walk.files.len() as u32).collect(),
-        placement: Placement::Controller,
-    };
-    load_views(root, prefetched, plan, params, strategy, home, arena, folds)
+    try_load_repo_from_prefetched(root, prefetched, params, strategy, home, arena, folds)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// `--render-file FILE [--copies N]` as a repo load of that one file
@@ -143,27 +159,31 @@ pub fn load_repo_from_prefetched(
 /// The bytes are refused where a walk would skip them: not UTF-8 (the
 /// decode assumes well-formed leads) or past [`MAX_FILE_BYTES`] (the
 /// per-item ordinal guard).
-pub fn load_file(
+/// Fallible counterpart to [`load_file`]: returns `Err` on unreadable, non-UTF-8,
+/// oversized, or budget-refused files instead of panicking.
+pub fn try_load_file(
     path: &Path,
     copies: u32,
     params: &RepoParams,
     home: Option<&glyph_gpu::budget::SlotHome>,
-) -> RepoLoad {
+) -> Result<RepoLoad, String> {
     let started = Instant::now();
     let bytes = std::fs::read(path)
-        .unwrap_or_else(|e| panic!("failed to read text file {}: {e}", path.display()));
-    assert!(
-        std::str::from_utf8(&bytes).is_ok(),
-        "{} is not valid UTF-8; the layout decodes well-formed UTF-8 only",
-        path.display()
-    );
-    assert!(
-        bytes.len() as u64 <= MAX_FILE_BYTES,
-        "{} is {} B, past the {} B per-item cap (the ordinal guard; a repo walk skips such a file)",
-        path.display(),
-        bytes.len(),
-        MAX_FILE_BYTES
-    );
+        .map_err(|e| format!("failed to read text file {}: {e}", path.display()))?;
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(format!(
+            "{} is not valid UTF-8; the layout decodes well-formed UTF-8 only",
+            path.display()
+        ));
+    }
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(format!(
+            "{} is {} B, past the {} B per-item cap (the ordinal guard; a repo walk skips such a file)",
+            path.display(),
+            bytes.len(),
+            MAX_FILE_BYTES
+        ));
+    }
     let file_name = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -185,7 +205,7 @@ pub fn load_file(
         buffer_of_view: vec![0; copies.max(1) as usize],
         placement: Placement::Tiled,
     };
-    load_views(
+    try_load_views(
         root,
         PrefetchedRepo {
             walk,
@@ -199,6 +219,15 @@ pub fn load_file(
         GlyphArena::new(),
         None,
     )
+}
+
+pub fn load_file(
+    path: &Path,
+    copies: u32,
+    params: &RepoParams,
+    home: Option<&glyph_gpu::budget::SlotHome>,
+) -> RepoLoad {
+    try_load_file(path, copies, params, home).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Texts held in memory, laid out as a repo load with one view each, every
@@ -258,7 +287,7 @@ pub fn load_texts(
         buffer_of_view: (0..walk.files.len() as u32).collect(),
         placement: Placement::Given(offsets),
     };
-    Ok(load_views(
+    try_load_views(
         Path::new("."),
         PrefetchedRepo {
             walk,
@@ -271,7 +300,7 @@ pub fn load_texts(
         home,
         GlyphArena::new(),
         None,
-    ))
+    )
 }
 
 /// Which walked file each view reads, and how the views are placed
@@ -295,12 +324,12 @@ enum Placement {
     Given(Vec<[f32; 3]>),
 }
 
-/// The loader proper, over a [`ViewPlan`].
+/// The fallible loader proper, over a [`ViewPlan`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the loader behind the repo-load entry points: the walk, the plan and each input its callers choose (device, arena, folds), passed apart"
 )]
-fn load_views(
+fn try_load_views(
     root: &Path,
     prefetched: PrefetchedRepo,
     plan: ViewPlan,
@@ -309,7 +338,7 @@ fn load_views(
     home: Option<&glyph_gpu::budget::SlotHome>,
     mut arena: GlyphArena,
     folds: Option<&std::collections::HashMap<String, Vec<std::ops::Range<u32>>>>,
-) -> RepoLoad {
+) -> Result<RepoLoad, String> {
     let PrefetchedRepo {
         walk,
         file_params,
@@ -362,21 +391,24 @@ fn load_views(
     if let Some(hd) = hyper_data {
         // The prefetch ran Pass 1 over the walked FILES; it stands for the
         // items only when each file is one view.
-        assert!(
-            plan.buffer_of_view
-                .iter()
-                .enumerate()
-                .all(|(view, &buffer)| buffer as usize == view)
-                && view_count == walk.files.len(),
-            "a Pass 1 prefetch over the files serves one view per file only"
-        );
+        if !(plan
+            .buffer_of_view
+            .iter()
+            .enumerate()
+            .all(|(view, &buffer)| buffer as usize == view)
+            && view_count == walk.files.len())
+        {
+            return Err(
+                "a Pass 1 prefetch over the files serves one view per file only".to_owned(),
+            );
+        }
         backend.set_hyper_prefetched(hd);
     }
     let t = Instant::now();
     let sp_backend = tracing::info_span!("repo.backend").entered();
     let mut placements = backend
         .layout_items(&items, &mut arena)
-        .unwrap_or_else(|e| panic!("{e}"));
+        .map_err(|e| e.to_string())?;
     drop(sp_backend);
     let backend_dur = t.elapsed();
 
@@ -436,7 +468,8 @@ fn load_views(
                 }
                 Some(fold_lines) => {
                     let item = &file_params[buffer];
-                    let records = rederive_cached(&f.bytes, item).expect("fold: re-derive failed");
+                    let records = rederive_cached(&f.bytes, item)
+                        .map_err(|e| format!("fold: re-derive failed for {}: {e}", f.rel_path))?;
                     let (leaders, _, _, _) =
                         glyph_text::text::fold_leaders(&f.bytes, item.wrap_width, item.wrap_mode);
                     let starts = line_starts_of(&f.bytes);
@@ -596,7 +629,7 @@ fn load_views(
         dirs_visited: walk_dirs_visited,
         strategy,
     };
-    RepoLoad {
+    Ok(RepoLoad {
         arena,
         groups,
         files: file_views,
@@ -606,7 +639,7 @@ fn load_views(
         painted_flat: matches!(paint_mode, Paint::Flat(_)),
         root: root.to_path_buf(),
         controller,
-    }
+    })
 }
 
 impl RepoLoad {

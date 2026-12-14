@@ -136,6 +136,10 @@ pub enum UiEvent {
         client: ClientId,
         shape: u32,
     },
+    ClientAdded {
+        client: ClientId,
+        pid: Option<u32>,
+    },
     ClientGone(ClientId),
     /// A client's selection text, read once when it set the selection (only with a selection
     /// reader installed; the host hands the read back through `Compositor::selection_read`).
@@ -164,7 +168,9 @@ impl UiEvent {
             | Self::PopupDismissed { surface }
             | Self::SurfaceGone { surface } => Some(surface.0),
             Self::SubsurfaceTree { parent, .. } => Some(parent.0),
-            Self::SetCursor { client, .. } | Self::SetCursorShape { client, .. } => Some(*client),
+            Self::SetCursor { client, .. }
+            | Self::SetCursorShape { client, .. }
+            | Self::ClientAdded { client, .. } => Some(*client),
             Self::ClientGone(c) => Some(*c),
             Self::Selection { .. } => None,
         }
@@ -526,14 +532,22 @@ impl Handler for Compositor {
     fn destroyed(&mut self, core: &mut Core, c: ClientId, o: ObjRef) {
         self.object_destroyed(core, c, o);
     }
+    fn client_added(&mut self, core: &mut Core, c: ClientId) {
+        self.events.push(UiEvent::ClientAdded {
+            client: c,
+            pid: core.peer_pid(c),
+        });
+    }
     fn client_gone(&mut self, _core: &mut Core, c: ClientId) {
         self.parent_popup_bounds.retain(|(k, _), _| *k != c);
         self.input.client_gone(c);
         self.data_client_gone(c);
         // Purge all queued/gated events and pending commits for `c` before emitting `ClientGone`,
         // dropping all `Arc<TimelineHandle>`s immediately so disconnect never stalls behind a
-        // 2s acquire fence or polls a freed handle.
-        self.events.retain(|e| e.client() != Some(c));
+        // 2s acquire fence or polls a freed handle. Keep any undrained `ClientAdded` so fast
+        // connect+disconnect clients still emit their connect event before disconnect.
+        self.events
+            .retain(|e| e.client() != Some(c) || matches!(e, UiEvent::ClientAdded { .. }));
         self.pending_commits.retain(|_, p| p.client != c);
         self.blocked_clients.retain(|&k| k != c);
         self.events.push(UiEvent::ClientGone(c));

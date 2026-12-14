@@ -66,20 +66,22 @@ glyph_wm=info,glyph_port=info,glyph_ui=info,glyph_compose=info,glyph_host=info,g
 wall_render=info,wall_agents=info,wall_ui=info,wall_app=info,\
 wgpu=info,naga=warn";
 
+fn init_default_logging() {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_env("GLYPH_TRACE")
+        .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("RUST_LOG"))
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .try_init();
+}
+
 /// Parse the CLI and dispatch one run mode: a render (windowed or offscreen),
 /// a repo scan, or one of the exit-driver instruments (fixture, GPU info).
 fn main() {
     wall_render::startup::init_process_start();
-    // Unified logging & tracing substrate.
-    // tracing-log automatically captures all log::* records and routes them into tracing.
-    // Filtering precedence:
-    // 1. GLYPH_TRACE (tracing-specific filter, e.g. "glyph3d_native=info,chain=debug")
-    // 2. RUST_LOG (standard environment logging filter)
-    // 3. Default: [`DEFAULT_LOG_FILTER`]
-    // (wgpu info is retained for hardware initialization diagnostics across machines).
-    let env_filter = tracing_subscriber::EnvFilter::try_from_env("GLYPH_TRACE")
-        .or_else(|_| tracing_subscriber::EnvFilter::try_from_env("RUST_LOG"))
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -96,16 +98,12 @@ fn main() {
         default_hook(info);
     }));
 
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
     // The launcher before the config merge: it loads the file itself and
     // shows a bad one on its status line instead of exiting on it.
     let matches = Cli::command().get_matches();
     #[cfg(feature = "launcher")]
     if launcher::wanted(&matches) {
+        init_default_logging();
         std::process::exit(launcher::run(
             matches
                 .get_one::<std::path::PathBuf>("launch_config")
@@ -122,7 +120,16 @@ fn main() {
         std::process::exit(1);
     });
 
-    match cli.action() {
+    let action = cli.action();
+    #[cfg(feature = "windowed")]
+    let is_stage = matches!(action, CliCommand::Stage { .. });
+    #[cfg(not(feature = "windowed"))]
+    let is_stage = false;
+    if !is_stage {
+        init_default_logging();
+    }
+
+    match action {
         CliCommand::GenerateCompletion { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "glyph3d-native", &mut std::io::stdout());
@@ -176,11 +183,17 @@ fn main() {
             state_path,
             shader_dir,
             config_path,
+            log_path,
             dev_plugins,
             plugin_dir,
             ui_plugin,
             initial_perspective,
         } => {
+            let log_session = glyph_host::logging::init_stage_logging(
+                &namespace,
+                log_path.as_deref(),
+                DEFAULT_LOG_FILTER,
+            );
             let wm_mod = glyph_host::StageModKey::parse(&wm_mod).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -197,6 +210,7 @@ fn main() {
                 state_path,
                 shader_dir,
                 config_path,
+                log_path: log_session.log_path,
                 dev_plugins,
                 plugin_dir,
                 ui_plugin,

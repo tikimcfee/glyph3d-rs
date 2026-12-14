@@ -3,10 +3,11 @@
 //! `ControlCommand::Inspect`, `ControlCommand::SampleFrames`, and the native `PerfHud` overlay.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glyph_compose::{ComposeStats, GpuMemoryStats};
 use glyph_gpu::budget::{self, DeviceMemory};
+use glyph_port::StageDiagnosticEvent;
 use glyph_ui::{PerfHudModel, ProbeSeverity, ProbeStatus};
 use glyph_wm::OutputId;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,17 @@ pub const FRAME_WINDOW_CAPACITY: usize = 120;
 
 /// Rolling ring-buffer capacity for 7-phase [`FrameSample`] telemetry (`ControlCommand::SampleFrames`).
 pub const SAMPLE_CAPACITY: usize = 512;
+
+/// Bounded ring-buffer capacity for recent [`StageDiagnosticEvent`] entries exposed via `Inspect`.
+pub const DIAGNOSTIC_EVENT_CAPACITY: usize = 64;
+
+/// Maximum displayed character count for a transient dock/HUD notice pill before ellipsis truncation.
+const MAX_TRANSIENT_NOTICE_CHARS: usize = 28;
+
+/// Accent sRGB colors for event-driven transient HUD notice pills.
+pub const NOTICE_ACTION_ERROR_COLOR: [f32; 4] = [0.96, 0.34, 0.28, 1.0];
+pub const NOTICE_ACTION_WARN_COLOR: [f32; 4] = [0.96, 0.68, 0.24, 1.0];
+pub const NOTICE_ACTION_INFO_COLOR: [f32; 4] = [0.42, 0.74, 1.0, 1.0];
 
 /// Inter-frame delta threshold (milliseconds) above which a frame is counted as jank (`> 20 ms`).
 pub const JANK_THRESHOLD_MS: f64 = 20.0;
@@ -191,6 +203,158 @@ pub struct InspectInputs {
     pub adapters: Vec<String>,
 }
 
+/// Bounded ring buffer of recent Stage diagnostic events, active log path, last error, and
+/// event-driven transient HUD notice pill (zero wall-clock timers; cleared on next user action).
+#[derive(Clone, Debug, Default)]
+pub struct StageDiagnostics {
+    events: VecDeque<StageDiagnosticEvent>,
+    next_seq: u64,
+    log_path: Option<String>,
+    last_error: Option<String>,
+    transient_notice: Option<(String, [f32; 4])>,
+}
+
+impl StageDiagnostics {
+    /// Create a new diagnostics buffer with optional active session `log_path`.
+    #[must_use]
+    pub fn new(log_path: Option<String>) -> Self {
+        Self {
+            events: VecDeque::with_capacity(DIAGNOSTIC_EVENT_CAPACITY),
+            next_seq: 0,
+            log_path,
+            last_error: None,
+            transient_notice: None,
+        }
+    }
+
+    fn now_unix_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Record one diagnostic event using the current wall-clock Unix timestamp (ms).
+    pub fn record(&mut self, level: &str, category: &str, message: impl Into<String>) -> u64 {
+        self.record_at(Self::now_unix_ms(), level, category, message)
+    }
+
+    /// Record one diagnostic event at an explicit `ts_ms` (deterministic tests).
+    pub fn record_at(
+        &mut self,
+        ts_ms: u64,
+        level: &str,
+        category: &str,
+        message: impl Into<String>,
+    ) -> u64 {
+        let msg = message.into();
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if level.eq_ignore_ascii_case("error") {
+            self.last_error = Some(msg.clone());
+        }
+        if self.events.len() >= DIAGNOSTIC_EVENT_CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(StageDiagnosticEvent {
+            seq,
+            ts_ms,
+            level: level.to_ascii_lowercase(),
+            category: category.to_owned(),
+            message: msg,
+        });
+        seq
+    }
+
+    /// Record an action/provider error event, update `last_error`, and show a transient HUD notice.
+    pub fn record_action_error(
+        &mut self,
+        category: &str,
+        notice_label: impl Into<String>,
+        message: impl Into<String>,
+    ) -> u64 {
+        let seq = self.record("error", category, message);
+        self.set_notice(notice_label, NOTICE_ACTION_ERROR_COLOR);
+        seq
+    }
+
+    /// Record an informational/warning action event and show a transient HUD notice.
+    pub fn record_action_notice(
+        &mut self,
+        level: &str,
+        category: &str,
+        notice_label: impl Into<String>,
+        message: impl Into<String>,
+        color: [f32; 4],
+    ) -> u64 {
+        let seq = self.record(level, category, message);
+        self.set_notice(notice_label, color);
+        seq
+    }
+
+    /// Set (or replace) the active event-driven transient HUD notice pill.
+    pub fn set_notice(&mut self, label: impl Into<String>, color: [f32; 4]) {
+        let raw = label.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.transient_notice = None;
+            return;
+        }
+        let clipped = if trimmed.chars().count() > MAX_TRANSIENT_NOTICE_CHARS {
+            let mut s: String = trimmed
+                .chars()
+                .take(MAX_TRANSIENT_NOTICE_CHARS - 1)
+                .collect();
+            s.push('…');
+            s
+        } else {
+            trimmed.to_owned()
+        };
+        self.transient_notice = Some((clipped, color));
+    }
+
+    /// Dismiss any active transient HUD notice pill (called on the next user action — zero timers).
+    /// Returns `true` if a notice was active and cleared.
+    pub fn clear_notice(&mut self) -> bool {
+        self.transient_notice.take().is_some()
+    }
+
+    /// Currently active transient HUD notice pill, if any.
+    #[must_use]
+    pub fn notice(&self) -> Option<(String, [f32; 4])> {
+        self.transient_notice.clone()
+    }
+
+    /// Active persistent Stage session log path, if configured and opened.
+    #[must_use]
+    pub fn log_path(&self) -> Option<&str> {
+        self.log_path.as_deref()
+    }
+
+    /// Most recent error message recorded in this session, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Snapshot of buffered diagnostic events in chronological order (at most 64).
+    #[must_use]
+    pub fn recent_events(&self) -> Vec<StageDiagnosticEvent> {
+        self.events.iter().cloned().collect()
+    }
+
+    /// Number of diagnostic events currently retained in the ring buffer (`0..=64`).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Whether the diagnostic event ring buffer is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+}
+
 /// Additive M5 compositor, VRAM, GPU timestamp, and live-reload telemetry folded into
 /// [`InspectSnapshot`] and [`PerfHudModel`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -212,6 +376,12 @@ pub struct InspectTelemetry {
     pub plugin_error: Option<String>,
     pub template_count: usize,
     pub active_probes: Vec<ProbeStatus>,
+    /// Active persistent session log file path, if enabled.
+    pub log_path: Option<String>,
+    /// Most recent action/provider error recorded during this session.
+    pub last_error: Option<String>,
+    /// Recent structured diagnostic events (bounded to [`DIAGNOSTIC_EVENT_CAPACITY`]).
+    pub recent_events: Vec<StageDiagnosticEvent>,
 }
 
 impl InspectTelemetry {
@@ -224,7 +394,7 @@ impl InspectTelemetry {
 }
 
 /// Serializable runtime telemetry snapshot returned for `ControlCommand::Inspect`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InspectSnapshot {
     pub uptime_secs: f64,
     pub total_frames: u64,
@@ -266,6 +436,12 @@ pub struct InspectSnapshot {
     pub plugin_error: Option<String>,
     pub template_count: usize,
     pub active_probes: Vec<ProbeStatus>,
+    #[serde(default)]
+    pub log_path: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub recent_events: Vec<StageDiagnosticEvent>,
 }
 
 /// Lightweight, lock-free main-thread runtime telemetry tracker for `glyph-host`.
@@ -677,6 +853,9 @@ impl StageMetrics {
             plugin_error: telemetry.plugin_error,
             template_count: telemetry.template_count,
             active_probes: telemetry.active_probes,
+            log_path: telemetry.log_path,
+            last_error: telemetry.last_error,
+            recent_events: telemetry.recent_events,
         }
     }
 
@@ -1590,5 +1769,77 @@ mod tests {
         });
         assert_eq!(many.len(), MAX_PROBE_NOTICES + 1);
         assert_eq!(many[MAX_PROBE_NOTICES].0, "+3 more probes");
+    }
+
+    #[test]
+    fn stage_diagnostics_ring_buffer_cap_notice_lifecycle_and_inspect_json() {
+        let mut diag = StageDiagnostics::new(Some("/tmp/state/stage-rs-stage.log".to_owned()));
+        assert!(diag.is_empty());
+        assert_eq!(diag.log_path(), Some("/tmp/state/stage-rs-stage.log"));
+        assert_eq!(diag.last_error(), None);
+        assert_eq!(diag.notice(), None);
+
+        // Push 80 events (> 64 cap) and verify FIFO eviction keeps seq 17..=80.
+        for i in 1..=80u64 {
+            let level = if i == 75 { "error" } else { "info" };
+            let seq = diag.record_at(1_000 + i, level, "repo", format!("event #{i}"));
+            assert_eq!(seq, i);
+        }
+        assert_eq!(diag.len(), DIAGNOSTIC_EVENT_CAPACITY);
+        let events = diag.recent_events();
+        assert_eq!(events.first().unwrap().seq, 17);
+        assert_eq!(events.last().unwrap().seq, 80);
+        assert_eq!(diag.last_error(), Some("event #75"));
+
+        // Transient HUD notice lifecycle (event-driven, zero timers).
+        diag.record_action_error(
+            "repo",
+            "REPO ERR: this label is intentionally much longer than 28 chars",
+            "refusing home dir",
+        );
+        assert_eq!(diag.last_error(), Some("refusing home dir"));
+        let (pill, color) = diag.notice().expect("transient notice must be active");
+        assert!(pill.chars().count() <= MAX_TRANSIENT_NOTICE_CHARS);
+        assert!(pill.ends_with('…'));
+        assert_eq!(color, NOTICE_ACTION_ERROR_COLOR);
+        assert!(diag.clear_notice(), "first clear_notice returns true");
+        assert_eq!(diag.notice(), None);
+        assert!(!diag.clear_notice(), "second clear_notice returns false");
+
+        // InspectSnapshot serializes diagnostic fields and deserializes cleanly from legacy JSON.
+        let metrics = StageMetrics::new();
+        let snap = metrics.snapshot_with_telemetry(
+            InspectInputs::default(),
+            InspectTelemetry {
+                log_path: diag.log_path().map(str::to_owned),
+                last_error: diag.last_error().map(str::to_owned),
+                recent_events: diag.recent_events(),
+                ..InspectTelemetry::default()
+            },
+        );
+        let mut json = serde_json::to_value(&snap).expect("serialize InspectSnapshot");
+        assert_eq!(json["log_path"], "/tmp/state/stage-rs-stage.log");
+        assert_eq!(json["last_error"], "refusing home dir");
+        assert_eq!(
+            json["recent_events"].as_array().unwrap().len(),
+            DIAGNOSTIC_EVENT_CAPACITY
+        );
+
+        let roundtrip: InspectSnapshot =
+            serde_json::from_value(json.clone()).expect("deserialize full InspectSnapshot");
+        assert_eq!(roundtrip.log_path, snap.log_path);
+        assert_eq!(roundtrip.last_error, snap.last_error);
+        assert_eq!(roundtrip.recent_events.len(), DIAGNOSTIC_EVENT_CAPACITY);
+
+        // Backwards-compatibility: strip the new fields and verify #[serde(default)] succeeds.
+        let obj = json.as_object_mut().expect("json object");
+        obj.remove("log_path");
+        obj.remove("last_error");
+        obj.remove("recent_events");
+        let legacy: InspectSnapshot =
+            serde_json::from_value(json).expect("legacy InspectSnapshot JSON must deserialize");
+        assert_eq!(legacy.log_path, None);
+        assert_eq!(legacy.last_error, None);
+        assert!(legacy.recent_events.is_empty());
     }
 }

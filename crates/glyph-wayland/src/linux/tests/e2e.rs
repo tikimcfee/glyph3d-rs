@@ -249,6 +249,7 @@ fn client_thread_commits_shm_and_host_drives_the_window() {
     let order: Vec<&str> = evs
         .iter()
         .map(|e| match e {
+            WaylandEvent::ClientConnected { .. } => "connected",
             WaylandEvent::ToplevelNew { .. } => "new",
             WaylandEvent::AckConfigure { .. } => "ack",
             WaylandEvent::CommitShm { .. } => "commit",
@@ -256,7 +257,7 @@ fn client_thread_commits_shm_and_host_drives_the_window() {
             _ => "other",
         })
         .collect();
-    assert_eq!(order, ["new", "ack", "commit", "mapped"]);
+    assert_eq!(order, ["connected", "new", "ack", "commit", "mapped"]);
     // the buffer came back to the client before the host does anything else
     committed
         .recv_timeout(std::time::Duration::from_secs(10))

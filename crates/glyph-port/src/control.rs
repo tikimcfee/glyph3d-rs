@@ -267,6 +267,16 @@ impl ControlResponse {
     }
 }
 
+/// One bounded diagnostic log/action event surfaced by `ControlCommand::Inspect`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageDiagnosticEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+}
+
 /// Event pushed to `SubscribeEvents` clients.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

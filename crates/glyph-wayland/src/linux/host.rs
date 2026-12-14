@@ -319,12 +319,34 @@ fn run(
             }
             srv.settle(&mut comp);
         }
-        // A killed client's objects and the client itself are reported through `destroyed` and
-        // `client_gone`; the reason text has no public event.
-        srv.core.killed.clear();
+        // Drain server-side client kills (protocol errors / output overflow) and emit
+        // `WaylandEvent::ClientError` right ahead of each client's `ClientDisconnected`.
+        let mut killed = std::mem::take(&mut srv.core.killed);
         let mut out = Vec::new();
         for e in comp.take_events() {
+            if let UiEvent::ClientGone(c) = e {
+                let mut i = 0;
+                while i < killed.len() {
+                    if killed[i].0 == c {
+                        let (kc, pid, reason) = killed.remove(i);
+                        out.push(WaylandEvent::ClientError {
+                            client: ClientId(kc),
+                            pid,
+                            reason,
+                        });
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
             tr.event(e, &mut out);
+        }
+        for (kc, pid, reason) in killed {
+            out.push(WaylandEvent::ClientError {
+                client: ClientId(kc),
+                pid,
+                reason,
+            });
         }
         srv.set_paused_clients(comp.blocked_clients());
         timeout = gate_timeout(&mut srv, comp.gates());
@@ -1047,6 +1069,10 @@ impl Translate {
             UiEvent::SetCursorShape { client, shape } => out.push(WaylandEvent::CursorShape {
                 client: ClientId(client),
                 shape,
+            }),
+            UiEvent::ClientAdded { client, pid } => out.push(WaylandEvent::ClientConnected {
+                client: ClientId(client),
+                pid,
             }),
             UiEvent::ClientGone(c) => {
                 let gone: Vec<SurfKey> = self.tops.keys().copied().filter(|k| k.0 == c).collect();

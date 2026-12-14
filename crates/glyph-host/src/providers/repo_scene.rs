@@ -8,11 +8,11 @@ use std::thread::{self, ThreadId};
 use glyph_compose::StageCompositor;
 use glyph_engine::scene::{FrameTarget, SceneKey};
 use glyph_engine::{
-    build_scene_with_options, CameraMode, SceneChoice, SceneCullOptions, SceneLike, SceneLoad,
+    try_build_scene_with_options, CameraMode, SceneChoice, SceneCullOptions, SceneLike, SceneLoad,
     SceneRenderer,
 };
 use glyph_gpu::gpu::GpuContext;
-use glyph_layout::repo::{RepoLayoutMode, Strategy};
+use glyph_layout::repo::{RepoLayoutMode, Strategy, MAX_FILE_BYTES, SKIP_DIRS, SOURCE_EXTENSIONS};
 use glyph_port::{
     CompositorMessage, ContentKind, ExternalTextureDesc, MouseButton, SurfaceInput, SurfaceMessage,
     SurfaceMeta, SurfaceProvider,
@@ -30,6 +30,173 @@ pub const SCENE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32
 const MIN_SCENE_PX: u32 = 64;
 const MAX_SCENE_PX: u32 = 4096;
 const CLICK_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+/// Maximum supported source files accepted by Stage's interactive 3D Repo loader preflight.
+pub const MAX_STAGE_REPO_FILES: usize = 50_000;
+/// Maximum total source bytes accepted by Stage's interactive 3D Repo loader preflight (512 MiB).
+pub const MAX_STAGE_REPO_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum directories visited during Stage's interactive 3D Repo preflight walk.
+pub const MAX_STAGE_REPO_DIRS: usize = 25_000;
+
+/// Summary counts returned by [`validate_stage_repo_dir`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepoPreflightStats {
+    pub source_files: usize,
+    pub source_bytes: u64,
+    pub dirs_visited: usize,
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Validate a target directory before launching Stage's 3D Repo loader:
+/// - rejects non-directories, filesystem root (`/`), and `$HOME` outright;
+/// - performs a fast metadata-only bounded walk enforcing [`MAX_STAGE_REPO_FILES`],
+///   [`MAX_STAGE_REPO_BYTES`], and [`MAX_STAGE_REPO_DIRS`] before HyperLayout runs.
+pub fn validate_stage_repo_dir(dir: &Path) -> Result<RepoPreflightStats, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    validate_stage_repo_dir_with_limits(
+        dir,
+        home.as_deref(),
+        MAX_STAGE_REPO_FILES,
+        MAX_STAGE_REPO_BYTES,
+        MAX_STAGE_REPO_DIRS,
+    )
+}
+
+/// Parameterized version of [`validate_stage_repo_dir`] for deterministic unit tests.
+pub fn validate_stage_repo_dir_with_limits(
+    dir: &Path,
+    home: Option<&Path>,
+    max_files: usize,
+    max_bytes: u64,
+    max_dirs: usize,
+) -> Result<RepoPreflightStats, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "repo scene path is not a directory: {}",
+            dir.display()
+        ));
+    }
+
+    let canon = canonical_or_raw(dir);
+    if canon.parent().is_none() {
+        return Err(
+            "refusing to open filesystem root '/' as a 3D repo — use Command Palette 'repo <path>'"
+                .to_owned(),
+        );
+    }
+    if let Some(home_dir) = home {
+        let canon_home = canonical_or_raw(home_dir);
+        if canon == canon_home {
+            return Err(format!(
+                "refusing to open home directory '{}' as a 3D repo — use Command Palette 'repo <path>'",
+                canon.display()
+            ));
+        }
+    }
+
+    let mut stats = RepoPreflightStats::default();
+    let mut stack: Vec<PathBuf> = vec![canon.clone()];
+    while let Some(current) = stack.pop() {
+        let rd = match std::fs::read_dir(&current) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        stats.dirs_visited += 1;
+        if stats.dirs_visited > max_dirs {
+            return Err(format!(
+                "repo '{}' exceeds Stage preflight limit (>{max_dirs} directories) — open a narrower repository subdirectory",
+                canon.display()
+            ));
+        }
+        for entry in rd.flatten() {
+            let file_name_os = entry.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') && name != ".github" {
+                continue;
+            }
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                if SKIP_DIRS.contains(&name) {
+                    continue;
+                }
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                let Some((_, ext)) = name.rsplit_once('.') else {
+                    continue;
+                };
+                let ext_lower = ext.to_ascii_lowercase();
+                if !SOURCE_EXTENSIONS.contains(&ext_lower.as_str()) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let len = meta.len();
+                if len > MAX_FILE_BYTES {
+                    continue;
+                }
+                stats.source_files += 1;
+                stats.source_bytes = stats.source_bytes.saturating_add(len);
+                if stats.source_files > max_files {
+                    return Err(format!(
+                        "repo '{}' exceeds Stage preflight limit (>{max_files} source files) — open a narrower repository subdirectory",
+                        canon.display()
+                    ));
+                }
+                if stats.source_bytes > max_bytes {
+                    let max_mib = max_bytes / (1024 * 1024);
+                    return Err(format!(
+                        "repo '{}' exceeds Stage preflight limit (>{max_mib} MiB of source text) — open a narrower repository subdirectory",
+                        canon.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Resolve the default repository directory for interactive `+Repo` / `SpawnRepoScene`:
+/// 1. Explicit `--stage-repo` (`configured`) always wins.
+/// 2. Otherwise search upward from `cwd` for a `.git` directory/file, stopping strictly BELOW
+///    `home` and filesystem root (`/`). Returns `None` when no safe git repository root is found.
+#[must_use]
+pub fn resolve_default_repo_dir(
+    configured: Option<&Path>,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = configured {
+        return Some(dir.to_path_buf());
+    }
+    let start = cwd?;
+    if !start.is_dir() {
+        return None;
+    }
+    let canon_home = home.map(canonical_or_raw);
+    let mut cur = canonical_or_raw(start);
+    loop {
+        cur.parent()?;
+        if canon_home.as_ref().is_some_and(|h| *h == cur) {
+            return None;
+        }
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        cur = cur.parent()?.to_path_buf();
+    }
+}
 
 /// Guard allowing `!Send` single-thread engine/renderer objects to reside inside a
 /// `SurfaceProvider: Send` while guaranteeing they are only ever touched on their owning thread.
@@ -166,12 +333,15 @@ impl Scene3DProvider {
         initial_px: (u32, u32),
     ) -> Result<Self, String> {
         let repo_dir = dir.as_ref().to_path_buf();
-        if !repo_dir.is_dir() {
-            return Err(format!(
-                "repo scene path is not a directory: {}",
-                repo_dir.display()
-            ));
-        }
+        let preflight = validate_stage_repo_dir(&repo_dir)?;
+        tracing::info!(
+            target: "glyph_host::repo",
+            dir = %repo_dir.display(),
+            source_files = preflight.source_files,
+            source_bytes = preflight.source_bytes,
+            dirs_visited = preflight.dirs_visited,
+            "repo preflight passed"
+        );
 
         let dir_label = title.unwrap_or_else(|| {
             repo_dir
@@ -193,8 +363,12 @@ impl Scene3DProvider {
         };
 
         let load = SceneLoad::of(gpu);
-        let mut scene =
-            build_scene_with_options(&load, &choice, CameraMode::Fly, SceneCullOptions::default());
+        let mut scene = try_build_scene_with_options(
+            &load,
+            &choice,
+            CameraMode::Fly,
+            SceneCullOptions::default(),
+        )?;
         let max_dim = gpu
             .device
             .limits()
@@ -863,6 +1037,160 @@ mod tests {
                 (SceneKey::W, false),
                 (SceneKey::A, true)
             ]
+        );
+    }
+
+    struct TempTree {
+        path: PathBuf,
+    }
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "glyph-repo-preflight-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp tree");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn preflight_refuses_home_root_and_oversized_trees_without_panicking() {
+        let tmp = TempTree::new("limits");
+        let fake_home = tmp.path.join("home");
+        let repo = fake_home.join("dev").join("sample-repo");
+        std::fs::create_dir_all(repo.join("src")).expect("create src");
+        std::fs::create_dir_all(repo.join("target")).expect("create skipped target");
+        std::fs::write(repo.join("src").join("a.rs"), "fn a() {}\n").expect("write a.rs");
+        std::fs::write(repo.join("src").join("b.rs"), "fn b() {}\n").expect("write b.rs");
+        std::fs::write(repo.join("src").join("ignored.bin"), [0u8; 64]).expect("write bin");
+        std::fs::write(repo.join("target").join("gen.rs"), "fn skip() {}\n").expect("write target");
+
+        // Filesystem root is always refused.
+        let root_err = validate_stage_repo_dir_with_limits(
+            Path::new("/"),
+            Some(&fake_home),
+            MAX_STAGE_REPO_FILES,
+            MAX_STAGE_REPO_BYTES,
+            MAX_STAGE_REPO_DIRS,
+        )
+        .expect_err("filesystem root must be refused");
+        assert!(
+            root_err.contains("filesystem root"),
+            "unexpected: {root_err}"
+        );
+
+        // $HOME is always refused even if it contains source files.
+        let home_err = validate_stage_repo_dir_with_limits(
+            &fake_home,
+            Some(&fake_home),
+            MAX_STAGE_REPO_FILES,
+            MAX_STAGE_REPO_BYTES,
+            MAX_STAGE_REPO_DIRS,
+        )
+        .expect_err("home directory must be refused");
+        assert!(
+            home_err.contains("home directory"),
+            "unexpected: {home_err}"
+        );
+
+        // Normal repo passes and skips `target/` and `.bin`.
+        let ok = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 10, 1024, 10)
+            .expect("normal small repo must pass preflight");
+        assert_eq!(ok.source_files, 2);
+        assert_eq!(ok.source_bytes, 20);
+
+        // File-count cap triggers fast Err.
+        let files_err = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 1, 1024, 10)
+            .expect_err("exceeding max_files must return Err");
+        assert!(
+            files_err.contains("source files"),
+            "unexpected: {files_err}"
+        );
+
+        // Byte-count cap triggers fast Err.
+        let bytes_err = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 10, 15, 10)
+            .expect_err("exceeding max_bytes must return Err");
+        assert!(
+            bytes_err.contains("preflight limit"),
+            "unexpected: {bytes_err}"
+        );
+
+        // Dir-count cap triggers fast Err.
+        let dirs_err = validate_stage_repo_dir_with_limits(&repo, Some(&fake_home), 10, 1024, 1)
+            .expect_err("exceeding max_dirs must return Err");
+        assert!(dirs_err.contains("directories"), "unexpected: {dirs_err}");
+    }
+
+    #[test]
+    fn resolve_default_repo_dir_stops_strictly_below_home_and_root() {
+        let tmp = TempTree::new("gitroot");
+        let fake_home = tmp.path.join("home");
+        // Even if $HOME itself has a dotfiles `.git`, it must NEVER be auto-selected.
+        std::fs::create_dir_all(fake_home.join(".git")).expect("create home .git");
+        let downloads = fake_home.join("Downloads");
+        std::fs::create_dir_all(&downloads).expect("create downloads");
+
+        let repo_root = fake_home.join("dev").join("my-repo");
+        let repo_sub = repo_root.join("crates").join("core");
+        std::fs::create_dir_all(repo_root.join(".git")).expect("create repo .git");
+        std::fs::create_dir_all(&repo_sub).expect("create repo subdir");
+
+        let worktree = fake_home.join("dev").join("wt-repo");
+        let worktree_sub = worktree.join("src");
+        std::fs::create_dir_all(&worktree_sub).expect("create worktree subdir");
+        std::fs::write(
+            worktree.join(".git"),
+            "gitdir: ../my-repo/.git/worktrees/wt\n",
+        )
+        .expect("write .git file");
+
+        // Explicit --stage-repo always wins.
+        let explicit = PathBuf::from("/explicit/repo");
+        assert_eq!(
+            resolve_default_repo_dir(Some(&explicit), Some(&downloads), Some(&fake_home)),
+            Some(explicit)
+        );
+
+        // Inside a real git repo walks up to repo root.
+        assert_eq!(
+            resolve_default_repo_dir(None, Some(&repo_sub), Some(&fake_home)),
+            Some(std::fs::canonicalize(&repo_root).unwrap())
+        );
+
+        // Worktree `.git` file is also recognized.
+        assert_eq!(
+            resolve_default_repo_dir(None, Some(&worktree_sub), Some(&fake_home)),
+            Some(std::fs::canonicalize(&worktree).unwrap())
+        );
+
+        // Non-repo subdir under $HOME stops strictly below $HOME (ignores $HOME/.git).
+        assert_eq!(
+            resolve_default_repo_dir(None, Some(&downloads), Some(&fake_home)),
+            None
+        );
+
+        // CWD == $HOME returns None even when $HOME/.git exists.
+        assert_eq!(
+            resolve_default_repo_dir(None, Some(&fake_home), Some(&fake_home)),
+            None
+        );
+
+        // CWD == / returns None.
+        assert_eq!(
+            resolve_default_repo_dir(None, Some(Path::new("/")), Some(&fake_home)),
+            None
         );
     }
 }

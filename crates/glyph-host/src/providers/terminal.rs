@@ -101,8 +101,9 @@ pub fn terminal_constraints(cell_size: (f32, f32)) -> SizeConstraints {
 
 /// Environment overrides for Stage terminals attached to a nested Wayland compositor:
 /// routes GUI toolkits into `wayland_display` (and optional `runtime_dir`) while explicitly
-/// unsetting `DISPLAY` and `WAYLAND_SOCKET` (`None`) so apps launched from a Stage terminal
-/// never escape to an outer X11 or Wayland session.
+/// unsetting outer-session variables (`DISPLAY`, `WAYLAND_SOCKET`, `XDG_ACTIVATION_TOKEN`,
+/// `DESKTOP_STARTUP_ID`) so apps launched from Stage never escape to an outer X11 or Wayland
+/// session.
 #[must_use]
 pub fn nested_wayland_terminal_env(
     wayland_display: &str,
@@ -110,14 +111,18 @@ pub fn nested_wayland_terminal_env(
 ) -> BTreeMap<String, Option<String>> {
     let mut env: BTreeMap<String, Option<String>> = [
         ("WAYLAND_DISPLAY", Some(wayland_display.to_owned())),
+        ("XDG_SESSION_TYPE", Some("wayland".to_owned())),
         ("QT_QPA_PLATFORM", Some("wayland".to_owned())),
         ("GDK_BACKEND", Some("wayland".to_owned())),
         ("MOZ_ENABLE_WAYLAND", Some("1".to_owned())),
         ("SDL_VIDEODRIVER", Some("wayland".to_owned())),
         ("WINIT_UNIX_BACKEND", Some("wayland".to_owned())),
         ("ELECTRON_OZONE_PLATFORM_HINT", Some("wayland".to_owned())),
+        ("NIXOS_OZONE_WL", Some("1".to_owned())),
         ("DISPLAY", None),
         ("WAYLAND_SOCKET", None),
+        ("XDG_ACTIVATION_TOKEN", None),
+        ("DESKTOP_STARTUP_ID", None),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -1390,8 +1395,15 @@ mod tests {
             env_no_rt.get("ELECTRON_OZONE_PLATFORM_HINT"),
             Some(&Some("wayland".to_owned()))
         );
+        assert_eq!(
+            env_no_rt.get("XDG_SESSION_TYPE"),
+            Some(&Some("wayland".to_owned()))
+        );
+        assert_eq!(env_no_rt.get("NIXOS_OZONE_WL"), Some(&Some("1".to_owned())));
         assert_eq!(env_no_rt.get("DISPLAY"), Some(&None));
         assert_eq!(env_no_rt.get("WAYLAND_SOCKET"), Some(&None));
+        assert_eq!(env_no_rt.get("XDG_ACTIVATION_TOKEN"), Some(&None));
+        assert_eq!(env_no_rt.get("DESKTOP_STARTUP_ID"), Some(&None));
 
         let env_with_rt = nested_wayland_terminal_env(
             "glyph-stage-7",
