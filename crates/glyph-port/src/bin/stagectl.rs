@@ -29,6 +29,8 @@ const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum inline WGSL file size accepted for `shader reload --inline` (leaves JSON envelope room
 /// under the 1 MiB server request cap).
 const MAX_INLINE_SHADER_BYTES: u64 = 960 * 1024;
+/// Maximum template / probe JSON document size accepted by `template set` and `probe set`.
+const MAX_JSON_PAYLOAD_BYTES: u64 = MAX_INLINE_SHADER_BYTES;
 
 const EXIT_OK: u8 = 0;
 const EXIT_ERR: u8 = 1;
@@ -62,6 +64,17 @@ Commands:
   apps [--refresh]                            List cached/running apps (or refresh cache)
   kill <PID>                                  Terminate one tracked launched child PID
   adapter <NAME>                              Query a named host adapter
+  plugin status                               Dev UI plugin state
+  plugin reload [PATH]                        Load or reload a dev UI plugin library
+  plugin reset                                Revert to the compiled-in UI
+  template set <FILE|->                       Install or update a HUD template from JSON
+  template remove <ID>                        Remove a HUD template
+  template list                               List installed HUD templates
+  probe set <FILE|->                          Install or update a telemetry probe from JSON
+  probe set --id ID --expr EXPR --label LABEL [--severity info|warn|error] [--color SPEC]
+                                              Install or update a probe from flags
+  probe remove <ID>                           Remove a telemetry probe
+  probe list                                  List telemetry probes and their status
   watch                                       Stream WmEvent NDJSON lines until EOF
 
 Exit codes: 0 = ok, 1 = server error or I/O failure, 2 = CLI usage error.";
@@ -74,7 +87,34 @@ enum ParsedAction {
         file: String,
         inline: bool,
     },
+    /// `template set` / `probe set` from a JSON file (`-` reads stdin).
+    UpsertFile {
+        kind: PayloadKind,
+        file: String,
+    },
     Watch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PayloadKind {
+    Template,
+    Probe,
+}
+
+impl PayloadKind {
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::Template => "template",
+            Self::Probe => "probe",
+        }
+    }
+
+    fn upsert(self, value: serde_json::Value) -> ControlCommand {
+        match self {
+            Self::Template => ControlCommand::UpsertTemplate { template: value },
+            Self::Probe => ControlCommand::UpsertProbe { probe: value },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,16 +176,41 @@ fn take_global_option(
     Ok(false)
 }
 
+fn is_subcommand_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--output"
+            | "--id"
+            | "--expr"
+            | "--label"
+            | "--severity"
+            | "--color"
+            | "--perf-hud"
+            | "--wireframe"
+            | "--wireframe-bounds"
+            | "--clip-boxes"
+            | "--hit-boxes"
+            | "--overdraw"
+            | "--gpu-timestamps"
+    )
+}
+
 fn parse_cli(args: Vec<String>, env_socket: Option<OsString>) -> Result<CliOutcome, String> {
     let mut socket: Option<PathBuf> = None;
     let mut raw_json = false;
     let mut rest: Vec<String> = Vec::new();
     let mut literal_from: usize = usize::MAX;
     let mut after_double_dash = false;
+    let mut expect_flag_value = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         if after_double_dash {
+            rest.push(arg);
+            continue;
+        }
+        if expect_flag_value {
+            expect_flag_value = false;
             rest.push(arg);
             continue;
         }
@@ -159,6 +224,9 @@ fn parse_cli(args: Vec<String>, env_socket: Option<OsString>) -> Result<CliOutco
         }
         if take_global_option(&arg, &mut iter, &mut socket, &mut raw_json)? {
             continue;
+        }
+        if !rest.is_empty() && is_subcommand_value_flag(&arg) {
+            expect_flag_value = true;
         }
         rest.push(arg);
     }
@@ -339,6 +407,9 @@ fn parse_subcommand(
                 name: args[0].clone(),
             }))
         }
+        "plugin" => parse_plugin_subcommand(args, literal_from),
+        "template" => parse_registry_subcommand(PayloadKind::Template, args, literal_from),
+        "probe" => parse_registry_subcommand(PayloadKind::Probe, args, literal_from),
         other => Err(format!("unknown command '{other}' (try --help)")),
     }
 }
@@ -522,6 +593,166 @@ fn parse_debug_subcommand(args: &[String], literal_from: usize) -> Result<Parsed
     }))
 }
 
+fn parse_plugin_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    const USAGE_LINE: &str = "usage: stagectl plugin <status | reload [PATH] | reset>";
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(USAGE_LINE.to_owned());
+    };
+    let rest_literal = literal_from.saturating_sub(1);
+    let command = match sub.as_str() {
+        "status" => {
+            reject_extra_args("plugin status", rest)?;
+            ControlCommand::PluginStatus
+        }
+        "reset" => {
+            reject_extra_args("plugin reset", rest)?;
+            ControlCommand::ResetPlugin
+        }
+        "reload" => {
+            if let Some(extra) = rest.get(1) {
+                return Err(format!(
+                    "unexpected extra argument '{extra}' for 'plugin reload'"
+                ));
+            }
+            let path = rest.first().cloned();
+            if let Some(p) = &path {
+                if rest_literal > 0 && p.starts_with('-') {
+                    return Err(format!("unknown option '{p}' for 'plugin reload'"));
+                }
+                if p.trim().is_empty() {
+                    return Err("plugin reload [PATH] must not be empty".to_owned());
+                }
+            }
+            ControlCommand::ReloadPlugin { path }
+        }
+        other => {
+            return Err(format!(
+                "unknown plugin subcommand '{other}' ({USAGE_LINE})"
+            ))
+        }
+    };
+    Ok(ParsedAction::Command(command))
+}
+
+/// The `set | remove | list` verbs shared by `template` and `probe`.
+fn parse_registry_subcommand(
+    kind: PayloadKind,
+    args: &[String],
+    literal_from: usize,
+) -> Result<ParsedAction, String> {
+    let noun = kind.noun();
+    let usage = format!("usage: stagectl {noun} <set <FILE|-> | remove <ID> | list>");
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(usage);
+    };
+    let rest_literal = literal_from.saturating_sub(1);
+    match sub.as_str() {
+        "set" => parse_set_subcommand(kind, rest, rest_literal),
+        "remove" => {
+            let [id] = rest else {
+                return Err(format!("usage: stagectl {noun} remove <ID>"));
+            };
+            if id.trim().is_empty() {
+                return Err(format!("{noun} remove <ID> must not be empty"));
+            }
+            if rest_literal > 0 && id.starts_with('-') {
+                return Err(format!("unknown option '{id}' for '{noun} remove'"));
+            }
+            let id = id.clone();
+            Ok(ParsedAction::Command(match kind {
+                PayloadKind::Template => ControlCommand::RemoveTemplate { id },
+                PayloadKind::Probe => ControlCommand::RemoveProbe { id },
+            }))
+        }
+        "list" => {
+            reject_extra_args(&format!("{noun} list"), rest)?;
+            Ok(ParsedAction::Command(match kind {
+                PayloadKind::Template => ControlCommand::ListTemplates,
+                PayloadKind::Probe => ControlCommand::ListProbes,
+            }))
+        }
+        other => Err(format!("unknown {noun} subcommand '{other}' ({usage})")),
+    }
+}
+
+/// `set <FILE|->` for both kinds, plus the flag form of `probe set`.
+fn parse_set_subcommand(
+    kind: PayloadKind,
+    args: &[String],
+    literal_from: usize,
+) -> Result<ParsedAction, String> {
+    const PROBE_FLAGS: [&str; 5] = ["--id", "--expr", "--label", "--severity", "--color"];
+    let noun = kind.noun();
+    let mut file: Option<&String> = None;
+    let mut fields = serde_json::Map::new();
+    let mut iter = args.iter().enumerate();
+    while let Some((idx, arg)) = iter.next() {
+        let is_option = idx < literal_from && arg != "-" && arg.starts_with('-');
+        if !is_option {
+            if file.replace(arg).is_some() {
+                return Err(format!(
+                    "unexpected extra argument '{arg}' for '{noun} set'"
+                ));
+            }
+            continue;
+        }
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        if kind != PayloadKind::Probe || !PROBE_FLAGS.contains(&flag) {
+            return Err(format!("unknown option '{arg}' for '{noun} set'"));
+        }
+        let value = match inline_value {
+            Some(v) => v,
+            None => iter
+                .next()
+                .map(|(_, v)| v.as_str())
+                .ok_or_else(|| format!("{flag} requires a value"))?,
+        };
+        if value.trim().is_empty() {
+            return Err(format!("{flag} requires a non-empty value"));
+        }
+        if flag == "--severity" && !matches!(value, "info" | "warn" | "error") {
+            return Err(format!(
+                "invalid value '{value}' for --severity (expected info|warn|error)"
+            ));
+        }
+        let key = flag.trim_start_matches('-').to_owned();
+        if fields.insert(key, value.into()).is_some() {
+            return Err(format!("{flag} given more than once"));
+        }
+    }
+
+    match file {
+        Some(_) if !fields.is_empty() => {
+            Err("probe set takes either <FILE|-> or --id/--expr/--label flags, not both".to_owned())
+        }
+        Some(file) if file.trim().is_empty() => Err(format!("{noun} set <FILE> must not be empty")),
+        Some(file) => Ok(ParsedAction::UpsertFile {
+            kind,
+            file: file.clone(),
+        }),
+        None if fields.is_empty() => Err(match kind {
+            PayloadKind::Template => "usage: stagectl template set <FILE|->".to_owned(),
+            PayloadKind::Probe => {
+                "usage: stagectl probe set <FILE|-> | --id ID --expr EXPR --label LABEL".to_owned()
+            }
+        }),
+        None => {
+            if let Some(missing) = ["id", "expr", "label"]
+                .into_iter()
+                .find(|key| !fields.contains_key(*key))
+            {
+                return Err(format!("probe set requires --{missing}"));
+            }
+            Ok(ParsedAction::Command(
+                kind.upsert(serde_json::Value::Object(fields)),
+            ))
+        }
+    }
+}
+
 fn resolve_for_peer_cwd(raw: &str) -> Result<String, String> {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -553,6 +784,30 @@ fn read_bounded_utf8<R: io::Read>(
     String::from_utf8(bytes).map_err(|e| format!("{label} is not valid UTF-8: {e}"))
 }
 
+/// Read and parse one bounded JSON document from `file`, or from `stdin` when `file` is `-`.
+fn read_json_payload<R: io::Read>(
+    kind: PayloadKind,
+    file: &str,
+    stdin: R,
+) -> Result<serde_json::Value, String> {
+    let noun = kind.noun();
+    let (text, label) = if file == "-" {
+        let label = format!("stdin {noun} JSON");
+        (
+            read_bounded_utf8(stdin, MAX_JSON_PAYLOAD_BYTES, &label)?,
+            label,
+        )
+    } else {
+        let f = std::fs::File::open(file)
+            .map_err(|e| format!("failed opening {noun} file {file}: {e}"))?;
+        (
+            read_bounded_utf8(f, MAX_JSON_PAYLOAD_BYTES, file)?,
+            file.to_owned(),
+        )
+    };
+    serde_json::from_str(&text).map_err(|e| format!("invalid JSON in {label}: {e}"))
+}
+
 fn materialize_command(action: ParsedAction) -> Result<ControlCommand, String> {
     match action {
         ParsedAction::Watch => Ok(ControlCommand::SubscribeEvents),
@@ -562,7 +817,17 @@ fn materialize_command(action: ParsedAction) -> Result<ControlCommand, String> {
                 path: resolve_for_peer_cwd(&path)?,
             })
         }
+        // The path goes to the host as written (only made absolute): resolving symlinks here
+        // would bypass the host's own checks on the leaf.
+        ParsedAction::Command(ControlCommand::ReloadPlugin { path: Some(path) }) => {
+            Ok(ControlCommand::ReloadPlugin {
+                path: Some(resolve_for_peer_cwd(&path)?),
+            })
+        }
         ParsedAction::Command(cmd) => Ok(cmd),
+        ParsedAction::UpsertFile { kind, file } => {
+            read_json_payload(kind, &file, io::stdin().lock()).map(|v| kind.upsert(v))
+        }
         ParsedAction::ReloadShaderFile {
             shader,
             file,
@@ -654,6 +919,7 @@ fn format_inspect_human(val: &serde_json::Value) -> String {
             out.push_str(&format!("  cfg error:  {cfg_err}\n"));
         }
     }
+    format_inspect_extensions(val, &mut out);
     if let Some(sh_errs) = val
         .get("shader_errors")
         .and_then(serde_json::Value::as_object)
@@ -715,10 +981,164 @@ fn format_inspect_human(val: &serde_json::Value) -> String {
     out
 }
 
+/// Keep host- or user-supplied text on one terminal line with no control sequences.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn str_field(val: &serde_json::Value, key: &str) -> Option<String> {
+    val.get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(one_line)
+}
+
+/// Plugin, template and probe lines of `inspect`; each is omitted when the host sends no field.
+fn format_inspect_extensions(val: &serde_json::Value, out: &mut String) {
+    let u = |key: &str| val.get(key).and_then(serde_json::Value::as_u64);
+    let mut parts = Vec::new();
+    if let Some(gen) = u("plugin_gen") {
+        parts.push(format!("plugin_gen={gen}"));
+    }
+    if let Some(n) = u("plugin_generations_loaded") {
+        parts.push(format!("plugin_loads={n}"));
+    }
+    if let Some(n) = u("template_count") {
+        parts.push(format!("templates={n}"));
+    }
+    if !parts.is_empty() {
+        out.push_str(&format!("  extensions: {}\n", parts.join("  ")));
+    }
+    if let Some(err) = str_field(val, "plugin_error") {
+        out.push_str(&format!("  plugin err: {err}\n"));
+    }
+    let probes = val.get("active_probes").and_then(|v| v.as_array());
+    for probe in probes.into_iter().flatten() {
+        if probe.get("active").and_then(serde_json::Value::as_bool) != Some(false) {
+            out.push_str(&format!("  probe:      {}\n", format_probe(probe)));
+        }
+    }
+}
+
+fn format_probe(probe: &serde_json::Value) -> String {
+    let mut line = format!(
+        "{} [{}]",
+        str_field(probe, "id").unwrap_or_else(|| "?".to_owned()),
+        str_field(probe, "severity").unwrap_or_else(|| "?".to_owned()),
+    );
+    if let Some(label) = str_field(probe, "label") {
+        line.push_str(&format!(" {label}"));
+    }
+    line
+}
+
+fn format_plugin_status(val: &serde_json::Value) -> Option<String> {
+    let b = |key: &str| val.get(key).and_then(serde_json::Value::as_bool);
+    let u = |key: &str| val.get(key).and_then(serde_json::Value::as_u64);
+    let enabled = b("enabled")?;
+    let mut out = format!(
+        "Plugin Status\n  dev plugins: {}\n  active:      {}\n  gen:         {}   loads: {}",
+        if enabled { "enabled" } else { "disabled" },
+        if b("using_builtin_fallback").unwrap_or(true) {
+            "built-in glyph-ui".to_owned()
+        } else {
+            str_field(val, "name").unwrap_or_else(|| "plugin".to_owned())
+        },
+        u("gen").unwrap_or(0),
+        u("generations_loaded").unwrap_or(0),
+    );
+    if b("generation_warning") == Some(true) {
+        out.push_str(" (restart soon)");
+    }
+    for (key, title) in [("path", "path"), ("allow_dir", "allow dir")] {
+        if let Some(v) = str_field(val, key) {
+            out.push_str(&format!("\n  {:<12} {v}", format!("{title}:")));
+        }
+    }
+    if let Some(ms) = val.get("last_reload_ms").and_then(|v| v.as_f64()) {
+        out.push_str(&format!("\n  last reload: {ms:.1} ms"));
+    }
+    if let Some(err) = str_field(val, "last_error") {
+        out.push_str(&format!("\n  last error:  {err}"));
+    }
+    Some(out)
+}
+
+fn format_plugin_reload(val: &serde_json::Value) -> Option<String> {
+    let gen = val.get("gen")?.as_u64()?;
+    let name = str_field(val, "name").unwrap_or_else(|| "plugin".to_owned());
+    let mut out = format!("plugin reloaded: {name} gen={gen}");
+    if let Some(ms) = val.get("reload_ms").and_then(|v| v.as_f64()) {
+        out.push_str(&format!(" reload={ms:.1}ms"));
+    }
+    if let Some(path) = str_field(val, "path") {
+        out.push_str(&format!("\n  path: {path}"));
+    }
+    Some(out)
+}
+
+/// A list reply is either a bare array or an object holding it under `key`.
+fn list_items<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a Vec<serde_json::Value>> {
+    val.as_array().or_else(|| val.get(key)?.as_array())
+}
+
+fn format_template_list(val: &serde_json::Value) -> Option<String> {
+    let items = list_items(val, "templates")?;
+    if items.is_empty() {
+        return Some("no templates installed".to_owned());
+    }
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let mut line = str_field(item, "id").unwrap_or_else(|| "?".to_owned());
+            let shown = item.get("active").or_else(|| item.get("visible"));
+            match shown.and_then(serde_json::Value::as_bool) {
+                Some(true) => line.push_str("  visible"),
+                Some(false) => line.push_str("  hidden"),
+                None => {}
+            }
+            if let Some(title) = str_field(item, "title") {
+                line.push_str(&format!("  {title}"));
+            }
+            line
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
+fn format_probe_list(val: &serde_json::Value) -> Option<String> {
+    let items = list_items(val, "probes")?;
+    if items.is_empty() {
+        return Some("no probes installed".to_owned());
+    }
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let state = match item.get("active").and_then(serde_json::Value::as_bool) {
+                Some(true) => "ACTIVE",
+                Some(false) => "idle  ",
+                None => "?     ",
+            };
+            let mut line = format!("{state}  {}", format_probe(item));
+            if let Some(n) = item.get("trigger_count").and_then(|v| v.as_u64()) {
+                line.push_str(&format!("  (triggered {n}x)"));
+            }
+            if let Some(err) = str_field(item, "last_error") {
+                line.push_str(&format!("  error: {err}"));
+            }
+            line
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
 fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String {
     let Some(result) = &resp.result else {
         return "ok".to_owned();
     };
+    let pretty = || serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
     match cmd {
         ControlCommand::Ping => {
             let ver = result
@@ -729,7 +1149,34 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
         }
         ControlCommand::Inspect => format_inspect_human(result),
         ControlCommand::KillApp { pid } => format!("killed pid {pid}"),
-        _ => serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string()),
+        ControlCommand::PluginStatus => format_plugin_status(result).unwrap_or_else(pretty),
+        ControlCommand::ReloadPlugin { .. } => format_plugin_reload(result).unwrap_or_else(pretty),
+        ControlCommand::ResetPlugin => match result.get("gen").and_then(|v| v.as_u64()) {
+            Some(gen) => format!("plugin reset to built-in glyph-ui (gen={gen})"),
+            None => "plugin reset to built-in glyph-ui".to_owned(),
+        },
+        ControlCommand::UpsertTemplate { template } => match str_field(template, "id") {
+            Some(id) => format!("template '{id}' installed"),
+            None => "template installed".to_owned(),
+        },
+        ControlCommand::UpsertProbe { probe } => match str_field(probe, "id") {
+            Some(id) => format!("probe '{id}' installed"),
+            None => "probe installed".to_owned(),
+        },
+        ControlCommand::RemoveTemplate { id } => format_removed("template", id, result),
+        ControlCommand::RemoveProbe { id } => format_removed("probe", id, result),
+        ControlCommand::ListTemplates => format_template_list(result).unwrap_or_else(pretty),
+        ControlCommand::ListProbes => format_probe_list(result).unwrap_or_else(pretty),
+        _ => pretty(),
+    }
+}
+
+fn format_removed(noun: &str, id: &str, result: &serde_json::Value) -> String {
+    let id = one_line(id);
+    if result.get("removed").and_then(serde_json::Value::as_bool) == Some(false) {
+        format!("{noun} '{id}' was not installed")
+    } else {
+        format!("{noun} '{id}' removed")
     }
 }
 
@@ -1283,6 +1730,53 @@ mod tests {
             (&["kill", "notapid"], Some("/tmp/s.sock")),
             (&["adapter"], Some("/tmp/s.sock")),
             (&["watch", "extra"], Some("/tmp/s.sock")),
+            (&["plugin"], Some("/tmp/s.sock")),
+            (&["plugin", "bogus"], Some("/tmp/s.sock")),
+            (&["plugin", "status", "extra"], Some("/tmp/s.sock")),
+            (&["plugin", "reset", "extra"], Some("/tmp/s.sock")),
+            (&["plugin", "reload", "a.so", "b.so"], Some("/tmp/s.sock")),
+            (&["plugin", "reload", "--force"], Some("/tmp/s.sock")),
+            (&["plugin", "reload", ""], Some("/tmp/s.sock")),
+            (&["template"], Some("/tmp/s.sock")),
+            (&["template", "bogus"], Some("/tmp/s.sock")),
+            (&["template", "set"], Some("/tmp/s.sock")),
+            (&["template", "set", ""], Some("/tmp/s.sock")),
+            (&["template", "set", "a", "b"], Some("/tmp/s.sock")),
+            (&["template", "set", "--id", "x"], Some("/tmp/s.sock")),
+            (&["template", "remove"], Some("/tmp/s.sock")),
+            (&["template", "remove", "--all"], Some("/tmp/s.sock")),
+            (&["template", "list", "extra"], Some("/tmp/s.sock")),
+            (&["probe"], Some("/tmp/s.sock")),
+            (&["probe", "set"], Some("/tmp/s.sock")),
+            (
+                &["probe", "set", "--id", "p", "--label", "l"],
+                Some("/tmp/s.sock"),
+            ),
+            (
+                &["probe", "set", "--expr", "1", "--label", "l"],
+                Some("/tmp/s.sock"),
+            ),
+            (
+                &["probe", "set", "--id", "p", "--expr", "1"],
+                Some("/tmp/s.sock"),
+            ),
+            (&["probe", "set", "--id"], Some("/tmp/s.sock")),
+            (&["probe", "set", "--id="], Some("/tmp/s.sock")),
+            (
+                &["probe", "set", "--id", "a", "--id", "b"],
+                Some("/tmp/s.sock"),
+            ),
+            (
+                &["probe", "set", "--severity", "fatal"],
+                Some("/tmp/s.sock"),
+            ),
+            (&["probe", "set", "--bogus", "x"], Some("/tmp/s.sock")),
+            (
+                &["probe", "set", "p.json", "--id", "p"],
+                Some("/tmp/s.sock"),
+            ),
+            (&["probe", "remove"], Some("/tmp/s.sock")),
+            (&["probe", "list", "extra"], Some("/tmp/s.sock")),
         ];
         for (argv, env_sock) in cases {
             let mut out = Vec::new();
@@ -1663,5 +2157,465 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn action_of(items: &[&str]) -> ParsedAction {
+        match parse_ok(items) {
+            CliOutcome::Run { action, .. } => action,
+            CliOutcome::Help => panic!("unexpected help for {items:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_plugin_template_and_probe_subcommands() {
+        let command = |items: &[&str]| match action_of(items) {
+            ParsedAction::Command(c) => c,
+            other => panic!("expected a command for {items:?}, got {other:?}"),
+        };
+        assert_eq!(command(&["plugin", "status"]), ControlCommand::PluginStatus);
+        assert_eq!(command(&["plugin", "reset"]), ControlCommand::ResetPlugin);
+        assert_eq!(
+            command(&["plugin", "reload"]),
+            ControlCommand::ReloadPlugin { path: None }
+        );
+        assert_eq!(
+            command(&["plugin", "reload", "--", "-odd.so"]),
+            ControlCommand::ReloadPlugin {
+                path: Some("-odd.so".to_owned())
+            }
+        );
+        assert_eq!(
+            command(&["template", "remove", "t1"]),
+            ControlCommand::RemoveTemplate {
+                id: "t1".to_owned()
+            }
+        );
+        assert_eq!(
+            command(&["template", "list"]),
+            ControlCommand::ListTemplates
+        );
+        assert_eq!(
+            command(&["probe", "remove", "p1"]),
+            ControlCommand::RemoveProbe {
+                id: "p1".to_owned()
+            }
+        );
+        assert_eq!(command(&["probe", "list"]), ControlCommand::ListProbes);
+        for (kind, file) in [("template", "-"), ("probe", "p.json")] {
+            let kind_of = match kind {
+                "template" => PayloadKind::Template,
+                _ => PayloadKind::Probe,
+            };
+            assert_eq!(
+                action_of(&[kind, "set", file]),
+                ParsedAction::UpsertFile {
+                    kind: kind_of,
+                    file: file.to_owned()
+                }
+            );
+        }
+
+        // Flag form: optional keys are absent unless given; values may start with '-'.
+        assert_eq!(
+            command(&[
+                "probe",
+                "set",
+                "--id",
+                "p",
+                "--expr",
+                "-1 < fps",
+                "--label=a=b"
+            ]),
+            ControlCommand::UpsertProbe {
+                probe: serde_json::json!({"id": "p", "expr": "-1 < fps", "label": "a=b"})
+            }
+        );
+        assert_eq!(
+            command(&[
+                "probe",
+                "set",
+                "--id=p",
+                "--expr",
+                "fps < 30",
+                "--label",
+                "slow",
+                "--severity",
+                "error",
+                "--color",
+                "$theme.accent",
+            ]),
+            ControlCommand::UpsertProbe {
+                probe: serde_json::json!({
+                    "id": "p", "expr": "fps < 30", "label": "slow",
+                    "severity": "error", "color": "$theme.accent"
+                })
+            }
+        );
+    }
+
+    #[test]
+    fn plugin_reload_path_is_made_absolute_for_the_host() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            materialize_command(action_of(&["plugin", "reload", "lib/ui.so"])).unwrap(),
+            ControlCommand::ReloadPlugin {
+                path: Some(cwd.join("lib/ui.so").to_str().unwrap().to_owned())
+            }
+        );
+        assert_eq!(
+            materialize_command(action_of(&["plugin", "reload", "/abs/ui.so"])).unwrap(),
+            ControlCommand::ReloadPlugin {
+                path: Some("/abs/ui.so".to_owned())
+            }
+        );
+    }
+
+    #[test]
+    fn json_payloads_come_from_stdin_and_are_bounded() {
+        let kind = PayloadKind::Template;
+        assert_eq!(
+            read_json_payload(kind, "-", &br#"{"id":"t"}"#[..]).unwrap(),
+            serde_json::json!({"id": "t"})
+        );
+        let err = read_json_payload(kind, "-", &b"{nope"[..]).unwrap_err();
+        assert!(err.contains("invalid JSON in stdin template JSON"), "{err}");
+
+        // Exactly at the limit is accepted; one byte over is refused before parsing.
+        let max = usize::try_from(MAX_JSON_PAYLOAD_BYTES).unwrap();
+        let at_limit = format!("\"{}\"", "a".repeat(max - 2));
+        assert!(read_json_payload(kind, "-", at_limit.as_bytes()).is_ok());
+        let over = format!("{at_limit} ");
+        let err = read_json_payload(kind, "-", over.as_bytes()).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn bad_payload_files_fail_with_exit_1_before_connecting() {
+        let dir = PathBuf::from(format!("/tmp/stagectl-payload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{nope").unwrap();
+        let big = dir.join("big.json");
+        std::fs::write(&big, vec![b' '; 961 * 1024]).unwrap();
+        let missing = dir.join("missing.json");
+
+        for noun in ["template", "probe"] {
+            for (file, expected) in [
+                (&missing, "failed opening"),
+                (&bad, "invalid JSON"),
+                (&big, "exceeds"),
+            ] {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let code = run_cli(
+                    s(&[noun, "set", file.to_str().unwrap()]),
+                    Some(OsString::from(dir.join("unused.sock"))),
+                    &mut out,
+                    &mut err,
+                );
+                let msg = String::from_utf8(err).unwrap();
+                assert_eq!(code, ExitCode::from(EXIT_ERR), "{noun} {expected}: {msg}");
+                assert!(msg.contains(expected), "{noun}: {msg}");
+                assert!(out.is_empty());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn human_formatting_of_plugin_template_and_probe_replies() {
+        let human = |cmd: ControlCommand, result: serde_json::Value| {
+            format_response_human(&cmd, &ControlResponse::ok(1, result))
+        };
+        let status = human(
+            ControlCommand::PluginStatus,
+            serde_json::json!({
+                "enabled": true, "allow_dir": "/a", "loaded": true, "name": "live",
+                "path": "/a/ui.so", "gen": 4, "generations_loaded": 256,
+                "max_generations_warn": 256, "generation_warning": true,
+                "last_reload_ms": 12.34, "last_error": "boom\n\u{1b}[31m",
+                "using_builtin_fallback": false
+            }),
+        );
+        for want in [
+            "dev plugins: enabled",
+            "active:      live",
+            "gen:         4   loads: 256 (restart soon)",
+            "path:        /a/ui.so",
+            "allow dir:   /a",
+            "last reload: 12.3 ms",
+            "last error:  boom  [31m",
+        ] {
+            assert!(status.contains(want), "missing {want:?} in {status}");
+        }
+        assert!(!status.contains('\u{1b}'));
+
+        assert_eq!(
+            human(
+                ControlCommand::ReloadPlugin { path: None },
+                serde_json::json!({"gen": 2, "name": "live", "path": "/a/ui.so", "reload_ms": 3.0}),
+            ),
+            "plugin reloaded: live gen=2 reload=3.0ms\n  path: /a/ui.so"
+        );
+        assert_eq!(
+            human(ControlCommand::ResetPlugin, serde_json::json!({"gen": 5})),
+            "plugin reset to built-in glyph-ui (gen=5)"
+        );
+        assert_eq!(
+            human(
+                ControlCommand::UpsertTemplate {
+                    template: serde_json::json!({"id": "t1"})
+                },
+                serde_json::json!({}),
+            ),
+            "template 't1' installed"
+        );
+        assert_eq!(
+            human(
+                ControlCommand::RemoveProbe { id: "p".to_owned() },
+                serde_json::json!({"removed": false}),
+            ),
+            "probe 'p' was not installed"
+        );
+        assert_eq!(
+            human(
+                ControlCommand::RemoveTemplate { id: "t".to_owned() },
+                serde_json::json!({"removed": true}),
+            ),
+            "template 't' removed"
+        );
+
+        let templates = serde_json::json!([{"id": "t1", "active": true, "title": "Perf"}]);
+        for shape in [
+            templates.clone(),
+            serde_json::json!({"templates": templates}),
+        ] {
+            assert_eq!(
+                human(ControlCommand::ListTemplates, shape),
+                "t1  visible  Perf"
+            );
+        }
+        assert_eq!(
+            human(ControlCommand::ListTemplates, serde_json::json!([])),
+            "no templates installed"
+        );
+        assert_eq!(
+            human(
+                ControlCommand::ListProbes,
+                serde_json::json!({"probes": [{
+                    "id": "p1", "active": true, "label": "slow", "severity": "warn",
+                    "trigger_count": 3, "last_error": "bad field"
+                }]}),
+            ),
+            "ACTIVE  p1 [warn] slow  (triggered 3x)  error: bad field"
+        );
+        // An unrecognized shape is shown as JSON, never dropped.
+        let odd = human(ControlCommand::ListProbes, serde_json::json!({"other": 7}));
+        assert!(odd.contains("\"other\": 7"), "{odd}");
+    }
+
+    #[test]
+    fn inspect_summarizes_plugin_templates_and_active_probes_only_when_present() {
+        let bare = format_inspect_human(&serde_json::json!({}));
+        for absent in ["extensions:", "plugin err:", "probe:"] {
+            assert!(!bare.contains(absent), "{bare}");
+        }
+        let text = format_inspect_human(&serde_json::json!({
+            "plugin_gen": 2,
+            "plugin_generations_loaded": 3,
+            "plugin_error": "rolled back",
+            "template_count": 1,
+            "active_probes": [
+                {"id": "p1", "active": true, "label": "slow", "severity": "error"},
+                {"id": "p2", "active": false, "label": "quiet", "severity": "info"}
+            ]
+        }));
+        assert!(
+            text.contains("extensions: plugin_gen=2  plugin_loads=3  templates=1"),
+            "{text}"
+        );
+        assert!(text.contains("plugin err: rolled back"), "{text}");
+        assert!(text.contains("probe:      p1 [error] slow"), "{text}");
+        assert!(!text.contains("p2"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_unix_socket_roundtrip_for_plugin_template_probe_and_their_events() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        use glyph_port::{decode_request, WmEvent};
+
+        let dir = PathBuf::from(format!("/tmp/stagectl-m6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let sock = dir.join("stage.sock");
+        let template_file = dir.join("t.json");
+        std::fs::write(&template_file, r#"{"id":"t1"}"#).unwrap();
+        let probe_file = dir.join("p.json");
+        std::fs::write(&probe_file, r#"{"id":"p1"}"#).unwrap();
+        let template_path = template_file.to_str().unwrap();
+        let probe_path = probe_file.to_str().unwrap();
+
+        let events = vec![
+            WmEvent::PluginReloaded {
+                gen: 2,
+                ok: false,
+                name: None,
+                error: Some("bad abi".to_owned()),
+            },
+            WmEvent::TemplateUpdated {
+                id: "t1".to_owned(),
+                active: true,
+            },
+            WmEvent::ProbeTriggered {
+                id: "p1".to_owned(),
+                active: true,
+                label: "slow".to_owned(),
+                severity: "warn".to_owned(),
+            },
+        ];
+
+        let t1 = serde_json::json!({"id": "t1"});
+        let p1 = serde_json::json!({"id": "p1"});
+        let cases: Vec<(Vec<&str>, ControlCommand)> = vec![
+            (vec!["plugin", "status"], ControlCommand::PluginStatus),
+            (
+                vec!["plugin", "reload", "/abs/ui.so"],
+                ControlCommand::ReloadPlugin {
+                    path: Some("/abs/ui.so".to_owned()),
+                },
+            ),
+            (vec!["plugin", "reset"], ControlCommand::ResetPlugin),
+            (
+                vec!["template", "set", template_path],
+                ControlCommand::UpsertTemplate { template: t1 },
+            ),
+            (
+                vec!["template", "remove", "t1"],
+                ControlCommand::RemoveTemplate {
+                    id: "t1".to_owned(),
+                },
+            ),
+            (vec!["template", "list"], ControlCommand::ListTemplates),
+            (
+                vec!["probe", "set", probe_path],
+                ControlCommand::UpsertProbe { probe: p1 },
+            ),
+            (
+                vec!["probe", "remove", "p1"],
+                ControlCommand::RemoveProbe {
+                    id: "p1".to_owned(),
+                },
+            ),
+            (vec!["probe", "list"], ControlCommand::ListProbes),
+        ];
+
+        let listener = UnixListener::bind(&sock).expect("bind fake stage socket");
+        let expected: Vec<ControlCommand> = cases.iter().map(|(_, c)| c.clone()).collect();
+        let server_events = events.clone();
+        // One connection per case answered with `{"gen": 7}`, then one rejected, then `watch`.
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for turn in 0..expected.len() + 2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read req");
+                let req = decode_request(&line).expect("decode req");
+                let rejected = turn == expected.len();
+                let resp = if rejected {
+                    ControlResponse::err(req.id, "dev plugins disabled")
+                } else {
+                    ControlResponse::ok(req.id, serde_json::json!({"gen": 7}))
+                };
+                stream
+                    .write_all(encode_line(&resp).unwrap().as_bytes())
+                    .unwrap();
+                if req.command == ControlCommand::SubscribeEvents {
+                    for event in &server_events {
+                        stream
+                            .write_all(encode_line(event).unwrap().as_bytes())
+                            .unwrap();
+                    }
+                }
+                seen.push(req.command);
+            }
+            seen
+        });
+
+        let run = |argv: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_cli(s(argv), Some(OsString::from(&sock)), &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        for (argv, _) in &cases {
+            let mut argv = argv.clone();
+            argv.push("--json");
+            let (code, out, err) = run(&argv);
+            assert_eq!(code, ExitCode::from(EXIT_OK), "{argv:?}: {err}");
+            assert_eq!(
+                decode_response(&out).expect("raw reply").result,
+                Some(serde_json::json!({"gen": 7}))
+            );
+        }
+        let (code, out, err) = run(&["plugin", "reload"]);
+        assert_eq!(code, ExitCode::from(EXIT_ERR));
+        assert!(out.is_empty());
+        assert!(err.contains("dev plugins disabled"), "{err}");
+
+        let (code, out, err) = run(&["watch"]);
+        assert_eq!(code, ExitCode::from(EXIT_OK), "{err}");
+        let streamed: Vec<WmEvent> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("event line"))
+            .collect();
+        assert_eq!(streamed, events);
+
+        let seen = server.join().expect("server thread join");
+        let sent: Vec<ControlCommand> = cases.into_iter().map(|(_, c)| c).collect();
+        assert_eq!(&seen[..sent.len()], &sent[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subcommand_flag_values_matching_global_flags_are_not_hijacked() {
+        for val in ["-h", "--help", "--json", "--socket"] {
+            let outcome = parse_cli(
+                vec![
+                    "--socket".into(),
+                    "/tmp/s.sock".into(),
+                    "probe".into(),
+                    "set".into(),
+                    "--id".into(),
+                    "p1".into(),
+                    "--expr".into(),
+                    "fps < 30".into(),
+                    "--label".into(),
+                    val.into(),
+                ],
+                None,
+            )
+            .expect("probe set with flag-like label value should parse");
+            match outcome {
+                CliOutcome::Run {
+                    raw_json,
+                    action: ParsedAction::Command(ControlCommand::UpsertProbe { probe }),
+                    ..
+                } => {
+                    assert!(!raw_json);
+                    assert_eq!(probe["label"], serde_json::json!(val));
+                }
+                other => panic!("unexpected outcome for {val}: {other:?}"),
+            }
+        }
     }
 }

@@ -6,6 +6,8 @@
 pub mod chrome;
 pub mod draw;
 pub mod layout;
+pub mod plugin_wire;
+pub mod template;
 pub mod theme;
 
 pub use chrome::{
@@ -15,4 +17,13 @@ pub use chrome::{
 };
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
+pub use plugin_wire::{
+    validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,
+    WindowFrameInput,
+};
+pub use template::{
+    interpolate_template_str, validate_identifier, validate_template_str, ColorRef, ColorSpec,
+    CompiledProbe, ProbeEval, ProbeExpr, ProbeRule, ProbeSeverity, ProbeStatus, ProbeValue,
+    TemplateAnchor, TemplateNode, UiTemplate,
+};
 pub use theme::{Color, ThemePatch, ThemeTokens};

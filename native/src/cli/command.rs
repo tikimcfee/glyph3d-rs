@@ -37,6 +37,9 @@ pub enum CliCommand {
         state_path: Option<PathBuf>,
         shader_dir: Option<PathBuf>,
         config_path: Option<PathBuf>,
+        dev_plugins: bool,
+        plugin_dir: Option<PathBuf>,
+        ui_plugin: Option<PathBuf>,
         initial_perspective: bool,
     },
     /// Open the wall's window. `pattern`: show the fixed test screen
@@ -215,8 +218,19 @@ impl Cli {
             || self.stage_state.is_some()
             || self.stage_shader_dir.is_some()
             || self.stage_config.is_some()
+            || self.stage_dev_plugins
+            || self.stage_plugin_dir.is_some()
+            || self.stage_ui_plugin.is_some()
             || self.stage_perspective
         {
+            let env_dev_plugins = std::env::var("GLYPH_STAGE_DEV_PLUGINS")
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false);
             return CliCommand::Stage {
                 namespace: self.stage_ns.clone(),
                 repo_dir: self.stage_repo.clone().or_else(|| self.load_repo.clone()),
@@ -233,6 +247,17 @@ impl Cli {
                 }),
                 config_path: self.stage_config.clone().or_else(|| {
                     std::env::var_os("GLYPH_STAGE_CONFIG")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                }),
+                dev_plugins: self.stage_dev_plugins || env_dev_plugins,
+                plugin_dir: self.stage_plugin_dir.clone().or_else(|| {
+                    std::env::var_os("GLYPH_STAGE_PLUGIN_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                }),
+                ui_plugin: self.stage_ui_plugin.clone().or_else(|| {
+                    std::env::var_os("GLYPH_STAGE_UI_PLUGIN")
                         .filter(|v| !v.is_empty())
                         .map(PathBuf::from)
                 }),

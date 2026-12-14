@@ -7,7 +7,8 @@
 //! - [`PathWatcher`] (`pub`): background-thread watcher over one or more file paths (used for
 //!   live wall config reload and `GLYPH_WALL_SHADER_DIR` WGSL hot reload), handling in-place
 //!   saves, atomic-rename saves, late parent/file creation, symlink target replacement, and
-//!   deletion while ignoring unrelated sibling-file churn.
+//!   deletion while ignoring unrelated sibling-file churn. Files up to 1 MiB compare by content
+//!   (same-content rewrites stay silent); larger ones by `(dev, ino, len, mtime)`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -957,7 +958,11 @@ mod path_watch {
             backend.arm();
             let path_count = paths.len();
             let initial_snap = snapshot_files(&paths);
-            let caller_snap = initial_snap.clone();
+            let caller_snap: Vec<Option<Vec<u8>>> = initial_snap
+                .iter()
+                .cloned()
+                .map(FileSnap::into_content)
+                .collect();
             match thread::Builder::new()
                 .name(thread_name.to_owned())
                 .spawn(move || {
@@ -1001,17 +1006,57 @@ mod path_watch {
         Closed,
     }
 
-    fn snapshot_files(paths: &[PathBuf]) -> Vec<Option<Vec<u8>>> {
-        paths
-            .iter()
-            .map(|p| {
-                let meta = std::fs::metadata(p).ok()?;
-                if !meta.is_file() || meta.len() > MAX_SNAPSHOT_BYTES {
-                    return None;
-                }
-                std::fs::read(p).ok()
-            })
-            .collect()
+    /// One watched path's change-detection baseline.
+    ///
+    /// Files up to [`MAX_SNAPSHOT_BYTES`] compare by content, so same-content rewrites stay
+    /// silent. Larger files (e.g. a multi-MiB `cdylib` plugin) compare by identity and
+    /// modification time instead of being ignored.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum FileSnap {
+        /// Missing, unreadable, or not a regular file.
+        Missing,
+        Bytes(Vec<u8>),
+        LargeMeta {
+            dev: u64,
+            ino: u64,
+            len: u64,
+            mtime_sec: i64,
+            mtime_nsec: i64,
+        },
+    }
+
+    impl FileSnap {
+        fn of(path: &Path) -> Self {
+            use std::os::unix::fs::MetadataExt as _;
+            let Ok(meta) = std::fs::metadata(path) else {
+                return Self::Missing;
+            };
+            if !meta.is_file() {
+                return Self::Missing;
+            }
+            if meta.len() > MAX_SNAPSHOT_BYTES {
+                return Self::LargeMeta {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    len: meta.len(),
+                    mtime_sec: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec(),
+                };
+            }
+            std::fs::read(path).map_or(Self::Missing, Self::Bytes)
+        }
+
+        /// The caller-facing baseline: content for small files, `None` otherwise.
+        fn into_content(self) -> Option<Vec<u8>> {
+            match self {
+                Self::Bytes(bytes) => Some(bytes),
+                Self::Missing | Self::LargeMeta { .. } => None,
+            }
+        }
+    }
+
+    fn snapshot_files(paths: &[PathBuf]) -> Vec<FileSnap> {
+        paths.iter().map(|p| FileSnap::of(p)).collect()
     }
 
     type DevIno = (u64, u64);
@@ -1908,6 +1953,74 @@ mod tests {
             WatchEvent::Closed
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn path_watcher_wakes_on_changes_to_files_over_the_content_snapshot_cap() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = TmpDir::new("path-large");
+        let target = dir.0.join("libplugin.so");
+        let sibling = dir.0.join("libother.so");
+        let big = vec![0xA5_u8; 2 * 1024 * 1024];
+        fs::write(&target, &big).unwrap();
+        let old_ino = fs::metadata(&target).unwrap().ino();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let target_cb = target.clone();
+        let (tx, rx) = mpsc::channel::<u64>();
+        let (watcher, snap) = PathWatcher::start_with_snapshot(
+            "test-path-watch-large",
+            vec![target.clone()],
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+                let ino = fs::metadata(&target_cb).map(|m| m.ino()).unwrap_or(0);
+                let _ = tx.send(ino);
+            }),
+        )
+        .expect("path watcher should start");
+        // Over the cap the caller-facing baseline carries no content.
+        assert_eq!(snap, vec![None]);
+
+        // Sibling churn stays silent: record the target inode seen by each wake. If sibling churn
+        // spuriously woke the watcher, the first wake carries `old_ino != new_ino` and fails.
+        fs::write(&sibling, &big).unwrap();
+        fs::remove_file(&sibling).unwrap();
+
+        // An atomic rename of a new large build wakes (new inode).
+        let staged = dir.0.join(".libplugin.so.new");
+        let mut next = big.clone();
+        next[0] = 0x5A;
+        fs::write(&staged, &next).unwrap();
+        let new_ino = fs::metadata(&staged).unwrap().ino();
+        assert_ne!(old_ino, new_ino);
+        fs::rename(&staged, &target).unwrap();
+        let first_wake_ino = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("atomic replace of a >1 MiB file must wake watcher");
+        assert_eq!(
+            first_wake_ino, new_ino,
+            "first wake must observe the renamed inode (sibling churn would have reported old_ino)"
+        );
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "sibling churn must emit zero wakeups before the atomic rename"
+        );
+        while rx.try_recv().is_ok() {}
+
+        // An in-place append (same inode, new length and mtime) wakes too.
+        let before = wakes.load(Ordering::SeqCst);
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&target).unwrap();
+            f.write_all(b"tail").unwrap();
+        }
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("in-place growth of a >1 MiB file must wake watcher");
+        assert!(wakes.load(Ordering::SeqCst) > before);
+        drop(watcher);
     }
 
     #[test]

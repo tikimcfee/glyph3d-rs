@@ -802,6 +802,15 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::ReloadShader { .. }
         | ControlCommand::GetConfig
         | ControlCommand::PatchConfig { .. }
+        | ControlCommand::PluginStatus
+        | ControlCommand::ReloadPlugin { .. }
+        | ControlCommand::ResetPlugin
+        | ControlCommand::UpsertTemplate { .. }
+        | ControlCommand::RemoveTemplate { .. }
+        | ControlCommand::ListTemplates
+        | ControlCommand::UpsertProbe { .. }
+        | ControlCommand::RemoveProbe { .. }
+        | ControlCommand::ListProbes
         | ControlCommand::SubscribeEvents => None,
     }
 }

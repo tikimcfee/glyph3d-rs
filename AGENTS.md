@@ -205,7 +205,12 @@ The full map, with each crate's history and contracts, is
     binary (`glyph-wm`, `local-sock`, `term-cells`, `glam`, `memmap2`, serde,
     `serde_json`, `libc` only). No GPU/window/egui/agents.
   - `glyph-ui`: native zero-`egui` GPU UI toolkit (box/flex layout, deep-merge
-    theme tokens, SDF/Slug draw IR, chrome builders). No GPU, winit or egui.
+    theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation,
+    declarative `UiTemplate` + `ProbeRule`). No GPU, winit or egui.
+  - `glyph-plugin-abi`: zero-dep C-ABI + unified `ByteSlicePlugin` contract
+    shared by Tier-2 `cdylib` and future Tier-3 WASM plugins.
+  - `glyph-ui-live`: opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome
+    builders behind `glyph-plugin-abi` (outside `glyph3d-native`'s dep tree).
   - `glyph-compose`: multi-output 3D `wgpu` compositor (ortho/perspective camera,
     oriented `ClipBox`, Slug cells, `expect_px` quads, depth-isolated HUD pass;
     `wgpu` behind its `wgpu` feature). No winit, egui, termd or agents.

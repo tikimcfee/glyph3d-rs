@@ -195,6 +195,35 @@ pub enum ControlCommand {
         #[serde(default)]
         persist: bool,
     },
+    /// Return Tier-2 dev UI plugin status (enabled flag, active generation, fallback/error state).
+    PluginStatus,
+    /// Load or reload a Tier-2 dev UI `cdylib` plugin (requires `--stage-dev-plugins`).
+    ReloadPlugin {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Revert immediately from any active UI plugin back to compiled-in `glyph-ui`.
+    ResetPlugin,
+    /// Validate and install or update one declarative live `UiTemplate` HUD overlay card.
+    UpsertTemplate {
+        template: serde_json::Value,
+    },
+    /// Remove one installed live `UiTemplate` HUD overlay card by id.
+    RemoveTemplate {
+        id: String,
+    },
+    /// List installed live `UiTemplate` overlay cards and visibility state.
+    ListTemplates,
+    /// Validate and install or update one live telemetry `ProbeRule` alert predicate.
+    UpsertProbe {
+        probe: serde_json::Value,
+    },
+    /// Remove one installed telemetry `ProbeRule` by id.
+    RemoveProbe {
+        id: String,
+    },
+    /// List installed telemetry probes and their current evaluation status.
+    ListProbes,
     SubscribeEvents,
 }
 
@@ -269,6 +298,24 @@ pub enum WmEvent {
     },
     DebugOverlayChanged {
         flags: DebugOverlayFlags,
+    },
+    PluginReloaded {
+        gen: u64,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    TemplateUpdated {
+        id: String,
+        active: bool,
+    },
+    ProbeTriggered {
+        id: String,
+        active: bool,
+        label: String,
+        severity: String,
     },
 }
 
@@ -491,6 +538,56 @@ mod tests {
                     },
                 },
             },
+            ControlRequest {
+                id: 30,
+                command: ControlCommand::PluginStatus,
+            },
+            ControlRequest {
+                id: 31,
+                command: ControlCommand::ReloadPlugin {
+                    path: Some("/workspace/target/hotreload/libglyph_ui_live.so".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 32,
+                command: ControlCommand::ReloadPlugin { path: None },
+            },
+            ControlRequest {
+                id: 33,
+                command: ControlCommand::ResetPlugin,
+            },
+            ControlRequest {
+                id: 34,
+                command: ControlCommand::UpsertTemplate {
+                    template: serde_json::json!({"id": "t1", "root": {"kind": "text"}}),
+                },
+            },
+            ControlRequest {
+                id: 35,
+                command: ControlCommand::RemoveTemplate {
+                    id: "t1".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 36,
+                command: ControlCommand::ListTemplates,
+            },
+            ControlRequest {
+                id: 37,
+                command: ControlCommand::UpsertProbe {
+                    probe: serde_json::json!({"id": "p1", "expr": "fps < 30", "label": "slow"}),
+                },
+            },
+            ControlRequest {
+                id: 38,
+                command: ControlCommand::RemoveProbe {
+                    id: "p1".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 39,
+                command: ControlCommand::ListProbes,
+            },
         ];
 
         for req in cases {
@@ -601,6 +698,40 @@ mod tests {
                         overdraw: true,
                         gpu_timestamps: true,
                     },
+                },
+            ),
+            (
+                "plugin_reloaded",
+                WmEvent::PluginReloaded {
+                    gen: 3,
+                    ok: true,
+                    name: Some("glyph-ui-live".to_owned()),
+                    error: None,
+                },
+            ),
+            (
+                "plugin_reloaded",
+                WmEvent::PluginReloaded {
+                    gen: 4,
+                    ok: false,
+                    name: None,
+                    error: Some("bad abi".to_owned()),
+                },
+            ),
+            (
+                "template_updated",
+                WmEvent::TemplateUpdated {
+                    id: "t1".to_owned(),
+                    active: true,
+                },
+            ),
+            (
+                "probe_triggered",
+                WmEvent::ProbeTriggered {
+                    id: "p1".to_owned(),
+                    active: true,
+                    label: "slow".to_owned(),
+                    severity: "warn".to_owned(),
                 },
             ),
         ];

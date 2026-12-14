@@ -96,6 +96,15 @@ pub struct Cli {
     /// Optional JSON live-configuration file watched by `--stage` (`GLYPH_STAGE_CONFIG`)
     #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
     pub stage_config: Option<PathBuf>,
+    /// Enable dev-only Tier-2 `cdylib` UI hot-reload in `--stage` (`GLYPH_STAGE_DEV_PLUGINS=1`)
+    #[arg(long, help_heading = HEADING_MODES)]
+    pub stage_dev_plugins: bool,
+    /// Allowlisted directory for Tier-2 dev `cdylib` plugins (`GLYPH_STAGE_PLUGIN_DIR`)
+    #[arg(long, value_name = "DIR", help_heading = HEADING_MODES)]
+    pub stage_plugin_dir: Option<PathBuf>,
+    /// Optional initial/watched Tier-2 UI chrome `cdylib` path (`GLYPH_STAGE_UI_PLUGIN`)
+    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
+    pub stage_ui_plugin: Option<PathBuf>,
     /// Start `--stage` in 3D perspective camera mode instead of orthographic WM mode
     #[arg(long, help_heading = HEADING_MODES)]
     pub stage_perspective: bool,
