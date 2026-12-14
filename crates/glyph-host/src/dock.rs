@@ -272,6 +272,7 @@ where
                 floating: false,
                 inactive_tab: !win.visible,
                 status_badge,
+                kill_armed_progress: 0.0,
             });
         }
 
@@ -295,6 +296,7 @@ where
                 floating: true,
                 inactive_tab: false,
                 status_badge,
+                kill_armed_progress: 0.0,
             });
         }
     }
@@ -308,6 +310,8 @@ pub enum DockAction {
     Wm(WmAction),
     FocusSurface(WindowId),
     CloseSurface(WindowId),
+    AttachHidden(String),
+    KillHidden(String),
     ToggleCollapse,
     FlipSide,
     SetSide(DockSide),
@@ -363,6 +367,7 @@ enum DockDragState {
 pub struct DockController {
     config: DockConfig,
     surface_scroll: usize,
+    hidden_scroll: usize,
     drag: DockDragState,
 }
 
@@ -406,6 +411,18 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         let id = rest.parse::<u64>().ok()?;
         return Some(DockAction::CloseSurface(WindowId(id)));
     }
+    if let Some(rest) = hit_id.strip_prefix("dock:attach:") {
+        if !rest.is_empty() {
+            return Some(DockAction::AttachHidden(rest.to_owned()));
+        }
+        return None;
+    }
+    if let Some(rest) = hit_id.strip_prefix("dock:kill_hidden:") {
+        if !rest.is_empty() {
+            return Some(DockAction::KillHidden(rest.to_owned()));
+        }
+        return None;
+    }
     parse_hud_hit_action(hit_id).map(DockAction::Wm)
 }
 
@@ -416,6 +433,7 @@ impl DockController {
         Self {
             config,
             surface_scroll: 0,
+            hidden_scroll: 0,
             drag: DockDragState::Idle,
         }
     }
@@ -437,11 +455,21 @@ impl DockController {
         self.surface_scroll
     }
 
+    #[must_use]
+    pub fn hidden_scroll(&self) -> usize {
+        self.hidden_scroll
+    }
+
     /// Clamp stored `surface_scroll` to the live `(total_surfaces, max_visible)` window so
     /// closing windows or resizing the output never leaves stale scroll overshoot.
     pub fn clamp_scroll(&mut self, total_surfaces: usize, max_visible: usize) {
         self.surface_scroll =
             clamp_surface_scroll(self.surface_scroll, total_surfaces, max_visible);
+    }
+
+    /// Clamp stored `hidden_scroll` to the live `(total_hidden, max_visible)` window.
+    pub fn clamp_hidden_scroll(&mut self, total_hidden: usize, max_visible: usize) {
+        self.hidden_scroll = clamp_surface_scroll(self.hidden_scroll, total_hidden, max_visible);
     }
 
     /// Whether a dock pointer capture, resize drag, or side-move drag is active.
@@ -561,7 +589,9 @@ impl DockController {
                     return Some(CursorIcon::EwResize);
                 }
                 Some("dock:drag_move") => return Some(CursorIcon::Grab),
-                Some(id) if id != "dock:surface_list" => return Some(CursorIcon::Pointer),
+                Some(id) if id != "dock:surface_list" && id != "dock:hidden_list" => {
+                    return Some(CursorIcon::Pointer);
+                }
                 _ => {}
             }
         }
@@ -817,22 +847,79 @@ impl DockController {
         total_surfaces: usize,
         max_visible: usize,
     ) -> bool {
+        self.on_mouse_wheel_in_dock(
+            screen_px,
+            dock_rect,
+            None,
+            dy,
+            total_surfaces,
+            max_visible,
+            0,
+            0,
+        )
+    }
+
+    /// Hit-aware mouse wheel handler over the dock sidebar: scrolls `HIDDEN` when the pointer is
+    /// over `dock:hidden_list` (or one of its rows), otherwise scrolls `OPEN SURFACES`. Consumes
+    /// all scroll events inside `dock_rect` so they never leak to windows behind it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes pointer geometry plus exact capacities for both open and hidden lists"
+    )]
+    pub fn on_mouse_wheel_in_dock(
+        &mut self,
+        screen_px: Vec2,
+        dock_rect: Option<Rect2D>,
+        dock_draw_list: Option<&UiDrawList>,
+        dy: f32,
+        total_surfaces: usize,
+        open_visible: usize,
+        total_hidden: usize,
+        hidden_visible: usize,
+    ) -> bool {
         let Some(rect) = dock_rect else {
             return false;
         };
         if !rect.contains(screen_px) {
             return false;
         }
-        if !self.config.collapsed && total_surfaces > 0 && dy.is_finite() && dy.abs() > 1e-4 {
+        let over_hidden = dock_draw_list.is_some_and(|dl| {
+            let lx = screen_px.x - rect.x;
+            let ly = screen_px.y - rect.y;
+            matches!(
+                dl.hit_test(lx, ly),
+                Some(id)
+                    if id == "dock:hidden_list"
+                        || id.starts_with("dock:attach:")
+                        || id.starts_with("dock:kill_hidden:")
+            )
+        });
+        if !self.config.collapsed && dy.is_finite() && dy.abs() > 1e-4 {
             let step = dy.abs().ceil().clamp(1.0, 4.0) as usize;
-            let raw = if dy < 0.0 {
-                self.surface_scroll.saturating_add(step)
+            if over_hidden {
+                if total_hidden > 0 {
+                    let raw = if dy < 0.0 {
+                        self.hidden_scroll.saturating_add(step)
+                    } else {
+                        self.hidden_scroll.saturating_sub(step)
+                    };
+                    self.hidden_scroll = clamp_surface_scroll(raw, total_hidden, hidden_visible);
+                } else {
+                    self.hidden_scroll = 0;
+                }
+            } else if total_surfaces > 0 {
+                let raw = if dy < 0.0 {
+                    self.surface_scroll.saturating_add(step)
+                } else {
+                    self.surface_scroll.saturating_sub(step)
+                };
+                self.surface_scroll = clamp_surface_scroll(raw, total_surfaces, open_visible);
             } else {
-                self.surface_scroll.saturating_sub(step)
-            };
-            self.surface_scroll = clamp_surface_scroll(raw, total_surfaces, max_visible);
+                self.surface_scroll = 0;
+            }
         } else {
-            self.clamp_scroll(total_surfaces, max_visible);
+            self.clamp_scroll(total_surfaces, open_visible);
+            self.clamp_hidden_scroll(total_hidden, hidden_visible);
         }
         true
     }
@@ -1327,5 +1414,94 @@ mod tests {
         assert!(effective_dock_width(480.0, 600.0) <= 600.0 * DOCK_MAX_VIEWPORT_FRACTION + 1e-3);
         assert_eq!(provider_kind_badge(None, "firefox"), "FIRE");
         assert_eq!(provider_kind_badge(None, ""), "WIN");
+    }
+
+    #[test]
+    fn hidden_hit_actions_and_dual_wheel_scroll_work_independently() {
+        use glyph_ui::{build_dock_sidebar_with_capacities, DockHiddenTerminalEntry};
+
+        assert_eq!(
+            parse_dock_hit_action("dock:attach:stage-123-4"),
+            Some(DockAction::AttachHidden("stage-123-4".into()))
+        );
+        assert_eq!(
+            parse_dock_hit_action("dock:kill_hidden:stage-123-4"),
+            Some(DockAction::KillHidden("stage-123-4".into()))
+        );
+        assert_eq!(parse_dock_hit_action("dock:attach:"), None);
+        assert_eq!(parse_dock_hit_action("dock:kill_hidden:"), None);
+
+        let theme = ThemeTokens::dark();
+        let mut ctrl = DockController::new(DockConfig::default());
+        let rect = Rect2D::new(0.0, 0.0, 240.0, 620.0);
+        let model = DockSidebarModel {
+            surfaces: (0..12)
+                .map(|i| DockSurfaceEntry {
+                    window_id: 10 + i,
+                    workspace_id: 1,
+                    workspace_name: "1".into(),
+                    on_active_workspace: true,
+                    title: format!("open-{i}"),
+                    kind_badge: "TERM".into(),
+                    ..DockSurfaceEntry::default()
+                })
+                .collect(),
+            hidden_terminals: (0..10)
+                .map(|i| DockHiddenTerminalEntry {
+                    termd_id: format!("hid-{i}"),
+                    title: format!("hid-{i}"),
+                    subtitle: "~/dev".into(),
+                    ..DockHiddenTerminalEntry::default()
+                })
+                .collect(),
+            ..DockSidebarModel::default()
+        };
+        let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 620.0), &theme);
+        assert!(caps.open_surfaces > 0 && caps.open_surfaces < 12);
+        assert!(caps.hidden_terminals > 0 && caps.hidden_terminals < 10);
+
+        let hidden_box = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:hidden_list")
+            .expect("hidden_list hit box");
+        let open_box = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:surface_list")
+            .expect("surface_list hit box");
+
+        // Scrolling over hidden list advances only hidden_scroll.
+        let h_pt = Vec2::new(hidden_box.rect[0] + 40.0, hidden_box.rect[1] + 20.0);
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            h_pt,
+            Some(rect),
+            Some(&dl),
+            -2.0,
+            12,
+            caps.open_surfaces,
+            10,
+            caps.hidden_terminals,
+        ));
+        assert_eq!(ctrl.hidden_scroll(), 2);
+        assert_eq!(ctrl.surface_scroll(), 0);
+
+        // Scrolling over open list advances only surface_scroll.
+        let o_pt = Vec2::new(open_box.rect[0] + 40.0, open_box.rect[1] + 20.0);
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            o_pt,
+            Some(rect),
+            Some(&dl),
+            -3.0,
+            12,
+            caps.open_surfaces,
+            10,
+            caps.hidden_terminals,
+        ));
+        assert_eq!(ctrl.surface_scroll(), 3);
+        assert_eq!(ctrl.hidden_scroll(), 2);
+
+        ctrl.clamp_hidden_scroll(2, caps.hidden_terminals);
+        assert_eq!(ctrl.hidden_scroll(), 0);
     }
 }

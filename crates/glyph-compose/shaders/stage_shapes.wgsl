@@ -16,6 +16,10 @@
 //   - Grid mode (`style.w == 1`): the rect is a floor plane drawn as procedural grid lines
 //     (`style.x` line width, `style.y` spacing), anti-aliased from the pixel footprint and
 //     faded out where lines would go sub-pixel, so a distant floor never aliases into noise.
+//   - Hazard mode (`style.w == 2`): opt-in permanent-kill confirmation overlay with diagonal
+//     45-degree amber/dark caution stripes on the rounded border (`style.x` width), a subtle
+//     translucent caution wash over the interior, and top/bottom depleting countdown bars driven
+//     by `draw.aux = [progress, stripe_period_px, bar_height_px, wash_alpha]` and `draw.color`.
 
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
@@ -46,7 +50,7 @@ struct ShapeIn {
     @location(0) rect: vec4<f32>,
     @location(1) fill: vec4<f32>,
     @location(2) border: vec4<f32>,
-    // x: border width, y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid).
+    // x: border width, y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid, 2 hazard).
     @location(3) style: vec4<f32>,
     // Corner mask: 0 = all four; bits 1 = BL, 2 = BR, 4 = TR, 8 = TL.
     @location(4) corners: u32,
@@ -68,6 +72,7 @@ struct VsOut {
 };
 
 const MODE_GRID: f32 = 1.0;
+const MODE_HAZARD: f32 = 2.0;
 
 // Fringe (local px) added around every rect so the analytic AA edge is not cut off.
 const AA_MARGIN: f32 = 1.0;
@@ -153,6 +158,8 @@ fn sd_round_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
 fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
     // Derivatives first, in uniform control flow.
     let fw = fwidth(in.p);
+    let diag = (in.p.x + in.p.y) * 0.70710678;
+    let diag_fw = max(fwidth(diag), 1e-4);
     let aa = max(0.5 * (fw.x + fw.y), 1e-4);
 
     if (u32(draw.params.z) & FLAG_CLIP) != 0u {
@@ -174,6 +181,110 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         let fade = clamp(1.0 - max(fwg.x, fwg.y) / (0.2 * spacing), 0.0, 1.0);
         let edge = clamp(1.0 - length(in.p / in.half_size), 0.0, 1.0);
         let c = premul_out(in.fill) * line * fade * edge * clamp(draw.params.x, 0.0, 1.0);
+        if c.a <= 1.0 / 1024.0 {
+            discard;
+        }
+        if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
+        return c;
+    }
+
+    if in.grid.w == MODE_HAZARD {
+        // +Y is down: p.y < 0 is the top edge.
+        var r = in.radii.w;
+        if in.p.x < 0.0 && in.p.y < 0.0 {
+            r = in.radii.x;
+        } else if in.p.x >= 0.0 && in.p.y < 0.0 {
+            r = in.radii.y;
+        } else if in.p.x >= 0.0 && in.p.y >= 0.0 {
+            r = in.radii.z;
+        }
+
+        let d = sd_round_box(in.p, in.half_size, r);
+        let outer = clamp(0.5 - d / aa, 0.0, 1.0);
+        if outer <= 1.0 / 1024.0 {
+            discard;
+        }
+
+        let progress = clamp(draw.aux.x, 0.0, 1.0);
+        let period = max(draw.aux.y, 4.0);
+        let bar_h = max(draw.aux.z, 0.0);
+        let wash_alpha = clamp(draw.aux.w, 0.0, 0.5);
+
+        // Smooth march and gentle urgency pulse driven deterministically by `progress` (1 -> 0).
+        let elapsed = 1.0 - progress;
+        let scroll = elapsed * period * 3.0;
+        let pulse = 0.84 + 0.16 * sin(elapsed * 18.849556);
+
+        // 45-degree diagonal caution stripe mask (1 = amber stripe, 0 = dark stripe),
+        // analytically anti-aliased in slab-local coordinates and faded against moire at distance.
+        let phase = fract((diag - scroll) / period);
+        let tri = abs(phase - 0.5);
+        let stripe_dist = (tri - 0.25) * period;
+        let stripe_raw = clamp(0.5 + stripe_dist / diag_fw, 0.0, 1.0);
+        let moire = 1.0 - smoothstep(0.25 * period, 0.55 * period, diag_fw);
+        let stripe = mix(0.5, stripe_raw, moire);
+
+        // Bold outer caution-stripe border frame around the rounded slab.
+        let bw = in.border_width;
+        let border_mask = clamp(0.5 + (d + bw) / aa, 0.0, 1.0);
+
+        // Crisp 1.5 px warning accent hairline separating the hazard border from content.
+        let inner_d = abs(d + bw);
+        let hairline_mask = clamp(0.5 + (0.75 - inner_d) / aa, 0.0, 1.0);
+
+        // Subtle diagonal caution wash + soft perimeter danger glow across the content interior
+        // so the window is unmistakably armed while terminal/app text stays crisp and readable.
+        let glow_depth = max(bw * 2.4, 24.0);
+        let edge_glow = clamp(1.0 + (d + bw) / glow_depth, 0.0, 1.0);
+        let edge_glow_sq = edge_glow * edge_glow;
+        let interior_amber = vec4<f32>(in.fill.rgb, (wash_alpha + 0.14 * edge_glow_sq) * pulse);
+        let interior_dark = vec4<f32>(in.border.rgb, 0.06 + 0.10 * edge_glow_sq);
+        let premul_interior = mix(premul_out(interior_dark), premul_out(interior_amber), stripe);
+
+        // High-contrast diagonal caution stripes on the outer border frame (opaque so any
+        // focus/urgent border underneath never bleeds a coloured halo around the perimeter).
+        let frame_amber = vec4<f32>(in.fill.rgb * (0.88 + 0.12 * pulse), in.fill.a);
+        let premul_frame = mix(premul_out(in.border), premul_out(frame_amber), stripe);
+
+        // Combine interior wash, bold hazard border frame, and crisp inner hairline in premul space.
+        var col = mix(premul_interior, premul_frame, border_mask);
+        let accent = draw.color;
+        col = mix(col, premul_out(accent), hairline_mask * 0.92);
+
+        // Crisp 3-second depleting countdown progress bar along top & bottom inner edges
+        // (just inside the hazard border frame, shrinking left-to-right as progress -> 0).
+        if bar_h > 0.0 {
+            let local_pos = in.p + in.half_size;
+            let slab_size = 2.0 * in.half_size;
+            let fwx = max(fw.x, 1e-4);
+            let fwy = max(fw.y, 1e-4);
+            let inner_w = max(slab_size.x - 2.0 * bw, 1.0);
+            let inner_x = local_pos.x - bw;
+            let in_x = clamp(0.5 + min(inner_x, inner_w - inner_x) / fwx, 0.0, 1.0);
+
+            let top_y_dist = max(bw - local_pos.y, local_pos.y - (bw + bar_h));
+            let top_bar = clamp(0.5 - top_y_dist / fwy, 0.0, 1.0);
+
+            let bot_top = slab_size.y - bw - bar_h;
+            let bot_bot = slab_size.y - bw;
+            let bot_y_dist = max(bot_top - local_pos.y, local_pos.y - bot_bot);
+            let bot_bar = clamp(0.5 - bot_y_dist / fwy, 0.0, 1.0);
+
+            let fits = select(0.0, 1.0, slab_size.y > 2.0 * (bw + bar_h) + 8.0 && slab_size.x > 2.0 * bw + 8.0);
+            let bar_mask = max(top_bar, bot_bar) * in_x * (1.0 - border_mask) * fits;
+            if bar_mask > 1.0 / 1024.0 {
+                let fill_edge = progress * inner_w;
+                let filled = clamp(0.5 + (fill_edge - inner_x) / fwx, 0.0, 1.0);
+                let track_col = vec4<f32>(0.08, 0.03, 0.03, 0.90);
+                let bar_fill = vec4<f32>(mix(accent.rgb, in.fill.rgb, 0.30 * pulse), 0.98);
+                let premul_bar = mix(premul_out(track_col), premul_out(bar_fill), filled);
+                col = mix(col, premul_bar, bar_mask);
+            }
+        }
+
+        let c = col * outer * clamp(draw.params.x, 0.0, 1.0);
         if c.a <= 1.0 / 1024.0 {
             discard;
         }

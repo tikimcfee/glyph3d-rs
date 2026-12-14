@@ -211,6 +211,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
             clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
             focused: true,
             urgent: false,
+            kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: Some(&title),
             content: WindowContent::Terminal {
@@ -227,6 +228,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
             clip: None,
             focused: false,
             urgent: false,
+            kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: None,
             content: WindowContent::Texture {
@@ -391,6 +393,7 @@ fn gpu_terminal_instances_upload_only_when_the_screen_changes() {
             clip: None,
             focused: false,
             urgent: false,
+            kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: None,
             content: WindowContent::Terminal {
@@ -469,6 +472,7 @@ fn gpu_oriented_clip_box_clips_a_card_in_ortho_and_perspective() {
                 clip: clipped.then_some(clip),
                 focused: false,
                 urgent: false,
+                kill_arm_progress: 0.0,
                 opacity: 1.0,
                 title_bar: None,
                 content: WindowContent::Placeholder {
@@ -544,6 +548,7 @@ fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
         clip: Some(clip),
         focused: true,
         urgent: false,
+        kill_arm_progress: 0.0,
         opacity: 1.0,
         title_bar: Some(&title),
         content: WindowContent::Texture {
@@ -600,6 +605,7 @@ fn upload_pixel_frame_premultiplied_alpha_decodes_linearly_not_darkened() {
         clip: None,
         focused: false,
         urgent: false,
+        kill_arm_progress: 0.0,
         opacity: 1.0,
         title_bar: None,
         content: WindowContent::Texture {
@@ -694,6 +700,7 @@ fn gpu_texture_src_rect_shows_only_the_cropped_quadrant() {
         clip: None,
         focused: false,
         urgent: false,
+        kill_arm_progress: 0.0,
         opacity: 1.0,
         title_bar: None,
         content: WindowContent::Texture {
@@ -802,6 +809,7 @@ fn gpu_overlay_src_rect_stretches_the_cropped_quadrant_to_its_logical_size() {
                 clip: Some(ClipBox::from_slab(slab, bounds)),
                 focused: false,
                 urgent: false,
+                kill_arm_progress: 0.0,
                 opacity: 1.0,
                 title_bar: None,
                 content: WindowContent::Placeholder {
@@ -1024,6 +1032,7 @@ mod dmabuf {
             clip: None,
             focused: false,
             urgent: false,
+            kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: None,
             content: WindowContent::Texture {
@@ -1383,6 +1392,7 @@ mod iosurface_import {
             clip: None,
             focused: false,
             urgent: false,
+            kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: None,
             content: WindowContent::Texture {
@@ -1566,6 +1576,7 @@ fn with_debug_scene<R>(cam: StageCamera, body: impl FnOnce(&ComposeFrame<'_>) ->
             clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
             focused: true,
             urgent: false,
+            kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: Some(&title),
             content: WindowContent::Ui(&ui),
@@ -1578,6 +1589,7 @@ fn with_debug_scene<R>(cam: StageCamera, body: impl FnOnce(&ComposeFrame<'_>) ->
             clip: None,
             focused: false,
             urgent: false,
+            kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: None,
             content: WindowContent::Placeholder {
@@ -1920,4 +1932,241 @@ fn live_gpu_profiler_records_stage_world_and_stage_hud_and_disables_cleanly() {
     gpu.disable_profiler();
     assert!(!gpu.is_profiler_enabled());
     assert!(comp.last_gpu_passes_ms().is_empty());
+}
+
+#[test]
+fn gpu_hazard_overlay_unarmed_or_invalid_progress_is_bit_identical() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let screen = terminal_screen();
+    let title = title_bar();
+    let sc = scene();
+
+    let render_with = |comp: &mut StageCompositor, cam: StageCamera, progress: f32| {
+        let windows = [WindowDraw {
+            id: WindowId(701),
+            transform: sc.term,
+            bounds: TERM_BOUNDS,
+            clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
+            focused: true,
+            urgent: false,
+            kill_arm_progress: progress,
+            opacity: 1.0,
+            title_bar: Some(&title),
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size: CELL,
+                cursor_visible: false,
+            },
+            overlays: &[],
+        }];
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: CLEAR,
+            windows: &windows,
+            hud_layers: &[],
+            drag_hint: None,
+        };
+        let rgba = comp.render_to_rgba(&gpu, W, H, &frame);
+        (rgba, comp.stats())
+    };
+
+    for cam in [ortho_camera(), perspective_camera()] {
+        let (base, base_stats) = render_with(&mut comp, cam, 0.0);
+        for inactive in [-0.5_f32, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (buf, stats) = render_with(&mut comp, cam, inactive);
+            assert_eq!(
+                buf, base,
+                "{:?}: inactive progress {inactive:?} must be bit-identical",
+                cam.projection
+            );
+            assert_eq!(stats.draws, base_stats.draws);
+            assert_eq!(stats.shape_instances, base_stats.shape_instances);
+        }
+    }
+}
+
+#[test]
+fn gpu_hazard_overlay_renders_diagonal_stripes_countdown_bar_and_keeps_content_readable() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let screen = terminal_screen();
+    let title = title_bar();
+    let sc = scene();
+
+    let render_with = |comp: &mut StageCompositor, cam: StageCamera, progress: f32| {
+        let windows = [WindowDraw {
+            id: WindowId(702),
+            transform: sc.term,
+            bounds: TERM_BOUNDS,
+            clip: Some(ClipBox::from_slab(sc.term, TERM_BOUNDS)),
+            focused: true,
+            urgent: false,
+            kill_arm_progress: progress,
+            opacity: 1.0,
+            title_bar: Some(&title),
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size: CELL,
+                cursor_visible: false,
+            },
+            overlays: &[],
+        }];
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: CLEAR,
+            windows: &windows,
+            hud_layers: &[],
+            drag_hint: None,
+        };
+        comp.render_to_rgba(&gpu, W, H, &frame)
+    };
+
+    for cam in [ortho_camera(), perspective_camera()] {
+        let mode = cam.projection;
+        let base = render_with(&mut comp, cam, 0.0);
+        let base_stats = comp.stats();
+        let armed_75 = render_with(&mut comp, cam, 0.75);
+        let armed_stats = comp.stats();
+        let armed_25 = render_with(&mut comp, cam, 0.25);
+        dump(&format!("hazard-75-{mode:?}"), &armed_75);
+        dump(&format!("hazard-25-{mode:?}"), &armed_25);
+
+        assert_eq!(armed_stats.draws, base_stats.draws + 1, "{mode:?}");
+        assert_eq!(
+            armed_stats.shape_instances,
+            base_stats.shape_instances + 1,
+            "{mode:?}"
+        );
+        assert!(
+            differing_pixels(&armed_75, &base) > 5_000,
+            "{mode:?}: armed window must visibly change pixels"
+        );
+        assert!(
+            differing_pixels(&armed_75, &armed_25) > 1_000,
+            "{mode:?}: progress change must update stripes and countdown bar"
+        );
+
+        // 1. Sample along the top caution border (y = 3.5 px inside the 7 px frame) across x:
+        //    must hit BOTH bold amber-yellow stripes and deep charcoal-crimson stripes with
+        //    multiple transitions, proving a crisp repeating diagonal stripe pattern.
+        let mut amber_hits = 0usize;
+        let mut dark_hits = 0usize;
+        let mut transitions = 0usize;
+        let mut last_bright: Option<bool> = None;
+        for step in 0..80 {
+            let lx = 20.0 + step as f32 * 2.5;
+            let (px, py) = slab_px(&cam, sc.term, Vec2::new(lx, 3.5));
+            let c = pixel(&armed_75, px, py);
+            let is_amber = c[0] > 180 && c[1] > 120 && c[2] < 70;
+            let is_dark = c[0] < 70 && c[1] < 45 && c[2] < 45;
+            if is_amber {
+                amber_hits += 1;
+            }
+            if is_dark {
+                dark_hits += 1;
+            }
+            if is_amber || is_dark {
+                if let Some(prev) = last_bright {
+                    if prev != is_amber {
+                        transitions += 1;
+                    }
+                }
+                last_bright = Some(is_amber);
+            }
+        }
+        assert!(
+            amber_hits >= 15 && dark_hits >= 15 && transitions >= 4,
+            "{mode:?}: expected alternating amber/dark border stripes (amber={amber_hits}, dark={dark_hits}, transitions={transitions})"
+        );
+
+        // 2. Verify diagonal tilt: sampling along the left border (x = 3.5 px, varying y) ALSO
+        //    alternates between amber and dark stripes!
+        let mut left_amber = 0usize;
+        let mut left_dark = 0usize;
+        for step in 0..45 {
+            let ly = 20.0 + step as f32 * 2.5;
+            let (px, py) = slab_px(&cam, sc.term, Vec2::new(3.5, ly));
+            let c = pixel(&armed_75, px, py);
+            if c[0] > 180 && c[1] > 120 && c[2] < 70 {
+                left_amber += 1;
+            } else if c[0] < 70 && c[1] < 45 && c[2] < 45 {
+                left_dark += 1;
+            }
+        }
+        assert!(
+            left_amber >= 8 && left_dark >= 8,
+            "{mode:?}: expected alternating stripes along left border too (amber={left_amber}, dark={left_dark})"
+        );
+
+        // 3. Verify top inner depleting countdown bar (local y = 8.75 px, inside the 7 px border):
+        //    at progress=0.75, 50% width is filled (vivid red/amber); at progress=0.25, 50% width
+        //    has depleted to the dark track!
+        let bar_y = 8.75;
+        let (mid_x, mid_y) = slab_px(&cam, sc.term, Vec2::new(TERM_BOUNDS.width * 0.5, bar_y));
+        let (left_x, left_y) = slab_px(&cam, sc.term, Vec2::new(30.0, bar_y));
+        let (right_x, right_y) = slab_px(&cam, sc.term, Vec2::new(TERM_BOUNDS.width - 30.0, bar_y));
+        let mid_75 = pixel(&armed_75, mid_x, mid_y);
+        let mid_25 = pixel(&armed_25, mid_x, mid_y);
+        let left_25 = pixel(&armed_25, left_x, left_y);
+        let right_75 = pixel(&armed_75, right_x, right_y);
+        assert!(
+            mid_75[0] > 180 && left_25[0] > 180,
+            "{mode:?}: filled part of countdown bar must be vivid danger red/amber (mid_75={mid_75:?}, left_25={left_25:?})"
+        );
+        assert!(
+            mid_25[0] < 60 && right_75[0] < 60,
+            "{mode:?}: depleted part of countdown bar must be dark track (mid_25={mid_25:?}, right_75={right_75:?})"
+        );
+
+        // 4. Verify terminal text inside the armed window remains readable (white "HELLO WORLD"
+        //    glyph pixels retain bright luminance above the tinted dark terminal background).
+        let title_h = title.size.1;
+        let mut max_glyph_luma = 0u16;
+        for row in 0..18 {
+            for col in 0..100 {
+                let (px, py) = slab_px(
+                    &cam,
+                    sc.term,
+                    Vec2::new(14.0 + col as f32, title_h + 2.0 + row as f32),
+                );
+                let c = pixel(&armed_75, px, py);
+                let luma = (u16::from(c[0]) + u16::from(c[1]) + u16::from(c[2])) / 3;
+                max_glyph_luma = max_glyph_luma.max(luma);
+            }
+        }
+        let (bg_x, bg_y) = slab_px(
+            &cam,
+            sc.term,
+            Vec2::new(TERM_BOUNDS.width * 0.5, TERM_BOUNDS.height * 0.72),
+        );
+        let bg = pixel(&armed_75, bg_x, bg_y);
+        let bg_luma = (u16::from(bg[0]) + u16::from(bg[1]) + u16::from(bg[2])) / 3;
+        assert!(
+            max_glyph_luma > bg_luma + 100,
+            "{mode:?}: interior terminal text must stay clearly legible over hazard wash (max_glyph_luma={max_glyph_luma}, bg_luma={bg_luma}, bg={bg:?})"
+        );
+
+        // 5. Turning kill_arm_progress back to 0.0 restores the baseline frame byte-for-byte.
+        assert_eq!(
+            render_with(&mut comp, cam, 0.0),
+            base,
+            "{mode:?}: disarming must restore baseline pixels byte-for-byte"
+        );
+    }
+
+    // Overdraw debug overlay must still render cleanly over an armed window without error.
+    comp.set_debug_overlay(DebugOverlayFlags {
+        overdraw: true,
+        ..DebugOverlayFlags::default()
+    });
+    let heat = render_with(&mut comp, ortho_camera(), 0.6);
+    let (bx, by) = slab_px(&ortho_camera(), sc.term, Vec2::new(3.5, 3.5));
+    assert!(
+        pixel(&heat, bx, by)[0] > 0,
+        "overdraw heat must register armed hazard border"
+    );
+    comp.set_debug_overlay(DebugOverlayFlags::default());
 }

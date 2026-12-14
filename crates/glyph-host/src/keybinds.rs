@@ -39,6 +39,7 @@ pub enum KeybindAction {
     ToggleTabbed,
     ToggleFullscreen,
     CloseFocused,
+    KillFocused,
     TogglePalette,
     ToggleSettings,
     ToggleDock,
@@ -64,7 +65,7 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
@@ -82,6 +83,7 @@ impl KeybindAction {
         Self::ToggleTabbed,
         Self::ToggleFullscreen,
         Self::CloseFocused,
+        Self::KillFocused,
         Self::TogglePalette,
         Self::ToggleSettings,
         Self::ToggleDock,
@@ -126,6 +128,7 @@ impl KeybindAction {
             Self::ToggleTabbed => "toggle_tabbed",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::CloseFocused => "close_focused",
+            Self::KillFocused => "kill_focused",
             Self::TogglePalette => "toggle_palette",
             Self::ToggleSettings => "toggle_settings",
             Self::ToggleDock => "toggle_dock",
@@ -177,6 +180,7 @@ impl KeybindAction {
             Self::ToggleTabbed => "Toggle Tabbed Column",
             Self::ToggleFullscreen => "Toggle Fullscreen",
             Self::CloseFocused => "Close Focused Window",
+            Self::KillFocused => "Kill Focused (Permanent)",
             Self::TogglePalette => "Toggle Command Palette",
             Self::ToggleSettings => "Toggle Settings Window",
             Self::ToggleDock => "Toggle Dock Sidebar",
@@ -221,7 +225,10 @@ impl KeybindAction {
             Self::ToggleFloating => "Switch focused window between tiled and floating",
             Self::ToggleTabbed => "Switch focused column between stacked and tabbed mode",
             Self::ToggleFullscreen => "Toggle fullscreen presentation for focused window",
-            Self::CloseFocused => "Close the currently focused window",
+            Self::CloseFocused => "Hide focused terminal (keeps PTY running) or close window",
+            Self::KillFocused => {
+                "Press twice within 3s to permanently kill focused terminal or app"
+            }
             Self::TogglePalette => "Open or close the live command palette overlay",
             Self::ToggleSettings => "Open or close this floating Stage Settings window",
             Self::ToggleDock => "Collapse or expand the Stage dock sidebar",
@@ -263,7 +270,8 @@ impl KeybindAction {
             | Self::ToggleFloating
             | Self::ToggleTabbed
             | Self::ToggleFullscreen
-            | Self::CloseFocused => "Window",
+            | Self::CloseFocused
+            | Self::KillFocused => "Window",
             Self::TogglePalette
             | Self::ToggleSettings
             | Self::ToggleDock
@@ -313,6 +321,7 @@ impl KeybindAction {
             Self::ToggleTabbed => HostKeyCommand::Wm(WmAction::ToggleTabbed),
             Self::ToggleFullscreen => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
             Self::CloseFocused => HostKeyCommand::Wm(WmAction::CloseFocused),
+            Self::KillFocused => HostKeyCommand::KillFocused,
             Self::TogglePalette => HostKeyCommand::TogglePalette,
             Self::ToggleSettings => HostKeyCommand::ToggleSettings,
             Self::ToggleDock => HostKeyCommand::ToggleDock,
@@ -366,6 +375,7 @@ impl KeybindAction {
             Self::ToggleTabbed => (KeyCode::KeyE, false),
             Self::ToggleFullscreen => (KeyCode::Enter, false),
             Self::CloseFocused => (KeyCode::KeyW, false),
+            Self::KillFocused => (KeyCode::KeyX, false),
             Self::TogglePalette => (KeyCode::KeyK, false),
             Self::ToggleSettings => (KeyCode::Comma, false),
             Self::ToggleDock => (KeyCode::KeyB, false),
@@ -1980,6 +1990,56 @@ mod tests {
         assert_eq!(
             reg.lookup(KeyCode::KeyB, ctrl_alt),
             Some(KeybindAction::ToggleDock)
+        );
+    }
+
+    #[test]
+    fn kill_focused_keybind_defaults_rebinding_and_macos_label_work() {
+        let super_mods = Modifiers {
+            super_key: true,
+            ..Modifiers::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+
+        let reg_super = KeybindRegistry::default_for(StageModKey::Super);
+        assert_eq!(
+            reg_super.lookup_command(KeyCode::KeyX, super_mods),
+            Some(HostKeyCommand::KillFocused)
+        );
+        let chord = reg_super
+            .primary_chord(KeybindAction::KillFocused)
+            .expect("KillFocused default chord");
+        assert_eq!(chord.format_display_for(false), "Super+X");
+        assert_eq!(chord.format_display_for(true), "Cmd+X");
+
+        let reg_ctrl_alt = KeybindRegistry::default_for(StageModKey::CtrlAlt);
+        assert_eq!(
+            reg_ctrl_alt.lookup_command(KeyCode::KeyX, ctrl_alt),
+            Some(HostKeyCommand::KillFocused)
+        );
+
+        let mut cfg = KeybindConfig::default();
+        cfg.set_for(
+            KeybindAction::KillFocused,
+            KeyChord::parse("Ctrl+Shift+K").expect("parse rebind"),
+            StageModKey::Super,
+        );
+        let rebound = KeybindRegistry::new(StageModKey::Super, cfg);
+        assert_eq!(rebound.lookup_command(KeyCode::KeyX, super_mods), None);
+        assert_eq!(
+            rebound.lookup_command(
+                KeyCode::KeyK,
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::default()
+                }
+            ),
+            Some(HostKeyCommand::KillFocused)
         );
     }
 }

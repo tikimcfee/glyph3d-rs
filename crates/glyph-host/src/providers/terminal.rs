@@ -5,7 +5,7 @@
 //! [`parse_remote_tty_target`]) come from a per-`(host, ns)` [`SessionHub`] dialed through the
 //! local bus's `stream.sock` ([`Target::BusStream`]); there is no `ssh` fallback.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +17,9 @@ use glyph_port::{
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
 use term_cells::{rgb, Cell, MouseTracking, Screen};
 use term_session::{
-    DaemonState, HubOptions, Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton,
-    OptionAsAlt, Role, SessionHub, SpawnOptions, Target, TerminalSession, View,
+    DaemonEvent, DaemonState, HubOptions, Key, KeyAction, Mouse, MouseAction,
+    MouseButton as WireMouseButton, OptionAsAlt, Role, SessionHub, SpawnOptions, Target, TermInfo,
+    TerminalSession, View,
 };
 use termd_client::Error as TermdError;
 
@@ -218,6 +219,85 @@ pub fn resolve_bus_stream_socket(fallback: Option<PathBuf>) -> Option<PathBuf> {
         .map(|control| control.with_file_name("stream.sock"))
 }
 
+/// Pure decision produced by [`select_boot_terminals`] for state-aware boot adoption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootAdoptPlan {
+    /// Sorted live `termd_id`s to attach and open on Stage.
+    pub adopt_ids: Vec<String>,
+    /// Number of live terminals left detached in `g3d-termd` (shown in the dock `HIDDEN` list).
+    pub hidden_count: usize,
+    /// Whether Stage should spawn one fresh initial shell.
+    pub spawn_initial: bool,
+}
+
+/// Result of [`TerminalHub::discover_or_spawn_initial_with_state`].
+pub struct BootTerminalDiscovery {
+    pub providers: Vec<TerminalProvider>,
+    /// Snapshot of live terminals reported by `g3d-termd` at boot (sorted by `id`).
+    pub listed_terminals: Vec<TermInfo>,
+    pub adopted_count: usize,
+    pub hidden_count: usize,
+    pub spawned_count: usize,
+}
+
+/// Decide which live `g3d-termd` terminals to open on boot given `listed_ids` and an optional set
+/// of `saved_termd_ids` from the persisted state file for this namespace.
+///
+/// - When `saved_termd_ids` is `None` (no valid state file for this namespace): preserve first-run
+///   behavior — adopt every live terminal in sorted order, or spawn one fresh shell if none exist.
+/// - When `saved_termd_ids` is `Some(saved)`: adopt ONLY live terminals present in `saved`
+///   (sorted), leaving unmatched live terminals detached so they appear in `HIDDEN` instead of
+///   resurrecting onto Workspace 1:
+///   - If any saved terminal is alive: adopt those and do not spawn.
+///   - If none are alive and `!saved.is_empty()` (every previously open terminal exited): spawn
+///     one fresh shell.
+///   - If `saved.is_empty()` and `listed_ids.is_empty()` (empty namespace): spawn one fresh shell.
+///   - If `saved.is_empty()` and `!listed_ids.is_empty()` (user hid all terminals before exiting):
+///     open cleanly with zero terminal windows rather than resurrecting hidden PTYs or spawning a
+///     spurious shell.
+#[must_use]
+pub fn select_boot_terminals(
+    listed_ids: &[String],
+    saved_termd_ids: Option<&HashSet<String>>,
+) -> BootAdoptPlan {
+    let mut sorted_ids: Vec<String> = listed_ids.to_vec();
+    sorted_ids.sort();
+    sorted_ids.dedup();
+
+    match saved_termd_ids {
+        None => {
+            if sorted_ids.is_empty() {
+                BootAdoptPlan {
+                    adopt_ids: Vec::new(),
+                    hidden_count: 0,
+                    spawn_initial: true,
+                }
+            } else {
+                BootAdoptPlan {
+                    adopt_ids: sorted_ids,
+                    hidden_count: 0,
+                    spawn_initial: false,
+                }
+            }
+        }
+        Some(saved) => {
+            let adopt_ids: Vec<String> = sorted_ids
+                .iter()
+                .filter(|id| saved.contains(*id))
+                .cloned()
+                .collect();
+            let hidden_count = sorted_ids.len().saturating_sub(adopt_ids.len());
+            let spawn_initial =
+                adopt_ids.is_empty() && (!saved.is_empty() || sorted_ids.is_empty());
+            BootAdoptPlan {
+                adopt_ids,
+                hidden_count,
+                spawn_initial,
+            }
+        }
+    }
+}
+
 /// Manages a connection to a `g3d-termd` namespace, discovering live terminals and spawning new
 /// ones, plus remote namespaces reached through the bus's `stream.sock`.
 pub struct TerminalHub {
@@ -345,19 +425,37 @@ impl TerminalHub {
         &mut self,
         alloc_surface: &mut impl FnMut() -> SurfaceId,
     ) -> Vec<TerminalProvider> {
+        self.discover_or_spawn_initial_with_state(None, alloc_surface)
+            .providers
+    }
+
+    /// State-aware boot discovery: consults [`select_boot_terminals`] when `saved_termd_ids` is
+    /// provided so hidden/detached PTYs in `g3d-termd` stay hidden instead of resurrecting onto
+    /// Workspace 1 on restart.
+    pub fn discover_or_spawn_initial_with_state(
+        &mut self,
+        saved_termd_ids: Option<&HashSet<String>>,
+        alloc_surface: &mut impl FnMut() -> SurfaceId,
+    ) -> BootTerminalDiscovery {
         let Some(hub) = self.hub.as_ref() else {
             let sid = alloc_surface();
-            return vec![TerminalProvider::offline_demo(
-                sid,
-                format!("stage-demo ({})", self.namespace),
-                &self.namespace,
-                DEFAULT_COLS,
-                DEFAULT_ROWS,
-                self.cell_size,
-            )];
+            return BootTerminalDiscovery {
+                providers: vec![TerminalProvider::offline_demo(
+                    sid,
+                    format!("stage-demo ({})", self.namespace),
+                    &self.namespace,
+                    DEFAULT_COLS,
+                    DEFAULT_ROWS,
+                    self.cell_size,
+                )],
+                listed_terminals: Vec::new(),
+                adopted_count: 0,
+                hidden_count: 0,
+                spawned_count: 0,
+            };
         };
 
-        let listed = match hub.list() {
+        let mut listed = match hub.list() {
             Ok(list) => list,
             Err(err) => {
                 log::warn!(
@@ -365,48 +463,45 @@ impl TerminalHub {
                     self.namespace
                 );
                 let sid = alloc_surface();
-                return vec![TerminalProvider::offline_demo(
-                    sid,
-                    format!("stage-demo ({})", self.namespace),
-                    &self.namespace,
-                    DEFAULT_COLS,
-                    DEFAULT_ROWS,
-                    self.cell_size,
-                )];
-            }
-        };
-
-        if listed.is_empty() {
-            match self.spawn_terminal(alloc_surface, None, None) {
-                Ok(provider) => return vec![provider],
-                Err(err) => {
-                    log::warn!("glyph-host: failed spawning initial terminal: {err}");
-                    let sid = alloc_surface();
-                    return vec![TerminalProvider::offline_demo(
+                return BootTerminalDiscovery {
+                    providers: vec![TerminalProvider::offline_demo(
                         sid,
                         format!("stage-demo ({})", self.namespace),
                         &self.namespace,
                         DEFAULT_COLS,
                         DEFAULT_ROWS,
                         self.cell_size,
-                    )];
-                }
+                    )],
+                    listed_terminals: Vec::new(),
+                    adopted_count: 0,
+                    hidden_count: 0,
+                    spawned_count: 0,
+                };
             }
-        }
+        };
+        listed.sort_by(|a, b| a.id.cmp(&b.id));
 
-        let mut sorted = listed;
-        sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut adopted = Vec::with_capacity(sorted.len());
-        for info in sorted {
+        let listed_ids: Vec<String> = listed.iter().map(|info| info.id.clone()).collect();
+        let plan = select_boot_terminals(&listed_ids, saved_termd_ids);
+        let mut providers = Vec::with_capacity(plan.adopt_ids.len().max(1));
+        let mut adopted_ids = Vec::with_capacity(plan.adopt_ids.len());
+        let mut spawned_count = 0usize;
+
+        for id in &plan.adopt_ids {
             // Attach non-destructively (`Role::Attach`) first when another client may own the
-            // terminal, falling back cleanly without crashing if ownership is contested.
-            let attach_res = hub
-                .attach_with_role(&info.id, Role::Attach, None, 0)
-                .or_else(|_| hub.attach_with_role(&info.id, Role::Watch, None, 0));
+            // terminal, falling back cleanly to `Role::Watch` if ownership is contested.
+            let attach_res = match hub.attach_with_role(id, Role::Attach, None, 0) {
+                Ok(session) => Ok(session),
+                Err(err) if is_role_conflict(&err) => {
+                    hub.attach_with_role(id, Role::Watch, None, 0)
+                }
+                Err(err) => Err(err),
+            };
             match attach_res {
                 Ok(session) => {
                     let sid = alloc_surface();
-                    adopted.push(TerminalProvider::from_session(
+                    adopted_ids.push(id.clone());
+                    providers.push(TerminalProvider::from_session(
                         sid,
                         session,
                         None,
@@ -414,24 +509,144 @@ impl TerminalHub {
                     ));
                 }
                 Err(err) => {
-                    log::warn!("glyph-host: skipping terminal {:?}: {err}", info.id);
+                    log::warn!("glyph-host: skipping terminal {id:?}: {err}");
                 }
             }
         }
 
-        if adopted.is_empty() {
-            let sid = alloc_surface();
-            adopted.push(TerminalProvider::offline_demo(
-                sid,
-                format!("stage-demo ({})", self.namespace),
-                &self.namespace,
-                DEFAULT_COLS,
-                DEFAULT_ROWS,
-                self.cell_size,
-            ));
+        let need_spawn = plan.spawn_initial || (!plan.adopt_ids.is_empty() && providers.is_empty());
+        if need_spawn {
+            match self.spawn_terminal(alloc_surface, None, None) {
+                Ok(provider) => {
+                    providers.push(provider);
+                    spawned_count = 1;
+                }
+                Err(err) => {
+                    log::warn!("glyph-host: failed spawning initial terminal: {err}");
+                    let sid = alloc_surface();
+                    providers.push(TerminalProvider::offline_demo(
+                        sid,
+                        format!("stage-demo ({})", self.namespace),
+                        &self.namespace,
+                        DEFAULT_COLS,
+                        DEFAULT_ROWS,
+                        self.cell_size,
+                    ));
+                }
+            }
         }
 
-        adopted
+        let adopted_count = adopted_ids.len();
+        let hidden_count = listed.len().saturating_sub(adopted_count);
+        tracing::info!(
+            target: "glyph_host::terminal",
+            namespace = %self.namespace,
+            has_saved_state = saved_termd_ids.is_some(),
+            listed = listed.len(),
+            adopted = adopted_count,
+            hidden = hidden_count,
+            spawned = spawned_count,
+            adopted_ids = ?adopted_ids,
+            "glyph-host: boot terminal discovery complete"
+        );
+
+        BootTerminalDiscovery {
+            providers,
+            listed_terminals: listed,
+            adopted_count,
+            hidden_count,
+            spawned_count,
+        }
+    }
+
+    /// Fetch the current list of live terminals in this host's `g3d-termd` namespace, sorted by
+    /// `id`. Returns an empty vector when offline or if listing fails.
+    #[must_use]
+    pub fn list_terminals(&self) -> Vec<TermInfo> {
+        let Some(hub) = self.hub.as_ref() else {
+            return Vec::new();
+        };
+        match hub.list() {
+            Ok(mut list) => {
+                list.sort_by(|a, b| a.id.cmp(&b.id));
+                list
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "glyph_host::terminal",
+                    namespace = %self.namespace,
+                    error = %err,
+                    "glyph-host: failed listing g3d-termd terminals"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// Drain daemon-level events (`Reconnecting`, `Reconnected`, `Gone`, `Status`, `UpgradeFailed`)
+    /// from the local `g3d-termd` hub.
+    #[must_use]
+    pub fn poll_daemon_events(&self) -> Vec<DaemonEvent> {
+        self.hub
+            .as_ref()
+            .map(SessionHub::poll_daemon_events)
+            .unwrap_or_default()
+    }
+
+    /// Attach to an existing live terminal `termd_id` in this host's namespace non-destructively
+    /// (`Role::Attach`, falling back to `Role::Watch` on role conflict).
+    pub fn attach_existing(
+        &mut self,
+        termd_id: &str,
+        alloc_surface: &mut impl FnMut() -> SurfaceId,
+    ) -> Result<TerminalProvider, String> {
+        let id = termd_id.trim();
+        if id.is_empty() {
+            return Err("attach_existing: empty terminal id".to_owned());
+        }
+        let Some(hub) = self.hub.as_ref() else {
+            return Err(format!(
+                "g3d-termd namespace {:?} is offline; cannot attach {id:?}",
+                self.namespace
+            ));
+        };
+        let session = match hub.attach_with_role(id, Role::Attach, None, 0) {
+            Ok(session) => session,
+            Err(err) if is_role_conflict(&err) => hub
+                .attach_with_role(id, Role::Watch, None, 0)
+                .map_err(|e| format!("g3d-termd attach {id:?} failed: {e}"))?,
+            Err(err) => return Err(format!("g3d-termd attach {id:?} failed: {err}")),
+        };
+        let sid = alloc_surface();
+        Ok(TerminalProvider::from_session(
+            sid,
+            session,
+            None,
+            self.cell_size,
+        ))
+    }
+
+    /// Permanently kill terminal `termd_id` in this host's `g3d-termd` namespace (non-blocking:
+    /// queues the kill on the hub's background IO thread).
+    pub fn kill_terminal(&self, termd_id: &str) -> Result<(), String> {
+        let id = termd_id.trim();
+        if id.is_empty() {
+            return Err("kill_terminal: empty terminal id".to_owned());
+        }
+        let Some(hub) = self.hub.as_ref() else {
+            return Err(format!(
+                "g3d-termd namespace {:?} is offline; cannot kill {id:?}",
+                self.namespace
+            ));
+        };
+        if !hub.is_writable() {
+            return Err(format!(
+                "g3d-termd namespace {:?} connection is not writable; cannot kill {id:?}",
+                self.namespace
+            ));
+        }
+        hub.send_kill(id);
+        Ok(())
     }
 
     /// Variables set in every terminal this hub spawns from now on (e.g. `WAYLAND_DISPLAY`
@@ -1596,5 +1811,84 @@ mod tests {
         drop(hub);
         srv.join().expect("join fake stream server");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_boot_terminals_respects_saved_state_and_hidden_ptys() {
+        let live: Vec<String> = ["t-c", "t-a", "t-b", "t-d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 1. No saved state file -> adopt all live terminals in sorted order, no spawn.
+        let plan = select_boot_terminals(&live, None);
+        assert_eq!(plan.adopt_ids, vec!["t-a", "t-b", "t-c", "t-d"]);
+        assert_eq!(plan.hidden_count, 0);
+        assert!(!plan.spawn_initial);
+
+        // 2. No saved state file + empty namespace -> spawn 1 fresh shell.
+        let plan = select_boot_terminals(&[], None);
+        assert!(plan.adopt_ids.is_empty());
+        assert_eq!(plan.hidden_count, 0);
+        assert!(plan.spawn_initial);
+
+        // 3. Valid saved state with subset -> adopt ONLY saved IDs, leave others hidden.
+        let saved: HashSet<String> = ["t-d", "t-b", "t-dead"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let plan = select_boot_terminals(&live, Some(&saved));
+        assert_eq!(plan.adopt_ids, vec!["t-b", "t-d"]);
+        assert_eq!(plan.hidden_count, 2);
+        assert!(!plan.spawn_initial);
+
+        // 4. Valid saved state had >=1 terminal, but all saved ones died while hidden ones live
+        //    -> never resurrect hidden ones; spawn 1 fresh shell.
+        let all_dead: HashSet<String> = ["t-gone-1", "t-gone-2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let plan = select_boot_terminals(&live, Some(&all_dead));
+        assert!(plan.adopt_ids.is_empty());
+        assert_eq!(plan.hidden_count, 4);
+        assert!(plan.spawn_initial);
+
+        // 5. Valid saved state had 0 terminals and live hidden PTYs exist -> open cleanly without
+        //    resurrecting hidden PTYs or spawning a duplicate.
+        let empty_saved = HashSet::new();
+        let plan = select_boot_terminals(&live, Some(&empty_saved));
+        assert!(plan.adopt_ids.is_empty());
+        assert_eq!(plan.hidden_count, 4);
+        assert!(!plan.spawn_initial);
+
+        // 6. Valid saved state had 0 terminals and namespace is empty -> spawn 1 fresh shell.
+        let plan = select_boot_terminals(&[], Some(&empty_saved));
+        assert!(plan.adopt_ids.is_empty());
+        assert_eq!(plan.hidden_count, 0);
+        assert!(plan.spawn_initial);
+    }
+
+    #[test]
+    fn offline_hub_list_attach_and_kill_fail_gracefully() {
+        let mut hub = TerminalHub::offline("rs-stage");
+        assert!(hub.list_terminals().is_empty());
+        assert!(hub.poll_daemon_events().is_empty());
+        let mut sid = 1u64;
+        let err = hub
+            .attach_existing("t1", &mut || {
+                let s = SurfaceId(sid);
+                sid += 1;
+                s
+            })
+            .err()
+            .expect("offline attach must error");
+        assert!(err.contains("offline"), "{err}");
+        assert_eq!(sid, 1, "failed attach must not allocate a surface id");
+
+        let kill_err = hub
+            .kill_terminal("t1")
+            .expect_err("offline kill must error");
+        assert!(kill_err.contains("offline"), "{kill_err}");
+        assert!(hub.kill_terminal("  ").is_err());
     }
 }

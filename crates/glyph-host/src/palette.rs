@@ -154,6 +154,7 @@ pub fn builtin_commands_with_dmabuf(
             "W",
             HostKeyCommand::Wm(WmAction::CloseFocused),
         ),
+        cmd("Kill Focused (Permanent)", "X", HostKeyCommand::KillFocused),
         cmd(
             "Open Second Output",
             "Shift+O",

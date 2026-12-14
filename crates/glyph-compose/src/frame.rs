@@ -61,6 +61,9 @@ pub struct WindowDraw<'a> {
     pub clip: Option<ClipBox>,
     pub focused: bool,
     pub urgent: bool,
+    /// Remaining fraction of the permanent-kill confirmation window in `0.0..=1.0`
+    /// (`0.0` = unarmed / strictly output-neutral; `1.0` = freshly armed, depleting toward `0.0`).
+    pub kill_arm_progress: f32,
     pub opacity: f32,
     pub title_bar: Option<&'a UiDrawList>,
     pub content: WindowContent<'a>,

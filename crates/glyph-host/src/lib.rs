@@ -12,6 +12,7 @@ pub mod drag;
 pub mod fleet_bridge;
 pub mod input;
 pub mod keybinds;
+pub mod kill_arm;
 pub mod launcher;
 pub mod live_config;
 pub mod logging;
