@@ -267,10 +267,14 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     let Some(card_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
         return dl;
     };
+    let panel_bg = theme.bg_panel.with_alpha(1.0).0;
+    let bar_bg = theme.bg_bar.with_alpha(1.0).0;
+    let header_bg = theme.bg_raised.with_alpha(1.0).0;
+
     if w < 120.0 || h < 120.0 {
         dl.rects.push(UiRect {
             rect: card_rect,
-            fill: theme.bg_panel.0,
+            fill: panel_bg,
             border: theme.border_focused.0,
             border_width: safe_border(theme.border_width, card_rect),
             radius: safe_radius(theme.radius_md, card_rect),
@@ -285,10 +289,10 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     let small_px = (font_px - 1.5).clamp(8.5, 15.0);
     let tiny_px = (font_px - 2.5).clamp(8.0, 14.0);
 
-    // Outer floating window card.
+    // Outer floating window card (fully opaque so bright Stage surfaces never bleed through).
     dl.rects.push(UiRect {
         rect: card_rect,
-        fill: theme.bg_panel.0,
+        fill: panel_bg,
         border: theme.border_focused.0,
         border_width: safe_border(theme.border_width.max(1.5), card_rect),
         radius: safe_radius(theme.radius_md, card_rect),
@@ -337,7 +341,7 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     {
         dl.rects.push(UiRect {
             rect: hrect,
-            fill: theme.bg_raised.0,
+            fill: header_bg,
             border: theme.border_subtle.0,
             border_width: safe_border(1.0, hrect),
             radius: safe_radius(theme.radius_md, hrect),
@@ -450,7 +454,7 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     {
         dl.rects.push(UiRect {
             rect: srect,
-            fill: theme.bg_bar.0,
+            fill: bar_bg,
             border: [0.0; 4],
             border_width: 0.0,
             radius: 0.0,
@@ -605,6 +609,15 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     if let Some(crect) =
         find_rect(&solved, "settings:content").and_then(|r| clip_to_bounds(r, (w, h)))
     {
+        dl.rects.push(UiRect {
+            rect: crect,
+            fill: panel_bg,
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            corners: 0,
+            z: 0.04,
+        });
         let inner_x = crect[0] + CONTENT_PAD;
         let inner_w = (crect[2] - CONTENT_PAD * 2.0).max(0.0);
         let mut cursor_y = crect[1] + CONTENT_PAD;
@@ -765,7 +778,7 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     {
         dl.rects.push(UiRect {
             rect: frect,
-            fill: theme.bg_bar.0,
+            fill: bar_bg,
             border: theme.border_subtle.0,
             border_width: safe_border(1.0, frect),
             radius: safe_radius(theme.radius_md, frect),
@@ -1768,6 +1781,44 @@ mod tests {
         for tiny in [(0.0, 0.0), (80.0, 80.0), (320.0, 240.0), (f32::NAN, 400.0)] {
             let tiny_dl = build_settings(&model, tiny, &theme);
             validate_draw_list(&tiny_dl).expect("tiny size must still validate");
+        }
+    }
+
+    #[test]
+    fn settings_shell_and_pane_backgrounds_are_opaque_and_preserve_theme_rgb() {
+        let model = SettingsModel {
+            tabs: sample_tabs("behavior"),
+            active_title: "Behavior & Dock".to_owned(),
+            active_subtitle: "Dock and behavior".to_owned(),
+            pane: SettingsPaneContent::Properties { rows: Vec::new() },
+            scroll_offset: 0,
+            dirty: false,
+            status_text: "Config: stage.json".to_owned(),
+            status_tone: SettingsStatusTone::Muted,
+        };
+        for theme in [
+            ThemeTokens::dark(),
+            ThemeTokens::high_contrast(),
+            ThemeTokens::warm(),
+        ] {
+            let dl = build_settings(&model, SETTINGS_DEFAULT_SIZE, &theme);
+            validate_draw_list(&dl).expect("opaque settings draw list valid");
+            // Outer card (`z == 0.0`) and pane backgrounds (`z <= 0.05`) must all have alpha == 1.0.
+            let shell_rects: Vec<&UiRect> = dl.rects.iter().filter(|r| r.z <= 0.05).collect();
+            assert!(
+                shell_rects.len() >= 5,
+                "expected outer card + header + sidebar + content + footer shell rects"
+            );
+            for r in &shell_rects {
+                assert!(
+                    (r.fill[3] - 1.0).abs() < 1e-6,
+                    "settings shell rect {:?} (z={}) must be fully opaque, got alpha={}",
+                    r.rect,
+                    r.z,
+                    r.fill[3]
+                );
+            }
+            assert_eq!(shell_rects[0].fill[0..3], theme.bg_panel.0[0..3]);
         }
     }
 }
