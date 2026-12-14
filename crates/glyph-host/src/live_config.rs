@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use term_session::fs_watch::PathWatcher;
 
 use crate::anim::{AnimConfig, AnimConfigPatch};
+use crate::dock::{DockConfig, DockConfigPatch};
+use crate::keybinds::{KeybindConfig, KeybindConfigPatch};
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
 pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
@@ -173,6 +175,8 @@ pub struct StageLiveConfig {
     pub wm: WmConfig,
     pub anim: AnimConfig,
     pub compose: ComposeConfig,
+    pub dock: DockConfig,
+    pub keybinds: KeybindConfig,
 }
 
 impl Default for StageLiveConfig {
@@ -183,12 +187,14 @@ impl Default for StageLiveConfig {
             wm: WmConfig::default(),
             anim: AnimConfig::default(),
             compose: ComposeConfig::default(),
+            dock: DockConfig::default(),
+            keybinds: KeybindConfig::default(),
         }
     }
 }
 
 impl StageLiveConfig {
-    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`).
+    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`, `dock`, `keybinds`).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref preset) = self.theme_preset {
             let _ = resolve_theme_preset(preset)?;
@@ -197,6 +203,8 @@ impl StageLiveConfig {
         self.wm.validate()?;
         self.anim.validate()?;
         self.compose.validate()?;
+        self.dock.validate()?;
+        self.keybinds.validate()?;
         Ok(())
     }
 
@@ -217,6 +225,8 @@ pub struct StageConfigPatch {
     pub wm: Option<WmConfigPatch>,
     pub anim: Option<AnimConfigPatch>,
     pub compose: Option<ComposeConfigPatch>,
+    pub dock: Option<DockConfigPatch>,
+    pub keybinds: Option<KeybindConfigPatch>,
 }
 
 impl StageConfigPatch {
@@ -252,6 +262,12 @@ impl StageConfigPatch {
         }
         if let Some(ref compose_patch) = self.compose {
             next.compose = compose_patch.apply_to(&next.compose)?;
+        }
+        if let Some(ref dock_patch) = self.dock {
+            next.dock = dock_patch.apply_to(&next.dock)?;
+        }
+        if let Some(ref keybinds_patch) = self.keybinds {
+            next.keybinds = keybinds_patch.apply_to(&next.keybinds)?;
         }
         next.validate()?;
         Ok(next)
@@ -795,6 +811,7 @@ mod tests {
         assert!(StageConfigPatch::from_json_str(r#"{"anim": {"bogus": 1}}"#).is_err());
         assert!(StageConfigPatch::from_json_str(r#"{"theme": {"bogus": 1}}"#).is_err());
         assert!(StageConfigPatch::from_json_str(r#"{"compose": {"bogus": 1}}"#).is_err());
+        assert!(StageConfigPatch::from_json_str(r#"{"dock": {"bogus": 1}}"#).is_err());
 
         // Patch JSON rejecting invalid preset and invalid numeric values on apply.
         let invalid_preset = StageConfigPatch::from_json_str(r#"{"theme_preset": "nope"}"#)
@@ -812,6 +829,10 @@ mod tests {
         let invalid_anim = StageConfigPatch::from_json_str(r#"{"anim": {"pose_ease_rate": 0.0}}"#)
             .expect("parses as patch");
         assert!(invalid_anim.apply_to(&base).is_err());
+
+        let invalid_dock = StageConfigPatch::from_json_str(r#"{"dock": {"width": 999.0}}"#)
+            .expect("parses as patch");
+        assert!(invalid_dock.apply_to(&base).is_err());
     }
 
     #[test]
@@ -834,6 +855,12 @@ mod tests {
             "compose": {
                 "clear_color": "#101820",
                 "floor_grid": false
+            },
+            "dock": {
+                "side": "right",
+                "width": 310.0,
+                "collapsed": false,
+                "minimap_visible": false
             }
         }))
         .expect("parse patch");
@@ -852,6 +879,10 @@ mod tests {
             Color::parse_hex("#101820").unwrap().0
         );
         assert!(!merged.compose.floor_grid);
+        assert_eq!(merged.dock.side, glyph_ui::DockSide::Right);
+        assert_eq!(merged.dock.width, 310.0);
+        assert!(!merged.dock.collapsed);
+        assert!(!merged.dock.minimap_visible);
 
         // Subsequent partial theme patch preserves preset tokens and updates only specified key.
         let patch2 = StageConfigPatch::from_json_str(
@@ -1119,5 +1150,25 @@ mod tests {
         drop(watcher);
         while rx.try_recv().is_ok() {}
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn keybinds_config_roundtrips_through_save_and_load_live_config() {
+        use crate::keybinds::{KeyChord, KeybindAction};
+        use crate::StageModKey;
+
+        let dir = ScratchDir::new("kb-roundtrip");
+        let path = dir.0.join("stage.json");
+        let mut cfg = StageLiveConfig::default();
+        cfg.keybinds.set_for(
+            KeybindAction::ToggleSettings,
+            KeyChord::parse("Ctrl+Alt+Shift+Super+S").unwrap(),
+            StageModKey::Super,
+        );
+        cfg.keybinds
+            .unbind(KeybindAction::ToggleMinimap, StageModKey::Super);
+        save_live_config(&path, &cfg).expect("save config with keybinds");
+        let loaded = load_live_config(&path).expect("reload config with keybinds");
+        assert_eq!(loaded, cfg);
     }
 }

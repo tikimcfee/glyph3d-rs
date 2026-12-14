@@ -164,6 +164,9 @@ pub fn builtin_commands_with_dmabuf(
         },
         cmd("Reset Camera", "0", HostKeyCommand::ResetCamera),
         cmd("Toggle Perf HUD", "F1", HostKeyCommand::TogglePerfHud),
+        cmd("Open Settings", ",", HostKeyCommand::ToggleSettings),
+        cmd("Toggle Dock Sidebar", "\\", HostKeyCommand::ToggleDock),
+        cmd("Toggle Minimap", "M", HostKeyCommand::ToggleMinimap),
         cmd("Save Layout State", "", HostKeyCommand::SaveState),
         cmd("Refresh App Cache", "", HostKeyCommand::RefreshAppCache),
     ]
@@ -306,6 +309,15 @@ impl CommandPalette {
     pub fn set_dynamic_commands(&mut self, dynamic: Vec<PaletteCommand>) {
         self.dynamic_commands = dynamic;
         self.clamp_selected();
+    }
+
+    /// Update displayed shortcut hints on built-in commands from the active [`crate::keybinds::KeybindRegistry`].
+    pub fn refresh_shortcuts(&mut self, keybinds: &crate::keybinds::KeybindRegistry) {
+        for cmd in &mut self.commands {
+            if let Some(hint) = keybinds.shortcut_hint_for_command(&cmd.command) {
+                cmd.shortcut = hint;
+            }
+        }
     }
 
     /// Open with an empty query.
@@ -677,7 +689,9 @@ mod tests {
         let labels: Vec<String> = p.model().items.into_iter().map(|(l, _)| l).collect();
         assert!(labels.iter().all(|l| l.to_lowercase().contains("toggle")));
         assert!(labels.iter().any(|l| l == "Toggle Perf HUD"));
-        assert_eq!(labels.len(), 6);
+        assert!(labels.iter().any(|l| l == "Toggle Dock Sidebar"));
+        assert!(labels.iter().any(|l| l == "Toggle Minimap"));
+        assert_eq!(labels.len(), 8);
         type_str(&mut p, " full");
         assert_eq!(p.model().items[0].0, "Toggle Fullscreen");
         assert_eq!(p.model().items.len(), 1);

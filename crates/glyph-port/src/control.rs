@@ -224,6 +224,13 @@ pub enum ControlCommand {
     },
     /// List installed telemetry probes and their current evaluation status.
     ListProbes,
+    /// Open or close the native floating Stage Settings window (optionally selecting a tab:
+    /// `"keybindings"`, `"colors"`, `"geometry"`, or `"behavior"`).
+    SetSettingsWindow {
+        open: bool,
+        #[serde(default)]
+        tab: Option<String>,
+    },
     SubscribeEvents,
 }
 
@@ -587,6 +594,20 @@ mod tests {
             ControlRequest {
                 id: 39,
                 command: ControlCommand::ListProbes,
+            },
+            ControlRequest {
+                id: 40,
+                command: ControlCommand::SetSettingsWindow {
+                    open: true,
+                    tab: Some("keybindings".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 41,
+                command: ControlCommand::SetSettingsWindow {
+                    open: false,
+                    tab: None,
+                },
             },
         ];
 

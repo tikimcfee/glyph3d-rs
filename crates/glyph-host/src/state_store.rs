@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use glyph_wm::{WindowId, WmSnapshot, STORE_VERSION};
 use serde::{Deserialize, Serialize};
 
+use crate::dock::DockConfig;
+
 /// Current on-disk schema version for [`StageStateFile`].
 pub const STAGE_STATE_VERSION: u32 = 1;
 
@@ -64,6 +66,9 @@ pub struct StageStateFile {
     pub namespace: String,
     pub wm: WmSnapshot,
     pub bindings: Vec<WindowBinding>,
+    /// Optional persisted dock sidebar & minimap state (explicit `--stage-config` takes priority).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dock: Option<DockConfig>,
 }
 
 impl StageStateFile {
@@ -75,7 +80,15 @@ impl StageStateFile {
             namespace: namespace.into(),
             wm,
             bindings,
+            dock: None,
         }
+    }
+
+    /// Attach persisted [`DockConfig`] to this state document.
+    #[must_use]
+    pub fn with_dock(mut self, dock: DockConfig) -> Self {
+        self.dock = Some(dock);
+        self
     }
 }
 
@@ -626,10 +639,23 @@ mod tests {
         // Missing file -> Ok(None).
         assert_eq!(load_stage_state(&path).unwrap(), None);
 
-        let state = sample_state();
+        let state = sample_state().with_dock(crate::dock::DockConfig {
+            side: glyph_ui::DockSide::Right,
+            width: 300.0,
+            collapsed: true,
+            minimap_visible: false,
+        });
         save_stage_state(&path, &state).expect("save");
         let loaded = load_stage_state(&path).expect("load").expect("some");
         assert_eq!(loaded, state);
+
+        // Legacy v1 state JSON without a `dock` key still deserializes cleanly with `dock: None`.
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy.as_object_mut().unwrap().remove("dock");
+        fs::write(&path, legacy.to_string()).unwrap();
+        let loaded_legacy = load_stage_state(&path).expect("load legacy").expect("some");
+        assert_eq!(loaded_legacy.dock, None);
+        save_stage_state(&path, &state).expect("resave");
 
         // No stray temp files remain beside the state file.
         let siblings: Vec<_> = fs::read_dir(path.parent().unwrap())

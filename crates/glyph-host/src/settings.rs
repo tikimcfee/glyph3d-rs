@@ -1,0 +1,2727 @@
+//! Pure state machine for the native floating two-pane Stage Settings window.
+//!
+//! Coordinates category tabs (`Keybindings`, `Colors & Theme`, `Geometry & Layout`,
+//! `Behavior & Dock`), floating header drag & viewport clamping, live keybinding recording via
+//! [`LiveKeyRecorder`], typed property editing (booleans, enums, floats with steppers/text input,
+//! colors with swatch/hex input), per-item/tab/global resets, and atomic Save via
+//! [`crate::live_config::StageLiveConfig`].
+
+use std::path::Path;
+
+use glam::Vec2;
+use glyph_port::{Modifiers, MouseButton};
+use glyph_ui::{
+    build_settings, settings_visible_rows, Color, DockSide, SettingsKeybindRow, SettingsModel,
+    SettingsPaneContent, SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel,
+    SettingsStatusTone, SettingsTabItem, ThemeTokens, UiDrawList, SETTINGS_DEFAULT_SIZE,
+};
+use glyph_wm::{Centering, Rect2D};
+use winit::keyboard::{Key, KeyCode, NamedKey};
+use winit::window::CursorIcon;
+
+use crate::dock::{DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
+use crate::keybinds::{KeyChord, KeybindAction, KeybindRegistry, LiveKeyRecorder, RecorderStep};
+use crate::live_config::{resolve_theme_preset, StageLiveConfig};
+
+/// Category tabs shown in the left pane of the floating Settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    Keybindings,
+    Colors,
+    Geometry,
+    Behavior,
+}
+
+impl SettingsTab {
+    /// All tabs in sidebar display order.
+    pub const ALL: [Self; 4] = [
+        Self::Keybindings,
+        Self::Colors,
+        Self::Geometry,
+        Self::Behavior,
+    ];
+
+    /// Stable identifier used in hit-box IDs and `ControlCommand::SetSettingsWindow`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Keybindings => "keybindings",
+            Self::Colors => "colors",
+            Self::Geometry => "geometry",
+            Self::Behavior => "behavior",
+        }
+    }
+
+    /// Sidebar tab label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Keybindings => "Keybindings",
+            Self::Colors => "Colors & Theme",
+            Self::Geometry => "Geometry",
+            Self::Behavior => "Behavior & Dock",
+        }
+    }
+
+    /// Right-pane header title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Keybindings => "Keybindings",
+            Self::Colors => "Colors & Theme",
+            Self::Geometry => "Geometry & Layout",
+            Self::Behavior => "Behavior & Dock",
+        }
+    }
+
+    /// Right-pane subtitle explaining how to interact with this category.
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Keybindings => {
+                "Click any shortcut badge to record with Ctrl, Alt, Shift, or Super live"
+            }
+            Self::Colors => "Theme preset, Stage canvas background, and UI token colors (#RRGGBB)",
+            Self::Geometry => "Column gaps, padding, 3D Z lifts, UI chrome sizes, and floor grid",
+            Self::Behavior => "Dock sidebar edge, width, collapse, minimap, centering, and easing",
+        }
+    }
+
+    /// Parse a tab name or alias (case-insensitive) for `SetSettingsWindow` or hit IDs.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keybindings" | "keybinds" | "keys" | "shortcuts" => Some(Self::Keybindings),
+            "colors" | "color" | "theme" | "appearance" => Some(Self::Colors),
+            "geometry" | "geom" | "layout" | "wm" => Some(Self::Geometry),
+            "behavior" | "behaviour" | "anim" | "animation" | "dock" | "stage" => {
+                Some(Self::Behavior)
+            }
+            _ => None,
+        }
+    }
+
+    fn item_count(self) -> usize {
+        match self {
+            Self::Keybindings => KeybindAction::ALL.len(),
+            Self::Colors | Self::Geometry | Self::Behavior => PropId::for_tab(self).len(),
+        }
+    }
+}
+
+/// Every configurable Stage property exposed across the property tabs (43 `StageLiveConfig`
+/// properties covering colors, theme, geometry, WM layout, dock sidebar, animation, and behavior).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PropId {
+    // Colors & Theme (13)
+    ThemePreset,
+    ComposeClearColor,
+    ThemeAccent,
+    ThemeBgBar,
+    ThemeBgPanel,
+    ThemeBgRaised,
+    ThemeBgSelected,
+    ThemeBgScrim,
+    ThemeBorderSubtle,
+    ThemeBorderFocused,
+    ThemeBorderUrgent,
+    ThemeTextPrimary,
+    ThemeTextMuted,
+
+    // Geometry & Layout (15)
+    WmGap,
+    WmPad,
+    WmWorkspaceYSpacing,
+    WmWorkspaceZSpacing,
+    WmFullscreenZLift,
+    WmFloatingZLift,
+    WmFloatingZStep,
+    ThemeFontPx,
+    ThemeBarHeight,
+    ThemeTitlebarHeight,
+    ThemeSpacing,
+    ThemeRadiusSm,
+    ThemeRadiusMd,
+    ThemeBorderWidth,
+    ComposeFloorGrid,
+
+    // Behavior & Dock (15)
+    DockSide,
+    DockWidth,
+    DockCollapsed,
+    DockMinimapVisible,
+    WmCentering,
+    AnimEnabled,
+    WmViewEaseRate,
+    WmViewSnap,
+    AnimPoseEaseRate,
+    AnimOpacityEaseRate,
+    AnimCameraLerpRate,
+    AnimGeomSnapPx,
+    AnimSpawnZOffset,
+    AnimSpawnYOffset,
+    AnimTabRevealOpacity,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PropKind {
+    Bool,
+    Enum,
+    Float {
+        step: f32,
+        min: f32,
+        max: f32,
+        unit: &'static str,
+    },
+    Color,
+}
+
+impl PropId {
+    const COLORS_PROPS: [Self; 13] = [
+        Self::ThemePreset,
+        Self::ComposeClearColor,
+        Self::ThemeAccent,
+        Self::ThemeBgBar,
+        Self::ThemeBgPanel,
+        Self::ThemeBgRaised,
+        Self::ThemeBgSelected,
+        Self::ThemeBgScrim,
+        Self::ThemeBorderSubtle,
+        Self::ThemeBorderFocused,
+        Self::ThemeBorderUrgent,
+        Self::ThemeTextPrimary,
+        Self::ThemeTextMuted,
+    ];
+
+    const GEOMETRY_PROPS: [Self; 15] = [
+        Self::WmGap,
+        Self::WmPad,
+        Self::WmWorkspaceYSpacing,
+        Self::WmWorkspaceZSpacing,
+        Self::WmFullscreenZLift,
+        Self::WmFloatingZLift,
+        Self::WmFloatingZStep,
+        Self::ThemeFontPx,
+        Self::ThemeBarHeight,
+        Self::ThemeTitlebarHeight,
+        Self::ThemeSpacing,
+        Self::ThemeRadiusSm,
+        Self::ThemeRadiusMd,
+        Self::ThemeBorderWidth,
+        Self::ComposeFloorGrid,
+    ];
+
+    const BEHAVIOR_PROPS: [Self; 15] = [
+        Self::DockSide,
+        Self::DockWidth,
+        Self::DockCollapsed,
+        Self::DockMinimapVisible,
+        Self::WmCentering,
+        Self::AnimEnabled,
+        Self::WmViewEaseRate,
+        Self::WmViewSnap,
+        Self::AnimPoseEaseRate,
+        Self::AnimOpacityEaseRate,
+        Self::AnimCameraLerpRate,
+        Self::AnimGeomSnapPx,
+        Self::AnimSpawnZOffset,
+        Self::AnimSpawnYOffset,
+        Self::AnimTabRevealOpacity,
+    ];
+
+    #[must_use]
+    pub const fn for_tab(tab: SettingsTab) -> &'static [Self] {
+        match tab {
+            SettingsTab::Keybindings => &[],
+            SettingsTab::Colors => &Self::COLORS_PROPS,
+            SettingsTab::Geometry => &Self::GEOMETRY_PROPS,
+            SettingsTab::Behavior => &Self::BEHAVIOR_PROPS,
+        }
+    }
+
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::ThemePreset => "theme_preset",
+            Self::ComposeClearColor => "compose.clear_color",
+            Self::ThemeAccent => "theme.accent",
+            Self::ThemeBgBar => "theme.bg_bar",
+            Self::ThemeBgPanel => "theme.bg_panel",
+            Self::ThemeBgRaised => "theme.bg_raised",
+            Self::ThemeBgSelected => "theme.bg_selected",
+            Self::ThemeBgScrim => "theme.bg_scrim",
+            Self::ThemeBorderSubtle => "theme.border_subtle",
+            Self::ThemeBorderFocused => "theme.border_focused",
+            Self::ThemeBorderUrgent => "theme.border_urgent",
+            Self::ThemeTextPrimary => "theme.text_primary",
+            Self::ThemeTextMuted => "theme.text_muted",
+            Self::WmGap => "wm.gap",
+            Self::WmPad => "wm.pad",
+            Self::WmWorkspaceYSpacing => "wm.workspace_y_spacing",
+            Self::WmWorkspaceZSpacing => "wm.workspace_z_spacing",
+            Self::WmFullscreenZLift => "wm.fullscreen_z_lift",
+            Self::WmFloatingZLift => "wm.floating_z_lift",
+            Self::WmFloatingZStep => "wm.floating_z_step",
+            Self::ThemeFontPx => "theme.font_px",
+            Self::ThemeBarHeight => "theme.bar_height",
+            Self::ThemeTitlebarHeight => "theme.titlebar_height",
+            Self::ThemeSpacing => "theme.spacing",
+            Self::ThemeRadiusSm => "theme.radius_sm",
+            Self::ThemeRadiusMd => "theme.radius_md",
+            Self::ThemeBorderWidth => "theme.border_width",
+            Self::ComposeFloorGrid => "compose.floor_grid",
+            Self::DockSide => "dock.side",
+            Self::DockWidth => "dock.width",
+            Self::DockCollapsed => "dock.collapsed",
+            Self::DockMinimapVisible => "dock.minimap_visible",
+            Self::WmCentering => "wm.centering",
+            Self::AnimEnabled => "anim.enabled",
+            Self::WmViewEaseRate => "wm.view_ease_rate",
+            Self::WmViewSnap => "wm.view_snap",
+            Self::AnimPoseEaseRate => "anim.pose_ease_rate",
+            Self::AnimOpacityEaseRate => "anim.opacity_ease_rate",
+            Self::AnimCameraLerpRate => "anim.camera_lerp_rate",
+            Self::AnimGeomSnapPx => "anim.geom_snap_px",
+            Self::AnimSpawnZOffset => "anim.spawn_z_offset",
+            Self::AnimSpawnYOffset => "anim.spawn_y_offset",
+            Self::AnimTabRevealOpacity => "anim.tab_reveal_opacity",
+        }
+    }
+
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::COLORS_PROPS
+            .iter()
+            .chain(Self::GEOMETRY_PROPS.iter())
+            .chain(Self::BEHAVIOR_PROPS.iter())
+            .copied()
+            .find(|p| p.key() == key)
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ThemePreset => "Theme Preset",
+            Self::ComposeClearColor => "Canvas Clear Color",
+            Self::ThemeAccent => "Accent Color",
+            Self::ThemeBgBar => "Bar Background",
+            Self::ThemeBgPanel => "Panel Background",
+            Self::ThemeBgRaised => "Raised Control Fill",
+            Self::ThemeBgSelected => "Selected Fill",
+            Self::ThemeBgScrim => "Modal Scrim Tint",
+            Self::ThemeBorderSubtle => "Subtle Border",
+            Self::ThemeBorderFocused => "Focused Border",
+            Self::ThemeBorderUrgent => "Urgent Border",
+            Self::ThemeTextPrimary => "Primary Text",
+            Self::ThemeTextMuted => "Muted Text",
+            Self::WmGap => "Column & Pane Gap",
+            Self::WmPad => "Workspace Outer Padding",
+            Self::WmWorkspaceYSpacing => "Workspace Y Spacing",
+            Self::WmWorkspaceZSpacing => "Workspace Z Depth Step",
+            Self::WmFullscreenZLift => "Fullscreen Z Lift",
+            Self::WmFloatingZLift => "Floating Base Z Lift",
+            Self::WmFloatingZStep => "Floating Stack Z Step",
+            Self::ThemeFontPx => "UI Font Size",
+            Self::ThemeBarHeight => "Bar Height",
+            Self::ThemeTitlebarHeight => "Titlebar Height",
+            Self::ThemeSpacing => "UI Spacing",
+            Self::ThemeRadiusSm => "Small Corner Radius",
+            Self::ThemeRadiusMd => "Medium Corner Radius",
+            Self::ThemeBorderWidth => "Chrome Border Width",
+            Self::ComposeFloorGrid => "3D Floor Grid",
+            Self::DockSide => "Dock Sidebar Edge",
+            Self::DockWidth => "Dock Sidebar Width",
+            Self::DockCollapsed => "Collapse Dock Sidebar",
+            Self::DockMinimapVisible => "Show Workspace Minimap",
+            Self::WmCentering => "Strip Centering Mode",
+            Self::AnimEnabled => "Smooth Animations",
+            Self::WmViewEaseRate => "Strip Scroll Ease Rate",
+            Self::WmViewSnap => "Strip Scroll Snap Threshold",
+            Self::AnimPoseEaseRate => "Window Move Ease Rate",
+            Self::AnimOpacityEaseRate => "Window Fade Ease Rate",
+            Self::AnimCameraLerpRate => "Camera Smooth Rate",
+            Self::AnimGeomSnapPx => "Window Snap Threshold",
+            Self::AnimSpawnZOffset => "Window Spawn Z Offset",
+            Self::AnimSpawnYOffset => "Window Spawn Y Offset",
+            Self::AnimTabRevealOpacity => "Tab Reveal Start Opacity",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::ThemePreset => "Built-in base color palette and sizing preset",
+            Self::ComposeClearColor => "Background color cleared behind the 3D Stage",
+            Self::ThemeAccent => "Primary accent highlight for active UI elements",
+            Self::ThemeBgBar => "Background fill for sidebar, rail, and footer chrome",
+            Self::ThemeBgPanel => "Base fill for floating cards, menus, and window panels",
+            Self::ThemeBgRaised => "Surface fill for buttons, pills, and input boxes",
+            Self::ThemeBgSelected => "Highlight fill for active tabs, rows, and toggles",
+            Self::ThemeBgScrim => "Translucent dimming layer behind modal overlays",
+            Self::ThemeBorderSubtle => "Default hairline border and panel divider color",
+            Self::ThemeBorderFocused => "Outline color highlighting the focused window or box",
+            Self::ThemeBorderUrgent => "Alert border for urgent badges, warnings, and errors",
+            Self::ThemeTextPrimary => "Main foreground color for labels and titles",
+            Self::ThemeTextMuted => "Secondary foreground color for hints and descriptions",
+            Self::WmGap => "Spacing between neighboring columns and stacked panes",
+            Self::WmPad => "Outer margin around the workspace tiled strip",
+            Self::WmWorkspaceYSpacing => "Vertical gap between stacked workspaces in 3D/overview",
+            Self::WmWorkspaceZSpacing => "Depth offset stepping back each workspace row in 3D",
+            Self::WmFullscreenZLift => "Forward Z lift applied to presented fullscreen slabs",
+            Self::WmFloatingZLift => "Base forward Z lift for floating windows over the strip",
+            Self::WmFloatingZStep => "Z separation between each stacked floating window",
+            Self::ThemeFontPx => "Base font size for HUD bars, titlebars, and panels",
+            Self::ThemeBarHeight => "Height of bar chrome and horizontal header strips",
+            Self::ThemeTitlebarHeight => "Height of each window's native Stage titlebar",
+            Self::ThemeSpacing => "Standard interior spacing between native UI elements",
+            Self::ThemeRadiusSm => "Corner rounding radius for pills, badges, and buttons",
+            Self::ThemeRadiusMd => "Corner rounding radius for floating panels and cards",
+            Self::ThemeBorderWidth => "Stroke thickness for window and panel borders",
+            Self::ComposeFloorGrid => "Render the procedural reference floor grid in 3D mode",
+            Self::DockSide => "Screen edge where the Stage dock sidebar attaches",
+            Self::DockWidth => "Expanded width of the Stage dock sidebar in logical pixels",
+            Self::DockCollapsed => "Collapse the dock sidebar to its compact edge pull-tab",
+            Self::DockMinimapVisible => "Show or hide the Stage workspace minimap overlay",
+            Self::WmCentering => "When the horizontal strip scrolls to center focus",
+            Self::AnimEnabled => "Enable smooth easing for moves, fades, and camera motion",
+            Self::WmViewEaseRate => "Exponential rate (1/s) for workspace strip scrolling",
+            Self::WmViewSnap => "Distance (px) at which strip scroll snaps to target",
+            Self::AnimPoseEaseRate => "Exponential rate (1/s) for window pose/size transitions",
+            Self::AnimOpacityEaseRate => "Exponential rate (1/s) for window opacity fades",
+            Self::AnimCameraLerpRate => "Exponential rate (1/s) for 3D camera smoothing",
+            Self::AnimGeomSnapPx => "Snap distance (px) ending window pose animations",
+            Self::AnimSpawnZOffset => "Starting Z offset for newly opened window fly-in",
+            Self::AnimSpawnYOffset => "Starting Y offset for newly opened window fly-in",
+            Self::AnimTabRevealOpacity => "Initial opacity (0..1) when switching to a hidden tab",
+        }
+    }
+
+    const fn kind(self) -> PropKind {
+        match self {
+            Self::ThemePreset | Self::DockSide | Self::WmCentering => PropKind::Enum,
+            Self::ComposeFloorGrid
+            | Self::DockCollapsed
+            | Self::DockMinimapVisible
+            | Self::AnimEnabled => PropKind::Bool,
+            Self::ComposeClearColor
+            | Self::ThemeAccent
+            | Self::ThemeBgBar
+            | Self::ThemeBgPanel
+            | Self::ThemeBgRaised
+            | Self::ThemeBgSelected
+            | Self::ThemeBgScrim
+            | Self::ThemeBorderSubtle
+            | Self::ThemeBorderFocused
+            | Self::ThemeBorderUrgent
+            | Self::ThemeTextPrimary
+            | Self::ThemeTextMuted => PropKind::Color,
+            Self::WmGap | Self::WmPad => PropKind::Float {
+                step: 2.0,
+                min: 0.0,
+                max: 200.0,
+                unit: "px",
+            },
+            Self::WmWorkspaceYSpacing => PropKind::Float {
+                step: 10.0,
+                min: 0.0,
+                max: 2000.0,
+                unit: "px",
+            },
+            Self::WmWorkspaceZSpacing => PropKind::Float {
+                step: 10.0,
+                min: 0.0,
+                max: 2000.0,
+                unit: "u",
+            },
+            Self::WmFullscreenZLift | Self::WmFloatingZLift => PropKind::Float {
+                step: 1.0,
+                min: 0.0,
+                max: 500.0,
+                unit: "u",
+            },
+            Self::WmFloatingZStep => PropKind::Float {
+                step: 0.5,
+                min: 0.0,
+                max: 100.0,
+                unit: "u",
+            },
+            Self::ThemeFontPx => PropKind::Float {
+                step: 1.0,
+                min: 8.0,
+                max: 36.0,
+                unit: "px",
+            },
+            Self::ThemeBarHeight => PropKind::Float {
+                step: 2.0,
+                min: 18.0,
+                max: 64.0,
+                unit: "px",
+            },
+            Self::ThemeTitlebarHeight => PropKind::Float {
+                step: 2.0,
+                min: 16.0,
+                max: 56.0,
+                unit: "px",
+            },
+            Self::ThemeSpacing => PropKind::Float {
+                step: 1.0,
+                min: 0.0,
+                max: 32.0,
+                unit: "px",
+            },
+            Self::ThemeRadiusSm => PropKind::Float {
+                step: 1.0,
+                min: 0.0,
+                max: 24.0,
+                unit: "px",
+            },
+            Self::ThemeRadiusMd => PropKind::Float {
+                step: 1.0,
+                min: 0.0,
+                max: 32.0,
+                unit: "px",
+            },
+            Self::ThemeBorderWidth => PropKind::Float {
+                step: 0.5,
+                min: 0.0,
+                max: 8.0,
+                unit: "px",
+            },
+            Self::DockWidth => PropKind::Float {
+                step: 10.0,
+                min: DOCK_MIN_WIDTH,
+                max: DOCK_MAX_WIDTH,
+                unit: "px",
+            },
+            Self::WmViewEaseRate
+            | Self::AnimPoseEaseRate
+            | Self::AnimOpacityEaseRate
+            | Self::AnimCameraLerpRate => PropKind::Float {
+                step: 1.0,
+                min: 1.0,
+                max: 100.0,
+                unit: "/s",
+            },
+            Self::WmViewSnap | Self::AnimGeomSnapPx => PropKind::Float {
+                step: 0.25,
+                min: 0.05,
+                max: 20.0,
+                unit: "px",
+            },
+            Self::AnimSpawnZOffset => PropKind::Float {
+                step: 2.0,
+                min: -200.0,
+                max: 200.0,
+                unit: "u",
+            },
+            Self::AnimSpawnYOffset => PropKind::Float {
+                step: 2.0,
+                min: -200.0,
+                max: 200.0,
+                unit: "px",
+            },
+            Self::AnimTabRevealOpacity => PropKind::Float {
+                step: 0.05,
+                min: 0.0,
+                max: 1.0,
+                unit: "",
+            },
+        }
+    }
+
+    fn get_color(self, cfg: &StageLiveConfig) -> Option<Color> {
+        Some(match self {
+            Self::ComposeClearColor => Color(cfg.compose.clear_color),
+            Self::ThemeAccent => cfg.theme.accent,
+            Self::ThemeBgBar => cfg.theme.bg_bar,
+            Self::ThemeBgPanel => cfg.theme.bg_panel,
+            Self::ThemeBgRaised => cfg.theme.bg_raised,
+            Self::ThemeBgSelected => cfg.theme.bg_selected,
+            Self::ThemeBgScrim => cfg.theme.bg_scrim,
+            Self::ThemeBorderSubtle => cfg.theme.border_subtle,
+            Self::ThemeBorderFocused => cfg.theme.border_focused,
+            Self::ThemeBorderUrgent => cfg.theme.border_urgent,
+            Self::ThemeTextPrimary => cfg.theme.text_primary,
+            Self::ThemeTextMuted => cfg.theme.text_muted,
+            _ => return None,
+        })
+    }
+
+    fn set_color(self, cfg: &mut StageLiveConfig, c: Color) {
+        match self {
+            Self::ComposeClearColor => cfg.compose.clear_color = c.0,
+            Self::ThemeAccent => cfg.theme.accent = c,
+            Self::ThemeBgBar => cfg.theme.bg_bar = c,
+            Self::ThemeBgPanel => cfg.theme.bg_panel = c,
+            Self::ThemeBgRaised => cfg.theme.bg_raised = c,
+            Self::ThemeBgSelected => cfg.theme.bg_selected = c,
+            Self::ThemeBgScrim => cfg.theme.bg_scrim = c,
+            Self::ThemeBorderSubtle => cfg.theme.border_subtle = c,
+            Self::ThemeBorderFocused => cfg.theme.border_focused = c,
+            Self::ThemeBorderUrgent => cfg.theme.border_urgent = c,
+            Self::ThemeTextPrimary => cfg.theme.text_primary = c,
+            Self::ThemeTextMuted => cfg.theme.text_muted = c,
+            _ => {}
+        }
+    }
+
+    fn get_float(self, cfg: &StageLiveConfig) -> Option<f32> {
+        Some(match self {
+            Self::WmGap => cfg.wm.gap,
+            Self::WmPad => cfg.wm.pad,
+            Self::WmWorkspaceYSpacing => cfg.wm.workspace_y_spacing,
+            Self::WmWorkspaceZSpacing => cfg.wm.workspace_z_spacing,
+            Self::WmFullscreenZLift => cfg.wm.fullscreen_z_lift,
+            Self::WmFloatingZLift => cfg.wm.floating_z_lift,
+            Self::WmFloatingZStep => cfg.wm.floating_z_step,
+            Self::ThemeFontPx => cfg.theme.font_px,
+            Self::ThemeBarHeight => cfg.theme.bar_height,
+            Self::ThemeTitlebarHeight => cfg.theme.titlebar_height,
+            Self::ThemeSpacing => cfg.theme.spacing,
+            Self::ThemeRadiusSm => cfg.theme.radius_sm,
+            Self::ThemeRadiusMd => cfg.theme.radius_md,
+            Self::ThemeBorderWidth => cfg.theme.border_width,
+            Self::DockWidth => cfg.dock.width,
+            Self::WmViewEaseRate => cfg.wm.view_ease_rate,
+            Self::WmViewSnap => cfg.wm.view_snap,
+            Self::AnimPoseEaseRate => cfg.anim.pose_ease_rate,
+            Self::AnimOpacityEaseRate => cfg.anim.opacity_ease_rate,
+            Self::AnimCameraLerpRate => cfg.anim.camera_lerp_rate,
+            Self::AnimGeomSnapPx => cfg.anim.geom_snap_px,
+            Self::AnimSpawnZOffset => cfg.anim.spawn_z_offset,
+            Self::AnimSpawnYOffset => cfg.anim.spawn_y_offset,
+            Self::AnimTabRevealOpacity => cfg.anim.tab_reveal_opacity,
+            _ => return None,
+        })
+    }
+
+    fn set_float(self, cfg: &mut StageLiveConfig, v: f32) {
+        match self {
+            Self::WmGap => cfg.wm.gap = v,
+            Self::WmPad => cfg.wm.pad = v,
+            Self::WmWorkspaceYSpacing => cfg.wm.workspace_y_spacing = v,
+            Self::WmWorkspaceZSpacing => cfg.wm.workspace_z_spacing = v,
+            Self::WmFullscreenZLift => cfg.wm.fullscreen_z_lift = v,
+            Self::WmFloatingZLift => cfg.wm.floating_z_lift = v,
+            Self::WmFloatingZStep => cfg.wm.floating_z_step = v,
+            Self::ThemeFontPx => cfg.theme.font_px = v,
+            Self::ThemeBarHeight => cfg.theme.bar_height = v,
+            Self::ThemeTitlebarHeight => cfg.theme.titlebar_height = v,
+            Self::ThemeSpacing => cfg.theme.spacing = v,
+            Self::ThemeRadiusSm => cfg.theme.radius_sm = v,
+            Self::ThemeRadiusMd => cfg.theme.radius_md = v,
+            Self::ThemeBorderWidth => cfg.theme.border_width = v,
+            Self::DockWidth => cfg.dock.width = v,
+            Self::WmViewEaseRate => cfg.wm.view_ease_rate = v,
+            Self::WmViewSnap => cfg.wm.view_snap = v,
+            Self::AnimPoseEaseRate => cfg.anim.pose_ease_rate = v,
+            Self::AnimOpacityEaseRate => cfg.anim.opacity_ease_rate = v,
+            Self::AnimCameraLerpRate => cfg.anim.camera_lerp_rate = v,
+            Self::AnimGeomSnapPx => cfg.anim.geom_snap_px = v,
+            Self::AnimSpawnZOffset => cfg.anim.spawn_z_offset = v,
+            Self::AnimSpawnYOffset => cfg.anim.spawn_y_offset = v,
+            Self::AnimTabRevealOpacity => cfg.anim.tab_reveal_opacity = v,
+            _ => {}
+        }
+    }
+
+    fn baseline_for(self, cfg: &StageLiveConfig, defaults: &StageLiveConfig) -> StageLiveConfig {
+        let mut base = defaults.clone();
+        // Compare individual `theme.*` tokens against the active preset's baseline so switching
+        // presets doesn't flag all 18 theme tokens as individually customized.
+        if !matches!(self, Self::ThemePreset) {
+            if let Some(ref preset) = cfg.theme_preset {
+                if let Ok((_, tokens)) = resolve_theme_preset(preset) {
+                    base.theme = tokens;
+                }
+            }
+        }
+        base
+    }
+
+    fn is_modified(self, cfg: &StageLiveConfig, defaults: &StageLiveConfig) -> bool {
+        let base = self.baseline_for(cfg, defaults);
+        match self {
+            Self::ThemePreset => cfg.theme_preset != defaults.theme_preset,
+            Self::ComposeFloorGrid => cfg.compose.floor_grid != defaults.compose.floor_grid,
+            Self::DockSide => cfg.dock.side != defaults.dock.side,
+            Self::DockCollapsed => cfg.dock.collapsed != defaults.dock.collapsed,
+            Self::DockMinimapVisible => cfg.dock.minimap_visible != defaults.dock.minimap_visible,
+            Self::AnimEnabled => cfg.anim.enabled != defaults.anim.enabled,
+            Self::WmCentering => cfg.wm.centering != defaults.wm.centering,
+            _ => {
+                if let (Some(a), Some(b)) = (self.get_color(cfg), self.get_color(&base)) {
+                    a.0.iter()
+                        .zip(b.0.iter())
+                        .any(|(x, y)| (x - y).abs() > 1e-3)
+                } else if let (Some(a), Some(b)) = (self.get_float(cfg), self.get_float(&base)) {
+                    (a - b).abs() > 1e-3
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn initial_edit_text(self, cfg: &StageLiveConfig) -> Option<String> {
+        match self.kind() {
+            PropKind::Color => self.get_color(cfg).map(Color::to_hex),
+            PropKind::Float { .. } => self.get_float(cfg).map(format_compact_f32),
+            PropKind::Bool | PropKind::Enum => None,
+        }
+    }
+
+    fn view_value(
+        self,
+        cfg: &StageLiveConfig,
+        edit: Option<&TextEditState>,
+    ) -> SettingsPropertyValue {
+        let active_edit = edit.filter(|e| e.prop == self);
+        match self.kind() {
+            PropKind::Bool => {
+                let value = match self {
+                    Self::ComposeFloorGrid => cfg.compose.floor_grid,
+                    Self::DockCollapsed => cfg.dock.collapsed,
+                    Self::DockMinimapVisible => cfg.dock.minimap_visible,
+                    Self::AnimEnabled => cfg.anim.enabled,
+                    _ => false,
+                };
+                SettingsPropertyValue::Bool { value }
+            }
+            PropKind::Enum => {
+                let value = match self {
+                    Self::ThemePreset => match cfg.theme_preset.as_deref().unwrap_or("dark") {
+                        "high_contrast" => "High Contrast",
+                        "warm" => "Warm",
+                        _ => "Dark",
+                    }
+                    .to_owned(),
+                    Self::DockSide => match cfg.dock.side {
+                        DockSide::Left => "Left",
+                        DockSide::Right => "Right",
+                    }
+                    .to_owned(),
+                    Self::WmCentering => match cfg.wm.centering {
+                        Centering::Never => "Never",
+                        Centering::OnOverflow => "On Overflow",
+                        Centering::Always => "Always",
+                    }
+                    .to_owned(),
+                    _ => String::new(),
+                };
+                SettingsPropertyValue::Enum { value }
+            }
+            PropKind::Float { unit, .. } => {
+                let (display, editing, has_error) = match active_edit {
+                    Some(e) => (e.buffer.clone(), true, e.has_error),
+                    None => (
+                        format_compact_f32(self.get_float(cfg).unwrap_or(0.0)),
+                        false,
+                        false,
+                    ),
+                };
+                SettingsPropertyValue::Float {
+                    display,
+                    unit: unit.to_owned(),
+                    editing,
+                    has_error,
+                }
+            }
+            PropKind::Color => {
+                let color = self
+                    .get_color(cfg)
+                    .unwrap_or(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                let (rgba, hex, editing, has_error) = match active_edit {
+                    Some(e) => {
+                        let live_rgba = parse_hex_flexible(&e.buffer).map_or(color.0, |c| c.0);
+                        (live_rgba, e.buffer.clone(), true, e.has_error)
+                    }
+                    None => (color.0, color.to_hex(), false, false),
+                };
+                SettingsPropertyValue::Color {
+                    rgba,
+                    hex,
+                    editing,
+                    has_error,
+                }
+            }
+        }
+    }
+
+    fn toggle_bool(self, cfg: &mut StageLiveConfig) -> bool {
+        match self {
+            Self::ComposeFloorGrid => {
+                cfg.compose.floor_grid = !cfg.compose.floor_grid;
+                true
+            }
+            Self::DockCollapsed => {
+                cfg.dock.collapsed = !cfg.dock.collapsed;
+                true
+            }
+            Self::DockMinimapVisible => {
+                cfg.dock.minimap_visible = !cfg.dock.minimap_visible;
+                true
+            }
+            Self::AnimEnabled => {
+                cfg.anim.enabled = !cfg.anim.enabled;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cycle_enum(self, cfg: &mut StageLiveConfig, forward: bool) -> bool {
+        match self {
+            Self::ThemePreset => {
+                const PRESETS: [&str; 3] = ["dark", "high_contrast", "warm"];
+                let cur = cfg.theme_preset.as_deref().unwrap_or("dark");
+                let idx = PRESETS.iter().position(|&p| p == cur).unwrap_or(0);
+                let next_idx = if forward {
+                    (idx + 1) % PRESETS.len()
+                } else {
+                    (idx + PRESETS.len() - 1) % PRESETS.len()
+                };
+                if let Ok((canon, tokens)) = resolve_theme_preset(PRESETS[next_idx]) {
+                    cfg.theme_preset = Some(canon.to_owned());
+                    cfg.theme = tokens;
+                    return true;
+                }
+                false
+            }
+            Self::DockSide => {
+                cfg.dock.side = match cfg.dock.side {
+                    DockSide::Left => DockSide::Right,
+                    DockSide::Right => DockSide::Left,
+                };
+                true
+            }
+            Self::WmCentering => {
+                const MODES: [Centering; 3] =
+                    [Centering::Never, Centering::OnOverflow, Centering::Always];
+                let idx = MODES
+                    .iter()
+                    .position(|&m| m == cfg.wm.centering)
+                    .unwrap_or(1);
+                let next_idx = if forward {
+                    (idx + 1) % MODES.len()
+                } else {
+                    (idx + MODES.len() - 1) % MODES.len()
+                };
+                cfg.wm.centering = MODES[next_idx];
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn step_float(self, cfg: &mut StageLiveConfig, direction: f32) -> Result<bool, String> {
+        let PropKind::Float { step, min, max, .. } = self.kind() else {
+            return Ok(false);
+        };
+        let Some(cur) = self.get_float(cfg) else {
+            return Ok(false);
+        };
+        let next = ((cur + step * direction).clamp(min, max) * 100.0).round() / 100.0;
+        let next = next.clamp(min, max);
+        if (next - cur).abs() < 1e-4 {
+            return Ok(false);
+        }
+        self.set_float(cfg, next);
+        cfg.validate()?;
+        Ok(true)
+    }
+
+    fn apply_text(self, cfg: &mut StageLiveConfig, raw: &str) -> Result<(), String> {
+        match self.kind() {
+            PropKind::Color => {
+                let parsed = parse_hex_flexible(raw)?;
+                self.set_color(cfg, parsed);
+                cfg.validate()
+            }
+            PropKind::Float { min, max, .. } => {
+                let trimmed = raw
+                    .trim()
+                    .trim_end_matches("px")
+                    .trim_end_matches("/s")
+                    .trim();
+                let val: f32 = trimmed
+                    .parse()
+                    .map_err(|_| format!("invalid number '{raw}' for {}", self.label()))?;
+                if !val.is_finite() || val < min || val > max {
+                    return Err(format!(
+                        "{} must be between {} and {}",
+                        self.label(),
+                        format_compact_f32(min),
+                        format_compact_f32(max)
+                    ));
+                }
+                self.set_float(cfg, val);
+                cfg.validate()
+            }
+            PropKind::Bool | PropKind::Enum => Ok(()),
+        }
+    }
+
+    fn reset_to_default(self, cfg: &mut StageLiveConfig, defaults: &StageLiveConfig) {
+        let base = self.baseline_for(cfg, defaults);
+        match self {
+            Self::ThemePreset => {
+                cfg.theme_preset = defaults.theme_preset.clone();
+                // Preserve Geometry tab theme dimensions (font_px, bar_height, titlebar_height,
+                // spacing, radius_sm, radius_md, border_width) when resetting the Colors tab.
+                copy_theme_colors(&mut cfg.theme, &defaults.theme);
+            }
+            Self::ComposeFloorGrid => cfg.compose.floor_grid = defaults.compose.floor_grid,
+            Self::DockSide => cfg.dock.side = defaults.dock.side,
+            Self::DockCollapsed => cfg.dock.collapsed = defaults.dock.collapsed,
+            Self::DockMinimapVisible => cfg.dock.minimap_visible = defaults.dock.minimap_visible,
+            Self::AnimEnabled => cfg.anim.enabled = defaults.anim.enabled,
+            Self::WmCentering => cfg.wm.centering = defaults.wm.centering,
+            _ => {
+                if let Some(c) = self.get_color(&base) {
+                    self.set_color(cfg, c);
+                } else if let Some(v) = self.get_float(&base) {
+                    self.set_float(cfg, v);
+                }
+            }
+        }
+    }
+}
+
+fn copy_theme_colors(dst: &mut ThemeTokens, src: &ThemeTokens) {
+    dst.bg_bar = src.bg_bar;
+    dst.bg_panel = src.bg_panel;
+    dst.bg_raised = src.bg_raised;
+    dst.bg_selected = src.bg_selected;
+    dst.bg_scrim = src.bg_scrim;
+    dst.border_subtle = src.border_subtle;
+    dst.border_focused = src.border_focused;
+    dst.border_urgent = src.border_urgent;
+    dst.text_primary = src.text_primary;
+    dst.text_muted = src.text_muted;
+    dst.accent = src.accent;
+}
+
+fn format_compact_f32(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    let rounded = (v * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 1e-3 {
+        format!("{}", rounded.round() as i64)
+    } else if ((rounded * 10.0) - (rounded * 10.0).round()).abs() < 1e-3 {
+        format!("{rounded:.1}")
+    } else {
+        format!("{rounded:.2}")
+    }
+}
+
+fn parse_hex_flexible(raw: &str) -> Result<Color, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("color hex cannot be empty (expected #RRGGBB or #RRGGBBAA)".to_owned());
+    }
+    let normalized = if trimmed.starts_with('#') {
+        trimmed.to_owned()
+    } else {
+        format!("#{trimmed}")
+    };
+    Color::parse_hex(&normalized)
+        .map_err(|_| format!("invalid color '{trimmed}' (expected #RRGGBB or #RRGGBBAA)"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextEditState {
+    prop: PropId,
+    buffer: String,
+    has_error: bool,
+}
+
+/// Host action requested by [`SettingsWindow`] after handling an input event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsOutcome {
+    /// Event was ignored (no redraw needed).
+    Ignored,
+    /// Visual state inside Settings changed (redraw needed).
+    Redraw,
+    /// Settings window closed cleanly.
+    Closed,
+    /// Apply updated [`StageLiveConfig`] live (`persist: false`) or write to disk (`persist: true`).
+    ApplyConfig {
+        next: Box<StageLiveConfig>,
+        persist: bool,
+    },
+}
+
+/// Pure, headless-testable state machine for the native floating two-pane Settings window.
+#[derive(Clone, Debug)]
+pub struct SettingsWindow {
+    open: bool,
+    tab: SettingsTab,
+    origin: Option<Vec2>,
+    drag_offset: Option<Vec2>,
+    captured_buttons: Vec<MouseButton>,
+    scroll_offset: usize,
+    recorder: Option<LiveKeyRecorder>,
+    editing: Option<TextEditState>,
+    dirty: bool,
+    status_text: String,
+    status_tone: SettingsStatusTone,
+    last_draw: Option<UiDrawList>,
+}
+
+impl Default for SettingsWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsWindow {
+    /// Create a closed Settings window with default category (`Keybindings`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            tab: SettingsTab::Keybindings,
+            origin: None,
+            drag_offset: None,
+            captured_buttons: Vec::new(),
+            scroll_offset: 0,
+            recorder: None,
+            editing: None,
+            dirty: false,
+            status_text: String::new(),
+            status_tone: SettingsStatusTone::Muted,
+            last_draw: None,
+        }
+    }
+
+    /// Whether the floating Settings window is currently visible.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Currently active left-pane category tab.
+    #[must_use]
+    pub const fn active_tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    /// Whether a keybinding is actively being recorded (captures all keyboard events before WM binds).
+    #[must_use]
+    pub const fn is_recording(&self) -> bool {
+        self.open && self.recorder.is_some()
+    }
+
+    /// Whether an inline numeric/hex property text editor is currently active.
+    #[must_use]
+    pub const fn is_editing_text(&self) -> bool {
+        self.open && self.editing.is_some()
+    }
+
+    /// Whether a floating window header drag is currently active.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.open && self.drag_offset.is_some()
+    }
+
+    /// Whether Settings currently holds an active pointer button capture or header drag.
+    #[must_use]
+    pub fn has_pointer_capture(&self) -> bool {
+        !self.captured_buttons.is_empty() || self.drag_offset.is_some()
+    }
+
+    /// Whether unsaved live edits exist since the last successful disk Save.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Open the Settings window (keeping current tab & clamped position).
+    pub fn open(&mut self) {
+        self.open = true;
+    }
+
+    /// Open the Settings window directly on `tab`.
+    pub fn open_tab(&mut self, tab: SettingsTab) {
+        self.open = true;
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll_offset = 0;
+            self.recorder = None;
+            self.editing = None;
+        }
+    }
+
+    /// Close the Settings window and clear transient recording/editing/drag state.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.drag_offset = None;
+        self.captured_buttons.clear();
+        self.recorder = None;
+        self.editing = None;
+        self.last_draw = None;
+    }
+
+    /// Close via a pointer click on the close button, keeping the left button latched until the
+    /// matching mouse release so no orphan button-up leaks to windows underneath.
+    fn close_from_pointer(&mut self) {
+        self.open = false;
+        self.drag_offset = None;
+        if !self.captured_buttons.contains(&MouseButton::Left) {
+            self.captured_buttons.push(MouseButton::Left);
+        }
+        self.recorder = None;
+        self.editing = None;
+        self.last_draw = None;
+    }
+
+    /// Toggle visibility of the Settings window.
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    /// Clear transient drag, pointer capture, and live key recording on OS window blur.
+    /// Returns `true` when visible state changed.
+    pub fn on_blur(&mut self) -> bool {
+        let mut changed = false;
+        self.drag_offset = None;
+        self.captured_buttons.clear();
+        if self.recorder.take().is_some() {
+            self.set_status(
+                "Recording cancelled (window unfocused)",
+                SettingsStatusTone::Muted,
+            );
+            changed = true;
+        }
+        changed
+    }
+
+    /// Record the outcome of an explicit Save (`apply_live_config(next, true)`).
+    pub fn on_save_result(&mut self, result: Result<u64, String>, path: Option<&Path>) {
+        match result {
+            Ok(_) => {
+                self.dirty = false;
+                let dest = path
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("stage.json");
+                self.set_status(format!("Saved to {dest}"), SettingsStatusTone::Success);
+            }
+            Err(err) => {
+                self.set_status(format!("Save failed: {err}"), SettingsStatusTone::Error);
+            }
+        }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, tone: SettingsStatusTone) {
+        self.status_text = text.into();
+        self.status_tone = tone;
+    }
+
+    /// Current floating window rectangle clamped inside `viewport`.
+    #[must_use]
+    pub fn rect(&self, viewport: (f32, f32)) -> Rect2D {
+        let vw = if viewport.0.is_finite() {
+            viewport.0.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if viewport.1.is_finite() {
+            viewport.1.max(1.0)
+        } else {
+            1.0
+        };
+        let w = SETTINGS_DEFAULT_SIZE.0.min((vw - 40.0).max(240.0)).min(vw);
+        let h = SETTINGS_DEFAULT_SIZE.1.min((vh - 56.0).max(220.0)).min(vh);
+        let max_x = (vw - w).max(0.0);
+        let max_y = (vh - h).max(0.0);
+        let (x, y) = match self.origin {
+            Some(pos) => (pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)),
+            None => (((vw - w) * 0.5).max(0.0), ((vh - h) * 0.5).max(0.0)),
+        };
+        Rect2D::new(x, y, w, h)
+    }
+
+    fn max_scroll_for(&self, viewport: (f32, f32)) -> usize {
+        let r = self.rect(viewport);
+        let is_kb = self.tab == SettingsTab::Keybindings;
+        let visible = settings_visible_rows((r.width, r.height), is_kb, self.recorder.is_some());
+        let total = self.tab.item_count();
+        total.saturating_sub(visible.max(1))
+    }
+
+    /// Build the [`SettingsModel`] snapshot for `glyph_ui::build_settings`.
+    #[must_use]
+    pub fn model(
+        &self,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+        config_path: Option<&Path>,
+    ) -> SettingsModel {
+        let defaults = StageLiveConfig::default();
+        let tabs: Vec<SettingsTabItem> = SettingsTab::ALL
+            .into_iter()
+            .map(|t| SettingsTabItem {
+                id: t.id().to_owned(),
+                label: t.label().to_owned(),
+                count: t.item_count(),
+                active: t == self.tab,
+            })
+            .collect();
+
+        let pane = match self.tab {
+            SettingsTab::Keybindings => {
+                let recorder = self.recorder.as_ref().map(|rec| {
+                    let mods = rec.display_modifiers();
+                    SettingsRecorderModel {
+                        action_id: rec.target().id().to_owned(),
+                        action_label: rec.target().label().to_owned(),
+                        ctrl_held: mods.ctrl,
+                        alt_held: mods.alt,
+                        shift_held: mods.shift,
+                        super_held: mods.super_key,
+                        key_label: rec.display_key_label(),
+                        live_preview: rec.live_preview(),
+                        can_confirm: rec.captured().is_some(),
+                    }
+                });
+                let rows: Vec<SettingsKeybindRow> = KeybindAction::ALL
+                    .into_iter()
+                    .map(|action| {
+                        let recording =
+                            self.recorder.as_ref().is_some_and(|r| r.target() == action);
+                        let binding = if recording {
+                            self.recorder.as_ref().map_or_else(
+                                || keybinds.display_for(action),
+                                |rec| {
+                                    let mods = rec.display_modifiers();
+                                    let any = mods.ctrl
+                                        || mods.alt
+                                        || mods.shift
+                                        || mods.super_key
+                                        || rec.display_key_label().is_some();
+                                    if any {
+                                        rec.live_preview()
+                                    } else {
+                                        "Recording...".to_owned()
+                                    }
+                                },
+                            )
+                        } else {
+                            keybinds.display_for(action)
+                        };
+                        let conflicts = keybinds.conflicts_for(action);
+                        let conflict_label = if conflicts.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                conflicts
+                                    .into_iter()
+                                    .map(KeybindAction::label)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            )
+                        };
+                        SettingsKeybindRow {
+                            action_id: action.id().to_owned(),
+                            group: action.group().to_owned(),
+                            label: action.label().to_owned(),
+                            description: action.description().to_owned(),
+                            binding,
+                            modified: keybinds.is_customized(action),
+                            recording,
+                            conflict_label,
+                        }
+                    })
+                    .collect();
+                SettingsPaneContent::Keybindings { recorder, rows }
+            }
+            tab => {
+                let rows: Vec<SettingsPropertyRow> = PropId::for_tab(tab)
+                    .iter()
+                    .copied()
+                    .map(|prop| SettingsPropertyRow {
+                        key: prop.key().to_owned(),
+                        label: prop.label().to_owned(),
+                        description: prop.description().to_owned(),
+                        value: prop.view_value(cfg, self.editing.as_ref()),
+                        modified: prop.is_modified(cfg, &defaults),
+                    })
+                    .collect();
+                SettingsPaneContent::Properties { rows }
+            }
+        };
+
+        let (status_text, status_tone) = if !self.status_text.is_empty() {
+            (self.status_text.clone(), self.status_tone)
+        } else if let Some(path) = config_path {
+            let label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("stage.json");
+            (format!("Config: {label}"), SettingsStatusTone::Muted)
+        } else {
+            (
+                "Changes apply live; set --stage-config to save".to_owned(),
+                SettingsStatusTone::Muted,
+            )
+        };
+
+        SettingsModel {
+            tabs,
+            active_title: self.tab.title().to_owned(),
+            active_subtitle: self.tab.subtitle().to_owned(),
+            pane,
+            scroll_offset: self.scroll_offset,
+            dirty: self.dirty,
+            status_text,
+            status_tone,
+        }
+    }
+
+    /// Build and cache the current HUD `(Rect2D, UiDrawList)` for `viewport`.
+    pub fn build_draw_list(
+        &mut self,
+        viewport: (f32, f32),
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+        theme: &ThemeTokens,
+        config_path: Option<&Path>,
+    ) -> (Rect2D, UiDrawList) {
+        let rect = self.rect(viewport);
+        let max_scroll = self.max_scroll_for(viewport);
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
+        let model = self.model(cfg, keybinds, config_path);
+        let dl = build_settings(&model, (rect.width, rect.height), theme);
+        self.last_draw = Some(dl.clone());
+        (rect, dl)
+    }
+
+    /// Sync live OS modifier state while recording; returns `true` when redraw is needed.
+    pub fn handle_modifiers(&mut self, mods: Modifiers) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.recorder
+            .as_mut()
+            .is_some_and(|rec| rec.on_modifiers_changed(mods))
+    }
+
+    /// Handle one keyboard press or release while Settings is open.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure keyboard handler mirrors winit KeyEvent parts for headless unit tests"
+    )]
+    pub fn handle_key_event(
+        &mut self,
+        code: Option<KeyCode>,
+        logical: &Key,
+        text: Option<&str>,
+        pressed: bool,
+        mods: Modifiers,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> SettingsOutcome {
+        if !self.open {
+            return SettingsOutcome::Ignored;
+        }
+
+        // 1. Live keybinding recorder captures both press and release events.
+        if let Some(rec) = self.recorder.as_mut() {
+            match rec.on_key_event(code, logical, pressed) {
+                RecorderStep::Ignored => return SettingsOutcome::Ignored,
+                RecorderStep::Changed => return SettingsOutcome::Redraw,
+                RecorderStep::Cancelled => {
+                    self.recorder = None;
+                    self.set_status("Recording cancelled", SettingsStatusTone::Muted);
+                    return SettingsOutcome::Redraw;
+                }
+                RecorderStep::Committed(action, chord) => {
+                    self.recorder = None;
+                    return self.commit_recorded_chord(action, chord, cfg, keybinds);
+                }
+            }
+        }
+
+        if !pressed {
+            return SettingsOutcome::Ignored;
+        }
+
+        // 2. Active inline text editor for color hex or numeric float values.
+        if self.editing.is_some() {
+            if code == Some(KeyCode::Escape) || matches!(logical, Key::Named(NamedKey::Escape)) {
+                self.editing = None;
+                self.set_status("Edit cancelled", SettingsStatusTone::Muted);
+                return SettingsOutcome::Redraw;
+            }
+            if matches!(code, Some(KeyCode::Enter | KeyCode::NumpadEnter))
+                || matches!(logical, Key::Named(NamedKey::Enter))
+            {
+                return self.commit_text_edit(cfg);
+            }
+            if code == Some(KeyCode::Backspace)
+                || matches!(logical, Key::Named(NamedKey::Backspace))
+            {
+                if let Some(ed) = self.editing.as_mut() {
+                    ed.buffer.pop();
+                    ed.has_error = false;
+                }
+                return SettingsOutcome::Redraw;
+            }
+            if mods.ctrl && code == Some(KeyCode::KeyU) {
+                if let Some(ed) = self.editing.as_mut() {
+                    ed.buffer.clear();
+                    ed.has_error = false;
+                }
+                return SettingsOutcome::Redraw;
+            }
+            if mods.ctrl || mods.alt || mods.super_key {
+                return SettingsOutcome::Ignored;
+            }
+            let typed = text
+                .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                .or_else(|| match logical {
+                    Key::Character(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
+                        Some(s.as_str())
+                    }
+                    _ => None,
+                });
+            if let Some(t) = typed {
+                return self.append_edit_text(t);
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // 3. Bare Escape closes the Settings window when no recording or text edit is active.
+        if (code == Some(KeyCode::Escape) || matches!(logical, Key::Named(NamedKey::Escape)))
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && !mods.super_key
+        {
+            self.close();
+            return SettingsOutcome::Closed;
+        }
+
+        SettingsOutcome::Ignored
+    }
+
+    /// Append committed IME text into the active inline property text editor.
+    pub fn handle_text(&mut self, text: &str) -> SettingsOutcome {
+        if !self.is_editing_text() {
+            return SettingsOutcome::Ignored;
+        }
+        self.append_edit_text(text)
+    }
+
+    fn append_edit_text(&mut self, text: &str) -> SettingsOutcome {
+        let Some(ed) = self.editing.as_mut() else {
+            return SettingsOutcome::Ignored;
+        };
+        let mut added = false;
+        for ch in text.chars() {
+            if ch.is_control() || ed.buffer.len() >= 32 {
+                continue;
+            }
+            let allowed = match ed.prop.kind() {
+                PropKind::Color => ch == '#' || ch.is_ascii_hexdigit(),
+                PropKind::Float { .. } => ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'),
+                PropKind::Bool | PropKind::Enum => false,
+            };
+            if allowed {
+                ed.buffer.push(ch);
+                ed.has_error = false;
+                added = true;
+            }
+        }
+        if added {
+            SettingsOutcome::Redraw
+        } else {
+            SettingsOutcome::Ignored
+        }
+    }
+
+    fn commit_text_edit(&mut self, cfg: &StageLiveConfig) -> SettingsOutcome {
+        let Some(ed) = self.editing.clone() else {
+            return SettingsOutcome::Ignored;
+        };
+        let mut next = cfg.clone();
+        match ed.prop.apply_text(&mut next, &ed.buffer) {
+            Ok(()) => {
+                self.editing = None;
+                self.dirty = true;
+                self.set_status(
+                    format!("Updated {} (click Save to persist)", ed.prop.label()),
+                    SettingsStatusTone::Muted,
+                );
+                SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                }
+            }
+            Err(err) => {
+                if let Some(cur) = self.editing.as_mut() {
+                    cur.has_error = true;
+                }
+                self.set_status(err, SettingsStatusTone::Error);
+                SettingsOutcome::Redraw
+            }
+        }
+    }
+
+    fn commit_recorded_chord(
+        &mut self,
+        action: KeybindAction,
+        chord: KeyChord,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> SettingsOutcome {
+        let mut next = cfg.clone();
+        next.keybinds.set_for(action, chord, keybinds.wm_mod());
+        let conflicts = keybinds.actions_bound_to(chord, Some(action));
+        self.dirty = true;
+        if conflicts.is_empty() {
+            self.set_status(
+                format!("Bound {} -> {}", action.label(), chord.format_display()),
+                SettingsStatusTone::Success,
+            );
+        } else {
+            let names = conflicts
+                .into_iter()
+                .map(KeybindAction::label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.set_status(
+                format!(
+                    "Bound {} -> {} (conflicts with {names})",
+                    action.label(),
+                    chord.format_display()
+                ),
+                SettingsStatusTone::Error,
+            );
+        }
+        SettingsOutcome::ApplyConfig {
+            next: Box::new(next),
+            persist: false,
+        }
+    }
+
+    /// Handle a mouse button press at output-local `pt`.
+    /// Returns `(consumed, outcome)` where `consumed == true` prevents leaking to surfaces below.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure pointer handler builds/hit-tests settings draw list deterministically"
+    )]
+    pub fn handle_mouse_press(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+        button: MouseButton,
+        mods: Modifiers,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+        theme: &ThemeTokens,
+        config_path: Option<&Path>,
+    ) -> (bool, SettingsOutcome) {
+        if !self.open {
+            return (false, SettingsOutcome::Ignored);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            // Clicking outside Settings cancels active recording or commits/clears inline edit
+            // without blocking clicks on Stage windows behind the floating Settings card.
+            let mut changed = false;
+            if self.recorder.take().is_some() {
+                self.set_status("Recording cancelled", SettingsStatusTone::Muted);
+                changed = true;
+            }
+            if self.editing.is_some() {
+                let outcome = self.commit_text_edit(cfg);
+                return (false, outcome);
+            }
+            return (
+                false,
+                if changed {
+                    SettingsOutcome::Redraw
+                } else {
+                    SettingsOutcome::Ignored
+                },
+            );
+        }
+
+        if !self.captured_buttons.contains(&button) {
+            self.captured_buttons.push(button);
+        }
+        if button != MouseButton::Left {
+            return (true, SettingsOutcome::Ignored);
+        }
+
+        if self.last_draw.is_none() {
+            let _ = self.build_draw_list(viewport, cfg, keybinds, theme, config_path);
+        }
+        let hit_id = self
+            .last_draw
+            .as_ref()
+            .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y).map(str::to_owned));
+        let Some(hit) = hit_id else {
+            // Clicking empty card space commits any active text edit.
+            if self.editing.is_some() {
+                return (true, self.commit_text_edit(cfg));
+            }
+            return (true, SettingsOutcome::Ignored);
+        };
+
+        let outcome = self.handle_hit(&hit, pt, rect, viewport, mods, cfg, keybinds);
+        (true, outcome)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hit dispatcher keeps press routing flat and readable"
+    )]
+    fn handle_hit(
+        &mut self,
+        hit: &str,
+        pt: Vec2,
+        rect: Rect2D,
+        viewport: (f32, f32),
+        mods: Modifiers,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> SettingsOutcome {
+        if hit == "settings:close" {
+            self.close_from_pointer();
+            return SettingsOutcome::Closed;
+        }
+        if hit == "settings:header" {
+            self.origin = Some(Vec2::new(rect.x, rect.y));
+            self.drag_offset = Some(Vec2::new(pt.x - rect.x, pt.y - rect.y));
+            return SettingsOutcome::Redraw;
+        }
+        if let Some(tab_id) = hit.strip_prefix("settings:tab:") {
+            if let Some(tab) = SettingsTab::parse(tab_id) {
+                if self.tab != tab {
+                    self.tab = tab;
+                    self.scroll_offset = 0;
+                    self.recorder = None;
+                    self.editing = None;
+                    return SettingsOutcome::Redraw;
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:scroll_up" {
+            if self.scroll_offset > 0 {
+                self.scroll_offset -= 1;
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:scroll_down" {
+            let max_s = self.max_scroll_for(viewport);
+            if self.scroll_offset < max_s {
+                self.scroll_offset += 1;
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // Keybindings recording controls.
+        if hit == "settings:kb:cancel" {
+            if self.recorder.take().is_some() {
+                self.set_status("Recording cancelled", SettingsStatusTone::Muted);
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:kb:confirm" {
+            if let Some(rec) = self.recorder.take() {
+                if let Some(chord) = rec.captured() {
+                    return self.commit_recorded_chord(rec.target(), chord, cfg, keybinds);
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:kb:unbind" {
+            if let Some(rec) = self.recorder.take() {
+                let action = rec.target();
+                let mut next = cfg.clone();
+                next.keybinds.unbind(action, keybinds.wm_mod());
+                self.dirty = true;
+                self.set_status(
+                    format!("Unbound {} (click Save to persist)", action.label()),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                };
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(action_id) = hit.strip_prefix("settings:kb:rec:") {
+            if let Some(action) = KeybindAction::from_id(action_id) {
+                self.editing = None;
+                self.recorder = Some(LiveKeyRecorder::start(action, mods));
+                self.set_status(
+                    format!(
+                        "Recording {} — hold modifiers and press a key (Esc to cancel)",
+                        action.label()
+                    ),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(action_id) = hit.strip_prefix("settings:kb:reset:") {
+            if let Some(action) = KeybindAction::from_id(action_id) {
+                if self.recorder.as_ref().is_some_and(|r| r.target() == action) {
+                    self.recorder = None;
+                }
+                let mut next = cfg.clone();
+                next.keybinds.reset_action(action);
+                self.dirty = true;
+                self.set_status(
+                    format!("Reset {} to default", action.label()),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                };
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // Property row controls.
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:edit:") {
+            if let Some(prop) = PropId::from_key(prop_key) {
+                if self.editing.as_ref().is_some_and(|e| e.prop == prop) {
+                    return SettingsOutcome::Ignored;
+                }
+                if let Some(initial) = prop.initial_edit_text(cfg) {
+                    self.recorder = None;
+                    self.editing = Some(TextEditState {
+                        prop,
+                        buffer: initial,
+                        has_error: false,
+                    });
+                    self.set_status(
+                        format!(
+                            "Editing {} — press Enter to apply, Esc to cancel",
+                            prop.label()
+                        ),
+                        SettingsStatusTone::Muted,
+                    );
+                    return SettingsOutcome::Redraw;
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:toggle:") {
+            if let Some(prop) = PropId::from_key(prop_key) {
+                self.editing = None;
+                let mut next = cfg.clone();
+                if prop.toggle_bool(&mut next) {
+                    self.dirty = true;
+                    self.set_status(
+                        format!("Updated {} (click Save to persist)", prop.label()),
+                        SettingsStatusTone::Muted,
+                    );
+                    return SettingsOutcome::ApplyConfig {
+                        next: Box::new(next),
+                        persist: false,
+                    };
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:prev:") {
+            return self.handle_enum_click(prop_key, false, cfg);
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:next:") {
+            return self.handle_enum_click(prop_key, true, cfg);
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:dec:") {
+            return self.handle_step_click(prop_key, -1.0, cfg);
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:inc:") {
+            return self.handle_step_click(prop_key, 1.0, cfg);
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:reset:") {
+            if let Some(prop) = PropId::from_key(prop_key) {
+                if self.editing.as_ref().is_some_and(|e| e.prop == prop) {
+                    self.editing = None;
+                }
+                let mut next = cfg.clone();
+                let defaults = StageLiveConfig::default();
+                prop.reset_to_default(&mut next, &defaults);
+                self.dirty = true;
+                self.set_status(
+                    format!("Reset {} to default", prop.label()),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                };
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // Footer actions.
+        if hit == "settings:reset_tab" {
+            self.recorder = None;
+            self.editing = None;
+            let mut next = cfg.clone();
+            let defaults = StageLiveConfig::default();
+            match self.tab {
+                SettingsTab::Keybindings => next.keybinds.reset_all(),
+                tab => {
+                    for &prop in PropId::for_tab(tab) {
+                        prop.reset_to_default(&mut next, &defaults);
+                    }
+                }
+            }
+            self.dirty = true;
+            self.set_status(
+                format!(
+                    "Reset {} to defaults (click Save to persist)",
+                    self.tab.title()
+                ),
+                SettingsStatusTone::Muted,
+            );
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(next),
+                persist: false,
+            };
+        }
+        if hit == "settings:reset_all" {
+            self.recorder = None;
+            self.editing = None;
+            self.dirty = true;
+            self.set_status(
+                "Reset all settings & keybindings to defaults (click Save to persist)",
+                SettingsStatusTone::Muted,
+            );
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(StageLiveConfig::default()),
+                persist: false,
+            };
+        }
+        if hit == "settings:save" {
+            self.recorder = None;
+            let mut to_save = cfg.clone();
+            if let Some(ed) = self.editing.clone() {
+                if let Err(err) = ed.prop.apply_text(&mut to_save, &ed.buffer) {
+                    if let Some(cur) = self.editing.as_mut() {
+                        cur.has_error = true;
+                    }
+                    self.set_status(err, SettingsStatusTone::Error);
+                    return SettingsOutcome::Redraw;
+                }
+                self.editing = None;
+            }
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(to_save),
+                persist: true,
+            };
+        }
+
+        SettingsOutcome::Ignored
+    }
+
+    fn handle_enum_click(
+        &mut self,
+        prop_key: &str,
+        forward: bool,
+        cfg: &StageLiveConfig,
+    ) -> SettingsOutcome {
+        let Some(prop) = PropId::from_key(prop_key) else {
+            return SettingsOutcome::Ignored;
+        };
+        self.editing = None;
+        let mut next = cfg.clone();
+        if prop.cycle_enum(&mut next, forward) {
+            self.dirty = true;
+            self.set_status(
+                format!("Updated {} (click Save to persist)", prop.label()),
+                SettingsStatusTone::Muted,
+            );
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(next),
+                persist: false,
+            };
+        }
+        SettingsOutcome::Ignored
+    }
+
+    fn handle_step_click(
+        &mut self,
+        prop_key: &str,
+        dir: f32,
+        cfg: &StageLiveConfig,
+    ) -> SettingsOutcome {
+        let Some(prop) = PropId::from_key(prop_key) else {
+            return SettingsOutcome::Ignored;
+        };
+        self.editing = None;
+        let mut next = cfg.clone();
+        match prop.step_float(&mut next, dir) {
+            Ok(true) => {
+                self.dirty = true;
+                self.set_status(
+                    format!("Updated {} (click Save to persist)", prop.label()),
+                    SettingsStatusTone::Muted,
+                );
+                SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                }
+            }
+            Ok(false) => SettingsOutcome::Ignored,
+            Err(err) => {
+                self.set_status(err, SettingsStatusTone::Error);
+                SettingsOutcome::Redraw
+            }
+        }
+    }
+
+    /// Handle cursor motion while Settings is open.
+    /// Returns `(consumed, cursor_icon, needs_redraw)`.
+    pub fn handle_mouse_move(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+    ) -> (bool, CursorIcon, bool) {
+        if !self.open {
+            return (false, CursorIcon::Default, false);
+        }
+        if let Some(offset) = self.drag_offset {
+            let rect = self.rect(viewport);
+            let max_x = (viewport.0 - rect.width).max(0.0);
+            let max_y = (viewport.1 - rect.height).max(0.0);
+            let next_pos = Vec2::new(
+                (pt.x - offset.x).clamp(0.0, max_x),
+                (pt.y - offset.y).clamp(0.0, max_y),
+            );
+            let changed = self
+                .origin
+                .is_none_or(|old| (old - next_pos).length() > 0.1);
+            self.origin = Some(next_pos);
+            return (true, CursorIcon::Grabbing, changed);
+        }
+        if !self.captured_buttons.is_empty() {
+            return (true, CursorIcon::Default, false);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            return (false, CursorIcon::Default, false);
+        }
+        let over_header = self
+            .last_draw
+            .as_ref()
+            .is_some_and(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y) == Some("settings:header"));
+        let cursor = if over_header {
+            CursorIcon::Grab
+        } else {
+            CursorIcon::Default
+        };
+        (true, cursor, false)
+    }
+
+    /// Handle mouse button release; returns `true` when Settings consumed the release
+    /// (including non-left presses inside Settings and the matching button-up right after clicking
+    /// `settings:close`).
+    pub fn handle_mouse_release(&mut self, button: MouseButton) -> bool {
+        let mut consumed = false;
+        if let Some(pos) = self.captured_buttons.iter().position(|&b| b == button) {
+            self.captured_buttons.swap_remove(pos);
+            consumed = true;
+        }
+        if button == MouseButton::Left && self.drag_offset.take().is_some() {
+            consumed = true;
+        }
+        if !self.open && self.captured_buttons.is_empty() {
+            self.drag_offset = None;
+        }
+        consumed
+    }
+
+    /// Handle scroll wheel inside the Settings window; returns `(consumed, needs_redraw)`.
+    pub fn handle_scroll(&mut self, pt: Vec2, viewport: (f32, f32), dy: f32) -> (bool, bool) {
+        if !self.open {
+            return (false, false);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            return (false, false);
+        }
+        let max_s = self.max_scroll_for(viewport);
+        let prev = self.scroll_offset;
+        if dy < 0.0 {
+            self.scroll_offset = (self.scroll_offset + 1).min(max_s);
+        } else if dy > 0.0 {
+            self.scroll_offset = self.scroll_offset.saturating_sub(1);
+        }
+        (true, self.scroll_offset != prev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glyph_ui::validate_draw_list;
+
+    use crate::StageModKey;
+
+    use super::*;
+
+    fn click_hit(
+        win: &mut SettingsWindow,
+        hit_id: &str,
+        viewport: (f32, f32),
+        cfg: &StageLiveConfig,
+        reg: &KeybindRegistry,
+        theme: &ThemeTokens,
+    ) -> (bool, SettingsOutcome) {
+        let (rect, dl) = win.build_draw_list(viewport, cfg, reg, theme, None);
+        let hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == hit_id)
+            .unwrap_or_else(|| panic!("missing hit box '{hit_id}'"));
+        let pt = Vec2::new(
+            rect.x + hb.rect[0] + hb.rect[2] * 0.5,
+            rect.y + hb.rect[1] + hb.rect[3] * 0.5,
+        );
+        win.handle_mouse_press(
+            pt,
+            viewport,
+            MouseButton::Left,
+            Modifiers::default(),
+            cfg,
+            reg,
+            theme,
+            None,
+        )
+    }
+
+    #[test]
+    fn settings_window_header_drag_moves_clamped_and_close_works() {
+        let viewport = (1440.0, 900.0);
+        let cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open();
+
+        let (initial, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        validate_draw_list(&dl).expect("valid initial draw list");
+
+        // Grab header near its left-middle (clear of close button) and drag.
+        let grab_pt = Vec2::new(initial.x + 80.0, initial.y + 18.0);
+        let (consumed, outcome) = win.handle_mouse_press(
+            grab_pt,
+            viewport,
+            MouseButton::Left,
+            Modifiers::default(),
+            &cfg,
+            &reg,
+            &theme,
+            None,
+        );
+        assert!(consumed);
+        assert_eq!(outcome, SettingsOutcome::Redraw);
+        assert!(win.is_dragging());
+
+        // Drag far beyond bottom-right: position clamps strictly inside viewport.
+        let (c_move, cursor, redraw) = win.handle_mouse_move(Vec2::new(5000.0, 5000.0), viewport);
+        assert!(c_move && redraw);
+        assert_eq!(cursor, CursorIcon::Grabbing);
+        let moved = win.rect(viewport);
+        assert!(moved.x + moved.width <= viewport.0 + 0.01);
+        assert!(moved.y + moved.height <= viewport.1 + 0.01);
+        assert!(win.handle_mouse_release(MouseButton::Left));
+        assert!(!win.is_dragging());
+
+        // Close button dismisses Settings and keeps pointer release captured so no orphan up leaks.
+        let (c_close, close_out) =
+            click_hit(&mut win, "settings:close", viewport, &cfg, &reg, &theme);
+        assert!(c_close);
+        assert_eq!(close_out, SettingsOutcome::Closed);
+        assert!(!win.is_open());
+        assert!(
+            win.handle_mouse_release(MouseButton::Left),
+            "matching release after clicking close must be consumed"
+        );
+        assert!(!win.handle_mouse_release(MouseButton::Left));
+    }
+
+    #[test]
+    fn keybindings_recording_shows_live_keys_commits_and_resets_and_blur_cancels() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let mut reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Keybindings);
+
+        // Start recording FocusLeft (row 0, always visible without scrolling).
+        let (consumed, out) = click_hit(
+            &mut win,
+            "settings:kb:rec:focus_left",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(consumed);
+        assert_eq!(out, SettingsOutcome::Redraw);
+        assert!(win.is_recording());
+
+        // Hold Ctrl+Alt+Super -> ModifiersChanged triggers live redraw and lights up pills.
+        let mods = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            super_key: true,
+        };
+        assert!(win.handle_modifiers(mods));
+        let model = win.model(&cfg, &reg, None);
+        let SettingsPaneContent::Keybindings {
+            recorder: Some(rec_m),
+            ..
+        } = model.pane
+        else {
+            panic!("expected active recorder");
+        };
+        assert!(rec_m.ctrl_held && rec_m.alt_held && rec_m.super_held && !rec_m.shift_held);
+        assert_eq!(rec_m.live_preview, "Ctrl + Alt + Super + ...");
+
+        // Press H -> live preview includes H, draw list validates cleanly.
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::KeyH),
+                &Key::Character("h".into()),
+                Some("h"),
+                true,
+                mods,
+                &cfg,
+                &reg
+            ),
+            SettingsOutcome::Redraw
+        );
+        let (_, rec_dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        validate_draw_list(&rec_dl).expect("recording draw list validates");
+
+        // Release H -> commits Ctrl+Alt+Super+H to StageLiveConfig.
+        let commit = win.handle_key_event(
+            Some(KeyCode::KeyH),
+            &Key::Character("h".into()),
+            None,
+            false,
+            mods,
+            &cfg,
+            &reg,
+        );
+        let SettingsOutcome::ApplyConfig { next, persist } = commit else {
+            panic!("expected ApplyConfig, got {commit:?}");
+        };
+        assert!(!persist);
+        cfg = *next;
+        reg.set_config(cfg.keybinds.clone());
+        assert!(!win.is_recording());
+        assert_eq!(
+            reg.display_for(KeybindAction::FocusLeft),
+            "Ctrl+Alt+Super+H"
+        );
+
+        // Reset FocusLeft restores default.
+        let (_, rst) = click_hit(
+            &mut win,
+            "settings:kb:reset:focus_left",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = rst else {
+            panic!("expected ApplyConfig on reset");
+        };
+        cfg = *next;
+        reg.set_config(cfg.keybinds.clone());
+        assert!(!reg.is_customized(KeybindAction::FocusLeft));
+
+        // Blur cancels active recording cleanly.
+        let _ = click_hit(
+            &mut win,
+            "settings:kb:rec:focus_left",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_recording());
+        assert!(win.on_blur());
+        assert!(!win.is_recording());
+    }
+
+    #[test]
+    fn properties_edit_color_float_enum_bool_save_and_reset_work() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Colors);
+
+        // 1. Enum cycle: ThemePreset dark -> high_contrast.
+        let (_, out) = click_hit(
+            &mut win,
+            "settings:prop:next:theme_preset",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = out else {
+            panic!("expected ApplyConfig for preset");
+        };
+        cfg = *next;
+        assert_eq!(cfg.theme_preset.as_deref(), Some("high_contrast"));
+        assert_eq!(cfg.theme, ThemeTokens::high_contrast());
+
+        // 2. Color inline hex edit (invalid rejected cleanly, valid applies live).
+        let _ = click_hit(
+            &mut win,
+            "settings:prop:edit:theme.accent",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_editing_text());
+        // Clear buffer with Ctrl+U and type bad hex.
+        win.handle_key_event(
+            Some(KeyCode::KeyU),
+            &Key::Character("u".into()),
+            None,
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &cfg,
+            &reg,
+        );
+        win.handle_text("#123");
+        let bad = win.handle_key_event(
+            Some(KeyCode::Enter),
+            &Key::Named(NamedKey::Enter),
+            None,
+            true,
+            Modifiers::default(),
+            &cfg,
+            &reg,
+        );
+        assert_eq!(bad, SettingsOutcome::Redraw);
+        assert!(win.is_editing_text(), "invalid color keeps editor open");
+        assert_eq!(win.status_tone, SettingsStatusTone::Error);
+
+        // Replace with valid hex (without leading '#' to test flexible parsing).
+        win.handle_key_event(
+            Some(KeyCode::KeyU),
+            &Key::Character("u".into()),
+            None,
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &cfg,
+            &reg,
+        );
+        win.handle_text("ff8800");
+        let good = win.handle_key_event(
+            Some(KeyCode::Enter),
+            &Key::Named(NamedKey::Enter),
+            None,
+            true,
+            Modifiers::default(),
+            &cfg,
+            &reg,
+        );
+        let SettingsOutcome::ApplyConfig { next, persist } = good else {
+            panic!("expected ApplyConfig on valid color");
+        };
+        assert!(!persist);
+        cfg = *next;
+        assert_eq!(cfg.theme.accent, Color::parse_hex("#ff8800").unwrap());
+
+        // 3. Geometry tab: float stepper increments wm.gap.
+        win.open_tab(SettingsTab::Geometry);
+        let (_, inc) = click_hit(
+            &mut win,
+            "settings:prop:inc:wm.gap",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = inc else {
+            panic!("expected ApplyConfig on wm.gap inc");
+        };
+        cfg = *next;
+        assert!((cfg.wm.gap - 10.0).abs() < 1e-3);
+
+        // 4. Behavior tab: bool toggle flips anim.enabled.
+        win.open_tab(SettingsTab::Behavior);
+        let (_, tog) = click_hit(
+            &mut win,
+            "settings:prop:toggle:anim.enabled",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = tog else {
+            panic!("expected ApplyConfig on anim.enabled toggle");
+        };
+        cfg = *next;
+        assert!(!cfg.anim.enabled);
+
+        // 5. Save emits persist: true; on_save_result clears dirty flag.
+        let (_, save) = click_hit(&mut win, "settings:save", viewport, &cfg, &reg, &theme);
+        assert!(matches!(
+            save,
+            SettingsOutcome::ApplyConfig { persist: true, .. }
+        ));
+        win.on_save_result(Ok(1), Some(Path::new("/cfg/stage.json")));
+        assert!(!win.is_dirty());
+        assert_eq!(win.status_tone, SettingsStatusTone::Success);
+
+        // 6. Reset All restores defaults cleanly.
+        let (_, reset_all) =
+            click_hit(&mut win, "settings:reset_all", viewport, &cfg, &reg, &theme);
+        let SettingsOutcome::ApplyConfig { next, persist } = reset_all else {
+            panic!("expected ApplyConfig on reset_all");
+        };
+        assert!(!persist);
+        assert_eq!(*next, StageLiveConfig::default());
+    }
+
+    #[test]
+    fn all_tabs_validate_draw_list_cleanly() {
+        let viewport = (1440.0, 900.0);
+        let cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        for tab in SettingsTab::ALL {
+            win.open_tab(tab);
+            let (_, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+            validate_draw_list(&dl).unwrap_or_else(|e| panic!("tab {tab:?} invalid: {e}"));
+        }
+    }
+
+    #[test]
+    fn dock_properties_edit_validate_and_reset_through_settings() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Behavior);
+
+        // 1. Enum cycle dock.side Left -> Right.
+        let (_, out) = click_hit(
+            &mut win,
+            "settings:prop:next:dock.side",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = out else {
+            panic!("expected ApplyConfig for dock.side");
+        };
+        cfg = *next;
+        assert_eq!(cfg.dock.side, DockSide::Right);
+
+        // 2. Float stepper increments dock.width (240 -> 250).
+        let (_, inc) = click_hit(
+            &mut win,
+            "settings:prop:inc:dock.width",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = inc else {
+            panic!("expected ApplyConfig for dock.width inc");
+        };
+        cfg = *next;
+        assert!((cfg.dock.width - 250.0).abs() < 1e-3);
+
+        // 3. Inline text edit on dock.width rejects out-of-range values and applies valid width.
+        let _ = click_hit(
+            &mut win,
+            "settings:prop:edit:dock.width",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_editing_text());
+        win.handle_key_event(
+            Some(KeyCode::KeyU),
+            &Key::Character("u".into()),
+            None,
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &cfg,
+            &reg,
+        );
+        win.handle_text("999");
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::Enter),
+                &Key::Named(NamedKey::Enter),
+                None,
+                true,
+                Modifiers::default(),
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Redraw
+        );
+        assert!(
+            win.is_editing_text(),
+            "out-of-range dock.width stays in edit"
+        );
+        assert_eq!(win.status_tone, SettingsStatusTone::Error);
+
+        win.handle_key_event(
+            Some(KeyCode::KeyU),
+            &Key::Character("u".into()),
+            None,
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &cfg,
+            &reg,
+        );
+        win.handle_text("320");
+        let SettingsOutcome::ApplyConfig { next, .. } = win.handle_key_event(
+            Some(KeyCode::Enter),
+            &Key::Named(NamedKey::Enter),
+            None,
+            true,
+            Modifiers::default(),
+            &cfg,
+            &reg,
+        ) else {
+            panic!("expected ApplyConfig for valid dock.width");
+        };
+        cfg = *next;
+        assert!((cfg.dock.width - 320.0).abs() < 1e-3);
+
+        // 4. Bool toggles flip dock.collapsed and dock.minimap_visible.
+        let (_, tog_col) = click_hit(
+            &mut win,
+            "settings:prop:toggle:dock.collapsed",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = tog_col else {
+            panic!("expected ApplyConfig for dock.collapsed");
+        };
+        cfg = *next;
+        assert!(cfg.dock.collapsed);
+
+        let (_, tog_mm) = click_hit(
+            &mut win,
+            "settings:prop:toggle:dock.minimap_visible",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = tog_mm else {
+            panic!("expected ApplyConfig for dock.minimap_visible");
+        };
+        cfg = *next;
+        assert!(!cfg.dock.minimap_visible);
+
+        // DockController accepts the edited DockConfig verbatim.
+        let mut dock = crate::dock::DockController::new(crate::dock::DockConfig::default());
+        dock.set_config(cfg.dock.clone());
+        assert_eq!(dock.config(), &cfg.dock);
+
+        // Reset Tab restores all 4 DockConfig properties to defaults.
+        let (_, reset_tab) =
+            click_hit(&mut win, "settings:reset_tab", viewport, &cfg, &reg, &theme);
+        let SettingsOutcome::ApplyConfig { next, .. } = reset_tab else {
+            panic!("expected ApplyConfig on Behavior reset_tab");
+        };
+        assert_eq!(next.dock, crate::dock::DockConfig::default());
+    }
+
+    #[test]
+    fn colors_tab_reset_preserves_geometry_theme_dimensions() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+
+        // Customize colors AND Geometry tab theme dimensions.
+        cfg.theme_preset = Some("warm".to_owned());
+        cfg.theme = ThemeTokens::warm();
+        cfg.theme.accent = Color::parse_hex("#ff00aa").unwrap();
+        cfg.theme.font_px = 18.0;
+        cfg.theme.bar_height = 40.0;
+        cfg.theme.titlebar_height = 34.0;
+        cfg.theme.spacing = 12.0;
+        cfg.theme.radius_sm = 6.0;
+        cfg.theme.radius_md = 14.0;
+        cfg.theme.border_width = 3.5;
+
+        win.open_tab(SettingsTab::Colors);
+        let (_, reset_tab) =
+            click_hit(&mut win, "settings:reset_tab", viewport, &cfg, &reg, &theme);
+        let SettingsOutcome::ApplyConfig { next, .. } = reset_tab else {
+            panic!("expected ApplyConfig on Colors reset_tab");
+        };
+        assert_eq!(next.theme_preset, StageLiveConfig::default().theme_preset);
+        assert_eq!(next.theme.accent, ThemeTokens::dark().accent);
+        assert_eq!(next.theme.bg_panel, ThemeTokens::dark().bg_panel);
+        assert!((next.theme.font_px - 18.0).abs() < 1e-3);
+        assert!((next.theme.bar_height - 40.0).abs() < 1e-3);
+        assert!((next.theme.titlebar_height - 34.0).abs() < 1e-3);
+        assert!((next.theme.spacing - 12.0).abs() < 1e-3);
+        assert!((next.theme.radius_sm - 6.0).abs() < 1e-3);
+        assert!((next.theme.radius_md - 14.0).abs() < 1e-3);
+        assert!((next.theme.border_width - 3.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn non_left_mouse_press_captures_and_consumes_matching_release() {
+        let viewport = (1440.0, 900.0);
+        let cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open();
+        let (rect, _) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        let inside = Vec2::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+
+        for btn in [MouseButton::Right, MouseButton::Middle] {
+            let (consumed, outcome) = win.handle_mouse_press(
+                inside,
+                viewport,
+                btn,
+                Modifiers::default(),
+                &cfg,
+                &reg,
+                &theme,
+                None,
+            );
+            assert!(consumed);
+            assert_eq!(outcome, SettingsOutcome::Ignored);
+            assert!(win.has_pointer_capture());
+            assert!(win.handle_mouse_release(btn));
+            assert!(!win.has_pointer_capture());
+            assert!(!win.handle_mouse_release(btn));
+        }
+    }
+
+    #[test]
+    fn recording_stale_mods_after_shift_release_still_cancels_on_escape() {
+        let viewport = (1440.0, 900.0);
+        let cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Keybindings);
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let (rect, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        let hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "settings:kb:rec:focus_left")
+            .expect("rec hit box");
+        let pt = Vec2::new(
+            rect.x + hb.rect[0] + hb.rect[2] * 0.5,
+            rect.y + hb.rect[1] + hb.rect[3] * 0.5,
+        );
+        let (consumed, _) = win.handle_mouse_press(
+            pt,
+            viewport,
+            MouseButton::Left,
+            shift,
+            &cfg,
+            &reg,
+            &theme,
+            None,
+        );
+        assert!(consumed);
+        assert!(win.is_recording());
+
+        // Release ShiftLeft BEFORE ModifiersChanged arrives (host still passes stale `shift`).
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::ShiftLeft),
+                &Key::Named(NamedKey::Shift),
+                None,
+                false,
+                shift,
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Redraw
+        );
+        // Press Escape while host still has stale `shift`: must cancel, NOT bind Shift+Escape.
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::Escape),
+                &Key::Named(NamedKey::Escape),
+                None,
+                true,
+                shift,
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Redraw
+        );
+        assert!(!win.is_recording());
+    }
+
+    #[test]
+    fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
+        let mut cfg = StageLiveConfig {
+            dock: crate::dock::DockConfig {
+                side: DockSide::Right,
+                width: 310.0,
+                collapsed: true,
+                minimap_visible: false,
+            },
+            ..StageLiveConfig::default()
+        };
+        let dock_chord = KeyChord::parse("Ctrl+Alt+D").unwrap();
+        let minimap_chord = KeyChord::parse("Ctrl+Shift+M").unwrap();
+        let settings_chord = KeyChord::parse("Ctrl+Alt+S").unwrap();
+        cfg.keybinds
+            .set_for(KeybindAction::ToggleDock, dock_chord, StageModKey::Super);
+        cfg.keybinds.set_for(
+            KeybindAction::ToggleMinimap,
+            minimap_chord,
+            StageModKey::Super,
+        );
+        cfg.keybinds.set_for(
+            KeybindAction::ToggleSettings,
+            settings_chord,
+            StageModKey::Super,
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("glyph3d-stui-integration-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp config dir");
+        let tmp = dir.join("stage.json");
+        crate::live_config::save_live_config(&tmp, &cfg).expect("save combined stage.json");
+        let loaded = crate::live_config::load_live_config(&tmp).expect("load combined stage.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded, cfg);
+
+        let reg = KeybindRegistry::new(StageModKey::Super, loaded.keybinds.clone());
+        assert_eq!(
+            reg.lookup_command(dock_chord.code, dock_chord.modifiers()),
+            Some(crate::input::HostKeyCommand::ToggleDock)
+        );
+        assert_eq!(
+            reg.lookup_command(minimap_chord.code, minimap_chord.modifiers()),
+            Some(crate::input::HostKeyCommand::ToggleMinimap)
+        );
+        assert_eq!(
+            reg.lookup_command(settings_chord.code, settings_chord.modifiers()),
+            Some(crate::input::HostKeyCommand::ToggleSettings)
+        );
+        let super_only = Modifiers {
+            super_key: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(reg.lookup_command(KeyCode::Backslash, super_only), None);
+        assert_eq!(reg.lookup_command(KeyCode::KeyM, super_only), None);
+        assert_eq!(reg.lookup_command(KeyCode::Comma, super_only), None);
+
+        let mut palette = crate::palette::CommandPalette::new(StageModKey::Super);
+        palette.refresh_shortcuts(&reg);
+        let items = palette.model().items;
+        let find_shortcut = |title: &str| {
+            items
+                .iter()
+                .find(|(t, _)| t == title)
+                .map(|(_, s)| s.clone())
+        };
+        assert_eq!(
+            find_shortcut("Open Settings").as_deref(),
+            Some("Ctrl+Alt+S")
+        );
+        assert_eq!(
+            find_shortcut("Toggle Dock Sidebar").as_deref(),
+            Some("Ctrl+Alt+D")
+        );
+        assert_eq!(
+            find_shortcut("Toggle Minimap").as_deref(),
+            Some("Ctrl+Shift+M")
+        );
+
+        // Verify DockSidebarModel reflects SettingsWindow::is_open() cleanly.
+        let mut win = SettingsWindow::new();
+        let theme = ThemeTokens::dark();
+        for open in [false, true] {
+            if open {
+                win.open();
+            } else {
+                win.close();
+            }
+            let dock_model = glyph_ui::DockSidebarModel {
+                side: loaded.dock.side,
+                output_name: "stage-0".to_owned(),
+                workspaces: vec![(1, "1".to_owned(), true, false)],
+                focused_title: "shell".to_owned(),
+                projection_label: "2D".to_owned(),
+                overview: false,
+                minimap_visible: loaded.dock.minimap_visible,
+                settings_open: win.is_open(),
+                window_count: 1,
+                notice: None,
+                surfaces: Vec::new(),
+                surface_scroll: 0,
+                moving: false,
+                resizing: false,
+            };
+            let dl = glyph_ui::build_dock_sidebar(&dock_model, (loaded.dock.width, 900.0), &theme);
+            validate_draw_list(&dl).expect("dock sidebar draw list valid");
+        }
+    }
+}

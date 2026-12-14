@@ -21,8 +21,9 @@ use glyph_port::{
     StageShaderKind, SurfaceInput, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    CompiledProbe, MinimapModel, MinimapWindow, MinimapWorkspace, ProbeRule, ProbeSeverity,
-    ProbeStatus, StatusBarModel, ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
+    build_dock_collapsed_tab, build_dock_sidebar_with_capacity, CompiledProbe, DockSidebarModel,
+    MinimapModel, MinimapWindow, MinimapWorkspace, ProbeRule, ProbeSeverity, ProbeStatus,
+    ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
@@ -38,13 +39,18 @@ use winit::window::{CursorIcon, WindowId as WinitWindowId};
 use crate::anim::WindowAnimator;
 use crate::clipboard::HostClipboard;
 use crate::control_server::{handle_wm_control, ControlServer};
+use crate::dock::{
+    collect_dock_surfaces, dock_layer_layout, provider_kind_badge,
+    sync_output_dock_and_minimap_layers, DockAction, DockController,
+};
 use crate::drag::{DragController, DragCursorHint};
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
 use crate::input::{
-    apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, match_wm_keybind,
-    modifiers_from_winit, mouse_button_from_winit, HostKeyCommand, HoverOwner, HudHitRegion,
-    PointerRouter, PopupHitRegion,
+    apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, modifiers_from_winit,
+    mouse_button_from_winit, HostKeyCommand, HoverOwner, HudHitRegion, PointerRouter,
+    PopupHitRegion,
 };
+use crate::keybinds::KeybindRegistry;
 use crate::launcher::{parse_command_line, AppLauncher};
 use crate::live_config::{
     read_bounded_regular_file, reject_symlink_leaf, save_live_config, ShaderFileChange,
@@ -63,6 +69,7 @@ use crate::providers::{
     RemoteStreamProvider, Scene3DProvider, TerminalHub, WaylandManager, WaylandSurfaceProvider,
 };
 use crate::screens::{default_camera_for_viewport, ScreenSet};
+use crate::settings::{SettingsOutcome, SettingsTab, SettingsWindow};
 use crate::state_store::{
     load_stage_state_detailed, match_restored_windows, quarantine_corrupt_state,
     resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
@@ -301,7 +308,7 @@ pub enum HostUserEvent {
 
 #[derive(Clone, Copy, Debug)]
 struct OutputHudIds {
-    status_bar: LayerSurfaceId,
+    dock: LayerSurfaceId,
     minimap: LayerSurfaceId,
 }
 
@@ -334,6 +341,9 @@ pub struct StageApp {
     wm: WmState,
     animator: WindowAnimator,
     drag: DragController,
+    dock: DockController,
+    dock_config_from_explicit_config: bool,
+    dock_surface_bounds: HashMap<OutputId, (usize, usize)>,
     autosave: StateAutosave,
     state_path: PathBuf,
     config_path: Option<PathBuf>,
@@ -382,6 +392,9 @@ pub struct StageApp {
     frame_ring: Option<FrameRingManager>,
     palette: CommandPalette,
     palette_layer: LayerSurfaceId,
+    keybinds: KeybindRegistry,
+    settings: SettingsWindow,
+    settings_layer: LayerSurfaceId,
     launcher: AppLauncher,
     metrics: StageMetrics,
     fleet: FleetBridge,
@@ -411,6 +424,7 @@ impl StageApp {
     pub fn new(opts: StageOptions, proxy: EventLoopProxy<HostUserEvent>) -> Self {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
+        let keybinds = KeybindRegistry::default_for(opts.wm_mod);
         let state_path = resolve_state_path(opts.state_path.as_deref(), &opts.termd_ns);
         let config_path = opts.config_path.clone().or_else(default_live_config_path);
         let ui_plugins = UiPluginHost::new(PluginConfig {
@@ -428,6 +442,9 @@ impl StageApp {
             wm: WmState::new(),
             animator: WindowAnimator::new(),
             drag: DragController::new(),
+            dock: DockController::default(),
+            dock_config_from_explicit_config: false,
+            dock_surface_bounds: HashMap::new(),
             autosave: StateAutosave::new(),
             state_path,
             config_path,
@@ -473,6 +490,9 @@ impl StageApp {
             frame_ring: None,
             palette,
             palette_layer: LayerSurfaceId(u64::MAX),
+            keybinds,
+            settings: SettingsWindow::new(),
+            settings_layer: LayerSurfaceId(u64::MAX - 2),
             launcher: AppLauncher::with_default_path(),
             metrics: StageMetrics::with_start(now),
             fleet: FleetBridge::disabled(),
@@ -597,11 +617,13 @@ impl StageApp {
         }));
         self.palette =
             CommandPalette::new_with_dmabuf(self.opts.wm_mod, self.wayland.dmabuf_enabled());
+        self.palette.refresh_shortcuts(&self.keybinds);
         let cb = HostClipboard::new(event_loop.owned_display_handle(), self.make_wake_fn());
         cb.request_host_sync();
         self.clipboard = Some(cb);
         self.palette_layer = self.alloc_layer_id();
         self.perf_hud_layer = self.alloc_layer_id();
+        self.settings_layer = self.alloc_layer_id();
 
         // Start optional zero-timer file watchers for `--stage-shader-dir` and live config.
         // Always load/watch explicit `--stage-config`, and also load/watch the default config path
@@ -622,6 +644,12 @@ impl StageApp {
             .as_ref()
             .and_then(|w| w.initial_contents())
         {
+            if StageConfigPatch::from_json_str(&initial_cfg)
+                .ok()
+                .is_some_and(|p| p.dock.is_some())
+            {
+                self.dock_config_from_explicit_config = true;
+            }
             self.apply_watched_config_text(&initial_cfg);
         }
         let initial_shaders = self
@@ -1028,6 +1056,19 @@ impl StageApp {
                 self.wm.workspaces.len()
             );
         }
+        if !self.dock_config_from_explicit_config {
+            if let Some(saved_dock) = saved.dock.clone() {
+                if saved_dock.validate().is_ok() {
+                    self.dock.set_config(saved_dock);
+                    self.sync_dock_layers_all();
+                } else {
+                    log::warn!(
+                        "glyph-host: ignoring invalid persisted dock config in {}",
+                        self.state_path.display()
+                    );
+                }
+            }
+        }
     }
 
     fn build_stage_state(&self) -> StageStateFile {
@@ -1059,6 +1100,7 @@ impl StageApp {
             bindings.push(WindowBinding { window_id, kind });
         }
         StageStateFile::new(&self.opts.termd_ns, self.wm.snapshot(), bindings)
+            .with_dock(self.dock.config().clone())
     }
 
     fn save_state_now(&mut self) {
@@ -1425,6 +1467,27 @@ impl StageApp {
         }
     }
 
+    fn apply_settings_outcome(&mut self, outcome: SettingsOutcome) {
+        match outcome {
+            SettingsOutcome::Ignored => {}
+            SettingsOutcome::Redraw | SettingsOutcome::Closed => {
+                self.screens.mark_redraw_all();
+            }
+            SettingsOutcome::ApplyConfig { next, persist } => {
+                let res = self.apply_live_config(*next, persist);
+                if persist {
+                    self.settings
+                        .on_save_result(res, self.config_path.as_deref());
+                } else if let Err(err) = res {
+                    log::warn!("glyph-host: live settings apply failed: {err}");
+                    self.settings
+                        .on_save_result(Err(err), self.config_path.as_deref());
+                }
+                self.screens.mark_redraw_all();
+            }
+        }
+    }
+
     fn add_output_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1479,18 +1542,24 @@ impl StageApp {
     }
 
     fn install_output_hud_layers(&mut self, output_id: OutputId) {
-        let bar_surface = self.alloc_surface_id();
+        let dock_surface = self.alloc_surface_id();
         let minimap_surface = self.alloc_surface_id();
+        let viewport_w = self
+            .wm
+            .outputs
+            .get(&output_id)
+            .map_or(1600.0, |o| o.logical_size.0);
+        let (dock_anchor, dock_size, dock_excl) = dock_layer_layout(self.dock.config(), viewport_w);
 
         let before = self.wm.layers.len();
         self.wm.dispatch(WmAction::AddLayerSurface {
             output: output_id,
-            surface: bar_surface,
+            surface: dock_surface,
             layer: LayerZ::Top,
-            anchor: LayerAnchor::TOP_BAR,
-            size: (0.0, self.theme.bar_height),
+            anchor: dock_anchor,
+            size: dock_size,
             margin: [0.0; 4],
-            exclusive_zone: self.theme.bar_height,
+            exclusive_zone: dock_excl,
             keyboard: KeyboardInteractivity::None,
         });
         self.wm.dispatch(WmAction::AddLayerSurface {
@@ -1511,11 +1580,11 @@ impl StageApp {
 
         // Locate layer IDs created by `WmState::dispatch`, or register directly on Stage 0 where
         // `WmAction::AddLayerSurface` is still a stub.
-        let mut status_bar_id = self
+        let mut dock_id = self
             .wm
             .layers
             .values()
-            .find(|l| l.output == output_id && l.surface == bar_surface)
+            .find(|l| l.output == output_id && l.surface == dock_surface)
             .map(|l| l.id);
         let mut minimap_id = self
             .wm
@@ -1524,20 +1593,20 @@ impl StageApp {
             .find(|l| l.output == output_id && l.surface == minimap_surface)
             .map(|l| l.id);
 
-        if self.wm.layers.len() == before || status_bar_id.is_none() || minimap_id.is_none() {
-            let bar_id = status_bar_id.unwrap_or_else(|| self.alloc_layer_id());
+        if self.wm.layers.len() == before || dock_id.is_none() || minimap_id.is_none() {
+            let d_id = dock_id.unwrap_or_else(|| self.alloc_layer_id());
             let map_id = minimap_id.unwrap_or_else(|| self.alloc_layer_id());
             self.wm.layers.insert(
-                bar_id,
+                d_id,
                 LayerSurface {
-                    id: bar_id,
-                    surface: bar_surface,
+                    id: d_id,
+                    surface: dock_surface,
                     output: output_id,
                     layer: LayerZ::Top,
-                    anchor: LayerAnchor::TOP_BAR,
-                    size: (0.0, self.theme.bar_height),
+                    anchor: dock_anchor,
+                    size: dock_size,
                     margin: [0.0; 4],
-                    exclusive_zone: self.theme.bar_height,
+                    exclusive_zone: dock_excl,
                     keyboard: KeyboardInteractivity::None,
                     visible: true,
                 },
@@ -1559,21 +1628,105 @@ impl StageApp {
                     margin: [0.0, 12.0, 12.0, 0.0],
                     exclusive_zone: 0.0,
                     keyboard: KeyboardInteractivity::None,
-                    visible: true,
+                    visible: self.dock.config().minimap_visible,
                 },
             );
             self.wm.relayout_all();
-            status_bar_id = Some(bar_id);
+            dock_id = Some(d_id);
             minimap_id = Some(map_id);
         }
 
-        self.output_huds.insert(
-            output_id,
-            OutputHudIds {
-                status_bar: status_bar_id.expect("status bar layer id"),
-                minimap: minimap_id.expect("minimap layer id"),
-            },
+        let ids = OutputHudIds {
+            dock: dock_id.expect("dock layer id"),
+            minimap: minimap_id.expect("minimap layer id"),
+        };
+        sync_output_dock_and_minimap_layers(
+            &mut self.wm,
+            ids.dock,
+            ids.minimap,
+            self.dock.config(),
         );
+        self.output_huds.insert(output_id, ids);
+    }
+
+    fn sync_dock_layers_all(&mut self) {
+        let cfg = self.dock.config().clone();
+        self.live_config.dock = cfg.clone();
+        let hud_ids: Vec<OutputHudIds> = self.output_huds.values().copied().collect();
+        for ids in hud_ids {
+            sync_output_dock_and_minimap_layers(&mut self.wm, ids.dock, ids.minimap, &cfg);
+        }
+    }
+
+    fn dock_hit_region_for(&self, output_id: OutputId) -> Option<(Rect2D, UiDrawList)> {
+        let ids = self.output_huds.get(&output_id)?;
+        let regions = self.hud_hit_regions.get(&output_id)?;
+        regions
+            .iter()
+            .find(|r| r.layer_id == ids.dock)
+            .map(|r| (r.rect, r.draw_list.clone()))
+    }
+
+    fn apply_dock_actions(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        output_id: OutputId,
+        actions: Vec<DockAction>,
+        config_mutated: bool,
+    ) {
+        if config_mutated {
+            self.sync_dock_layers_all();
+            self.mark_state_dirty();
+        }
+        for action in actions {
+            match action {
+                DockAction::Wm(wm_action) => {
+                    self.dispatch_wm_action(wm_action);
+                }
+                DockAction::FocusSurface(win_id) => {
+                    self.dispatch_wm_action(WmAction::FocusWindow(win_id));
+                    if self.wm.is_floating_window(win_id) {
+                        self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
+                    }
+                }
+                DockAction::CloseSurface(win_id) => {
+                    self.dispatch_wm_action(WmAction::CloseWindow(win_id));
+                }
+                DockAction::ToggleCollapse
+                | DockAction::FlipSide
+                | DockAction::SetSide(_)
+                | DockAction::SetWidth(_)
+                | DockAction::ToggleMinimap => {}
+                DockAction::ToggleSettings => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::ToggleSettings,
+                    );
+                }
+                DockAction::SpawnTerminal => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::SpawnTerminal,
+                    );
+                }
+                DockAction::SpawnRepoScene => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::SpawnRepoScene,
+                    );
+                }
+                DockAction::TogglePalette => {
+                    self.dispatch_host_key_command(
+                        event_loop,
+                        output_id,
+                        HostKeyCommand::TogglePalette,
+                    );
+                }
+            }
+        }
     }
 
     fn register_provider_window(
@@ -1733,6 +1886,10 @@ impl StageApp {
                         self.drag.cancel();
                         self.set_output_cursor(output_id, CursorIcon::Default);
                     }
+                    if self.dock.clear_interaction() {
+                        self.set_output_cursor(output_id, CursorIcon::Default);
+                    }
+                    self.settings.on_blur();
                     self.hydrate_palette();
                 }
                 self.palette.toggle();
@@ -1764,6 +1921,32 @@ impl StageApp {
                 let mut next = self.debug_overlay;
                 next.toggle_perf_hud();
                 self.set_debug_overlay(next);
+            }
+            HostKeyCommand::ToggleDock => {
+                self.dock.toggle_collapsed();
+                self.sync_dock_layers_all();
+                self.mark_state_dirty();
+            }
+            HostKeyCommand::ToggleMinimap => {
+                self.dock.toggle_minimap();
+                self.sync_dock_layers_all();
+                self.mark_state_dirty();
+            }
+            HostKeyCommand::ToggleSettings => {
+                if !self.settings.is_open() {
+                    if self.drag.is_active() {
+                        self.drag.cancel();
+                        self.set_output_cursor(output_id, CursorIcon::Default);
+                    }
+                    if self.dock.is_dragging() {
+                        self.dock.clear_interaction();
+                        self.set_output_cursor(output_id, CursorIcon::Default);
+                    }
+                    if self.palette.is_open() {
+                        self.palette.close();
+                    }
+                }
+                self.settings.toggle();
             }
         }
         self.drain_wm_effects();
@@ -2254,6 +2437,45 @@ impl StageApp {
                         self.probes.values().map(RegisteredProbe::status).collect();
                     ControlResponse::ok(req_id, serde_json::json!({ "probes": items }))
                 }
+                ControlCommand::SetSettingsWindow { open, tab } => {
+                    if open {
+                        match tab {
+                            Some(ref tab_name) => match SettingsTab::parse(tab_name) {
+                                Some(parsed) => {
+                                    self.palette.close();
+                                    self.settings.open_tab(parsed);
+                                    ControlResponse::ok(
+                                        req_id,
+                                        serde_json::json!({
+                                            "open": true,
+                                            "tab": parsed.id(),
+                                        }),
+                                    )
+                                }
+                                None => ControlResponse::err(
+                                    req_id,
+                                    format!(
+                                        "unknown settings tab '{tab_name}' (expected keybindings, colors, geometry, or behavior)"
+                                    ),
+                                ),
+                            },
+                            None => {
+                                self.palette.close();
+                                self.settings.open();
+                                ControlResponse::ok(
+                                    req_id,
+                                    serde_json::json!({
+                                        "open": true,
+                                        "tab": self.settings.active_tab().id(),
+                                    }),
+                                )
+                            }
+                        }
+                    } else {
+                        self.settings.close();
+                        ControlResponse::ok(req_id, serde_json::json!({ "open": false }))
+                    }
+                }
                 _ => ControlResponse::err(req_id, "unsupported control command"),
             };
             if is_mutating && resp.ok {
@@ -2553,23 +2775,50 @@ impl StageApp {
             CameraProjection::Ortho => "Ortho 2D".to_owned(),
             CameraProjection::Perspective => "3D Stage".to_owned(),
         };
-        let workspaces_summary: Vec<(u64, String, bool)> = out
+        let workspaces_summary: Vec<(u64, String, bool, bool)> = out
             .workspaces
             .iter()
             .filter_map(|ws_id| {
                 let ws = self.wm.workspaces.get(ws_id)?;
-                Some((ws.id.0, ws.name.clone(), *ws_id == out.active_workspace))
+                let urgent = ws
+                    .layout
+                    .windows()
+                    .into_iter()
+                    .chain(ws.floating.iter().copied())
+                    .any(|wid| self.wm.windows.get(&wid).is_some_and(|w| w.flags.urgent));
+                Some((
+                    ws.id.0,
+                    ws.name.clone(),
+                    *ws_id == out.active_workspace,
+                    urgent,
+                ))
             })
             .collect();
 
-        let status_model = StatusBarModel {
+        let surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
+            let provider = self.providers.get(&win.surface);
+            let kind = provider_kind_badge(provider, &win.app_id);
+            let badge = local_terminal_badge(&self.fleet, provider, &win.title);
+            (kind, badge)
+        });
+        let total_surfaces = surfaces.len();
+
+        let dock_cfg = self.dock.config().clone();
+        let dock_model = DockSidebarModel {
+            side: dock_cfg.side,
             output_name: out.name.clone(),
             workspaces: workspaces_summary,
             focused_title,
             projection_label,
             overview: out.overview,
+            minimap_visible: dock_cfg.minimap_visible,
+            settings_open: self.settings.is_open(),
             window_count: self.wm.windows.len(),
             notice: self.status_bar_notice(),
+            surfaces,
+            surface_scroll: self.dock.surface_scroll(),
+            moving: self.dock.is_moving(),
+            resizing: self.dock.is_resizing(),
         };
 
         let minimap_workspaces: Vec<MinimapWorkspace> = out
@@ -2616,9 +2865,27 @@ impl StageApp {
             if !matches!(placed.layer, LayerZ::Top | LayerZ::Overlay) {
                 continue;
             }
-            let dl = if hud_ids.is_some_and(|ids| ids.status_bar == placed.id) {
-                self.ui_plugins
-                    .build_status_bar(&status_model, placed.rect.width, &self.theme)
+            let dl = if hud_ids.is_some_and(|ids| ids.dock == placed.id) {
+                if dock_cfg.collapsed {
+                    self.dock_surface_bounds
+                        .insert(output_id, (total_surfaces, 0));
+                    build_dock_collapsed_tab(
+                        dock_cfg.side,
+                        dock_model.notice.is_some(),
+                        (placed.rect.width, placed.rect.height),
+                        &self.theme,
+                    )
+                } else {
+                    let (dl, capacity) = build_dock_sidebar_with_capacity(
+                        &dock_model,
+                        (placed.rect.width, placed.rect.height),
+                        &self.theme,
+                    );
+                    self.dock_surface_bounds
+                        .insert(output_id, (total_surfaces, capacity));
+                    self.dock.clamp_scroll(total_surfaces, capacity);
+                    dl
+                }
             } else if hud_ids.is_some_and(|ids| ids.minimap == placed.id) {
                 self.ui_plugins.build_minimap(
                     &minimap_model,
@@ -2631,21 +2898,9 @@ impl StageApp {
             built.push((placed.id, placed.rect, dl));
         }
 
-        // Command palette: topmost overlay, centered on the active output.
-        let active_output = self
-            .wm
-            .seat
-            .active_output
-            .or_else(|| self.screens.output_ids().first().copied());
-        if self.palette.is_open() && active_output == Some(output_id) {
-            let rect = palette_rect(out.logical_size);
-            let dl = self.ui_plugins.build_palette(
-                &self.palette.model(),
-                (rect.width, rect.height),
-                &self.theme,
-            );
-            built.push((self.palette_layer, rect, dl));
-        }
+        // Top-of-stack overlays on the active output:
+        // PerfHud -> live UiTemplates -> floating Settings window -> Command Palette (topmost).
+        let active_output = self.active_overlay_output();
 
         // Native `glyph-ui` PerfHud card (`Mod+F1` / `SetDebugOverlay { perf_hud: true }`).
         if self.debug_overlay.perf_hud && active_output == Some(output_id) {
@@ -2696,8 +2951,38 @@ impl StageApp {
         } else {
             self.template_draws.remove(&output_id);
         }
+
+        // Native floating two-pane Stage Settings window (`Mod+,`).
+        if self.settings.is_open() && active_output == Some(output_id) {
+            let (rect, dl) = self.settings.build_draw_list(
+                out.logical_size,
+                &self.live_config,
+                &self.keybinds,
+                &self.theme,
+                self.config_path.as_deref(),
+            );
+            built.push((self.settings_layer, rect, dl));
+        }
+
+        // Command palette: topmost modal overlay, centered on the active output.
+        if self.palette.is_open() && active_output == Some(output_id) {
+            let rect = palette_rect(out.logical_size);
+            let dl = self.ui_plugins.build_palette(
+                &self.palette.model(),
+                (rect.width, rect.height),
+                &self.theme,
+            );
+            built.push((self.palette_layer, rect, dl));
+        }
         self.flush_plugin_runtime_events();
         built
+    }
+
+    fn active_overlay_output(&self) -> Option<OutputId> {
+        self.wm
+            .seat
+            .active_output
+            .or_else(|| self.screens.output_ids().first().copied())
     }
 
     fn status_bar_notice(&self) -> Option<(String, [f32; 4])> {
@@ -2937,22 +3222,18 @@ impl StageApp {
                 }
             }
         }
-        let bar_height_changed = (next.theme.bar_height - self.theme.bar_height).abs() > 1e-3;
         let titlebar_height_changed =
             (next.theme.titlebar_height - self.theme.titlebar_height).abs() > 1e-3;
+        let dock_changed = next.dock != self.live_config.dock;
         self.wm.apply_config(next.wm.clone())?;
         self.animator.set_config(next.anim.clone())?;
         self.screens
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
         self.theme = next.theme.clone();
-        if bar_height_changed {
-            for ids in self.output_huds.values() {
-                if let Some(layer) = self.wm.layers.get_mut(&ids.status_bar) {
-                    layer.size.1 = self.theme.bar_height;
-                    layer.exclusive_zone = self.theme.bar_height;
-                }
-            }
-            self.wm.relayout_all();
+        self.dock.set_config(next.dock.clone());
+        self.sync_dock_layers_all();
+        if dock_changed {
+            self.mark_state_dirty();
         }
         if titlebar_height_changed {
             self.wm.force_reconfigure_all();
@@ -2983,6 +3264,8 @@ impl StageApp {
             comp.set_theme(self.theme.clone());
             comp.set_floor_grid(next.compose.floor_grid);
         }
+        self.keybinds.set_config(next.keybinds.clone());
+        self.palette.refresh_shortcuts(&self.keybinds);
         self.live_config = next;
         self.config_error = None;
         self.config_gen = self.config_gen.saturating_add(1);
@@ -3130,12 +3413,22 @@ impl StageApp {
             .values()
             .map(|out| {
                 let (working_area, _) = self.wm.layers_for_output(out.id);
+                let hud_ids = self.output_huds.get(&out.id).copied();
                 let mut hud_layers: Vec<serde_json::Value> = self
                     .hud_hit_regions
                     .get(&out.id)
                     .into_iter()
                     .flatten()
                     .map(|hr| {
+                        let kind = if hud_ids.is_some_and(|ids| ids.dock == hr.layer_id) {
+                            "dock"
+                        } else if hud_ids.is_some_and(|ids| ids.minimap == hr.layer_id) {
+                            "minimap"
+                        } else if hr.layer_id == self.palette_layer {
+                            "palette"
+                        } else {
+                            "hud"
+                        };
                         let hit_boxes: Vec<serde_json::Value> = hr
                             .draw_list
                             .hit_boxes
@@ -3149,6 +3442,7 @@ impl StageApp {
                             .collect();
                         serde_json::json!({
                             "layer_id": hr.layer_id.0,
+                            "kind": kind,
                             "rect": [hr.rect.x, hr.rect.y, hr.rect.width, hr.rect.height],
                             "rects": hr.draw_list.rects.len(),
                             "texts": hr.draw_list.texts.len(),
@@ -3193,6 +3487,21 @@ impl StageApp {
                             "hit_boxes": hit_boxes,
                         }));
                     }
+                }
+                let active_out = self
+                    .wm
+                    .seat
+                    .active_output
+                    .or_else(|| self.screens.output_ids().first().copied());
+                if self.settings.is_open() && active_out == Some(out.id) {
+                    let srect = self.settings.rect(out.logical_size);
+                    hud_layers.push(serde_json::json!({
+                        "layer_id": self.settings_layer.0,
+                        "kind": "settings",
+                        "tab": self.settings.active_tab().id(),
+                        "recording": self.settings.is_recording(),
+                        "rect": [srect.x, srect.y, srect.width, srect.height],
+                    }));
                 }
 
                 let workspaces: Vec<serde_json::Value> = out
@@ -3524,10 +3833,12 @@ impl StageApp {
         // underneath; explicit interactive template hit boxes and `close_perf_hud` are handled
         // in `MouseInput`.
         let perf_hud_layer = self.perf_hud_layer;
+        let settings_layer = self.settings_layer;
         let hit_regions: Vec<HudHitRegion> = built_huds
             .iter()
             .filter(|(layer_id, _, _)| {
                 *layer_id != perf_hud_layer
+                    && *layer_id != settings_layer
                     && !self.templates.values().any(|(lid, _)| lid == layer_id)
             })
             .map(|(layer_id, rect, dl)| HudHitRegion {
@@ -3884,12 +4195,15 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.output_continuous_frame.remove(&closed_out);
                     self.probe_redraw_pending.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
+                    self.dock_surface_bounds.remove(&closed_out);
                     self.last_cursor.remove(&closed_out);
                     self.metrics.remove_output(closed_out);
                     if self.pointer_output == Some(closed_out) {
                         self.pointer_output = None;
                     }
                     self.drag.cancel();
+                    self.dock.clear_output(closed_out);
+                    self.settings.on_blur();
                     if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed_out) {
                         self.alt_orbit_drag = None;
                     }
@@ -3933,6 +4247,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 }
                 self.alt_orbit_drag = None;
                 self.drag.cancel();
+                self.dock.clear_interaction();
+                if self.settings.on_blur() {
+                    self.screens.mark_redraw_all();
+                }
                 self.set_output_cursor(output_id, CursorIcon::Default);
                 self.wayland.release_all_keys();
                 if let Some(leave) = self.pointer_router.clear_hover() {
@@ -3956,6 +4274,14 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     if self.palette.is_open() {
                         let outcome = self.palette.handle_text(&text);
                         self.apply_palette_outcome(event_loop, output_id, outcome);
+                        return;
+                    }
+                    if self.settings.is_recording() {
+                        return;
+                    }
+                    if self.settings.is_editing_text() {
+                        let outcome = self.settings.handle_text(&text);
+                        self.apply_settings_outcome(outcome);
                         return;
                     }
                     if let Some(win_id) = self.wm.seat.keyboard_focus {
@@ -3984,6 +4310,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             logical_size,
                             scale_factor: scale,
                         });
+                        self.sync_dock_layers_all();
                         for provider in self.providers.values_mut() {
                             provider.set_scale_factor(scale);
                         }
@@ -4010,6 +4337,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             logical_size,
                             scale_factor: scale,
                         });
+                        self.sync_dock_layers_all();
                         for provider in self.providers.values_mut() {
                             provider.set_scale_factor(scale);
                         }
@@ -4020,6 +4348,12 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
+                if self
+                    .settings
+                    .handle_modifiers(modifiers_from_winit(self.modifiers))
+                {
+                    self.screens.mark_redraw_all();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let mods = modifiers_from_winit(self.modifiers);
@@ -4028,10 +4362,61 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     PhysicalKey::Code(c) => Some(c),
                     PhysicalKey::Unidentified(_) => None,
                 };
+                // Active Settings keybind recording intercepts both press and release BEFORE
+                // `swallowed_keys` and BEFORE WM keybinds so any modifier/key combo can be read live.
+                if self.settings.is_recording() && !self.palette.is_open() {
+                    if let Some(c) = code {
+                        if pressed {
+                            self.swallowed_keys.insert(c);
+                            self.wayland.release_all_keys();
+                        } else {
+                            self.swallowed_keys.remove(&c);
+                        }
+                    }
+                    let outcome = self.settings.handle_key_event(
+                        code,
+                        &event.logical_key,
+                        event.text.as_deref(),
+                        pressed,
+                        mods,
+                        &self.live_config,
+                        &self.keybinds,
+                    );
+                    self.apply_settings_outcome(outcome);
+                    return;
+                }
                 if !pressed && code.is_some_and(|c| self.swallowed_keys.remove(&c)) {
                     return;
                 }
+                // Active Settings inline property editor captures typing/Enter/Backspace/Esc before WM binds.
+                if self.settings.is_editing_text() && !self.palette.is_open() {
+                    if pressed {
+                        if let Some(c) = code {
+                            self.swallowed_keys.insert(c);
+                        }
+                        let outcome = self.settings.handle_key_event(
+                            code,
+                            &event.logical_key,
+                            event.text.as_deref(),
+                            true,
+                            mods,
+                            &self.live_config,
+                            &self.keybinds,
+                        );
+                        self.apply_settings_outcome(outcome);
+                    }
+                    return;
+                }
                 if pressed {
+                    if code == Some(KeyCode::Escape) && self.dock.is_dragging() {
+                        self.swallowed_keys.insert(KeyCode::Escape);
+                        if self.dock.cancel_drag_revert() {
+                            self.sync_dock_layers_all();
+                        }
+                        self.set_output_cursor(output_id, CursorIcon::Default);
+                        self.screens.mark_redraw_all();
+                        return;
+                    }
                     if code == Some(KeyCode::Escape) && self.drag.is_active() {
                         self.swallowed_keys.insert(KeyCode::Escape);
                         self.drag.cancel();
@@ -4039,8 +4424,29 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                         self.screens.mark_redraw_all();
                         return;
                     }
+                    if code == Some(KeyCode::Escape)
+                        && !self.palette.is_open()
+                        && self.settings.is_open()
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.shift
+                        && !mods.super_key
+                    {
+                        self.swallowed_keys.insert(KeyCode::Escape);
+                        let outcome = self.settings.handle_key_event(
+                            code,
+                            &event.logical_key,
+                            event.text.as_deref(),
+                            true,
+                            mods,
+                            &self.live_config,
+                            &self.keybinds,
+                        );
+                        self.apply_settings_outcome(outcome);
+                        return;
+                    }
                     if let Some(c) = code {
-                        if let Some(cmd) = match_wm_keybind(c, mods, self.opts.wm_mod) {
+                        if let Some(cmd) = self.keybinds.lookup_command(c, mods) {
                             self.swallowed_keys.insert(c);
                             // Release any modifiers/keys held in the Wayland seat before a WM chord
                             // runs so switching focus or opening the palette never latches Ctrl/Alt.
@@ -4060,6 +4466,14 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                         let outcome = self.palette.handle_key(&input);
                         self.apply_palette_outcome(event_loop, output_id, outcome);
                     }
+                    return;
+                }
+
+                // Suppress OS key auto-repeats for keys whose initial press was swallowed by the
+                // host (e.g. holding a trigger key past a modifier-release commit while recording)
+                // so stray repeats never leak into the focused terminal or Wayland surface.
+                if pressed && event.repeat && code.is_some_and(|c| self.swallowed_keys.contains(&c))
+                {
                     return;
                 }
 
@@ -4088,6 +4502,23 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     return;
                 }
 
+                let settings_on_output = self.active_overlay_output() == Some(output_id);
+                // Active Settings header drag or pointer capture runs before other drags.
+                if settings_on_output && self.settings.has_pointer_capture() {
+                    let (consumed, cursor, redraw) =
+                        self.settings.handle_mouse_move(logical_pt, viewport);
+                    if consumed {
+                        if let Some(leave) = self.pointer_router.clear_hover() {
+                            self.route_surface_events(vec![leave]);
+                        }
+                        self.set_output_cursor(output_id, cursor);
+                        if redraw {
+                            self.screens.mark_redraw_all();
+                        }
+                        return;
+                    }
+                }
+
                 if let Some((drag_out, prev_pt)) = self.alt_orbit_drag {
                     if drag_out == output_id {
                         let delta = logical_pt - prev_pt;
@@ -4106,6 +4537,22 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     }
                 }
 
+                if self.dock.is_pointer_active() {
+                    let ev = self.dock.on_mouse_move(output_id, logical_pt, viewport);
+                    if ev.config_mutated {
+                        self.sync_dock_layers_all();
+                        self.mark_state_dirty();
+                    }
+                    if let Some(icon) = ev.cursor {
+                        self.set_output_cursor(output_id, icon);
+                    }
+                    if ev.redraw || ev.config_mutated {
+                        self.drain_wm_effects();
+                        self.screens.mark_redraw_all();
+                    }
+                    return;
+                }
+
                 if self.drag.is_active() {
                     let ev = self
                         .drag
@@ -4117,6 +4564,23 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.set_output_cursor(output_id, ev.cursor.to_winit_cursor());
                     self.screens.mark_redraw_all();
                     return;
+                }
+
+                // Passive Settings hover runs after active drags so crossing the Settings window
+                // during an active dock resize/move or window drag never stalls the drag.
+                if settings_on_output && self.settings.is_open() {
+                    let (consumed, cursor, redraw) =
+                        self.settings.handle_mouse_move(logical_pt, viewport);
+                    if consumed {
+                        if let Some(leave) = self.pointer_router.clear_hover() {
+                            self.route_surface_events(vec![leave]);
+                        }
+                        self.set_output_cursor(output_id, cursor);
+                        if redraw {
+                            self.screens.mark_redraw_all();
+                        }
+                        return;
+                    }
                 }
 
                 let hud = self
@@ -4158,7 +4622,21 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     &popups,
                     self.theme.titlebar_height,
                 );
-                if drag_cursor != DragCursorHint::Default {
+                let over_dock_hud = !over_popup
+                    && self
+                        .output_huds
+                        .get(&output_id)
+                        .is_some_and(|ids| res.owner == Some(HoverOwner::HudLayer(ids.dock)));
+                let dock_cursor = if over_dock_hud {
+                    self.dock_hit_region_for(output_id).and_then(|(rect, dl)| {
+                        self.dock.hover_cursor(Some(rect), Some(&dl), logical_pt)
+                    })
+                } else {
+                    None
+                };
+                if let Some(icon) = dock_cursor {
+                    self.set_output_cursor(output_id, icon);
+                } else if drag_cursor != DragCursorHint::Default {
                     self.set_output_cursor(output_id, drag_cursor.to_winit_cursor());
                 } else if let Some(HoverOwner::WindowSurface(_, sid)) = res.owner {
                     let icon = match self.providers.get(&sid) {
@@ -4235,8 +4713,12 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     return;
                 }
 
-                // Clear BOTH HUD overlay pointer captures on left-release BEFORE any hit-testing,
-                // so releasing a PerfHud press over a template (or vice versa) never leaks capture.
+                // Clear ALL overlay/dock pointer captures on release BEFORE any press hit-testing,
+                // so releasing a Settings/dock/PerfHud/template drag over another overlay never leaks capture.
+                if !pressed && self.settings.handle_mouse_release(btn) {
+                    self.set_output_cursor(output_id, CursorIcon::Default);
+                    return;
+                }
                 if !pressed
                     && btn == glyph_port::MouseButton::Left
                     && (self.template_pointer_captured || self.perf_hud_pointer_captured)
@@ -4244,6 +4726,50 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.template_pointer_captured = false;
                     self.perf_hud_pointer_captured = false;
                     return;
+                }
+                if !pressed && self.dock.is_pointer_active() {
+                    let ev = self.dock.on_mouse_release(btn);
+                    if ev.consumed {
+                        if let Some(icon) = ev.cursor {
+                            self.set_output_cursor(output_id, icon);
+                        }
+                        if ev.redraw {
+                            self.screens.mark_redraw_all();
+                        }
+                        return;
+                    }
+                }
+                if pressed
+                    && self.settings.is_open()
+                    && self.active_overlay_output() == Some(output_id)
+                {
+                    if let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) {
+                        let mods = modifiers_from_winit(self.modifiers);
+                        let (consumed, outcome) = self.settings.handle_mouse_press(
+                            logical_pt,
+                            viewport,
+                            btn,
+                            mods,
+                            &self.live_config,
+                            &self.keybinds,
+                            &self.theme,
+                            self.config_path.as_deref(),
+                        );
+                        if consumed {
+                            self.dismiss_grabbing_popups_except(None);
+                            if let Some(leave) = self.pointer_router.clear_hover() {
+                                self.route_surface_events(vec![leave]);
+                            }
+                            if self.settings.is_dragging() {
+                                self.set_output_cursor(output_id, CursorIcon::Grabbing);
+                            }
+                            self.apply_settings_outcome(outcome);
+                            return;
+                        }
+                        if outcome != SettingsOutcome::Ignored {
+                            self.apply_settings_outcome(outcome);
+                        }
+                    }
                 }
                 // Test `template_draws` BEFORE `perf_hud_draws` to match top-to-bottom paint
                 // stacking (`build_hud_for_output` appends live templates after `PerfHud`).
@@ -4294,6 +4820,40 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             }
                             return;
                         }
+                    }
+                }
+
+                if pressed {
+                    let dock_viewport = self
+                        .screens
+                        .get(output_id)
+                        .map_or((1600.0, 1000.0), |s| s.logical_size);
+                    let dock_region = self.dock_hit_region_for(output_id);
+                    let ev = self.dock.on_mouse_press(
+                        output_id,
+                        logical_pt,
+                        dock_viewport,
+                        dock_region.as_ref().map(|(r, _)| *r),
+                        dock_region.as_ref().map(|(_, dl)| dl),
+                        btn,
+                    );
+                    if ev.consumed {
+                        self.dismiss_grabbing_popups_except(None);
+                        if let Some(leave) = self.pointer_router.clear_hover() {
+                            self.route_surface_events(vec![leave]);
+                        }
+                        self.apply_dock_actions(
+                            event_loop,
+                            output_id,
+                            ev.actions,
+                            ev.config_mutated,
+                        );
+                        if let Some(icon) = ev.cursor {
+                            self.set_output_cursor(output_id, icon);
+                        }
+                        self.drain_wm_effects();
+                        self.screens.mark_redraw_all();
+                        return;
                     }
                 }
 
@@ -4422,6 +4982,33 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     .get(&window_id)
                     .copied()
                     .unwrap_or(Vec2::ZERO);
+
+                if self.settings.is_open() && self.active_overlay_output() == Some(output_id) {
+                    if let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) {
+                        let (consumed, redraw) =
+                            self.settings.handle_scroll(logical_pt, viewport, dy);
+                        if consumed {
+                            if redraw {
+                                self.screens.mark_redraw(output_id);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                let dock_rect = self.dock_hit_region_for(output_id).map(|(r, _)| r);
+                let (total_surfaces, max_visible) = self
+                    .dock_surface_bounds
+                    .get(&output_id)
+                    .copied()
+                    .unwrap_or((0, 0));
+                if self
+                    .dock
+                    .on_mouse_wheel(logical_pt, dock_rect, dy, total_surfaces, max_visible)
+                {
+                    self.screens.mark_redraw(output_id);
+                    return;
+                }
 
                 // Alt+scroll zooms perspective distance smoothly.
                 if self.modifiers.alt_key() {

@@ -4,9 +4,11 @@
 //! used by both screen-space HUD layer surfaces and in-world window chrome/panels.
 
 pub mod chrome;
+pub mod dock;
 pub mod draw;
 pub mod layout;
 pub mod plugin_wire;
+pub mod settings;
 pub mod template;
 pub mod theme;
 
@@ -15,11 +17,21 @@ pub use chrome::{
     build_title_bar, build_window_frame, MinimapModel, MinimapWindow, MinimapWorkspace,
     PaletteModel, PerfHudModel, StatusBarModel, TitleBarModel,
 };
+pub use dock::{
+    build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_capacity,
+    clamp_surface_scroll, DockSide, DockSidebarModel, DockSurfaceEntry, DOCK_COLLAPSED_TAB_SIZE,
+    DOCK_RESIZE_EDGE_PX,
+};
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,
     WindowFrameInput,
+};
+pub use settings::{
+    build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,
+    SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel, SettingsStatusTone,
+    SettingsTabItem, SETTINGS_DEFAULT_SIZE,
 };
 pub use template::{
     interpolate_template_str, validate_identifier, validate_template_str, ColorRef, ColorSpec,
