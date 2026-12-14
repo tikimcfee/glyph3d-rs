@@ -1057,6 +1057,25 @@ fn format_inspect_extensions(val: &serde_json::Value, out: &mut String) {
             out.push_str(&format!("  probe:      {}\n", format_probe(probe)));
         }
     }
+    if let Some(log_path) = str_field(val, "log_path") {
+        out.push_str(&format!("  log path:   {log_path}\n"));
+    }
+    if let Some(err) = str_field(val, "last_error") {
+        out.push_str(&format!("  last error: {err}\n"));
+    }
+    if let Some(events) = val.get("recent_events").and_then(|v| v.as_array()) {
+        if !events.is_empty() {
+            if let Some(last) = events.last() {
+                let lvl = str_field(last, "level").unwrap_or_else(|| "info".to_owned());
+                let cat = str_field(last, "category").unwrap_or_else(|| "stage".to_owned());
+                let msg = str_field(last, "message").unwrap_or_default();
+                out.push_str(&format!(
+                    "  events:     {} buffered (latest [{lvl}/{cat}] {msg})\n",
+                    events.len()
+                ));
+            }
+        }
+    }
 }
 
 fn format_probe(probe: &serde_json::Value) -> String {
@@ -2675,5 +2694,43 @@ mod tests {
                 other => panic!("unexpected outcome for {val}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn format_inspect_human_renders_optional_diagnostics_fields() {
+        let val = serde_json::json!({
+            "uptime_secs": 12.0,
+            "total_frames": 100,
+            "fps": 60.0,
+            "render_ms_p50": 1.2,
+            "render_ms_p95": 2.4,
+            "render_ms_max": 3.1,
+            "window_count": 2,
+            "output_count": 1,
+            "workspace_count": 1,
+            "providers": { "terminal": 2, "scene3d": 0, "wayland": 0, "external_ring": 0, "remote_stream": 0 },
+            "gpu_textures": 1,
+            "dmabuf_enabled": true,
+            "dmabuf_frames": 0,
+            "shm_frames": 0,
+            "tracked_apps": 0,
+            "cached_apps": 10,
+            "adapters": [],
+            "log_path": "/tmp/state/stage-rs-stage.log",
+            "last_error": "repo refused",
+            "recent_events": [
+                { "seq": 1, "ts_ms": 1000, "level": "error", "category": "repo", "message": "repo refused" }
+            ]
+        });
+        let rendered = format_inspect_human(&val);
+        assert!(
+            rendered.contains("log path:   /tmp/state/stage-rs-stage.log"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("last error: repo refused"), "{rendered}");
+        assert!(
+            rendered.contains("1 buffered (latest [error/repo] repo refused)"),
+            "{rendered}"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! pointer router with HUD-first hit-testing and guaranteed `PointerLeave` handoff.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use glam::Vec2;
 use glyph_compose::StageCamera;
@@ -26,6 +27,8 @@ pub enum HostKeyCommand {
     Wm(WmAction),
     SpawnTerminal,
     SpawnRepoScene,
+    /// Open a 3D Repo window at an explicit directory path (e.g. from Command Palette `repo <path>`).
+    SpawnRepoAt(PathBuf),
     AddOutputWindow,
     ResetCamera,
     /// Open or close the live command palette.

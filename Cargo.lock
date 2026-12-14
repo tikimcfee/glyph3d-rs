@@ -1986,6 +1986,7 @@ dependencies = [
  "term-session",
  "termd-client",
  "tracing",
+ "tracing-subscriber",
  "wgpu",
  "winit",
 ]

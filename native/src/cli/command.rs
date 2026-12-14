@@ -38,6 +38,7 @@ pub enum CliCommand {
         state_path: Option<PathBuf>,
         shader_dir: Option<PathBuf>,
         config_path: Option<PathBuf>,
+        log_path: Option<PathBuf>,
         dev_plugins: bool,
         plugin_dir: Option<PathBuf>,
         ui_plugin: Option<PathBuf>,
@@ -219,6 +220,7 @@ impl Cli {
             || self.stage_state.is_some()
             || self.stage_shader_dir.is_some()
             || self.stage_config.is_some()
+            || self.stage_log.is_some()
             || self.stage_dev_plugins
             || self.stage_plugin_dir.is_some()
             || self.stage_ui_plugin.is_some()
@@ -252,6 +254,7 @@ impl Cli {
                         .filter(|v| !v.is_empty())
                         .map(PathBuf::from)
                 }),
+                log_path: self.stage_log.clone(),
                 dev_plugins: self.stage_dev_plugins || env_dev_plugins,
                 plugin_dir: self.stage_plugin_dir.clone().or_else(|| {
                     std::env::var_os("GLYPH_STAGE_PLUGIN_DIR")

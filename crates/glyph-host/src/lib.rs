@@ -14,6 +14,7 @@ pub mod input;
 pub mod keybinds;
 pub mod launcher;
 pub mod live_config;
+pub mod logging;
 pub mod metrics;
 pub mod palette;
 pub mod plugin;
@@ -119,6 +120,8 @@ pub struct StageOptions {
     pub shader_dir: Option<PathBuf>,
     /// Optional JSON live-configuration file watched via `PathWatcher` (`--stage-config`).
     pub config_path: Option<PathBuf>,
+    /// Active persistent Stage session log file path (`--stage-log` / `GLYPH_STAGE_LOG`), if enabled.
+    pub log_path: Option<PathBuf>,
     /// Explicitly opt in to dev-only Tier-2 `cdylib` hot-reload (`--stage-dev-plugins`).
     pub dev_plugins: bool,
     /// Allowlisted directory for Tier-2 dev `cdylib` artifacts (`--stage-plugin-dir`).
@@ -145,6 +148,7 @@ impl Default for StageOptions {
             state_path: None,
             shader_dir: None,
             config_path: None,
+            log_path: None,
             dev_plugins: false,
             plugin_dir: None,
             ui_plugin: None,

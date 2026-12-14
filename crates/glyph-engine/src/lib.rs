@@ -194,6 +194,18 @@ pub fn build_scene_with_options(
     build_scene_impl(load, choice, camera_mode, cull_opts, false).0
 }
 
+/// Fallible counterpart to [`build_scene_with_options`]: validates required baked atlas
+/// assets and target paths up front, propagates memory-budget refusals and layout errors
+/// through `Result` instead of panicking, and returns a human-readable error message.
+pub fn try_build_scene_with_options(
+    load: &SceneLoad,
+    choice: &SceneChoice,
+    camera_mode: CameraMode,
+    cull_opts: SceneCullOptions,
+) -> Result<Box<dyn SceneLike>, String> {
+    try_build_scene_impl(load, choice, camera_mode, cull_opts, false).map(|(scene, _)| scene)
+}
+
 /// Build a GlyphScene from ALREADY-STAGED content — the P1-live entry for
 /// callers that OWN their content (the seam's envelope path: bytes through
 /// `repo::load_items` + `into_staged`, `PickContext::content` injected by
@@ -527,5 +539,371 @@ fn build_scene_impl(
             );
             glyph(scene)
         }
+    }
+}
+
+fn verify_atlas_assets(
+    atlas_dir: &std::path::Path,
+    emoji_sheet: &std::path::Path,
+) -> Result<(), String> {
+    for name in ["curves.bin", "glyphmap.bin", "glyphs.bin", "codepoints.bin"] {
+        let path = atlas_dir.join(name);
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            format!(
+                "missing or unreadable baked atlas asset {}: {e}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "baked atlas asset is not a regular file: {}",
+                path.display()
+            ));
+        }
+    }
+    let emoji_meta = std::fs::metadata(emoji_sheet).map_err(|e| {
+        format!(
+            "missing or unreadable emoji sheet {}: {e}",
+            emoji_sheet.display()
+        )
+    })?;
+    if !emoji_meta.is_file() {
+        return Err(format!(
+            "emoji sheet is not a regular file: {}",
+            emoji_sheet.display()
+        ));
+    }
+    Ok(())
+}
+
+fn panic_payload_to_string(context: &str, payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("{context} failed: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("{context} failed: {s}")
+    } else {
+        format!("{context} failed with non-string panic")
+    }
+}
+
+fn try_load_atlas_from(
+    atlas_dir: &std::path::Path,
+    emoji_sheet: &std::path::Path,
+) -> Result<atlas::Atlas, String> {
+    verify_atlas_assets(atlas_dir, emoji_sheet)?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        atlas::Atlas::load_from(atlas_dir, emoji_sheet)
+    }))
+    .map_err(|payload| panic_payload_to_string("atlas load", payload))
+}
+
+fn try_build_scene_impl(
+    load: &SceneLoad,
+    choice: &SceneChoice,
+    camera_mode: CameraMode,
+    cull_opts: SceneCullOptions,
+    probe: bool,
+) -> Result<(Box<dyn SceneLike>, Option<glyph_scene::UiProbe>), String> {
+    let glyph = |scene: GlyphScene| configure_glyph_scene(scene, &cull_opts, probe);
+    let cull = cull_opts.cull;
+    let field_mode = cull_opts.field_mode;
+    match choice {
+        SceneChoice::Demo => Ok((Box::new(scene::DemoScene), None)),
+        SceneChoice::Text {
+            file,
+            copies,
+            emoji_sheet,
+            cluster_mode,
+            tab_width,
+            wrap_mode,
+            z_wrap_spacing,
+        } => {
+            let params = glyph_layout::repo::RepoParams {
+                wrap_mode: *wrap_mode,
+                z_wrap_spacing: *z_wrap_spacing,
+                cluster_mode: *cluster_mode,
+                tab_width: *tab_width,
+                field_mode,
+                ..Default::default()
+            };
+            let prefetched_atlas_handle = load
+                .prefetch
+                .atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let atlas = std::sync::Arc::new(match prefetched_atlas_handle {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|p| panic_payload_to_string("prefetched atlas", p))?,
+                None => try_load_atlas_from(&glyph_text::atlas_dir(), emoji_sheet)?,
+            });
+            let loaded = repo::try_load_file(file, *copies, &params, Some(&load.home))?;
+            log::info!(
+                "loaded {}: {} views over one buffer, {} records → {} glyph instances ({} blank/missing dropped)",
+                file.display(),
+                loaded.files.len(),
+                loaded.stats.records,
+                loaded.stats.instances,
+                loaded.stats.blanks,
+            );
+            let staged = loaded.into_staged(None, &atlas.slot_ink);
+            let mut scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
+            scene.set_probe_cluster_mode(matches!(cluster_mode, fold::ClusterMode::Cluster));
+            Ok(glyph(scene))
+        }
+        SceneChoice::AgentSession {
+            session,
+            agent,
+            emoji_sheet,
+            layout_options,
+            cached_session,
+        } => {
+            let cached_opt = cached_session.read().ok().and_then(|g| g.clone());
+            let loaded = match cached_opt {
+                Some(loaded) => loaded,
+                None => {
+                    let loaded = agent_transcript::load_session(agent, session)
+                        .map_err(|e| format!("agent session {session:?}: {e}"))?;
+                    if let Ok(mut g) = cached_session.write() {
+                        *g = Some(loaded.clone());
+                    }
+                    loaded
+                }
+            };
+            let (session, rev_engine) = (*loaded).clone();
+            let atlas =
+                std::sync::Arc::new(try_load_atlas_from(&glyph_text::atlas_dir(), emoji_sheet)?);
+            let staged = staging::stage_agent_session_with_options(
+                Some(&atlas.trie),
+                &atlas.slot_ink,
+                session,
+                rev_engine,
+                *layout_options,
+            );
+            let scene = GlyphScene::new(atlas, staged, camera_mode, cull, field_mode);
+            Ok(glyph(scene))
+        }
+        SceneChoice::Repo {
+            dir,
+            strategy,
+            focus,
+            wrap_mode,
+            z_wrap_spacing,
+            cluster_mode,
+            tab_width,
+            layout_mode,
+            emoji_sheet,
+        } => {
+            if !dir.is_dir() {
+                return Err(format!(
+                    "repo scene path is not a directory: {}",
+                    dir.display()
+                ));
+            }
+            let atlas_dir = glyph_text::atlas_dir();
+            let prefetched_atlas_handle = load
+                .prefetch
+                .atlas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if prefetched_atlas_handle.is_none() {
+                verify_atlas_assets(&atlas_dir, emoji_sheet)?;
+            }
+            let params = glyph_layout::repo::RepoParams {
+                wrap_mode: *wrap_mode,
+                z_wrap_spacing: *z_wrap_spacing,
+                cluster_mode: *cluster_mode,
+                tab_width: *tab_width,
+                layout_mode: *layout_mode,
+                field_mode,
+                ..Default::default()
+            };
+            let t_visual_start = std::time::Instant::now();
+            let prefetched_walk_handle = load
+                .prefetch
+                .walk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let home = &load.home;
+            let (loaded, atlas, atlas_wall) = std::thread::scope(|s| {
+                let atlas_dir_ref = &atlas_dir;
+                let atlas_handle = s.spawn(
+                    move || -> Result<(atlas::Atlas, std::time::Duration), String> {
+                        let t = std::time::Instant::now();
+                        let a = if let Some(h) = prefetched_atlas_handle {
+                            let res = h
+                                .join()
+                                .map_err(|p| panic_payload_to_string("prefetched atlas", p))?;
+                            log::info!("joined prefetched atlas in {:?}", t.elapsed());
+                            res
+                        } else {
+                            try_load_atlas_from(atlas_dir_ref, emoji_sheet)?
+                        };
+                        Ok((a, t.elapsed()))
+                    },
+                );
+                let prefetched = if let Some(h) = prefetched_walk_handle {
+                    let t_wait = std::time::Instant::now();
+                    let res = h.join().unwrap_or_else(|_| {
+                        glyph_layout::repo::prefetch_repo(dir, params, *strategy)
+                    });
+                    log::info!("joined prefetched repo in {:?}", t_wait.elapsed());
+                    res
+                } else {
+                    glyph_layout::repo::prefetch_repo(dir, params, *strategy)
+                };
+                let arena = layout::GlyphArena::new();
+                let load_res = repo::try_load_repo_from_prefetched(
+                    dir,
+                    prefetched,
+                    &params,
+                    *strategy,
+                    Some(home),
+                    arena,
+                    None,
+                );
+                let atlas_res = atlas_handle
+                    .join()
+                    .map_err(|p| panic_payload_to_string("atlas load thread", p))?;
+                match (load_res, atlas_res) {
+                    (Ok(loaded), Ok((a, dur))) => Ok((loaded, a, dur)),
+                    (Err(e), _) => Err(e),
+                    (_, Err(e)) => Err(e),
+                }
+            })?;
+
+            let t_staged = std::time::Instant::now();
+            let staged = loaded.into_staged(focus.as_deref(), &atlas.slot_ink);
+            let staged_dur = t_staged.elapsed();
+
+            let t_scene = std::time::Instant::now();
+            let mut scene = GlyphScene::new(
+                std::sync::Arc::new(atlas),
+                staged,
+                camera_mode,
+                cull,
+                field_mode,
+            );
+            scene.set_probe_layout_mode(*layout_mode);
+            scene.set_probe_strategy(*strategy);
+            let scene_dur = t_scene.elapsed();
+            let visual_total = t_visual_start.elapsed();
+
+            tracing::info!(
+                target: "glyph_engine::repo",
+                dir = %dir.display(),
+                atlas_ms = atlas_wall.as_secs_f64() * 1000.0,
+                staged_ms = staged_dur.as_secs_f64() * 1000.0,
+                scene_ms = scene_dur.as_secs_f64() * 1000.0,
+                total_ms = visual_total.as_secs_f64() * 1000.0,
+                "built 3D repo scene"
+            );
+            Ok(glyph(scene))
+        }
+    }
+}
+
+#[cfg(test)]
+mod fallible_load_tests {
+    use super::*;
+    use glyph_gpu::budget::{Machine, SlotHome};
+    use glyph_layout::repo::{RepoLayoutMode, RepoParams, Strategy, WalkResult};
+    use glyph_scene_data::layout_types::RepoFile;
+
+    fn tiny_budget_home() -> SlotHome {
+        SlotHome {
+            machine: Machine {
+                host_available: Some(64),
+                device_name: "test-tiny".into(),
+                device: None,
+                unified: false,
+            },
+            device_copy: false,
+        }
+    }
+
+    #[test]
+    fn try_load_repo_from_prefetched_returns_err_on_budget_refusal() {
+        // Enough non-blank bytes that slot allocation exceeds a 64-byte host budget.
+        let body = "fn main() { println!(\"hello world\"); }\n"
+            .repeat(64)
+            .into_bytes();
+        let walk = WalkResult::from_files(vec![RepoFile::in_memory("src/main.rs", body)]);
+        let params = RepoParams::default();
+        let file_params = walk
+            .files
+            .iter()
+            .map(|f| glyph_layout::repo::file_item_params(&params, f.bytes.len(), f.newline_count))
+            .collect();
+        let prefetched = glyph_layout::repo::PrefetchedRepo {
+            walk,
+            file_params,
+            hyper_data: None,
+        };
+        let home = tiny_budget_home();
+        let err = repo::try_load_repo_from_prefetched(
+            std::path::Path::new("."),
+            prefetched,
+            &params,
+            Strategy::Direct,
+            Some(&home),
+            layout::GlyphArena::new(),
+            None,
+        )
+        .err()
+        .expect("tiny 64-byte budget must return Err, not panic");
+        assert!(
+            err.contains("Refused") || err.contains("budget") || err.contains("host"),
+            "unexpected budget error: {err}"
+        );
+    }
+
+    #[test]
+    fn try_build_scene_with_options_returns_err_on_missing_dir_and_missing_assets() {
+        let load = SceneLoad::host();
+        let choice_missing_dir = SceneChoice::Repo {
+            dir: PathBuf::from("/nonexistent/glyph3d/repo/path"),
+            strategy: Strategy::Hyper,
+            focus: None,
+            wrap_mode: fold::WrapMode::Back,
+            z_wrap_spacing: 0.0,
+            cluster_mode: fold::ClusterMode::Leader,
+            tab_width: fold::TabWidth::ONE_CELL,
+            layout_mode: RepoLayoutMode::Shelf,
+            emoji_sheet: glyph_text::default_emoji_sheet(),
+        };
+        let err = try_build_scene_with_options(
+            &load,
+            &choice_missing_dir,
+            CameraMode::Fly,
+            SceneCullOptions::default(),
+        )
+        .err()
+        .expect("nonexistent repo dir must return Err");
+        assert!(err.contains("not a directory"), "unexpected err: {err}");
+
+        let choice_missing_emoji = SceneChoice::Repo {
+            dir: std::env::temp_dir(),
+            strategy: Strategy::Hyper,
+            focus: None,
+            wrap_mode: fold::WrapMode::Back,
+            z_wrap_spacing: 0.0,
+            cluster_mode: fold::ClusterMode::Leader,
+            tab_width: fold::TabWidth::ONE_CELL,
+            layout_mode: RepoLayoutMode::Shelf,
+            emoji_sheet: PathBuf::from("/nonexistent/glyph3d/emoji-sheet.bin"),
+        };
+        let err2 = try_build_scene_with_options(
+            &load,
+            &choice_missing_emoji,
+            CameraMode::Fly,
+            SceneCullOptions::default(),
+        )
+        .err()
+        .expect("missing emoji sheet must return Err without panicking");
+        assert!(err2.contains("emoji sheet"), "unexpected err: {err2}");
     }
 }

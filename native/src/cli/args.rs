@@ -96,6 +96,9 @@ pub struct Cli {
     /// Optional JSON live-configuration file watched by `--stage` (`GLYPH_STAGE_CONFIG`)
     #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
     pub stage_config: Option<PathBuf>,
+    /// Persistent plain-text session log path for `--stage` (`GLYPH_STAGE_LOG=none|<PATH>`)
+    #[arg(long, value_name = "PATH", help_heading = HEADING_MODES)]
+    pub stage_log: Option<PathBuf>,
     /// Enable dev-only Tier-2 `cdylib` UI hot-reload in `--stage` (`GLYPH_STAGE_DEV_PLUGINS=1`)
     #[arg(long, help_heading = HEADING_MODES)]
     pub stage_dev_plugins: bool,

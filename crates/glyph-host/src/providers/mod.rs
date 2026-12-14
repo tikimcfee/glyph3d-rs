@@ -29,7 +29,7 @@ pub enum HostProvider {
 }
 
 /// Per-kind provider counts (`ListPorts`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderCounts {
     pub terminal: usize,
     pub scene3d: usize,
