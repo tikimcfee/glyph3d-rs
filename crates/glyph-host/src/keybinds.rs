@@ -2,9 +2,9 @@
 //! detection, and live keypress recorder (`Ctrl`, `Alt`, `Shift`, `Super`/`Meta`).
 //!
 //! Every bindable Stage action lives in [`KeybindAction::ALL`]. Defaults match the classic
-//! `--stage-mod` chord (`Super` or `Ctrl+Alt`) plus optional secondary aliases (`Mod+V`,
-//! `Mod+E`, `Mod+P`, `Mod+Space`). Overrides are stored sparsely in [`KeybindConfig`] so new
-//! built-in actions keep working automatically across saved configs.
+//! `--stage-mod` chord (`Super`/`Cmd` or `Ctrl+Alt`) plus optional secondary aliases (`Mod+V`,
+//! `Mod+P`, `Mod+Space`, `Mod+N`, `Mod+\`). Overrides are stored sparsely in [`KeybindConfig`] so
+//! new built-in actions keep working automatically across saved configs.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -957,6 +957,13 @@ pub struct KeybindConfigPatch {
 }
 
 impl KeybindConfigPatch {
+    /// Whether this patch explicitly updates or resets `wm_mod` (and should therefore clear any
+    /// boot-time CLI `--stage-mod` override).
+    #[must_use]
+    pub const fn overrides_wm_mod(&self) -> bool {
+        self.wm_mod.is_some() || self.reset_all
+    }
+
     /// Apply this patch onto `base` and validate the resulting [`KeybindConfig`].
     pub fn apply_to(&self, base: &KeybindConfig) -> Result<KeybindConfig, String> {
         let mut next = if self.reset_all {
@@ -1940,6 +1947,17 @@ mod tests {
             "overrides": { "save_state": "Cmd+S" }
         }))
         .expect("parse wm_mod patch");
+        assert!(patch.overrides_wm_mod());
+        let reset_patch: KeybindConfigPatch = serde_json::from_value(serde_json::json!({
+            "reset_all": true
+        }))
+        .expect("parse reset_all patch");
+        assert!(reset_patch.overrides_wm_mod());
+        let unrelated_patch: KeybindConfigPatch = serde_json::from_value(serde_json::json!({
+            "overrides": { "save_state": "Cmd+S" }
+        }))
+        .expect("parse unrelated patch");
+        assert!(!unrelated_patch.overrides_wm_mod());
         let applied = patch
             .apply_to(&KeybindConfig::default())
             .expect("apply wm_mod patch");

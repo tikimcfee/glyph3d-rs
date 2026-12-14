@@ -1475,8 +1475,12 @@ impl StageApp {
             SettingsOutcome::Redraw | SettingsOutcome::Closed => {
                 self.screens.mark_redraw_all();
             }
-            SettingsOutcome::ApplyConfig { next, persist } => {
-                let res = self.apply_live_config(*next, persist);
+            SettingsOutcome::ApplyConfig {
+                next,
+                persist,
+                clear_cli_wm_mod,
+            } => {
+                let res = self.apply_live_config_inner(*next, persist, clear_cli_wm_mod);
                 if persist {
                     self.settings
                         .on_save_result(res, self.config_path.as_deref());
@@ -2170,10 +2174,14 @@ impl StageApp {
                     }),
                 ),
                 ControlCommand::PatchConfig { patch, persist } => {
-                    match StageConfigPatch::from_json_value(patch)
-                        .and_then(|p| p.apply_to(&self.live_config))
-                        .and_then(|next| self.apply_live_config(next, persist))
-                    {
+                    match StageConfigPatch::from_json_value(patch).and_then(|p| {
+                        let clear_cli_wm_mod = p
+                            .keybinds
+                            .as_ref()
+                            .is_some_and(crate::keybinds::KeybindConfigPatch::overrides_wm_mod);
+                        let next = p.apply_to(&self.live_config)?;
+                        self.apply_live_config_inner(next, persist, clear_cli_wm_mod)
+                    }) {
                         Ok(gen) => ControlResponse::ok(
                             req_id,
                             serde_json::json!({
@@ -3209,15 +3217,11 @@ impl StageApp {
         self.screens.mark_redraw_all();
     }
 
-    fn apply_live_config(&mut self, next: StageLiveConfig, persist: bool) -> Result<u64, String> {
-        self.apply_live_config_inner(next, persist, false)
-    }
-
     fn apply_live_config_inner(
         &mut self,
         next: StageLiveConfig,
         persist: bool,
-        from_initial_boot: bool,
+        clear_cli_wm_mod: bool,
     ) -> Result<u64, String> {
         next.validate()?;
         // Persist FIRST before mutating any in-memory subsystem so a failed `--persist` leaves
@@ -3275,7 +3279,7 @@ impl StageApp {
             comp.set_theme(self.theme.clone());
             comp.set_floor_grid(next.compose.floor_grid);
         }
-        if !from_initial_boot && next.keybinds.wm_mod != self.live_config.keybinds.wm_mod {
+        if clear_cli_wm_mod {
             self.wm_mod_cli_override = None;
         }
         let effective_wm_mod =
@@ -3297,9 +3301,11 @@ impl StageApp {
     }
 
     fn apply_watched_config_text(&mut self, raw: &str, from_initial_boot: bool) {
-        match StageLiveConfig::from_json_str(raw)
-            .and_then(|cfg| self.apply_live_config_inner(cfg, false, from_initial_boot))
-        {
+        match StageLiveConfig::from_json_str(raw).and_then(|cfg| {
+            let clear_cli_wm_mod =
+                !from_initial_boot && cfg.keybinds.wm_mod != self.live_config.keybinds.wm_mod;
+            self.apply_live_config_inner(cfg, false, clear_cli_wm_mod)
+        }) {
             Ok(gen) => {
                 log::info!("glyph-host: live config reloaded (gen={gen})");
             }
