@@ -34,6 +34,23 @@ pub const FLAG_DEBUG_OVERDRAW: u32 = 64;
 
 /// `ShapeInstance::style[3]`: draw the rect as a procedural floor grid.
 pub const SHAPE_MODE_GRID: f32 = 1.0;
+/// `ShapeInstance::style[3]`: draw the rect as a diagonal caution-stripe hazard warning overlay.
+pub const SHAPE_MODE_HAZARD: f32 = 2.0;
+
+/// Primary diagonal caution-stripe sRGB RGBA colour (high-visibility warning amber-gold).
+pub const HAZARD_STRIPE_AMBER: [f32; 4] = [1.0, 0.74, 0.06, 1.0];
+/// Secondary diagonal caution-stripe sRGB RGBA colour (deep charcoal-crimson).
+pub const HAZARD_STRIPE_DARK: [f32; 4] = [0.10, 0.04, 0.04, 1.0];
+/// Accent sRGB RGBA colour for the hazard inner hairline and depleting countdown bar.
+pub const HAZARD_ACCENT_RED: [f32; 4] = [1.0, 0.24, 0.12, 0.98];
+/// Default logical-pixel period of one amber + dark diagonal caution-stripe cycle.
+pub const HAZARD_STRIPE_PERIOD_PX: f32 = 24.0;
+/// Default outer caution-stripe border frame thickness in logical pixels.
+pub const HAZARD_BORDER_PX: f32 = 7.0;
+/// Default height of the top/bottom depleting countdown bars in logical pixels.
+pub const HAZARD_BAR_HEIGHT_PX: f32 = 3.5;
+/// Default subtle translucent diagonal interior caution wash alpha (keeps text legible).
+pub const HAZARD_WASH_ALPHA: f32 = 0.09;
 
 /// `CellInstance::kind`: solid fill (panel, cell background, cursor, style line).
 pub const KIND_FILL: u32 = 0;
@@ -50,6 +67,8 @@ pub mod z {
     pub const TITLE: f32 = 0.6;
     /// The focus/urgent border frame, above everything on the slab.
     pub const FRAME: f32 = 0.9;
+    /// Armed permanent-kill hazard-stripe warning overlay, above the frame and below popups.
+    pub const HAZARD: f32 = 0.95;
     /// Terminal sub-layers inside [`CONTENT`].
     pub const TERM_PANEL: f32 = 0.0;
     pub const TERM_FILL: f32 = 0.02;
@@ -175,7 +194,8 @@ pub struct ShapeInstance {
     pub fill: [f32; 4],
     /// sRGB RGBA border.
     pub border: [f32; 4],
-    /// `[border_width, radius, local_z, mode]` (mode `0` rect, [`SHAPE_MODE_GRID`] grid).
+    /// `[border_width, radius, local_z, mode]` (mode `0` rect, [`SHAPE_MODE_GRID`] grid,
+    /// [`SHAPE_MODE_HAZARD`] caution-stripe warning overlay).
     pub style: [f32; 4],
     /// Corner mask: `0` = all; bits `1=BL, 2=BR, 4=TR, 8=TL`.
     pub corners: u32,
@@ -546,6 +566,57 @@ pub fn floor_model(center_x: f32, floor_y: f32, center_z: f32) -> Mat4 {
         * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
 }
 
+/// Armed permanent-kill warning overlay drawn by `stage_shapes.wgsl`'s [`SHAPE_MODE_HAZARD`] mode:
+/// diagonal amber/dark caution-stripe border frame, subtle readable interior caution wash, and
+/// depleting top/bottom countdown progress bars.
+#[must_use]
+pub fn hazard_overlay(rect: [f32; 4], border_width: f32, radius: f32, z: f32) -> ShapeInstance {
+    ShapeInstance {
+        rect,
+        fill: HAZARD_STRIPE_AMBER,
+        border: HAZARD_STRIPE_DARK,
+        style: [border_width.max(0.0), radius.max(0.0), z, SHAPE_MODE_HAZARD],
+        corners: 0,
+    }
+}
+
+/// Clone `base` and populate `aux`/`color` for `stage_shapes.wgsl`'s [`SHAPE_MODE_HAZARD`] mode.
+///
+/// `progress` is clamped to `0.0..=1.0` (non-finite values become `0.0`), where `1.0` is freshly
+/// armed and `0.0` is expired.
+#[must_use]
+pub fn hazard_draw_uniform(
+    mut base: DrawUniform,
+    progress: f32,
+    stripe_period_px: f32,
+    bar_height_px: f32,
+    interior_wash_alpha: f32,
+) -> DrawUniform {
+    let clamped_progress = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let period = if stripe_period_px.is_finite() {
+        stripe_period_px.max(4.0)
+    } else {
+        HAZARD_STRIPE_PERIOD_PX
+    };
+    let bar_h = if bar_height_px.is_finite() {
+        bar_height_px.max(0.0)
+    } else {
+        HAZARD_BAR_HEIGHT_PX
+    };
+    let wash = if interior_wash_alpha.is_finite() {
+        interior_wash_alpha.clamp(0.0, 0.5)
+    } else {
+        HAZARD_WASH_ALPHA
+    };
+    base.aux = [clamped_progress, period, bar_h, wash];
+    base.color = HAZARD_ACCENT_RED;
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,5 +700,35 @@ mod tests {
         assert_eq!(s.rect, [11.0, 22.0, 3.0, 4.0]);
         assert!((s.style[2] - (0.6 + 2.0 * z::UI_SCALE)).abs() < 1e-6);
         assert_eq!(s.corners, 8);
+    }
+
+    #[test]
+    fn hazard_overlay_and_uniform_clamp_and_preserve_abi() {
+        let inst = hazard_overlay([0.0, 0.0, 320.0, 240.0], 7.0, 6.0, z::HAZARD);
+        assert_eq!(inst.rect, [0.0, 0.0, 320.0, 240.0]);
+        assert_eq!(inst.fill, HAZARD_STRIPE_AMBER);
+        assert_eq!(inst.border, HAZARD_STRIPE_DARK);
+        assert_eq!(inst.style, [7.0, 6.0, z::HAZARD, SHAPE_MODE_HAZARD]);
+        assert_eq!(inst.corners, 0);
+        // Negative inputs clamp safely.
+        let clamped_inst = hazard_overlay([1.0, 2.0, 40.0, 30.0], -5.0, -2.0, z::HAZARD);
+        assert_eq!(clamped_inst.style[0], 0.0);
+        assert_eq!(clamped_inst.style[1], 0.0);
+
+        let base = DrawUniform::new(Mat4::IDENTITY, Mat4::IDENTITY, None, 0.85, 0.0, true);
+        let u = hazard_draw_uniform(base, 0.75, 24.0, 3.5, 0.09);
+        assert_eq!(u.aux, [0.75, 24.0, 3.5, 0.09]);
+        assert_eq!(u.color, HAZARD_ACCENT_RED);
+        assert_eq!(u.params, base.params);
+        assert_eq!(u.flags(), base.flags());
+
+        let nan_u = hazard_draw_uniform(base, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 9.0);
+        assert_eq!(
+            nan_u.aux,
+            [0.0, HAZARD_STRIPE_PERIOD_PX, HAZARD_BAR_HEIGHT_PX, 0.5]
+        );
+
+        let over_u = hazard_draw_uniform(base, 2.5, 1.0, -3.0, -1.0);
+        assert_eq!(over_u.aux, [1.0, 4.0, 0.0, 0.0]);
     }
 }

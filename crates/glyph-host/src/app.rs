@@ -387,10 +387,6 @@ struct PreparedWindow {
     clip: Option<glyph_wm::ClipBox>,
     focused: bool,
     urgent: bool,
-    #[expect(
-        dead_code,
-        reason = "wired to glyph_compose::WindowDraw::kill_arm_progress when merging wt/hzrd"
-    )]
     kill_arm_progress: f32,
     fullscreen: bool,
     opacity: f32,
@@ -4751,6 +4747,7 @@ impl StageApp {
                     clip: pw.clip,
                     focused: pw.focused,
                     urgent: pw.urgent,
+                    kill_arm_progress: pw.kill_arm_progress,
                     opacity: pw.opacity,
                     title_bar: (!pw.fullscreen).then_some(&pw.title_bar),
                     content,

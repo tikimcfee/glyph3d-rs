@@ -36,9 +36,11 @@ use glyph_wm::{CameraProjection, WindowId};
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{
-    clamp_src_rect, floor_grid, floor_model, hud_view_proj, push_ui_rects, slab_model,
-    src_rect_coverage, z, CellInstance, DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE,
-    FLAG_DEBUG_OVERDRAW, FLAG_FORCE_OPAQUE, FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
+    clamp_src_rect, floor_grid, floor_model, hazard_draw_uniform, hazard_overlay, hud_view_proj,
+    push_ui_rects, slab_model, src_rect_coverage, z, CellInstance, DrawUniform, ShapeInstance,
+    StageFont, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW, FLAG_FORCE_OPAQUE, FLAG_PREMULTIPLIED,
+    FLAG_TEXTURE_SRGB_VALUES, HAZARD_BAR_HEIGHT_PX, HAZARD_BORDER_PX, HAZARD_STRIPE_PERIOD_PX,
+    HAZARD_WASH_ALPHA,
 };
 use crate::fonts::load_stage_font;
 use crate::frame::{ComposeFrame, SurfaceOverlay, WindowContent, WindowDraw};
@@ -1632,6 +1634,33 @@ impl StageCompositor {
             ));
         });
         plan.world.extend(frame);
+
+        // Opt-in permanent-kill confirmation overlay (strictly skipped when unarmed / <= 0).
+        let kill_arm = if w.kill_arm_progress.is_finite() {
+            w.kill_arm_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if kill_arm > 0.0 && bw > 0.0 && bh > 0.0 {
+            let hazard_border = HAZARD_BORDER_PX.min(0.18 * bw.min(bh)).max(2.0);
+            let bar_h = HAZARD_BAR_HEIGHT_PX.min(0.10 * bh);
+            let hd = plan.push_draw(hazard_draw_uniform(
+                base,
+                kill_arm,
+                HAZARD_STRIPE_PERIOD_PX,
+                bar_h,
+                HAZARD_WASH_ALPHA,
+            ));
+            let hazard = plan.shapes(hd, |out| {
+                out.push(hazard_overlay(
+                    [0.0, 0.0, bw, bh],
+                    hazard_border,
+                    radius,
+                    z::HAZARD,
+                ));
+            });
+            plan.world.extend(hazard);
+        }
 
         // Unclipped popups (`xdg_popup`) float above all window slabs; deferred into `plan.popups`.
         let unclipped_base = DrawUniform::new(view_proj, model, None, opacity, 0.0, target_srgb);
