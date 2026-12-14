@@ -811,6 +811,7 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::UpsertProbe { .. }
         | ControlCommand::RemoveProbe { .. }
         | ControlCommand::ListProbes
+        | ControlCommand::SetSettingsWindow { .. }
         | ControlCommand::SubscribeEvents => None,
     }
 }

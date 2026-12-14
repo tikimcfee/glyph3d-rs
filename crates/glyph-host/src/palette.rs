@@ -164,9 +164,9 @@ pub fn builtin_commands_with_dmabuf(
         },
         cmd("Reset Camera", "0", HostKeyCommand::ResetCamera),
         cmd("Toggle Perf HUD", "F1", HostKeyCommand::TogglePerfHud),
+        cmd("Open Settings", ",", HostKeyCommand::ToggleSettings),
         cmd("Toggle Dock Sidebar", "\\", HostKeyCommand::ToggleDock),
         cmd("Toggle Minimap", "M", HostKeyCommand::ToggleMinimap),
-        cmd("Open Settings", ",", HostKeyCommand::ToggleSettings),
         cmd("Save Layout State", "", HostKeyCommand::SaveState),
         cmd("Refresh App Cache", "", HostKeyCommand::RefreshAppCache),
     ]
@@ -309,6 +309,15 @@ impl CommandPalette {
     pub fn set_dynamic_commands(&mut self, dynamic: Vec<PaletteCommand>) {
         self.dynamic_commands = dynamic;
         self.clamp_selected();
+    }
+
+    /// Update displayed shortcut hints on built-in commands from the active [`crate::keybinds::KeybindRegistry`].
+    pub fn refresh_shortcuts(&mut self, keybinds: &crate::keybinds::KeybindRegistry) {
+        for cmd in &mut self.commands {
+            if let Some(hint) = keybinds.shortcut_hint_for_command(&cmd.command) {
+                cmd.shortcut = hint;
+            }
+        }
     }
 
     /// Open with an empty query.

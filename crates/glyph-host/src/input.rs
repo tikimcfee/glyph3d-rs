@@ -8,8 +8,8 @@ use glyph_compose::StageCamera;
 use glyph_port::{Modifiers, MouseButton, SurfaceInput};
 use glyph_ui::UiDrawList;
 use glyph_wm::{
-    CameraProjection, Direction, HitTarget, LayerSurfaceId, OutputId, Rect2D, Side, SurfaceId,
-    WindowId, WmAction, WmState, WorkspaceId,
+    CameraProjection, HitTarget, LayerSurfaceId, OutputId, Rect2D, SurfaceId, WindowId, WmAction,
+    WmState, WorkspaceId,
 };
 use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -45,12 +45,12 @@ pub enum HostKeyCommand {
     KillApp(u32),
     /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
     TogglePerfHud,
+    /// Open or close the native floating Stage Settings window (`Mod+,`).
+    ToggleSettings,
     /// Collapse or expand the Stage dock sidebar (`Mod+\`).
     ToggleDock,
     /// Show or hide the Stage minimap overlay (`Mod+M`).
     ToggleMinimap,
-    /// Open or close the floating Stage Settings window (`Mod+,`).
-    ToggleSettings,
 }
 
 /// Convert `winit::keyboard::ModifiersState` into `glyph_port::Modifiers`.
@@ -94,64 +94,7 @@ pub fn match_wm_keybind(
     mods: Modifiers,
     wm_mod: StageModKey,
 ) -> Option<HostKeyCommand> {
-    if !wm_chord_held(mods, wm_mod) {
-        return None;
-    }
-
-    let cmd = match (code, mods.shift) {
-        (KeyCode::ArrowLeft, false) => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Left)),
-        (KeyCode::ArrowRight, false) => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Right)),
-        (KeyCode::ArrowUp, false) => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Up)),
-        (KeyCode::ArrowDown, false) => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Down)),
-
-        (KeyCode::ArrowLeft, true) => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Left)),
-        (KeyCode::ArrowRight, true) => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Right)),
-        (KeyCode::ArrowUp, true) => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Up)),
-        (KeyCode::ArrowDown, true) => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Down)),
-
-        (KeyCode::BracketLeft, false) => HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Left)),
-        (KeyCode::BracketRight, false) => HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Right)),
-
-        (KeyCode::KeyR, false) => HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: true }),
-        (KeyCode::KeyR, true) => HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: false }),
-
-        (KeyCode::KeyF, false) => HostKeyCommand::Wm(WmAction::ToggleFullWidth),
-        (KeyCode::KeyF, true) | (KeyCode::KeyV, false) => {
-            HostKeyCommand::Wm(WmAction::ToggleFloating)
-        }
-        (KeyCode::KeyT | KeyCode::KeyE, false) => HostKeyCommand::Wm(WmAction::ToggleTabbed),
-        (KeyCode::Enter, false) => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
-        (KeyCode::KeyO, false) => HostKeyCommand::Wm(WmAction::ToggleOverview),
-        (KeyCode::KeyO, true) => HostKeyCommand::AddOutputWindow,
-
-        (KeyCode::Digit3 | KeyCode::KeyP, false) => HostKeyCommand::Wm(WmAction::ToggleProjection),
-        (KeyCode::Digit3, true) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(2)),
-
-        (KeyCode::KeyK | KeyCode::Space, false) => HostKeyCommand::TogglePalette,
-
-        (KeyCode::KeyN, false) => HostKeyCommand::SpawnTerminal,
-        (KeyCode::KeyB, false) => HostKeyCommand::SpawnRepoScene,
-        (KeyCode::KeyW, false) => HostKeyCommand::Wm(WmAction::CloseFocused),
-
-        (KeyCode::Digit1, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(0)),
-        (KeyCode::Digit2, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(1)),
-        (KeyCode::Digit4, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(3)),
-        (KeyCode::Digit5, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(4)),
-        (KeyCode::Digit6, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(5)),
-        (KeyCode::Digit7, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(6)),
-        (KeyCode::Digit8, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(7)),
-        (KeyCode::Digit9, false) => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(8)),
-
-        (KeyCode::Digit0, false) => HostKeyCommand::ResetCamera,
-        (KeyCode::F1, false) => HostKeyCommand::TogglePerfHud,
-        (KeyCode::Backslash, false) => HostKeyCommand::ToggleDock,
-        (KeyCode::KeyM, false) => HostKeyCommand::ToggleMinimap,
-        (KeyCode::Comma, false) => HostKeyCommand::ToggleSettings,
-
-        _ => return None,
-    };
-
-    Some(cmd)
+    crate::keybinds::KeybindRegistry::default_for(wm_mod).lookup_command(code, mods)
 }
 
 /// Apply an `Alt+left-drag` delta in logical pixels to orbit the 3D perspective camera.
@@ -931,7 +874,7 @@ pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
 #[cfg(test)]
 mod tests {
     use glyph_ui::{build_status_bar, StatusBarModel, ThemeTokens};
-    use glyph_wm::WindowSpec;
+    use glyph_wm::{Direction, Side, WindowSpec};
 
     use super::*;
     use crate::screens::default_camera_for_viewport;

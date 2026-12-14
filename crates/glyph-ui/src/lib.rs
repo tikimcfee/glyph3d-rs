@@ -8,6 +8,7 @@ pub mod dock;
 pub mod draw;
 pub mod layout;
 pub mod plugin_wire;
+pub mod settings;
 pub mod template;
 pub mod theme;
 
@@ -26,6 +27,11 @@ pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, 
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,
     WindowFrameInput,
+};
+pub use settings::{
+    build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,
+    SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel, SettingsStatusTone,
+    SettingsTabItem, SETTINGS_DEFAULT_SIZE,
 };
 pub use template::{
     interpolate_template_str, validate_identifier, validate_template_str, ColorRef, ColorSpec,
