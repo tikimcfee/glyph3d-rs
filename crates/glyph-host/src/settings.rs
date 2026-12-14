@@ -3562,6 +3562,8 @@ mod tests {
                 notice: None,
                 surfaces: Vec::new(),
                 surface_scroll: 0,
+                hidden_terminals: Vec::new(),
+                hidden_scroll: 0,
                 moving: false,
                 resizing: false,
             };
@@ -4272,5 +4274,52 @@ mod tests {
             &theme,
         );
         assert!(!win.is_editing_text());
+    }
+
+    #[test]
+    fn settings_search_finds_kill_focused_by_label_and_shortcut() {
+        let cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Keybindings);
+
+        // Search by "kill" must surface `kill_focused`.
+        for ch in "kill".chars() {
+            let s = ch.to_string();
+            let _ = win.handle_text(&s);
+        }
+        let (_, dl_kill) = win.build_draw_list((1440.0, 900.0), &cfg, &reg, &theme, None);
+        validate_draw_list(&dl_kill).expect("settings kill search valid");
+        assert!(
+            dl_kill
+                .hit_boxes
+                .iter()
+                .any(|h| h.id == "settings:kb:rec:kill_focused"),
+            "search 'kill' must list KillFocused keybind row"
+        );
+
+        // Clear and search by shortcut ("super+x" / "cmd+x") must also surface `kill_focused`.
+        let _ = click_hit(
+            &mut win,
+            "settings:search:clear",
+            (1440.0, 900.0),
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let shortcut_query = reg
+            .display_for(KeybindAction::KillFocused)
+            .to_ascii_lowercase();
+        let _ = win.handle_text(&shortcut_query);
+        let (_, dl_key) = win.build_draw_list((1440.0, 900.0), &cfg, &reg, &theme, None);
+        validate_draw_list(&dl_key).expect("settings shortcut search valid");
+        assert!(
+            dl_key
+                .hit_boxes
+                .iter()
+                .any(|h| h.id == "settings:kb:rec:kill_focused"),
+            "search '{shortcut_query}' must list KillFocused keybind row"
+        );
     }
 }

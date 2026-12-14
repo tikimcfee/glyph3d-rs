@@ -29,6 +29,8 @@ pub enum HostKeyCommand {
     SpawnRepoScene,
     /// Open a 3D Repo window at an explicit directory path (e.g. from Command Palette `repo <path>`).
     SpawnRepoAt(PathBuf),
+    /// Two-step permanent kill (`Mod+X` twice within 3 s): arm on first press, permanently kill on second.
+    KillFocused,
     AddOutputWindow,
     ResetCamera,
     /// Open or close the live command palette.
@@ -223,7 +225,7 @@ pub fn wm_chord_held(mods: Modifiers, wm_mod: StageModKey) -> bool {
 /// - `Mod+O`: toggle overview; `Mod+Shift+O`: open a second output window
 /// - `Mod+3` or `Mod+P`: toggle Ortho ↔ Perspective 3D
 /// - `Mod+K` or `Mod+Space`: toggle the command palette
-/// - `Mod+T` or `Mod+N`: spawn terminal; `Mod+B` or `Mod+\`: toggle dock sidebar; `Mod+Shift+B`: open 3D Repo; `Mod+W`: close focused
+/// - `Mod+T` or `Mod+N`: spawn terminal; `Mod+B` or `Mod+\`: toggle dock sidebar; `Mod+Shift+B`: open 3D Repo; `Mod+W`: hide terminal / close window; `Mod+X` (×2 in 3s): permanently kill focused
 /// - `Mod+,`: toggle floating Settings window; `Mod+M`: toggle minimap
 /// - `Mod+1..9`: switch workspace (`Mod+Shift+3` reaches workspace 3 while `Mod+3` toggles 3D)
 /// - `Mod+0`: reset camera

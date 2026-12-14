@@ -21,15 +21,16 @@ use glyph_port::{
     StageShaderKind, SurfaceInput, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_dock_collapsed_tab, build_dock_sidebar_with_capacity, CompiledProbe, DockSidebarModel,
-    MinimapModel, MinimapWindow, MinimapWorkspace, ProbeRule, ProbeSeverity, ProbeStatus,
-    ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
+    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, CompiledProbe,
+    DockHiddenTerminalEntry, DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace,
+    ProbeRule, ProbeSeverity, ProbeStatus, ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
     OutputId, Rect2D, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState, WorkspaceId,
 };
 use term_cells::Screen;
+use term_session::{DaemonEvent, TermInfo};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -49,7 +50,8 @@ use crate::input::{
     apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, mouse_button_from_winit,
     HostKeyCommand, HoverOwner, HudHitRegion, ModifierTracker, PointerRouter, PopupHitRegion,
 };
-use crate::keybinds::KeybindRegistry;
+use crate::keybinds::{KeybindAction, KeybindRegistry};
+use crate::kill_arm::{ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
     read_bounded_regular_file, reject_symlink_leaf, save_live_config, ShaderFileChange,
@@ -385,6 +387,11 @@ struct PreparedWindow {
     clip: Option<glyph_wm::ClipBox>,
     focused: bool,
     urgent: bool,
+    #[expect(
+        dead_code,
+        reason = "wired to glyph_compose::WindowDraw::kill_arm_progress when merging wt/hzrd"
+    )]
+    kill_arm_progress: f32,
     fullscreen: bool,
     opacity: f32,
     title_bar: UiDrawList,
@@ -410,6 +417,12 @@ pub struct StageApp {
     dock: DockController,
     dock_config_from_explicit_config: bool,
     dock_surface_bounds: HashMap<OutputId, (usize, usize)>,
+    dock_hidden_bounds: HashMap<OutputId, (usize, usize)>,
+    kill_arm: ArmedKillState,
+    cached_termd_list: Vec<TermInfo>,
+    /// Local `termd_id`s currently being permanently killed so `WmEffect::CloseSurface` does not
+    /// log a hide or flash them in `HIDDEN` before the async `send_kill` finishes in `g3d-termd`.
+    pending_kill_termd_ids: HashSet<String>,
     autosave: StateAutosave,
     state_path: PathBuf,
     config_path: Option<PathBuf>,
@@ -516,6 +529,10 @@ impl StageApp {
             dock: DockController::default(),
             dock_config_from_explicit_config: false,
             dock_surface_bounds: HashMap::new(),
+            dock_hidden_bounds: HashMap::new(),
+            kill_arm: ArmedKillState::new(),
+            cached_termd_list: Vec::new(),
+            pending_kill_termd_ids: HashSet::new(),
             autosave: StateAutosave::new(),
             state_path,
             config_path,
@@ -775,6 +792,22 @@ impl StageApp {
                 PluginFileWatcher::start(self.opts.ui_plugin.as_deref(), move || wake());
         }
 
+        // Load any persisted Stage state BEFORE discovering terminals so hidden/detached PTYs
+        // living in `g3d-termd` stay in `HIDDEN` rather than resurrecting onto Workspace 1.
+        let preloaded_state = self.load_persisted_state_for_boot();
+        let saved_termd_ids: Option<HashSet<String>> = preloaded_state.as_ref().and_then(|saved| {
+            (saved.namespace == self.opts.termd_ns).then(|| {
+                saved
+                    .bindings
+                    .iter()
+                    .filter_map(|b| match &b.kind {
+                        WindowBindingKind::Terminal { termd_id, .. } => Some(termd_id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        });
+
         // Connect to `g3d-termd` namespace (gracefully falls back offline if not running).
         let wake = self.make_wake_fn();
         let mut hub = TerminalHub::connect(self.opts.termd_ns.clone(), wake);
@@ -786,15 +819,17 @@ impl StageApp {
             ));
         }
         let mut next_sid = self.next_surface_id;
-        let initial_terms = hub.discover_or_spawn_initial(&mut || {
-            let id = SurfaceId(next_sid);
-            next_sid += 1;
-            id
-        });
+        let discovery =
+            hub.discover_or_spawn_initial_with_state(saved_termd_ids.as_ref(), &mut || {
+                let id = SurfaceId(next_sid);
+                next_sid += 1;
+                id
+            });
         self.next_surface_id = next_sid;
+        self.cached_termd_list = discovery.listed_terminals;
         self.terminal_hub = Some(hub);
 
-        for provider in initial_terms {
+        for provider in discovery.providers {
             self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None);
         }
 
@@ -806,7 +841,9 @@ impl StageApp {
         }
 
         // Restore persisted workspaces, strip columns, tabs, floating rects, and projection.
-        self.restore_persisted_state(primary_out);
+        if let Some(saved) = preloaded_state {
+            self.apply_persisted_state(primary_out, saved);
+        }
         self.animator.snap_all(&self.wm);
         self.autosave.mark_saved();
 
@@ -1070,10 +1107,10 @@ impl StageApp {
             .ok_or_else(|| "no active workspace available to host remote stream".to_owned())
     }
 
-    fn restore_persisted_state(&mut self, primary_out: OutputId) {
-        let saved = match load_stage_state_detailed(&self.state_path) {
-            Ok(Some(state)) => state,
-            Ok(None) => return,
+    fn load_persisted_state_for_boot(&mut self) -> Option<StageStateFile> {
+        match load_stage_state_detailed(&self.state_path) {
+            Ok(Some(state)) => Some(state),
+            Ok(None) => None,
             Err(LoadStateError::Corrupt { path, detail }) => {
                 log::warn!(
                     "glyph-host: persisted state {} is corrupt: {detail}",
@@ -1089,7 +1126,7 @@ impl StageApp {
                         self.persist_disabled = true;
                     }
                 }
-                return;
+                None
             }
             Err(LoadStateError::UnsupportedVersion { found, path }) => {
                 log::warn!(
@@ -1097,7 +1134,7 @@ impl StageApp {
                     path.display()
                 );
                 self.persist_disabled = true;
-                return;
+                None
             }
             Err(LoadStateError::Io { path, detail }) => {
                 log::warn!(
@@ -1105,9 +1142,12 @@ impl StageApp {
                     path.display()
                 );
                 self.persist_disabled = true;
-                return;
+                None
             }
-        };
+        }
+    }
+
+    fn apply_persisted_state(&mut self, primary_out: OutputId, saved: StageStateFile) {
         if saved.namespace != self.opts.termd_ns {
             log::info!(
                 "glyph-host: explicit state file namespace {:?} differs from {:?}; applying its layout with matching live windows",
@@ -1860,6 +1900,14 @@ impl StageApp {
             self.mark_state_dirty();
         }
         for action in actions {
+            if !matches!(action, DockAction::KillHidden(_))
+                && matches!(
+                    self.kill_arm.armed_target(Instant::now()),
+                    Some(ArmedKillTarget::HiddenTerminal(_))
+                )
+            {
+                let _ = self.kill_arm.cancel();
+            }
             tracing::info!(
                 target: "glyph_host::dock",
                 output_id = output_id.0,
@@ -1878,6 +1926,12 @@ impl StageApp {
                 }
                 DockAction::CloseSurface(win_id) => {
                     self.dispatch_wm_action(WmAction::CloseWindow(win_id));
+                }
+                DockAction::AttachHidden(termd_id) => {
+                    self.attach_hidden_terminal(&termd_id);
+                }
+                DockAction::KillHidden(termd_id) => {
+                    self.trigger_kill_hidden_terminal(&termd_id);
                 }
                 DockAction::ToggleCollapse
                 | DockAction::FlipSide
@@ -1996,6 +2050,7 @@ impl StageApp {
                     format!("spawned terminal window {} (surface {})", win_id.0, sid.0),
                 );
                 self.dismiss_transient_notice_on_user_action();
+                self.refresh_hidden_terminals();
                 Ok((win_id, sid))
             }
             None => {
@@ -2097,6 +2152,7 @@ impl StageApp {
     }
 
     fn open_palette_with_prefix(&mut self, output_id: OutputId, prefix: Option<&str>) {
+        let _ = self.kill_arm.cancel();
         if self.drag.is_active() {
             self.drag.cancel();
             self.set_output_cursor(output_id, CursorIcon::Default);
@@ -2145,6 +2201,356 @@ impl StageApp {
         self.screens.mark_redraw_all();
     }
 
+    /// Event-driven refresh of live terminals from `g3d-termd` (zero polling timers).
+    /// Returns `true` when the cached list's visible metadata changed.
+    fn refresh_hidden_terminals(&mut self) -> bool {
+        let Some(hub) = self.terminal_hub.as_ref() else {
+            return false;
+        };
+        if !hub.is_connected() {
+            return false;
+        }
+        let next = hub.list_terminals();
+        let changed = next.len() != self.cached_termd_list.len()
+            || next
+                .iter()
+                .zip(&self.cached_termd_list)
+                .any(|(a, b)| a.id != b.id || a.title != b.title || a.cwd != b.cwd);
+        self.cached_termd_list = next;
+        if let Some(ArmedKillTarget::HiddenTerminal(armed_id)) =
+            self.kill_arm.armed_target(Instant::now()).cloned()
+        {
+            if !self.cached_termd_list.iter().any(|t| t.id == armed_id) {
+                let _ = self.kill_arm.cancel();
+            }
+        }
+        changed
+    }
+
+    fn open_local_termd_ids(&self) -> HashSet<String> {
+        self.providers
+            .values()
+            .filter_map(|p| match p {
+                HostProvider::Terminal(t) => t.termd_id().map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn build_hidden_terminal_entries(&self, now: Instant) -> Vec<DockHiddenTerminalEntry> {
+        let open_ids = self.open_local_termd_ids();
+        let home = std::env::var("HOME").ok();
+        collect_hidden_terminal_entries(
+            &self.cached_termd_list,
+            &open_ids,
+            &self.fleet,
+            &self.kill_arm,
+            now,
+            home.as_deref(),
+        )
+    }
+
+    fn attach_hidden_terminal(&mut self, termd_id: &str) {
+        let _ = self.kill_arm.cancel();
+        // If already open on Stage, simply focus/raise the existing window.
+        let existing_win = self.providers.iter().find_map(|(&sid, p)| match p {
+            HostProvider::Terminal(t) if t.termd_id() == Some(termd_id) => {
+                self.wm.surface_window.get(&sid).copied()
+            }
+            _ => None,
+        });
+        if let Some(win_id) = existing_win {
+            self.dispatch_wm_action(WmAction::FocusWindow(win_id));
+            if self.wm.is_floating_window(win_id) {
+                self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
+            }
+            self.screens.mark_redraw_all();
+            return;
+        }
+
+        let mut next_sid = self.next_surface_id;
+        let attached = {
+            let Some(hub) = self.terminal_hub.as_mut() else {
+                self.record_diagnostic_error(
+                    "terminal",
+                    "ATTACH ERR",
+                    format!("cannot attach hidden terminal '{termd_id}': terminal hub offline"),
+                );
+                return;
+            };
+            hub.attach_existing(termd_id, &mut || {
+                let id = SurfaceId(next_sid);
+                next_sid += 1;
+                id
+            })
+        };
+        match attached {
+            Ok(provider) => {
+                self.next_surface_id = next_sid;
+                if let Some((win_id, sid)) =
+                    self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None)
+                {
+                    tracing::info!(
+                        target: "glyph_host::terminal",
+                        termd_id = %termd_id,
+                        window_id = win_id.0,
+                        surface_id = sid.0,
+                        "re-attached hidden terminal"
+                    );
+                    self.diagnostics.record(
+                        "info",
+                        "terminal",
+                        format!(
+                            "re-attached hidden terminal '{termd_id}' as window {}",
+                            win_id.0
+                        ),
+                    );
+                    self.refresh_hidden_terminals();
+                    self.dismiss_transient_notice_on_user_action();
+                    self.screens.mark_redraw_all();
+                } else {
+                    self.record_diagnostic_error(
+                        "terminal",
+                        "ATTACH ERR",
+                        format!(
+                            "no active workspace available to attach hidden terminal '{termd_id}'"
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "glyph_host::terminal",
+                    termd_id = %termd_id,
+                    error = %err,
+                    "failed re-attaching hidden terminal"
+                );
+                self.refresh_hidden_terminals();
+                self.record_diagnostic_error(
+                    "terminal",
+                    "ATTACH ERR",
+                    format!("attach hidden terminal '{termd_id}': {err}"),
+                );
+            }
+        }
+    }
+
+    fn trigger_kill_hidden_terminal(&mut self, termd_id: &str) {
+        let now = Instant::now();
+        match self
+            .kill_arm
+            .trigger(ArmedKillTarget::HiddenTerminal(termd_id.to_owned()), now)
+        {
+            KillArmOutcome::Armed(_) => {
+                tracing::info!(
+                    target: "glyph_host::terminal",
+                    termd_id = %termd_id,
+                    "armed permanent kill for hidden terminal (click again within 3s)"
+                );
+                self.screens.mark_redraw_all();
+            }
+            KillArmOutcome::Confirmed(_) => {
+                let res = match self.terminal_hub.as_ref() {
+                    Some(hub) => hub.kill_terminal(termd_id),
+                    None => Err("terminal hub not initialized".to_owned()),
+                };
+                match res {
+                    Ok(()) => {
+                        self.cached_termd_list.retain(|t| t.id != termd_id);
+                        tracing::info!(
+                            target: "glyph_host::terminal",
+                            termd_id = %termd_id,
+                            "permanently killed hidden terminal in g3d-termd"
+                        );
+                        self.diagnostics.record(
+                            "info",
+                            "terminal",
+                            format!("permanently killed hidden terminal '{termd_id}'"),
+                        );
+                        self.screens.mark_redraw_all();
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "glyph_host::terminal",
+                            termd_id = %termd_id,
+                            error = %err,
+                            "permanent kill of hidden terminal failed"
+                        );
+                        self.record_diagnostic_error(
+                            "terminal",
+                            "KILL ERR",
+                            format!("kill hidden terminal '{termd_id}': {err}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn trigger_kill_focused_window(&mut self) {
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return;
+        };
+        let now = Instant::now();
+        match self.kill_arm.trigger(ArmedKillTarget::Window(win_id), now) {
+            KillArmOutcome::Armed(_) => {
+                let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
+                tracing::info!(
+                    target: "glyph_host::action",
+                    window_id = win_id.0,
+                    shortcut = %shortcut,
+                    "armed permanent kill for focused window (press again within 3s)"
+                );
+                self.screens.mark_redraw_all();
+            }
+            KillArmOutcome::Confirmed(_) => {
+                self.permanently_kill_window(win_id);
+            }
+        }
+    }
+
+    fn permanently_kill_window(&mut self, win_id: WindowId) {
+        let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            return;
+        };
+        enum KillTarget {
+            LocalTerminal(String),
+            WaylandClient(glyph_wayland::ClientId),
+            SurfaceOnly(&'static str),
+        }
+        let target = match self.providers.get(&sid) {
+            Some(HostProvider::Terminal(t)) => match t.termd_id() {
+                Some(tid) => KillTarget::LocalTerminal(tid.to_owned()),
+                None => KillTarget::SurfaceOnly("remote/offline terminal"),
+            },
+            Some(HostProvider::Wayland(w)) => KillTarget::WaylandClient(w.client_id()),
+            Some(HostProvider::Scene3D(_)) => KillTarget::SurfaceOnly("3D repo scene"),
+            Some(HostProvider::ExternalRing(_)) => KillTarget::SurfaceOnly("external frame ring"),
+            Some(HostProvider::RemoteStream(_)) => KillTarget::SurfaceOnly("remote stream"),
+            None => KillTarget::SurfaceOnly("window"),
+        };
+
+        match target {
+            KillTarget::LocalTerminal(termd_id) => {
+                let kill_res = match self.terminal_hub.as_ref() {
+                    Some(hub) => hub.kill_terminal(&termd_id),
+                    None => Err("terminal hub not initialized".to_owned()),
+                };
+                match kill_res {
+                    Ok(()) => {
+                        self.cached_termd_list.retain(|t| t.id != termd_id);
+                        self.pending_kill_termd_ids.insert(termd_id.clone());
+                        tracing::info!(
+                            target: "glyph_host::terminal",
+                            window_id = win_id.0,
+                            termd_id = %termd_id,
+                            "permanently killed focused terminal in g3d-termd"
+                        );
+                        self.diagnostics.record(
+                            "info",
+                            "terminal",
+                            format!(
+                                "permanently killed terminal '{termd_id}' (window {})",
+                                win_id.0
+                            ),
+                        );
+                        self.wm.dispatch(WmAction::CloseWindow(win_id));
+                        self.mark_state_dirty();
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "glyph_host::terminal",
+                            window_id = win_id.0,
+                            termd_id = %termd_id,
+                            error = %err,
+                            "permanent kill of focused terminal failed"
+                        );
+                        self.record_diagnostic_error(
+                            "terminal",
+                            "KILL ERR",
+                            format!("kill terminal '{termd_id}': {err}"),
+                        );
+                    }
+                }
+            }
+            KillTarget::WaylandClient(client_id) => {
+                let peer_pid = self.wayland.client_pid(client_id);
+                let tracked_pid = peer_pid.and_then(|p| self.launcher.resolve_tracked_pid(p));
+                if let Some(pid) = tracked_pid {
+                    match self.launcher.kill_pid(pid) {
+                        Ok(()) => {
+                            tracing::info!(
+                                target: "glyph_host::app",
+                                window_id = win_id.0,
+                                client = client_id.0,
+                                peer_pid = ?peer_pid,
+                                tracked_pid = pid,
+                                "permanently killed tracked Wayland app"
+                            );
+                            self.diagnostics.record(
+                                "info",
+                                "app",
+                                format!(
+                                    "permanently killed tracked app pid {pid} (window {})",
+                                    win_id.0
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "glyph_host::app",
+                                window_id = win_id.0,
+                                tracked_pid = pid,
+                                error = %err,
+                                "failed signaling tracked Wayland app"
+                            );
+                            self.record_diagnostic_error(
+                                "app",
+                                "KILL ERR",
+                                format!("kill tracked app pid {pid}: {err}"),
+                            );
+                        }
+                    }
+                } else {
+                    tracing::info!(
+                        target: "glyph_host::wayland",
+                        window_id = win_id.0,
+                        client = client_id.0,
+                        peer_pid = ?peer_pid,
+                        "force-closing untracked Wayland surface (not owned by AppLauncher)"
+                    );
+                    self.diagnostics.record(
+                        "info",
+                        "wayland",
+                        format!(
+                            "closed untracked Wayland window {} (client {})",
+                            win_id.0, client_id.0
+                        ),
+                    );
+                }
+                // Force-close WM window directly (sends CloseToplevel + drops surface immediately).
+                self.wm.dispatch(WmAction::CloseWindow(win_id));
+                self.mark_state_dirty();
+            }
+            KillTarget::SurfaceOnly(kind) => {
+                tracing::info!(
+                    target: "glyph_host::action",
+                    window_id = win_id.0,
+                    kind,
+                    "closed focused surface via permanent kill"
+                );
+                self.diagnostics.record(
+                    "info",
+                    "action",
+                    format!("closed {kind} window {}", win_id.0),
+                );
+                self.wm.dispatch(WmAction::CloseWindow(win_id));
+                self.mark_state_dirty();
+            }
+        }
+        self.screens.mark_redraw_all();
+    }
+
     /// Dispatch a `WmAction`, intercepting user close requests on live Wayland windows so
     /// clients that refuse close (e.g. a "Save changes?" prompt) remain visible and interactive
     /// until the client actually closes its toplevel.
@@ -2184,6 +2590,9 @@ impl StageApp {
         match cmd {
             HostKeyCommand::Wm(action) => {
                 self.dispatch_wm_action(action);
+            }
+            HostKeyCommand::KillFocused => {
+                self.trigger_kill_focused_window();
             }
             HostKeyCommand::SpawnTerminal => {
                 let _ = self.spawn_terminal(None, None);
@@ -2320,6 +2729,7 @@ impl StageApp {
             }
             HostKeyCommand::ToggleSettings => {
                 if !self.settings.is_open() {
+                    let _ = self.kill_arm.cancel();
                     if self.drag.is_active() {
                         self.drag.cancel();
                         self.set_output_cursor(output_id, CursorIcon::Default);
@@ -2515,6 +2925,7 @@ impl StageApp {
                     }
                 }
                 ControlCommand::Inspect => {
+                    let _ = self.refresh_hidden_terminals();
                     if self.evaluate_probes() {
                         mutated = true;
                     }
@@ -2540,6 +2951,7 @@ impl StageApp {
                     }
                 }
                 ControlCommand::SurfaceTree => {
+                    let _ = self.refresh_hidden_terminals();
                     ControlResponse::ok(req_id, self.build_surface_tree())
                 }
                 ControlCommand::DumpScene { output_id } => {
@@ -2979,9 +3391,17 @@ impl StageApp {
             }
         }
 
+        let mut refresh_hidden = false;
         for sid in unregistered {
             self.forget_port_surface(sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
+                if let HostProvider::Terminal(ref t) = provider {
+                    if let Some(tid) = t.termd_id() {
+                        self.cached_termd_list.retain(|info| info.id != tid);
+                        let _ = self.kill_arm.cancel_if_hidden(tid);
+                        refresh_hidden = true;
+                    }
+                }
                 provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
                 self.pending_gpu_releases
                     .extend(provider.take_retired_buffers());
@@ -2990,8 +3410,12 @@ impl StageApp {
                 }
             }
             if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                let _ = self.kill_arm.cancel_if_window(win_id);
                 self.wm.dispatch(WmAction::CloseWindow(win_id));
             }
+        }
+        if refresh_hidden {
+            self.refresh_hidden_terminals();
         }
         self.schedule_pending_gpu_releases();
 
@@ -3017,13 +3441,22 @@ impl StageApp {
                     }
                 }
                 WmEffect::CloseSurface { window, surface } => {
+                    let _ = self.kill_arm.cancel_if_window(window);
                     self.pointer_router.clear_window(window);
                     self.drag.clear_window(window);
                     self.animator.forget(window);
                     self.window_titlebars.remove(&window);
                     self.mark_state_dirty();
                     self.forget_port_surface(surface);
+                    let mut hid_local_termd_id: Option<String> = None;
                     if let Some(mut provider) = self.providers.remove(&surface) {
+                        if let HostProvider::Terminal(ref t) = provider {
+                            if let Some(tid) = t.termd_id() {
+                                if !self.pending_kill_termd_ids.remove(tid) && !self.shutting_down {
+                                    hid_local_termd_id = Some(tid.to_owned());
+                                }
+                            }
+                        }
                         provider
                             .as_provider_mut()
                             .handle_message(CompositorMessage::CloseRequested { surface });
@@ -3039,12 +3472,27 @@ impl StageApp {
                     } else if let Some(comp) = self.compositor.as_mut() {
                         comp.forget_window(window);
                     }
+                    if let Some(tid) = hid_local_termd_id {
+                        tracing::info!(
+                            target: "glyph_host::terminal",
+                            window_id = window.0,
+                            termd_id = %tid,
+                            "hid terminal (kept PTY running in g3d-termd)"
+                        );
+                        self.diagnostics.record(
+                            "info",
+                            "terminal",
+                            format!("hid terminal '{tid}' (PTY kept alive in g3d-termd)"),
+                        );
+                        self.refresh_hidden_terminals();
+                    }
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::WindowClosed { window });
                     }
                     self.screens.mark_redraw_all();
                 }
                 WmEffect::FocusChanged { previous, current } => {
+                    let _ = self.kill_arm.cancel_if_focus_changed(current);
                     let ring = self.frame_ring.as_ref();
                     if let Some(prev_win) = previous {
                         if let Some(prev_sid) = self.wm.windows.get(&prev_win).map(|w| w.surface) {
@@ -3224,13 +3672,21 @@ impl StageApp {
             })
             .collect();
 
-        let surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
+        let now = Instant::now();
+        let mut surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
             let provider = self.providers.get(&win.surface);
             let kind = provider_kind_badge(provider, &win.app_id);
             let badge = local_terminal_badge(&self.fleet, provider, &win.title);
             (kind, badge)
         });
+        for entry in &mut surfaces {
+            entry.kill_armed_progress = self
+                .kill_arm
+                .window_progress(WindowId(entry.window_id), now);
+        }
         let total_surfaces = surfaces.len();
+        let hidden_terminals = self.build_hidden_terminal_entries(now);
+        let total_hidden = hidden_terminals.len();
 
         let dock_cfg = self.dock.config().clone();
         let dock_model = DockSidebarModel {
@@ -3246,6 +3702,8 @@ impl StageApp {
             notice: self.status_bar_notice(),
             surfaces,
             surface_scroll: self.dock.surface_scroll(),
+            hidden_terminals,
+            hidden_scroll: self.dock.hidden_scroll(),
             moving: self.dock.is_moving(),
             resizing: self.dock.is_resizing(),
         };
@@ -3298,6 +3756,7 @@ impl StageApp {
                 if dock_cfg.collapsed {
                     self.dock_surface_bounds
                         .insert(output_id, (total_surfaces, 0));
+                    self.dock_hidden_bounds.insert(output_id, (total_hidden, 0));
                     build_dock_collapsed_tab(
                         dock_cfg.side,
                         dock_model.notice.is_some(),
@@ -3305,14 +3764,18 @@ impl StageApp {
                         &self.theme,
                     )
                 } else {
-                    let (dl, capacity) = build_dock_sidebar_with_capacity(
+                    let (dl, caps) = build_dock_sidebar_with_capacities(
                         &dock_model,
                         (placed.rect.width, placed.rect.height),
                         &self.theme,
                     );
                     self.dock_surface_bounds
-                        .insert(output_id, (total_surfaces, capacity));
-                    self.dock.clamp_scroll(total_surfaces, capacity);
+                        .insert(output_id, (total_surfaces, caps.open_surfaces));
+                    self.dock_hidden_bounds
+                        .insert(output_id, (total_hidden, caps.hidden_terminals));
+                    self.dock.clamp_scroll(total_surfaces, caps.open_surfaces);
+                    self.dock
+                        .clamp_hidden_scroll(total_hidden, caps.hidden_terminals);
                     dl
                 }
             } else if hud_ids.is_some_and(|ids| ids.minimap == placed.id) {
@@ -3415,6 +3878,18 @@ impl StageApp {
     }
 
     fn status_bar_notice(&self) -> Option<(String, [f32; 4])> {
+        let now = Instant::now();
+        if let Some(target) = self.kill_arm.armed_target(now) {
+            let secs = self.kill_arm.remaining_secs_ceil(now).unwrap_or(1);
+            let label = match target {
+                ArmedKillTarget::Window(_) => {
+                    let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
+                    format!("KILL: {shortcut} ({secs}s)")
+                }
+                ArmedKillTarget::HiddenTerminal(_) => format!("KILL HIDDEN: × ({secs}s)"),
+            };
+            return Some((label, [0.98, 0.42, 0.14, 1.0]));
+        }
         if !self.shader_errors.is_empty() {
             let label = if self.shader_errors.len() == 1 {
                 "SHD ERR".to_owned()
@@ -4055,10 +4530,24 @@ impl StageApp {
                 })
             })
             .collect();
+        let now = Instant::now();
+        let hidden_terminals: Vec<serde_json::Value> = self
+            .build_hidden_terminal_entries(now)
+            .into_iter()
+            .map(|h| {
+                serde_json::json!({
+                    "termd_id": h.termd_id,
+                    "title": h.title,
+                    "subtitle": h.subtitle,
+                    "kill_armed_progress": h.kill_armed_progress,
+                })
+            })
+            .collect();
         serde_json::json!({
             "active_output": self.wm.seat.active_output.map(|o| o.0),
             "keyboard_focus": self.wm.seat.keyboard_focus.map(|w| w.0),
             "debug_overlay": self.debug_overlay,
+            "hidden_terminals": hidden_terminals,
             "outputs": outputs,
         })
     }
@@ -4151,6 +4640,7 @@ impl StageApp {
                 vec![out.active_workspace]
             };
 
+        let now = Instant::now();
         let mut prepared = Vec::new();
         for ws_id in ws_ids {
             let Some(ws) = self.wm.workspaces.get(&ws_id) else {
@@ -4203,6 +4693,7 @@ impl StageApp {
                     }
                     None => (None, None, None, Vec::new()),
                 };
+                let kill_arm_progress = self.kill_arm.window_progress(win.id, now);
                 prepared.push(PreparedWindow {
                     id: win.id,
                     transform: anim.transform,
@@ -4210,6 +4701,7 @@ impl StageApp {
                     clip: anim.clip,
                     focused: win.flags.focused,
                     urgent: win.flags.urgent,
+                    kill_arm_progress,
                     fullscreen: win.flags.fullscreen,
                     opacity: anim.opacity,
                     title_bar,
@@ -4514,6 +5006,36 @@ impl StageApp {
         self.last_tick_phase_ms = tick_ms;
         self.last_providers_phase_ms = providers_ms;
 
+        let kill_expired = self.kill_arm.expire_if_due(now);
+        let kill_arm_active = self.kill_arm.is_active(now);
+        let kill_window_animating = self.kill_arm.is_window_armed(now);
+
+        let mut daemon_dirty = false;
+        let daemon_events = self
+            .terminal_hub
+            .as_ref()
+            .map(TerminalHub::poll_daemon_events)
+            .unwrap_or_default();
+        for ev in daemon_events {
+            match ev {
+                DaemonEvent::Reconnected { .. } => {
+                    self.refresh_hidden_terminals();
+                    daemon_dirty = true;
+                }
+                DaemonEvent::Gone { .. } => {
+                    self.cached_termd_list.clear();
+                    if matches!(
+                        self.kill_arm.armed_target(now),
+                        Some(ArmedKillTarget::HiddenTerminal(_))
+                    ) {
+                        let _ = self.kill_arm.cancel();
+                    }
+                    daemon_dirty = true;
+                }
+                _ => {}
+            }
+        }
+
         let autosave_ran = self.autosave.take_if_due(now);
         if autosave_ran {
             self.save_state_now();
@@ -4525,7 +5047,10 @@ impl StageApp {
             || pixels_uploaded
             || any_provider_animating
             || fleet_dirty
-            || watchers_dirty;
+            || watchers_dirty
+            || daemon_dirty
+            || kill_expired
+            || kill_arm_active;
         if redraw_needed {
             self.screens.mark_redraw_all();
         }
@@ -4536,16 +5061,26 @@ impl StageApp {
             self.metrics.record_wake(now);
         }
 
-        let will_poll = animating || any_provider_animating;
+        let will_poll = animating || any_provider_animating || kill_window_animating;
         self.prev_control_flow_poll = will_poll;
+        let kill_arm_deadline = self
+            .kill_arm
+            .next_deadline()
+            .map(|d| (now + Duration::from_millis(33)).min(d));
+        let wait_deadline = match (self.autosave.next_deadline(), kill_arm_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if will_poll {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
             // Bounded short wakeup while a GPU submission completes so `device.poll(Poll)`
             // delivers `on_submitted_work_done` -> `BufferDone` even when the UI goes idle.
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(2)));
-        } else if let Some(deadline) = self.autosave.next_deadline() {
-            // Debounced state-file persistence (flushes at most once per layout change batch).
+        } else if let Some(deadline) = wait_deadline {
+            // Bounded wakeup for debounced autosave or active 3s kill-arm countdown (never idle polling).
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -4645,6 +5180,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.probe_redraw_pending.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
                     self.dock_surface_bounds.remove(&closed_out);
+                    self.dock_hidden_bounds.remove(&closed_out);
                     self.last_cursor.remove(&closed_out);
                     self.metrics.remove_output(closed_out);
                     if self.pointer_output == Some(closed_out) {
@@ -4669,6 +5205,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
             }
             WindowEvent::Focused(true) => {
                 self.wm.seat.active_output = Some(output_id);
+                if self.booted && self.refresh_hidden_terminals() {
+                    self.screens.mark_redraw_all();
+                }
                 if let Some(cb) = self.clipboard.as_ref() {
                     cb.request_host_sync();
                 }
@@ -4697,6 +5236,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                 self.alt_orbit_drag = None;
                 self.drag.cancel();
                 self.dock.clear_interaction();
+                if self.kill_arm.cancel() {
+                    self.screens.mark_redraw_all();
+                }
                 if self.settings.on_blur() {
                     self.screens.mark_redraw_all();
                 }
@@ -4859,6 +5401,12 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.dismiss_transient_notice_on_user_action();
                 }
                 if pressed {
+                    if code == Some(KeyCode::Escape) && self.kill_arm.is_active(Instant::now()) {
+                        let _ = self.kill_arm.cancel();
+                        self.swallowed_keys.insert(KeyCode::Escape);
+                        self.screens.mark_redraw_all();
+                        return;
+                    }
                     if code == Some(KeyCode::Escape) && self.dock.is_dragging() {
                         self.swallowed_keys.insert(KeyCode::Escape);
                         if self.dock.cancel_drag_revert() {
@@ -4898,6 +5446,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     }
                     if let Some(c) = code {
                         if let Some(cmd) = self.keybinds.lookup_command(c, mods) {
+                            if event.repeat && matches!(cmd, HostKeyCommand::KillFocused) {
+                                return;
+                            }
                             self.swallowed_keys.insert(c);
                             // Release any modifiers/keys held in the Wayland seat before a WM chord
                             // runs so switching focus or opening the palette never latches Ctrl/Alt.
@@ -5480,16 +6031,29 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     }
                 }
 
-                let dock_rect = self.dock_hit_region_for(output_id).map(|(r, _)| r);
+                let dock_hit = self.dock_hit_region_for(output_id);
+                let dock_rect = dock_hit.as_ref().map(|(r, _)| *r);
+                let dock_dl = dock_hit.as_ref().map(|(_, dl)| dl);
                 let (total_surfaces, max_visible) = self
                     .dock_surface_bounds
                     .get(&output_id)
                     .copied()
                     .unwrap_or((0, 0));
-                if self
-                    .dock
-                    .on_mouse_wheel(logical_pt, dock_rect, dy, total_surfaces, max_visible)
-                {
+                let (total_hidden, max_hidden_visible) = self
+                    .dock_hidden_bounds
+                    .get(&output_id)
+                    .copied()
+                    .unwrap_or((0, 0));
+                if self.dock.on_mouse_wheel_in_dock(
+                    logical_pt,
+                    dock_rect,
+                    dock_dl,
+                    dy,
+                    total_surfaces,
+                    max_visible,
+                    total_hidden,
+                    max_hidden_visible,
+                ) {
                     self.screens.mark_redraw(output_id);
                     return;
                 }
@@ -5591,6 +6155,56 @@ fn collect_local_agent_palette_jumps(
     }
     agent_jumps.sort_by(|a, b| a.0.cmp(&b.0));
     agent_jumps.into_iter().map(|(_, c)| c).collect()
+}
+
+fn shorten_cwd_for_dock(cwd: &str, home: Option<&str>) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(h) = home
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        if trimmed == h {
+            return "~".to_owned();
+        }
+        if let Some(rest) = trimmed.strip_prefix(h).and_then(|r| r.strip_prefix('/')) {
+            return format!("~/{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn collect_hidden_terminal_entries(
+    cached: &[TermInfo],
+    open_termd_ids: &HashSet<String>,
+    fleet: &FleetBridge,
+    kill_arm: &ArmedKillState,
+    now: Instant,
+    home: Option<&str>,
+) -> Vec<DockHiddenTerminalEntry> {
+    let mut entries: Vec<DockHiddenTerminalEntry> = cached
+        .iter()
+        .filter(|info| !open_termd_ids.contains(&info.id))
+        .map(|info| {
+            let title = if info.title.trim().is_empty() {
+                info.id.clone()
+            } else {
+                info.title.trim().to_owned()
+            };
+            let status_badge = fleet.badge_for_terminal(Some(&info.id), &title);
+            DockHiddenTerminalEntry {
+                termd_id: info.id.clone(),
+                title,
+                subtitle: shorten_cwd_for_dock(&info.cwd, home),
+                status_badge,
+                kill_armed_progress: kill_arm.hidden_progress(&info.id, now),
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| a.termd_id.cmp(&b.termd_id));
+    entries
 }
 
 /// Launch the `glyph-host` multi-output winit + wgpu event loop.
@@ -5989,5 +6603,67 @@ mod tests {
         assert!(detail.contains("elapsed=420ms"), "{detail}");
         assert!(detail.contains("log=/tmp/apps/vscodium.log"), "{detail}");
         assert!(detail.contains("Missing X server or $DISPLAY"), "{detail}");
+    }
+
+    #[test]
+    fn shorten_cwd_and_collect_hidden_terminal_entries_filter_open_and_carry_kill_arm() {
+        assert_eq!(
+            shorten_cwd_for_dock("/var/example-user", Some("/var/example-user")),
+            "~"
+        );
+        assert_eq!(
+            shorten_cwd_for_dock("/var/example-user/dev/glyph", Some("/var/example-user/")),
+            "~/dev/glyph"
+        );
+        assert_eq!(
+            shorten_cwd_for_dock("/var/example-user2/x", Some("/var/example-user")),
+            "/var/example-user2/x"
+        );
+        assert_eq!(shorten_cwd_for_dock("  ", Some("/var/example-user")), "");
+
+        let mk_info = |id: &str, title: &str, cwd: &str| TermInfo {
+            id: id.to_owned(),
+            handle: 0,
+            pid: 123,
+            argv: vec!["zsh".to_owned()],
+            cwd: cwd.to_owned(),
+            cols: 80,
+            rows: 24,
+            title: title.to_owned(),
+            alt: false,
+            seq: 0,
+            created_at: 0,
+            subscribers: Default::default(),
+            owner: None,
+        };
+        let cached = vec![
+            mk_info("t-open", "editor", "/var/example-user/dev"),
+            mk_info("t-hid-b", "", "/var/example-user/dev/repo"),
+            mk_info("t-hid-a", "worker", "/var/example-user"),
+        ];
+        let open: HashSet<String> = ["t-open".to_owned()].into_iter().collect();
+        let fleet = FleetBridge::disabled();
+        let mut arm = ArmedKillState::new();
+        let t0 = Instant::now();
+        arm.trigger(ArmedKillTarget::HiddenTerminal("t-hid-b".to_owned()), t0);
+
+        let hidden = collect_hidden_terminal_entries(
+            &cached,
+            &open,
+            &fleet,
+            &arm,
+            t0 + Duration::from_millis(750),
+            Some("/var/example-user"),
+        );
+        assert_eq!(hidden.len(), 2);
+        assert_eq!(hidden[0].termd_id, "t-hid-a");
+        assert_eq!(hidden[0].title, "worker");
+        assert_eq!(hidden[0].subtitle, "~");
+        assert_eq!(hidden[0].kill_armed_progress, 0.0);
+
+        assert_eq!(hidden[1].termd_id, "t-hid-b");
+        assert_eq!(hidden[1].title, "t-hid-b");
+        assert_eq!(hidden[1].subtitle, "~/dev/repo");
+        assert!((hidden[1].kill_armed_progress - 0.75).abs() < 1e-3);
     }
 }

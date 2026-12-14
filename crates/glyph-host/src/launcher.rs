@@ -2145,6 +2145,34 @@ impl TrackedProcessRegistry {
             .collect()
     }
 
+    /// Resolve `pid` (e.g. a Wayland client peer PID) to the tracked child PID that owns it,
+    /// checking exact tracked PIDs first and then (on Unix) its process group ID (`getpgid`)
+    /// because every tracked child runs in its own process group (`process_group(0)`). Returns
+    /// `None` for any PID not owned by this registry.
+    pub fn resolve_tracked_pid(&mut self, pid: u32) -> Option<u32> {
+        self.reap_internal();
+        if self.processes.contains_key(&pid) || self.terminating.contains_key(&pid) {
+            return Some(pid);
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(raw_pid) = i32::try_from(pid) {
+                if raw_pid > 0 {
+                    // SAFETY: `libc::getpgid` is a read-only POSIX query taking a positive `pid_t`.
+                    let pgid = unsafe { libc::getpgid(raw_pid) };
+                    if let Ok(pgid_u32) = u32::try_from(pgid) {
+                        if self.processes.contains_key(&pgid_u32)
+                            || self.terminating.contains_key(&pgid_u32)
+                        {
+                            return Some(pgid_u32);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Terminate one process currently tracked by this registry by exact PID (signaling its whole
     /// process group). A first call sends `SIGTERM`; calling again while still live escalates to
     /// `SIGKILL`. Refuses any PID not owned by this registry.
@@ -2466,6 +2494,12 @@ impl AppLauncher {
     /// Reap exited processes and return metadata for currently running tracked children.
     pub fn list_running(&mut self) -> Vec<TrackedAppInfo> {
         self.registry.list_running()
+    }
+
+    /// Resolve `pid` (direct child or process-group member) to the tracked child PID owned by this
+    /// launcher, or `None` if `pid` does not belong to any tracked child.
+    pub fn resolve_tracked_pid(&mut self, pid: u32) -> Option<u32> {
+        self.registry.resolve_tracked_pid(pid)
     }
 
     /// Terminate one tracked child process by exact PID (refuses untracked PIDs).
@@ -3814,5 +3848,23 @@ NoDisplay=true
         assert_eq!(fs::read_to_string(&pre_existing).unwrap(), "prior run");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_tracked_pid_matches_direct_child_and_pgid_and_refuses_untracked() {
+        let mut reg = TrackedProcessRegistry::new();
+        // Never resolves our own process or PID 1 (untracked).
+        assert_eq!(reg.resolve_tracked_pid(std::process::id()), None);
+        assert_eq!(reg.resolve_tracked_pid(1), None);
+
+        let info = reg
+            .spawn_native_app(&["sleep".to_owned(), "30".to_owned()])
+            .expect("spawn sleep");
+        assert_eq!(reg.resolve_tracked_pid(info.pid), Some(info.pid));
+
+        reg.kill_pid(info.pid).expect("kill tracked sleep");
+        let _ = reg.wait_terminating_for_test();
+        assert_eq!(reg.resolve_tracked_pid(info.pid), None);
     }
 }

@@ -538,6 +538,8 @@ pub struct WaylandManager {
     child_to_root: HashMap<SurfaceKey, SurfaceKey>,
     /// Each parent's current subsurfaces (to drop children a newer tree no longer lists).
     tree_children: HashMap<SurfaceKey, Vec<SurfaceKey>>,
+    /// Peer PIDs observed on `ClientConnected` (cleaned up on `ClientDisconnected`).
+    client_pids: HashMap<ClientId, u32>,
     epoch: Instant,
 }
 
@@ -551,6 +553,7 @@ impl WaylandManager {
             surfaces: HashMap::new(),
             child_to_root: HashMap::new(),
             tree_children: HashMap::new(),
+            client_pids: HashMap::new(),
             epoch: Instant::now(),
         }
     }
@@ -698,6 +701,12 @@ impl WaylandManager {
         self.surfaces.len()
     }
 
+    /// Peer OS PID reported when `client` connected to the nested Wayland compositor, if known.
+    #[must_use]
+    pub fn client_pid(&self, client: ClientId) -> Option<u32> {
+        self.client_pids.get(&client).copied()
+    }
+
     /// The toplevel a surface belongs to (itself for a toplevel).
     #[must_use]
     pub fn root_of(&self, key: SurfaceKey) -> SurfaceKey {
@@ -762,6 +771,9 @@ impl WaylandManager {
                 }
             }
             WaylandEvent::ClientConnected { client, pid } => {
+                if let Some(p) = pid {
+                    self.client_pids.insert(client, p);
+                }
                 WaylandRoute::ClientConnected { client, pid }
             }
             WaylandEvent::ClientError {
@@ -774,6 +786,7 @@ impl WaylandManager {
                 reason,
             },
             WaylandEvent::ClientDisconnected { client } => {
+                self.client_pids.remove(&client);
                 self.child_to_root.retain(|k, _| k.client != client);
                 self.tree_children.retain(|k, _| k.client != client);
                 let gone = self.take_client(client);
@@ -4038,5 +4051,28 @@ mod m4_tests {
         assert_eq!((rects[0].width, rects[0].height), (150.0, 110.0));
         // Point at (140, 80) is outside initial 100x100 but inside updated 150x110 geometry.
         assert_eq!(p.pointer_target_at(140.0, 80.0), (key(11), 120.0, 60.0));
+    }
+
+    #[test]
+    fn wayland_manager_tracks_and_clears_client_pids() {
+        let mut mgr = WaylandManager::disabled();
+        let client = ClientId(7);
+        assert_eq!(mgr.client_pid(client), None);
+
+        let route = mgr.route(WaylandEvent::ClientConnected {
+            client,
+            pid: Some(4242),
+        });
+        assert!(matches!(
+            route,
+            WaylandRoute::ClientConnected {
+                client: ClientId(7),
+                pid: Some(4242)
+            }
+        ));
+        assert_eq!(mgr.client_pid(client), Some(4242));
+
+        let _ = mgr.route(WaylandEvent::ClientDisconnected { client });
+        assert_eq!(mgr.client_pid(client), None);
     }
 }

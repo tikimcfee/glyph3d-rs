@@ -73,6 +73,34 @@ pub struct DockSurfaceEntry {
     /// Optional compact live status pill (e.g. local fleet agent state): `(label, sRGB RGBA)`.
     #[serde(default)]
     pub status_badge: Option<(String, [f32; 4])>,
+    /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
+    #[serde(default)]
+    pub kill_armed_progress: f32,
+}
+
+/// One live detached `g3d-termd` terminal shown in the dock sidebar's `HIDDEN` section.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockHiddenTerminalEntry {
+    /// Stable `g3d-termd` session identifier (used in `dock:attach:<id>` and `dock:kill_hidden:<id>`).
+    pub termd_id: String,
+    /// Display title (live terminal title or `termd_id` fallback).
+    pub title: String,
+    /// Optional compact subtitle (e.g. shortened working directory).
+    #[serde(default)]
+    pub subtitle: String,
+    /// Optional compact live status pill (e.g. local fleet agent state): `(label, sRGB RGBA)`.
+    #[serde(default)]
+    pub status_badge: Option<(String, [f32; 4])>,
+    /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
+    #[serde(default)]
+    pub kill_armed_progress: f32,
+}
+
+/// Visible row capacities reported by [`build_dock_sidebar_with_capacities`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockListCapacities {
+    pub open_surfaces: usize,
+    pub hidden_terminals: usize,
 }
 
 /// Data model for the expanded Stage dock sidebar surface.
@@ -96,6 +124,12 @@ pub struct DockSidebarModel {
     /// First visible row index in `surfaces` (for wheel scrolling).
     #[serde(default)]
     pub surface_scroll: usize,
+    /// Live detached `g3d-termd` terminals in this namespace not currently open on Stage.
+    #[serde(default)]
+    pub hidden_terminals: Vec<DockHiddenTerminalEntry>,
+    /// First visible row index in `hidden_terminals` (for wheel scrolling).
+    #[serde(default)]
+    pub hidden_scroll: usize,
     /// True while dragging the dock header to move Left <-> Right.
     #[serde(default)]
     pub moving: bool,
@@ -274,13 +308,25 @@ pub fn build_dock_sidebar_with_capacity(
     size: (f32, f32),
     theme: &ThemeTokens,
 ) -> (UiDrawList, usize) {
+    let (dl, caps) = build_dock_sidebar_with_capacities(model, size, theme);
+    (dl, caps.open_surfaces)
+}
+
+/// Build the expanded Stage dock sidebar and return exact visible row capacities for both the
+/// `OPEN SURFACES` list and the `HIDDEN` detached-terminals list.
+#[must_use]
+pub fn build_dock_sidebar_with_capacities(
+    model: &DockSidebarModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> (UiDrawList, DockListCapacities) {
     let w = clean_non_neg(size.0);
     let h = clean_non_neg(size.1);
     let bounds = (w, h);
     let mut dl = UiDrawList::new(w, h);
-    let mut surface_capacity = 0usize;
+    let mut capacities = DockListCapacities::default();
     let Some(panel_rect) = clip_to_bounds([0.0, 0.0, w, h], bounds) else {
-        return (dl, 0);
+        return (dl, capacities);
     };
 
     // Main sidebar panel background.
@@ -681,23 +727,58 @@ pub fn build_dock_sidebar_with_capacity(
         y += 1.0 + section_gap;
     }
 
-    // ── 6. Scrollable open Stage content / surfaces list ─────────────────────────────────────
+    // ── 6. Scrollable open Stage content / surfaces list (+ optional HIDDEN terminals list) ──
     if y + caption_h + 16.0 <= max_y && cw >= 24.0 {
-        let list_header_y = y;
-        y += caption_h + 4.0;
-        let list_h = (max_y - y).max(0.0);
-        let list_rect = [content_x, y, cw, list_h];
-
         let list_pad = 4.0_f32;
-        let row_h = 28.0_f32;
+        let open_row_h = 28.0_f32;
+        let hidden_row_h = 30.0_f32;
         let row_gap = 4.0_f32;
-        let inner_list_h = (list_h - list_pad * 2.0).max(0.0);
-        let max_visible = if inner_list_h >= row_h {
-            ((inner_list_h + row_gap) / (row_h + row_gap)).floor() as usize
+        let open_header_h = caption_h + 4.0;
+        let hidden_chrome_h = 6.0 + 1.0 + 6.0 + caption_h + 4.0;
+        let min_open_box = list_pad * 2.0 + open_row_h;
+        let min_hidden_box = list_pad * 2.0 + hidden_row_h;
+        let total_avail = (max_y - y).max(0.0);
+
+        let (open_list_h, hidden_list_h) = if !model.hidden_terminals.is_empty()
+            && total_avail >= open_header_h + min_open_box + hidden_chrome_h + min_hidden_box
+        {
+            let boxes_budget = (total_avail - open_header_h - hidden_chrome_h).max(0.0);
+            let open_count = model.surfaces.len().max(1) as f32;
+            let hidden_count = model.hidden_terminals.len() as f32;
+            let desired_open =
+                open_count * open_row_h + (open_count - 1.0).max(0.0) * row_gap + list_pad * 2.0;
+            let desired_hidden = hidden_count * hidden_row_h
+                + (hidden_count - 1.0).max(0.0) * row_gap
+                + list_pad * 2.0;
+            let max_hidden = (boxes_budget - min_open_box).max(min_hidden_box);
+            let hidden_h = if desired_open + desired_hidden <= boxes_budget {
+                desired_hidden.clamp(min_hidden_box, max_hidden)
+            } else {
+                let share = (boxes_budget * 0.42).max(min_hidden_box);
+                let spare_after_open =
+                    (boxes_budget - desired_open.max(min_open_box)).max(min_hidden_box);
+                desired_hidden
+                    .min(share.max(spare_after_open))
+                    .clamp(min_hidden_box, max_hidden)
+            };
+            let open_h = (boxes_budget - hidden_h).max(min_open_box);
+            (open_h, hidden_h)
+        } else {
+            ((total_avail - open_header_h).max(0.0), 0.0)
+        };
+
+        let list_header_y = y;
+        y += open_header_h;
+        let list_rect = [content_x, y, cw, open_list_h];
+        y += open_list_h;
+
+        let inner_list_h = (open_list_h - list_pad * 2.0).max(0.0);
+        let max_visible = if inner_list_h >= open_row_h {
+            ((inner_list_h + row_gap) / (open_row_h + row_gap)).floor() as usize
         } else {
             0
         };
-        surface_capacity = max_visible;
+        capacities.open_surfaces = max_visible;
         let total = model.surfaces.len();
         let start = clamp_surface_scroll(model.surface_scroll, total, max_visible);
         let end = (start + max_visible).min(total);
@@ -762,10 +843,19 @@ pub fn build_dock_sidebar_with_capacity(
                 let mut ry = lr[1] + list_pad;
 
                 for entry in &model.surfaces[start..end] {
-                    let Some(rr) = clip_to_bounds([row_x, ry, row_w, row_h], bounds) else {
+                    let Some(rr) = clip_to_bounds([row_x, ry, row_w, open_row_h], bounds) else {
                         break;
                     };
-                    let (rfill, rborder, bw) = if entry.urgent {
+                    let armed_progress = if entry.kill_armed_progress.is_finite()
+                        && entry.kill_armed_progress > 0.0
+                    {
+                        entry.kill_armed_progress.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let (rfill, rborder, bw) = if armed_progress > 0.0 {
+                        ([0.95, 0.25, 0.12, 0.28], [0.98, 0.48, 0.14, 1.0], 1.75)
+                    } else if entry.urgent {
                         (
                             theme.border_urgent.with_alpha(0.24).0,
                             theme.border_urgent.0,
@@ -795,19 +885,41 @@ pub fn build_dock_sidebar_with_capacity(
                         corners: 0,
                         z: 0.1,
                     });
+                    // Depleting hazard progress bar along bottom edge when kill-armed.
+                    if armed_progress > 0.0 && rr[2] > 6.0 && rr[3] > 6.0 {
+                        let bar_w = ((rr[2] - 4.0) * armed_progress).max(2.0);
+                        if let Some(bar_r) =
+                            clip_to_bounds([rr[0] + 2.0, rr[1] + rr[3] - 3.0, bar_w, 2.5], bounds)
+                        {
+                            dl.rects.push(UiRect {
+                                rect: bar_r,
+                                fill: [1.0, 0.72, 0.12, 0.95],
+                                border: [0.0; 4],
+                                border_width: 0.0,
+                                radius: safe_radius(1.0, bar_r),
+                                corners: 0,
+                                z: 0.18,
+                            });
+                        }
+                    }
                     // Row click target (focus/jump); close button is pushed after so it wins hit_test.
                     dl.hit_boxes.push(UiHitBox {
                         id: format!("dock:win:{}", entry.window_id),
                         rect: rr,
                     });
 
-                    // Focused/urgent left accent strip.
-                    if (entry.focused || entry.urgent) && rr[2] > 12.0 && rr[3] > 8.0 {
+                    // Focused/urgent/armed left accent strip.
+                    if (armed_progress > 0.0 || entry.focused || entry.urgent)
+                        && rr[2] > 12.0
+                        && rr[3] > 8.0
+                    {
                         let strip = [rr[0] + 2.5, rr[1] + 4.0, 2.5, (rr[3] - 8.0).max(2.0)];
                         if let Some(sr) = clip_to_bounds(strip, bounds) {
                             dl.rects.push(UiRect {
                                 rect: sr,
-                                fill: if entry.urgent {
+                                fill: if armed_progress > 0.0 {
+                                    [1.0, 0.72, 0.12, 1.0]
+                                } else if entry.urgent {
                                     theme.border_urgent.0
                                 } else {
                                     theme.accent.0
@@ -822,7 +934,7 @@ pub fn build_dock_sidebar_with_capacity(
                     }
 
                     let mut left_cursor = rr[0]
-                        + if entry.focused || entry.urgent {
+                        + if armed_progress > 0.0 || entry.focused || entry.urgent {
                             8.0
                         } else {
                             5.0
@@ -991,7 +1103,7 @@ pub fn build_dock_sidebar_with_capacity(
                         dl.texts.push(UiText {
                             pos: [left_cursor, text_y_centered(rr, small_px)],
                             text: display_title,
-                            color: if entry.focused {
+                            color: if entry.focused || armed_progress > 0.0 {
                                 theme.text_primary.0
                             } else if entry.on_active_workspace {
                                 theme.text_primary.with_alpha(0.84).0
@@ -1004,7 +1116,305 @@ pub fn build_dock_sidebar_with_capacity(
                         });
                     }
 
-                    ry += row_h + row_gap;
+                    ry += open_row_h + row_gap;
+                }
+            }
+        }
+
+        // ── 6b. Optional HIDDEN detached `g3d-termd` terminals section ────────────────────────
+        if hidden_list_h >= min_hidden_box && !model.hidden_terminals.is_empty() {
+            y += 6.0;
+            if let Some(div) = clip_to_bounds([content_x, y, cw, 1.0], bounds) {
+                dl.rects.push(UiRect {
+                    rect: div,
+                    fill: theme.border_subtle.with_alpha(0.55).0,
+                    border: [0.0; 4],
+                    border_width: 0.0,
+                    radius: 0.0,
+                    corners: 0,
+                    z: 0.08,
+                });
+            }
+            y += 7.0;
+
+            let hidden_header_y = y;
+            y += caption_h + 4.0;
+            let hidden_rect = [content_x, y, cw, hidden_list_h];
+
+            let inner_hidden_h = (hidden_list_h - list_pad * 2.0).max(0.0);
+            let max_hidden_visible = if inner_hidden_h >= hidden_row_h {
+                ((inner_hidden_h + row_gap) / (hidden_row_h + row_gap)).floor() as usize
+            } else {
+                0
+            };
+            capacities.hidden_terminals = max_hidden_visible;
+            let total_hidden = model.hidden_terminals.len();
+            let h_start =
+                clamp_surface_scroll(model.hidden_scroll, total_hidden, max_hidden_visible);
+            let h_end = (h_start + max_hidden_visible).min(total_hidden);
+
+            let hidden_meta = if total_hidden > max_hidden_visible && max_hidden_visible > 0 {
+                format!("{}-{}/{}", h_start + 1, h_end, total_hidden)
+            } else {
+                format!("{total_hidden}")
+            };
+            let h_meta_w = approx_text_width(&hidden_meta, caption_px);
+            dl.texts.push(UiText {
+                pos: [content_x, hidden_header_y],
+                text: "HIDDEN".to_owned(),
+                color: theme.text_muted.0,
+                font_px: caption_px,
+                max_width: Some((cw - h_meta_w - 6.0).max(0.0)),
+                z: 0.2,
+            });
+            if cw > h_meta_w + 8.0 {
+                dl.texts.push(UiText {
+                    pos: [(content_x + cw - h_meta_w).max(content_x), hidden_header_y],
+                    text: hidden_meta,
+                    color: theme.text_muted.0,
+                    font_px: caption_px,
+                    max_width: Some(h_meta_w + 2.0),
+                    z: 0.2,
+                });
+            }
+
+            if let Some(hlr) = clip_to_bounds(hidden_rect, bounds) {
+                dl.rects.push(UiRect {
+                    rect: hlr,
+                    fill: theme.bg_panel.with_alpha(0.45).0,
+                    border: theme.border_subtle.with_alpha(0.55).0,
+                    border_width: safe_border(1.0, hlr),
+                    radius: safe_radius(theme.radius_sm, hlr),
+                    corners: 0,
+                    z: 0.06,
+                });
+                dl.hit_boxes.push(UiHitBox {
+                    id: "dock:hidden_list".to_owned(),
+                    rect: hlr,
+                });
+
+                let row_x = hlr[0] + list_pad;
+                let row_w = (hlr[2] - list_pad * 2.0).max(0.0);
+                let mut ry = hlr[1] + list_pad;
+
+                for entry in &model.hidden_terminals[h_start..h_end] {
+                    let Some(rr) = clip_to_bounds([row_x, ry, row_w, hidden_row_h], bounds) else {
+                        break;
+                    };
+                    let armed_progress = if entry.kill_armed_progress.is_finite()
+                        && entry.kill_armed_progress > 0.0
+                    {
+                        entry.kill_armed_progress.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let (rfill, rborder, bw) = if armed_progress > 0.0 {
+                        ([0.95, 0.22, 0.12, 0.30], [0.98, 0.48, 0.14, 1.0], 1.75)
+                    } else {
+                        (
+                            theme.bg_panel.with_alpha(0.75).0,
+                            theme.border_subtle.with_alpha(0.55).0,
+                            1.0,
+                        )
+                    };
+                    dl.rects.push(UiRect {
+                        rect: rr,
+                        fill: rfill,
+                        border: rborder,
+                        border_width: safe_border(bw, rr),
+                        radius: safe_radius(theme.radius_sm, rr),
+                        corners: 0,
+                        z: 0.1,
+                    });
+                    if armed_progress > 0.0 && rr[2] > 6.0 && rr[3] > 6.0 {
+                        let bar_w = ((rr[2] - 4.0) * armed_progress).max(2.0);
+                        if let Some(bar_r) =
+                            clip_to_bounds([rr[0] + 2.0, rr[1] + rr[3] - 3.0, bar_w, 2.5], bounds)
+                        {
+                            dl.rects.push(UiRect {
+                                rect: bar_r,
+                                fill: [1.0, 0.72, 0.12, 0.95],
+                                border: [0.0; 4],
+                                border_width: 0.0,
+                                radius: safe_radius(1.0, bar_r),
+                                corners: 0,
+                                z: 0.18,
+                            });
+                        }
+                    }
+
+                    // Row click re-attaches live PTY; kill button pushed after so it wins hit_test.
+                    dl.hit_boxes.push(UiHitBox {
+                        id: format!("dock:attach:{}", entry.termd_id),
+                        rect: rr,
+                    });
+
+                    // Subtle muted left bar (amber when armed for permanent kill).
+                    if rr[2] > 12.0 && rr[3] > 8.0 {
+                        let strip = [rr[0] + 2.5, rr[1] + 5.0, 2.5, (rr[3] - 10.0).max(2.0)];
+                        if let Some(sr) = clip_to_bounds(strip, bounds) {
+                            dl.rects.push(UiRect {
+                                rect: sr,
+                                fill: if armed_progress > 0.0 {
+                                    [1.0, 0.72, 0.12, 1.0]
+                                } else {
+                                    theme.text_muted.with_alpha(0.45).0
+                                },
+                                border: [0.0; 4],
+                                border_width: 0.0,
+                                radius: safe_radius(1.25, sr),
+                                corners: 0,
+                                z: 0.15,
+                            });
+                        }
+                    }
+
+                    let left_cursor = rr[0] + 8.0;
+                    let mut right_cursor = rr[0] + rr[2] - 4.0;
+
+                    // Right-side permanent-kill button (2-step confirm: armed renders hazard `KILL`).
+                    let kill_h = (rr[3] - 10.0).clamp(12.0, 18.0);
+                    let kill_w = if armed_progress > 0.0 && rr[2] > 84.0 {
+                        34.0
+                    } else {
+                        kill_h
+                    };
+                    if right_cursor - kill_w > left_cursor + 24.0 {
+                        let kx = right_cursor - kill_w;
+                        let ky = rr[1] + (rr[3] - kill_h) * 0.5;
+                        if let Some(kr) = clip_to_bounds([kx, ky, kill_w, kill_h], bounds) {
+                            let (kfill, kborder, ktext_color, klabel, kfont) =
+                                if armed_progress > 0.0 {
+                                    let lbl = if kr[2] >= 28.0 { "KILL" } else { "!" };
+                                    (
+                                        [0.92, 0.20, 0.14, 0.92],
+                                        [1.0, 0.76, 0.18, 1.0],
+                                        theme.text_primary.0,
+                                        lbl,
+                                        caption_px.min(kr[3] * 0.72).max(8.0),
+                                    )
+                                } else {
+                                    (
+                                        theme.bg_bar.with_alpha(0.85).0,
+                                        theme.border_subtle.with_alpha(0.75).0,
+                                        theme.text_muted.0,
+                                        "×",
+                                        (kr[3] * 0.72).clamp(8.0, small_px),
+                                    )
+                                };
+                            dl.rects.push(UiRect {
+                                rect: kr,
+                                fill: kfill,
+                                border: kborder,
+                                border_width: safe_border(
+                                    if armed_progress > 0.0 { 1.25 } else { 1.0 },
+                                    kr,
+                                ),
+                                radius: safe_radius(3.0, kr),
+                                corners: 0,
+                                z: 0.16,
+                            });
+                            let est_w = approx_text_width(klabel, kfont);
+                            let tx = kr[0] + ((kr[2] - est_w).max(0.0) * 0.5);
+                            dl.texts.push(UiText {
+                                pos: [tx, text_y_centered(kr, kfont)],
+                                text: klabel.to_owned(),
+                                color: ktext_color,
+                                font_px: kfont,
+                                max_width: Some(kr[2]),
+                                z: 0.25,
+                            });
+                            dl.hit_boxes.push(UiHitBox {
+                                id: format!("dock:kill_hidden:{}", entry.termd_id),
+                                rect: kr,
+                            });
+                        }
+                        right_cursor = kx - 4.0;
+                    }
+
+                    // Optional live agent/status pill right before kill button.
+                    if let Some((badge_label, badge_color)) = entry
+                        .status_badge
+                        .as_ref()
+                        .filter(|(l, _)| !l.trim().is_empty())
+                    {
+                        let bw_pill = (approx_text_width(badge_label.trim(), caption_px) + 8.0)
+                            .clamp(22.0, 52.0);
+                        if right_cursor - bw_pill > left_cursor + 36.0 {
+                            let bx = right_cursor - bw_pill;
+                            let bh = (rr[3] - 12.0).max(12.0);
+                            let by = rr[1] + (rr[3] - bh) * 0.5;
+                            if let Some(br) = clip_to_bounds([bx, by, bw_pill, bh], bounds) {
+                                let c = clean_color(*badge_color);
+                                dl.rects.push(UiRect {
+                                    rect: br,
+                                    fill: [c[0], c[1], c[2], 0.22],
+                                    border: [c[0], c[1], c[2], 0.85],
+                                    border_width: safe_border(1.0, br),
+                                    radius: safe_radius(3.0, br),
+                                    corners: 0,
+                                    z: 0.15,
+                                });
+                                dl.texts.push(UiText {
+                                    pos: [br[0] + 4.0, text_y_centered(br, caption_px)],
+                                    text: badge_label.trim().to_owned(),
+                                    color: [c[0], c[1], c[2], 1.0],
+                                    font_px: caption_px,
+                                    max_width: Some((br[2] - 8.0).max(0.0)),
+                                    z: 0.22,
+                                });
+                            }
+                            right_cursor = bx - 4.0;
+                        }
+                    }
+
+                    // Title + optional muted CWD subtitle stacked cleanly inside row.
+                    let title_w = (right_cursor - left_cursor).max(0.0);
+                    if title_w > 6.0 {
+                        let title_text = if entry.title.trim().is_empty() {
+                            entry.termd_id.clone()
+                        } else {
+                            entry.title.clone()
+                        };
+                        let sub = entry.subtitle.trim();
+                        let two_line = !sub.is_empty() && rr[3] >= small_px + caption_px + 4.0;
+                        let title_color = if armed_progress > 0.0 {
+                            theme.text_primary.0
+                        } else {
+                            theme.text_primary.with_alpha(0.76).0
+                        };
+                        if two_line {
+                            let top_y = rr[1] + 2.5;
+                            let sub_y = (top_y + small_px + 1.5).min(rr[1] + rr[3] - caption_px);
+                            dl.texts.push(UiText {
+                                pos: [left_cursor, top_y],
+                                text: title_text,
+                                color: title_color,
+                                font_px: small_px,
+                                max_width: Some(title_w),
+                                z: 0.22,
+                            });
+                            dl.texts.push(UiText {
+                                pos: [left_cursor, sub_y],
+                                text: sub.to_owned(),
+                                color: theme.text_muted.with_alpha(0.85).0,
+                                font_px: caption_px,
+                                max_width: Some(title_w),
+                                z: 0.22,
+                            });
+                        } else {
+                            dl.texts.push(UiText {
+                                pos: [left_cursor, text_y_centered(rr, small_px)],
+                                text: title_text,
+                                color: title_color,
+                                font_px: small_px,
+                                max_width: Some(title_w),
+                                z: 0.22,
+                            });
+                        }
+                    }
+
+                    ry += hidden_row_h + row_gap;
                 }
             }
         }
@@ -1070,7 +1480,7 @@ pub fn build_dock_sidebar_with_capacity(
         }
     }
 
-    (dl, surface_capacity)
+    (dl, capacities)
 }
 
 /// Build the compact vertically centered edge pull-tab shown when the dock sidebar is collapsed.
@@ -1178,6 +1588,7 @@ mod tests {
                     floating: false,
                     inactive_tab: false,
                     status_badge: Some(("RUN".into(), [0.2, 0.8, 0.5, 1.0])),
+                    kill_armed_progress: 0.0,
                 },
                 DockSurfaceEntry {
                     window_id: 11,
@@ -1191,6 +1602,7 @@ mod tests {
                     floating: false,
                     inactive_tab: true,
                     status_badge: None,
+                    kill_armed_progress: 0.0,
                 },
                 DockSurfaceEntry {
                     window_id: 12,
@@ -1204,9 +1616,12 @@ mod tests {
                     floating: true,
                     inactive_tab: false,
                     status_badge: None,
+                    kill_armed_progress: 0.0,
                 },
             ],
             surface_scroll: 0,
+            hidden_terminals: Vec::new(),
+            hidden_scroll: 0,
             moving: false,
             resizing: false,
         }
@@ -1311,6 +1726,7 @@ mod tests {
                 floating: false,
                 inactive_tab: false,
                 status_badge: None,
+                kill_armed_progress: 0.0,
             })
             .collect();
         model.surface_scroll = 999; // Overshoot must clamp cleanly to final page.
@@ -1436,5 +1852,57 @@ mod tests {
             (pill_center - text_center).abs() < 1.0,
             "pill center {pill_center} vs text center {text_center}"
         );
+    }
+
+    #[test]
+    fn dock_hidden_section_and_armed_kill_rows_validate_and_preserve_hit_precedence() {
+        let theme = ThemeTokens::dark();
+        let mut model = sample_model(DockSide::Left);
+        model.notice = None;
+        model.surfaces[0].kill_armed_progress = 0.72;
+        model.hidden_terminals = (0..6)
+            .map(|i| DockHiddenTerminalEntry {
+                termd_id: format!("stage-99-{i}"),
+                title: format!("worker-{i}"),
+                subtitle: format!("~/dev/proj-{i}"),
+                status_badge: (i == 0).then(|| ("WAIT".into(), [0.95, 0.75, 0.2, 1.0])),
+                kill_armed_progress: if i == 1 { 0.55 } else { 0.0 },
+            })
+            .collect();
+
+        for (w, h) in [
+            (240.0, 900.0),
+            (180.0, 600.0),
+            (180.0, 200.0),
+            (480.0, 1200.0),
+        ] {
+            let (dl, _caps) = build_dock_sidebar_with_capacities(&model, (w, h), &theme);
+            validate_draw_list(&dl).unwrap_or_else(|e| panic!("hidden dock failed ({w}x{h}): {e}"));
+        }
+
+        let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 900.0), &theme);
+        assert!(caps.open_surfaces >= 3);
+        assert_eq!(caps.hidden_terminals, 6);
+        assert!(dl.texts.iter().any(|t| t.text == "HIDDEN"));
+        assert!(dl.texts.iter().any(|t| t.text == "KILL"));
+        assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:hidden_list"));
+
+        // Clicking left side of hidden row hits `dock:attach:<id>`, while kill button wins on right.
+        let row = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:attach:stage-99-1")
+            .expect("attach hit box");
+        assert_eq!(
+            dl.hit_test(row.rect[0] + 14.0, row.rect[1] + row.rect[3] * 0.5),
+            Some("dock:attach:stage-99-1")
+        );
+        let kill_btn = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:kill_hidden:stage-99-1")
+            .expect("kill hidden hit box");
+        let (kx, ky) = center_of(kill_btn.rect);
+        assert_eq!(dl.hit_test(kx, ky), Some("dock:kill_hidden:stage-99-1"));
     }
 }
