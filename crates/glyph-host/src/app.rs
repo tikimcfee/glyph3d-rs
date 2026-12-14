@@ -4259,6 +4259,7 @@ impl StageApp {
                     clip: pw.clip,
                     focused: pw.focused,
                     urgent: pw.urgent,
+                    kill_arm_progress: 0.0,
                     opacity: pw.opacity,
                     title_bar: (!pw.fullscreen).then_some(&pw.title_bar),
                     content,
