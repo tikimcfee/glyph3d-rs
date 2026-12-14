@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
-use glyph_font::{TextureBacking, TextureDirty, TEXTURE_WIDTH, U32S_PER_TEXEL};
+use glyph_font::{BandedSlugBuffer, TextureBacking, TextureDirty, TEXTURE_WIDTH, U32S_PER_TEXEL};
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{DebugOverlayFlags, StageShaderKind};
 use glyph_ui::ThemeTokens;
@@ -235,16 +235,10 @@ struct OwnedTexture {
 
 /// The atlas's two 4×4 banded Slug textures on the GPU and their bind group.
 struct GlyphTextures {
+    banded: BandedSlugBuffer,
     curves: wgpu::Texture,
     glyphmap: wgpu::Texture,
     bind_group: wgpu::BindGroup,
-    curve_data: Vec<u32>,
-    curve_rows: u32,
-    curve_texels: u32,
-    curve_gen: u64,
-    map_data: Vec<u32>,
-    map_rows: u32,
-    map_gen: u64,
     synced_slots: u32,
 }
 
@@ -478,42 +472,23 @@ impl StageCompositor {
         });
 
         let glyphs = {
-            let curve_rows = 4u32;
-            let map_rows = 2u32;
-            let curve_data = vec![0u32; (TEXTURE_WIDTH * curve_rows * U32S_PER_TEXEL) as usize];
-            let map_data = vec![0u32; (TEXTURE_WIDTH * map_rows * U32S_PER_TEXEL) as usize];
+            let banded = BandedSlugBuffer::new(4, 2);
             let curves = create_uint_texture(
                 gpu,
                 "glyph-compose banded slug curves",
-                Some(TextureBacking {
-                    data: &curve_data,
-                    width: TEXTURE_WIDTH,
-                    height: curve_rows,
-                    generation: 0,
-                }),
+                Some(banded.curve_texture()),
             );
             let glyphmap = create_uint_texture(
                 gpu,
                 "glyph-compose banded slug glyphmap",
-                Some(TextureBacking {
-                    data: &map_data,
-                    width: TEXTURE_WIDTH,
-                    height: map_rows,
-                    generation: 0,
-                }),
+                Some(banded.glyphmap_texture()),
             );
             let bind_group = glyph_bind_group(device, &glyph_bgl, &curves, &glyphmap);
             let mut g = GlyphTextures {
+                banded,
                 curves,
                 glyphmap,
                 bind_group,
-                curve_data,
-                curve_rows,
-                curve_texels: 0,
-                curve_gen: 0,
-                map_data,
-                map_rows,
-                map_gen: 0,
                 synced_slots: 0,
             };
             if let Some(f) = font.as_mut() {
@@ -1092,10 +1067,19 @@ impl StageCompositor {
         } else {
             gpu.profiler.as_ref()
         };
-        for (label, load, cmds) in [
-            ("stage_world", wgpu::LoadOp::Clear(clear), &plan.world),
-            ("stage_hud", wgpu::LoadOp::Load, &plan.hud),
-        ] {
+        // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM↔DRAM
+        // load/store round-trip for a HUD-only or world-only frame; merge the colour clear into
+        // `stage_hud` when `plan.world` is empty and `plan.hud` is non-empty.
+        let mut passes: Vec<(&str, wgpu::LoadOp<wgpu::Color>, &[Cmd])> = Vec::with_capacity(2);
+        if !plan.world.is_empty() || plan.hud.is_empty() {
+            passes.push(("stage_world", wgpu::LoadOp::Clear(clear), &plan.world));
+            if !plan.hud.is_empty() {
+                passes.push(("stage_hud", wgpu::LoadOp::Load, &plan.hud));
+            }
+        } else {
+            passes.push(("stage_hud", wgpu::LoadOp::Clear(clear), &plan.hud));
+        }
+        for (label, load, cmds) in passes {
             let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
             self.encode_pass(
                 &mut encoder,
@@ -1442,15 +1426,32 @@ impl StageCompositor {
             _ => theme.bg_panel.0,
         };
         let radius = theme.radius_md;
+        // Skip the backing panel ShapeInstance when an opaque rectangular terminal slab has no
+        // title bar and its `TERM_PANEL` fill already covers `[0, 0, bw, bh]` completely.
+        let skip_backing_panel = radius <= 0.0
+            && w.title_bar.is_none()
+            && self.font.is_some()
+            && match &w.content {
+                WindowContent::Terminal {
+                    screen, cell_size, ..
+                } => {
+                    let grid_w = f32::from(screen.cols) * cell_size.0.max(0.0);
+                    let grid_h = f32::from(screen.rows) * cell_size.1.max(0.0);
+                    grid_w + 0.5 >= bw && grid_h + 0.5 >= bh
+                }
+                _ => false,
+            };
         let shapes = plan.shapes(d, |out| {
-            out.push(ShapeInstance::new(
-                [0.0, 0.0, bw, bh],
-                panel_fill,
-                [0.0; 4],
-                0.0,
-                radius,
-                z::PANEL,
-            ));
+            if !skip_backing_panel {
+                out.push(ShapeInstance::new(
+                    [0.0, 0.0, bw, bh],
+                    panel_fill,
+                    [0.0; 4],
+                    0.0,
+                    radius,
+                    z::PANEL,
+                ));
+            }
             match &w.content {
                 WindowContent::Ui(list) => {
                     push_ui_rects(list, content.x, content.y, z::CONTENT, out);
@@ -1654,7 +1655,8 @@ impl StageCompositor {
             plan.world.extend(texts);
         }
 
-        // Focus / urgent frame above everything on the slab.
+        // Focus / urgent frame above everything on the slab (skip invisible borders so TBDR
+        // GPUs do not rasterize millions of discarded full-slab SDF fragments).
         let (frame_color, frame_width) = if w.urgent {
             (theme.border_urgent.0, theme.border_width.max(1.0) * 2.0)
         } else if w.focused {
@@ -1662,17 +1664,19 @@ impl StageCompositor {
         } else {
             (theme.border_subtle.0, theme.border_width.max(1.0))
         };
-        let frame = plan.shapes(d, |out| {
-            out.push(ShapeInstance::new(
-                [0.0, 0.0, bw, bh],
-                [0.0; 4],
-                frame_color,
-                frame_width,
-                radius,
-                z::FRAME,
-            ));
-        });
-        plan.world.extend(frame);
+        if frame_color[3] > 0.0 && frame_width > 0.0 {
+            let frame = plan.shapes(d, |out| {
+                out.push(ShapeInstance::new(
+                    [0.0, 0.0, bw, bh],
+                    [0.0; 4],
+                    frame_color,
+                    frame_width,
+                    radius,
+                    z::FRAME,
+                ));
+            });
+            plan.world.extend(frame);
+        }
 
         // Unclipped popups (`xdg_popup`) float above all window slabs; deferred into `plan.popups`.
         let unclipped_base = DrawUniform::new(view_proj, model, None, opacity, 0.0, target_srgb);
@@ -1795,7 +1799,7 @@ impl StageCompositor {
                 view: target.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Store,
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),
@@ -1979,165 +1983,8 @@ fn write_texels(
     );
 }
 
-/// Encode one glyph's un-banded curves (`raw_curves`, 8 `u32` words per curve) into
-/// a packed `u8` bounding box `[bx0, by0, bx1, by1]` and flat `Rgba32Uint` texel words
-/// (`2` header texels + `4` H-bands + `4` V-bands, 1 texel / 16 B per curve entry).
-fn encode_banded_glyph_texels(
-    raw_curves: &[u32],
-    curve_start: u32,
-    curve_count: u32,
-    full_cell_domain: bool,
-) -> (u32, Vec<u32>) {
-    #[derive(Clone, Copy)]
-    struct C {
-        p0x: u32,
-        p0y: u32,
-        p1x: u32,
-        p1y: u32,
-        p2x: u32,
-        p2y: u32,
-        min_x: u32,
-        max_x: u32,
-        min_y: u32,
-        max_y: u32,
-    }
-    let n = curve_count.min(512) as usize;
-    let mut curves = Vec::with_capacity(n);
-    let mut gx0 = 65535u32;
-    let mut gy0 = 65535u32;
-    let mut gx1 = 0u32;
-    let mut gy1 = 0u32;
-    for i in 0..n {
-        let base = ((curve_start as usize) + i) * 8;
-        if base + 6 > raw_curves.len() {
-            break;
-        }
-        let p0x = raw_curves[base] & 0xFFFF;
-        let p0y = raw_curves[base + 1] & 0xFFFF;
-        let p1x = raw_curves[base + 2] & 0xFFFF;
-        let p1y = raw_curves[base + 3] & 0xFFFF;
-        let p2x = raw_curves[base + 4] & 0xFFFF;
-        let p2y = raw_curves[base + 5] & 0xFFFF;
-        let min_x = p0x.min(p1x).min(p2x);
-        let max_x = p0x.max(p1x).max(p2x);
-        let min_y = p0y.min(p1y).min(p2y);
-        let max_y = p0y.max(p1y).max(p2y);
-        gx0 = gx0.min(min_x);
-        gy0 = gy0.min(min_y);
-        gx1 = gx1.max(max_x);
-        gy1 = gy1.max(max_y);
-        curves.push(C {
-            p0x,
-            p0y,
-            p1x,
-            p1y,
-            p2x,
-            p2y,
-            min_x,
-            max_x,
-            min_y,
-            max_y,
-        });
-    }
-    let (bx0_u8, by0_u8, bx1_u8, by1_u8) = if full_cell_domain || curves.is_empty() {
-        (0u32, 0u32, 255u32, 255u32)
-    } else {
-        let x0 = (gx0 / 257).min(255);
-        let y0 = (gy0 / 257).min(255);
-        let x1 = gx1.div_ceil(257).min(255).max(x0);
-        let y1 = gy1.div_ceil(257).min(255).max(y0);
-        (x0, y0, x1, y1)
-    };
-    let bbox_u32 = bx0_u8 | (by0_u8 << 8) | (bx1_u8 << 16) | (by1_u8 << 24);
-
-    let bx0 = bx0_u8 as f32 / 255.0;
-    let by0 = by0_u8 as f32 / 255.0;
-    let bx1 = bx1_u8 as f32 / 255.0;
-    let by1 = by1_u8 as f32 / 255.0;
-    let bw = (bx1 - bx0).max(1.0 / 255.0);
-    let bh = (by1 - by0).max(1.0 / 255.0);
-    const EPS: f32 = 2e-4;
-
-    let mut h_bands: [Vec<C>; 4] = Default::default();
-    let mut v_bands: [Vec<C>; 4] = Default::default();
-
-    for &c in &curves {
-        if !(c.p0y == c.p1y && c.p1y == c.p2y) {
-            let cy0 = c.min_y as f32 / 65535.0;
-            let cy1 = c.max_y as f32 / 65535.0;
-            for (b, band) in h_bands.iter_mut().enumerate() {
-                let lo = if b == 0 {
-                    f32::NEG_INFINITY
-                } else {
-                    by0 + (b as f32) * 0.25 * bh - EPS
-                };
-                let hi = if b == 3 {
-                    f32::INFINITY
-                } else {
-                    by0 + ((b + 1) as f32) * 0.25 * bh + EPS
-                };
-                if cy1 >= lo && cy0 <= hi {
-                    band.push(c);
-                }
-            }
-        }
-        if !(c.p0x == c.p1x && c.p1x == c.p2x) {
-            let cx0 = c.min_x as f32 / 65535.0;
-            let cx1 = c.max_x as f32 / 65535.0;
-            for (b, band) in v_bands.iter_mut().enumerate() {
-                let lo = if b == 0 {
-                    f32::NEG_INFINITY
-                } else {
-                    bx0 + (b as f32) * 0.25 * bw - EPS
-                };
-                let hi = if b == 3 {
-                    f32::INFINITY
-                } else {
-                    bx0 + ((b + 1) as f32) * 0.25 * bw + EPS
-                };
-                if cx1 >= lo && cx0 <= hi {
-                    band.push(c);
-                }
-            }
-        }
-    }
-
-    for band in &mut h_bands {
-        band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_x));
-    }
-    for band in &mut v_bands {
-        band.sort_unstable_by_key(|a| std::cmp::Reverse(a.max_y));
-    }
-
-    let total_entries: usize = h_bands.iter().chain(&v_bands).map(Vec::len).sum();
-    let mut out = Vec::with_capacity((2 + total_entries) * 4);
-    let mut h_hdr = [0u32; 4];
-    let mut v_hdr = [0u32; 4];
-    let mut cursor = 0u32;
-    for (i, band) in h_bands.iter().enumerate() {
-        let cnt = band.len() as u32;
-        h_hdr[i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
-        cursor += cnt;
-    }
-    for (i, band) in v_bands.iter().enumerate() {
-        let cnt = band.len() as u32;
-        v_hdr[i] = (cursor & 0xFFFF) | ((cnt & 0xFFFF) << 16);
-        cursor += cnt;
-    }
-    out.extend_from_slice(&h_hdr);
-    out.extend_from_slice(&v_hdr);
-    for band in h_bands.iter().chain(&v_bands) {
-        for c in band {
-            out.push(c.p0x | (c.p0y << 16));
-            out.push(c.p1x | (c.p1y << 16));
-            out.push(c.p2x | (c.p2y << 16));
-            out.push(c.max_x | (c.max_y << 16));
-        }
-    }
-    (bbox_u32, out)
-}
-
-/// Encode `slot_range` from `atlas` into `glyphs`'s 4×4 banded Slug buffers and upload dirty regions.
+/// Encode `slot_range` from `atlas` into `glyphs`'s shared 4×4 banded Slug buffers and upload
+/// dirty regions.
 fn sync_banded_slots(
     gpu: &GpuContext,
     glyph_bgl: &wgpu::BindGroupLayout,
@@ -2145,114 +1992,32 @@ fn sync_banded_slots(
     slot_range: Range<u32>,
     glyphs: &mut GlyphTextures,
 ) -> u64 {
-    if slot_range.is_empty() {
+    let dirty = glyphs.banded.sync_slots(atlas, slot_range);
+    if !dirty.is_dirty() {
         return 0;
     }
-    let raw_curves = atlas.curve_texture().data;
-    let curve_lo = glyphs.curve_texels;
-    let mut curve_grew = false;
-    let mut map_grew = false;
-
-    let need_map_texels = slot_range.end as usize;
-    let cur_map_cap = (TEXTURE_WIDTH as usize) * (glyphs.map_rows as usize);
-    if need_map_texels > cur_map_cap {
-        let mut next_rows = glyphs.map_rows.max(1);
-        while (TEXTURE_WIDTH as usize) * (next_rows as usize) < need_map_texels {
-            next_rows *= 2;
-        }
-        glyphs.map_rows = next_rows;
-        glyphs.map_data.resize(
-            (TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize),
-            0,
-        );
-        glyphs.map_gen += 1;
-        map_grew = true;
-    }
-
-    for slot in slot_range.clone() {
-        let entry = atlas.map_entry(slot);
-        let [curve_start, curve_count, mode, arg] = entry;
-        let mapped = if (mode == 0 || mode == 3) && curve_count > 0 {
-            let (bbox_u32, texels) =
-                encode_banded_glyph_texels(raw_curves, curve_start, curve_count, mode == 3);
-            let n_texels = (texels.len() / 4) as u32;
-            let base_texel = glyphs.curve_texels;
-            let end_texel = base_texel + n_texels;
-            let cur_curve_cap = TEXTURE_WIDTH * glyphs.curve_rows;
-            if end_texel > cur_curve_cap {
-                let mut next_rows = glyphs.curve_rows.max(1);
-                while TEXTURE_WIDTH * next_rows < end_texel {
-                    next_rows *= 2;
-                }
-                glyphs.curve_rows = next_rows;
-                glyphs.curve_data.resize(
-                    (TEXTURE_WIDTH as usize) * (next_rows as usize) * (U32S_PER_TEXEL as usize),
-                    0,
-                );
-                glyphs.curve_gen += 1;
-                curve_grew = true;
-            }
-            let dst_word = (base_texel as usize) * 4;
-            glyphs.curve_data[dst_word..dst_word + texels.len()].copy_from_slice(&texels);
-            glyphs.curve_texels = end_texel;
-            [
-                base_texel,
-                curve_count,
-                mode,
-                if mode == 0 { bbox_u32 } else { arg },
-            ]
-        } else {
-            entry
-        };
-        let dst = (slot as usize) * 4;
-        glyphs.map_data[dst..dst + 4].copy_from_slice(&mapped);
-    }
-
     let mut rebind = false;
     let mut texels = 0u64;
-    let curve_hi = glyphs.curve_texels;
-    if curve_grew || curve_hi > curve_lo {
-        let dirty = TextureDirty {
-            texel_range: (curve_hi > curve_lo).then_some(curve_lo..curve_hi),
-            generation: glyphs.curve_gen,
-            grew: curve_grew,
-        };
-        let backing = TextureBacking {
-            data: &glyphs.curve_data,
-            width: TEXTURE_WIDTH,
-            height: glyphs.curve_rows,
-            generation: glyphs.curve_gen,
-        };
+    if dirty.curves.is_dirty() {
         texels += sync_texture(
             gpu,
             "glyph-compose banded slug curves",
-            &dirty,
-            backing,
+            &dirty.curves,
+            glyphs.banded.curve_texture(),
             &mut glyphs.curves,
             &mut rebind,
         );
     }
-
-    let map_dirty = TextureDirty {
-        texel_range: Some(slot_range),
-        generation: glyphs.map_gen,
-        grew: map_grew,
-    };
-    let map_backing = TextureBacking {
-        data: &glyphs.map_data,
-        width: TEXTURE_WIDTH,
-        height: glyphs.map_rows,
-        generation: glyphs.map_gen,
-    };
-    texels += sync_texture(
-        gpu,
-        "glyph-compose banded slug glyphmap",
-        &map_dirty,
-        map_backing,
-        &mut glyphs.glyphmap,
-        &mut rebind,
-    );
-
+    if dirty.glyphmap.is_dirty() {
+        texels += sync_texture(
+            gpu,
+            "glyph-compose banded slug glyphmap",
+            &dirty.glyphmap,
+            glyphs.banded.glyphmap_texture(),
+            &mut glyphs.glyphmap,
+            &mut rebind,
+        );
+    }
     if rebind {
         glyphs.bind_group =
             glyph_bind_group(&gpu.device, glyph_bgl, &glyphs.curves, &glyphs.glyphmap);
@@ -2425,7 +2190,7 @@ mod unit {
             0,
             0,
         ];
-        let (bbox, words) = encode_banded_glyph_texels(&raw_curves, 0, 2, false);
+        let (bbox, words) = glyph_font::encode_banded_glyph_texels(&raw_curves, 0, 2, false);
         let bx0 = (bbox & 0xFF) as f32 / 255.0;
         let by0 = ((bbox >> 8) & 0xFF) as f32 / 255.0;
         let bx1 = ((bbox >> 16) & 0xFF) as f32 / 255.0;
@@ -2465,7 +2230,7 @@ mod unit {
             }
         }
         // Sprite domain stays [0, 0, 255, 255].
-        let (sprite_bbox, _) = encode_banded_glyph_texels(&raw_curves, 0, 2, true);
+        let (sprite_bbox, _) = glyph_font::encode_banded_glyph_texels(&raw_curves, 0, 2, true);
         assert_eq!(sprite_bbox, 0xFFFF_0000);
     }
 
@@ -2630,7 +2395,7 @@ mod unit {
             }
             tested_glyphs += 1;
             let sprite = mode == 3;
-            let (bbox, words) = encode_banded_glyph_texels(&raw, start, count, sprite);
+            let (bbox, words) = glyph_font::encode_banded_glyph_texels(&raw, start, count, sprite);
             let bx0 = (bbox & 0xFF) as f32 / 255.0;
             let by0 = ((bbox >> 8) & 0xFF) as f32 / 255.0;
             let bx1 = ((bbox >> 16) & 0xFF) as f32 / 255.0;

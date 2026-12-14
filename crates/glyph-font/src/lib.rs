@@ -27,6 +27,7 @@
 //! ```
 
 pub mod atlas;
+pub mod banded;
 pub mod buffer;
 pub mod constants;
 pub mod emoji;
@@ -38,6 +39,10 @@ pub mod sprites;
 pub mod system;
 
 pub use atlas::{Face, FamilyId, FontAtlas, FontError, ResolvedCell, Slot, SlotInfo, SlotKind};
+pub use banded::{
+    encode_banded_glyph_texels, BandedDirty, BandedSlugBuffer, FULL_CELL_BBOX_U32,
+    MAX_BANDED_CURVES,
+};
 pub use buffer::{
     texel_range_to_rects, DirtyUpdate, SlugBuffer, TexelRect, TextureBacking, TextureDirty,
 };

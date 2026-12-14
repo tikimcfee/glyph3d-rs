@@ -1921,3 +1921,101 @@ fn live_gpu_profiler_records_stage_world_and_stage_hud_and_disables_cleanly() {
     assert!(!gpu.is_profiler_enabled());
     assert!(comp.last_gpu_passes_ms().is_empty());
 }
+
+#[test]
+fn gpu_stage1_tbdr_elisions_skip_redundant_shapes_and_empty_passes() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let theme = glyph_ui::ThemeTokens {
+        radius_md: 0.0,
+        border_subtle: glyph_ui::Color::rgba(0.0, 0.0, 0.0, 0.0),
+        ..Default::default()
+    };
+    comp.set_theme(theme);
+
+    let screen = terminal_screen();
+    let cell_size = (10.0f32, 20.0f32);
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let win = WindowDraw {
+        id: WindowId(51),
+        transform: Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+        bounds: Bounds3D::flat(bw, bh),
+        clip: None,
+        focused: false,
+        urgent: false,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size,
+            cursor_visible: false,
+        },
+        overlays: &[],
+    };
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &[win],
+        hud_layers: &[],
+        drag_hint: None,
+    };
+    let px_elided = comp.render_to_rgba(&gpu, bw as u32, bh as u32, &frame);
+    let stats_elided = comp.stats();
+    assert_eq!(
+        stats_elided.shape_instances, 0,
+        "opaque rectangular terminal with alpha=0 border must emit 0 shape instances, got {stats_elided:?}"
+    );
+    let dump = comp.inspect_last_plan().expect("plan recorded");
+    assert!(
+        dump.draws.iter().all(|d| d.pass == "world"),
+        "world-only frame must emit no hud draws: {:?}",
+        dump.draws
+    );
+
+    // Compare against a 1px non-zero radius so the backing panel renders: interior pixels match.
+    let mut rounded_theme = comp.theme().clone();
+    rounded_theme.radius_md = 1.0;
+    comp.set_theme(rounded_theme);
+    let px_panel = comp.render_to_rgba(&gpu, bw as u32, bh as u32, &frame);
+    assert_eq!(comp.stats().shape_instances, 1);
+    let tw = bw as usize;
+    let th = bh as usize;
+    let idx = ((th / 2) * tw + (tw / 2)) * 4;
+    assert_eq!(
+        &px_elided[idx..idx + 4],
+        &px_panel[idx..idx + 4],
+        "elided terminal interior must match"
+    );
+
+    // HUD-only frame clears directly in stage_hud and renders the HUD layer cleanly.
+    let hud_dl = hud_list();
+    let hud_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: [0.2, 0.4, 0.6, 1.0],
+        windows: &[],
+        hud_layers: &[HudLayerDraw {
+            layer_id: LayerSurfaceId(7),
+            rect: Rect2D::new(0.0, 0.0, W as f32, 24.0),
+            draw_list: &hud_dl,
+        }],
+        drag_hint: None,
+    };
+    let px_hud = comp.render_to_rgba(&gpu, W, H, &hud_frame);
+    let bg_px = pixel(&px_hud, W / 2, 12);
+    assert!(
+        bg_px[2] > bg_px[0] && bg_px[2] > 120,
+        "HUD-only pass must still apply frame clear_color: {bg_px:?}"
+    );
+    let bar_px = pixel(&px_hud, W / 2, H - 10);
+    assert!(
+        bar_px[0] > 200 && bar_px[2] > 200 && bar_px[1] < 20,
+        "HUD bottom bar must draw magenta on top of cleared target: {bar_px:?}"
+    );
+}
