@@ -513,6 +513,14 @@ pub enum WaylandRoute {
     CursorShape(ClientId, u32),
     /// A guest toplevel requested a WM action (CSD move, resize, maximize, fullscreen, minimize).
     ToplevelRequest(SurfaceId, ToplevelAction),
+    /// A new Wayland client connected to the nested socket.
+    ClientConnected { client: ClientId, pid: Option<u32> },
+    /// The nested Wayland server disconnected a client due to a protocol error or output overflow.
+    ClientError {
+        client: ClientId,
+        pid: Option<u32>,
+        reason: String,
+    },
     /// Nothing to do (unknown surface).
     Ignore,
 }
@@ -753,11 +761,27 @@ impl WaylandManager {
                     None => WaylandRoute::Ignore,
                 }
             }
+            WaylandEvent::ClientConnected { client, pid } => {
+                WaylandRoute::ClientConnected { client, pid }
+            }
+            WaylandEvent::ClientError {
+                client,
+                pid,
+                reason,
+            } => WaylandRoute::ClientError {
+                client,
+                pid,
+                reason,
+            },
             WaylandEvent::ClientDisconnected { client } => {
                 self.child_to_root.retain(|k, _| k.client != client);
                 self.tree_children.retain(|k, _| k.client != client);
                 let gone = self.take_client(client);
                 if gone.is_empty() {
+                    tracing::debug!(
+                        client = client.0,
+                        "glyph-host: wayland client disconnected with no open toplevels"
+                    );
                     WaylandRoute::Ignore
                 } else {
                     WaylandRoute::Closed(gone)
@@ -1843,7 +1867,9 @@ impl WaylandSurfaceProvider {
             }
             WaylandEvent::SelectionChanged { .. }
             | WaylandEvent::CursorShape { .. }
-            | WaylandEvent::ToplevelRequest { .. } => {}
+            | WaylandEvent::ToplevelRequest { .. }
+            | WaylandEvent::ClientConnected { .. }
+            | WaylandEvent::ClientError { .. } => {}
         }
     }
 
@@ -2658,6 +2684,32 @@ mod tests {
             m.route(WaylandEvent::Mapped { surface: key(99) }),
             WaylandRoute::Ignore
         ));
+        match m.route(WaylandEvent::ClientConnected {
+            client: ClientId(7),
+            pid: Some(4242),
+        }) {
+            WaylandRoute::ClientConnected { client, pid } => {
+                assert_eq!(client, ClientId(7));
+                assert_eq!(pid, Some(4242));
+            }
+            other => panic!("expected ClientConnected, got {other:?}"),
+        }
+        match m.route(WaylandEvent::ClientError {
+            client: ClientId(7),
+            pid: Some(4242),
+            reason: "protocol error 0".to_owned(),
+        }) {
+            WaylandRoute::ClientError {
+                client,
+                pid,
+                reason,
+            } => {
+                assert_eq!(client, ClientId(7));
+                assert_eq!(pid, Some(4242));
+                assert_eq!(reason, "protocol error 0");
+            }
+            other => panic!("expected ClientError, got {other:?}"),
+        }
         match m.route(WaylandEvent::ClientDisconnected {
             client: ClientId(1),
         }) {
@@ -2682,6 +2734,9 @@ mod tests {
         assert_eq!(env["MOZ_ENABLE_WAYLAND"], "1");
         assert_eq!(env["SDL_VIDEODRIVER"], "wayland");
         assert_eq!(env["WINIT_UNIX_BACKEND"], "wayland");
+        assert_eq!(env["XDG_SESSION_TYPE"], "wayland");
+        assert_eq!(env["NIXOS_OZONE_WL"], "1");
+        assert_eq!(env["ELECTRON_OZONE_PLATFORM_HINT"], "wayland");
     }
 
     #[test]

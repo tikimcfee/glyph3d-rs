@@ -142,8 +142,12 @@ impl HostProvider {
                 true
             }
             Err(err) => {
-                log::warn!(
-                    "glyph-host: zero-copy GPU import of {width}x{height} surface to texture {texture_id} failed: {err}"
+                tracing::warn!(
+                    width,
+                    height,
+                    texture_id,
+                    error = %err,
+                    "glyph-host: zero-copy GPU import failed"
                 );
                 match self {
                     Self::Wayland(w) => w.mark_gpu_import_failed(),
@@ -203,9 +207,13 @@ impl HostProvider {
                             changed = true;
                         }
                         Err(err) => {
-                            log::warn!(
-                                "glyph-host: child surface {:?} DMA-BUF import failed: {err}",
-                                upload.surface_key
+                            tracing::warn!(
+                                surface_key = ?upload.surface_key,
+                                width,
+                                height,
+                                texture_id = upload.texture_id,
+                                error = %err,
+                                "glyph-host: child surface DMA-BUF import failed"
                             );
                             w.mark_child_import_failed(upload.surface_key);
                         }

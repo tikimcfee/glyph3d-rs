@@ -130,8 +130,13 @@ fn host_thread_roundtrip_and_shutdown() {
         e.iter()
             .any(|e| matches!(e, WaylandEvent::ClientDisconnected { .. }))
     });
-    // a bare surface is not a toplevel: nothing but the disconnect reaches the host
-    assert_eq!(evs.len(), 1, "{evs:?}");
+    // a bare surface is not a toplevel: only ClientConnected and ClientDisconnected reach the host
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    assert!(matches!(
+        evs[0],
+        WaylandEvent::ClientConnected { pid, .. } if pid == Some(std::process::id())
+    ));
+    assert!(matches!(evs[1], WaylandEvent::ClientDisconnected { .. }));
     drop(host); // joins the thread
     assert!(!path.exists());
     assert!(!dir.0.join("wayland-hosttest.lock").exists());
@@ -396,4 +401,68 @@ fn keyboard_leave_for_a_does_not_clobber_b_and_frame_callback_only_wakes_host() 
     assert!(fevs
         .iter()
         .any(|e| matches!(e, WaylandEvent::FrameRequested { surface } if *surface == key_a)));
+}
+
+#[test]
+fn client_connect_and_protocol_error_emit_lifecycle_events() {
+    let dir = Dir::new("client-error");
+    let (host, woke) = start(&dir, "wayland-err");
+    let mut c = Client::new(UnixStream::connect(host.socket_path()).unwrap());
+    let reg = c.create(
+        1,
+        wl_display::REQ_GET_REGISTRY,
+        &wl_registry::INTERFACE,
+        vec![],
+    );
+    let cb = c.create(1, wl_display::REQ_SYNC, &wl_callback::INTERFACE, vec![]);
+    let mut cevs = Vec::new();
+    while !cevs.iter().any(|e: &Ev| e.id == cb && e.name == "done") {
+        cevs.extend(c.wait());
+    }
+    // Trigger a fatal protocol error by binding a nonexistent global id.
+    let bad = c.alloc(&wl_compositor::INTERFACE);
+    c.req(
+        reg,
+        wl_registry::REQ_BIND,
+        vec![
+            Value::Uint(999_999),
+            Value::NewIdDyn {
+                interface: "wl_compositor".into(),
+                version: 1,
+                id: bad,
+            },
+        ],
+    );
+
+    let evs = wait_for(&host, &woke, |es| {
+        es.iter()
+            .any(|e| matches!(e, WaylandEvent::ClientDisconnected { .. }))
+    });
+    let conn_idx = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                WaylandEvent::ClientConnected { pid, .. } if *pid == Some(std::process::id())
+            )
+        })
+        .unwrap_or_else(|| panic!("expected ClientConnected with peer pid: {evs:?}"));
+    let err_idx = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                WaylandEvent::ClientError { pid, reason, .. }
+                    if *pid == Some(std::process::id()) && reason.contains("does not exist")
+            )
+        })
+        .unwrap_or_else(|| panic!("expected ClientError with reason: {evs:?}"));
+    let disc_idx = evs
+        .iter()
+        .position(|e| matches!(e, WaylandEvent::ClientDisconnected { .. }))
+        .unwrap_or_else(|| panic!("expected ClientDisconnected: {evs:?}"));
+    assert!(
+        conn_idx < err_idx && err_idx < disc_idx,
+        "expected Connected < Error < Disconnected, got {evs:?}"
+    );
 }

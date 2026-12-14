@@ -265,6 +265,17 @@ pub enum WaylandEvent {
     ToplevelClosed {
         surface: SurfaceKey,
     },
+    /// A new Wayland client connected to the nested socket (`pid` from `SO_PEERCRED` when available).
+    ClientConnected {
+        client: ClientId,
+        pid: Option<u32>,
+    },
+    /// The server disconnected a client after a protocol error or output-queue overflow.
+    ClientError {
+        client: ClientId,
+        pid: Option<u32>,
+        reason: String,
+    },
     ClientDisconnected {
         client: ClientId,
     },

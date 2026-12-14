@@ -843,6 +843,7 @@ mod tests {
                 keywords: vec!["internet".to_owned(), "mozilla".to_owned()],
                 terminal: false,
                 source_path: None,
+                working_dir: None,
             },
             AppEntry {
                 id: "gimp.desktop".to_owned(),
@@ -852,6 +853,7 @@ mod tests {
                 keywords: vec!["graphics".to_owned()],
                 terminal: false,
                 source_path: None,
+                working_dir: None,
             },
         ]);
         p.set_dynamic_commands(vec![
@@ -861,6 +863,7 @@ mod tests {
                 argv: vec!["firefox".to_owned()],
                 launched_at_unix_ms: 1,
                 isolated_profile: None,
+                log_path: None,
                 terminating: false,
             }),
             PaletteCommand {
@@ -1006,6 +1009,7 @@ mod tests {
             keywords: vec![],
             terminal: true,
             source_path: None,
+            working_dir: None,
         };
         assert_eq!(
             app_entry_command(&term_app),

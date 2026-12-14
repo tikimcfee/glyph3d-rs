@@ -1171,6 +1171,8 @@ fn selection_read_after_the_source_went() {
     let evs = o.c.events();
     let offer = Other::selection(&evs, opdev);
     assert_eq!(o.paste(&mut w, offer, true, "text/plain"), "late");
+    // Drain prior connect/paste events so we test only the stale selection_read below.
+    let _ = w.comp.take_events();
     // the same read again (stale now): nothing
     w.comp
         .selection_read(&mut w.srv.core, Board::Primary, generation, "again".into());

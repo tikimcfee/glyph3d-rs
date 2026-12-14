@@ -50,7 +50,7 @@ use crate::input::{
     HostKeyCommand, HoverOwner, HudHitRegion, ModifierTracker, PointerRouter, PopupHitRegion,
 };
 use crate::keybinds::KeybindRegistry;
-use crate::launcher::{parse_command_line, AppLauncher};
+use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
     read_bounded_regular_file, reject_symlink_leaf, save_live_config, ShaderFileChange,
     StageConfigPatch, StageLiveConfig, StageWatchers,
@@ -730,35 +730,50 @@ impl StageApp {
         Ok(())
     }
 
-    fn launch_wayland_app(&mut self, argv: &[String]) -> Result<u32, String> {
+    fn launch_wayland_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
         if let Some(display) = self.wayland.display().map(str::to_owned) {
             let runtime_dir = self.wayland.runtime_dir();
-            let info =
-                self.launcher
-                    .spawn_isolated_wayland_app(argv, &display, runtime_dir.as_deref())?;
-            log::info!(
-                "glyph-host: launched {:?} (pid {}, profile={:?}) on WAYLAND_DISPLAY={display}",
-                info.argv,
-                info.pid,
-                info.isolated_profile
+            return self.launcher.spawn_isolated_wayland_app(
+                argv,
+                &display,
+                runtime_dir.as_deref(),
             );
-            return Ok(info.pid);
         }
         #[cfg(target_os = "macos")]
         {
             // Note: on macOS, `spawn_native_app` falls back to `open -n -a`, which hands the
             // bundle off to LaunchServices and exits immediately, so the launched GUI app is
             // not tracked or killable through `AppLauncher`'s process registry.
-            let info = self.launcher.spawn_native_app(argv)?;
-            log::info!(
-                "glyph-host: launched native macOS app {:?} (pid {})",
-                info.argv,
-                info.pid
-            );
-            Ok(info.pid)
+            self.launcher.spawn_native_app(argv)
         }
         #[cfg(not(target_os = "macos"))]
         Err("nested Wayland compositor is not running".to_owned())
+    }
+
+    fn reap_tracked_apps(&mut self) {
+        let exited = self.launcher.reap();
+        if exited.is_empty() {
+            return;
+        }
+        for app in &exited {
+            self.on_tracked_app_exited(app);
+        }
+        if self.palette.is_open() {
+            self.hydrate_palette_dynamic();
+        }
+    }
+
+    fn on_tracked_app_exited(&mut self, app: &ExitedApp) {
+        // `AppLauncher::reap` already logged the full exit details (exit code, stderr tail,
+        // log path) via `tracing`. Keep this seam for surfacing `app.failure_notice()` into
+        // Stage's transient HUD notice & diagnostics ring buffer.
+        if app.is_unexpected_failure() {
+            tracing::debug!(
+                pid = app.pid,
+                notice = %app.failure_notice(),
+                "glyph-host: unexpected app exit observed"
+            );
+        }
     }
 
     fn hydrate_palette_dynamic(&mut self) {
@@ -1186,6 +1201,13 @@ impl StageApp {
         for ev in events {
             match self.wayland.route(ev) {
                 WaylandRoute::New { key, title, app_id } => {
+                    tracing::info!(
+                        client = key.client.0,
+                        surface = key.object_id,
+                        title = %title,
+                        app_id = %app_id,
+                        "glyph-host: wayland toplevel opened"
+                    );
                     let sid = self.alloc_surface_id();
                     let tex_id = self.alloc_texture_id();
                     let provider = WaylandSurfaceProvider::new(
@@ -1202,7 +1224,11 @@ impl StageApp {
                     {
                         self.wayland.bind(key, sid);
                     } else {
-                        log::warn!("glyph-host: no workspace for wayland toplevel {key:?}");
+                        tracing::warn!(
+                            client = key.client.0,
+                            surface = key.object_id,
+                            "glyph-host: no workspace for wayland toplevel"
+                        );
                         self.wayland
                             .send(glyph_wayland::WaylandCommand::CloseToplevel { surface: key });
                     }
@@ -1245,6 +1271,25 @@ impl StageApp {
                 }
                 WaylandRoute::ToplevelRequest(sid, action) => {
                     self.handle_wayland_toplevel_request(sid, action);
+                }
+                WaylandRoute::ClientConnected { client, pid } => {
+                    tracing::info!(
+                        client = client.0,
+                        pid = ?pid,
+                        "glyph-host: wayland client connected"
+                    );
+                }
+                WaylandRoute::ClientError {
+                    client,
+                    pid,
+                    reason,
+                } => {
+                    tracing::warn!(
+                        client = client.0,
+                        pid = ?pid,
+                        reason = %reason,
+                        "glyph-host: wayland client protocol error"
+                    );
                 }
                 WaylandRoute::Ignore => {}
             }
@@ -1905,7 +1950,7 @@ impl StageApp {
             }
             HostKeyCommand::LaunchApp(argv) => {
                 if let Err(err) = self.launch_wayland_app(&argv) {
-                    log::warn!("glyph-host: launching {argv:?} failed: {err}");
+                    tracing::warn!(argv = ?argv, error = %err, "glyph-host: launching app failed");
                 }
             }
             HostKeyCommand::LaunchTerminalApp { title, argv } => {
@@ -2059,11 +2104,12 @@ impl StageApp {
                         log::debug!("glyph-host: SpawnApp title {t:?} not applied (client-owned)");
                     }
                     match self.launch_wayland_app(&argv) {
-                        Ok(pid) => ControlResponse::ok(
+                        Ok(info) => ControlResponse::ok(
                             req_id,
                             serde_json::json!({
-                                "pid": pid,
+                                "pid": info.pid,
                                 "wayland_display": self.wayland.display(),
+                                "log_path": info.log_path,
                             }),
                         ),
                         Err(e) => ControlResponse::err(req_id, e),
@@ -3064,7 +3110,7 @@ impl StageApp {
     }
 
     fn build_inspect_inputs(&mut self) -> InspectInputs {
-        self.launcher.reap();
+        self.reap_tracked_apps();
         self.build_inspect_inputs_readonly()
     }
 
@@ -4042,7 +4088,7 @@ impl StageApp {
             .clamp(0.0, 0.1);
         self.last_tick = now;
 
-        self.launcher.reap();
+        self.reap_tracked_apps();
         let fleet_dirty = self.fleet_dirty.swap(false, Ordering::AcqRel);
         if fleet_dirty && self.palette.is_open() {
             self.hydrate_palette_dynamic();
