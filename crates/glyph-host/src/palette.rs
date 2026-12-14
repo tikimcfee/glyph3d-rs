@@ -74,13 +74,17 @@ pub enum PaletteOutcome {
     Execute(HostKeyCommand),
 }
 
-/// Modifier label shown in shortcut hints.
+/// Platform-parameterized modifier label shown in shortcut hints
+/// (`"Cmd"` on macOS, `"Super"` elsewhere, or `"Ctrl+Alt"`).
 #[must_use]
-pub fn mod_label(wm_mod: StageModKey) -> &'static str {
-    match wm_mod {
-        StageModKey::Super => "Super",
-        StageModKey::CtrlAlt => "Ctrl+Alt",
-    }
+pub const fn mod_label_for(wm_mod: StageModKey, is_macos: bool) -> &'static str {
+    wm_mod.display_label_for(is_macos)
+}
+
+/// Modifier label shown in shortcut hints for the current OS.
+#[must_use]
+pub const fn mod_label(wm_mod: StageModKey) -> &'static str {
+    wm_mod.display_label()
 }
 
 /// The host's built-in palette commands, with shortcut hints for `wm_mod` and DMA-BUF-aware
@@ -116,11 +120,11 @@ pub fn builtin_commands_with_dmabuf(
             "O",
             HostKeyCommand::Wm(WmAction::ToggleOverview),
         ),
-        cmd("New Terminal", "N", HostKeyCommand::SpawnTerminal),
-        cmd("Open 3D Repo", "B", HostKeyCommand::SpawnRepoScene),
+        cmd("New Terminal", "T", HostKeyCommand::SpawnTerminal),
+        cmd("Open 3D Repo", "Shift+B", HostKeyCommand::SpawnRepoScene),
         cmd(
             "Toggle Tabbed Column",
-            "T",
+            "E",
             HostKeyCommand::Wm(WmAction::ToggleTabbed),
         ),
         cmd(
@@ -165,7 +169,7 @@ pub fn builtin_commands_with_dmabuf(
         cmd("Reset Camera", "0", HostKeyCommand::ResetCamera),
         cmd("Toggle Perf HUD", "F1", HostKeyCommand::TogglePerfHud),
         cmd("Open Settings", ",", HostKeyCommand::ToggleSettings),
-        cmd("Toggle Dock Sidebar", "\\", HostKeyCommand::ToggleDock),
+        cmd("Toggle Dock Sidebar", "B", HostKeyCommand::ToggleDock),
         cmd("Toggle Minimap", "M", HostKeyCommand::ToggleMinimap),
         cmd("Save Layout State", "", HostKeyCommand::SaveState),
         cmd("Refresh App Cache", "", HostKeyCommand::RefreshAppCache),
@@ -662,7 +666,22 @@ mod tests {
             assert!(labels.contains(&want), "missing {want}");
         }
         assert_eq!(cmds[0].shortcut, "Ctrl+Alt+3");
-        assert_eq!(builtin_commands(StageModKey::Super)[4].shortcut, "Super+T");
+        let super_cmds = builtin_commands(StageModKey::Super);
+        let sup = mod_label(StageModKey::Super);
+        assert_eq!(super_cmds[2].label, "New Terminal");
+        assert_eq!(super_cmds[2].shortcut, format!("{sup}+T"));
+        assert_eq!(super_cmds[3].label, "Open 3D Repo");
+        assert_eq!(super_cmds[3].shortcut, format!("{sup}+Shift+B"));
+        assert_eq!(super_cmds[4].label, "Toggle Tabbed Column");
+        assert_eq!(super_cmds[4].shortcut, format!("{sup}+E"));
+        let dock_cmd = super_cmds
+            .iter()
+            .find(|c| c.label == "Toggle Dock Sidebar")
+            .expect("Toggle Dock Sidebar");
+        assert_eq!(dock_cmd.shortcut, format!("{sup}+B"));
+        assert_eq!(mod_label_for(StageModKey::Super, true), "Cmd");
+        assert_eq!(mod_label_for(StageModKey::Super, false), "Super");
+        assert_eq!(mod_label_for(StageModKey::CtrlAlt, true), "Ctrl+Alt");
         let float_cmd = cmds
             .iter()
             .find(|c| c.label == "Toggle Floating")

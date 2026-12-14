@@ -2,9 +2,9 @@
 //! detection, and live keypress recorder (`Ctrl`, `Alt`, `Shift`, `Super`/`Meta`).
 //!
 //! Every bindable Stage action lives in [`KeybindAction::ALL`]. Defaults match the classic
-//! `--stage-mod` chord (`Super` or `Ctrl+Alt`) plus optional secondary aliases (`Mod+V`,
-//! `Mod+E`, `Mod+P`, `Mod+Space`). Overrides are stored sparsely in [`KeybindConfig`] so new
-//! built-in actions keep working automatically across saved configs.
+//! `--stage-mod` chord (`Super`/`Cmd` or `Ctrl+Alt`) plus optional secondary aliases (`Mod+V`,
+//! `Mod+P`, `Mod+Space`, `Mod+N`, `Mod+\`). Overrides are stored sparsely in [`KeybindConfig`] so
+//! new built-in actions keep working automatically across saved configs.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -363,20 +363,20 @@ impl KeybindAction {
             Self::CycleWidthBackward => (KeyCode::KeyR, true),
             Self::ToggleFullWidth => (KeyCode::KeyF, false),
             Self::ToggleFloating => (KeyCode::KeyF, true),
-            Self::ToggleTabbed => (KeyCode::KeyT, false),
+            Self::ToggleTabbed => (KeyCode::KeyE, false),
             Self::ToggleFullscreen => (KeyCode::Enter, false),
             Self::CloseFocused => (KeyCode::KeyW, false),
             Self::TogglePalette => (KeyCode::KeyK, false),
             Self::ToggleSettings => (KeyCode::Comma, false),
-            Self::ToggleDock => (KeyCode::Backslash, false),
+            Self::ToggleDock => (KeyCode::KeyB, false),
             Self::ToggleMinimap => (KeyCode::KeyM, false),
             Self::TogglePerfHud => (KeyCode::F1, false),
             Self::ToggleProjection => (KeyCode::Digit3, false),
             Self::ToggleOverview => (KeyCode::KeyO, false),
             Self::ResetCamera => (KeyCode::Digit0, false),
             Self::AddOutputWindow => (KeyCode::KeyO, true),
-            Self::SpawnTerminal => (KeyCode::KeyN, false),
-            Self::SpawnRepoScene => (KeyCode::KeyB, false),
+            Self::SpawnTerminal => (KeyCode::KeyT, false),
+            Self::SpawnRepoScene => (KeyCode::KeyB, true),
             Self::SaveState => return None,
             Self::Workspace1 => (KeyCode::Digit1, false),
             Self::Workspace2 => (KeyCode::Digit2, false),
@@ -396,9 +396,10 @@ impl KeybindAction {
     pub const fn default_alias(self, wm_mod: StageModKey) -> Option<KeyChord> {
         let code = match self {
             Self::ToggleFloating => KeyCode::KeyV,
-            Self::ToggleTabbed => KeyCode::KeyE,
             Self::ToggleProjection => KeyCode::KeyP,
             Self::TogglePalette => KeyCode::Space,
+            Self::SpawnTerminal => KeyCode::KeyN,
+            Self::ToggleDock => KeyCode::Backslash,
             _ => return None,
         };
         Some(KeyChord::with_wm_mod(code, wm_mod, false))
@@ -503,9 +504,28 @@ impl KeyChord {
             && self.super_key == mods.super_key
     }
 
-    /// Canonical human-readable formatting (`"Ctrl+Alt+Shift+Super+K"`).
+    /// Platform-appropriate ASCII display label for the `Super`/`Cmd` modifier key
+    /// (`"Cmd"` on macOS, `"Super"` on Linux and other platforms).
     #[must_use]
-    pub fn format_display(self) -> String {
+    pub const fn super_label_for_macos(is_macos: bool) -> &'static str {
+        if is_macos {
+            "Cmd"
+        } else {
+            "Super"
+        }
+    }
+
+    /// Canonical portable serialization format (`"Ctrl+Alt+Shift+Super+K"`, always `"Super"`
+    /// regardless of host OS so saved `stage.json` files stay portable across Linux and macOS).
+    #[must_use]
+    pub fn format_canonical(self) -> String {
+        self.format_display_for(false)
+    }
+
+    /// Human-readable formatting for a specific platform (`"Cmd+T"` on macOS, `"Super+T"`
+    /// elsewhere).
+    #[must_use]
+    pub fn format_display_for(self, is_macos: bool) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(5);
         if self.ctrl {
             parts.push("Ctrl".to_owned());
@@ -517,10 +537,16 @@ impl KeyChord {
             parts.push("Shift".to_owned());
         }
         if self.super_key {
-            parts.push("Super".to_owned());
+            parts.push(Self::super_label_for_macos(is_macos).to_owned());
         }
         parts.push(keycode_display_name(self.code));
         parts.join("+")
+    }
+
+    /// Human-readable formatting for the current OS (`"Cmd+T"` on macOS, `"Super+T"` elsewhere).
+    #[must_use]
+    pub fn format_display(self) -> String {
+        self.format_display_for(cfg!(target_os = "macos"))
     }
 
     /// Parse a chord string such as `"Super+,"`, `"Ctrl+Alt+Shift+F"`, `"Ctrl+Super+K"`, or `"F12"`.
@@ -592,7 +618,7 @@ impl FromStr for KeyChord {
 
 impl Serialize for KeyChord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.format_display())
+        serializer.serialize_str(&self.format_canonical())
     }
 }
 
@@ -867,6 +893,10 @@ pub fn parse_keycode_name(raw: &str) -> Option<KeyCode> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeybindConfig {
+    /// Optional primary WM modifier (`"super"` or `"ctrl-alt"`).
+    /// `None` uses the startup/default modifier (`Super` / `Cmd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wm_mod: Option<StageModKey>,
     /// Per-action overrides: `Some(chord)` rebinds, `None` unbinds, absent uses built-in default.
     pub overrides: BTreeMap<KeybindAction, Option<KeyChord>>,
 }
@@ -916,6 +946,8 @@ impl KeybindConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KeybindConfigPatch {
+    /// Optional primary WM modifier override (`"super"` or `"ctrl-alt"`).
+    pub wm_mod: Option<StageModKey>,
     /// Action binding overrides to merge (`Some(chord)` binds, `None` unbinds).
     pub overrides: BTreeMap<KeybindAction, Option<KeyChord>>,
     /// Specific actions to reset back to built-in defaults.
@@ -925,6 +957,13 @@ pub struct KeybindConfigPatch {
 }
 
 impl KeybindConfigPatch {
+    /// Whether this patch explicitly updates or resets `wm_mod` (and should therefore clear any
+    /// boot-time CLI `--stage-mod` override).
+    #[must_use]
+    pub const fn overrides_wm_mod(&self) -> bool {
+        self.wm_mod.is_some() || self.reset_all
+    }
+
     /// Apply this patch onto `base` and validate the resulting [`KeybindConfig`].
     pub fn apply_to(&self, base: &KeybindConfig) -> Result<KeybindConfig, String> {
         let mut next = if self.reset_all {
@@ -932,6 +971,9 @@ impl KeybindConfigPatch {
         } else {
             base.clone()
         };
+        if let Some(wm_mod) = self.wm_mod {
+            next.wm_mod = Some(wm_mod);
+        }
         for action in &self.reset {
             next.overrides.remove(action);
         }
@@ -981,6 +1023,33 @@ impl KeybindRegistry {
     /// Replace the active keybinding override config.
     pub fn set_config(&mut self, config: KeybindConfig) {
         self.config = config;
+    }
+
+    /// Replace the active primary WM modifier live (re-evaluating all built-in defaults).
+    pub fn set_wm_mod(&mut self, wm_mod: StageModKey) {
+        self.wm_mod = wm_mod;
+    }
+
+    /// Atomically replace both the active primary WM modifier and sparse overrides.
+    pub fn set_wm_mod_and_config(&mut self, wm_mod: StageModKey, config: KeybindConfig) {
+        self.wm_mod = wm_mod;
+        self.config = config;
+    }
+
+    /// Resolve effective primary WM modifier given an optional boot-time CLI override and live
+    /// config: explicit CLI `--stage-mod` wins while active, else `config.wm_mod`, else `Super`.
+    #[must_use]
+    pub const fn resolve_wm_mod(
+        cli_override: Option<StageModKey>,
+        config_wm_mod: Option<StageModKey>,
+    ) -> StageModKey {
+        match cli_override {
+            Some(m) => m,
+            None => match config_wm_mod {
+                Some(m) => m,
+                None => StageModKey::Super,
+            },
+        }
     }
 
     /// Whether `action` has an explicit user override differing from built-in default.
@@ -1192,6 +1261,12 @@ impl LiveKeyRecorder {
     /// Live human-readable preview string updated on every modifier and key transition.
     #[must_use]
     pub fn live_preview(&self) -> String {
+        self.live_preview_for(cfg!(target_os = "macos"))
+    }
+
+    /// Platform-parameterized live preview string (`"Cmd"` on macOS, `"Super"` elsewhere).
+    #[must_use]
+    pub fn live_preview_for(&self, is_macos: bool) -> String {
         let (mods, key_code) = match self.captured {
             Some(chord) => (chord.modifiers(), Some(chord.code)),
             None => (self.live_modifiers(), self.held_key),
@@ -1207,7 +1282,7 @@ impl LiveKeyRecorder {
             parts.push("Shift".to_owned());
         }
         if mods.super_key {
-            parts.push("Super".to_owned());
+            parts.push(KeyChord::super_label_for_macos(is_macos).to_owned());
         }
         if let Some(code) = key_code {
             parts.push(keycode_display_name(code));
@@ -1482,8 +1557,35 @@ mod tests {
             Some(KeybindAction::ToggleSettings)
         );
         assert_eq!(
+            reg.lookup(KeyCode::KeyB, super_only),
+            Some(KeybindAction::ToggleDock)
+        );
+        assert_eq!(
             reg.lookup(KeyCode::Backslash, super_only),
             Some(KeybindAction::ToggleDock)
+        );
+        assert_eq!(
+            reg.lookup(KeyCode::KeyT, super_only),
+            Some(KeybindAction::SpawnTerminal)
+        );
+        assert_eq!(
+            reg.lookup(KeyCode::KeyN, super_only),
+            Some(KeybindAction::SpawnTerminal)
+        );
+        assert_eq!(
+            reg.lookup(KeyCode::KeyE, super_only),
+            Some(KeybindAction::ToggleTabbed)
+        );
+        assert_eq!(
+            reg.lookup(
+                KeyCode::KeyB,
+                Modifiers {
+                    super_key: true,
+                    shift: true,
+                    ..Modifiers::default()
+                }
+            ),
+            Some(KeybindAction::SpawnRepoScene)
         );
         assert_eq!(
             reg.lookup(KeyCode::KeyM, super_only),
@@ -1502,6 +1604,7 @@ mod tests {
         cfg.set_for(KeybindAction::ToggleDock, custom, StageModKey::Super);
         reg.set_config(cfg.clone());
         assert!(reg.is_customized(KeybindAction::ToggleDock));
+        assert_eq!(reg.lookup(KeyCode::KeyB, super_only), None);
         assert_eq!(reg.lookup(KeyCode::Backslash, super_only), None);
         assert_eq!(
             reg.lookup(KeyCode::KeyD, custom.modifiers()),
@@ -1534,6 +1637,10 @@ mod tests {
         cfg.reset_action(KeybindAction::ToggleMinimap);
         reg.set_config(cfg);
         assert!(!reg.is_customized(KeybindAction::ToggleDock));
+        assert_eq!(
+            reg.lookup(KeyCode::KeyB, super_only),
+            Some(KeybindAction::ToggleDock)
+        );
         assert_eq!(
             reg.lookup(KeyCode::Backslash, super_only),
             Some(KeybindAction::ToggleDock)
@@ -1747,7 +1854,7 @@ mod tests {
                         "{action:?} default {:?} must be supported",
                         chord.code
                     );
-                    let display = chord.format_display();
+                    let display = chord.format_canonical();
                     assert_eq!(KeyChord::parse(&display).unwrap(), chord);
                     let json = serde_json::to_string(&chord).expect("serialize");
                     let back: KeyChord = serde_json::from_str(&json).expect("deserialize");
@@ -1755,5 +1862,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn default_chords_and_aliases_have_zero_conflicts() {
+        for wm_mod in [StageModKey::Super, StageModKey::CtrlAlt] {
+            let reg = KeybindRegistry::default_for(wm_mod);
+            let mut seen: std::collections::HashMap<KeyChord, KeybindAction> =
+                std::collections::HashMap::new();
+            for action in KeybindAction::ALL {
+                assert!(
+                    reg.conflicts_for(action).is_empty(),
+                    "default conflict for {action:?} under {wm_mod:?}"
+                );
+                for chord in [action.default_chord(wm_mod), action.default_alias(wm_mod)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(prev) = seen.insert(chord, action) {
+                        panic!(
+                            "duplicate default/alias chord {} for {:?} and {:?} under {:?}",
+                            chord.format_canonical(),
+                            prev,
+                            action,
+                            wm_mod
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn platform_cmd_and_super_labels_and_canonical_json_work() {
+        let chord = KeyChord::parse("Cmd+T").expect("parse Cmd+T");
+        assert_eq!(chord, KeyChord::parse("Super+T").unwrap());
+        assert_eq!(chord, KeyChord::parse("Meta+T").unwrap());
+        assert_eq!(chord.format_display_for(true), "Cmd+T");
+        assert_eq!(chord.format_display_for(false), "Super+T");
+        assert_eq!(chord.format_canonical(), "Super+T");
+        // JSON serialization always emits portable canonical `"Super+..."`.
+        assert_eq!(serde_json::to_string(&chord).unwrap(), "\"Super+T\"");
+
+        let mut rec = LiveKeyRecorder::start(
+            KeybindAction::SpawnTerminal,
+            Modifiers {
+                ctrl: true,
+                super_key: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(rec.live_preview_for(true), "Ctrl + Cmd + ...");
+        assert_eq!(rec.live_preview_for(false), "Ctrl + Super + ...");
+        assert_eq!(
+            rec.on_key_event(Some(KeyCode::KeyT), &Key::Character("t".into()), true),
+            RecorderStep::Changed
+        );
+        assert_eq!(rec.live_preview_for(true), "Ctrl + Cmd + T");
+        assert_eq!(rec.live_preview_for(false), "Ctrl + Super + T");
+
+        assert_eq!(StageModKey::Super.display_label_for(true), "Cmd");
+        assert_eq!(StageModKey::Super.display_label_for(false), "Super");
+        assert_eq!(StageModKey::CtrlAlt.display_label_for(true), "Ctrl+Alt");
+    }
+
+    #[test]
+    fn keybind_config_wm_mod_patch_precedence_and_live_switch_work() {
+        // Precedence: explicit CLI override wins while active, else config.wm_mod, else Super.
+        assert_eq!(
+            KeybindRegistry::resolve_wm_mod(None, None),
+            StageModKey::Super
+        );
+        assert_eq!(
+            KeybindRegistry::resolve_wm_mod(None, Some(StageModKey::CtrlAlt)),
+            StageModKey::CtrlAlt
+        );
+        assert_eq!(
+            KeybindRegistry::resolve_wm_mod(Some(StageModKey::CtrlAlt), Some(StageModKey::Super)),
+            StageModKey::CtrlAlt
+        );
+
+        let patch: KeybindConfigPatch = serde_json::from_value(serde_json::json!({
+            "wm_mod": "ctrl-alt",
+            "overrides": { "save_state": "Cmd+S" }
+        }))
+        .expect("parse wm_mod patch");
+        assert!(patch.overrides_wm_mod());
+        let reset_patch: KeybindConfigPatch = serde_json::from_value(serde_json::json!({
+            "reset_all": true
+        }))
+        .expect("parse reset_all patch");
+        assert!(reset_patch.overrides_wm_mod());
+        let unrelated_patch: KeybindConfigPatch = serde_json::from_value(serde_json::json!({
+            "overrides": { "save_state": "Cmd+S" }
+        }))
+        .expect("parse unrelated patch");
+        assert!(!unrelated_patch.overrides_wm_mod());
+        let applied = patch
+            .apply_to(&KeybindConfig::default())
+            .expect("apply wm_mod patch");
+        assert_eq!(applied.wm_mod, Some(StageModKey::CtrlAlt));
+        let json = serde_json::to_string(&applied).expect("serialize");
+        assert!(json.contains("\"wm_mod\":\"ctrl-alt\""));
+        assert!(json.contains("\"Super+S\""));
+
+        let mut reg = KeybindRegistry::new(StageModKey::Super, applied.clone());
+        reg.set_wm_mod_and_config(StageModKey::CtrlAlt, applied);
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            reg.lookup(KeyCode::KeyT, ctrl_alt),
+            Some(KeybindAction::SpawnTerminal)
+        );
+        assert_eq!(
+            reg.lookup(KeyCode::KeyB, ctrl_alt),
+            Some(KeybindAction::ToggleDock)
+        );
     }
 }

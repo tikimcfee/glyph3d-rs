@@ -1187,7 +1187,7 @@ fn paint_offline_demo_screen(screen: &mut Screen, namespace: &str, input_line: &
         ),
         (
             4,
-            "          Super+P / Super+3 Ortho<->3D | Super+N terminal | Super+B 3D Repo"
+            "          Super+P / Super+3 Ortho<->3D | Super+T terminal | Super+B dock | Super+Shift+B 3D Repo"
                 .to_owned(),
             body_fg,
         ),

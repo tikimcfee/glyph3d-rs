@@ -24,25 +24,72 @@ pub mod state_store;
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// Primary modifier chord for WM keybindings (`--stage-mod`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StageModKey {
-    /// `Super` / `⌘` (default on macOS and bare/non-clashing Linux desktops).
+    /// `Super` / `Cmd` (default on macOS and Linux).
     #[default]
     Super,
-    /// `Ctrl+Alt` (avoids KDE/GNOME `Super+E`/`Super+P` host desktop interceptions).
+    /// `Ctrl+Alt` (avoids stock KDE/GNOME `Super+*` host desktop interceptions).
     CtrlAlt,
 }
 
 impl StageModKey {
+    /// Canonical lowercase serialization token (`"super"` or `"ctrl-alt"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Super => "super",
+            Self::CtrlAlt => "ctrl-alt",
+        }
+    }
+
+    /// Platform-appropriate ASCII display label (`"Cmd"` on macOS, `"Super"` elsewhere,
+    /// or `"Ctrl+Alt"`).
+    #[must_use]
+    pub const fn display_label_for(self, is_macos: bool) -> &'static str {
+        match self {
+            Self::Super => {
+                if is_macos {
+                    "Cmd"
+                } else {
+                    "Super"
+                }
+            }
+            Self::CtrlAlt => "Ctrl+Alt",
+        }
+    }
+
+    /// Display label for the current target OS (`"Cmd"` on macOS, `"Super"` elsewhere,
+    /// or `"Ctrl+Alt"`).
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        self.display_label_for(cfg!(target_os = "macos"))
+    }
+
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "super" | "meta" | "cmd" | "logo" => Ok(Self::Super),
+            "super" | "meta" | "cmd" | "command" | "logo" | "win" => Ok(Self::Super),
             "ctrl-alt" | "ctrl+alt" | "ctrlalt" => Ok(Self::CtrlAlt),
             other => Err(format!(
                 "invalid --stage-mod '{other}' (expected 'super' or 'ctrl-alt')"
             )),
         }
+    }
+}
+
+impl Serialize for StageModKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for StageModKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -63,6 +110,9 @@ pub struct StageOptions {
     pub launch_apps: Vec<String>,
     /// Primary WM modifier (`super` or `ctrl-alt` to avoid KDE `Super` clashes).
     pub wm_mod: StageModKey,
+    /// Whether `--stage-mod` was explicitly passed on the CLI (takes precedence over `stage.json`
+    /// at boot until changed live in Settings or via `PatchConfig`).
+    pub wm_mod_explicit: bool,
     /// Optional path to save/restore WM workspace & terminal session layout (`--stage-state`).
     pub state_path: Option<PathBuf>,
     /// Optional directory containing live-reloaded Stage WGSL shaders (`--stage-shader-dir`).
@@ -91,6 +141,7 @@ impl Default for StageOptions {
             wayland_display: None,
             launch_apps: Vec::new(),
             wm_mod: StageModKey::Super,
+            wm_mod_explicit: false,
             state_path: None,
             shader_dir: None,
             config_path: None,

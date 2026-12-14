@@ -22,6 +22,7 @@ use winit::window::CursorIcon;
 use crate::dock::{DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
 use crate::keybinds::{KeyChord, KeybindAction, KeybindRegistry, LiveKeyRecorder, RecorderStep};
 use crate::live_config::{resolve_theme_preset, StageLiveConfig};
+use crate::StageModKey;
 
 /// Category tabs shown in the left pane of the floating Settings window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -84,7 +85,9 @@ impl SettingsTab {
             }
             Self::Colors => "Theme preset, Stage canvas background, and UI token colors (#RRGGBB)",
             Self::Geometry => "Column gaps, padding, 3D Z lifts, UI chrome sizes, and floor grid",
-            Self::Behavior => "Dock sidebar edge, width, collapse, minimap, centering, and easing",
+            Self::Behavior => {
+                "Primary modifier, dock edge, width, collapse, minimap, centering, and easing"
+            }
         }
     }
 
@@ -110,8 +113,9 @@ impl SettingsTab {
     }
 }
 
-/// Every configurable Stage property exposed across the property tabs (43 `StageLiveConfig`
-/// properties covering colors, theme, geometry, WM layout, dock sidebar, animation, and behavior).
+/// Every configurable Stage property exposed across the property tabs (44 `StageLiveConfig`
+/// properties covering colors, theme, geometry, WM layout, primary modifier, dock sidebar,
+/// animation, and behavior).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PropId {
     // Colors & Theme (13)
@@ -146,7 +150,8 @@ pub enum PropId {
     ThemeBorderWidth,
     ComposeFloorGrid,
 
-    // Behavior & Dock (15)
+    // Behavior & Dock (16)
+    KeybindWmMod,
     DockSide,
     DockWidth,
     DockCollapsed,
@@ -212,7 +217,8 @@ impl PropId {
         Self::ComposeFloorGrid,
     ];
 
-    const BEHAVIOR_PROPS: [Self; 15] = [
+    const BEHAVIOR_PROPS: [Self; 16] = [
+        Self::KeybindWmMod,
         Self::DockSide,
         Self::DockWidth,
         Self::DockCollapsed,
@@ -271,6 +277,7 @@ impl PropId {
             Self::ThemeRadiusMd => "theme.radius_md",
             Self::ThemeBorderWidth => "theme.border_width",
             Self::ComposeFloorGrid => "compose.floor_grid",
+            Self::KeybindWmMod => "keybinds.wm_mod",
             Self::DockSide => "dock.side",
             Self::DockWidth => "dock.width",
             Self::DockCollapsed => "dock.collapsed",
@@ -330,6 +337,7 @@ impl PropId {
             Self::ThemeRadiusMd => "Medium Corner Radius",
             Self::ThemeBorderWidth => "Chrome Border Width",
             Self::ComposeFloorGrid => "3D Floor Grid",
+            Self::KeybindWmMod => "Primary Modifier",
             Self::DockSide => "Dock Sidebar Edge",
             Self::DockWidth => "Dock Sidebar Width",
             Self::DockCollapsed => "Collapse Dock Sidebar",
@@ -379,6 +387,9 @@ impl PropId {
             Self::ThemeRadiusMd => "Corner rounding radius for floating panels and cards",
             Self::ThemeBorderWidth => "Stroke thickness for window and panel borders",
             Self::ComposeFloorGrid => "Render the procedural reference floor grid in 3D mode",
+            Self::KeybindWmMod => {
+                "Primary modifier key for Stage shortcuts and window drag (Super/Cmd or Ctrl+Alt)"
+            }
             Self::DockSide => "Screen edge where the Stage dock sidebar attaches",
             Self::DockWidth => "Expanded width of the Stage dock sidebar in logical pixels",
             Self::DockCollapsed => "Collapse the dock sidebar to its compact edge pull-tab",
@@ -399,7 +410,9 @@ impl PropId {
 
     const fn kind(self) -> PropKind {
         match self {
-            Self::ThemePreset | Self::DockSide | Self::WmCentering => PropKind::Enum,
+            Self::ThemePreset | Self::KeybindWmMod | Self::DockSide | Self::WmCentering => {
+                PropKind::Enum
+            }
             Self::ComposeFloorGrid
             | Self::DockCollapsed
             | Self::DockMinimapVisible
@@ -640,11 +653,17 @@ impl PropId {
         base
     }
 
-    fn is_modified(self, cfg: &StageLiveConfig, defaults: &StageLiveConfig) -> bool {
+    fn is_modified(
+        self,
+        cfg: &StageLiveConfig,
+        defaults: &StageLiveConfig,
+        active_wm_mod: StageModKey,
+    ) -> bool {
         let base = self.baseline_for(cfg, defaults);
         match self {
             Self::ThemePreset => cfg.theme_preset != defaults.theme_preset,
             Self::ComposeFloorGrid => cfg.compose.floor_grid != defaults.compose.floor_grid,
+            Self::KeybindWmMod => active_wm_mod != StageModKey::Super,
             Self::DockSide => cfg.dock.side != defaults.dock.side,
             Self::DockCollapsed => cfg.dock.collapsed != defaults.dock.collapsed,
             Self::DockMinimapVisible => cfg.dock.minimap_visible != defaults.dock.minimap_visible,
@@ -676,6 +695,7 @@ impl PropId {
         self,
         cfg: &StageLiveConfig,
         edit: Option<&TextEditState>,
+        active_wm_mod: StageModKey,
     ) -> SettingsPropertyValue {
         let active_edit = edit.filter(|e| e.prop == self);
         match self.kind() {
@@ -697,6 +717,7 @@ impl PropId {
                         _ => "Dark",
                     }
                     .to_owned(),
+                    Self::KeybindWmMod => active_wm_mod.display_label().to_owned(),
                     Self::DockSide => match cfg.dock.side {
                         DockSide::Left => "Left",
                         DockSide::Right => "Right",
@@ -771,7 +792,12 @@ impl PropId {
         }
     }
 
-    fn cycle_enum(self, cfg: &mut StageLiveConfig, forward: bool) -> bool {
+    fn cycle_enum(
+        self,
+        cfg: &mut StageLiveConfig,
+        forward: bool,
+        active_wm_mod: StageModKey,
+    ) -> bool {
         match self {
             Self::ThemePreset => {
                 const PRESETS: [&str; 3] = ["dark", "high_contrast", "warm"];
@@ -788,6 +814,14 @@ impl PropId {
                     return true;
                 }
                 false
+            }
+            Self::KeybindWmMod => {
+                let next = match active_wm_mod {
+                    StageModKey::Super => StageModKey::CtrlAlt,
+                    StageModKey::CtrlAlt => StageModKey::Super,
+                };
+                cfg.keybinds.wm_mod = Some(next);
+                true
             }
             Self::DockSide => {
                 cfg.dock.side = match cfg.dock.side {
@@ -873,6 +907,7 @@ impl PropId {
                 copy_theme_colors(&mut cfg.theme, &defaults.theme);
             }
             Self::ComposeFloorGrid => cfg.compose.floor_grid = defaults.compose.floor_grid,
+            Self::KeybindWmMod => cfg.keybinds.wm_mod = defaults.keybinds.wm_mod,
             Self::DockSide => cfg.dock.side = defaults.dock.side,
             Self::DockCollapsed => cfg.dock.collapsed = defaults.dock.collapsed,
             Self::DockMinimapVisible => cfg.dock.minimap_visible = defaults.dock.minimap_visible,
@@ -951,6 +986,9 @@ pub enum SettingsOutcome {
     ApplyConfig {
         next: Box<StageLiveConfig>,
         persist: bool,
+        /// Clear any boot-time CLI `--stage-mod` override (set only when the user explicitly
+        /// changed/reset `Primary Modifier`, `Reset Tab` on `Behavior`, or `Reset All`).
+        clear_cli_wm_mod: bool,
     },
 }
 
@@ -1251,8 +1289,8 @@ impl SettingsWindow {
                         key: prop.key().to_owned(),
                         label: prop.label().to_owned(),
                         description: prop.description().to_owned(),
-                        value: prop.view_value(cfg, self.editing.as_ref()),
-                        modified: prop.is_modified(cfg, &defaults),
+                        value: prop.view_value(cfg, self.editing.as_ref(), keybinds.wm_mod()),
+                        modified: prop.is_modified(cfg, &defaults, keybinds.wm_mod()),
                     })
                     .collect();
                 SettingsPaneContent::Properties { rows }
@@ -1274,10 +1312,18 @@ impl SettingsWindow {
             )
         };
 
+        let active_subtitle = match self.tab {
+            SettingsTab::Keybindings => format!(
+                "Primary modifier: {} (Behavior & Dock) — click any badge to record live",
+                keybinds.wm_mod().display_label()
+            ),
+            tab => tab.subtitle().to_owned(),
+        };
+
         SettingsModel {
             tabs,
             active_title: self.tab.title().to_owned(),
-            active_subtitle: self.tab.subtitle().to_owned(),
+            active_subtitle,
             pane,
             scroll_offset: self.scroll_offset,
             dirty: self.dirty,
@@ -1464,6 +1510,7 @@ impl SettingsWindow {
                 SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
+                    clear_cli_wm_mod: false,
                 }
             }
             Err(err) => {
@@ -1510,6 +1557,7 @@ impl SettingsWindow {
         SettingsOutcome::ApplyConfig {
             next: Box::new(next),
             persist: false,
+            clear_cli_wm_mod: false,
         }
     }
 
@@ -1662,6 +1710,7 @@ impl SettingsWindow {
                 return SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
+                    clear_cli_wm_mod: false,
                 };
             }
             return SettingsOutcome::Ignored;
@@ -1696,6 +1745,7 @@ impl SettingsWindow {
                 return SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
+                    clear_cli_wm_mod: false,
                 };
             }
             return SettingsOutcome::Ignored;
@@ -1739,16 +1789,17 @@ impl SettingsWindow {
                     return SettingsOutcome::ApplyConfig {
                         next: Box::new(next),
                         persist: false,
+                        clear_cli_wm_mod: false,
                     };
                 }
             }
             return SettingsOutcome::Ignored;
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:prev:") {
-            return self.handle_enum_click(prop_key, false, cfg);
+            return self.handle_enum_click(prop_key, false, cfg, keybinds.wm_mod());
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:next:") {
-            return self.handle_enum_click(prop_key, true, cfg);
+            return self.handle_enum_click(prop_key, true, cfg, keybinds.wm_mod());
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:dec:") {
             return self.handle_step_click(prop_key, -1.0, cfg);
@@ -1772,6 +1823,7 @@ impl SettingsWindow {
                 return SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
+                    clear_cli_wm_mod: prop == PropId::KeybindWmMod,
                 };
             }
             return SettingsOutcome::Ignored;
@@ -1802,6 +1854,7 @@ impl SettingsWindow {
             return SettingsOutcome::ApplyConfig {
                 next: Box::new(next),
                 persist: false,
+                clear_cli_wm_mod: self.tab == SettingsTab::Behavior,
             };
         }
         if hit == "settings:reset_all" {
@@ -1815,6 +1868,7 @@ impl SettingsWindow {
             return SettingsOutcome::ApplyConfig {
                 next: Box::new(StageLiveConfig::default()),
                 persist: false,
+                clear_cli_wm_mod: true,
             };
         }
         if hit == "settings:save" {
@@ -1833,6 +1887,7 @@ impl SettingsWindow {
             return SettingsOutcome::ApplyConfig {
                 next: Box::new(to_save),
                 persist: true,
+                clear_cli_wm_mod: false,
             };
         }
 
@@ -1844,13 +1899,14 @@ impl SettingsWindow {
         prop_key: &str,
         forward: bool,
         cfg: &StageLiveConfig,
+        active_wm_mod: StageModKey,
     ) -> SettingsOutcome {
         let Some(prop) = PropId::from_key(prop_key) else {
             return SettingsOutcome::Ignored;
         };
         self.editing = None;
         let mut next = cfg.clone();
-        if prop.cycle_enum(&mut next, forward) {
+        if prop.cycle_enum(&mut next, forward, active_wm_mod) {
             self.dirty = true;
             self.set_status(
                 format!("Updated {} (click Save to persist)", prop.label()),
@@ -1859,6 +1915,7 @@ impl SettingsWindow {
             return SettingsOutcome::ApplyConfig {
                 next: Box::new(next),
                 persist: false,
+                clear_cli_wm_mod: prop == PropId::KeybindWmMod,
             };
         }
         SettingsOutcome::Ignored
@@ -1885,6 +1942,7 @@ impl SettingsWindow {
                 SettingsOutcome::ApplyConfig {
                     next: Box::new(next),
                     persist: false,
+                    clear_cli_wm_mod: false,
                 }
             }
             Ok(false) => SettingsOutcome::Ignored,
@@ -2132,7 +2190,7 @@ mod tests {
             &cfg,
             &reg,
         );
-        let SettingsOutcome::ApplyConfig { next, persist } = commit else {
+        let SettingsOutcome::ApplyConfig { next, persist, .. } = commit else {
             panic!("expected ApplyConfig, got {commit:?}");
         };
         assert!(!persist);
@@ -2259,7 +2317,7 @@ mod tests {
             &cfg,
             &reg,
         );
-        let SettingsOutcome::ApplyConfig { next, persist } = good else {
+        let SettingsOutcome::ApplyConfig { next, persist, .. } = good else {
             panic!("expected ApplyConfig on valid color");
         };
         assert!(!persist);
@@ -2311,7 +2369,7 @@ mod tests {
         // 6. Reset All restores defaults cleanly.
         let (_, reset_all) =
             click_hit(&mut win, "settings:reset_all", viewport, &cfg, &reg, &theme);
-        let SettingsOutcome::ApplyConfig { next, persist } = reset_all else {
+        let SettingsOutcome::ApplyConfig { next, persist, .. } = reset_all else {
             panic!("expected ApplyConfig on reset_all");
         };
         assert!(!persist);
@@ -2669,6 +2727,7 @@ mod tests {
             super_key: true,
             ..Modifiers::default()
         };
+        assert_eq!(reg.lookup_command(KeyCode::KeyB, super_only), None);
         assert_eq!(reg.lookup_command(KeyCode::Backslash, super_only), None);
         assert_eq!(reg.lookup_command(KeyCode::KeyM, super_only), None);
         assert_eq!(reg.lookup_command(KeyCode::Comma, super_only), None);
@@ -2723,5 +2782,207 @@ mod tests {
             let dl = glyph_ui::build_dock_sidebar(&dock_model, (loaded.dock.width, 900.0), &theme);
             validate_draw_list(&dl).expect("dock sidebar draw list valid");
         }
+    }
+
+    #[test]
+    fn primary_modifier_switches_live_persists_and_resets_in_settings() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let mut reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Behavior);
+
+        // 1. Cycle Primary Modifier Super -> Ctrl+Alt live via Settings Behavior & Dock tab.
+        let (_, out) = click_hit(
+            &mut win,
+            "settings:prop:next:keybinds.wm_mod",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig {
+            next,
+            persist,
+            clear_cli_wm_mod,
+        } = out
+        else {
+            panic!("expected ApplyConfig for keybinds.wm_mod");
+        };
+        assert!(!persist);
+        assert!(clear_cli_wm_mod);
+        cfg = *next;
+        assert_eq!(cfg.keybinds.wm_mod, Some(StageModKey::CtrlAlt));
+        reg.set_wm_mod_and_config(StageModKey::CtrlAlt, cfg.keybinds.clone());
+
+        // Palette shortcuts and Keybindings tab reflect Ctrl+Alt immediately.
+        let mut palette = crate::palette::CommandPalette::new(StageModKey::Super);
+        palette.refresh_shortcuts(&reg);
+        let items = palette.model().items;
+        let find_shortcut = |title: &str| {
+            items
+                .iter()
+                .find(|(t, _)| t == title)
+                .map(|(_, s)| s.clone())
+        };
+        assert_eq!(find_shortcut("New Terminal").as_deref(), Some("Ctrl+Alt+T"));
+        assert_eq!(
+            find_shortcut("Toggle Dock Sidebar").as_deref(),
+            Some("Ctrl+Alt+B")
+        );
+        assert_eq!(
+            find_shortcut("Open 3D Repo").as_deref(),
+            Some("Ctrl+Alt+Shift+B")
+        );
+
+        // 2. Persist through stage.json save/load round-trip.
+        let dir = std::env::temp_dir().join(format!("glyph3d-wm-mod-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp = dir.join("stage.json");
+        crate::live_config::save_live_config(&tmp, &cfg).expect("save stage.json");
+        let loaded = crate::live_config::load_live_config(&tmp).expect("load stage.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.keybinds.wm_mod, Some(StageModKey::CtrlAlt));
+
+        // 3. Reset on Primary Modifier restores Super (clearing wm_mod override + CLI override).
+        let (_, rst) = click_hit(
+            &mut win,
+            "settings:prop:reset:keybinds.wm_mod",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig {
+            next,
+            clear_cli_wm_mod,
+            ..
+        } = rst
+        else {
+            panic!("expected ApplyConfig on wm_mod reset");
+        };
+        assert_eq!(next.keybinds.wm_mod, None);
+        assert!(clear_cli_wm_mod);
+
+        // 4. Booting with CLI `--stage-mod ctrl-alt` while stage.json already has
+        // `keybinds.wm_mod = Some(Super)`: UI must display active `Ctrl+Alt` (modified=true),
+        // flipping must switch to Super + signal `clear_cli_wm_mod = true`, Reset/ResetAll must
+        // restore `None` + `clear_cli_wm_mod = true`, while unrelated edits/Save keep CLI override.
+        let mut cli_cfg = StageLiveConfig::default();
+        cli_cfg.keybinds.wm_mod = Some(StageModKey::Super);
+        let cli_reg = KeybindRegistry::new(StageModKey::CtrlAlt, cli_cfg.keybinds.clone());
+
+        let m = win.model(&cli_cfg, &cli_reg, None);
+        let SettingsPaneContent::Properties { rows } = m.pane else {
+            panic!("expected Behavior properties pane");
+        };
+        let wm_row = rows
+            .iter()
+            .find(|r| r.key == "keybinds.wm_mod")
+            .expect("keybinds.wm_mod row");
+        assert!(
+            wm_row.modified,
+            "active Ctrl+Alt must show modified=true even when stage.json has wm_mod=super"
+        );
+        assert_eq!(
+            wm_row.value,
+            SettingsPropertyValue::Enum {
+                value: "Ctrl+Alt".to_owned()
+            }
+        );
+
+        let (_, flip) = click_hit(
+            &mut win,
+            "settings:prop:next:keybinds.wm_mod",
+            viewport,
+            &cli_cfg,
+            &cli_reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig {
+            next,
+            clear_cli_wm_mod,
+            ..
+        } = flip
+        else {
+            panic!("expected ApplyConfig when flipping CLI CtrlAlt -> Super");
+        };
+        assert_eq!(next.keybinds.wm_mod, Some(StageModKey::Super));
+        assert!(clear_cli_wm_mod);
+
+        let (_, rst_prop) = click_hit(
+            &mut win,
+            "settings:prop:reset:keybinds.wm_mod",
+            viewport,
+            &cli_cfg,
+            &cli_reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig {
+            next,
+            clear_cli_wm_mod,
+            ..
+        } = rst_prop
+        else {
+            panic!("expected ApplyConfig on wm_mod reset with CLI override");
+        };
+        assert_eq!(next.keybinds.wm_mod, None);
+        assert!(clear_cli_wm_mod);
+
+        let (_, rst_cli) = click_hit(
+            &mut win,
+            "settings:reset_all",
+            viewport,
+            &cli_cfg,
+            &cli_reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig {
+            next,
+            clear_cli_wm_mod,
+            ..
+        } = rst_cli
+        else {
+            panic!("expected ApplyConfig on reset_all");
+        };
+        assert_eq!(next.keybinds.wm_mod, None);
+        assert!(clear_cli_wm_mod);
+
+        // Unrelated setting edit & Save preserve active CLI `--stage-mod` override.
+        let (_, dock_inc) = click_hit(
+            &mut win,
+            "settings:prop:inc:dock.width",
+            viewport,
+            &cli_cfg,
+            &cli_reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig {
+            clear_cli_wm_mod, ..
+        } = dock_inc
+        else {
+            panic!("expected ApplyConfig on dock.width inc");
+        };
+        assert!(!clear_cli_wm_mod);
+
+        let (_, save) = click_hit(
+            &mut win,
+            "settings:save",
+            viewport,
+            &cli_cfg,
+            &cli_reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig {
+            persist,
+            clear_cli_wm_mod,
+            ..
+        } = save
+        else {
+            panic!("expected ApplyConfig on save");
+        };
+        assert!(persist);
+        assert!(!clear_cli_wm_mod);
     }
 }
