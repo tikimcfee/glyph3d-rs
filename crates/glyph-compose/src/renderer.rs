@@ -2525,12 +2525,7 @@ fn create_glyph_cache(
 ) -> Option<GlyphCacheGpu> {
     let format = pick_glyph_cache_format(&gpu.adapter)?;
     let max_dim = gpu.device.limits().max_texture_dimension_2d;
-    let info = gpu.adapter.get_info();
-    let dim: u16 = if info.backend == wgpu::Backend::Gl || max_dim <= 4096 {
-        512
-    } else {
-        1024
-    };
+    let dim: u16 = if max_dim >= 1024 { 1024 } else { 512 };
     if u32::from(dim) > max_dim {
         return None;
     }
