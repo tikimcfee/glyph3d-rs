@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use glam::Vec2;
 use glyph_port::MouseButton;
 use glyph_ui::{
-    DockSide, DockSurfaceEntry, UiDrawList, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
+    clamp_surface_scroll, DockSide, DockSurfaceEntry, UiDrawList, DOCK_COLLAPSED_TAB_SIZE,
+    DOCK_RESIZE_EDGE_PX,
 };
 use glyph_wm::{
     LayerAnchor, LayerSurfaceId, OutputId, Rect2D, Window, WindowId, WmAction, WmState,
@@ -436,6 +437,13 @@ impl DockController {
         self.surface_scroll
     }
 
+    /// Clamp stored `surface_scroll` to the live `(total_surfaces, max_visible)` window so
+    /// closing windows or resizing the output never leaves stale scroll overshoot.
+    pub fn clamp_scroll(&mut self, total_surfaces: usize, max_visible: usize) {
+        self.surface_scroll =
+            clamp_surface_scroll(self.surface_scroll, total_surfaces, max_visible);
+    }
+
     /// Whether a dock pointer capture, resize drag, or side-move drag is active.
     #[must_use]
     pub fn is_pointer_active(&self) -> bool {
@@ -607,7 +615,9 @@ impl DockController {
             && (is_on_dock_resize_edge(self.config.side, rect, screen_px)
                 || hit_id == Some("dock:resize_edge"))
         {
-            let start_width = effective_dock_width(self.config.width, viewport.0);
+            let max_w =
+                max_dock_width_for_viewport(viewport.0).clamp(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH);
+            let start_width = self.config.width.clamp(DOCK_MIN_WIDTH, max_w);
             self.drag = DockDragState::Resize {
                 output: output_id,
                 side: self.config.side,
@@ -702,9 +712,11 @@ impl DockController {
                     DockSide::Left => start_width + dx,
                     DockSide::Right => start_width - dx,
                 };
-                let max_w = max_dock_width_for_viewport(viewport.0);
-                let min_w = DOCK_MIN_WIDTH.min(max_w);
-                let next_w = raw.clamp(min_w, max_w).round();
+                // Keep stored `DockConfig::width` strictly within `[DOCK_MIN_WIDTH, DOCK_MAX_WIDTH]`
+                // even on sub-225px viewports (`effective_dock_width` handles visual clamping).
+                let max_w =
+                    max_dock_width_for_viewport(viewport.0).clamp(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH);
+                let next_w = raw.clamp(DOCK_MIN_WIDTH, max_w).round();
                 let mut actions = Vec::new();
                 let mut config_mutated = false;
                 if (next_w - self.config.width).abs() > 0.25 {
@@ -794,14 +806,16 @@ impl DockController {
         }
     }
 
-    /// Handle mouse wheel over the dock surface: scrolls the open-surfaces list and consumes
-    /// scroll events over the dock so they never leak to windows behind it.
+    /// Handle mouse wheel over the dock surface: scrolls the open-surfaces list clamped to the
+    /// exact visible capacity (`max_visible`) and consumes scroll events over the dock so they
+    /// never leak to windows behind it.
     pub fn on_mouse_wheel(
         &mut self,
         screen_px: Vec2,
         dock_rect: Option<Rect2D>,
         dy: f32,
         total_surfaces: usize,
+        max_visible: usize,
     ) -> bool {
         let Some(rect) = dock_rect else {
             return false;
@@ -811,14 +825,14 @@ impl DockController {
         }
         if !self.config.collapsed && total_surfaces > 0 && dy.is_finite() && dy.abs() > 1e-4 {
             let step = dy.abs().ceil().clamp(1.0, 4.0) as usize;
-            if dy < 0.0 {
-                self.surface_scroll = self
-                    .surface_scroll
-                    .saturating_add(step)
-                    .min(total_surfaces.saturating_sub(1));
+            let raw = if dy < 0.0 {
+                self.surface_scroll.saturating_add(step)
             } else {
-                self.surface_scroll = self.surface_scroll.saturating_sub(step);
-            }
+                self.surface_scroll.saturating_sub(step)
+            };
+            self.surface_scroll = clamp_surface_scroll(raw, total_surfaces, max_visible);
+        } else {
+            self.clamp_scroll(total_surfaces, max_visible);
         }
         true
     }
@@ -1135,17 +1149,64 @@ mod tests {
     }
 
     #[test]
-    fn wheel_scroll_advances_and_clamps_without_leaking() {
+    fn wheel_scroll_advances_and_clamps_without_dead_zone_or_leaking() {
         let mut ctrl = DockController::new(DockConfig::default());
         let rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
 
-        assert!(!ctrl.on_mouse_wheel(Vec2::new(400.0, 400.0), Some(rect), -1.0, 10));
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -2.0, 10));
+        // Outside dock -> not consumed.
+        assert!(!ctrl.on_mouse_wheel(Vec2::new(400.0, 400.0), Some(rect), -1.0, 12, 10));
+
+        // 12 surfaces with 10 visible -> max scroll is strictly 2 (zero dead ticks).
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -4.0, 12, 10));
         assert_eq!(ctrl.surface_scroll(), 2);
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 1.0, 10));
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -4.0, 12, 10));
+        assert_eq!(ctrl.surface_scroll(), 2);
+
+        // Single upward tick immediately moves from 2 -> 1 (no dead-zone overshoot).
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 1.0, 12, 10));
         assert_eq!(ctrl.surface_scroll(), 1);
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 5.0, 10));
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 5.0, 12, 10));
         assert_eq!(ctrl.surface_scroll(), 0);
+
+        // When all surfaces fit (`total <= max_visible`), scrolling down stays pinned at 0.
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -3.0, 5, 10));
+        assert_eq!(ctrl.surface_scroll(), 0);
+
+        // Shrinking the list clamps existing scroll cleanly.
+        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -4.0, 20, 5));
+        assert_eq!(ctrl.surface_scroll(), 4);
+        ctrl.clamp_scroll(6, 5);
+        assert_eq!(ctrl.surface_scroll(), 1);
+    }
+
+    #[test]
+    fn narrow_sub_225px_viewport_resize_keeps_dock_config_valid() {
+        let mut ctrl = DockController::new(DockConfig::default());
+        let out = OutputId(1);
+        let tiny_viewport = (200.0, 600.0);
+        let visual_w = effective_dock_width(ctrl.config().width, tiny_viewport.0);
+        assert!(visual_w < DOCK_MIN_WIDTH);
+        let dock_rect = Rect2D::new(0.0, 0.0, visual_w, 600.0);
+
+        let ev = ctrl.on_mouse_press(
+            out,
+            Vec2::new(visual_w - 2.0, 200.0),
+            tiny_viewport,
+            Some(dock_rect),
+            None,
+            MouseButton::Left,
+        );
+        assert!(ev.consumed && ctrl.is_resizing());
+
+        // Dragging further left on a tiny 200px viewport must never drop stored width below 180px.
+        let _ = ctrl.on_mouse_move(out, Vec2::new(50.0, 200.0), tiny_viewport);
+        assert!(ctrl.config().width >= DOCK_MIN_WIDTH);
+        assert!(
+            ctrl.config().validate().is_ok(),
+            "DockConfig must remain valid after tiny-viewport resize: {:?}",
+            ctrl.config()
+        );
+        let _ = ctrl.on_mouse_release(MouseButton::Left);
     }
 
     #[test]

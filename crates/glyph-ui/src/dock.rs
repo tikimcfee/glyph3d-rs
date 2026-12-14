@@ -262,12 +262,25 @@ pub fn build_dock_sidebar(
     size: (f32, f32),
     theme: &ThemeTokens,
 ) -> UiDrawList {
+    build_dock_sidebar_with_capacity(model, size, theme).0
+}
+
+/// Build the expanded Stage dock sidebar and also return the exact number of open-surface rows
+/// (`max_visible`) that fit in the list viewport at `size`, so callers can clamp scroll offsets
+/// without dead-zone overshoot.
+#[must_use]
+pub fn build_dock_sidebar_with_capacity(
+    model: &DockSidebarModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+) -> (UiDrawList, usize) {
     let w = clean_non_neg(size.0);
     let h = clean_non_neg(size.1);
     let bounds = (w, h);
     let mut dl = UiDrawList::new(w, h);
+    let mut surface_capacity = 0usize;
     let Some(panel_rect) = clip_to_bounds([0.0, 0.0, w, h], bounds) else {
-        return dl;
+        return (dl, 0);
     };
 
     // Main sidebar panel background.
@@ -496,14 +509,15 @@ pub fn build_dock_sidebar(
                     z: 0.1,
                 });
                 if pr[2] > 6.0 && !name.is_empty() {
+                    let inner_w = (pr[2] - 8.0).max(0.0);
                     let est_w = approx_text_width(name, small_px);
-                    let tx = pr[0] + ((pr[2] - est_w).max(0.0) * 0.5).min(7.0);
+                    let tx = pr[0] + 4.0 + ((inner_w - est_w).max(0.0) * 0.5);
                     dl.texts.push(UiText {
                         pos: [tx, text_y_centered(pr, small_px)],
                         text: name.clone(),
                         color: text_color,
                         font_px: small_px,
-                        max_width: Some((pr[2] - 8.0).max(0.0)),
+                        max_width: Some(inner_w),
                         z: 0.2,
                     });
                 }
@@ -683,6 +697,7 @@ pub fn build_dock_sidebar(
         } else {
             0
         };
+        surface_capacity = max_visible;
         let total = model.surfaces.len();
         let start = clamp_surface_scroll(model.surface_scroll, total, max_visible);
         let end = (start + max_visible).min(total);
@@ -1055,7 +1070,7 @@ pub fn build_dock_sidebar(
         }
     }
 
-    dl
+    (dl, surface_capacity)
 }
 
 /// Build the compact vertically centered edge pull-tab shown when the dock sidebar is collapsed.
@@ -1381,5 +1396,45 @@ mod tests {
         assert!(dl.texts.iter().any(|t| t.text == "MOVE L / R"));
         assert!(dl.texts.iter().any(|t| t.text == "No open surfaces"));
         assert!(dl.rects.iter().any(|r| r.fill == theme.accent.0));
+    }
+
+    #[test]
+    fn single_char_workspace_pill_centers_text_and_reports_exact_surface_capacity() {
+        let theme = ThemeTokens::dark();
+        let mut model = sample_model(DockSide::Left);
+        model.notice = None;
+        model.workspaces = vec![(1, "1".into(), true, false), (2, "2".into(), false, false)];
+        model.surfaces = (0..15)
+            .map(|i| DockSurfaceEntry {
+                window_id: 200 + i,
+                workspace_id: 1,
+                workspace_name: "1".into(),
+                on_active_workspace: true,
+                title: format!("win-{i}"),
+                kind_badge: "TERM".into(),
+                ..DockSurfaceEntry::default()
+            })
+            .collect();
+
+        let (dl, capacity) = build_dock_sidebar_with_capacity(&model, (240.0, 560.0), &theme);
+        validate_draw_list(&dl).expect("valid dock");
+        let rendered_rows = dl
+            .hit_boxes
+            .iter()
+            .filter(|h| h.id.starts_with("dock:win:"))
+            .count();
+        assert!(capacity > 0 && capacity < 15);
+        assert_eq!(rendered_rows, capacity);
+
+        // Single-char workspace pill label `"1"` is centered horizontally inside its pill.
+        let pill = dl.hit_boxes.iter().find(|h| h.id == "ws:1").unwrap();
+        let txt = dl.texts.iter().find(|t| t.text == "1").unwrap();
+        let pill_center = pill.rect[0] + pill.rect[2] * 0.5;
+        let est_w = approx_text_width("1", txt.font_px);
+        let text_center = txt.pos[0] + est_w * 0.5;
+        assert!(
+            (pill_center - text_center).abs() < 1.0,
+            "pill center {pill_center} vs text center {text_center}"
+        );
     }
 }

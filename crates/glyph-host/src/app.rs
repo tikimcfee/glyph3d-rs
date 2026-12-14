@@ -21,9 +21,9 @@ use glyph_port::{
     StageShaderKind, SurfaceInput, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_dock_collapsed_tab, build_dock_sidebar, CompiledProbe, DockSidebarModel, MinimapModel,
-    MinimapWindow, MinimapWorkspace, ProbeRule, ProbeSeverity, ProbeStatus, ThemeTokens,
-    TitleBarModel, UiDrawList, UiTemplate,
+    build_dock_collapsed_tab, build_dock_sidebar_with_capacity, CompiledProbe, DockSidebarModel,
+    MinimapModel, MinimapWindow, MinimapWorkspace, ProbeRule, ProbeSeverity, ProbeStatus,
+    ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
@@ -341,7 +341,7 @@ pub struct StageApp {
     drag: DragController,
     dock: DockController,
     dock_config_from_explicit_config: bool,
-    dock_surface_counts: HashMap<OutputId, usize>,
+    dock_surface_bounds: HashMap<OutputId, (usize, usize)>,
     settings_open: bool,
     autosave: StateAutosave,
     state_path: PathBuf,
@@ -439,7 +439,7 @@ impl StageApp {
             drag: DragController::new(),
             dock: DockController::default(),
             dock_config_from_explicit_config: false,
-            dock_surface_counts: HashMap::new(),
+            dock_surface_bounds: HashMap::new(),
             settings_open: false,
             autosave: StateAutosave::new(),
             state_path,
@@ -629,9 +629,6 @@ impl StageApp {
             watch_cfg_path,
             self.make_wake_fn(),
         );
-        if self.opts.config_path.is_some() {
-            self.dock_config_from_explicit_config = true;
-        }
         if let Some(initial_cfg) = self
             .watchers
             .config
@@ -2721,7 +2718,7 @@ impl StageApp {
             let badge = local_terminal_badge(&self.fleet, provider, &win.title);
             (kind, badge)
         });
-        self.dock_surface_counts.insert(output_id, surfaces.len());
+        let total_surfaces = surfaces.len();
 
         let dock_cfg = self.dock.config().clone();
         let dock_model = DockSidebarModel {
@@ -2787,6 +2784,8 @@ impl StageApp {
             }
             let dl = if hud_ids.is_some_and(|ids| ids.dock == placed.id) {
                 if dock_cfg.collapsed {
+                    self.dock_surface_bounds
+                        .insert(output_id, (total_surfaces, 0));
                     build_dock_collapsed_tab(
                         dock_cfg.side,
                         dock_model.notice.is_some(),
@@ -2794,11 +2793,15 @@ impl StageApp {
                         &self.theme,
                     )
                 } else {
-                    build_dock_sidebar(
+                    let (dl, capacity) = build_dock_sidebar_with_capacity(
                         &dock_model,
                         (placed.rect.width, placed.rect.height),
                         &self.theme,
-                    )
+                    );
+                    self.dock_surface_bounds
+                        .insert(output_id, (total_surfaces, capacity));
+                    self.dock.clamp_scroll(total_surfaces, capacity);
+                    dl
                 }
             } else if hud_ids.is_some_and(|ids| ids.minimap == placed.id) {
                 self.ui_plugins.build_minimap(
@@ -4068,7 +4071,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.output_continuous_frame.remove(&closed_out);
                     self.probe_redraw_pending.remove(&closed_out);
                     self.output_huds.remove(&closed_out);
-                    self.dock_surface_counts.remove(&closed_out);
+                    self.dock_surface_bounds.remove(&closed_out);
                     self.last_cursor.remove(&closed_out);
                     self.metrics.remove_output(closed_out);
                     if self.pointer_output == Some(closed_out) {
@@ -4313,8 +4316,10 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     if let Some(icon) = ev.cursor {
                         self.set_output_cursor(output_id, icon);
                     }
-                    self.drain_wm_effects();
-                    self.screens.mark_redraw_all();
+                    if ev.redraw || ev.config_mutated {
+                        self.drain_wm_effects();
+                        self.screens.mark_redraw_all();
+                    }
                     return;
                 }
 
@@ -4370,9 +4375,18 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     &popups,
                     self.theme.titlebar_height,
                 );
-                let dock_cursor = self.dock_hit_region_for(output_id).and_then(|(rect, dl)| {
-                    self.dock.hover_cursor(Some(rect), Some(&dl), logical_pt)
-                });
+                let over_dock_hud = !over_popup
+                    && self
+                        .output_huds
+                        .get(&output_id)
+                        .is_some_and(|ids| res.owner == Some(HoverOwner::HudLayer(ids.dock)));
+                let dock_cursor = if over_dock_hud {
+                    self.dock_hit_region_for(output_id).and_then(|(rect, dl)| {
+                        self.dock.hover_cursor(Some(rect), Some(&dl), logical_pt)
+                    })
+                } else {
+                    None
+                };
                 if let Some(icon) = dock_cursor {
                     self.set_output_cursor(output_id, icon);
                 } else if drag_cursor != DragCursorHint::Default {
@@ -4452,8 +4466,8 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     return;
                 }
 
-                // Clear BOTH HUD overlay pointer captures on left-release BEFORE any hit-testing,
-                // so releasing a PerfHud press over a template (or vice versa) never leaks capture.
+                // Clear overlay/dock pointer captures on release BEFORE any hit-testing,
+                // so releasing a dock/PerfHud/template drag over another overlay never leaks capture.
                 if !pressed
                     && btn == glyph_port::MouseButton::Left
                     && (self.template_pointer_captured || self.perf_hud_pointer_captured)
@@ -4461,6 +4475,18 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     self.template_pointer_captured = false;
                     self.perf_hud_pointer_captured = false;
                     return;
+                }
+                if !pressed && self.dock.is_pointer_active() {
+                    let ev = self.dock.on_mouse_release(btn);
+                    if ev.consumed {
+                        if let Some(icon) = ev.cursor {
+                            self.set_output_cursor(output_id, icon);
+                        }
+                        if ev.redraw {
+                            self.screens.mark_redraw_all();
+                        }
+                        return;
+                    }
                 }
                 // Test `template_draws` BEFORE `perf_hud_draws` to match top-to-bottom paint
                 // stacking (`build_hud_for_output` appends live templates after `PerfHud`).
@@ -4514,18 +4540,6 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     }
                 }
 
-                if !pressed && self.dock.is_pointer_active() {
-                    let ev = self.dock.on_mouse_release(btn);
-                    if ev.consumed {
-                        if let Some(icon) = ev.cursor {
-                            self.set_output_cursor(output_id, icon);
-                        }
-                        if ev.redraw {
-                            self.screens.mark_redraw_all();
-                        }
-                        return;
-                    }
-                }
                 if pressed {
                     let dock_viewport = self
                         .screens
@@ -4687,14 +4701,14 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     .unwrap_or(Vec2::ZERO);
 
                 let dock_rect = self.dock_hit_region_for(output_id).map(|(r, _)| r);
-                let total_surfaces = self
-                    .dock_surface_counts
+                let (total_surfaces, max_visible) = self
+                    .dock_surface_bounds
                     .get(&output_id)
                     .copied()
-                    .unwrap_or(0);
+                    .unwrap_or((0, 0));
                 if self
                     .dock
-                    .on_mouse_wheel(logical_pt, dock_rect, dy, total_surfaces)
+                    .on_mouse_wheel(logical_pt, dock_rect, dy, total_surfaces, max_visible)
                 {
                     self.screens.mark_redraw(output_id);
                     return;

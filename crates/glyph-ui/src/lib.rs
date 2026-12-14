@@ -17,8 +17,9 @@ pub use chrome::{
     PaletteModel, PerfHudModel, StatusBarModel, TitleBarModel,
 };
 pub use dock::{
-    build_dock_collapsed_tab, build_dock_sidebar, clamp_surface_scroll, DockSide, DockSidebarModel,
-    DockSurfaceEntry, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
+    build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_capacity,
+    clamp_surface_scroll, DockSide, DockSidebarModel, DockSurfaceEntry, DOCK_COLLAPSED_TAB_SIZE,
+    DOCK_RESIZE_EDGE_PX,
 };
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
