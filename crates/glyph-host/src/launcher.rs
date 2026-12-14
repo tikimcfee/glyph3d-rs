@@ -1558,10 +1558,10 @@ fn sanitize_app_log_stem(name: &str) -> String {
 }
 
 fn create_app_log_file(app_log_dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
+    const MAX_CREATE_ATTEMPTS: usize = 64;
     local_sock::ensure_private_dir(app_log_dir, "app log directory")?;
     let stem = sanitize_app_log_stem(name);
-    let seq = APP_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = app_log_dir.join(format!("{stem}-{}-{seq}.log", std::process::id()));
+    let pid = std::process::id();
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1569,15 +1569,27 @@ fn create_app_log_file(app_log_dir: &Path, name: &str) -> Result<(PathBuf, File)
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = opts
-        .open(&path)
-        .map_err(|e| format!("failed creating app log {}: {e}", path.display()))?;
-    Ok((path, file))
+    for _ in 0..MAX_CREATE_ATTEMPTS {
+        let seq = APP_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = app_log_dir.join(format!("{stem}-{pid}-{seq}.log"));
+        match opts.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed creating app log {}: {e}", path.display())),
+        }
+    }
+    Err(format!(
+        "failed creating unique app log for {stem:?} in {} after {MAX_CREATE_ATTEMPTS} attempts",
+        app_log_dir.display()
+    ))
 }
 
 /// Prune old per-app `.log` files in `app_log_dir` beyond `max_keep` newest regular files,
-/// never touching symlinks or any path listed in `keep_paths`.
+/// refusing symlinked or non-private directories and never touching symlinks or `keep_paths`.
 pub fn prune_app_logs(app_log_dir: &Path, max_keep: usize, keep_paths: &HashSet<PathBuf>) {
+    if local_sock::verify_existing_private_dir(app_log_dir, "app log directory").is_err() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(app_log_dir) else {
         return;
     };
@@ -3763,6 +3775,7 @@ NoDisplay=true
         //    files, preserves active `keep_paths`, and never removes symlinks.
         let prune_dir = root.join("prune-logs");
         fs::create_dir_all(&prune_dir).unwrap();
+        fs::set_permissions(&prune_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let mut created = Vec::new();
         for i in 0..40 {
             let p = prune_dir.join(format!("app-{i:02}.log"));
@@ -3795,6 +3808,34 @@ NoDisplay=true
             !created[1].exists() && !created[7].exists(),
             "older unpinned logs beyond 32 must be pruned"
         );
+
+        // 5. Symlinked `app_log_dir` MUST be refused by `prune_app_logs` (target untouched).
+        let target_dir = root.join("target-logs");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let victim_a = target_dir.join("victim-a.log");
+        let victim_b = target_dir.join("victim-b.log");
+        fs::write(&victim_a, "keep a").unwrap();
+        fs::write(&victim_b, "keep b").unwrap();
+        let symlink_dir = root.join("symlinked-log-dir");
+        symlink(&target_dir, &symlink_dir).unwrap();
+        prune_app_logs(&symlink_dir, 0, &HashSet::new());
+        assert!(
+            victim_a.exists() && victim_b.exists(),
+            "prune_app_logs must never follow a symlinked app_log_dir"
+        );
+
+        // 6. Recycled-PID `AlreadyExists` collision retries cleanly without clobbering existing log.
+        let collision_dir = root.join("collision-logs");
+        local_sock::ensure_private_dir(&collision_dir, "collision log dir").unwrap();
+        let next_seq = APP_LOG_SEQ.load(Ordering::Relaxed);
+        let pre_existing =
+            collision_dir.join(format!("collide-{}-{next_seq}.log", std::process::id()));
+        fs::write(&pre_existing, "prior run").unwrap();
+        let (created_path, _created_file) =
+            create_app_log_file(&collision_dir, "collide").expect("retry past AlreadyExists");
+        assert_ne!(created_path, pre_existing);
+        assert_eq!(fs::read_to_string(&pre_existing).unwrap(), "prior run");
 
         let _ = fs::remove_dir_all(&root);
     }
