@@ -59,10 +59,14 @@ fn is_clear(p: [u8; 4]) -> bool {
 /// Pixel ground truth for a person: when the test binary is BUILT with
 /// `GLYPH_COMPOSE_DUMP_DIR=<dir>`, each rendered frame is also written there as a PPM.
 fn dump(name: &str, buf: &[u8]) {
+    dump_sized(name, W, H, buf);
+}
+
+fn dump_sized(name: &str, w: u32, h: u32, buf: &[u8]) {
     let Some(dir) = option_env!("GLYPH_COMPOSE_DUMP_DIR") else {
         return;
     };
-    let mut out = format!("P6 {W} {H} 255\n").into_bytes();
+    let mut out = format!("P6 {w} {h} 255\n").into_bytes();
     for px in buf.chunks(4) {
         out.extend_from_slice(&px[..3]);
     }
@@ -219,6 +223,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
                 cursor_visible: false,
             },
             overlays: &[],
+            glyph_mode: None,
         },
         WindowDraw {
             id: WindowId(2),
@@ -238,6 +243,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
                 src_rect: None,
             },
             overlays: &[],
+            glyph_mode: None,
         },
     ];
     let hud_layers = [HudLayerDraw {
@@ -252,6 +258,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
         windows: &windows,
         hud_layers: &hud_layers,
         drag_hint: None,
+        glyph_mode: None,
     };
     let buf = comp.render_to_rgba(gpu, W, H, &frame);
     let mode = cam.projection;
@@ -399,6 +406,7 @@ fn gpu_terminal_instances_upload_only_when_the_screen_changes() {
                 cursor_visible: true,
             },
             overlays: &[],
+            glyph_mode: None,
         }];
         let frame = ComposeFrame {
             output_id: OutputId(1),
@@ -407,6 +415,7 @@ fn gpu_terminal_instances_upload_only_when_the_screen_changes() {
             windows: &windows,
             hud_layers: &[],
             drag_hint: None,
+            glyph_mode: None,
         };
         let _ = comp.render_to_rgba(&gpu, 64, 64, &frame);
         comp.stats()
@@ -476,6 +485,7 @@ fn gpu_oriented_clip_box_clips_a_card_in_ortho_and_perspective() {
                     label: "",
                 },
                 overlays: &[],
+                glyph_mode: None,
             }];
             let frame = ComposeFrame {
                 output_id: OutputId(1),
@@ -484,6 +494,7 @@ fn gpu_oriented_clip_box_clips_a_card_in_ortho_and_perspective() {
                 windows: &windows,
                 hud_layers: &[],
                 drag_hint: None,
+                glyph_mode: None,
             };
             let buf = comp.render_to_rgba(&gpu, W, H, &frame);
             let mode = cam.projection;
@@ -554,6 +565,7 @@ fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
             src_rect: None,
         },
         overlays: &[],
+        glyph_mode: None,
     }];
     let cam = ortho_camera();
     let frame = ComposeFrame {
@@ -563,6 +575,7 @@ fn gpu_volumetric_depth_slab_with_clip_box_renders_content_and_title() {
         windows: &windows,
         hud_layers: &[],
         drag_hint: None,
+        glyph_mode: None,
     };
     let buf = comp.render_to_rgba(&gpu, W, H, &frame);
     let (gx, gy) = slab_px(&cam, slab, Vec2::new(40.0, 48.0));
@@ -610,6 +623,7 @@ fn upload_pixel_frame_premultiplied_alpha_decodes_linearly_not_darkened() {
             src_rect: None,
         },
         overlays: &[],
+        glyph_mode: None,
     }];
     let cam = ortho_camera();
     let compose_frame = ComposeFrame {
@@ -619,6 +633,7 @@ fn upload_pixel_frame_premultiplied_alpha_decodes_linearly_not_darkened() {
         windows: &windows,
         hud_layers: &[],
         drag_hint: None,
+        glyph_mode: None,
     };
     let buf = comp.render_to_rgba(&gpu, W, H, &compose_frame);
     let (gx, gy) = slab_px(&cam, slab, Vec2::new(100.0, 100.0));
@@ -675,6 +690,7 @@ fn render_one(comp: &mut StageCompositor, gpu: &GpuContext, window: WindowDraw<'
         windows: &windows,
         hud_layers: &[],
         drag_hint: None,
+        glyph_mode: None,
     };
     comp.render_to_rgba(gpu, W, H, &frame)
 }
@@ -704,6 +720,7 @@ fn gpu_texture_src_rect_shows_only_the_cropped_quadrant() {
             src_rect,
         },
         overlays: &[],
+        glyph_mode: None,
     };
     let at = |buf: &[u8], x: f32, y: f32| {
         let (px, py) = slab_px(&cam, slab, Vec2::new(x, y));
@@ -809,6 +826,7 @@ fn gpu_overlay_src_rect_stretches_the_cropped_quadrant_to_its_logical_size() {
                     label: "",
                 },
                 overlays: ov,
+                glyph_mode: None,
             },
         )
     };
@@ -1034,6 +1052,7 @@ mod dmabuf {
                 src_rect: None,
             },
             overlays: &[],
+            glyph_mode: None,
         }];
         let cam = ortho_camera();
         let frame = ComposeFrame {
@@ -1043,6 +1062,7 @@ mod dmabuf {
             windows: &windows,
             hud_layers: &[],
             drag_hint: None,
+            glyph_mode: None,
         };
         let buf = comp.render_to_rgba(gpu, W, H, &frame);
         assert_eq!(comp.stats().missing_textures, 0, "texture {id} registered");
@@ -1393,6 +1413,7 @@ mod iosurface_import {
                 src_rect: None,
             },
             overlays: &[],
+            glyph_mode: None,
         }];
         let cam = ortho_camera();
         let frame = ComposeFrame {
@@ -1402,6 +1423,7 @@ mod iosurface_import {
             windows: &windows,
             hud_layers: &[],
             drag_hint: None,
+            glyph_mode: None,
         };
         let buf = comp.render_to_rgba(&gpu, W, H, &frame);
         let (gx, gy) = slab_px(&cam, slab, Vec2::new(100.0, 100.0));
@@ -1570,6 +1592,7 @@ fn with_debug_scene<R>(cam: StageCamera, body: impl FnOnce(&ComposeFrame<'_>) ->
             title_bar: Some(&title),
             content: WindowContent::Ui(&ui),
             overlays: &[],
+            glyph_mode: None,
         },
         WindowDraw {
             id: WindowId(2),
@@ -1585,6 +1608,7 @@ fn with_debug_scene<R>(cam: StageCamera, body: impl FnOnce(&ComposeFrame<'_>) ->
                 label: "loading",
             },
             overlays: &[],
+            glyph_mode: None,
         },
     ];
     let hud_layers = [HudLayerDraw {
@@ -1599,6 +1623,7 @@ fn with_debug_scene<R>(cam: StageCamera, body: impl FnOnce(&ComposeFrame<'_>) ->
         windows: &windows,
         hud_layers: &hud_layers,
         drag_hint: None,
+        glyph_mode: None,
     };
     body(&frame)
 }
@@ -1902,6 +1927,7 @@ fn live_gpu_profiler_records_stage_world_and_stage_hud_and_disables_cleanly() {
         windows: &[],
         hud_layers: &[],
         drag_hint: None,
+        glyph_mode: None,
     };
     let cap = comp
         .try_render_to_rgba_scaled(&gpu, 64, 48, 2.0, &empty_frame)
@@ -1952,6 +1978,7 @@ fn gpu_stage1_tbdr_elisions_skip_redundant_shapes_and_empty_passes() {
             cursor_visible: false,
         },
         overlays: &[],
+        glyph_mode: None,
     };
     let cam = StageCamera {
         target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
@@ -1964,6 +1991,7 @@ fn gpu_stage1_tbdr_elisions_skip_redundant_shapes_and_empty_passes() {
         windows: &[win],
         hud_layers: &[],
         drag_hint: None,
+        glyph_mode: None,
     };
     let px_elided = comp.render_to_rgba(&gpu, bw as u32, bh as u32, &frame);
     let stats_elided = comp.stats();
@@ -2006,6 +2034,7 @@ fn gpu_stage1_tbdr_elisions_skip_redundant_shapes_and_empty_passes() {
             draw_list: &hud_dl,
         }],
         drag_hint: None,
+        glyph_mode: None,
     };
     let px_hud = comp.render_to_rgba(&gpu, W, H, &hud_frame);
     let bg_px = pixel(&px_hud, W / 2, 12);
@@ -2017,5 +2046,643 @@ fn gpu_stage1_tbdr_elisions_skip_redundant_shapes_and_empty_passes() {
     assert!(
         bar_px[0] > 200 && bar_px[2] > 200 && bar_px[1] < 20,
         "HUD bottom bar must draw magenta on top of cleared target: {bar_px:?}"
+    );
+}
+
+#[test]
+fn gpu_stage2_cached_atlas_matches_analytic_slug_and_hits_steady_state() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    assert!(
+        comp.supports_glyph_cache(),
+        "test GPU adapter must support R8Unorm/Rgba8Unorm glyph cache"
+    );
+    assert_eq!(comp.glyph_mode(), GlyphRenderMode::AnalyticSlug);
+
+    let mut screen = Screen::new(26, 8);
+    screen.default_bg = term_cells::rgb(12, 16, 24);
+    screen.default_fg = term_cells::rgb(230, 236, 245);
+    let lines = [
+        "Hello Stage 2 Atlas!",
+        "ABCDEFGHIJKLM 0123456789",
+        "abcdefghijklmnopqrstuvwxyz",
+        "{}[];:,.<>/?!@#$%^&*()",
+    ];
+    let default_fg = screen.default_fg;
+    for (r, line) in lines.iter().enumerate() {
+        for (c, ch) in line.chars().enumerate() {
+            let cell = &mut screen.row_mut(r as u16)[c];
+            cell.content = ch as u32;
+            cell.fg = if r == 1 {
+                term_cells::rgb(90, 230, 140)
+            } else {
+                default_fg
+            };
+            if r == 2 && c < 6 {
+                cell.bg = term_cells::rgb(140, 35, 50);
+            }
+            if r == 3 && c < 8 {
+                cell.attrs |=
+                    term_cells::attrs::UNDERLINE_SINGLE << term_cells::attrs::UNDERLINE_SHIFT;
+            }
+        }
+        screen.touch_row(r as u16);
+    }
+    screen.cursor = term_cells::Cursor {
+        col: 2,
+        row: 0,
+        visible: true,
+        shape: term_cells::CursorShape::Block,
+        blink: false,
+    };
+
+    let cell_size = (12.0f32, 24.0f32);
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let tw = bw as u32;
+    let th = (bh as u32) + 32;
+    let mut hud = glyph_ui::UiDrawList::new(tw as f32, th as f32);
+    hud.texts.push(glyph_ui::UiText {
+        pos: [8.0, bh + 6.0],
+        text: "HUD Status: 100% crisp".to_owned(),
+        color: [0.95, 0.9, 0.4, 1.0],
+        font_px: 18.0,
+        max_width: Some(tw as f32 - 16.0),
+        z: 1.0,
+    });
+    let cam = StageCamera {
+        target: Vec3::new(tw as f32 * 0.5, -(th as f32) * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+    let make_frame = |mode: Option<GlyphRenderMode>| {
+        let win = WindowDraw {
+            id: WindowId(71),
+            transform: Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &screen,
+                cell_size,
+                cursor_visible: true,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        };
+        let hud_layer = HudLayerDraw {
+            layer_id: LayerSurfaceId(71),
+            rect: Rect2D::new(0.0, 0.0, tw as f32, th as f32),
+            draw_list: &hud,
+        };
+        (win, hud_layer, mode)
+    };
+
+    let (win_a, hud_a, mode_a) = make_frame(Some(GlyphRenderMode::AnalyticSlug));
+    let frame_a = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: [0.05, 0.06, 0.09, 1.0],
+        windows: &[win_a],
+        hud_layers: &[hud_a],
+        drag_hint: None,
+        glyph_mode: mode_a,
+    };
+    let px_analytic = comp.render_to_rgba(&gpu, tw, th, &frame_a);
+    let stats_a = comp.stats();
+    assert_eq!(stats_a.glyph_cache_bakes, 0);
+    let dump_a = comp.inspect_last_plan().expect("plan after analytic");
+    assert!(dump_a.draws.iter().any(|d| d.kind == "terminal"));
+    assert!(dump_a.draws.iter().any(|d| d.kind == "cells"));
+
+    let (win_c, hud_c, mode_c) = make_frame(Some(GlyphRenderMode::CachedAtlas));
+    let frame_c = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: [0.05, 0.06, 0.09, 1.0],
+        windows: &[win_c],
+        hud_layers: &[hud_c],
+        drag_hint: None,
+        glyph_mode: mode_c,
+    };
+    let px_cached_1 = comp.render_to_rgba(&gpu, tw, th, &frame_c);
+    let stats_c1 = comp.stats();
+    assert!(
+        stats_c1.glyph_cache_bakes > 20,
+        "first CachedAtlas frame must bake unique glyphs, got {stats_c1:?}"
+    );
+    let dump_c = comp.inspect_last_plan().expect("plan after cached");
+    assert!(dump_c.draws.iter().any(|d| d.kind == "terminal_cached"));
+    assert!(dump_c.draws.iter().any(|d| d.kind == "cells_cached"));
+
+    // Second frame with identical content: zero bakes, zero uploads, byte-identical output.
+    let px_cached_2 = comp.render_to_rgba(&gpu, tw, th, &frame_c);
+    let stats_c2 = comp.stats();
+    assert_eq!(stats_c2.glyph_cache_bakes, 0, "steady state: {stats_c2:?}");
+    assert_eq!(stats_c2.terminal_uploads, 0, "steady state: {stats_c2:?}");
+    assert_eq!(
+        stats_c2.terminal_rows_rebuilt, 0,
+        "steady state: {stats_c2:?}"
+    );
+    assert_eq!(
+        px_cached_1, px_cached_2,
+        "steady state frame must be identical"
+    );
+
+    // Verify glyphs actually drew bright ink pixels and match analytic Slug tightly.
+    let mut bright_ink = 0usize;
+    let mut term_max_diff = 0u32;
+    let mut term_sum_diff = 0u64;
+    let mut term_max_xy = (0u32, 0u32);
+    let mut hud_max_diff = 0u32;
+    let mut hud_sum_diff = 0u64;
+    let mut hud_max_xy = (0u32, 0u32);
+    let term_h = bh as u32;
+    for y in 0..th {
+        for x in 0..tw {
+            let idx = (y * tw + x) as usize * 4;
+            let a = &px_analytic[idx..idx + 4];
+            let c = &px_cached_1[idx..idx + 4];
+            if a[0] > 180 && a[1] > 180 && a[2] > 180 {
+                bright_ink += 1;
+            }
+            let mut px_d = 0u32;
+            for ch in 0..4 {
+                px_d = px_d.max(u32::from(a[ch].abs_diff(c[ch])));
+                if y < term_h {
+                    term_sum_diff += u64::from(a[ch].abs_diff(c[ch]));
+                } else {
+                    hud_sum_diff += u64::from(a[ch].abs_diff(c[ch]));
+                }
+            }
+            if y < term_h {
+                if px_d > term_max_diff {
+                    term_max_diff = px_d;
+                    term_max_xy = (x, y);
+                }
+            } else if px_d > hud_max_diff {
+                hud_max_diff = px_d;
+                hud_max_xy = (x, y);
+            }
+        }
+    }
+    let term_mean = term_sum_diff as f64 / (tw * term_h * 4) as f64;
+    let hud_mean = hud_sum_diff as f64 / (tw * (th - term_h) * 4) as f64;
+    dump_sized("stage2-analytic", tw, th, &px_analytic);
+    dump_sized("stage2-cached", tw, th, &px_cached_1);
+    assert!(
+        bright_ink > 200,
+        "test scene must draw real glyph ink: {bright_ink}"
+    );
+    assert!(
+        term_mean < 0.05 && term_max_diff <= 4,
+        "CachedAtlas terminal (integer cell grid) must match AnalyticSlug tightly (mean={term_mean:.4}, max={term_max_diff} at {term_max_xy:?})"
+    );
+    assert!(
+        hud_mean < 2.0,
+        "CachedAtlas HUD text must closely match AnalyticSlug (mean={hud_mean:.4}, max={hud_max_diff} at {hud_max_xy:?})"
+    );
+}
+
+#[test]
+fn gpu_stage2_explicit_mode_precedence_and_oversized_fallback() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let mut screen = Screen::new(8, 2);
+    for (c, ch) in "Hi!".chars().enumerate() {
+        screen.row_mut(0)[c].content = ch as u32;
+        screen.row_mut(0)[c].fg = term_cells::rgb(240, 240, 240);
+    }
+    screen.touch_row(0);
+
+    // Explicitly mix AnalyticSlug (window 1) and CachedAtlas (window 2) in one frame under a
+    // Perspective camera (verifying there is NO implicit 2D-vs-3D camera heuristic).
+    comp.set_glyph_mode(GlyphRenderMode::CachedAtlas);
+    let win_analytic = WindowDraw {
+        id: WindowId(81),
+        transform: Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+        bounds: Bounds3D::flat(96.0, 48.0),
+        clip: None,
+        focused: false,
+        urgent: false,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size: (12.0, 24.0),
+            cursor_visible: false,
+        },
+        overlays: &[],
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+    let win_cached = WindowDraw {
+        id: WindowId(82),
+        transform: Transform3D::from_translation(Vec3::new(110.0, 0.0, 0.0)),
+        bounds: Bounds3D::flat(96.0, 48.0),
+        clip: None,
+        focused: false,
+        urgent: false,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size: (12.0, 24.0),
+            cursor_visible: false,
+        },
+        overlays: &[],
+        glyph_mode: None,
+    };
+    let mut hud = glyph_ui::UiDrawList::new(W as f32, H as f32);
+    // Normal 18px text (cached) + oversized 80px text (> CACHE_MAX_GLYPH_H=64 -> analytic overflow).
+    hud.texts.push(glyph_ui::UiText {
+        pos: [12.0, 12.0],
+        text: "small".to_owned(),
+        color: [1.0, 1.0, 1.0, 1.0],
+        font_px: 18.0,
+        max_width: None,
+        z: 1.0,
+    });
+    hud.texts.push(glyph_ui::UiText {
+        pos: [12.0, 48.0],
+        text: "BIG".to_owned(),
+        color: [1.0, 0.5, 0.2, 1.0],
+        font_px: 80.0,
+        max_width: None,
+        z: 1.0,
+    });
+    let hud_layers = [HudLayerDraw {
+        layer_id: LayerSurfaceId(81),
+        rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
+        draw_list: &hud,
+    }];
+    let mixed_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: perspective_camera(),
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &[win_analytic, win_cached],
+        hud_layers: &hud_layers,
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    let px_mixed = comp.render_to_rgba(&gpu, W, H, &mixed_frame);
+    let dump = comp.inspect_last_plan().expect("plan after mixed");
+    assert!(
+        dump.draws.iter().any(|d| d.kind == "terminal"),
+        "per-window AnalyticSlug override must emit analytic terminal draw: {:?}",
+        dump.draws
+    );
+    assert!(
+        dump.draws.iter().any(|d| d.kind == "terminal_cached"),
+        "inherited CachedAtlas must emit cached terminal draw even in Perspective: {:?}",
+        dump.draws
+    );
+    assert!(
+        dump.draws
+            .iter()
+            .any(|d| d.pass == "hud" && d.kind == "cells_cached"),
+        "small HUD text must use cells_cached: {:?}",
+        dump.draws
+    );
+    assert!(
+        dump.draws
+            .iter()
+            .any(|d| d.pass == "hud" && d.kind == "cells"),
+        "oversized 80px HUD text must fall back to analytic cells: {:?}",
+        dump.draws
+    );
+
+    // Oversized 80px "BIG" text must actually render orange pixels (not clipped or dropped).
+    let orange_px = px_mixed
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 200 && p[1] > 80 && p[1] < 180 && p[2] < 90)
+        .count();
+    assert!(
+        orange_px > 200,
+        "oversized 80px glyph fallback must render visibly, got {orange_px} px"
+    );
+
+    // Oversized terminal cell (> 64px tall) in CachedAtlas mode falls back cleanly via TerminalOverflow.
+    let make_big_term = |mode: GlyphRenderMode| WindowDraw {
+        id: WindowId(83),
+        transform: Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+        bounds: Bounds3D::flat(320.0, 160.0),
+        clip: None,
+        focused: false,
+        urgent: false,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Terminal {
+            screen: &screen,
+            cell_size: (40.0, 80.0),
+            cursor_visible: false,
+        },
+        overlays: &[],
+        glyph_mode: Some(mode),
+    };
+    let big_term_cached_win = [make_big_term(GlyphRenderMode::CachedAtlas)];
+    let big_term_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: StageCamera {
+            target: Vec3::new(160.0, -80.0, 0.0),
+            ..StageCamera::default()
+        },
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &big_term_cached_win,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+    let px_big_cached = comp.render_to_rgba(&gpu, 320, 160, &big_term_frame);
+    let dump_big = comp.inspect_last_plan().expect("plan after big term");
+    assert!(
+        dump_big.draws.iter().any(|d| d.kind == "terminal_overflow"),
+        "oversized terminal cells must emit terminal_overflow: {:?}",
+        dump_big.draws
+    );
+    let big_term_analytic_win = [make_big_term(GlyphRenderMode::AnalyticSlug)];
+    let big_analytic_frame = ComposeFrame {
+        windows: &big_term_analytic_win,
+        ..big_term_frame
+    };
+    let px_big_analytic = comp.render_to_rgba(&gpu, 320, 160, &big_analytic_frame);
+    assert_eq!(
+        px_big_cached, px_big_analytic,
+        "oversized terminal fallback must be pixel-identical to AnalyticSlug"
+    );
+}
+
+#[test]
+fn gpu_stage2_incremental_row_gen_rebuilds_only_dirty_rows() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.set_glyph_mode(GlyphRenderMode::CachedAtlas);
+
+    let mut screen = Screen::new(16, 12);
+    screen.default_bg = term_cells::rgb(10, 12, 16);
+    screen.default_fg = term_cells::rgb(235, 235, 235);
+    for r in 0..12u16 {
+        for (c, ch) in format!("row-{r:02} ok").chars().enumerate() {
+            screen.row_mut(r)[c].content = ch as u32;
+            screen.row_mut(r)[c].fg = screen.default_fg;
+        }
+        screen.touch_row(r);
+    }
+    screen.cursor = term_cells::Cursor {
+        col: 1,
+        row: 2,
+        visible: true,
+        shape: term_cells::CursorShape::Block,
+        blink: false,
+    };
+
+    let cell_size = (10.0f32, 20.0f32);
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+    let render = |comp: &mut StageCompositor, s: &Screen, cursor_visible: bool| {
+        let win = WindowDraw {
+            id: WindowId(91),
+            transform: Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            bounds: Bounds3D::flat(bw, bh),
+            clip: None,
+            focused: false,
+            urgent: false,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: s,
+                cell_size,
+                cursor_visible,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            windows: &[win],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        let px = comp.render_to_rgba(&gpu, bw as u32, bh as u32, &frame);
+        (px, comp.stats())
+    };
+
+    let (px1, s1) = render(&mut comp, &screen, true);
+    assert_eq!(s1.terminal_uploads, 1);
+    assert_eq!(s1.terminal_rows_rebuilt, 12);
+
+    let (px2, s2) = render(&mut comp, &screen, true);
+    assert_eq!(s2.terminal_uploads, 0);
+    assert_eq!(s2.terminal_rows_rebuilt, 0);
+    assert_eq!(px1, px2);
+
+    // Touch only row 4 -> only 1 row rebuilt, and rendered pixels update on row 4.
+    screen.row_mut(4)[0].content = 'X' as u32;
+    screen.row_mut(4)[0].bg = term_cells::rgb(220, 40, 40);
+    screen.touch_row(4);
+    let (px3, s3) = render(&mut comp, &screen, true);
+    assert_eq!(s3.terminal_uploads, 1);
+    assert_eq!(s3.terminal_rows_rebuilt, 1, "only touched row 4: {s3:?}");
+    let tw = bw as usize;
+    let r4_idx = ((4 * 20 + 2) * tw + 2) * 4;
+    assert!(
+        px3[r4_idx] > 180 && px3[r4_idx + 1] < 80,
+        "row 4 red bg must appear: {:?}",
+        &px3[r4_idx..r4_idx + 4]
+    );
+
+    // Move block cursor from row 2 -> row 7 without touching cells -> only 2 rows rebuilt.
+    screen.cursor.row = 7;
+    screen.cursor.col = 3;
+    screen.generation += 1;
+    let (_px4, s4) = render(&mut comp, &screen, true);
+    assert_eq!(s4.terminal_uploads, 1);
+    assert_eq!(
+        s4.terminal_rows_rebuilt, 2,
+        "block cursor move rebuilds only old + new cursor rows: {s4:?}"
+    );
+
+    // Bar cursor toggle rebuilds 0 rows (only header cursor fill changes).
+    screen.cursor.shape = term_cells::CursorShape::Bar;
+    screen.generation += 1;
+    let _ = render(&mut comp, &screen, true);
+    let (_px5, s5) = render(&mut comp, &screen, false);
+    assert_eq!(s5.terminal_uploads, 1);
+    assert_eq!(
+        s5.terminal_rows_rebuilt, 0,
+        "bar cursor visibility toggle rebuilds 0 rows: {s5:?}"
+    );
+}
+
+#[test]
+fn gpu_stage2_reload_cells_shader_invalidates_and_rebakes_glyph_cache() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.set_glyph_mode(GlyphRenderMode::CachedAtlas);
+
+    let mut hud = glyph_ui::UiDrawList::new(160.0, 64.0);
+    hud.texts.push(glyph_ui::UiText {
+        pos: [8.0, 16.0],
+        text: "RELOAD".to_owned(),
+        color: [1.0, 1.0, 1.0, 1.0],
+        font_px: 20.0,
+        max_width: None,
+        z: 1.0,
+    });
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &[],
+        hud_layers: &[HudLayerDraw {
+            layer_id: LayerSurfaceId(95),
+            rect: Rect2D::new(0.0, 0.0, 160.0, 64.0),
+            draw_list: &hud,
+        }],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+
+    let _ = comp.render_to_rgba(&gpu, 160, 64, &frame);
+    assert!(comp.stats().glyph_cache_bakes > 0);
+    let _ = comp.render_to_rgba(&gpu, 160, 64, &frame);
+    assert_eq!(comp.stats().glyph_cache_bakes, 0);
+
+    // Reloading `stage_cells.wgsl` must rebuild the bake pipeline and clear the cached atlas.
+    comp.reload_shader(&gpu.device, StageShaderKind::Cells, STAGE_CELLS_WGSL)
+        .expect("reload built-in cells shader");
+    let _ = comp.render_to_rgba(&gpu, 160, 64, &frame);
+    assert!(
+        comp.stats().glyph_cache_bakes > 0,
+        "reload_shader(Cells) must force glyph cache re-bake"
+    );
+}
+
+#[test]
+fn gpu_stage2_midframe_atlas_wrap_replans_both_windows_cleanly() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.set_glyph_mode(GlyphRenderMode::CachedAtlas);
+
+    let mut s1 = Screen::new(8, 2);
+    for (c, ch) in "WIN_ONE".chars().enumerate() {
+        s1.row_mut(0)[c].content = ch as u32;
+        s1.row_mut(0)[c].fg = term_cells::rgb(240, 240, 240);
+    }
+    s1.touch_row(0);
+    let mut s2 = Screen::new(8, 2);
+    for (c, ch) in "WIN_TWO!".chars().enumerate() {
+        s2.row_mut(0)[c].content = ch as u32;
+        s2.row_mut(0)[c].fg = term_cells::rgb(120, 240, 160);
+    }
+    s2.touch_row(0);
+
+    let cell_size = (12.0f32, 24.0f32);
+    let cam = StageCamera {
+        target: Vec3::new(110.0, -32.0, 0.0),
+        ..StageCamera::default()
+    };
+    let wins = [
+        WindowDraw {
+            id: WindowId(96),
+            transform: Transform3D::from_translation(Vec3::new(4.0, -4.0, 0.0)),
+            bounds: Bounds3D::flat(96.0, 48.0),
+            clip: None,
+            focused: false,
+            urgent: false,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &s1,
+                cell_size,
+                cursor_visible: false,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        },
+        WindowDraw {
+            id: WindowId(97),
+            transform: Transform3D::from_translation(Vec3::new(112.0, -4.0, 0.0)),
+            bounds: Bounds3D::flat(96.0, 48.0),
+            clip: None,
+            focused: false,
+            urgent: false,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Terminal {
+                screen: &s2,
+                cell_size,
+                cursor_visible: false,
+            },
+            overlays: &[],
+            glyph_mode: None,
+        },
+    ];
+    let frame_analytic = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        windows: &wins,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+    let px_analytic = comp.render_to_rgba(&gpu, 220, 64, &frame_analytic);
+
+    // Fill the atlas to exact capacity minus 6 slots (12x24 + 2px gutter = 14x26 per tile).
+    // Window 1 ("WIN_ONE", 6 unique glyphs) packs in `epoch_pre_wrap`, then Window 2 ("WIN_TWO!",
+    // +2 unique glyphs) overflows and forces a mid-frame wrap + full replan of both windows.
+    let epoch_pre_wrap = {
+        let atlas = &mut comp.glyph_cache.as_mut().expect("glyph cache").atlas;
+        atlas.clear();
+        let cols = usize::from(atlas.width()) / 14;
+        let rows = usize::from(atlas.height()) / 26;
+        let cap = cols * rows;
+        for i in 0..cap.saturating_sub(6) {
+            let _ = atlas.get_or_insert(GlyphCacheKey {
+                slot: 400_000 + i as u32,
+                width_px: 12,
+                height_px: 24,
+            });
+        }
+        let _ = atlas.take_bakes();
+        atlas.epoch()
+    };
+
+    let frame_both = ComposeFrame {
+        glyph_mode: Some(GlyphRenderMode::CachedAtlas),
+        ..frame_analytic
+    };
+    let px_both = comp.render_to_rgba(&gpu, 220, 64, &frame_both);
+    let epoch_post_wrap = comp
+        .glyph_cache
+        .as_ref()
+        .expect("glyph cache")
+        .atlas
+        .epoch();
+    assert!(
+        epoch_post_wrap > epoch_pre_wrap,
+        "test must have triggered a mid-frame wrap ({epoch_pre_wrap} -> {epoch_post_wrap})"
+    );
+    let max_diff = px_analytic
+        .iter()
+        .zip(px_both.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 4,
+        "both windows after mid-frame wrap must match AnalyticSlug (max_diff={max_diff})"
     );
 }

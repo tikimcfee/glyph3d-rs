@@ -2,9 +2,26 @@
 
 use glyph_ui::UiDrawList;
 use glyph_wm::{Bounds3D, ClipBox, LayerSurfaceId, OutputId, Rect2D, Transform3D, WindowId};
+use serde::{Deserialize, Serialize};
 use term_cells::Screen;
 
 use crate::camera::StageCamera;
+
+/// How `glyph-compose` evaluates glyph coverage for terminals and UI text.
+///
+/// Controlled explicitly by the caller on `StageCompositor`, [`ComposeFrame`], and
+/// [`WindowDraw`] (there is no implicit 2D-vs-3D camera switching).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GlyphRenderMode {
+    /// Always evaluate analytic 4×4 banded Slug per fragment (default; crisp at any 3D tilt/scale).
+    #[default]
+    AnalyticSlug,
+    /// Render via the shared Slug-baked `R8Unorm` glyph coverage atlas (fast 1-sample path for
+    /// flat/2D surfaces). Only individual glyphs whose physical pixel box exceeds the atlas max
+    /// tile cap (`>128 px` width or `>64 px` height) fall back safely to analytic Slug so
+    /// oversized glyphs never clip.
+    CachedAtlas,
+}
 
 /// Renderable content payload inside one 3D window slab.
 pub enum WindowContent<'a> {
@@ -66,6 +83,9 @@ pub struct WindowDraw<'a> {
     pub content: WindowContent<'a>,
     /// Optional child surface overlays (`wl_subsurface` and `xdg_popup` layers).
     pub overlays: &'a [SurfaceOverlay],
+    /// Optional per-window override for glyph evaluation (`None` inherits the frame/compositor
+    /// default [`GlyphRenderMode`]).
+    pub glyph_mode: Option<GlyphRenderMode>,
 }
 
 impl WindowDraw<'_> {
@@ -100,4 +120,7 @@ pub struct ComposeFrame<'a> {
     pub windows: &'a [WindowDraw<'a>],
     pub hud_layers: &'a [HudLayerDraw<'a>],
     pub drag_hint: Option<Rect2D>,
+    /// Optional per-frame override for [`GlyphRenderMode`] (`None` inherits
+    /// `StageCompositor::glyph_mode`).
+    pub glyph_mode: Option<GlyphRenderMode>,
 }

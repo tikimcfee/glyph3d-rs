@@ -28,29 +28,36 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
-use glyph_font::{BandedSlugBuffer, TextureBacking, TextureDirty, TEXTURE_WIDTH, U32S_PER_TEXEL};
+use glyph_font::{
+    BandedSlugBuffer, GlyphCacheAtlas, GlyphCacheKey, GlyphCacheSync, TextureBacking, TextureDirty,
+    TEXTURE_WIDTH, U32S_PER_TEXEL,
+};
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{DebugOverlayFlags, StageShaderKind};
 use glyph_ui::ThemeTokens;
 use glyph_wm::{CameraProjection, WindowId};
 use serde::{Deserialize, Serialize};
+use term_cells::{Cursor, CursorShape};
 
 use crate::batch::{
     clamp_src_rect, floor_grid, floor_model, hud_view_proj, push_ui_rects, slab_model,
     src_rect_coverage, z, CellInstance, DrawUniform, ShapeInstance, StageFont, DRAW_UNIFORM_SIZE,
     FLAG_DEBUG_OVERDRAW, FLAG_FORCE_OPAQUE, FLAG_PREMULTIPLIED, FLAG_TEXTURE_SRGB_VALUES,
+    KIND_GLYPH,
 };
 use crate::fonts::load_stage_font;
-use crate::frame::{ComposeFrame, SurfaceOverlay, WindowContent, WindowDraw};
+use crate::frame::{ComposeFrame, GlyphRenderMode, SurfaceOverlay, WindowContent, WindowDraw};
 use crate::gpu_import;
-use crate::shaders::{STAGE_CELLS_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL};
+use crate::shaders::{
+    STAGE_CELLS_CACHED_WGSL, STAGE_CELLS_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL,
+};
 
 mod debug;
 mod pipelines;
 mod reload;
 
 use pipelines::{
-    PipeKey, PipeMode, PipelineFactory, Pipelines, NORMAL_SET, OVERDRAW_SET, OVERLAY_KEY,
+    PipeKey, PipeKind, PipeMode, PipelineFactory, Pipelines, NORMAL_SET, OVERDRAW_SET, OVERLAY_KEY,
 };
 
 /// Reverse-Z depth format shared by all `glyph-compose` output targets.
@@ -99,10 +106,14 @@ pub struct ComposeStats {
     pub cell_instances: u32,
     /// Terminal instance buffers rebuilt and uploaded (a changed `screen.generation`).
     pub terminal_uploads: u32,
+    /// Terminal rows rebuilt on the CPU (via `Screen::row_gen` incremental diffing).
+    pub terminal_rows_rebuilt: u32,
     /// Terminal instances drawn.
     pub terminal_instances: u32,
     /// Slug atlas texels uploaded (curves + glyph map).
     pub glyph_texels_uploaded: u64,
+    /// Missed glyph tiles baked into the shared `R8Unorm` coverage cache this frame.
+    pub glyph_cache_bakes: u32,
     /// `WindowContent::Texture` draws whose `texture_id` was not registered.
     pub missing_textures: u32,
 }
@@ -208,13 +219,64 @@ impl GrowBuffer {
     }
 }
 
-/// One window's cached terminal instances (rebuilt only when its screen changes).
+/// Per-row CPU instance cache for [`TermCache`] (rebuilt only when `Screen::row_gen[r]` or
+/// block-cursor placement changes).
+#[derive(Default)]
+struct CachedTermRow {
+    row_gen: u64,
+    block_cursor_col: Option<usize>,
+    instances: Vec<CellInstance>,
+    overflow: Vec<CellInstance>,
+}
+
+/// One window's cached terminal instances (rebuilt incrementally per dirty row on screen changes).
 struct TermCache {
     generation: Option<u64>,
     cursor_visible: bool,
+    last_cursor: Cursor,
+    cols: u16,
+    rows: u16,
+    default_bg: u32,
+    default_fg: u32,
+    cursor_color: u32,
+    glyph_mode: GlyphRenderMode,
+    cache_epoch: u64,
+    cell_scale_key: (u32, u32, u32),
+    rows_cache: Vec<CachedTermRow>,
     buf: GrowBuffer,
     count: u32,
+    overflow_buf: Option<GrowBuffer>,
+    overflow_count: u32,
     last_used: u64,
+}
+
+/// Shared GPU `R8Unorm` (or `Rgba8Unorm` fallback) coverage atlas backing
+/// [`GlyphRenderMode::CachedAtlas`]. Missed glyphs are baked once via the analytic Slug shader
+/// (`stage_cells.wgsl`) in a depth-free, blend-free pass before world/HUD rendering.
+struct GlyphCacheGpu {
+    atlas: GlyphCacheAtlas,
+    format: wgpu::TextureFormat,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    sample_bind_group: wgpu::BindGroup,
+    bake_pipeline: wgpu::RenderPipeline,
+    _bake_draw_buf: wgpu::Buffer,
+    bake_draw_bind_group: wgpu::BindGroup,
+    bake_instances: GrowBuffer,
+}
+
+impl GlyphCacheGpu {
+    fn inv_size(&self) -> [f32; 2] {
+        [
+            1.0 / f32::from(self.atlas.width()),
+            1.0 / f32::from(self.atlas.height()),
+        ]
+    }
+
+    fn texture_bytes(&self) -> u64 {
+        let bpp = u64::from(self.format.block_copy_size(None).unwrap_or(1));
+        u64::from(self.atlas.width()) * u64::from(self.atlas.height()) * bpp
+    }
 }
 
 struct RegisteredTexture {
@@ -252,7 +314,19 @@ enum Cmd {
         draw: u32,
         range: Range<u32>,
     },
+    CellsCached {
+        draw: u32,
+        range: Range<u32>,
+    },
     Terminal {
+        draw: u32,
+        window: WindowId,
+    },
+    TerminalCached {
+        draw: u32,
+        window: WindowId,
+    },
+    TerminalOverflow {
         draw: u32,
         window: WindowId,
     },
@@ -279,6 +353,7 @@ struct Plan {
     draws: Vec<DrawUniform>,
     shapes: Vec<ShapeInstance>,
     cells: Vec<CellInstance>,
+    cached_cells: Vec<CellInstance>,
     world: Vec<Cmd>,
     popups: Vec<Cmd>,
     hud: Vec<Cmd>,
@@ -327,6 +402,7 @@ pub struct StageCompositor {
     owned_textures: HashMap<u64, OwnedTexture>,
     theme: ThemeTokens,
     floor_grid: bool,
+    glyph_mode: GlyphRenderMode,
     debug_overlay: DebugOverlayFlags,
     font: Option<StageFont>,
     draw_bgl: wgpu::BindGroupLayout,
@@ -337,6 +413,7 @@ pub struct StageCompositor {
     quad_layout: wgpu::PipelineLayout,
     shapes_module: wgpu::ShaderModule,
     cells_module: wgpu::ShaderModule,
+    cells_cached_module: wgpu::ShaderModule,
     quad_module: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, Pipelines>,
     /// Persistent Vulkan pipeline cache (`None` without `PIPELINE_CACHE`, e.g. on Metal).
@@ -344,12 +421,17 @@ pub struct StageCompositor {
     pipeline_cache_path: Option<PathBuf>,
     sampler: wgpu::Sampler,
     glyphs: GlyphTextures,
+    glyph_cache: Option<GlyphCacheGpu>,
     draw_stride: u64,
     draw_buf: GrowBuffer,
     draw_bind_group: wgpu::BindGroup,
     shape_buf: GrowBuffer,
     cell_buf: GrowBuffer,
+    cached_cell_buf: GrowBuffer,
     terminals: HashMap<WindowId, TermCache>,
+    term_scratch: Vec<CellInstance>,
+    term_row_scratch: Vec<CellInstance>,
+    term_overflow_scratch: Vec<CellInstance>,
     render_index: u64,
     stats: ComposeStats,
     /// Latest resolved GPU pass timings (ms) by profiler label.
@@ -455,6 +537,7 @@ impl StageCompositor {
         };
         let shapes_module = module("stage_shapes.wgsl", STAGE_SHAPES_WGSL);
         let cells_module = module("stage_cells.wgsl", STAGE_CELLS_WGSL);
+        let cells_cached_module = module("stage_cells_cached.wgsl", STAGE_CELLS_CACHED_WGSL);
         let quad_module = module("stage_quad.wgsl", STAGE_QUAD_WGSL);
         let (pipeline_cache, pipeline_cache_path) =
             match pipelines::open_pipeline_cache(device, &gpu.adapter) {
@@ -523,6 +606,26 @@ impl StageCompositor {
             wgpu::BufferUsages::VERTEX,
             64 * 1024,
         );
+        let cached_cell_buf = GrowBuffer::new(
+            device,
+            "glyph-compose cached cells",
+            wgpu::BufferUsages::VERTEX,
+            64 * 1024,
+        );
+        let glyph_cache = create_glyph_cache(
+            gpu,
+            &draw_bgl,
+            &quad_bgl,
+            &PipelineFactory {
+                device,
+                cache: pipeline_cache.as_ref(),
+                shapes_layout: &shapes_layout,
+                cells_layout: &cells_layout,
+                quad_layout: &quad_layout,
+            },
+            &cells_module,
+            &sampler,
+        );
 
         let mut me = Self {
             target_format,
@@ -530,6 +633,7 @@ impl StageCompositor {
             owned_textures: HashMap::new(),
             theme: ThemeTokens::default(),
             floor_grid: true,
+            glyph_mode: GlyphRenderMode::default(),
             debug_overlay: DebugOverlayFlags::default(),
             font,
             draw_bgl,
@@ -540,18 +644,24 @@ impl StageCompositor {
             quad_layout,
             shapes_module,
             cells_module,
+            cells_cached_module,
             quad_module,
             pipelines: HashMap::new(),
             pipeline_cache,
             pipeline_cache_path,
             sampler,
             glyphs,
+            glyph_cache,
             draw_stride,
             draw_buf,
             draw_bind_group,
             shape_buf,
             cell_buf,
+            cached_cell_buf,
             terminals: HashMap::new(),
+            term_scratch: Vec::new(),
+            term_row_scratch: Vec::new(),
+            term_overflow_scratch: Vec::new(),
             render_index: 0,
             stats: ComposeStats::default(),
             last_gpu_passes: BTreeMap::new(),
@@ -598,6 +708,25 @@ impl StageCompositor {
     #[must_use]
     pub const fn floor_grid(&self) -> bool {
         self.floor_grid
+    }
+
+    /// Default [`GlyphRenderMode`] used when [`ComposeFrame::glyph_mode`] and
+    /// [`WindowDraw::glyph_mode`] are `None` (defaults to [`GlyphRenderMode::AnalyticSlug`]).
+    #[must_use]
+    pub const fn glyph_mode(&self) -> GlyphRenderMode {
+        self.glyph_mode
+    }
+
+    /// Set the compositor's default [`GlyphRenderMode`].
+    pub fn set_glyph_mode(&mut self, mode: GlyphRenderMode) {
+        self.glyph_mode = mode;
+    }
+
+    /// Whether the GPU adapter supports the shared coverage cache required by
+    /// [`GlyphRenderMode::CachedAtlas`].
+    #[must_use]
+    pub fn supports_glyph_cache(&self) -> bool {
+        self.glyph_cache.is_some()
     }
 
     /// Update active compositor debug overlays (`OVERDRAW`, `WIREFRAME_BOUNDS`, `CLIP_BOXES`, `HIT_BOXES`).
@@ -667,13 +796,21 @@ impl StageCompositor {
             label: Some(kind.file_name()),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
+        let target_kind = PipeKind::from_stage(kind);
         let factory = self.pipeline_factory(device);
         let mut rebuilt: Vec<(wgpu::TextureFormat, PipeKey, wgpu::RenderPipeline)> = Vec::new();
         for (format, pipes) in &self.pipelines {
-            for key in pipes.0.keys().filter(|k| k.kind == kind) {
+            for key in pipes.0.keys().filter(|k| k.kind == target_kind) {
                 rebuilt.push((*format, *key, factory.build(*key, &module, *format)));
             }
         }
+        let rebuilt_bake = if kind == StageShaderKind::Cells {
+            self.glyph_cache
+                .as_ref()
+                .map(|cache| factory.build_glyph_bake(&module, cache.format))
+        } else {
+            None
+        };
         // Pop all three scopes in LIFO order before inspecting so no scope is ever left unbalanced.
         let err_oom = pollster::block_on(scope_oom.pop());
         let err_int = pollster::block_on(scope_int.pop());
@@ -699,6 +836,11 @@ impl StageCompositor {
             if let Some(pipes) = self.pipelines.get_mut(&format) {
                 pipes.0.insert(key, pipeline);
             }
+        }
+        if let (Some(cache), Some(bake_pipe)) = (self.glyph_cache.as_mut(), rebuilt_bake) {
+            cache.bake_pipeline = bake_pipe;
+            // Re-bake cached tiles against the newly reloaded `stage_cells.wgsl` coverage shader.
+            cache.atlas.clear();
         }
         match kind {
             StageShaderKind::Shapes => self.shapes_module = module,
@@ -956,11 +1098,12 @@ impl StageCompositor {
         }
     }
 
-    fn module(&self, kind: StageShaderKind) -> &wgpu::ShaderModule {
+    fn module(&self, kind: PipeKind) -> &wgpu::ShaderModule {
         match kind {
-            StageShaderKind::Shapes => &self.shapes_module,
-            StageShaderKind::Quad => &self.quad_module,
-            StageShaderKind::Cells => &self.cells_module,
+            PipeKind::Shapes => &self.shapes_module,
+            PipeKind::Quad => &self.quad_module,
+            PipeKind::Cells => &self.cells_module,
+            PipeKind::CellsCached => &self.cells_cached_module,
         }
     }
 
@@ -1033,7 +1176,36 @@ impl StageCompositor {
         let viewport = (target.width as f32 / scale, target.height as f32 / scale);
         let view_proj = frame.camera.view_proj(viewport);
 
-        let mut plan = self.plan(gpu, frame, viewport, target_srgb);
+        let mut plan = {
+            let epoch0 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
+            let p1 = self.plan(gpu, frame, viewport, scale, target_srgb, false);
+            let epoch1 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
+            if epoch1 != epoch0 {
+                // Coverage atlas wrapped mid-frame: reset to empty and replan once so every window
+                // and HUD layer references the same epoch.
+                if let Some(cache) = self.glyph_cache.as_mut() {
+                    cache.atlas.clear();
+                }
+                let epoch2 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
+                let p2 = self.plan(gpu, frame, viewport, scale, target_srgb, false);
+                let epoch3 = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
+                if epoch3 != epoch2 {
+                    // Single frame exceeded full coverage-atlas capacity: drop partial bakes and
+                    // render this frame via analytic Slug so no glyph is ever lost or clipped.
+                    if let Some(cache) = self.glyph_cache.as_mut() {
+                        cache.atlas.clear();
+                    }
+                    log::warn!(
+                        "glyph-compose: frame exceeded glyph coverage atlas capacity; falling back to AnalyticSlug for this frame"
+                    );
+                    self.plan(gpu, frame, viewport, scale, target_srgb, true)
+                } else {
+                    p2
+                }
+            } else {
+                p1
+            }
+        };
         if overdraw {
             for d in &mut plan.draws {
                 d.add_flags(FLAG_DEBUG_OVERDRAW);
@@ -1047,6 +1219,22 @@ impl StageCompositor {
         self.sync_glyphs(gpu);
         self.upload(gpu, &plan);
         self.prepare_textures(&gpu.device, &plan);
+        let plan_uses_cache = !plan.cached_cells.is_empty()
+            || plan
+                .world
+                .iter()
+                .any(|c| matches!(c, Cmd::TerminalCached { .. }));
+        let cache_sync = if plan_uses_cache {
+            self.glyph_cache
+                .as_mut()
+                .map(|c| c.atlas.take_bakes())
+                .filter(GlyphCacheSync::has_work)
+        } else {
+            None
+        };
+        if let Some(sync) = cache_sync.as_ref() {
+            self.stats.glyph_cache_bakes = sync.bakes.len() as u32;
+        }
         if !preserve_state {
             self.record_scene_dump(&plan, frame, view_proj, [target.width, target.height]);
         }
@@ -1067,6 +1255,23 @@ impl StageCompositor {
         } else {
             gpu.profiler.as_ref()
         };
+        if let Some(sync) = cache_sync {
+            let query = profiler.map(|p| {
+                p.borrow()
+                    .begin_pass_query("stage_glyph_bake", &mut encoder)
+            });
+            self.encode_glyph_bake_pass(
+                gpu,
+                &mut encoder,
+                &sync,
+                query
+                    .as_ref()
+                    .and_then(|q| q.render_pass_timestamp_writes()),
+            );
+            if let (Some(p), Some(q)) = (profiler, query) {
+                p.borrow().end_query(&mut encoder, q);
+            }
+        }
         // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM↔DRAM
         // load/store round-trip for a HUD-only or world-only frame; merge the colour clear into
         // `stage_hud` when `plan.world` is empty and `plan.hud` is non-empty.
@@ -1294,15 +1499,36 @@ impl StageCompositor {
 
     // ── Planning ────────────────────────────────────────────────────────────
 
+    fn effective_glyph_mode(
+        &self,
+        requested: GlyphRenderMode,
+        force_analytic: bool,
+    ) -> GlyphRenderMode {
+        if !force_analytic
+            && requested == GlyphRenderMode::CachedAtlas
+            && self.glyph_cache.is_some()
+        {
+            GlyphRenderMode::CachedAtlas
+        } else {
+            GlyphRenderMode::AnalyticSlug
+        }
+    }
+
     fn plan(
         &mut self,
         gpu: &GpuContext,
         frame: &ComposeFrame<'_>,
         viewport: (f32, f32),
+        scale: f32,
         target_srgb: bool,
+        force_analytic: bool,
     ) -> Plan {
+        self.stats = ComposeStats::default();
         let mut plan = Plan::default();
         let view_proj = frame.camera.view_proj(viewport);
+        let epoch_before = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
+        let frame_requested_mode = frame.glyph_mode.unwrap_or(self.glyph_mode);
+        let hud_glyph_mode = self.effective_glyph_mode(frame_requested_mode, force_analytic);
 
         if self.floor_grid && frame.camera.projection == CameraProjection::Perspective {
             let floor_y = frame
@@ -1338,7 +1564,18 @@ impl StageCompositor {
         }
 
         for w in frame.windows {
-            self.plan_window(gpu, &mut plan, view_proj, w, target_srgb);
+            let win_glyph_mode = self
+                .effective_glyph_mode(w.glyph_mode.unwrap_or(frame_requested_mode), force_analytic);
+            self.plan_window(
+                gpu,
+                &mut plan,
+                view_proj,
+                w,
+                scale,
+                target_srgb,
+                win_glyph_mode,
+                epoch_before,
+            );
         }
         // Unclipped popups draw AFTER all window slabs (with depth-write disabled) so
         // translucent popup shadows/corners blend over neighboring windows without depth holes.
@@ -1372,23 +1609,45 @@ impl StageCompositor {
         }
 
         let hud_vp = hud_view_proj(viewport);
+        let hud_inv = if hud_glyph_mode == GlyphRenderMode::CachedAtlas {
+            self.glyph_cache
+                .as_ref()
+                .map_or([0.0, 0.0], GlyphCacheGpu::inv_size)
+        } else {
+            [0.0, 0.0]
+        };
         for (i, layer) in frame.hud_layers.iter().enumerate() {
             let model = Mat4::from_translation(Vec3::new(layer.rect.x, layer.rect.y, 0.0));
-            let d = plan.push_draw(DrawUniform::new(
-                hud_vp,
-                model,
-                None,
-                1.0,
-                i as f32,
-                target_srgb,
-            ));
+            let mut hud_draw = DrawUniform::new(hud_vp, model, None, 1.0, i as f32, target_srgb);
+            if hud_glyph_mode == GlyphRenderMode::CachedAtlas {
+                hud_draw.aux[2] = hud_inv[0];
+                hud_draw.aux[3] = hud_inv[1];
+                hud_draw.params[3] = scale;
+            }
+            let d = plan.push_draw(hud_draw);
             if let Some(c) =
                 plan.shapes(d, |out| push_ui_rects(layer.draw_list, 0.0, 0.0, 0.0, out))
             {
                 plan.hud.push(c);
             }
             if let Some(font) = self.font.as_mut() {
-                if let Some(c) = plan.cells(d, |out| {
+                if hud_glyph_mode == GlyphRenderMode::CachedAtlas {
+                    self.term_row_scratch.clear();
+                    font.push_ui_texts(layer.draw_list, 0.0, 0.0, 0.0, &mut self.term_row_scratch);
+                    if let Some(gc) = self.glyph_cache.as_mut() {
+                        push_partitioned_cells(
+                            d,
+                            &self.term_row_scratch,
+                            1.0,
+                            1.0,
+                            scale,
+                            &mut gc.atlas,
+                            &mut plan.cached_cells,
+                            &mut plan.cells,
+                            &mut plan.hud,
+                        );
+                    }
+                } else if let Some(c) = plan.cells(d, |out| {
                     font.push_ui_texts(layer.draw_list, 0.0, 0.0, 0.0, out)
                 }) {
                     plan.hud.push(c);
@@ -1398,23 +1657,44 @@ impl StageCompositor {
 
         self.stats.draws = plan.draws.len() as u32;
         self.stats.shape_instances = plan.shapes.len() as u32;
-        self.stats.cell_instances = plan.cells.len() as u32;
+        self.stats.cell_instances = (plan.cells.len() + plan.cached_cells.len()) as u32;
         plan
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-window planner receiving frame camera, scale, explicit glyph mode, and cache epoch"
+    )]
     fn plan_window(
         &mut self,
         gpu: &GpuContext,
         plan: &mut Plan,
         view_proj: Mat4,
         w: &WindowDraw<'_>,
+        scale: f32,
         target_srgb: bool,
+        win_glyph_mode: GlyphRenderMode,
+        epoch_before: u64,
     ) {
         let model = slab_model(w.transform);
         let clip = w.clip.as_ref();
         let opacity = w.opacity.clamp(0.0, 1.0);
         let base = DrawUniform::new(view_proj, model, clip, opacity, 0.0, target_srgb);
-        let d = plan.push_draw(base);
+        let use_cached = win_glyph_mode == GlyphRenderMode::CachedAtlas;
+        let cache_inv = if use_cached {
+            self.glyph_cache
+                .as_ref()
+                .map_or([0.0, 0.0], GlyphCacheGpu::inv_size)
+        } else {
+            [0.0, 0.0]
+        };
+        let mut slab_draw = base;
+        if use_cached {
+            slab_draw.aux[2] = cache_inv[0];
+            slab_draw.aux[3] = cache_inv[1];
+            slab_draw.params[3] = scale;
+        }
+        let d = plan.push_draw(slab_draw);
         let theme = &self.theme;
         let (bw, bh) = (w.bounds.width, w.bounds.height);
         let content = w.content_rect();
@@ -1505,9 +1785,22 @@ impl StageCompositor {
                 cursor_visible,
             } => {
                 if let Some(font) = self.font.as_mut() {
+                    let cell_w = cell_size.0.max(0.0);
+                    let cell_h = cell_size.1.max(0.0);
+                    let cell_scale_key = (cell_w.to_bits(), cell_h.to_bits(), scale.to_bits());
                     let cache = self.terminals.entry(w.id).or_insert_with(|| TermCache {
                         generation: None,
                         cursor_visible: *cursor_visible,
+                        last_cursor: Cursor::default(),
+                        cols: 0,
+                        rows: 0,
+                        default_bg: 0,
+                        default_fg: 0,
+                        cursor_color: 0,
+                        glyph_mode: win_glyph_mode,
+                        cache_epoch: 0,
+                        cell_scale_key: (0, 0, 0),
+                        rows_cache: Vec::new(),
                         buf: GrowBuffer::new(
                             &gpu.device,
                             "glyph-compose terminal cells",
@@ -1515,34 +1808,206 @@ impl StageCompositor {
                             16 * 1024,
                         ),
                         count: 0,
+                        overflow_buf: None,
+                        overflow_count: 0,
                         last_used: 0,
                     });
                     cache.last_used = self.render_index;
-                    if cache.generation != Some(screen.generation)
-                        || cache.cursor_visible != *cursor_visible
+
+                    let cols = usize::from(screen.cols);
+                    let rows = usize::from(screen.rows);
+                    let mode_or_layout_changed = cache.generation.is_none()
+                        || cache.cols != screen.cols
+                        || cache.rows != screen.rows
+                        || cache.default_bg != screen.default_bg
+                        || cache.glyph_mode != win_glyph_mode
+                        || (use_cached
+                            && (cache.cache_epoch != epoch_before
+                                || cache.cell_scale_key != cell_scale_key));
+                    let header_color_changed = cache.default_fg != screen.default_fg
+                        || cache.cursor_color != screen.cursor_color;
+                    let cursor_changed = cache.cursor_visible != *cursor_visible
+                        || cache.last_cursor != screen.cursor;
+                    let gen_changed = cache.generation != Some(screen.generation);
+
+                    if mode_or_layout_changed
+                        || header_color_changed
+                        || cursor_changed
+                        || gen_changed
                     {
-                        let mut cells = Vec::with_capacity(
-                            usize::from(screen.cols) * usize::from(screen.rows) * 2 + 4,
+                        let show_cursor = *cursor_visible
+                            && screen.cursor.visible
+                            && usize::from(screen.cursor.col) < cols
+                            && usize::from(screen.cursor.row) < rows;
+                        // Fallback for synthetic callers that mutate `screen.cells` and bump
+                        // `screen.generation` directly without calling `Screen::touch_row`.
+                        let any_row_gen_changed = !mode_or_layout_changed
+                            && cache.rows_cache.len() == rows
+                            && (0..rows).any(|r| {
+                                let rg =
+                                    screen.row_gen.get(r).copied().unwrap_or(screen.generation);
+                                rg != cache.rows_cache[r].row_gen
+                            });
+                        let force_all_rows = mode_or_layout_changed
+                            || cache.rows_cache.len() != rows
+                            || (gen_changed
+                                && !cursor_changed
+                                && !header_color_changed
+                                && !any_row_gen_changed);
+
+                        if cache.rows_cache.len() != rows {
+                            cache.rows_cache.resize_with(rows, CachedTermRow::default);
+                        }
+
+                        let mut rows_rebuilt = 0u32;
+                        for (r, cached_row) in cache.rows_cache.iter_mut().enumerate() {
+                            let row_gen =
+                                screen.row_gen.get(r).copied().unwrap_or(screen.generation);
+                            let block_cursor_col = (show_cursor
+                                && screen.cursor.shape == CursorShape::Block
+                                && usize::from(screen.cursor.row) == r)
+                                .then_some(usize::from(screen.cursor.col));
+                            let row_dirty = force_all_rows
+                                || cached_row.row_gen != row_gen
+                                || cached_row.block_cursor_col != block_cursor_col;
+                            if !row_dirty {
+                                continue;
+                            }
+                            cached_row.instances.clear();
+                            cached_row.overflow.clear();
+                            if use_cached {
+                                self.term_row_scratch.clear();
+                                font.build_terminal_row(
+                                    screen,
+                                    r,
+                                    block_cursor_col,
+                                    &mut self.term_row_scratch,
+                                );
+                                if let Some(gc) = self.glyph_cache.as_mut() {
+                                    partition_cached_cells(
+                                        &self.term_row_scratch,
+                                        cell_w,
+                                        cell_h,
+                                        scale,
+                                        &mut gc.atlas,
+                                        &mut cached_row.instances,
+                                        &mut cached_row.overflow,
+                                    );
+                                }
+                            } else {
+                                font.build_terminal_row(
+                                    screen,
+                                    r,
+                                    block_cursor_col,
+                                    &mut cached_row.instances,
+                                );
+                            }
+                            cached_row.row_gen = row_gen;
+                            cached_row.block_cursor_col = block_cursor_col;
+                            rows_rebuilt += 1;
+                        }
+
+                        let default_bg_opaque = screen.default_bg | 0xFF00_0000;
+                        self.term_scratch.clear();
+                        self.term_overflow_scratch.clear();
+                        self.term_scratch.push(CellInstance::fill(
+                            [0.0, 0.0, cols as f32, rows as f32],
+                            default_bg_opaque,
+                            z::TERM_PANEL,
+                        ));
+                        if show_cursor {
+                            let cursor_color = if screen.cursor_color >> 24 != 0 {
+                                screen.cursor_color
+                            } else {
+                                screen.default_fg | 0xFF00_0000
+                            };
+                            let (cx, cy) =
+                                (f32::from(screen.cursor.col), f32::from(screen.cursor.row));
+                            let rect = match screen.cursor.shape {
+                                CursorShape::Block => [cx, cy, 1.0, 1.0],
+                                CursorShape::Bar => [cx, cy, 0.12, 1.0],
+                                CursorShape::Underline => [cx, cy + 0.88, 1.0, 0.12],
+                            };
+                            self.term_scratch.push(CellInstance::fill(
+                                rect,
+                                cursor_color,
+                                z::TERM_CURSOR,
+                            ));
+                        }
+                        for cached_row in &cache.rows_cache {
+                            self.term_scratch.extend_from_slice(&cached_row.instances);
+                            if use_cached && !cached_row.overflow.is_empty() {
+                                self.term_overflow_scratch
+                                    .extend_from_slice(&cached_row.overflow);
+                            }
+                        }
+
+                        cache.buf.write(
+                            &gpu.device,
+                            &gpu.queue,
+                            bytemuck::cast_slice(&self.term_scratch),
                         );
-                        font.build_terminal(screen, *cursor_visible, &mut cells);
-                        cache
-                            .buf
-                            .write(&gpu.device, &gpu.queue, bytemuck::cast_slice(&cells));
-                        cache.count = cells.len() as u32;
+                        cache.count = self.term_scratch.len() as u32;
+                        if use_cached && !self.term_overflow_scratch.is_empty() {
+                            let overflow_buf = cache.overflow_buf.get_or_insert_with(|| {
+                                GrowBuffer::new(
+                                    &gpu.device,
+                                    "glyph-compose terminal overflow cells",
+                                    wgpu::BufferUsages::VERTEX,
+                                    1024,
+                                )
+                            });
+                            overflow_buf.write(
+                                &gpu.device,
+                                &gpu.queue,
+                                bytemuck::cast_slice(&self.term_overflow_scratch),
+                            );
+                            cache.overflow_count = self.term_overflow_scratch.len() as u32;
+                        } else {
+                            cache.overflow_count = 0;
+                        }
+
                         cache.generation = Some(screen.generation);
                         cache.cursor_visible = *cursor_visible;
+                        cache.last_cursor = screen.cursor;
+                        cache.cols = screen.cols;
+                        cache.rows = screen.rows;
+                        cache.default_bg = screen.default_bg;
+                        cache.default_fg = screen.default_fg;
+                        cache.cursor_color = screen.cursor_color;
+                        cache.glyph_mode = win_glyph_mode;
+                        // Store `epoch_before` so a mid-frame wrap triggers a full rebuild on retry.
+                        cache.cache_epoch = if use_cached { epoch_before } else { 0 };
+                        cache.cell_scale_key = cell_scale_key;
                         self.stats.terminal_uploads += 1;
+                        self.stats.terminal_rows_rebuilt += rows_rebuilt;
                     }
-                    self.stats.terminal_instances += cache.count;
+                    self.stats.terminal_instances += cache.count + cache.overflow_count;
                     let mut t = base;
                     t.rect = [content.x, content.y, 0.0, 0.0];
-                    t.aux = [cell_size.0.max(0.0), cell_size.1.max(0.0), 0.0, 0.0];
+                    t.aux = [cell_w, cell_h, cache_inv[0], cache_inv[1]];
                     t.params[1] = z::CONTENT;
+                    if use_cached {
+                        t.params[3] = scale;
+                    }
                     let td = plan.push_draw(t);
-                    plan.world.push(Cmd::Terminal {
-                        draw: td,
-                        window: w.id,
-                    });
+                    if use_cached {
+                        plan.world.push(Cmd::TerminalCached {
+                            draw: td,
+                            window: w.id,
+                        });
+                        if cache.overflow_count > 0 {
+                            plan.world.push(Cmd::TerminalOverflow {
+                                draw: td,
+                                window: w.id,
+                            });
+                        }
+                    } else {
+                        plan.world.push(Cmd::Terminal {
+                            draw: td,
+                            window: w.id,
+                        });
+                    }
                 }
             }
             WindowContent::Texture {
@@ -1627,10 +2092,17 @@ impl StageCompositor {
         if let Some(font) = self.font.as_mut() {
             let text_color = theme.text_primary.0;
             let font_px = theme.font_px;
-            let texts = plan.cells(d, |out| {
+            if use_cached {
+                self.term_row_scratch.clear();
                 match &w.content {
                     WindowContent::Ui(list) => {
-                        font.push_ui_texts(list, content.x, content.y, z::CONTENT, out);
+                        font.push_ui_texts(
+                            list,
+                            content.x,
+                            content.y,
+                            z::CONTENT,
+                            &mut self.term_row_scratch,
+                        );
                     }
                     WindowContent::Placeholder { label, .. } => {
                         let c = content.center();
@@ -1643,16 +2115,55 @@ impl StageCompositor {
                             text_color,
                             Some(content.width),
                             z::CONTENT + z::UI_TEXT_BIAS + 0.01,
-                            out,
+                            &mut self.term_row_scratch,
                         );
                     }
                     _ => {}
                 }
                 if let Some(title) = w.title_bar {
-                    font.push_ui_texts(title, 0.0, 0.0, z::TITLE, out);
+                    font.push_ui_texts(title, 0.0, 0.0, z::TITLE, &mut self.term_row_scratch);
                 }
-            });
-            plan.world.extend(texts);
+                if let Some(gc) = self.glyph_cache.as_mut() {
+                    push_partitioned_cells(
+                        d,
+                        &self.term_row_scratch,
+                        1.0,
+                        1.0,
+                        scale,
+                        &mut gc.atlas,
+                        &mut plan.cached_cells,
+                        &mut plan.cells,
+                        &mut plan.world,
+                    );
+                }
+            } else {
+                let texts = plan.cells(d, |out| {
+                    match &w.content {
+                        WindowContent::Ui(list) => {
+                            font.push_ui_texts(list, content.x, content.y, z::CONTENT, out);
+                        }
+                        WindowContent::Placeholder { label, .. } => {
+                            let c = content.center();
+                            let tw = font.measure(label, font_px).min(content.width);
+                            font.push_text(
+                                label,
+                                c.x - 0.5 * tw,
+                                c.y - 0.5 * font_px,
+                                font_px,
+                                text_color,
+                                Some(content.width),
+                                z::CONTENT + z::UI_TEXT_BIAS + 0.01,
+                                out,
+                            );
+                        }
+                        _ => {}
+                    }
+                    if let Some(title) = w.title_bar {
+                        font.push_ui_texts(title, 0.0, 0.0, z::TITLE, out);
+                    }
+                });
+                plan.world.extend(texts);
+            }
         }
 
         // Focus / urgent frame above everything on the slab (skip invisible borders so TBDR
@@ -1737,6 +2248,73 @@ impl StageCompositor {
             .write(&gpu.device, &gpu.queue, bytemuck::cast_slice(&plan.shapes));
         self.cell_buf
             .write(&gpu.device, &gpu.queue, bytemuck::cast_slice(&plan.cells));
+        self.cached_cell_buf.write(
+            &gpu.device,
+            &gpu.queue,
+            bytemuck::cast_slice(&plan.cached_cells),
+        );
+    }
+
+    fn encode_glyph_bake_pass(
+        &mut self,
+        gpu: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        sync: &GlyphCacheSync,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let Some(cache) = self.glyph_cache.as_mut() else {
+            return;
+        };
+        if !sync.bakes.is_empty() {
+            self.term_row_scratch.clear();
+            self.term_row_scratch.reserve(sync.bakes.len());
+            for bake in &sync.bakes {
+                self.term_row_scratch.push(CellInstance::glyph(
+                    [
+                        f32::from(bake.entry.x),
+                        f32::from(bake.entry.y),
+                        f32::from(bake.entry.width_px),
+                        f32::from(bake.entry.height_px),
+                    ],
+                    bake.key.slot,
+                    0xFFFF_FFFF,
+                    0.0,
+                ));
+            }
+            cache.bake_instances.write(
+                &gpu.device,
+                &gpu.queue,
+                bytemuck::cast_slice(&self.term_row_scratch),
+            );
+        }
+        let load = if sync.needs_clear {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("stage_glyph_bake"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &cache.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if !sync.bakes.is_empty() {
+            pass.set_pipeline(&cache.bake_pipeline);
+            pass.set_bind_group(0, &cache.bake_draw_bind_group, &[0]);
+            pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
+            pass.set_vertex_buffer(0, cache.bake_instances.buf.slice(..));
+            pass.draw(0..6, 0..sync.bakes.len() as u32);
+        }
     }
 
     fn prepare_textures(&mut self, device: &wgpu::Device, plan: &Plan) {
@@ -1779,10 +2357,11 @@ impl StageCompositor {
         } else {
             (PipeMode::Normal, PipeMode::NoDepthWrite)
         };
-        let shapes_pipe = pipes.get(StageShaderKind::Shapes, mode);
-        let cells_pipe = pipes.get(StageShaderKind::Cells, mode);
-        let quad_pipe = pipes.get(StageShaderKind::Quad, mode);
-        let popup_pipe = pipes.get(StageShaderKind::Quad, popup_mode);
+        let shapes_pipe = pipes.get(PipeKind::Shapes, mode);
+        let cells_pipe = pipes.get(PipeKind::Cells, mode);
+        let cells_cached_pipe = pipes.get(PipeKind::CellsCached, mode);
+        let quad_pipe = pipes.get(PipeKind::Quad, mode);
+        let popup_pipe = pipes.get(PipeKind::Quad, popup_mode);
         let overlay_pipe = pipes.0.get(&OVERLAY_KEY);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -1823,6 +2402,16 @@ impl StageCompositor {
                     pass.set_vertex_buffer(0, self.cell_buf.buf.slice(..));
                     pass.draw(0..6, range.clone());
                 }
+                Cmd::CellsCached { draw, range } => {
+                    let Some(cache) = self.glyph_cache.as_ref() else {
+                        continue;
+                    };
+                    pass.set_pipeline(cells_cached_pipe);
+                    pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
+                    pass.set_bind_group(1, &cache.sample_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.cached_cell_buf.buf.slice(..));
+                    pass.draw(0..6, range.clone());
+                }
                 Cmd::Terminal { draw, window } => {
                     let Some(t) = self.terminals.get(window) else {
                         continue;
@@ -1835,6 +2424,37 @@ impl StageCompositor {
                     pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
                     pass.set_vertex_buffer(0, t.buf.buf.slice(..));
                     pass.draw(0..6, 0..t.count);
+                }
+                Cmd::TerminalCached { draw, window } => {
+                    let (Some(cache), Some(t)) =
+                        (self.glyph_cache.as_ref(), self.terminals.get(window))
+                    else {
+                        continue;
+                    };
+                    if t.count == 0 {
+                        continue;
+                    }
+                    pass.set_pipeline(cells_cached_pipe);
+                    pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
+                    pass.set_bind_group(1, &cache.sample_bind_group, &[]);
+                    pass.set_vertex_buffer(0, t.buf.buf.slice(..));
+                    pass.draw(0..6, 0..t.count);
+                }
+                Cmd::TerminalOverflow { draw, window } => {
+                    let Some(t) = self.terminals.get(window) else {
+                        continue;
+                    };
+                    let Some(buf) = t.overflow_buf.as_ref() else {
+                        continue;
+                    };
+                    if t.overflow_count == 0 {
+                        continue;
+                    }
+                    pass.set_pipeline(cells_pipe);
+                    pass.set_bind_group(0, &self.draw_bind_group, &[offset(*draw)]);
+                    pass.set_bind_group(1, &self.glyphs.bind_group, &[]);
+                    pass.set_vertex_buffer(0, buf.buf.slice(..));
+                    pass.draw(0..6, 0..t.overflow_count);
                 }
                 Cmd::Quad { draw, texture } => {
                     let Some(bg) = self
@@ -1873,6 +2493,226 @@ impl StageCompositor {
                 }
             }
         }
+    }
+}
+
+fn pick_glyph_cache_format(adapter: &wgpu::Adapter) -> Option<wgpu::TextureFormat> {
+    let required_usages =
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    for fmt in [
+        wgpu::TextureFormat::R8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        let features = adapter.get_texture_format_features(fmt);
+        if features.allowed_usages.contains(required_usages)
+            && features
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        {
+            return Some(fmt);
+        }
+    }
+    None
+}
+
+fn create_glyph_cache(
+    gpu: &GpuContext,
+    draw_bgl: &wgpu::BindGroupLayout,
+    quad_bgl: &wgpu::BindGroupLayout,
+    factory: &PipelineFactory<'_>,
+    cells_module: &wgpu::ShaderModule,
+    sampler: &wgpu::Sampler,
+) -> Option<GlyphCacheGpu> {
+    let format = pick_glyph_cache_format(&gpu.adapter)?;
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    let info = gpu.adapter.get_info();
+    let dim: u16 = if info.backend == wgpu::Backend::Gl || max_dim <= 4096 {
+        512
+    } else {
+        1024
+    };
+    if u32::from(dim) > max_dim {
+        return None;
+    }
+
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("glyph-compose glyph coverage cache"),
+        size: wgpu::Extent3d {
+            width: u32::from(dim),
+            height: u32::from(dim),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sample_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("glyph-compose glyph coverage cache bg"),
+        layout: quad_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    let bake_pipeline = factory.build_glyph_bake(cells_module, format);
+    let bake_draw = DrawUniform::new(
+        hud_view_proj((f32::from(dim), f32::from(dim))),
+        Mat4::IDENTITY,
+        None,
+        1.0,
+        0.0,
+        false,
+    );
+    let bake_draw_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("glyph-compose glyph cache bake uniform"),
+        size: DRAW_UNIFORM_SIZE,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue
+        .write_buffer(&bake_draw_buf, 0, bytemuck::bytes_of(&bake_draw));
+    let bake_draw_bind_group = draw_bind_group(&gpu.device, draw_bgl, &bake_draw_buf);
+    let bake_instances = GrowBuffer::new(
+        &gpu.device,
+        "glyph-compose glyph cache bakes",
+        wgpu::BufferUsages::VERTEX,
+        8 * 1024,
+    );
+    Some(GlyphCacheGpu {
+        atlas: GlyphCacheAtlas::new(dim, dim),
+        format,
+        _texture: texture,
+        view,
+        sample_bind_group,
+        bake_pipeline,
+        _bake_draw_buf: bake_draw_buf,
+        bake_draw_bind_group,
+        bake_instances,
+    })
+}
+
+/// Quantize a glyph cell's physical pixel dimensions using round-half-to-even so the CPU atlas
+/// key matches `stage_cells_cached.wgsl`'s `round(abs(inst.rect.zw * draw.aux.xy) * scale)`.
+fn quantize_glyph_px(
+    rect_w: f32,
+    rect_h: f32,
+    aux_x: f32,
+    aux_y: f32,
+    scale: f32,
+) -> Option<(u16, u16)> {
+    if !(rect_w.is_finite()
+        && rect_h.is_finite()
+        && aux_x.is_finite()
+        && aux_y.is_finite()
+        && rect_w > 0.0
+        && rect_h > 0.0
+        && aux_x > 0.0
+        && aux_y > 0.0)
+    {
+        return None;
+    }
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let wf = ((rect_w * aux_x).abs() * s).round_ties_even().max(1.0);
+    let hf = ((rect_h * aux_y).abs() * s).round_ties_even().max(1.0);
+    if !wf.is_finite() || !hf.is_finite() || wf > f32::from(u16::MAX) || hf > f32::from(u16::MAX) {
+        return None;
+    }
+    Some((wf as u16, hf as u16))
+}
+
+/// Partition raw `CellInstance`s into cached-atlas draws (packing `(ax | ay << 16)` into `slot`)
+/// and analytic-Slug overflow draws (individual oversized glyphs above the cache's tile cap).
+fn partition_cached_cells(
+    raw: &[CellInstance],
+    aux_x: f32,
+    aux_y: f32,
+    scale: f32,
+    atlas: &mut GlyphCacheAtlas,
+    cached_out: &mut Vec<CellInstance>,
+    overflow_out: &mut Vec<CellInstance>,
+) {
+    for &inst in raw {
+        if inst.kind != KIND_GLYPH {
+            cached_out.push(inst);
+            continue;
+        }
+        if inst.rect[2] <= 0.0 || inst.rect[3] <= 0.0 {
+            continue;
+        }
+        if let Some((width_px, height_px)) =
+            quantize_glyph_px(inst.rect[2], inst.rect[3], aux_x, aux_y, scale)
+        {
+            let key = GlyphCacheKey {
+                slot: inst.slot,
+                width_px,
+                height_px,
+            };
+            if let Some(entry) = atlas.get_or_insert(key) {
+                let mut cached = inst;
+                cached.slot = entry.pack_xy();
+                cached_out.push(cached);
+                continue;
+            }
+        }
+        overflow_out.push(inst);
+    }
+}
+
+/// Partition raw UI/HUD cells and record `Cmd::CellsCached` (and `Cmd::Cells` for any oversized
+/// overflow glyphs) into `cmds`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper partitioning UI/HUD text into cached and analytic overflow draws"
+)]
+fn push_partitioned_cells(
+    draw: u32,
+    raw: &[CellInstance],
+    aux_x: f32,
+    aux_y: f32,
+    scale: f32,
+    atlas: &mut GlyphCacheAtlas,
+    cached_cells: &mut Vec<CellInstance>,
+    analytic_cells: &mut Vec<CellInstance>,
+    cmds: &mut Vec<Cmd>,
+) {
+    let cached_start = cached_cells.len() as u32;
+    let analytic_start = analytic_cells.len() as u32;
+    partition_cached_cells(
+        raw,
+        aux_x,
+        aux_y,
+        scale,
+        atlas,
+        cached_cells,
+        analytic_cells,
+    );
+    let cached_end = cached_cells.len() as u32;
+    let analytic_end = analytic_cells.len() as u32;
+    if cached_end > cached_start {
+        cmds.push(Cmd::CellsCached {
+            draw,
+            range: cached_start..cached_end,
+        });
+    }
+    if analytic_end > analytic_start {
+        cmds.push(Cmd::Cells {
+            draw,
+            range: analytic_start..analytic_end,
+        });
     }
 }
 
@@ -2166,6 +3006,18 @@ mod unit {
         assert!((lin.r - 0.214_041).abs() < 1e-5, "{}", lin.r);
         let raw = clear_color([0.5, 0.5, 0.5, 1.0], false);
         assert!((raw.r - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn quantize_glyph_px_matches_wgsl_round_ties_even() {
+        // Halfway ties round to even (matching WGSL `round`), never half-away-from-zero.
+        assert_eq!(quantize_glyph_px(1.0, 1.0, 14.5, 15.5, 1.0), Some((14, 16)));
+        // HiDPI scale factor scales physical pixel size cleanly.
+        assert_eq!(quantize_glyph_px(2.0, 1.0, 8.0, 16.0, 2.0), Some((32, 32)));
+        // Sub-pixel clamps to 1x1; non-positive / non-finite returns None.
+        assert_eq!(quantize_glyph_px(0.2, 0.2, 1.0, 1.0, 1.0), Some((1, 1)));
+        assert_eq!(quantize_glyph_px(0.0, 1.0, 10.0, 20.0, 1.0), None);
+        assert_eq!(quantize_glyph_px(1.0, f32::NAN, 10.0, 20.0, 1.0), None);
     }
 
     #[test]

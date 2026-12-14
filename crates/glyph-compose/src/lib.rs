@@ -24,6 +24,8 @@ pub mod shaders {
     pub const STAGE_QUAD_WGSL: &str = include_str!("../shaders/stage_quad.wgsl");
     /// 3D Slug text and terminal cells from `glyph-font`'s atlas.
     pub const STAGE_CELLS_WGSL: &str = include_str!("../shaders/stage_cells.wgsl");
+    /// Fast 1-sample cached-glyph and fill shader sampling the Slug-baked `R8Unorm` coverage atlas.
+    pub const STAGE_CELLS_CACHED_WGSL: &str = include_str!("../shaders/stage_cells_cached.wgsl");
 
     #[cfg(test)]
     mod tests {
@@ -70,6 +72,15 @@ pub mod shaders {
             );
         }
 
+        #[test]
+        fn stage_cells_cached_wgsl_validates() {
+            validate("stage_cells_cached.wgsl", super::STAGE_CELLS_CACHED_WGSL);
+            assert_eq!(
+                entry_points(super::STAGE_CELLS_CACHED_WGSL),
+                ["vs_cell_cached", "fs_cell_cached"]
+            );
+        }
+
         /// The three shaders share one `Draw` uniform layout: a drift in one breaks the others'
         /// dynamic-offset slot silently, so hold the field list equal.
         #[test]
@@ -87,6 +98,7 @@ pub mod shaders {
             assert_eq!(shapes.len(), 8, "{shapes:?}");
             assert_eq!(shapes, fields(super::STAGE_QUAD_WGSL));
             assert_eq!(shapes, fields(super::STAGE_CELLS_WGSL));
+            assert_eq!(shapes, fields(super::STAGE_CELLS_CACHED_WGSL));
             // Pin Rust-side field offsets to match WGSL struct Draw.
             use crate::batch::DrawUniform;
             assert_eq!(std::mem::offset_of!(DrawUniform, view_proj), 0);
@@ -102,7 +114,9 @@ pub mod shaders {
 
 pub use batch::{CellInstance, DrawUniform, ShapeInstance, StageFont};
 pub use camera::{StageCamera, DEFAULT_Z_MAX, DEFAULT_Z_MIN};
-pub use frame::{ComposeFrame, HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw};
+pub use frame::{
+    ComposeFrame, GlyphRenderMode, HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw,
+};
 #[cfg(feature = "wgpu")]
 pub use renderer::{
     ComposeStats, GpuMemoryStats, SceneDrawSlot, SceneDump, ShaderReloadReport, StageCompositor,
