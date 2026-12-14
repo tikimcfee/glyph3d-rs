@@ -13,7 +13,8 @@ use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
     build_settings, settings_visible_rows, Color, DockSide, SettingsKeybindRow, SettingsModel,
     SettingsPaneContent, SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel,
-    SettingsStatusTone, SettingsTabItem, ThemeTokens, UiDrawList, SETTINGS_DEFAULT_SIZE,
+    SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem, ThemeTokens,
+    UiDrawList, SETTINGS_DEFAULT_SIZE,
 };
 use glyph_wm::{Centering, Rect2D};
 use winit::keyboard::{Key, KeyCode, NamedKey};
@@ -105,11 +106,39 @@ impl SettingsTab {
         }
     }
 
+    /// Short category badge shown beside property rows inside unified search results.
+    #[must_use]
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Keybindings => "Keybind",
+            Self::Colors => "Colors",
+            Self::Geometry => "Geometry",
+            Self::Behavior => "Behavior",
+        }
+    }
+
+    /// Concise category tags matched only by prefix (length >= 3) so category queries like
+    /// `"keybind"`, `"color"`, `"theme"`, `"geom"`, or `"behavior"` work without introducing
+    /// cross-word fuzzy subsequence noise into unrelated searches such as `"dock"` or `"minimap"`.
+    #[must_use]
+    const fn category_tags(self) -> &'static [&'static str] {
+        match self {
+            Self::Keybindings => &["keybindings", "keybinds"],
+            Self::Colors => &["colors", "theme"],
+            Self::Geometry => &["geometry", "layout"],
+            Self::Behavior => &["behavior"],
+        }
+    }
+
     fn item_count(self) -> usize {
         match self {
             Self::Keybindings => KeybindAction::ALL.len(),
             Self::Colors | Self::Geometry | Self::Behavior => PropId::for_tab(self).len(),
         }
+    }
+
+    fn total_searchable_count() -> usize {
+        Self::ALL.into_iter().map(Self::item_count).sum()
     }
 }
 
@@ -387,9 +416,7 @@ impl PropId {
             Self::ThemeRadiusMd => "Corner rounding radius for floating panels and cards",
             Self::ThemeBorderWidth => "Stroke thickness for window and panel borders",
             Self::ComposeFloorGrid => "Render the procedural reference floor grid in 3D mode",
-            Self::KeybindWmMod => {
-                "Primary modifier key for Stage shortcuts and window drag (Super/Cmd or Ctrl+Alt)"
-            }
+            Self::KeybindWmMod => "Primary modifier key for Stage shortcuts and drag",
             Self::DockSide => "Screen edge where the Stage dock sidebar attaches",
             Self::DockWidth => "Expanded width of the Stage dock sidebar in logical pixels",
             Self::DockCollapsed => "Collapse the dock sidebar to its compact edge pull-tab",
@@ -897,6 +924,63 @@ impl PropId {
         }
     }
 
+    fn search_value_text(self, cfg: &StageLiveConfig, active_wm_mod: StageModKey) -> String {
+        match self.kind() {
+            PropKind::Bool => {
+                let on = match self {
+                    Self::ComposeFloorGrid => cfg.compose.floor_grid,
+                    Self::DockCollapsed => cfg.dock.collapsed,
+                    Self::DockMinimapVisible => cfg.dock.minimap_visible,
+                    Self::AnimEnabled => cfg.anim.enabled,
+                    _ => false,
+                };
+                if on {
+                    "on true".to_owned()
+                } else {
+                    "off false".to_owned()
+                }
+            }
+            PropKind::Enum => match self {
+                Self::ThemePreset => {
+                    let raw = cfg.theme_preset.as_deref().unwrap_or("dark");
+                    let disp = match raw {
+                        "high_contrast" => "High Contrast",
+                        "warm" => "Warm",
+                        _ => "Dark",
+                    };
+                    if disp.eq_ignore_ascii_case(raw) {
+                        disp.to_owned()
+                    } else {
+                        format!("{disp} {raw}")
+                    }
+                }
+                Self::KeybindWmMod => match active_wm_mod {
+                    StageModKey::Super => "Super Cmd Meta".to_owned(),
+                    StageModKey::CtrlAlt => "Ctrl+Alt ctrl-alt".to_owned(),
+                },
+                Self::DockSide => match cfg.dock.side {
+                    DockSide::Left => "Left".to_owned(),
+                    DockSide::Right => "Right".to_owned(),
+                },
+                Self::WmCentering => match cfg.wm.centering {
+                    Centering::Never => "Never".to_owned(),
+                    Centering::OnOverflow => "On Overflow on_overflow".to_owned(),
+                    Centering::Always => "Always".to_owned(),
+                },
+                _ => String::new(),
+            },
+            PropKind::Float { unit, .. } => {
+                let v = format_compact_f32(self.get_float(cfg).unwrap_or(0.0));
+                if unit.is_empty() {
+                    v
+                } else {
+                    format!("{v}{unit}")
+                }
+            }
+            PropKind::Color => self.get_color(cfg).map_or_else(String::new, Color::to_hex),
+        }
+    }
+
     fn reset_to_default(self, cfg: &mut StageLiveConfig, defaults: &StageLiveConfig) {
         let base = self.baseline_for(cfg, defaults);
         match self {
@@ -992,6 +1076,203 @@ pub enum SettingsOutcome {
     },
 }
 
+const MAX_SEARCH_QUERY_CHARS: usize = 64;
+
+fn is_word_separator(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '.' | '_' | '-' | '+' | '/' | ':' | '(' | ')' | ','
+    )
+}
+
+fn is_boundary(chars: &[char], idx: usize) -> bool {
+    idx == 0 || is_word_separator(chars[idx - 1])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchMode {
+    /// Full structured fuzzy match (exact > prefix > word-boundary > substring > subsequence DP).
+    Fuzzy,
+    /// Contiguous match only (exact > prefix > word-boundary > substring); used for prose
+    /// descriptions so unrelated queries cannot match scattered characters across a sentence.
+    Substring,
+    /// Prefix-only match for tokens of length >= 3; used for category tags (`colors`, `keybinds`,
+    /// `geometry`, `behavior`) to prevent false-positive category dumps.
+    CategoryPrefix,
+}
+
+/// Score a single lowercase query token against one lowercase candidate field using `mode`.
+///
+/// Strict tier hierarchy (invariant for any token length):
+/// exact (`10_000`) > prefix (`8_000`) > word-boundary substring (`6_000`) >
+/// arbitrary substring (`4_000`) > optimal fuzzy subsequence (`1..=2_500`).
+fn score_token_with_mode(token: &[char], field: &[char], mode: MatchMode) -> Option<i32> {
+    if token.is_empty() {
+        return Some(0);
+    }
+    if token.len() > field.len() {
+        return None;
+    }
+    if mode == MatchMode::CategoryPrefix {
+        if token.len() < 3 {
+            return None;
+        }
+        if token == field {
+            return Some(10_000);
+        }
+        if field.starts_with(token) {
+            let excess = (field.len() - token.len()).min(500) as i32;
+            return Some(8_000 - excess);
+        }
+        return None;
+    }
+    if token == field {
+        return Some(10_000);
+    }
+    if field.starts_with(token) {
+        let excess = (field.len() - token.len()).min(500) as i32;
+        return Some(8_000 - excess);
+    }
+
+    // Check contiguous substring match (preferring word-boundary occurrences).
+    let mut best_substr: Option<i32> = None;
+    for start in 0..=field.len() - token.len() {
+        if &field[start..start + token.len()] == token {
+            let penalty = start.min(500) as i32;
+            let cand = if is_boundary(field, start) {
+                6_000 - penalty
+            } else {
+                4_000 - penalty
+            };
+            best_substr = Some(best_substr.map_or(cand, |prev| prev.max(cand)));
+            if is_boundary(field, start) {
+                break;
+            }
+        }
+    }
+    if let Some(score) = best_substr {
+        return Some(score);
+    }
+    if mode == MatchMode::Substring {
+        return None;
+    }
+
+    // Optimal O(m * n) fuzzy subsequence alignment with consecutive and word-boundary bonuses.
+    const NEG_INF: i32 = i32::MIN / 4;
+    let n = field.len();
+    let mut prev = vec![NEG_INF; n];
+    let mut matched_first = false;
+    for j in 0..n {
+        if field[j] == token[0] {
+            let b = if is_boundary(field, j) { 18 } else { 0 };
+            prev[j] = 12 + b - (j.min(16) as i32 / 2);
+            matched_first = true;
+        }
+    }
+    if !matched_first {
+        return None;
+    }
+
+    let mut cur = vec![NEG_INF; n];
+    for &tc in &token[1..] {
+        cur.fill(NEG_INF);
+        let mut best_gap = NEG_INF;
+        let mut matched_any = false;
+        for j in 0..n {
+            if j > 0 {
+                // Advance the gapped-predecessor score by one skipped char (-1 penalty),
+                // and allow starting a gap from `prev[j - 2]`.
+                if best_gap > NEG_INF {
+                    best_gap -= 1;
+                }
+                if j >= 2 && prev[j - 2] > NEG_INF {
+                    best_gap = best_gap.max(prev[j - 2] - 1);
+                }
+            }
+            if field[j] == tc {
+                let consec = if j > 0 && prev[j - 1] > NEG_INF {
+                    prev[j - 1] + 16
+                } else {
+                    NEG_INF
+                };
+                let base_prev = consec.max(best_gap);
+                if base_prev > NEG_INF {
+                    let b = if is_boundary(field, j) { 18 } else { 0 };
+                    cur[j] = base_prev + 12 + b;
+                    matched_any = true;
+                }
+            }
+        }
+        if !matched_any {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    let best = prev.into_iter().max().unwrap_or(NEG_INF);
+    (best > NEG_INF).then_some(best.clamp(1, 2_500))
+}
+
+fn score_search_fields(query: &str, fields: &[(&str, i32, MatchMode)]) -> Option<i32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let lowered_fields: Vec<(Vec<char>, i32, MatchMode)> = fields
+        .iter()
+        .filter(|(text, _, _)| !text.is_empty())
+        .map(|(text, weight, mode)| (text.to_lowercase().chars().collect(), *weight, *mode))
+        .collect();
+    if lowered_fields.is_empty() {
+        return None;
+    }
+
+    let tokens: Vec<Vec<char>> = trimmed
+        .split_whitespace()
+        .map(|tok| tok.to_lowercase().chars().collect())
+        .collect();
+    let mut total: i32 = 0;
+    for tok in &tokens {
+        let best_for_tok = lowered_fields
+            .iter()
+            .filter_map(|(fchars, weight, mode)| {
+                score_token_with_mode(tok, fchars, *mode).map(|s| s + *weight)
+            })
+            .max()?;
+        total = total.saturating_add(best_for_tok);
+    }
+
+    // Bonus when the full multi-word query also matches a single field contiguously/fuzzily.
+    if tokens.len() > 1 {
+        let full: Vec<char> = trimmed.to_lowercase().chars().collect();
+        if let Some(full_bonus) = lowered_fields
+            .iter()
+            .filter_map(|(fchars, weight, mode)| {
+                score_token_with_mode(&full, fchars, *mode).map(|s| (s + *weight) / 2)
+            })
+            .max()
+        {
+            total = total.saturating_add(full_bonus);
+        }
+    }
+
+    Some(total)
+}
+
+/// Multi-token case-insensitive fuzzy scorer across weighted candidate fields.
+///
+/// Every whitespace-separated query token must match at least one field; returns `Some(score)`
+/// combining per-token best field scores (plus a whole-query match bonus when applicable) or
+/// `None` if any token fails to match.
+#[must_use]
+pub fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
+    let weighted: Vec<(&str, i32, MatchMode)> = fields
+        .iter()
+        .map(|&(text, weight)| (text, weight, MatchMode::Fuzzy))
+        .collect();
+    score_search_fields(query, &weighted)
+}
+
 /// Pure, headless-testable state machine for the native floating two-pane Settings window.
 #[derive(Clone, Debug)]
 pub struct SettingsWindow {
@@ -1001,6 +1282,9 @@ pub struct SettingsWindow {
     drag_offset: Option<Vec2>,
     captured_buttons: Vec<MouseButton>,
     scroll_offset: usize,
+    search_query: String,
+    search_focused: bool,
+    search_scope_all: bool,
     recorder: Option<LiveKeyRecorder>,
     editing: Option<TextEditState>,
     dirty: bool,
@@ -1026,6 +1310,9 @@ impl SettingsWindow {
             drag_offset: None,
             captured_buttons: Vec::new(),
             scroll_offset: 0,
+            search_query: String::new(),
+            search_focused: false,
+            search_scope_all: true,
             recorder: None,
             editing: None,
             dirty: false,
@@ -1077,15 +1364,67 @@ impl SettingsWindow {
         self.dirty
     }
 
-    /// Open the Settings window (keeping current tab & clamped position).
-    pub fn open(&mut self) {
-        self.open = true;
+    /// Current fuzzy search query text.
+    #[must_use]
+    pub fn search_query(&self) -> &str {
+        &self.search_query
     }
 
-    /// Open the Settings window directly on `tab`.
+    /// Whether the search input box currently has active focus.
+    #[must_use]
+    pub const fn is_search_focused(&self) -> bool {
+        self.open && self.search_focused && self.recorder.is_none() && self.editing.is_none()
+    }
+
+    /// Whether a non-empty fuzzy search query is currently active.
+    #[must_use]
+    pub fn has_search_query(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    /// Whether a key press while Settings is open should be routed to Settings search
+    /// (without leaking into the terminal behind Settings).
+    #[must_use]
+    pub fn handles_search_key(
+        &self,
+        code: Option<KeyCode>,
+        logical: &Key,
+        text: Option<&str>,
+        mods: Modifiers,
+    ) -> bool {
+        if !self.open || self.is_recording() || self.is_editing_text() {
+            return false;
+        }
+        if mods.ctrl && !mods.alt && !mods.super_key {
+            return matches!(code, Some(KeyCode::KeyF | KeyCode::KeyU));
+        }
+        if mods.ctrl || mods.alt || mods.super_key {
+            return false;
+        }
+        if code == Some(KeyCode::Backspace)
+            || matches!(logical, Key::Named(NamedKey::Backspace))
+            || code == Some(KeyCode::Escape)
+            || matches!(logical, Key::Named(NamedKey::Escape))
+        {
+            return true;
+        }
+        extract_printable_text(logical, text).is_some()
+    }
+
+    /// Open the Settings window (keeping current tab & clamped position, ready to type search).
+    pub fn open(&mut self) {
+        self.open = true;
+        self.search_focused = true;
+    }
+
+    /// Open the Settings window directly on `tab` (clearing any stale query, ready to type search).
     pub fn open_tab(&mut self, tab: SettingsTab) {
         self.open = true;
-        if self.tab != tab {
+        self.search_focused = true;
+        let had_query = !self.search_query.is_empty();
+        self.search_query.clear();
+        self.search_scope_all = true;
+        if self.tab != tab || had_query {
             self.tab = tab;
             self.scroll_offset = 0;
             self.recorder = None;
@@ -1093,11 +1432,15 @@ impl SettingsWindow {
         }
     }
 
-    /// Close the Settings window and clear transient recording/editing/drag state.
+    /// Close the Settings window and clear transient recording/editing/search/drag state.
     pub fn close(&mut self) {
         self.open = false;
         self.drag_offset = None;
         self.captured_buttons.clear();
+        self.search_query.clear();
+        self.search_focused = false;
+        self.search_scope_all = true;
+        self.scroll_offset = 0;
         self.recorder = None;
         self.editing = None;
         self.last_draw = None;
@@ -1111,6 +1454,10 @@ impl SettingsWindow {
         if !self.captured_buttons.contains(&MouseButton::Left) {
             self.captured_buttons.push(MouseButton::Left);
         }
+        self.search_query.clear();
+        self.search_focused = false;
+        self.search_scope_all = true;
+        self.scroll_offset = 0;
         self.recorder = None;
         self.editing = None;
         self.last_draw = None;
@@ -1125,12 +1472,16 @@ impl SettingsWindow {
         }
     }
 
-    /// Clear transient drag, pointer capture, and live key recording on OS window blur.
+    /// Clear transient drag, pointer capture, search focus, and live key recording on OS blur.
     /// Returns `true` when visible state changed.
     pub fn on_blur(&mut self) -> bool {
         let mut changed = false;
         self.drag_offset = None;
         self.captured_buttons.clear();
+        if self.search_focused {
+            self.search_focused = false;
+            changed = true;
+        }
         if self.recorder.take().is_some() {
             self.set_status(
                 "Recording cancelled (window unfocused)",
@@ -1187,11 +1538,241 @@ impl SettingsWindow {
         Rect2D::new(x, y, w, h)
     }
 
-    fn max_scroll_for(&self, viewport: (f32, f32)) -> usize {
+    fn build_recorder_model(&self) -> Option<SettingsRecorderModel> {
+        self.recorder.as_ref().map(|rec| {
+            let mods = rec.display_modifiers();
+            SettingsRecorderModel {
+                action_id: rec.target().id().to_owned(),
+                action_label: rec.target().label().to_owned(),
+                ctrl_held: mods.ctrl,
+                alt_held: mods.alt,
+                shift_held: mods.shift,
+                super_held: mods.super_key,
+                key_label: rec.display_key_label(),
+                live_preview: rec.live_preview(),
+                can_confirm: rec.captured().is_some(),
+            }
+        })
+    }
+
+    fn build_keybind_row(
+        &self,
+        action: KeybindAction,
+        keybinds: &KeybindRegistry,
+    ) -> SettingsKeybindRow {
+        let recording = self.recorder.as_ref().is_some_and(|r| r.target() == action);
+        let binding = if recording {
+            self.recorder.as_ref().map_or_else(
+                || keybinds.display_for(action),
+                |rec| {
+                    let mods = rec.display_modifiers();
+                    let any = mods.ctrl
+                        || mods.alt
+                        || mods.shift
+                        || mods.super_key
+                        || rec.display_key_label().is_some();
+                    if any {
+                        rec.live_preview()
+                    } else {
+                        "Recording...".to_owned()
+                    }
+                },
+            )
+        } else {
+            keybinds.display_for(action)
+        };
+        let conflicts = keybinds.conflicts_for(action);
+        let conflict_label = if conflicts.is_empty() {
+            None
+        } else {
+            Some(
+                conflicts
+                    .into_iter()
+                    .map(KeybindAction::label)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
+        SettingsKeybindRow {
+            action_id: action.id().to_owned(),
+            group: action.group().to_owned(),
+            label: action.label().to_owned(),
+            description: action.description().to_owned(),
+            binding,
+            modified: keybinds.is_customized(action),
+            recording,
+            conflict_label,
+        }
+    }
+
+    fn build_property_row(
+        &self,
+        prop: PropId,
+        cfg: &StageLiveConfig,
+        defaults: &StageLiveConfig,
+        active_wm_mod: StageModKey,
+    ) -> SettingsPropertyRow {
+        SettingsPropertyRow {
+            key: prop.key().to_owned(),
+            label: prop.label().to_owned(),
+            description: prop.description().to_owned(),
+            value: prop.view_value(cfg, self.editing.as_ref(), active_wm_mod),
+            modified: prop.is_modified(cfg, defaults, active_wm_mod),
+        }
+    }
+
+    fn score_keybind_action(
+        action: KeybindAction,
+        query: &str,
+        keybinds: &KeybindRegistry,
+    ) -> Option<i32> {
+        let display = keybinds.display_for(action);
+        let canonical = keybinds
+            .primary_chord(action)
+            .map_or_else(String::new, KeyChord::format_canonical);
+        let mac_display = keybinds
+            .primary_chord(action)
+            .map_or_else(String::new, |c| c.format_display_for(true));
+        let alias_display = keybinds
+            .alias_chord(action)
+            .map_or_else(String::new, KeyChord::format_display);
+        let alias_canonical = keybinds
+            .alias_chord(action)
+            .map_or_else(String::new, KeyChord::format_canonical);
+        let mut fields = vec![
+            (action.label(), 600, MatchMode::Fuzzy),
+            (display.as_str(), 580, MatchMode::Fuzzy),
+            (canonical.as_str(), 540, MatchMode::Fuzzy),
+            (mac_display.as_str(), 520, MatchMode::Fuzzy),
+            (alias_display.as_str(), 440, MatchMode::Fuzzy),
+            (alias_canonical.as_str(), 420, MatchMode::Fuzzy),
+            (action.id(), 400, MatchMode::Fuzzy),
+            (action.group(), 260, MatchMode::Fuzzy),
+            (action.description(), 160, MatchMode::Substring),
+        ];
+        for &tag in SettingsTab::Keybindings.category_tags() {
+            fields.push((tag, 120, MatchMode::CategoryPrefix));
+        }
+        score_search_fields(query, &fields)
+    }
+
+    fn score_property(
+        prop: PropId,
+        tab: SettingsTab,
+        query: &str,
+        cfg: &StageLiveConfig,
+        active_wm_mod: StageModKey,
+    ) -> Option<i32> {
+        let value_text = prop.search_value_text(cfg, active_wm_mod);
+        let mut fields = vec![
+            (prop.label(), 600, MatchMode::Fuzzy),
+            (prop.key(), 540, MatchMode::Fuzzy),
+            (value_text.as_str(), 260, MatchMode::Fuzzy),
+            (prop.description(), 160, MatchMode::Substring),
+        ];
+        for &tag in tab.category_tags() {
+            fields.push((tag, 220, MatchMode::CategoryPrefix));
+        }
+        score_search_fields(query, &fields)
+    }
+
+    fn matched_keybinds_ranked(
+        &self,
+        query: &str,
+        keybinds: &KeybindRegistry,
+    ) -> Vec<(i32, usize, KeybindAction)> {
+        let mut hits: Vec<(i32, usize, KeybindAction)> = KeybindAction::ALL
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, action)| {
+                Self::score_keybind_action(action, query, keybinds).map(|s| (s, idx, action))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        hits
+    }
+
+    fn matched_props_ranked(
+        &self,
+        tab: SettingsTab,
+        query: &str,
+        cfg: &StageLiveConfig,
+        active_wm_mod: StageModKey,
+    ) -> Vec<(i32, usize, PropId)> {
+        let mut hits: Vec<(i32, usize, PropId)> = PropId::for_tab(tab)
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(idx, prop)| {
+                Self::score_property(prop, tab, query, cfg, active_wm_mod).map(|s| (s, idx, prop))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        hits
+    }
+
+    fn current_row_count_and_kind(
+        &self,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> (usize, bool) {
+        let query = self.search_query.trim();
+        if query.is_empty() {
+            return (self.tab.item_count(), self.tab == SettingsTab::Keybindings);
+        }
+        let active_wm_mod = keybinds.wm_mod();
+        if self.search_scope_all {
+            let kb_count = KeybindAction::ALL
+                .into_iter()
+                .filter(|&a| Self::score_keybind_action(a, query, keybinds).is_some())
+                .count();
+            let prop_count: usize = [
+                SettingsTab::Colors,
+                SettingsTab::Geometry,
+                SettingsTab::Behavior,
+            ]
+            .into_iter()
+            .map(|tab| {
+                PropId::for_tab(tab)
+                    .iter()
+                    .filter(|&&p| Self::score_property(p, tab, query, cfg, active_wm_mod).is_some())
+                    .count()
+            })
+            .sum();
+            (kb_count + prop_count, false)
+        } else {
+            match self.tab {
+                SettingsTab::Keybindings => {
+                    let count = KeybindAction::ALL
+                        .into_iter()
+                        .filter(|&a| Self::score_keybind_action(a, query, keybinds).is_some())
+                        .count();
+                    (count, true)
+                }
+                tab => {
+                    let count = PropId::for_tab(tab)
+                        .iter()
+                        .filter(|&&p| {
+                            Self::score_property(p, tab, query, cfg, active_wm_mod).is_some()
+                        })
+                        .count();
+                    (count, false)
+                }
+            }
+        }
+    }
+
+    fn max_scroll_for(
+        &self,
+        viewport: (f32, f32),
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> usize {
         let r = self.rect(viewport);
-        let is_kb = self.tab == SettingsTab::Keybindings;
-        let visible = settings_visible_rows((r.width, r.height), is_kb, self.recorder.is_some());
-        let total = self.tab.item_count();
+        let (total, is_kb) = self.current_row_count_and_kind(cfg, keybinds);
+        let recording = self.recorder.is_some()
+            && (is_kb || (self.has_search_query() && self.search_scope_all));
+        let visible = settings_visible_rows((r.width, r.height), is_kb, recording);
         total.saturating_sub(visible.max(1))
     }
 
@@ -1204,97 +1785,176 @@ impl SettingsWindow {
         config_path: Option<&Path>,
     ) -> SettingsModel {
         let defaults = StageLiveConfig::default();
-        let tabs: Vec<SettingsTabItem> = SettingsTab::ALL
-            .into_iter()
-            .map(|t| SettingsTabItem {
-                id: t.id().to_owned(),
-                label: t.label().to_owned(),
-                count: t.item_count(),
-                active: t == self.tab,
-            })
-            .collect();
+        let active_wm_mod = keybinds.wm_mod();
+        let query = self.search_query.trim();
+        let searching = !query.is_empty();
+        let total_searchable = SettingsTab::total_searchable_count();
 
-        let pane = match self.tab {
-            SettingsTab::Keybindings => {
-                let recorder = self.recorder.as_ref().map(|rec| {
-                    let mods = rec.display_modifiers();
-                    SettingsRecorderModel {
-                        action_id: rec.target().id().to_owned(),
-                        action_label: rec.target().label().to_owned(),
-                        ctrl_held: mods.ctrl,
-                        alt_held: mods.alt,
-                        shift_held: mods.shift,
-                        super_held: mods.super_key,
-                        key_label: rec.display_key_label(),
-                        live_preview: rec.live_preview(),
-                        can_confirm: rec.captured().is_some(),
+        let (tabs, pane, active_title, active_subtitle, match_count) = if searching {
+            let kb_hits = self.matched_keybinds_ranked(query, keybinds);
+            let color_hits =
+                self.matched_props_ranked(SettingsTab::Colors, query, cfg, active_wm_mod);
+            let geom_hits =
+                self.matched_props_ranked(SettingsTab::Geometry, query, cfg, active_wm_mod);
+            let behav_hits =
+                self.matched_props_ranked(SettingsTab::Behavior, query, cfg, active_wm_mod);
+
+            let tab_counts = [
+                (SettingsTab::Keybindings, kb_hits.len()),
+                (SettingsTab::Colors, color_hits.len()),
+                (SettingsTab::Geometry, geom_hits.len()),
+                (SettingsTab::Behavior, behav_hits.len()),
+            ];
+            let tabs: Vec<SettingsTabItem> = tab_counts
+                .into_iter()
+                .map(|(t, count)| SettingsTabItem {
+                    id: t.id().to_owned(),
+                    label: t.label().to_owned(),
+                    count,
+                    active: !self.search_scope_all && t == self.tab,
+                })
+                .collect();
+
+            if self.search_scope_all {
+                enum RankedEntry {
+                    Keybind(KeybindAction),
+                    Prop(SettingsTab, PropId),
+                }
+                let mut combined: Vec<(i32, usize, RankedEntry)> = Vec::with_capacity(
+                    kb_hits.len() + color_hits.len() + geom_hits.len() + behav_hits.len(),
+                );
+                let mut order = 0usize;
+                for (score, _, action) in kb_hits {
+                    combined.push((score, order, RankedEntry::Keybind(action)));
+                    order += 1;
+                }
+                for (tab, hits) in [
+                    (SettingsTab::Colors, color_hits),
+                    (SettingsTab::Geometry, geom_hits),
+                    (SettingsTab::Behavior, behav_hits),
+                ] {
+                    for (score, _, prop) in hits {
+                        combined.push((score, order, RankedEntry::Prop(tab, prop)));
+                        order += 1;
                     }
-                });
-                let rows: Vec<SettingsKeybindRow> = KeybindAction::ALL
+                }
+                combined.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let rows: Vec<SettingsSearchItem> = combined
                     .into_iter()
-                    .map(|action| {
-                        let recording =
-                            self.recorder.as_ref().is_some_and(|r| r.target() == action);
-                        let binding = if recording {
-                            self.recorder.as_ref().map_or_else(
-                                || keybinds.display_for(action),
-                                |rec| {
-                                    let mods = rec.display_modifiers();
-                                    let any = mods.ctrl
-                                        || mods.alt
-                                        || mods.shift
-                                        || mods.super_key
-                                        || rec.display_key_label().is_some();
-                                    if any {
-                                        rec.live_preview()
-                                    } else {
-                                        "Recording...".to_owned()
-                                    }
-                                },
-                            )
-                        } else {
-                            keybinds.display_for(action)
-                        };
-                        let conflicts = keybinds.conflicts_for(action);
-                        let conflict_label = if conflicts.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                conflicts
-                                    .into_iter()
-                                    .map(KeybindAction::label)
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                            )
-                        };
-                        SettingsKeybindRow {
-                            action_id: action.id().to_owned(),
-                            group: action.group().to_owned(),
-                            label: action.label().to_owned(),
-                            description: action.description().to_owned(),
-                            binding,
-                            modified: keybinds.is_customized(action),
-                            recording,
-                            conflict_label,
+                    .map(|(_, _, entry)| match entry {
+                        RankedEntry::Keybind(action) => {
+                            SettingsSearchItem::Keybind(self.build_keybind_row(action, keybinds))
                         }
+                        RankedEntry::Prop(tab, prop) => SettingsSearchItem::Property {
+                            category: tab.short_badge().to_owned(),
+                            row: self.build_property_row(prop, cfg, &defaults, active_wm_mod),
+                        },
                     })
                     .collect();
-                SettingsPaneContent::Keybindings { recorder, rows }
+                let count = rows.len();
+                let pane = SettingsPaneContent::SearchResults {
+                    recorder: self.build_recorder_model(),
+                    rows,
+                };
+                (
+                    tabs,
+                    pane,
+                    "Search Results".to_owned(),
+                    format!("Searching all categories for \"{query}\" — click a tab to filter"),
+                    count,
+                )
+            } else {
+                match self.tab {
+                    SettingsTab::Keybindings => {
+                        let rows: Vec<SettingsKeybindRow> = kb_hits
+                            .into_iter()
+                            .map(|(_, _, action)| self.build_keybind_row(action, keybinds))
+                            .collect();
+                        let count = rows.len();
+                        (
+                            tabs,
+                            SettingsPaneContent::Keybindings {
+                                recorder: self.build_recorder_model(),
+                                rows,
+                            },
+                            format!("{} (Filtered)", self.tab.title()),
+                            format!(
+                                "Filtered by \"{query}\" — click All or press Esc to clear search"
+                            ),
+                            count,
+                        )
+                    }
+                    tab => {
+                        let hits = match tab {
+                            SettingsTab::Colors => color_hits,
+                            SettingsTab::Geometry => geom_hits,
+                            SettingsTab::Behavior => behav_hits,
+                            SettingsTab::Keybindings => Vec::new(),
+                        };
+                        let rows: Vec<SettingsPropertyRow> = hits
+                            .into_iter()
+                            .map(|(_, _, prop)| {
+                                self.build_property_row(prop, cfg, &defaults, active_wm_mod)
+                            })
+                            .collect();
+                        let count = rows.len();
+                        (
+                            tabs,
+                            SettingsPaneContent::Properties { rows },
+                            format!("{} (Filtered)", tab.title()),
+                            format!(
+                                "Filtered by \"{query}\" — click All or press Esc to clear search"
+                            ),
+                            count,
+                        )
+                    }
+                }
             }
-            tab => {
-                let rows: Vec<SettingsPropertyRow> = PropId::for_tab(tab)
-                    .iter()
-                    .copied()
-                    .map(|prop| SettingsPropertyRow {
-                        key: prop.key().to_owned(),
-                        label: prop.label().to_owned(),
-                        description: prop.description().to_owned(),
-                        value: prop.view_value(cfg, self.editing.as_ref(), keybinds.wm_mod()),
-                        modified: prop.is_modified(cfg, &defaults, keybinds.wm_mod()),
-                    })
-                    .collect();
-                SettingsPaneContent::Properties { rows }
-            }
+        } else {
+            let tabs: Vec<SettingsTabItem> = SettingsTab::ALL
+                .into_iter()
+                .map(|t| SettingsTabItem {
+                    id: t.id().to_owned(),
+                    label: t.label().to_owned(),
+                    count: t.item_count(),
+                    active: t == self.tab,
+                })
+                .collect();
+
+            let pane = match self.tab {
+                SettingsTab::Keybindings => {
+                    let rows: Vec<SettingsKeybindRow> = KeybindAction::ALL
+                        .into_iter()
+                        .map(|action| self.build_keybind_row(action, keybinds))
+                        .collect();
+                    SettingsPaneContent::Keybindings {
+                        recorder: self.build_recorder_model(),
+                        rows,
+                    }
+                }
+                tab => {
+                    let rows: Vec<SettingsPropertyRow> = PropId::for_tab(tab)
+                        .iter()
+                        .copied()
+                        .map(|prop| self.build_property_row(prop, cfg, &defaults, active_wm_mod))
+                        .collect();
+                    SettingsPaneContent::Properties { rows }
+                }
+            };
+            let active_subtitle = match self.tab {
+                SettingsTab::Keybindings => format!(
+                    "Primary modifier: {} (Behavior & Dock) — click any badge to record live",
+                    active_wm_mod.display_label()
+                ),
+                tab => tab.subtitle().to_owned(),
+            };
+            (
+                tabs,
+                pane,
+                self.tab.title().to_owned(),
+                active_subtitle,
+                self.tab.item_count(),
+            )
         };
 
         let (status_text, status_tone) = if !self.status_text.is_empty() {
@@ -1312,18 +1972,17 @@ impl SettingsWindow {
             )
         };
 
-        let active_subtitle = match self.tab {
-            SettingsTab::Keybindings => format!(
-                "Primary modifier: {} (Behavior & Dock) — click any badge to record live",
-                keybinds.wm_mod().display_label()
-            ),
-            tab => tab.subtitle().to_owned(),
-        };
-
         SettingsModel {
             tabs,
-            active_title: self.tab.title().to_owned(),
+            active_title,
             active_subtitle,
+            search: SettingsSearchModel {
+                query: self.search_query.clone(),
+                focused: self.is_search_focused(),
+                scope_all: self.search_scope_all,
+                match_count,
+                total_count: total_searchable,
+            },
             pane,
             scroll_offset: self.scroll_offset,
             dirty: self.dirty,
@@ -1342,7 +2001,7 @@ impl SettingsWindow {
         config_path: Option<&Path>,
     ) -> (Rect2D, UiDrawList) {
         let rect = self.rect(viewport);
-        let max_scroll = self.max_scroll_for(viewport);
+        let max_scroll = self.max_scroll_for(viewport, cfg, keybinds);
         self.scroll_offset = self.scroll_offset.min(max_scroll);
         let model = self.model(cfg, keybinds, config_path);
         let dl = build_settings(&model, (rect.width, rect.height), theme);
@@ -1431,40 +2090,107 @@ impl SettingsWindow {
             if mods.ctrl || mods.alt || mods.super_key {
                 return SettingsOutcome::Ignored;
             }
-            let typed = text
-                .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
-                .or_else(|| match logical {
-                    Key::Character(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
-                        Some(s.as_str())
-                    }
-                    _ => None,
-                });
+            let typed = extract_printable_text(logical, text);
             if let Some(t) = typed {
                 return self.append_edit_text(t);
             }
             return SettingsOutcome::Ignored;
         }
 
-        // 3. Bare Escape closes the Settings window when no recording or text edit is active.
+        // 3. Bare Escape cascade: clear non-empty search query first, then close Settings.
         if (code == Some(KeyCode::Escape) || matches!(logical, Key::Named(NamedKey::Escape)))
             && !mods.ctrl
             && !mods.alt
             && !mods.shift
             && !mods.super_key
         {
+            if !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.scroll_offset = 0;
+                self.search_scope_all = true;
+                self.search_focused = true;
+                return SettingsOutcome::Redraw;
+            }
             self.close();
             return SettingsOutcome::Closed;
+        }
+
+        // 4. Fuzzy search input controls (Ctrl+F focus, Ctrl+U clear, Backspace, `/` focus, typing).
+        if mods.ctrl && !mods.alt && !mods.super_key {
+            if code == Some(KeyCode::KeyF) {
+                self.search_focused = true;
+                return SettingsOutcome::Redraw;
+            }
+            if code == Some(KeyCode::KeyU) {
+                self.search_focused = true;
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.scroll_offset = 0;
+                    self.search_scope_all = true;
+                }
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if mods.ctrl || mods.alt || mods.super_key {
+            return SettingsOutcome::Ignored;
+        }
+        if code == Some(KeyCode::Backspace) || matches!(logical, Key::Named(NamedKey::Backspace)) {
+            let mut changed = !self.search_focused;
+            self.search_focused = true;
+            if self.search_query.pop().is_some() {
+                self.scroll_offset = 0;
+                if self.search_query.trim().is_empty() {
+                    self.search_scope_all = true;
+                }
+                changed = true;
+            }
+            return if changed {
+                SettingsOutcome::Redraw
+            } else {
+                SettingsOutcome::Ignored
+            };
+        }
+        if let Some(t) = extract_printable_text(logical, text) {
+            if t == "/" && !self.search_focused {
+                self.search_focused = true;
+                return SettingsOutcome::Redraw;
+            }
+            return self.append_search_text(t);
         }
 
         SettingsOutcome::Ignored
     }
 
-    /// Append committed IME text into the active inline property text editor.
+    /// Append committed IME text into the active property editor or fuzzy search box.
     pub fn handle_text(&mut self, text: &str) -> SettingsOutcome {
-        if !self.is_editing_text() {
+        if !self.open || self.is_recording() {
             return SettingsOutcome::Ignored;
         }
-        self.append_edit_text(text)
+        if self.is_editing_text() {
+            return self.append_edit_text(text);
+        }
+        self.append_search_text(text)
+    }
+
+    fn append_search_text(&mut self, text: &str) -> SettingsOutcome {
+        let mut added = false;
+        let mut char_count = self.search_query.chars().count();
+        for ch in text.chars() {
+            if ch.is_control() || char_count >= MAX_SEARCH_QUERY_CHARS {
+                continue;
+            }
+            self.search_query.push(ch);
+            char_count += 1;
+            added = true;
+        }
+        if added {
+            self.search_focused = true;
+            self.scroll_offset = 0;
+            SettingsOutcome::Redraw
+        } else {
+            SettingsOutcome::Ignored
+        }
     }
 
     fn append_edit_text(&mut self, text: &str) -> SettingsOutcome {
@@ -1583,9 +2309,13 @@ impl SettingsWindow {
         }
         let rect = self.rect(viewport);
         if !rect.contains(pt) {
-            // Clicking outside Settings cancels active recording or commits/clears inline edit
-            // without blocking clicks on Stage windows behind the floating Settings card.
+            // Clicking outside Settings cancels active recording, commits active inline edit,
+            // and yields search cursor highlight without blocking clicks on windows behind.
             let mut changed = false;
+            if self.search_focused {
+                self.search_focused = false;
+                changed = true;
+            }
             if self.recorder.take().is_some() {
                 self.set_status("Recording cancelled", SettingsStatusTone::Muted);
                 changed = true;
@@ -1653,8 +2383,45 @@ impl SettingsWindow {
             self.drag_offset = Some(Vec2::new(pt.x - rect.x, pt.y - rect.y));
             return SettingsOutcome::Redraw;
         }
+        if hit == "settings:search:input" {
+            self.recorder = None;
+            self.search_focused = true;
+            if self.editing.is_some() {
+                return self.commit_text_edit(cfg);
+            }
+            return SettingsOutcome::Redraw;
+        }
+        if hit == "settings:search:clear" {
+            self.search_query.clear();
+            self.scroll_offset = 0;
+            self.search_scope_all = true;
+            self.search_focused = true;
+            self.recorder = None;
+            self.editing = None;
+            return SettingsOutcome::Redraw;
+        }
+        if hit == "settings:search:scope_all" {
+            self.search_scope_all = true;
+            self.scroll_offset = 0;
+            self.search_focused = true;
+            self.recorder = None;
+            self.editing = None;
+            return SettingsOutcome::Redraw;
+        }
         if let Some(tab_id) = hit.strip_prefix("settings:tab:") {
             if let Some(tab) = SettingsTab::parse(tab_id) {
+                if self.has_search_query() {
+                    if !self.search_scope_all && self.tab == tab {
+                        self.search_scope_all = true;
+                    } else {
+                        self.tab = tab;
+                        self.search_scope_all = false;
+                    }
+                    self.scroll_offset = 0;
+                    self.recorder = None;
+                    self.editing = None;
+                    return SettingsOutcome::Redraw;
+                }
                 if self.tab != tab {
                     self.tab = tab;
                     self.scroll_offset = 0;
@@ -1673,7 +2440,7 @@ impl SettingsWindow {
             return SettingsOutcome::Ignored;
         }
         if hit == "settings:scroll_down" {
-            let max_s = self.max_scroll_for(viewport);
+            let max_s = self.max_scroll_for(viewport, cfg, keybinds);
             if self.scroll_offset < max_s {
                 self.scroll_offset += 1;
                 return SettingsOutcome::Redraw;
@@ -1732,9 +2499,8 @@ impl SettingsWindow {
         }
         if let Some(action_id) = hit.strip_prefix("settings:kb:reset:") {
             if let Some(action) = KeybindAction::from_id(action_id) {
-                if self.recorder.as_ref().is_some_and(|r| r.target() == action) {
-                    self.recorder = None;
-                }
+                self.recorder = None;
+                self.editing = None;
                 let mut next = cfg.clone();
                 next.keybinds.reset_action(action);
                 self.dirty = true;
@@ -1778,6 +2544,7 @@ impl SettingsWindow {
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:toggle:") {
             if let Some(prop) = PropId::from_key(prop_key) {
+                self.recorder = None;
                 self.editing = None;
                 let mut next = cfg.clone();
                 if prop.toggle_bool(&mut next) {
@@ -1809,9 +2576,8 @@ impl SettingsWindow {
         }
         if let Some(prop_key) = hit.strip_prefix("settings:prop:reset:") {
             if let Some(prop) = PropId::from_key(prop_key) {
-                if self.editing.as_ref().is_some_and(|e| e.prop == prop) {
-                    self.editing = None;
-                }
+                self.recorder = None;
+                self.editing = None;
                 let mut next = cfg.clone();
                 let defaults = StageLiveConfig::default();
                 prop.reset_to_default(&mut next, &defaults);
@@ -1904,6 +2670,7 @@ impl SettingsWindow {
         let Some(prop) = PropId::from_key(prop_key) else {
             return SettingsOutcome::Ignored;
         };
+        self.recorder = None;
         self.editing = None;
         let mut next = cfg.clone();
         if prop.cycle_enum(&mut next, forward, active_wm_mod) {
@@ -1930,6 +2697,7 @@ impl SettingsWindow {
         let Some(prop) = PropId::from_key(prop_key) else {
             return SettingsOutcome::Ignored;
         };
+        self.recorder = None;
         self.editing = None;
         let mut next = cfg.clone();
         match prop.step_float(&mut next, dir) {
@@ -1984,14 +2752,14 @@ impl SettingsWindow {
         if !rect.contains(pt) {
             return (false, CursorIcon::Default, false);
         }
-        let over_header = self
+        let hit = self
             .last_draw
             .as_ref()
-            .is_some_and(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y) == Some("settings:header"));
-        let cursor = if over_header {
-            CursorIcon::Grab
-        } else {
-            CursorIcon::Default
+            .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y));
+        let cursor = match hit {
+            Some("settings:header") => CursorIcon::Grab,
+            Some("settings:search:input") => CursorIcon::Text,
+            _ => CursorIcon::Default,
         };
         (true, cursor, false)
     }
@@ -2015,7 +2783,14 @@ impl SettingsWindow {
     }
 
     /// Handle scroll wheel inside the Settings window; returns `(consumed, needs_redraw)`.
-    pub fn handle_scroll(&mut self, pt: Vec2, viewport: (f32, f32), dy: f32) -> (bool, bool) {
+    pub fn handle_scroll(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+        dy: f32,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> (bool, bool) {
         if !self.open {
             return (false, false);
         }
@@ -2023,7 +2798,7 @@ impl SettingsWindow {
         if !rect.contains(pt) {
             return (false, false);
         }
-        let max_s = self.max_scroll_for(viewport);
+        let max_s = self.max_scroll_for(viewport, cfg, keybinds);
         let prev = self.scroll_offset;
         if dy < 0.0 {
             self.scroll_offset = (self.scroll_offset + 1).min(max_s);
@@ -2032,6 +2807,17 @@ impl SettingsWindow {
         }
         (true, self.scroll_offset != prev)
     }
+}
+
+fn extract_printable_text<'a>(logical: &'a Key, text: Option<&'a str>) -> Option<&'a str> {
+    text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+        .or_else(|| match logical {
+            Key::Named(NamedKey::Space) => Some(" "),
+            Key::Character(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
+                Some(s.as_str())
+            }
+            _ => None,
+        })
 }
 
 #[cfg(test)]
@@ -2984,5 +3770,507 @@ mod tests {
         };
         assert!(persist);
         assert!(!clear_cli_wm_mod);
+    }
+
+    #[test]
+    fn fuzzy_match_score_ranks_exact_prefix_boundary_subsequence_and_multi_token() {
+        let exact = fuzzy_match_score("dock.width", &[("dock.width", 40)]).unwrap();
+        let prefix = fuzzy_match_score("dock", &[("dock.width", 40)]).unwrap();
+        let boundary = fuzzy_match_score("width", &[("dock.width", 40)]).unwrap();
+        let subseq = fuzzy_match_score("dkw", &[("dock.width", 40)]).unwrap();
+        assert!(exact > prefix);
+        assert!(prefix > boundary);
+        assert!(boundary > subseq);
+        assert!(subseq > 0);
+
+        // Multi-token query matches across separate fields and rejects missing tokens.
+        assert!(fuzzy_match_score("dock width", &[("Dock Sidebar Width", 50)]).is_some());
+        assert!(fuzzy_match_score("super t", &[("Super+T", 50)]).is_some());
+        assert!(fuzzy_match_score("dock zzz", &[("Dock Sidebar Width", 50)]).is_none());
+
+        // UTF-8 multi-byte queries never panic.
+        assert!(fuzzy_match_score("café", &[("Café Theme", 50)]).is_some());
+        assert!(fuzzy_match_score("日本語", &[("Dock Width", 50)]).is_none());
+    }
+
+    #[test]
+    fn fuzzy_search_across_keybindings_and_properties_ranks_scopes_and_edits_in_place() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let mut reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open();
+        assert!(win.is_search_focused());
+
+        // 1. Search by keybinding chord `"super+t"` ranks New Terminal #1.
+        assert_eq!(win.handle_text("super+t"), SettingsOutcome::Redraw);
+        let m = win.model(&cfg, &reg, None);
+        let SettingsPaneContent::SearchResults { rows, .. } = &m.pane else {
+            panic!("expected unified SearchResults pane");
+        };
+        assert!(!rows.is_empty());
+        assert!(matches!(
+            &rows[0],
+            SettingsSearchItem::Keybind(kb) if kb.action_id == "spawn_terminal"
+        ));
+
+        // 2. Search `"shift+b"` ranks Open 3D Repo #1.
+        win.handle_key_event(
+            Some(KeyCode::KeyU),
+            &Key::Character("u".into()),
+            None,
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &cfg,
+            &reg,
+        );
+        win.handle_text("shift+b");
+        let m = win.model(&cfg, &reg, None);
+        let SettingsPaneContent::SearchResults { rows, .. } = &m.pane else {
+            panic!("expected SearchResults for shift+b");
+        };
+        assert!(matches!(
+            &rows[0],
+            SettingsSearchItem::Keybind(kb) if kb.action_id == "spawn_repo_scene"
+        ));
+
+        // 3. Cross-category search `"minimap"` matches BOTH keybind + property, updates left tab
+        // badge counts, and allows in-place toggle + in-place live keybind recording!
+        win.handle_key_event(
+            Some(KeyCode::KeyU),
+            &Key::Character("u".into()),
+            None,
+            true,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &cfg,
+            &reg,
+        );
+        win.handle_text("minimap");
+        let m = win.model(&cfg, &reg, None);
+        assert_eq!(m.search.query, "minimap");
+        assert!(m.search.scope_all);
+        assert!(m.search.match_count >= 2);
+        let kb_tab = m.tabs.iter().find(|t| t.id == "keybindings").unwrap();
+        let behav_tab = m.tabs.iter().find(|t| t.id == "behavior").unwrap();
+        assert!(kb_tab.count >= 1);
+        assert!(behav_tab.count >= 1);
+
+        let (_, dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        validate_draw_list(&dl).expect("minimap SearchResults draw list valid");
+
+        // Toggle Show Workspace Minimap property in-place directly from SearchResults.
+        let (_, tog) = click_hit(
+            &mut win,
+            "settings:prop:toggle:dock.minimap_visible",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = tog else {
+            panic!("expected ApplyConfig toggling dock.minimap_visible inside search results");
+        };
+        cfg = *next;
+        assert!(!cfg.dock.minimap_visible);
+        assert_eq!(win.search_query(), "minimap");
+
+        // Start live keybind recording directly inside SearchResults and commit a new chord.
+        let (_, rec_start) = click_hit(
+            &mut win,
+            "settings:kb:rec:toggle_minimap",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert_eq!(rec_start, SettingsOutcome::Redraw);
+        assert!(win.is_recording());
+        let (_, rec_dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        validate_draw_list(&rec_dl).expect("recording inside SearchResults validates");
+
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        win.handle_modifiers(ctrl_alt);
+        win.handle_key_event(
+            Some(KeyCode::KeyM),
+            &Key::Character("m".into()),
+            Some("m"),
+            true,
+            ctrl_alt,
+            &cfg,
+            &reg,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = win.handle_key_event(
+            Some(KeyCode::KeyM),
+            &Key::Character("m".into()),
+            None,
+            false,
+            ctrl_alt,
+            &cfg,
+            &reg,
+        ) else {
+            panic!("expected ApplyConfig committing keybind inside search results");
+        };
+        cfg = *next;
+        reg.set_config(cfg.keybinds.clone());
+        assert_eq!(reg.display_for(KeybindAction::ToggleMinimap), "Ctrl+Alt+M");
+        assert_eq!(win.search_query(), "minimap");
+
+        // 4. Clicking a left tab scopes search to that tab; clicking All restores cross-category.
+        let (_, scoped) = click_hit(
+            &mut win,
+            "settings:tab:behavior",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert_eq!(scoped, SettingsOutcome::Redraw);
+        let m_scoped = win.model(&cfg, &reg, None);
+        assert!(!m_scoped.search.scope_all);
+        assert!(matches!(
+            m_scoped.pane,
+            SettingsPaneContent::Properties { .. }
+        ));
+        let (_, scoped_dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        validate_draw_list(&scoped_dl).expect("scoped search draw list valid");
+
+        let (_, all_again) = click_hit(
+            &mut win,
+            "settings:search:scope_all",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert_eq!(all_again, SettingsOutcome::Redraw);
+        assert!(win.model(&cfg, &reg, None).search.scope_all);
+
+        // 5. Search by config key (`dock.width`) and current value (`240px`) works.
+        let (_, cleared) = click_hit(
+            &mut win,
+            "settings:search:clear",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert_eq!(cleared, SettingsOutcome::Redraw);
+        assert!(win.search_query().is_empty());
+
+        win.handle_text("240px");
+        let m_val = win.model(&cfg, &reg, None);
+        let SettingsPaneContent::SearchResults { rows, .. } = &m_val.pane else {
+            panic!("expected SearchResults for value search");
+        };
+        assert!(rows.iter().any(|item| matches!(
+            item,
+            SettingsSearchItem::Property { row, .. } if row.key == "dock.width"
+        )));
+
+        // 6. Zero-match query renders clean empty state and passes draw-list validation.
+        win.handle_text("zzzz_no_match");
+        let m_empty = win.model(&cfg, &reg, None);
+        assert_eq!(m_empty.search.match_count, 0);
+        let (_, empty_dl) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        validate_draw_list(&empty_dl).expect("empty search draw list valid");
+        assert!(empty_dl
+            .texts
+            .iter()
+            .any(|t| t.text == "No matching settings or keybindings"));
+    }
+
+    #[test]
+    fn search_escape_cascade_scroll_reset_utf8_and_blur_work() {
+        let viewport = (1440.0, 900.0);
+        let cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Keybindings);
+
+        // Scroll down first, then typing into search must reset scroll_offset to 0.
+        let _ = win.handle_scroll(Vec2::new(720.0, 450.0), viewport, -3.0, &cfg, &reg);
+        assert!(win.scroll_offset > 0);
+        win.handle_text("dock");
+        assert_eq!(win.scroll_offset, 0);
+
+        // UTF-8 IME text append and Backspace pop one full scalar cleanly.
+        win.handle_text("é");
+        assert_eq!(win.search_query(), "docké");
+        win.handle_key_event(
+            Some(KeyCode::Backspace),
+            &Key::Named(NamedKey::Backspace),
+            None,
+            true,
+            Modifiers::default(),
+            &cfg,
+            &reg,
+        );
+        assert_eq!(win.search_query(), "dock");
+
+        // Blur clears search_focused cursor highlight while keeping query; `/` or Ctrl+F re-focuses.
+        assert!(win.on_blur());
+        assert!(!win.is_search_focused());
+        assert_eq!(win.search_query(), "dock");
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::Slash),
+                &Key::Character("/".into()),
+                Some("/"),
+                true,
+                Modifiers::default(),
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Redraw
+        );
+        assert!(win.is_search_focused());
+        assert_eq!(win.search_query(), "dock");
+
+        // 4-step Escape cascade:
+        // (1) Recording active -> Esc cancels recording only.
+        let _ = click_hit(
+            &mut win,
+            "settings:kb:rec:toggle_dock",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_recording());
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::Escape),
+                &Key::Named(NamedKey::Escape),
+                None,
+                true,
+                Modifiers::default(),
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Redraw
+        );
+        assert!(!win.is_recording());
+        assert_eq!(win.search_query(), "dock");
+        assert!(win.is_open());
+
+        // (2) Property text edit active -> Esc cancels edit only.
+        let _ = click_hit(
+            &mut win,
+            "settings:prop:edit:dock.width",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_editing_text());
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::Escape),
+                &Key::Named(NamedKey::Escape),
+                None,
+                true,
+                Modifiers::default(),
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Redraw
+        );
+        assert!(!win.is_editing_text());
+        assert_eq!(win.search_query(), "dock");
+        assert!(win.is_open());
+
+        // (3) Non-empty search query -> Esc clears search query (keeps Settings open).
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::Escape),
+                &Key::Named(NamedKey::Escape),
+                None,
+                true,
+                Modifiers::default(),
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Redraw
+        );
+        assert!(win.search_query().is_empty());
+        assert!(win.is_open());
+
+        // (4) Empty search query -> Esc closes Settings window.
+        assert_eq!(
+            win.handle_key_event(
+                Some(KeyCode::Escape),
+                &Key::Named(NamedKey::Escape),
+                None,
+                true,
+                Modifiers::default(),
+                &cfg,
+                &reg,
+            ),
+            SettingsOutcome::Closed
+        );
+        assert!(!win.is_open());
+    }
+
+    #[test]
+    fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
+        let viewport = (1440.0, 900.0);
+        let mut cfg = StageLiveConfig::default();
+        let mut reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Colors);
+
+        // 1. `"minimap"` matches ONLY the 2 minimap items (Toggle Minimap + Show Minimap),
+        // never dumping all 16 Behavior properties via loose category keywords.
+        win.handle_text("minimap");
+        let m_mini = win.model(&cfg, &reg, None);
+        assert_eq!(m_mini.search.match_count, 2);
+        let kb_tab = m_mini.tabs.iter().find(|t| t.id == "keybindings").unwrap();
+        let behav_tab = m_mini.tabs.iter().find(|t| t.id == "behavior").unwrap();
+        assert_eq!(kb_tab.count, 1);
+        assert_eq!(behav_tab.count, 1);
+
+        // 2. Starting recording inside SearchResults while underlying tab is Colors, then
+        // clicking `[×]` clear must clear `recorder` so it never invisibly hijacks keys on Colors.
+        let _ = click_hit(
+            &mut win,
+            "settings:kb:rec:toggle_minimap",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_recording());
+        let (_, cleared) = click_hit(
+            &mut win,
+            "settings:search:clear",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert_eq!(cleared, SettingsOutcome::Redraw);
+        assert!(!win.is_recording());
+        assert!(!win.is_editing_text());
+
+        // 3. `"dock"` matches only actual dock items (1 keybind + 4 dock properties = 5),
+        // never matching all 38 keybindings or all 16 Behavior properties.
+        win.handle_text("dock");
+        let m_dock = win.model(&cfg, &reg, None);
+        let kb_dock = m_dock.tabs.iter().find(|t| t.id == "keybindings").unwrap();
+        let behav_dock = m_dock.tabs.iter().find(|t| t.id == "behavior").unwrap();
+        assert_eq!(kb_dock.count, 1);
+        assert_eq!(behav_dock.count, 4);
+        assert_eq!(m_dock.search.match_count, 5);
+
+        // Category prefix queries still match their whole category cleanly.
+        win.open_tab(SettingsTab::Colors);
+        win.handle_text("behavior");
+        assert_eq!(
+            win.model(&cfg, &reg, None).search.match_count,
+            PropId::for_tab(SettingsTab::Behavior).len()
+        );
+        win.open_tab(SettingsTab::Colors);
+        win.handle_text("keybind");
+        let m_kb = win.model(&cfg, &reg, None);
+        let kb_only = m_kb.tabs.iter().find(|t| t.id == "keybindings").unwrap();
+        let behav_kb = m_kb.tabs.iter().find(|t| t.id == "behavior").unwrap();
+        assert_eq!(kb_only.count, KeybindAction::ALL.len());
+        // `keybinds.wm_mod` (Primary Modifier) also legitimately matches `"keybind"`.
+        assert_eq!(behav_kb.count, 1);
+        assert_eq!(m_kb.search.match_count, KeybindAction::ALL.len() + 1);
+
+        // 4. Clicking any property control (`toggle`, `next`, `inc`, `reset`) inside unified
+        // SearchResults cancels active recording; clicking `kb:reset` cancels active text edit;
+        // clicking `scope_all` cancels active recording/editing.
+        win.open_tab(SettingsTab::Keybindings);
+        win.handle_text("dock");
+        for hit_id in [
+            "settings:prop:toggle:dock.collapsed",
+            "settings:prop:next:dock.side",
+            "settings:prop:inc:dock.width",
+            "settings:prop:reset:dock.width",
+        ] {
+            let _ = click_hit(
+                &mut win,
+                "settings:kb:rec:toggle_dock",
+                viewport,
+                &cfg,
+                &reg,
+                &theme,
+            );
+            assert!(win.is_recording(), "recorder active before {hit_id}");
+            let (_, out) = click_hit(&mut win, hit_id, viewport, &cfg, &reg, &theme);
+            if let SettingsOutcome::ApplyConfig { next, .. } = out {
+                cfg = *next;
+            }
+            assert!(!win.is_recording(), "{hit_id} must clear active recorder");
+        }
+
+        // Active text editor is cleared by clicking a keybind reset button.
+        cfg.keybinds.set_for(
+            KeybindAction::ToggleDock,
+            KeyChord::parse("Ctrl+Alt+D").unwrap(),
+            StageModKey::Super,
+        );
+        reg.set_config(cfg.keybinds.clone());
+        let _ = click_hit(
+            &mut win,
+            "settings:prop:edit:dock.width",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_editing_text());
+        let _ = click_hit(
+            &mut win,
+            "settings:kb:reset:toggle_dock",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(!win.is_editing_text());
+
+        // Clicking `scope_all` clears active editing on a scoped tab.
+        let _ = click_hit(
+            &mut win,
+            "settings:tab:behavior",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let _ = click_hit(
+            &mut win,
+            "settings:prop:edit:dock.width",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(win.is_editing_text());
+        let _ = click_hit(
+            &mut win,
+            "settings:search:scope_all",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        assert!(!win.is_editing_text());
     }
 }

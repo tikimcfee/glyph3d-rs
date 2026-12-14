@@ -12,16 +12,17 @@ use crate::layout::{clean_non_neg, find_rect, solve_layout, Align, Flow, LayoutN
 use crate::theme::ThemeTokens;
 
 /// Default logical window size `(width, height)` for the floating Stage Settings window.
-pub const SETTINGS_DEFAULT_SIZE: (f32, f32) = (780.0, 560.0);
+pub const SETTINGS_DEFAULT_SIZE: (f32, f32) = (780.0, 580.0);
 
 const HEADER_H: f32 = 36.0;
 const FOOTER_H: f32 = 42.0;
 const CONTENT_PAD: f32 = 12.0;
-const CONTENT_GAP: f32 = 8.0;
+const CONTENT_GAP: f32 = 7.0;
+const SEARCH_BAR_H: f32 = 30.0;
 const SECTION_HEADER_H: f32 = 28.0;
 const RECORDER_BANNER_H: f32 = 76.0;
 const KEYBIND_ROW_H: f32 = 48.0;
-const PROPERTY_ROW_H: f32 = 54.0;
+const PROPERTY_ROW_H: f32 = 52.0;
 const ROW_GAP: f32 = 6.0;
 
 /// One left-pane category tab entry in [`SettingsModel`].
@@ -93,6 +94,30 @@ pub struct SettingsPropertyRow {
     pub modified: bool,
 }
 
+/// Search bar state displayed at the top of the Settings right pane.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsSearchModel {
+    pub query: String,
+    pub focused: bool,
+    /// `true` when searching across all categories; `false` when scoped to the active left tab.
+    pub scope_all: bool,
+    /// Number of matching items currently displayed.
+    pub match_count: usize,
+    /// Total searchable items across all categories (keybindings + properties).
+    pub total_count: usize,
+}
+
+/// One interactive row inside unified cross-category search results.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SettingsSearchItem {
+    Keybind(SettingsKeybindRow),
+    Property {
+        /// Short category badge shown beside the property label (e.g. `"Colors"`, `"Geometry"`, `"Behavior"`).
+        category: String,
+        row: SettingsPropertyRow,
+    },
+}
+
 /// Active right-pane content for [`SettingsModel`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SettingsPaneContent {
@@ -102,6 +127,10 @@ pub enum SettingsPaneContent {
     },
     Properties {
         rows: Vec<SettingsPropertyRow>,
+    },
+    SearchResults {
+        recorder: Option<SettingsRecorderModel>,
+        rows: Vec<SettingsSearchItem>,
     },
 }
 
@@ -120,6 +149,8 @@ pub struct SettingsModel {
     pub tabs: Vec<SettingsTabItem>,
     pub active_title: String,
     pub active_subtitle: String,
+    #[serde(default)]
+    pub search: SettingsSearchModel,
     pub pane: SettingsPaneContent,
     pub scroll_offset: usize,
     pub dirty: bool,
@@ -195,13 +226,19 @@ pub fn settings_visible_rows(size: (f32, f32), is_keybinds: bool, recording: boo
     let header_h = HEADER_H.min(h * 0.2);
     let footer_h = FOOTER_H.min(h * 0.2);
     let body_h = (h - header_h - footer_h).max(0.0);
-    let banner_cost = if is_keybinds && recording {
+    let banner_cost = if recording {
         RECORDER_BANNER_H + CONTENT_GAP
     } else {
         0.0
     };
-    let list_h =
-        (body_h - CONTENT_PAD * 2.0 - SECTION_HEADER_H - CONTENT_GAP - banner_cost).max(0.0);
+    let list_h = (body_h
+        - CONTENT_PAD * 2.0
+        - SEARCH_BAR_H
+        - CONTENT_GAP
+        - SECTION_HEADER_H
+        - CONTENT_GAP
+        - banner_cost)
+        .max(0.0);
     let row_h = if is_keybinds {
         KEYBIND_ROW_H
     } else {
@@ -584,24 +621,21 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
         }
 
         // Subtle footer hints in sidebar bottom if space allows.
-        let hint_y = srect[1] + srect[3] - 34.0;
+        let hint_y = srect[1] + srect[3] - 48.0;
         if hint_y > cy + 8.0 && srect[2] > 90.0 {
-            dl.texts.push(UiText {
-                pos: [srect[0] + pad, hint_y],
-                text: "Wheel: scroll".to_owned(),
-                color: theme.text_muted.with_alpha(0.75).0,
-                font_px: tiny_px,
-                max_width: Some((srect[2] - pad * 2.0).max(0.0)),
-                z: 0.12,
-            });
-            dl.texts.push(UiText {
-                pos: [srect[0] + pad, hint_y + tiny_px + 4.0],
-                text: "Esc: close".to_owned(),
-                color: theme.text_muted.with_alpha(0.75).0,
-                font_px: tiny_px,
-                max_width: Some((srect[2] - pad * 2.0).max(0.0)),
-                z: 0.12,
-            });
+            for (idx, line) in ["/: search", "Wheel: scroll", "Esc: clear/close"]
+                .into_iter()
+                .enumerate()
+            {
+                dl.texts.push(UiText {
+                    pos: [srect[0] + pad, hint_y + idx as f32 * (tiny_px + 4.0)],
+                    text: line.to_owned(),
+                    color: theme.text_muted.with_alpha(0.75).0,
+                    font_px: tiny_px,
+                    max_width: Some((srect[2] - pad * 2.0).max(0.0)),
+                    z: 0.12,
+                });
+            }
         }
     }
 
@@ -628,13 +662,30 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
                 (true, recorder.is_some(), rows.len())
             }
             SettingsPaneContent::Properties { rows } => (false, false, rows.len()),
+            SettingsPaneContent::SearchResults { recorder, rows } => {
+                (false, recorder.is_some(), rows.len())
+            }
         };
         let visible_cap = settings_visible_rows((w, h), is_keybinds, recording_active);
         let max_scroll = total_rows.saturating_sub(visible_cap.max(1));
         let start_idx = model.scroll_offset.min(max_scroll);
         let end_idx = (start_idx + visible_cap).min(total_rows);
 
-        // 3a. Section header + scroll range/buttons.
+        // 3a. Top fuzzy search input bar (`settings:search:input`, `settings:search:scope_all`, `settings:search:clear`).
+        if cursor_y + SEARCH_BAR_H <= bottom_limit && inner_w > 40.0 {
+            draw_search_bar(
+                &mut dl,
+                [inner_x, cursor_y, inner_w, SEARCH_BAR_H],
+                &model.search,
+                (w, h),
+                theme,
+                small_px,
+                tiny_px,
+            );
+            cursor_y += SEARCH_BAR_H + CONTENT_GAP;
+        }
+
+        // 3b. Section header + scroll range/buttons.
         if cursor_y + SECTION_HEADER_H <= bottom_limit && inner_w > 20.0 {
             let hdr_rect = [inner_x, cursor_y, inner_w, SECTION_HEADER_H];
             let has_scroll = total_rows > visible_cap && visible_cap > 0;
@@ -727,7 +778,7 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
             cursor_y += SECTION_HEADER_H + CONTENT_GAP;
         }
 
-        // 3b. Active pane rows (with optional live keybind recording banner).
+        // 3c. Active pane rows (with optional live keybind recording banner or empty search state).
         match &model.pane {
             SettingsPaneContent::Keybindings { recorder, rows } => {
                 if let Some(rec) = recorder {
@@ -744,29 +795,137 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
                         cursor_y += RECORDER_BANNER_H + CONTENT_GAP;
                     }
                 }
-                for row in &rows[start_idx..end_idx] {
-                    if cursor_y + KEYBIND_ROW_H > bottom_limit + 0.5 {
-                        break;
+                if rows.is_empty() && !model.search.query.trim().is_empty() {
+                    draw_empty_search_state(
+                        &mut dl,
+                        [
+                            inner_x,
+                            cursor_y,
+                            inner_w,
+                            (bottom_limit - cursor_y).max(0.0),
+                        ],
+                        (w, h),
+                        theme,
+                        small_px,
+                        tiny_px,
+                    );
+                } else {
+                    for row in &rows[start_idx..end_idx] {
+                        if cursor_y + KEYBIND_ROW_H > bottom_limit + 0.5 {
+                            break;
+                        }
+                        if let Some(rrect) =
+                            clip_to_bounds([inner_x, cursor_y, inner_w, KEYBIND_ROW_H], (w, h))
+                        {
+                            draw_keybind_row(&mut dl, rrect, row, (w, h), theme, small_px, tiny_px);
+                        }
+                        cursor_y += KEYBIND_ROW_H + ROW_GAP;
                     }
-                    if let Some(rrect) =
-                        clip_to_bounds([inner_x, cursor_y, inner_w, KEYBIND_ROW_H], (w, h))
-                    {
-                        draw_keybind_row(&mut dl, rrect, row, (w, h), theme, small_px, tiny_px);
-                    }
-                    cursor_y += KEYBIND_ROW_H + ROW_GAP;
                 }
             }
             SettingsPaneContent::Properties { rows } => {
-                for row in &rows[start_idx..end_idx] {
-                    if cursor_y + PROPERTY_ROW_H > bottom_limit + 0.5 {
-                        break;
+                if rows.is_empty() && !model.search.query.trim().is_empty() {
+                    draw_empty_search_state(
+                        &mut dl,
+                        [
+                            inner_x,
+                            cursor_y,
+                            inner_w,
+                            (bottom_limit - cursor_y).max(0.0),
+                        ],
+                        (w, h),
+                        theme,
+                        small_px,
+                        tiny_px,
+                    );
+                } else {
+                    for row in &rows[start_idx..end_idx] {
+                        if cursor_y + PROPERTY_ROW_H > bottom_limit + 0.5 {
+                            break;
+                        }
+                        if let Some(rrect) =
+                            clip_to_bounds([inner_x, cursor_y, inner_w, PROPERTY_ROW_H], (w, h))
+                        {
+                            draw_property_row(
+                                &mut dl,
+                                rrect,
+                                row,
+                                None,
+                                (w, h),
+                                theme,
+                                small_px,
+                                tiny_px,
+                            );
+                        }
+                        cursor_y += PROPERTY_ROW_H + ROW_GAP;
                     }
-                    if let Some(rrect) =
-                        clip_to_bounds([inner_x, cursor_y, inner_w, PROPERTY_ROW_H], (w, h))
-                    {
-                        draw_property_row(&mut dl, rrect, row, (w, h), theme, small_px, tiny_px);
+                }
+            }
+            SettingsPaneContent::SearchResults { recorder, rows } => {
+                if let Some(rec) = recorder {
+                    if cursor_y + RECORDER_BANNER_H <= bottom_limit && inner_w > 60.0 {
+                        draw_recorder_banner(
+                            &mut dl,
+                            [inner_x, cursor_y, inner_w, RECORDER_BANNER_H],
+                            rec,
+                            (w, h),
+                            theme,
+                            small_px,
+                            tiny_px,
+                        );
+                        cursor_y += RECORDER_BANNER_H + CONTENT_GAP;
                     }
-                    cursor_y += PROPERTY_ROW_H + ROW_GAP;
+                }
+                if rows.is_empty() {
+                    draw_empty_search_state(
+                        &mut dl,
+                        [
+                            inner_x,
+                            cursor_y,
+                            inner_w,
+                            (bottom_limit - cursor_y).max(0.0),
+                        ],
+                        (w, h),
+                        theme,
+                        small_px,
+                        tiny_px,
+                    );
+                } else {
+                    for item in &rows[start_idx..end_idx] {
+                        if cursor_y + PROPERTY_ROW_H > bottom_limit + 0.5 {
+                            break;
+                        }
+                        if let Some(rrect) =
+                            clip_to_bounds([inner_x, cursor_y, inner_w, PROPERTY_ROW_H], (w, h))
+                        {
+                            match item {
+                                SettingsSearchItem::Keybind(row) => {
+                                    draw_keybind_row(
+                                        &mut dl,
+                                        rrect,
+                                        row,
+                                        (w, h),
+                                        theme,
+                                        small_px,
+                                        tiny_px,
+                                    );
+                                }
+                                SettingsSearchItem::Property { category, row } => {
+                                    draw_property_row(
+                                        &mut dl,
+                                        rrect,
+                                        row,
+                                        Some(category.as_str()),
+                                        (w, h),
+                                        theme,
+                                        small_px,
+                                        tiny_px,
+                                    );
+                                }
+                            }
+                        }
+                        cursor_y += PROPERTY_ROW_H + ROW_GAP;
+                    }
                 }
             }
         }
@@ -868,6 +1027,235 @@ pub fn build_settings(model: &SettingsModel, size: (f32, f32), theme: &ThemeToke
     }
 
     dl
+}
+
+fn draw_search_bar(
+    dl: &mut UiDrawList,
+    rect: [f32; 4],
+    search: &SettingsSearchModel,
+    bounds: (f32, f32),
+    theme: &ThemeTokens,
+    small_px: f32,
+    tiny_px: f32,
+) {
+    let Some(bar) = clip_to_bounds(rect, bounds) else {
+        return;
+    };
+    let has_text = !search.query.is_empty();
+    let is_filtering = !search.query.trim().is_empty();
+    let (border, bw) = if search.focused {
+        (theme.border_focused.0, 1.5)
+    } else {
+        (theme.border_subtle.0, 1.0)
+    };
+    dl.rects.push(UiRect {
+        rect: bar,
+        fill: theme.bg_bar.with_alpha(1.0).0,
+        border,
+        border_width: safe_border(bw, bar),
+        radius: safe_radius(theme.radius_sm, bar),
+        corners: 0,
+        z: 0.12,
+    });
+    // Base input hit box (clear and scope buttons pushed after so they win hit priority).
+    dl.hit_boxes.push(UiHitBox {
+        id: "settings:search:input".to_owned(),
+        rect: bar,
+    });
+
+    let mut right_x = bar[0] + bar[2] - 6.0;
+    let btn_h = (bar[3] - 8.0).clamp(16.0, 22.0);
+    let btn_y = bar[1] + (bar[3] - btn_h) * 0.5;
+
+    if has_text {
+        let clear_w = btn_h;
+        let clear_rect = [right_x - clear_w, btn_y, clear_w, btn_h];
+        if let Some(cr) = clip_to_bounds(clear_rect, bounds) {
+            push_button(
+                dl,
+                cr,
+                "×",
+                "settings:search:clear",
+                ButtonStyle {
+                    fill: theme.bg_raised.0,
+                    border: theme.border_subtle.0,
+                    text: theme.text_primary.0,
+                    border_width: 1.0,
+                    radius: theme.radius_sm,
+                    font_px: small_px,
+                    z: 0.18,
+                },
+            );
+        }
+        right_x -= clear_w + 5.0;
+    }
+
+    if is_filtering {
+        let scope_w = 34.0;
+        let scope_rect = [right_x - scope_w, btn_y, scope_w, btn_h];
+        if let Some(sr) = clip_to_bounds(scope_rect, bounds) {
+            let (sfill, sborder, stxt, sbw) = if search.scope_all {
+                (
+                    theme.bg_selected.0,
+                    theme.accent.0,
+                    theme.text_primary.0,
+                    1.25,
+                )
+            } else {
+                (
+                    theme.bg_raised.0,
+                    theme.border_subtle.0,
+                    theme.text_muted.0,
+                    1.0,
+                )
+            };
+            push_button(
+                dl,
+                sr,
+                "All",
+                "settings:search:scope_all",
+                ButtonStyle {
+                    fill: sfill,
+                    border: sborder,
+                    text: stxt,
+                    border_width: sbw,
+                    radius: theme.radius_sm,
+                    font_px: tiny_px,
+                    z: 0.18,
+                },
+            );
+        }
+        right_x -= scope_w + 8.0;
+
+        let count_text = format!("{} / {} matches", search.match_count, search.total_count);
+        let cw = approx_text_width(&count_text, tiny_px);
+        if right_x - cw > bar[0] + 90.0 {
+            dl.texts.push(UiText {
+                pos: [right_x - cw, text_y_centered(bar, tiny_px)],
+                text: count_text,
+                color: if search.match_count == 0 {
+                    theme.border_urgent.0
+                } else {
+                    theme.accent.0
+                },
+                font_px: tiny_px,
+                max_width: Some(cw + 4.0),
+                z: 0.16,
+            });
+            right_x -= cw + 10.0;
+        }
+    } else if search.total_count > 0 {
+        let hint = format!("{} items", search.total_count);
+        let hw = approx_text_width(&hint, tiny_px);
+        if right_x - hw > bar[0] + 180.0 {
+            dl.texts.push(UiText {
+                pos: [right_x - hw, text_y_centered(bar, tiny_px)],
+                text: hint,
+                color: theme.text_muted.with_alpha(0.75).0,
+                font_px: tiny_px,
+                max_width: Some(hw + 4.0),
+                z: 0.16,
+            });
+            right_x -= hw + 10.0;
+        }
+    }
+
+    let text_x = bar[0] + 10.0;
+    let text_max = (right_x - text_x - 4.0).max(0.0);
+    if text_max <= 8.0 {
+        return;
+    }
+
+    if has_text {
+        let display = if search.focused {
+            format!("{}|", search.query)
+        } else {
+            search.query.clone()
+        };
+        dl.texts.push(UiText {
+            pos: [text_x, text_y_centered(bar, small_px)],
+            text: display,
+            color: theme.text_primary.0,
+            font_px: small_px,
+            max_width: Some(text_max),
+            z: 0.16,
+        });
+    } else {
+        let placeholder_x = if search.focused {
+            dl.texts.push(UiText {
+                pos: [text_x, text_y_centered(bar, small_px)],
+                text: "|".to_owned(),
+                color: theme.accent.0,
+                font_px: small_px,
+                max_width: Some(10.0),
+                z: 0.16,
+            });
+            text_x + 8.0
+        } else {
+            text_x
+        };
+        let ph_max = (right_x - placeholder_x - 4.0).max(0.0);
+        if ph_max > 8.0 {
+            dl.texts.push(UiText {
+                pos: [placeholder_x, text_y_centered(bar, small_px)],
+                text: "Search settings & keybindings... (/)".to_owned(),
+                color: theme.text_muted.0,
+                font_px: small_px,
+                max_width: Some(ph_max),
+                z: 0.16,
+            });
+        }
+    }
+}
+
+fn draw_empty_search_state(
+    dl: &mut UiDrawList,
+    rect: [f32; 4],
+    bounds: (f32, f32),
+    theme: &ThemeTokens,
+    small_px: f32,
+    tiny_px: f32,
+) {
+    let card_h = 74.0_f32.min(rect[3]);
+    if card_h < 36.0 || rect[2] < 80.0 {
+        return;
+    }
+    let Some(card) = clip_to_bounds([rect[0], rect[1] + 6.0, rect[2], card_h], bounds) else {
+        return;
+    };
+    dl.rects.push(UiRect {
+        rect: card,
+        fill: theme.bg_raised.with_alpha(0.65).0,
+        border: theme.border_subtle.with_alpha(0.75).0,
+        border_width: safe_border(1.0, card),
+        radius: safe_radius(theme.radius_sm, card),
+        corners: 0,
+        z: 0.1,
+    });
+    let title = "No matching settings or keybindings";
+    let tw = approx_text_width(title, small_px);
+    let tx = card[0] + ((card[2] - tw).max(0.0) * 0.5).max(8.0);
+    dl.texts.push(UiText {
+        pos: [tx, card[1] + 16.0],
+        text: title.to_owned(),
+        color: theme.text_primary.0,
+        font_px: small_px,
+        max_width: Some((card[2] - 16.0).max(0.0)),
+        z: 0.16,
+    });
+    if card[3] >= 56.0 {
+        let sub = "Try another keyword or press Esc to clear search";
+        let sw = approx_text_width(sub, tiny_px);
+        let sx = card[0] + ((card[2] - sw).max(0.0) * 0.5).max(8.0);
+        dl.texts.push(UiText {
+            pos: [sx, card[1] + 38.0],
+            text: sub.to_owned(),
+            color: theme.text_muted.0,
+            font_px: tiny_px,
+            max_width: Some((card[2] - 16.0).max(0.0)),
+            z: 0.16,
+        });
+    }
 }
 
 /// Platform-appropriate ASCII label for the 4th live modifier keycap pill
@@ -1254,10 +1642,15 @@ fn draw_keybind_row(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure row builder keeps layout geometry flat without transient structs"
+)]
 fn draw_property_row(
     dl: &mut UiDrawList,
     rect: [f32; 4],
     row: &SettingsPropertyRow,
+    category_badge: Option<&str>,
     bounds: (f32, f32),
     theme: &ThemeTokens,
     small_px: f32,
@@ -1561,6 +1954,33 @@ fn draw_property_row(
             label_x += 9.0;
             label_max = (label_max - 9.0).max(0.0);
         }
+        if let Some(cat) = category_badge.filter(|c| !c.is_empty()) {
+            if label_max > 110.0 {
+                let cw = approx_text_width(cat, tiny_px) + 10.0;
+                let ch = 16.0;
+                if let Some(cr) = clip_to_bounds([label_x, rect[1] + 7.0, cw, ch], bounds) {
+                    dl.rects.push(UiRect {
+                        rect: cr,
+                        fill: theme.bg_bar.0,
+                        border: theme.border_subtle.with_alpha(0.6).0,
+                        border_width: safe_border(1.0, cr),
+                        radius: safe_radius(3.0, cr),
+                        corners: 0,
+                        z: 0.14,
+                    });
+                    dl.texts.push(UiText {
+                        pos: [cr[0] + 5.0, text_y_centered(cr, tiny_px)],
+                        text: cat.to_owned(),
+                        color: theme.text_muted.0,
+                        font_px: tiny_px,
+                        max_width: Some((cr[2] - 6.0).max(0.0)),
+                        z: 0.18,
+                    });
+                }
+                label_x += cw + 6.0;
+                label_max = (label_max - cw - 6.0).max(0.0);
+            }
+        }
         dl.texts.push(UiText {
             pos: [label_x, rect[1] + 8.0],
             text: row.label.clone(),
@@ -1574,7 +1994,7 @@ fn draw_property_row(
             z: 0.18,
         });
         dl.texts.push(UiText {
-            pos: [rect[0] + pad_x, rect[1] + 29.0],
+            pos: [rect[0] + pad_x, rect[1] + 28.0],
             text: row.description.clone(),
             color: theme.text_muted.0,
             font_px: tiny_px,
@@ -1625,6 +2045,7 @@ mod tests {
             tabs: sample_tabs("keybindings"),
             active_title: "Keybindings".to_owned(),
             active_subtitle: "Click any shortcut to record".to_owned(),
+            search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Keybindings {
                 recorder: Some(SettingsRecorderModel {
                     action_id: "toggle_dock".to_owned(),
@@ -1766,6 +2187,7 @@ mod tests {
             tabs: sample_tabs("colors"),
             active_title: "Colors & Theme".to_owned(),
             active_subtitle: "Palette and theme colors".to_owned(),
+            search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Properties { rows },
             scroll_offset: 0,
             dirty: false,
@@ -1805,6 +2227,7 @@ mod tests {
             tabs: sample_tabs("behavior"),
             active_title: "Behavior & Dock".to_owned(),
             active_subtitle: "Dock and behavior".to_owned(),
+            search: SettingsSearchModel::default(),
             pane: SettingsPaneContent::Properties { rows: Vec::new() },
             scroll_offset: 0,
             dirty: false,
@@ -1841,5 +2264,108 @@ mod tests {
     fn super_pill_label_matches_platform_conventions() {
         assert_eq!(super_pill_label(true), "Cmd");
         assert_eq!(super_pill_label(false), "Super");
+    }
+
+    #[test]
+    fn search_results_and_empty_search_state_render_and_validate_cleanly() {
+        let theme = ThemeTokens::dark();
+        let active_model = SettingsModel {
+            tabs: sample_tabs(""),
+            active_title: "Search Results".to_owned(),
+            active_subtitle: "Matching across all categories".to_owned(),
+            search: SettingsSearchModel {
+                query: "dock".to_owned(),
+                focused: true,
+                scope_all: true,
+                match_count: 2,
+                total_count: 82,
+            },
+            pane: SettingsPaneContent::SearchResults {
+                recorder: None,
+                rows: vec![
+                    SettingsSearchItem::Keybind(SettingsKeybindRow {
+                        action_id: "toggle_dock".to_owned(),
+                        group: "Stage".to_owned(),
+                        label: "Toggle Dock Sidebar".to_owned(),
+                        description: "Collapse or expand the Stage dock sidebar".to_owned(),
+                        binding: "Super+B".to_owned(),
+                        modified: false,
+                        recording: false,
+                        conflict_label: None,
+                    }),
+                    SettingsSearchItem::Property {
+                        category: "Behavior".to_owned(),
+                        row: SettingsPropertyRow {
+                            key: "dock.width".to_owned(),
+                            label: "Dock Sidebar Width".to_owned(),
+                            description: "Expanded width of the Stage dock sidebar".to_owned(),
+                            value: SettingsPropertyValue::Float {
+                                display: "240".to_owned(),
+                                unit: "px".to_owned(),
+                                editing: false,
+                                has_error: false,
+                            },
+                            modified: false,
+                        },
+                    },
+                ],
+            },
+            scroll_offset: 0,
+            dirty: false,
+            status_text: "Config: stage.json".to_owned(),
+            status_tone: SettingsStatusTone::Muted,
+        };
+        let dl = build_settings(&active_model, SETTINGS_DEFAULT_SIZE, &theme);
+        validate_draw_list(&dl).expect("active search draw list valid");
+        for id in [
+            "settings:search:input",
+            "settings:search:scope_all",
+            "settings:search:clear",
+            "settings:kb:rec:toggle_dock",
+            "settings:prop:inc:dock.width",
+        ] {
+            assert!(
+                dl.hit_boxes.iter().any(|hb| hb.id == id),
+                "missing search hit box '{id}'"
+            );
+        }
+        // Clear button wins hit-testing over the search input bar.
+        let clear_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == "settings:search:clear")
+            .unwrap();
+        assert_eq!(
+            dl.hit_test(
+                clear_hb.rect[0] + clear_hb.rect[2] * 0.5,
+                clear_hb.rect[1] + clear_hb.rect[3] * 0.5
+            ),
+            Some("settings:search:clear")
+        );
+        assert!(dl.texts.iter().any(|t| t.text == "dock|"));
+        assert!(dl.texts.iter().any(|t| t.text == "2 / 82 matches"));
+
+        // Empty search state renders friendly empty notice and validates cleanly.
+        let empty_model = SettingsModel {
+            search: SettingsSearchModel {
+                query: "zzzznope".to_owned(),
+                focused: true,
+                scope_all: true,
+                match_count: 0,
+                total_count: 82,
+            },
+            pane: SettingsPaneContent::SearchResults {
+                recorder: None,
+                rows: Vec::new(),
+            },
+            ..active_model
+        };
+        let empty_dl = build_settings(&empty_model, SETTINGS_DEFAULT_SIZE, &theme);
+        validate_draw_list(&empty_dl).expect("empty search draw list valid");
+        assert!(empty_dl
+            .texts
+            .iter()
+            .any(|t| t.text == "No matching settings or keybindings"));
+        assert!(empty_dl.texts.iter().any(|t| t.text == "0 / 82 matches"));
     }
 }
