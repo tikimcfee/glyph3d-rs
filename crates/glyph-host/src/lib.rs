@@ -10,6 +10,7 @@ pub mod control_server;
 pub mod drag;
 pub mod fleet_bridge;
 pub mod input;
+pub mod keybinds;
 pub mod launcher;
 pub mod live_config;
 pub mod metrics;
@@ -17,6 +18,7 @@ pub mod palette;
 pub mod plugin;
 pub mod providers;
 pub mod screens;
+pub mod settings;
 pub mod state_store;
 
 use std::path::PathBuf;

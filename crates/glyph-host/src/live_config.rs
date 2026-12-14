@@ -15,6 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use term_session::fs_watch::PathWatcher;
 
 use crate::anim::{AnimConfig, AnimConfigPatch};
+use crate::keybinds::{KeybindConfig, KeybindConfigPatch};
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
 pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
@@ -173,6 +174,7 @@ pub struct StageLiveConfig {
     pub wm: WmConfig,
     pub anim: AnimConfig,
     pub compose: ComposeConfig,
+    pub keybinds: KeybindConfig,
 }
 
 impl Default for StageLiveConfig {
@@ -183,12 +185,13 @@ impl Default for StageLiveConfig {
             wm: WmConfig::default(),
             anim: AnimConfig::default(),
             compose: ComposeConfig::default(),
+            keybinds: KeybindConfig::default(),
         }
     }
 }
 
 impl StageLiveConfig {
-    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`).
+    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`, `keybinds`).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref preset) = self.theme_preset {
             let _ = resolve_theme_preset(preset)?;
@@ -197,6 +200,7 @@ impl StageLiveConfig {
         self.wm.validate()?;
         self.anim.validate()?;
         self.compose.validate()?;
+        self.keybinds.validate()?;
         Ok(())
     }
 
@@ -217,6 +221,7 @@ pub struct StageConfigPatch {
     pub wm: Option<WmConfigPatch>,
     pub anim: Option<AnimConfigPatch>,
     pub compose: Option<ComposeConfigPatch>,
+    pub keybinds: Option<KeybindConfigPatch>,
 }
 
 impl StageConfigPatch {
@@ -252,6 +257,9 @@ impl StageConfigPatch {
         }
         if let Some(ref compose_patch) = self.compose {
             next.compose = compose_patch.apply_to(&next.compose)?;
+        }
+        if let Some(ref keybinds_patch) = self.keybinds {
+            next.keybinds = keybinds_patch.apply_to(&next.keybinds)?;
         }
         next.validate()?;
         Ok(next)
@@ -1119,5 +1127,25 @@ mod tests {
         drop(watcher);
         while rx.try_recv().is_ok() {}
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn keybinds_config_roundtrips_through_save_and_load_live_config() {
+        use crate::keybinds::{KeyChord, KeybindAction};
+        use crate::StageModKey;
+
+        let dir = ScratchDir::new("kb-roundtrip");
+        let path = dir.0.join("stage.json");
+        let mut cfg = StageLiveConfig::default();
+        cfg.keybinds.set_for(
+            KeybindAction::ToggleSettings,
+            KeyChord::parse("Ctrl+Alt+Shift+Super+S").unwrap(),
+            StageModKey::Super,
+        );
+        cfg.keybinds
+            .unbind(KeybindAction::ToggleMinimap, StageModKey::Super);
+        save_live_config(&path, &cfg).expect("save config with keybinds");
+        let loaded = load_live_config(&path).expect("reload config with keybinds");
+        assert_eq!(loaded, cfg);
     }
 }

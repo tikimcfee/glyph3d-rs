@@ -75,6 +75,8 @@ Commands:
                                               Install or update a probe from flags
   probe remove <ID>                           Remove a telemetry probe
   probe list                                  List telemetry probes and their status
+  settings open [TAB]                         Open native Stage Settings (keybindings|colors|geometry|behavior)
+  settings close                              Close native Stage Settings
   watch                                       Stream WmEvent NDJSON lines until EOF
 
 Exit codes: 0 = ok, 1 = server error or I/O failure, 2 = CLI usage error.";
@@ -410,7 +412,42 @@ fn parse_subcommand(
         "plugin" => parse_plugin_subcommand(args, literal_from),
         "template" => parse_registry_subcommand(PayloadKind::Template, args, literal_from),
         "probe" => parse_registry_subcommand(PayloadKind::Probe, args, literal_from),
+        "settings" => parse_settings_subcommand(args),
         other => Err(format!("unknown command '{other}' (try --help)")),
+    }
+}
+
+fn parse_settings_subcommand(args: &[String]) -> Result<ParsedAction, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(
+            "usage: stagectl settings <open [keybindings|colors|geometry|behavior] | close>"
+                .to_owned(),
+        );
+    };
+    match sub.as_str() {
+        "open" => {
+            if rest.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument '{}' for 'settings open'",
+                    rest[1]
+                ));
+            }
+            let tab = rest.first().cloned();
+            Ok(ParsedAction::Command(ControlCommand::SetSettingsWindow {
+                open: true,
+                tab,
+            }))
+        }
+        "close" => {
+            reject_extra_args("settings close", rest)?;
+            Ok(ParsedAction::Command(ControlCommand::SetSettingsWindow {
+                open: false,
+                tab: None,
+            }))
+        }
+        other => Err(format!(
+            "unknown settings subcommand '{other}' (expected 'open' or 'close')"
+        )),
     }
 }
 
@@ -2201,6 +2238,27 @@ mod tests {
             }
         );
         assert_eq!(command(&["probe", "list"]), ControlCommand::ListProbes);
+        assert_eq!(
+            command(&["settings", "open"]),
+            ControlCommand::SetSettingsWindow {
+                open: true,
+                tab: None
+            }
+        );
+        assert_eq!(
+            command(&["settings", "open", "colors"]),
+            ControlCommand::SetSettingsWindow {
+                open: true,
+                tab: Some("colors".to_owned())
+            }
+        );
+        assert_eq!(
+            command(&["settings", "close"]),
+            ControlCommand::SetSettingsWindow {
+                open: false,
+                tab: None
+            }
+        );
         for (kind, file) in [("template", "-"), ("probe", "p.json")] {
             let kind_of = match kind {
                 "template" => PayloadKind::Template,
