@@ -1870,7 +1870,7 @@ impl StageApp {
                     error = %err,
                     "spawn terminal failed"
                 );
-                self.diagnostics.record_action_error(
+                self.record_diagnostic_error(
                     "terminal",
                     "TERM ERR",
                     format!("spawn terminal failed: {err}"),
@@ -1892,14 +1892,13 @@ impl StageApp {
                     "terminal",
                     format!("spawned terminal window {} (surface {})", win_id.0, sid.0),
                 );
-                self.diagnostics.clear_notice();
+                self.dismiss_transient_notice_on_user_action();
                 Ok((win_id, sid))
             }
             None => {
                 let err = "no active workspace available to host terminal window".to_owned();
                 tracing::error!(target: "glyph_host::terminal", error = %err, "spawn terminal failed");
-                self.diagnostics
-                    .record_action_error("terminal", "TERM ERR", &err);
+                self.record_diagnostic_error("terminal", "TERM ERR", &err);
                 Err(err)
             }
         }
@@ -1945,7 +1944,7 @@ impl StageApp {
                     "failed opening 3D repo scene"
                 );
                 let label = repo_error_notice_label(&err);
-                self.diagnostics.record_action_error(
+                self.record_diagnostic_error(
                     "repo",
                     label,
                     format!("open 3D repo '{}': {err}", dir.display()),
@@ -1976,7 +1975,7 @@ impl StageApp {
                     win_id.0
                 ),
             );
-            self.diagnostics.clear_notice();
+            self.dismiss_transient_notice_on_user_action();
             Ok((win_id, sid))
         } else {
             if let Some(comp) = self.compositor.as_mut() {
@@ -1989,8 +1988,7 @@ impl StageApp {
                 error = %err,
                 "failed registering 3D repo window"
             );
-            self.diagnostics
-                .record_action_error("repo", "REPO ERR", &err);
+            self.record_diagnostic_error("repo", "REPO ERR", &err);
             Err(err)
         }
     }
@@ -2017,12 +2015,8 @@ impl StageApp {
         }
     }
 
-    /// Record a diagnostic error event and display a transient HUD notice pill (used by host
-    /// actions and provider/launcher failure paths).
-    #[expect(
-        dead_code,
-        reason = "shared hook for host action and child-process/Wayland error paths"
-    )]
+    /// Record a diagnostic error event, display a transient HUD notice pill, and request a redraw
+    /// so errors arriving from idle `ControlCommand`s or background provider exits appear immediately.
     pub(crate) fn record_diagnostic_error(
         &mut self,
         category: &str,
@@ -2031,6 +2025,20 @@ impl StageApp {
     ) {
         self.diagnostics
             .record_action_error(category, notice_label, message);
+        self.screens.mark_redraw_all();
+    }
+
+    /// Record a diagnostic event with a custom transient HUD notice pill and request a redraw.
+    pub(crate) fn record_diagnostic_notice(
+        &mut self,
+        level: &str,
+        category: &str,
+        notice_label: impl Into<String>,
+        message: impl Into<String>,
+        color: [f32; 4],
+    ) {
+        self.diagnostics
+            .record_action_notice(level, category, notice_label, message, color);
         self.screens.mark_redraw_all();
     }
 
@@ -2094,7 +2102,7 @@ impl StageApp {
                         cwd = ?cwd,
                         "no git repo root found below $HOME; opening palette with 'repo '"
                     );
-                    self.diagnostics.record_action_notice(
+                    self.record_diagnostic_notice(
                         "info",
                         "repo",
                         "NO REPO: type path",
@@ -2115,7 +2123,7 @@ impl StageApp {
                         error = %err,
                         "AddOutputWindow failed"
                     );
-                    self.diagnostics.record_action_error(
+                    self.record_diagnostic_error(
                         "output",
                         "OUT ERR",
                         format!("AddOutputWindow failed: {err}"),
@@ -2144,7 +2152,7 @@ impl StageApp {
                         "app",
                         format!("launched {argv:?} (pid {pid})"),
                     );
-                    self.diagnostics.clear_notice();
+                    self.dismiss_transient_notice_on_user_action();
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -2153,7 +2161,7 @@ impl StageApp {
                         error = %err,
                         "launching app failed"
                     );
-                    self.diagnostics.record_action_error(
+                    self.record_diagnostic_error(
                         "app",
                         "APP ERR",
                         format!("launch {argv:?}: {err}"),
@@ -2180,7 +2188,7 @@ impl StageApp {
                         error = %err,
                         "KillApp failed"
                     );
-                    self.diagnostics.record_action_error(
+                    self.record_diagnostic_error(
                         "app",
                         "KILL ERR",
                         format!("KillApp({pid}): {err}"),
@@ -2323,8 +2331,7 @@ impl StageApp {
                         None => {
                             let err = "no --stage-repo configured and no git repository found below $HOME; pass an explicit path".to_owned();
                             tracing::warn!(target: "glyph_host::repo", error = %err, "SpawnRepoScene rejected");
-                            self.diagnostics
-                                .record_action_error("repo", "NO REPO", &err);
+                            self.record_diagnostic_error("repo", "NO REPO", &err);
                             ControlResponse::err(req_id, err)
                         }
                     }
@@ -2342,6 +2349,7 @@ impl StageApp {
                                 "app",
                                 format!("launched {argv:?} (pid {pid})"),
                             );
+                            self.dismiss_transient_notice_on_user_action();
                             ControlResponse::ok(
                                 req_id,
                                 serde_json::json!({
@@ -2357,7 +2365,7 @@ impl StageApp {
                                 error = %e,
                                 "ControlCommand::SpawnApp failed"
                             );
-                            self.diagnostics.record_action_error(
+                            self.record_diagnostic_error(
                                 "app",
                                 "APP ERR",
                                 format!("launch {argv:?}: {e}"),
