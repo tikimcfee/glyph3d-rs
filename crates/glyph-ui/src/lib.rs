@@ -30,8 +30,8 @@ pub use plugin_wire::{
 };
 pub use settings::{
     build_settings, settings_visible_rows, SettingsKeybindRow, SettingsModel, SettingsPaneContent,
-    SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel, SettingsStatusTone,
-    SettingsTabItem, SETTINGS_DEFAULT_SIZE,
+    SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel, SettingsSearchItem,
+    SettingsSearchModel, SettingsStatusTone, SettingsTabItem, SETTINGS_DEFAULT_SIZE,
 };
 pub use template::{
     interpolate_template_str, validate_identifier, validate_template_str, ColorRef, ColorSpec,

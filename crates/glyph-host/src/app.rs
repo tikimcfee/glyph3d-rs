@@ -4303,7 +4303,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     if self.settings.is_recording() {
                         return;
                     }
-                    if self.settings.is_editing_text() {
+                    if self.settings.is_open() {
                         let outcome = self.settings.handle_text(&text);
                         self.apply_settings_outcome(outcome);
                         return;
@@ -4477,6 +4477,31 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                             self.dispatch_host_key_command(event_loop, output_id, cmd);
                             return;
                         }
+                    }
+                    // Route typing, Backspace, Ctrl+F, Ctrl+U into Settings fuzzy search when
+                    // Settings is open (after WM keybinds, before leaking to the focused terminal).
+                    if !self.palette.is_open()
+                        && self.settings.handles_search_key(
+                            code,
+                            &event.logical_key,
+                            event.text.as_deref(),
+                            mods,
+                        )
+                    {
+                        if let Some(c) = code {
+                            self.swallowed_keys.insert(c);
+                        }
+                        let outcome = self.settings.handle_key_event(
+                            code,
+                            &event.logical_key,
+                            event.text.as_deref(),
+                            true,
+                            mods,
+                            &self.live_config,
+                            &self.keybinds,
+                        );
+                        self.apply_settings_outcome(outcome);
+                        return;
                     }
                 }
 
@@ -5008,8 +5033,13 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
 
                 if self.settings.is_open() && self.active_overlay_output() == Some(output_id) {
                     if let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) {
-                        let (consumed, redraw) =
-                            self.settings.handle_scroll(logical_pt, viewport, dy);
+                        let (consumed, redraw) = self.settings.handle_scroll(
+                            logical_pt,
+                            viewport,
+                            dy,
+                            &self.live_config,
+                            &self.keybinds,
+                        );
                         if consumed {
                             if redraw {
                                 self.screens.mark_redraw(output_id);
