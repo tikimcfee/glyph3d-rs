@@ -106,8 +106,8 @@ pub struct Core {
     next_global: u32,
     serial: u32,
     pub dirty: Vec<ClientId>,
-    /// Clients the server itself cut off (protocol error, output overflow), with the reason; the host drains it.
-    pub killed: Vec<(ClientId, String)>,
+    /// Clients the server itself cut off (protocol error, output overflow), with peer PID and reason; the host drains it.
+    pub killed: Vec<(ClientId, Option<u32>, String)>,
 }
 
 impl Core {
@@ -160,15 +160,13 @@ impl Core {
     pub fn is_dying(&self, c: ClientId) -> bool {
         self.clients.get(&c).is_none_or(|c| c.dying)
     }
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "peer credentials (client pid) are not in the public contract yet"
-        )
-    )]
     pub fn peer(&self, c: ClientId) -> Option<(i32, u32, u32)> {
         self.clients.get(&c).map(|c| c.cred)
+    }
+    /// Peer process ID of client `c` from `SO_PEERCRED` (`None` when unavailable or invalid).
+    pub fn peer_pid(&self, c: ClientId) -> Option<u32> {
+        let (pid, _, _) = self.peer(c)?;
+        u32::try_from(pid).ok().filter(|&p| p > 0)
     }
     pub fn raw_fd(&self, c: ClientId) -> Option<i32> {
         use std::os::fd::AsRawFd;
@@ -285,9 +283,11 @@ impl Core {
         let bytes =
             wire::encode(id, opcode, msg.args, args, &mut fds).map_err(|_| SendError::Wire)?;
         if !cl.transport.queue(&bytes, fds) {
+            let pid = u32::try_from(cl.cred.0).ok().filter(|&p| p > 0);
             cl.dying = true;
             self.killed.push((
                 c,
+                pid,
                 format!(
                     "its output queue overflowed (event {}.{})",
                     e.iface.name, msg.name
@@ -321,8 +321,10 @@ impl Core {
     }
 
     pub fn post_error(&mut self, c: ClientId, f: Fatal) {
+        let pid = self.peer_pid(c);
         self.killed.push((
             c,
+            pid,
             format!(
                 "protocol error {} on object {}: {}",
                 f.code, f.object, f.message

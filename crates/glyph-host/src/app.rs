@@ -50,7 +50,7 @@ use crate::input::{
     HostKeyCommand, HoverOwner, HudHitRegion, ModifierTracker, PointerRouter, PopupHitRegion,
 };
 use crate::keybinds::KeybindRegistry;
-use crate::launcher::{parse_command_line, AppLauncher};
+use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
     read_bounded_regular_file, reject_symlink_leaf, save_live_config, ShaderFileChange,
     StageConfigPatch, StageLiveConfig, StageWatchers,
@@ -176,6 +176,31 @@ struct RenderedTemplate {
     layer_id: LayerSurfaceId,
     rect: Rect2D,
     draw_list: UiDrawList,
+}
+
+/// Format a concise single-entry diagnostic detail string for an unexpected [`ExitedApp`].
+fn format_exited_app_detail(app: &ExitedApp) -> String {
+    let mut parts = vec![app.failure_notice()];
+    parts.push(format!("pid={}", app.pid));
+    parts.push(format!("elapsed={}ms", app.elapsed_ms));
+    if let Some(ref path) = app.log_path {
+        parts.push(format!("log={}", path.display()));
+    }
+    if let Some(tail) = app
+        .stderr_tail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let last_line = tail
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(tail);
+        let clipped: String = last_line.chars().take(160).collect();
+        parts.push(format!("stderr={clipped}"));
+    }
+    parts.join(" | ")
 }
 
 /// Compact dock/HUD notice pill label for a 3D Repo open error.
@@ -797,35 +822,61 @@ impl StageApp {
         Ok(())
     }
 
-    fn launch_wayland_app(&mut self, argv: &[String]) -> Result<u32, String> {
+    fn launch_wayland_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
         if let Some(display) = self.wayland.display().map(str::to_owned) {
             let runtime_dir = self.wayland.runtime_dir();
-            let info =
-                self.launcher
-                    .spawn_isolated_wayland_app(argv, &display, runtime_dir.as_deref())?;
-            log::info!(
-                "glyph-host: launched {:?} (pid {}, profile={:?}) on WAYLAND_DISPLAY={display}",
-                info.argv,
-                info.pid,
-                info.isolated_profile
+            return self.launcher.spawn_isolated_wayland_app(
+                argv,
+                &display,
+                runtime_dir.as_deref(),
             );
-            return Ok(info.pid);
         }
         #[cfg(target_os = "macos")]
         {
             // Note: on macOS, `spawn_native_app` falls back to `open -n -a`, which hands the
             // bundle off to LaunchServices and exits immediately, so the launched GUI app is
             // not tracked or killable through `AppLauncher`'s process registry.
-            let info = self.launcher.spawn_native_app(argv)?;
-            log::info!(
-                "glyph-host: launched native macOS app {:?} (pid {})",
-                info.argv,
-                info.pid
-            );
-            Ok(info.pid)
+            self.launcher.spawn_native_app(argv)
         }
         #[cfg(not(target_os = "macos"))]
         Err("nested Wayland compositor is not running".to_owned())
+    }
+
+    fn reap_tracked_apps(&mut self) {
+        let exited = self.launcher.reap();
+        if exited.is_empty() {
+            return;
+        }
+        for app in &exited {
+            self.on_tracked_app_exited(app);
+        }
+        if self.palette.is_open() {
+            self.hydrate_palette_dynamic();
+        }
+    }
+
+    fn on_tracked_app_exited(&mut self, app: &ExitedApp) {
+        // `AppLauncher::reap` already logged the full exit details (exit code, stderr tail,
+        // log path) via `tracing`. Surface unexpected exits into Stage's diagnostics ring buffer
+        // and transient HUD notice pill (requesting an immediate redraw).
+        if app.is_unexpected_failure() {
+            let detail = format_exited_app_detail(app);
+            tracing::debug!(
+                pid = app.pid,
+                notice = %app.failure_notice(),
+                "glyph-host: unexpected app exit observed"
+            );
+            self.record_diagnostic_error("app", app.failure_notice(), detail);
+        } else {
+            self.diagnostics.record(
+                "info",
+                "app",
+                format!(
+                    "app '{}' (pid {}) exited cleanly after {} ms",
+                    app.name, app.pid, app.elapsed_ms
+                ),
+            );
+        }
     }
 
     fn hydrate_palette_dynamic(&mut self) {
@@ -1253,6 +1304,13 @@ impl StageApp {
         for ev in events {
             match self.wayland.route(ev) {
                 WaylandRoute::New { key, title, app_id } => {
+                    tracing::info!(
+                        client = key.client.0,
+                        surface = key.object_id,
+                        title = %title,
+                        app_id = %app_id,
+                        "glyph-host: wayland toplevel opened"
+                    );
                     let sid = self.alloc_surface_id();
                     let tex_id = self.alloc_texture_id();
                     let provider = WaylandSurfaceProvider::new(
@@ -1269,7 +1327,11 @@ impl StageApp {
                     {
                         self.wayland.bind(key, sid);
                     } else {
-                        log::warn!("glyph-host: no workspace for wayland toplevel {key:?}");
+                        tracing::warn!(
+                            client = key.client.0,
+                            surface = key.object_id,
+                            "glyph-host: no workspace for wayland toplevel"
+                        );
                         self.wayland
                             .send(glyph_wayland::WaylandCommand::CloseToplevel { surface: key });
                     }
@@ -1312,6 +1374,38 @@ impl StageApp {
                 }
                 WaylandRoute::ToplevelRequest(sid, action) => {
                     self.handle_wayland_toplevel_request(sid, action);
+                }
+                WaylandRoute::ClientConnected { client, pid } => {
+                    tracing::info!(
+                        client = client.0,
+                        pid = ?pid,
+                        "glyph-host: wayland client connected"
+                    );
+                    self.diagnostics.record(
+                        "info",
+                        "wayland",
+                        format!("wayland client {} connected (pid {:?})", client.0, pid),
+                    );
+                }
+                WaylandRoute::ClientError {
+                    client,
+                    pid,
+                    reason,
+                } => {
+                    tracing::warn!(
+                        client = client.0,
+                        pid = ?pid,
+                        reason = %reason,
+                        "glyph-host: wayland client protocol error"
+                    );
+                    self.record_diagnostic_error(
+                        "wayland",
+                        format!("WL ERR: client {}", client.0),
+                        format!(
+                            "wayland client {} (pid {:?}) protocol error: {reason}",
+                            client.0, pid
+                        ),
+                    );
                 }
                 WaylandRoute::Ignore => {}
             }
@@ -1504,13 +1598,22 @@ impl StageApp {
         };
         let mut next_tex = self.next_texture_id;
         let mut uploaded = false;
+        let mut gpu_errors = Vec::new();
         for provider in self.providers.values_mut() {
-            uploaded |= provider.upload_pixels(gpu, compositor);
-            uploaded |= provider.sync_child_surfaces(gpu, compositor, &mut || {
-                let id = next_tex;
-                next_tex += 1;
-                id
-            });
+            uploaded |= provider.upload_pixels_with_errors(gpu, compositor, &mut gpu_errors);
+            uploaded |= provider.sync_child_surfaces_with_errors(
+                gpu,
+                compositor,
+                &mut || {
+                    let id = next_tex;
+                    next_tex += 1;
+                    id
+                },
+                &mut gpu_errors,
+            );
+        }
+        for err in gpu_errors {
+            self.diagnostics.record("warn", "dmabuf", err);
         }
         self.next_texture_id = next_tex;
         self.collect_retired_buffers();
@@ -2146,12 +2249,17 @@ impl StageApp {
                 self.save_state_explicit();
             }
             HostKeyCommand::LaunchApp(argv) => match self.launch_wayland_app(&argv) {
-                Ok(pid) => {
-                    self.diagnostics.record(
-                        "info",
-                        "app",
-                        format!("launched {argv:?} (pid {pid})"),
-                    );
+                Ok(info) => {
+                    let msg = match &info.log_path {
+                        Some(path) => format!(
+                            "launched {} (pid {}, log={})",
+                            info.name,
+                            info.pid,
+                            path.display()
+                        ),
+                        None => format!("launched {} (pid {})", info.name, info.pid),
+                    };
+                    self.diagnostics.record("info", "app", msg);
                     self.dismiss_transient_notice_on_user_action();
                 }
                 Err(err) => {
@@ -2343,18 +2451,24 @@ impl StageApp {
                         log::debug!("glyph-host: SpawnApp title {t:?} not applied (client-owned)");
                     }
                     match self.launch_wayland_app(&argv) {
-                        Ok(pid) => {
-                            self.diagnostics.record(
-                                "info",
-                                "app",
-                                format!("launched {argv:?} (pid {pid})"),
-                            );
+                        Ok(info) => {
+                            let msg = match &info.log_path {
+                                Some(path) => format!(
+                                    "launched {} (pid {}, log={})",
+                                    info.name,
+                                    info.pid,
+                                    path.display()
+                                ),
+                                None => format!("launched {} (pid {})", info.name, info.pid),
+                            };
+                            self.diagnostics.record("info", "app", msg);
                             self.dismiss_transient_notice_on_user_action();
                             ControlResponse::ok(
                                 req_id,
                                 serde_json::json!({
-                                    "pid": pid,
+                                    "pid": info.pid,
                                     "wayland_display": self.wayland.display(),
+                                    "log_path": info.log_path,
                                 }),
                             )
                         }
@@ -3372,7 +3486,7 @@ impl StageApp {
     }
 
     fn build_inspect_inputs(&mut self) -> InspectInputs {
-        self.launcher.reap();
+        self.reap_tracked_apps();
         self.build_inspect_inputs_readonly()
     }
 
@@ -4353,7 +4467,7 @@ impl StageApp {
             .clamp(0.0, 0.1);
         self.last_tick = now;
 
-        self.launcher.reap();
+        self.reap_tracked_apps();
         let fleet_dirty = self.fleet_dirty.swap(false, Ordering::AcqRel);
         if fleet_dirty && self.palette.is_open() {
             self.hydrate_palette_dynamic();
@@ -5827,5 +5941,23 @@ mod tests {
         assert_eq!(repo_error_notice_label("unexpected failure"), "REPO ERR");
         assert!(is_modifier_key_code(Some(KeyCode::SuperLeft)));
         assert!(!is_modifier_key_code(Some(KeyCode::KeyB)));
+
+        let exited = ExitedApp {
+            pid: 9999,
+            name: "vscodium".to_owned(),
+            argv: vec!["vscodium-electron".to_owned()],
+            exit_code: Some(1),
+            signal: None,
+            elapsed_ms: 420,
+            terminated_by_host: false,
+            stderr_tail: Some("line 1\nMissing X server or $DISPLAY\n".to_owned()),
+            log_path: Some(PathBuf::from("/tmp/apps/vscodium.log")),
+        };
+        assert!(exited.is_unexpected_failure());
+        let detail = format_exited_app_detail(&exited);
+        assert!(detail.contains("pid=9999"), "{detail}");
+        assert!(detail.contains("elapsed=420ms"), "{detail}");
+        assert!(detail.contains("log=/tmp/apps/vscodium.log"), "{detail}");
+        assert!(detail.contains("Missing X server or $DISPLAY"), "{detail}");
     }
 }

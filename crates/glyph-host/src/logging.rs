@@ -38,10 +38,37 @@ pub struct StageLogSession {
     pub crash_path: PathBuf,
 }
 
+/// Resolve the platform-aware Stage persistent state directory (`$XDG_STATE_HOME/glyph-stage`,
+/// else `$HOME/Library/Application Support/glyph-stage` on macOS or
+/// `$HOME/.local/state/glyph-stage` on Unix), returning `None` when neither env var is set.
+#[must_use]
+pub fn stage_state_dir_for_platform(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    is_macos: bool,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("glyph-stage"));
+    }
+    if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(home_dir);
+        if is_macos {
+            return Some(
+                base.join("Library")
+                    .join("Application Support")
+                    .join("glyph-stage"),
+            );
+        }
+        return Some(base.join(".local").join("state").join("glyph-stage"));
+    }
+    None
+}
+
 /// Resolve the shared Stage XDG state directory (`$XDG_STATE_HOME/glyph-stage`, falling back to
-/// `$HOME/.local/state/glyph-stage`, then `<temp_dir>/glyph-stage`).
+/// `$HOME/.local/state/glyph-stage` on Linux or `$HOME/Library/Application Support/glyph-stage`
+/// on macOS, then `<temp_dir>/glyph-stage`).
 ///
-/// Shared by Stage session logs, crash reports, and per-app launcher stderr logs.
+/// Shared by Stage session logs, crash reports, per-app launcher stderr logs, and browser profiles.
 #[must_use]
 pub fn stage_state_dir() -> PathBuf {
     stage_state_dir_from(
@@ -53,16 +80,8 @@ pub fn stage_state_dir() -> PathBuf {
 /// Parameterized counterpart to [`stage_state_dir`] for deterministic tests.
 #[must_use]
 pub fn stage_state_dir_from(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
-    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("glyph-stage");
-    }
-    if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(home_dir)
-            .join(".local")
-            .join("state")
-            .join("glyph-stage");
-    }
-    std::env::temp_dir().join("glyph-stage")
+    stage_state_dir_for_platform(xdg_state_home, home, cfg!(target_os = "macos"))
+        .unwrap_or_else(|| std::env::temp_dir().join("glyph-stage"))
 }
 
 /// Ensure `dir` exists as a private non-symlink directory (`0o700` on Unix).
@@ -572,10 +591,19 @@ mod tests {
         );
         assert_eq!(xdg, PathBuf::from("/tmp/xdg-state/glyph-stage"));
 
-        let fallback = stage_state_dir_from(None, Some(OsStr::new("/tmp/test-user")));
+        let fallback_linux =
+            stage_state_dir_for_platform(None, Some(OsStr::new("/tmp/test-user")), false);
         assert_eq!(
-            fallback,
-            PathBuf::from("/tmp/test-user/.local/state/glyph-stage")
+            fallback_linux,
+            Some(PathBuf::from("/tmp/test-user/.local/state/glyph-stage"))
+        );
+        let fallback_macos =
+            stage_state_dir_for_platform(None, Some(OsStr::new("/tmp/test-user")), true);
+        assert_eq!(
+            fallback_macos,
+            Some(PathBuf::from(
+                "/tmp/test-user/Library/Application Support/glyph-stage"
+            ))
         );
 
         let state = PathBuf::from("/tmp/state/glyph-stage");
