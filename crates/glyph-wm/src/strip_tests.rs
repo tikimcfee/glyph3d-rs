@@ -700,14 +700,14 @@ fn drag_hint_for_matches_drop_window_after_removing_dragged() {
 }
 
 #[test]
-fn vertical_split_shrinks_full_or_wide_column_to_50_50_keeping_both_in_view() {
+fn vertical_split_subdivides_visible_viewport_columns_equally_without_scroll_jump() {
     let mut s = strip(1); // [w(1)] at 0.5
-    let inp = input(Centering::OnOverflow);
+    let inp = input(Centering::OnOverflow); // VIEW = (1000, 600), GAP = 10, PAD = 10 -> work = 980
     s.toggle_full_width();
     assert!(s.columns[0].full_width);
 
-    // Split vertical from full-width col 0 -> both columns become 0.5 side-by-side and fit with 0 scroll!
-    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, true);
+    // 1st Mod+D: 1 -> 2 columns (50/50), both strictly inside [0, 1000], view_offset == 0.
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
     assert_eq!(s.columns.len(), 2);
     assert!(!s.columns[0].full_width);
     assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
@@ -715,21 +715,86 @@ fn vertical_split_shrinks_full_or_wide_column_to_50_50_keeping_both_in_view() {
     assert_eq!(s.active_pane(), Some(w(2)));
     close(s.view_target(inp, 0.0), 0.0);
 
-    // Split vertical from a 2/3 column also normalizes it to 0.5 so both fit side-by-side.
-    let mut s2 = strip(1);
-    s2.set_width(ColumnWidth::Proportion(2.0 / 3.0));
-    s2.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, true);
-    assert_eq!(s2.columns[0].width, ColumnWidth::Proportion(0.5));
-    assert_eq!(s2.columns[1].width, ColumnWidth::Proportion(0.5));
-    close(s2.view_target(inp, 0.0), 0.0);
+    // 2nd Mod+D: 2 -> 3 columns (33/33/33), ALL 3 strictly inside [0, 1000], view_offset == 0.
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(s.columns.len(), 3);
+    for col in &s.columns {
+        assert_eq!(col.width, ColumnWidth::Proportion(1.0 / 3.0));
+    }
+    close(s.view_target(inp, 0.0), 0.0);
+    for id in [1, 2, 3] {
+        let r = rect_of(&s, id);
+        assert!(
+            r.x >= PAD - 1e-3 && r.right() <= VIEW.0 - PAD + 1e-3,
+            "{r:?}"
+        );
+    }
 
-    // Split vertical from a narrower 1/3 column preserves 1/3 and opens 0.5 beside it (both fit).
-    let mut s3 = strip(1);
-    s3.set_width(ColumnWidth::Proportion(1.0 / 3.0));
-    s3.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, true);
-    assert_eq!(s3.columns[0].width, ColumnWidth::Proportion(1.0 / 3.0));
-    assert_eq!(s3.columns[1].width, ColumnWidth::Proportion(0.5));
-    close(s3.view_target(inp, 0.0), 0.0);
+    // 3rd Mod+D: 3 -> 4 columns (25/25/25/25), ALL 4 strictly inside [0, 1000], view_offset == 0.
+    s.insert_split_window(w(4), Some(w(3)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(s.columns.len(), 4);
+    for col in &s.columns {
+        assert_eq!(col.width, ColumnWidth::Proportion(0.25));
+    }
+    close(s.view_target(inp, 0.0), 0.0);
+    for id in [1, 2, 3, 4] {
+        let r = rect_of(&s, id);
+        assert!(
+            r.x >= PAD - 1e-3 && r.right() <= VIEW.0 - PAD + 1e-3,
+            "{r:?}"
+        );
+    }
+
+    // 4th Mod+D -> 5 cols: each_px = (980 + 10)/5 - 10 = 188 >= 180 -> subdivides cleanly.
+    s.insert_split_window(w(5), Some(w(4)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(s.columns.len(), 5);
+    assert_eq!(s.columns[4].width, ColumnWidth::Proportion(0.2));
+    close(s.view_target(inp, 0.0), 0.0);
+
+    // 5th Mod+D -> 6 cols would be 155px < MIN_SPLIT_COL_PX (180): falls back to Fixed(180)
+    // without crushing existing 5 columns below 180px.
+    s.insert_split_window(w(6), Some(w(5)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(s.columns.len(), 6);
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.2));
+    assert_eq!(s.columns[5].width, ColumnWidth::Fixed(MIN_SPLIT_COL_PX));
+}
+
+#[test]
+fn vertical_split_on_scrolled_strip_subdivides_only_visible_group_with_zero_jump() {
+    // 4 half-width columns: [10..495], [505..990], [1000..1485], [1495..1980].
+    // Viewport scrolled to `view_offset = 990.0` shows cols 2 & 3 exactly in [990..1990].
+    let mut s = strip(4);
+    let inp = input(Centering::OnOverflow);
+    // Step into cols 2 & 3 adjacently (as `Mod+Right` scrolling does) so `view_offset = 990.0`.
+    s.focus(w(3));
+    s.focus(w(4));
+    let view_offset = 990.0;
+    close(s.view_target(inp, view_offset), view_offset);
+
+    s.insert_split_window(
+        w(5),
+        Some(w(4)),
+        SplitPlacement::Vertical,
+        inp,
+        view_offset,
+        true,
+    );
+    assert_eq!(s.columns.len(), 5);
+    // Off-screen cols 0 & 1 keep their 0.5 widths untouched.
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
+    // Visible group cols 2, 3, 4 subdivide equally to 1/3 each inside [990..1990] with zero jump!
+    for idx in 2..=4 {
+        assert_eq!(s.columns[idx].width, ColumnWidth::Proportion(1.0 / 3.0));
+    }
+    close(s.view_target(inp, view_offset), view_offset);
+    for id in [3, 4, 5] {
+        let r = rect_of(&s, id);
+        assert!(
+            r.x >= view_offset + PAD - 1e-3 && r.right() <= view_offset + VIEW.0 - PAD + 1e-3,
+            "col {id} outside scrolled viewport: {r:?}"
+        );
+    }
 }
 
 #[test]
@@ -739,7 +804,7 @@ fn horizontal_split_stacks_top_bottom_and_untabs_tabbed_column() {
     s.columns[0].display = Display::Tabbed;
     s.columns[0].panes[0].height = PaneHeight::Fixed(560.0);
 
-    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Horizontal, inp, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Horizontal, inp, 0.0, true);
     assert_eq!(s.columns.len(), 1);
     assert_eq!(s.columns[0].display, Display::Normal);
     assert_eq!(s.columns[0].panes.len(), 2);

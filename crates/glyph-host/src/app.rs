@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use glam::{Vec2, Vec3};
+use glam::Vec2;
 use glyph_compose::{
     ComposeFrame, HudLayerDraw, SceneDump, StageCompositor, StageTarget, SurfaceOverlay,
     WindowContent, WindowDraw,
@@ -40,8 +40,8 @@ use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
 use crate::anim::WindowAnimator;
 use crate::camera_framing::{
-    compute_fit_all_ortho, compute_fit_all_perspective, compute_perspective_landing,
-    compute_perspective_target, perspective_ortho_equivalent_distance,
+    compute_fit_all_ortho, compute_fit_all_perspective, compute_ortho_camera,
+    compute_perspective_landing, compute_perspective_target, perspective_ortho_equivalent_distance,
 };
 use crate::clipboard::HostClipboard;
 use crate::control_server::{handle_wm_control, ControlServer};
@@ -3686,9 +3686,9 @@ impl StageApp {
         let Some(out) = self.wm.outputs.get(&out_id) else {
             return;
         };
-        let Some(anchor) = self.wm.active_output_anchor(out_id) else {
+        if self.wm.active_output_anchor(out_id).is_none() {
             return;
-        };
+        }
         let overview = out.overview;
         let overview_fit_all = out.overview_fit_all;
         let proj = self.wm.projection;
@@ -3716,18 +3716,13 @@ impl StageApp {
                         compose_cfg.fit_all_min_zoom,
                     )
                 } else {
-                    let z = if overview {
-                        compose_cfg.overview_zoom
-                    } else {
-                        1.0
-                    };
-                    (
-                        Vec3::new(
-                            anchor.x + logical_size.0 * 0.5,
-                            anchor.y - logical_size.1 * 0.5,
-                            anchor.z,
-                        ),
-                        z,
+                    compute_ortho_camera(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        overview,
+                        compose_cfg.overview_zoom,
                     )
                 };
                 if let Some(screen) = self.screens.get_mut(out_id) {
