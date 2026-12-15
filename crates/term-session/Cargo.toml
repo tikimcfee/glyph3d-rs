@@ -2,19 +2,18 @@
 name = "term-session"
 version = "0.1.0"
 edition = "2021"
-description = "Live terminal sessions over g3d-termd: one emulator thread per terminal with frame-coalesced screen publishing (the wall)."
+description = "Live terminal sessions over g3d-termd: one emulator thread per terminal with frame-coalesced screen publishing."
 
 [dependencies]
 glyph-vt = { path = "../glyph-vt" }
+local-sock = { path = "../local-sock" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 term-cells = { path = "../term-cells" }
 termd-client = { path = "../termd-client" }
-wall-core = { path = "../wall-core" }
 
-# `inotify` (Linux) and `kqueue` (macOS/BSD) socket-directory watches + wake pipe (zero polling).
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 
 [lints]

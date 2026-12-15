@@ -10,6 +10,7 @@
 
 use crate::cells::{CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
+use crate::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
 use crate::hub::HubInner;
 use crate::inbox::{SessionInbox, WorkerControl};
 use crate::screen_text;
@@ -25,7 +26,6 @@ use termd_client::{
     StateReason, StateYou, Suspend, SyncReply, TakeOptions, TakeReply, TermdHandle, View,
     ViewReply, WelcomeExt, WriterInfo,
 };
-use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
 
 fn epoch_now_ms() -> u64 {
     SystemTime::now()

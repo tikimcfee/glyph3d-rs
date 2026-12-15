@@ -951,29 +951,13 @@ fn rmuxai_lead_suspend_unsuspend_authority_and_connection_wide_all_frame() {
         );
     }
 
-    // Feed `News::State` into a real `wall_core::wall::Wall` and verify wall adopts Attach +
-    // handset owner + 120x40!
-    let mut wall = wall_core::wall::Wall::in_memory(wall_core::wall::WallOptions::default());
-    wall.terminal_appeared(wall_core::wall::TerminalAppeared::adopted("t1", 80, 24));
-    wall.terminal_state_updated(
-        "t1",
-        wall_core::wall::TerminalStateUpdate {
-            role: st.you.role,
-            owner: st.owner,
-            last_writer: st.last_writer,
-            cols: u32::from(st.cols),
-            rows: u32::from(st.rows),
-            title: Some(&st.title),
-            modes: None,
-        },
-    );
-    let entry = wall.model().terminal("t1").unwrap();
-    assert_eq!(entry.role, Role::Attach);
+    // Verify `News::State` carries Attach + handset owner + 120x40 directly.
+    assert_eq!(st.you.role, Role::Attach);
     assert_eq!(
-        entry.owner.as_ref().map(|o| o.client.as_str()),
+        st.owner.as_ref().map(|o| o.client.as_str()),
         Some("handset")
     );
-    assert_eq!((entry.cols, entry.rows), (120, 40));
+    assert_eq!((st.cols, st.rows), (120, 40));
 
     // Part B: 20 handles on 1 hub -> `set_window_suspended(true/false)` emits EXACTLY 1
     // connection-wide `Op::Suspend { all: Some(true) }` frame each way (NOT 20!).

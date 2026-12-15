@@ -1216,11 +1216,9 @@ fn daemon_restart_preserves_session_screens_and_stop_reports_gone() {
 
 #[test]
 fn sessions_wall_seam_end_to_end() {
-    use term_session::{News, Sessions};
-    use wall_core::input::Mods;
-    use wall_core::keymap::{OptionAsAlt as WallOptAlt, TerminalKey, TerminalKeyAction};
-    use wall_core::mouse::MouseAction as WallMouseAction;
-    use wall_core::pointer::{ProgramMouseButton, TerminalMouseEvent};
+    use term_session::{
+        KeyAction, MouseAction, MouseButton, News, OptionAsAlt, Sessions, TermKey, TermMouseEvent,
+    };
 
     let scratch = ScratchDaemon::new("seam");
     let wake = Arc::new(WakeSignal::default());
@@ -1321,17 +1319,17 @@ fn sessions_wall_seam_end_to_end() {
         "primary-screen scroll(+10) did not return to live bottom"
     );
 
-    // Send `key` (&TerminalKey) and `paste` (bracketed because ?2004h is active); FIFO ordering
+    // Send `key` (&TermKey) and `paste` (bracketed because ?2004h is active); FIFO ordering
     // in `term-session`'s async IO worker guarantees `'z'` always lands before `"hello"`.
     sessions.key(
         "t1",
-        &TerminalKey {
+        &TermKey {
             code: "KeyZ".into(),
             key: "z".into(),
             mods: Vec::new(),
             text: "z".into(),
-            action: TerminalKeyAction::Press,
-            option_as_alt: WallOptAlt::Auto,
+            action: KeyAction::Press,
+            option_as_alt: OptionAsAlt::Auto,
         },
     );
     sessions.paste("t1", "hello");
@@ -1382,12 +1380,12 @@ fn sessions_wall_seam_end_to_end() {
     // Exercise `mouse` and `repaint`, then `kill` -> `News::Ended`.
     sessions.mouse(
         "t1",
-        &TerminalMouseEvent {
-            action: WallMouseAction::Move,
-            button: ProgramMouseButton::None,
+        &TermMouseEvent {
+            action: MouseAction::Move,
+            button: MouseButton::None,
             col: 2.0,
             row: 1.0,
-            mods: Mods::default(),
+            mods: Vec::new(),
         },
     );
     sessions.repaint("t1");

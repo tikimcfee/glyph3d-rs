@@ -170,8 +170,9 @@ The full map, with each crate's history and contracts, is
     or `termd-client`.
   - `wall-history`: the wall's in-memory layout history (undo, redo). Depends
     on `wall-core` alone.
-  - `term-session`: per-terminal `Vt` worker threads and the coalescer. No
-    winit, no wgpu.
+  - `term-session`: per-terminal `Vt` worker threads, `CELLS` consumer,
+    app-agnostic connection state (`conn`), and coalescer (`local-sock`,
+    `termd-client`, `glyph-vt`, `term-cells`). No winit, wgpu, or `wall-*`.
   - `wall-render`: the wall's render set (`camera`, `cell`, `chrome`,
     `describe`, `glyph_assets`, `glyphs`, `golden`, `labels`, `locate`,
     `metrics`, `paper`, `replay`, `shapes`, `startup`, `style`,
@@ -206,7 +207,8 @@ The full map, with each crate's history and contracts, is
     `serde_json`, `libc` only). No GPU/window/egui/agents.
   - `glyph-ui`: native zero-`egui` GPU UI toolkit (box/flex layout, deep-merge
     theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation,
-    declarative `UiTemplate` + `ProbeRule`). No GPU, winit or egui.
+    declarative `UiTemplate` + `ProbeRule`). `glam`, `serde`, `serde_json` only;
+    no GPU, winit, `ui-kit`, or egui.
   - `glyph-plugin-abi`: zero-dep C-ABI + unified `ByteSlicePlugin` contract
     shared by Tier-2 `cdylib` and future Tier-3 WASM plugins.
   - `glyph-ui-live`: opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome
@@ -222,16 +224,17 @@ The full map, with each crate's history and contracts, is
     Wayland, SHM `FrameRing` and remote providers, Unix-socket `ControlServer`,
     native `glyph-ui` command palette). Under `windowed`; zero egui. The Stage
     crates, invariants, control plane and deferrals: `docs/stage.md`.
-  - `local-sock`: hardened local Unix-socket primitives (peer UID, private
-    dirs, locks, guarded bind/unlink, self-pipes, EMFILE-safe accept). `libc`
-    only: no domain types, serialization or async runtime.
+  - `local-sock`: hardened local Unix-socket and OS filesystem watch primitives
+    (peer UID, private dirs, locks, guarded bind/unlink, self-pipes, EMFILE-safe
+    accept, and `inotify`/`kqueue` `fs_watch`). `libc` only: no domain types,
+    serialization or async runtime.
   - `fleet-client`: the one client of the bus's `control.sock` (`ControlClient`,
     `fake_bus` under `test-support`), shared by `wall-agents` and `glyph-host`.
-    `agent-wire`, `local-sock`, `term-session`: no window, GPU or egui.
-- `tools/`: check scripts, generators and the wall scripts (`wall-smoke*.sh`,
+    `agent-wire`, `local-sock`: no terminal/VT, window, GPU or egui deps.
+- `tools/`: check scripts, generators, neutral Stage installer
+  (`stage-install.sh`), and the legacy wall scripts (`wall-smoke*.sh`,
   `wall-relax.sh`, `wall-mode.sh`, `wall-perf.sh`, `wall-latency.sh`,
-  `vt-diff.sh`, `wall-bundle.sh`, `wall-install.sh`, which is how a person gets
-  the wall).
+  `vt-diff.sh`, `wall-bundle.sh`, `wall-install.sh`).
 - `engine/`: the conformance corpus recorded from the JS oracle.
 - `assets/atlas/`: prebaked glyph geometry (`FORMAT.md`). `schema/`: the layout
   source of truth (vendored, hash-pinned). `config/defaults.toml`: every named,

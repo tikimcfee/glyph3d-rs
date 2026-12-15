@@ -38,8 +38,8 @@ use agent_wire::{
     parse_control_line_bytes, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
     ControlOp, ControlRequest, ControlResponse,
 };
+use local_sock::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 use local_sock::{check_socket_parent, current_uid, verify_peer_uid};
-use term_session::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 
 /// Socket file name inside the bus directory.
 pub const CONTROL_SOCKET_FILE: &str = "control.sock";

@@ -12,7 +12,6 @@ test-support = ["dep:libc"]
 agent-wire = { workspace = true }
 libc = { version = "0.2", optional = true }
 local-sock = { path = "../local-sock" }
-term-session = { path = "../term-session" }
 log = "0.4"
 serde_json = "1"
 

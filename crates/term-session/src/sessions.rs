@@ -24,24 +24,42 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::bus_links::{probe_bus_stream, BusLinkEvent, BusLinkWatcher, RemoteAttachError};
+use crate::conn::{
+    is_remote_terminal_id, parse_remote_terminal_id, LostReason, PanelConnState, PanelExitInfo,
+    ReconnectReason,
+};
+use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
+use crate::hub::{DaemonEvent, HubOptions, SessionHub, SessionSeed, SpawnOptions};
+use crate::session::{CachedLease, ExitInfo, ScrollbackState, StateCursor, TerminalSession};
 use term_cells::{Modes, Screen};
 use termd_client::{
     code, subscribe_raw, EndedInfo, Flow, Key, KeyAction, Mouse, MouseAction, MouseButton,
     OptionAsAlt, OwnerInfo, ReleaseReply, Role, StateEvent, Subscribe, SyncReply, TakeOptions,
     TakeReply, Target, View, WriterInfo,
 };
-use wall_core::conn::{
-    is_remote_terminal_id, parse_remote_terminal_id, LostReason, PanelConnState, PanelExitInfo,
-    ReconnectReason,
-};
-use wall_core::keymap::{self, TerminalKey, TerminalKeyAction};
-use wall_core::mouse::MouseAction as WallMouseAction;
-use wall_core::pointer::{ProgramMouseButton, TerminalMouseEvent};
 
-use crate::bus_links::{probe_bus_stream, BusLinkEvent, BusLinkWatcher, RemoteAttachError};
-use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
-use crate::hub::{DaemonEvent, HubOptions, SessionHub, SessionSeed, SpawnOptions};
-use crate::session::{CachedLease, ExitInfo, ScrollbackState, StateCursor, TerminalSession};
+/// Keyboard event forwarded to a [`Sessions`] terminal (`handle` is filled in by [`Sessions::key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermKey {
+    pub code: String,
+    pub key: String,
+    pub mods: Vec<String>,
+    pub text: String,
+    pub action: KeyAction,
+    pub option_as_alt: OptionAsAlt,
+}
+
+/// Pointer event forwarded to a program listening for terminal mouse reporting on a [`Sessions`]
+/// terminal (`handle` is filled in by [`Sessions::mouse`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermMouseEvent {
+    pub action: MouseAction,
+    pub button: MouseButton,
+    pub col: f64,
+    pub row: f64,
+    pub mods: Vec<String>,
+}
 
 /// The namespace the native wall keeps its terminals in (`rs-wall`, separate from the browser
 /// wall's `wall` namespace so two owners do not fight over terminal sizes).
@@ -3938,8 +3956,8 @@ impl Sessions {
         }
     }
 
-    /// Sends a W3C-mapped [`TerminalKey`] to `id`.
-    pub fn key(&mut self, id: &str, k: &TerminalKey) {
+    /// Sends a W3C-mapped [`TermKey`] to `id`.
+    pub fn key(&mut self, id: &str, k: &TermKey) {
         let Some(tracked) = self.live.get(id) else {
             return;
         };
@@ -3947,18 +3965,10 @@ impl Sessions {
             handle: tracked.session.handle(),
             code: k.code.clone(),
             key: k.key.clone(),
-            mods: k.mods.iter().map(|m| (*m).to_string()).collect(),
+            mods: k.mods.clone(),
             text: k.text.clone(),
-            action: Some(match k.action {
-                TerminalKeyAction::Press => KeyAction::Press,
-                TerminalKeyAction::Repeat => KeyAction::Repeat,
-                TerminalKeyAction::Release => KeyAction::Release,
-            }),
-            option_as_alt: match k.option_as_alt {
-                keymap::OptionAsAlt::Auto => OptionAsAlt::Auto,
-                keymap::OptionAsAlt::True => OptionAsAlt::True,
-                keymap::OptionAsAlt::False => OptionAsAlt::False,
-            },
+            action: Some(k.action),
+            option_as_alt: k.option_as_alt,
         };
         tracked.session.send_key(key);
     }
@@ -3972,28 +3982,17 @@ impl Sessions {
     }
 
     /// Sends a pointer event to a program listening for terminal mouse reporting on `id`.
-    pub fn mouse(&mut self, id: &str, ev: &TerminalMouseEvent) {
+    pub fn mouse(&mut self, id: &str, ev: &TermMouseEvent) {
         let Some(tracked) = self.live.get(id) else {
             return;
         };
         let m = Mouse {
             handle: tracked.session.handle(),
-            action: match ev.action {
-                WallMouseAction::Press => MouseAction::Press,
-                WallMouseAction::Release => MouseAction::Release,
-                WallMouseAction::Move => MouseAction::Move,
-            },
-            button: match ev.button {
-                ProgramMouseButton::Left => MouseButton::Left,
-                ProgramMouseButton::Middle => MouseButton::Middle,
-                ProgramMouseButton::Right => MouseButton::Right,
-                ProgramMouseButton::Back => MouseButton::Extra(8),
-                ProgramMouseButton::Forward => MouseButton::Extra(9),
-                ProgramMouseButton::None => MouseButton::None,
-            },
+            action: ev.action,
+            button: ev.button,
             col: ev.col,
             row: ev.row,
-            mods: ev.mod_names().iter().map(|m| (*m).to_string()).collect(),
+            mods: ev.mods.clone(),
         };
         tracked.session.send_mouse(m);
     }

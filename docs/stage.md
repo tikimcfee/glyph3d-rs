@@ -24,18 +24,18 @@ term-session / termd-client ────────────┘
 |---|---|---|
 | `glyph-wm` | `WmState`: outputs, workspaces, strips, 3D slabs, `ClipBox`, layer surfaces, ray hits. `glam` + serde only. | GPU, window, egui, sockets, terminals, agents |
 | `glyph-port` | `SurfacePort` (`SurfaceProvider`, `SurfaceMessage`, `CompositorMessage`), the JSON-lines `ControlPort` (`ControlRequest`/`ControlResponse`/`WmEvent`), the SHM `FrameRing`, GPU handle descriptors, the `remote` pixel-stream codec and client, and the `stagectl` binary. Deps: `glyph-wm`, `local-sock`, `term-cells`, `glam`, `memmap2`, serde, `serde_json`, `libc`. | GPU, window, egui, agents |
-| `glyph-ui` | Zero-egui UI toolkit: box/flex layout, theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation, and zero-dep declarative `UiTemplate` + step-bounded `ProbeExpr`/`ProbeRule` engine. | GPU, winit, egui |
+| `glyph-ui` | Zero-egui UI toolkit: box/flex layout, theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation, and zero-dep declarative `UiTemplate` + step-bounded `ProbeExpr`/`ProbeRule` engine. | GPU, winit, egui, `ui-kit` |
 | `glyph-plugin-abi` | Zero-dep C-ABI (`PluginDescriptor`, `HostWriteFn`, `PluginInvokeFn`) and unified `ByteSlicePlugin` `(op, &[u8]) -> Result<Vec<u8>, PluginCallError>` trait shared by Tier-2 `cdylib` and future Tier-3 WASM plugins. | GPU, window, egui, serde, external crates |
 | `glyph-ui-live` | Opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome builders behind `glyph-plugin-abi` (outside `glyph3d-native`'s dep tree; built with `--profile hotreload`). | GPU, winit, egui, agents |
 | `glyph-compose` | Multi-output `wgpu` compositor: ortho/perspective camera, Slug cells, quads, HUD pass, GPU handle import, WGSL pipeline cache. | winit, egui, termd, direct agent/bus deps *(transitive: `glyph-engine` → `agent-scene`)* |
 | `glyph-wayland` | Pure-Rust nested Wayland server and XKB keymap generator (Linux; stub elsewhere). Sits behind `glyph-port` in `glyph-host`. | libwayland, libxkbcommon, agents |
-| `local-sock` | Hardened local Unix-socket primitives: peer-UID checks, private-directory checks, locks, guarded bind/unlink, self-pipes, EMFILE-safe accept loops. `libc` only. | domain types, serialization, async |
-| `fleet-client` | The one client of the local bus's `<bus_dir>/control.sock` (`ControlClient`, `ControlNote`), shared with `wall-agents`; `fake_bus` under `test-support`. | window, GPU, egui |
-| `glyph-host` | The Stage app: event loop, `ScreenSet`, providers, `ControlServer`, launcher, live config, state store, palette, `fleet_bridge`. | egui |
+| `local-sock` | Hardened local Unix-socket and `inotify`/`kqueue` filesystem watch primitives (`fs_watch`): peer-UID checks, private-directory checks, locks, guarded bind/unlink, self-pipes, EMFILE-safe accept loops. `libc` only. | domain types, serialization, async |
+| `fleet-client` | The one client of the local bus's `<bus_dir>/control.sock` (`ControlClient`, `ControlNote`), shared with `wall-agents`; `fake_bus` under `test-support`. | terminal/VT, window, GPU, egui |
+| `glyph-host` | The Stage app: event loop, `ScreenSet`, providers, `ControlServer`, launcher, live config, state store, palette, `fleet_bridge`. | `wall-*`, `ui-kit`, egui |
 
 ## Invariants
 
-- **Zero egui** anywhere in Stage's crates.
+- **Zero `wall-*`, zero `ui-kit`, zero `egui`** anywhere in Stage's dependency tree (`glyph-host` and all transitive dependencies).
 - **Agent-agnostic core:** `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-compose` and
   `glyph-wayland` have no direct dependency on `rmuxai`, `fleet-client`, or the bus
   (`glyph-compose` pulls `agent-scene` only transitively through `glyph-engine`).
@@ -46,7 +46,7 @@ term-session / termd-client ────────────┘
   through the local bus's `stream.sock`. The `remote` pixel stream accepts loopback
   TCP and Unix sockets only.
 - **Events, not timers:** waits block on sockets, condvars or kernel file watches
-  (`term_session::fs_watch`): no polling loops, sleeps or grace periods in new code.
+  (`local_sock::fs_watch`): no polling loops, sleeps or grace periods in new code.
 - **One owner per fact:** the bus owns agent facts, `g3d-termd` owns terminal state,
   `glyph-host` owns the Stage layout (`WmState`, persisted by `state_store`).
 
@@ -153,7 +153,3 @@ worker thread that is the single writer of an `agent_manager_core::Model` wantin
   both drive `agent_manager_core::Model` over `fleet_client::ControlClient` with
   matching queue/in-flight caps; lifting a shared `ModelFeed` driver into
   `fleet-client` is tracked in fleet task `t259`.
-- **`term-session → wall-core`:** `term-session` uses only `wall_core`'s `conn`,
-  `keymap`, `mouse` and `pointer`, yet pulls the wall model into Stage's build.
-  Moving those down into `term-session` (or a `term-input` crate) would give Stage
-  a wall-free dependency graph; not scheduled.
