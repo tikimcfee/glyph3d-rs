@@ -20,6 +20,16 @@ use crate::keybinds::{KeybindConfig, KeybindConfigPatch};
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
 pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
+/// Default 3D Perspective landing yaw in degrees (`+16°`: eye to the right, looking left).
+pub const DEFAULT_PERSPECTIVE_YAW_DEG: f32 = 16.0;
+/// Default 3D Perspective landing pitch in degrees (`-19.5°`: eye above, looking down).
+pub const DEFAULT_PERSPECTIVE_PITCH_DEG: f32 = -19.5;
+/// Default number of workspace rows framed on 3D Perspective landing (~3–4 rows × ~2–3 columns).
+pub const DEFAULT_PERSPECTIVE_ROWS: f32 = 3.2;
+/// Default 2D Overview zoom (`Mod+O`).
+pub const DEFAULT_OVERVIEW_ZOOM: f32 = 0.55;
+/// Default minimum zoom floor for Fit-All / Fit-Most Overview (`Mod+G`).
+pub const DEFAULT_FIT_ALL_MIN_ZOOM: f32 = 0.18;
 
 /// Upper bound on live config or shader files read from disk (1 MiB, matching `PathWatcher`).
 pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
@@ -40,7 +50,7 @@ fn deserialize_opt_rgba<'de, D: Deserializer<'de>>(
     Option::<Color>::deserialize(deserializer).map(|opt| opt.map(|c| c.0))
 }
 
-/// Live-patchable compositor presentation settings.
+/// Live-patchable compositor presentation and camera framing settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComposeConfig {
@@ -50,6 +60,16 @@ pub struct ComposeConfig {
     pub clear_color: [f32; 4],
     /// Whether the perspective-mode 3D floor grid is drawn.
     pub floor_grid: bool,
+    /// Default 3D Perspective landing yaw in degrees (`[-75.0, 75.0]`; positive = eye right, looking left).
+    pub perspective_yaw_deg: f32,
+    /// Default 3D Perspective landing pitch in degrees (`[-75.0, 75.0]`; negative = eye above, looking down).
+    pub perspective_pitch_deg: f32,
+    /// Target workspace rows framed by default when jumping to 3D Perspective (`[1.0, 8.0]`).
+    pub perspective_rows: f32,
+    /// Zoom factor for local 2D Overview (`Mod+O`, `[0.15, 1.0]`).
+    pub overview_zoom: f32,
+    /// Minimum readability zoom floor for Fit-All / Fit-Most Overview (`Mod+G`, `[0.08, 0.8]`).
+    pub fit_all_min_zoom: f32,
 }
 
 impl Default for ComposeConfig {
@@ -57,12 +77,17 @@ impl Default for ComposeConfig {
         Self {
             clear_color: DEFAULT_CLEAR_COLOR,
             floor_grid: true,
+            perspective_yaw_deg: DEFAULT_PERSPECTIVE_YAW_DEG,
+            perspective_pitch_deg: DEFAULT_PERSPECTIVE_PITCH_DEG,
+            perspective_rows: DEFAULT_PERSPECTIVE_ROWS,
+            overview_zoom: DEFAULT_OVERVIEW_ZOOM,
+            fit_all_min_zoom: DEFAULT_FIT_ALL_MIN_ZOOM,
         }
     }
 }
 
 impl ComposeConfig {
-    /// Reject non-finite color channels or values outside `[0.0, 1.0]`.
+    /// Reject non-finite color channels, out-of-range colors, or invalid camera framing bounds.
     pub fn validate(&self) -> Result<(), String> {
         for (idx, ch) in self.clear_color.iter().copied().enumerate() {
             if !ch.is_finite() || !(0.0..=1.0).contains(&ch) {
@@ -70,6 +95,40 @@ impl ComposeConfig {
                     "compose.clear_color[{idx}] must be finite and in [0.0, 1.0] (got {ch})"
                 ));
             }
+        }
+        if !self.perspective_yaw_deg.is_finite()
+            || !(-75.0..=75.0).contains(&self.perspective_yaw_deg)
+        {
+            return Err(format!(
+                "compose.perspective_yaw_deg must be finite and in [-75.0, 75.0] (got {})",
+                self.perspective_yaw_deg
+            ));
+        }
+        if !self.perspective_pitch_deg.is_finite()
+            || !(-75.0..=75.0).contains(&self.perspective_pitch_deg)
+        {
+            return Err(format!(
+                "compose.perspective_pitch_deg must be finite and in [-75.0, 75.0] (got {})",
+                self.perspective_pitch_deg
+            ));
+        }
+        if !self.perspective_rows.is_finite() || !(1.0..=8.0).contains(&self.perspective_rows) {
+            return Err(format!(
+                "compose.perspective_rows must be finite and in [1.0, 8.0] (got {})",
+                self.perspective_rows
+            ));
+        }
+        if !self.overview_zoom.is_finite() || !(0.15..=1.0).contains(&self.overview_zoom) {
+            return Err(format!(
+                "compose.overview_zoom must be finite and in [0.15, 1.0] (got {})",
+                self.overview_zoom
+            ));
+        }
+        if !self.fit_all_min_zoom.is_finite() || !(0.08..=0.8).contains(&self.fit_all_min_zoom) {
+            return Err(format!(
+                "compose.fit_all_min_zoom must be finite and in [0.08, 0.8] (got {})",
+                self.fit_all_min_zoom
+            ));
         }
         Ok(())
     }
@@ -82,6 +141,11 @@ pub struct ComposeConfigPatch {
     #[serde(default, deserialize_with = "deserialize_opt_rgba")]
     pub clear_color: Option<[f32; 4]>,
     pub floor_grid: Option<bool>,
+    pub perspective_yaw_deg: Option<f32>,
+    pub perspective_pitch_deg: Option<f32>,
+    pub perspective_rows: Option<f32>,
+    pub overview_zoom: Option<f32>,
+    pub fit_all_min_zoom: Option<f32>,
 }
 
 impl ComposeConfigPatch {
@@ -93,6 +157,21 @@ impl ComposeConfigPatch {
         }
         if let Some(floor_grid) = self.floor_grid {
             next.floor_grid = floor_grid;
+        }
+        if let Some(yaw) = self.perspective_yaw_deg {
+            next.perspective_yaw_deg = yaw;
+        }
+        if let Some(pitch) = self.perspective_pitch_deg {
+            next.perspective_pitch_deg = pitch;
+        }
+        if let Some(rows) = self.perspective_rows {
+            next.perspective_rows = rows;
+        }
+        if let Some(zoom) = self.overview_zoom {
+            next.overview_zoom = zoom;
+        }
+        if let Some(min_zoom) = self.fit_all_min_zoom {
+            next.fit_all_min_zoom = min_zoom;
         }
         next.validate()?;
         Ok(next)
@@ -1170,5 +1249,63 @@ mod tests {
         save_live_config(&path, &cfg).expect("save config with keybinds");
         let loaded = load_live_config(&path).expect("reload config with keybinds");
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn compose_camera_framing_knobs_patch_validate_and_default_for_legacy_json() {
+        let base = StageLiveConfig::default();
+        assert!((base.compose.perspective_yaw_deg - 16.0).abs() < 1e-4);
+        assert!((base.compose.perspective_pitch_deg - (-19.5)).abs() < 1e-4);
+        assert!((base.compose.perspective_rows - 3.2).abs() < 1e-4);
+        assert!((base.compose.overview_zoom - 0.55).abs() < 1e-4);
+        assert!((base.compose.fit_all_min_zoom - 0.18).abs() < 1e-4);
+
+        // Older `stage.json` without the 5 new compose fields deserializes cleanly to defaults.
+        let legacy: StageLiveConfig = serde_json::from_str(
+            r#"{"compose":{"clear_color":[0.05,0.06,0.08,1.0],"floor_grid":true}}"#,
+        )
+        .expect("legacy stage.json without new compose fields must deserialize");
+        assert!(legacy.validate().is_ok());
+        assert_eq!(legacy.compose.perspective_yaw_deg, 16.0);
+        assert_eq!(legacy.compose.perspective_pitch_deg, -19.5);
+        assert_eq!(legacy.compose.perspective_rows, 3.2);
+        assert_eq!(legacy.compose.overview_zoom, 0.55);
+        assert_eq!(legacy.compose.fit_all_min_zoom, 0.18);
+
+        // Valid patch updates all 5 fields cleanly.
+        let patch = StageConfigPatch::from_json_value(serde_json::json!({
+            "compose": {
+                "perspective_yaw_deg": 22.0,
+                "perspective_pitch_deg": -24.0,
+                "perspective_rows": 3.8,
+                "overview_zoom": 0.48,
+                "fit_all_min_zoom": 0.14
+            }
+        }))
+        .expect("valid compose framing patch");
+        let merged = patch.apply_to(&base).expect("apply valid compose framing");
+        assert_eq!(merged.compose.perspective_yaw_deg, 22.0);
+        assert_eq!(merged.compose.perspective_pitch_deg, -24.0);
+        assert_eq!(merged.compose.perspective_rows, 3.8);
+        assert_eq!(merged.compose.overview_zoom, 0.48);
+        assert_eq!(merged.compose.fit_all_min_zoom, 0.14);
+
+        // Out-of-range values must fail validation.
+        for bad in [
+            r#"{"compose":{"perspective_yaw_deg":90.0}}"#,
+            r#"{"compose":{"perspective_pitch_deg":-85.0}}"#,
+            r#"{"compose":{"perspective_rows":0.5}}"#,
+            r#"{"compose":{"perspective_rows":12.0}}"#,
+            r#"{"compose":{"overview_zoom":0.05}}"#,
+            r#"{"compose":{"overview_zoom":1.5}}"#,
+            r#"{"compose":{"fit_all_min_zoom":0.02}}"#,
+            r#"{"compose":{"fit_all_min_zoom":0.95}}"#,
+        ] {
+            let p = StageConfigPatch::from_json_str(bad).expect("parse bad patch");
+            assert!(
+                p.apply_to(&base).is_err(),
+                "expected validation failure for {bad}"
+            );
+        }
     }
 }

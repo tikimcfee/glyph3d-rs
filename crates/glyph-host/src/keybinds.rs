@@ -47,9 +47,12 @@ pub enum KeybindAction {
     TogglePerfHud,
     ToggleProjection,
     ToggleOverview,
+    ToggleFitAllOverview,
     ResetCamera,
     AddOutputWindow,
     SpawnTerminal,
+    SplitTerminalVertical,
+    SplitTerminalHorizontal,
     SpawnRepoScene,
     SaveState,
     Workspace1,
@@ -65,7 +68,7 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 42] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
@@ -91,9 +94,12 @@ impl KeybindAction {
         Self::TogglePerfHud,
         Self::ToggleProjection,
         Self::ToggleOverview,
+        Self::ToggleFitAllOverview,
         Self::ResetCamera,
         Self::AddOutputWindow,
         Self::SpawnTerminal,
+        Self::SplitTerminalVertical,
+        Self::SplitTerminalHorizontal,
         Self::SpawnRepoScene,
         Self::SaveState,
         Self::Workspace1,
@@ -136,9 +142,12 @@ impl KeybindAction {
             Self::TogglePerfHud => "toggle_perf_hud",
             Self::ToggleProjection => "toggle_projection",
             Self::ToggleOverview => "toggle_overview",
+            Self::ToggleFitAllOverview => "toggle_fit_all_overview",
             Self::ResetCamera => "reset_camera",
             Self::AddOutputWindow => "add_output_window",
             Self::SpawnTerminal => "spawn_terminal",
+            Self::SplitTerminalVertical => "split_terminal_vertical",
+            Self::SplitTerminalHorizontal => "split_terminal_horizontal",
             Self::SpawnRepoScene => "spawn_repo_scene",
             Self::SaveState => "save_state",
             Self::Workspace1 => "workspace_1",
@@ -188,9 +197,12 @@ impl KeybindAction {
             Self::TogglePerfHud => "Toggle Perf HUD",
             Self::ToggleProjection => "Toggle 3D Perspective",
             Self::ToggleOverview => "Toggle Overview",
+            Self::ToggleFitAllOverview => "Fit-All Overview",
             Self::ResetCamera => "Reset Camera",
             Self::AddOutputWindow => "Open Second Output",
             Self::SpawnTerminal => "New Terminal",
+            Self::SplitTerminalVertical => "Split Terminal Right (Vertical)",
+            Self::SplitTerminalHorizontal => "Split Terminal Down (Horizontal)",
             Self::SpawnRepoScene => "Open 3D Repo",
             Self::SaveState => "Save Layout State",
             Self::Workspace1 => "Switch to Workspace 1",
@@ -236,9 +248,18 @@ impl KeybindAction {
             Self::TogglePerfHud => "Show or hide the performance & telemetry HUD card",
             Self::ToggleProjection => "Toggle between Ortho 2D and 3D Perspective Stage",
             Self::ToggleOverview => "Toggle zoomed-out workspace overview mode",
+            Self::ToggleFitAllOverview => {
+                "Pull camera back to fit all (or most) open windows across workspaces"
+            }
             Self::ResetCamera => "Reset 3D camera orbit, pan, and zoom to defaults",
             Self::AddOutputWindow => "Open an additional Stage OS output window",
             Self::SpawnTerminal => "Spawn a new live terminal window",
+            Self::SplitTerminalVertical => {
+                "Open a new terminal side-by-side right of the focused pane (inherits CWD)"
+            }
+            Self::SplitTerminalHorizontal => {
+                "Open a new terminal stacked below the focused pane in its column (inherits CWD)"
+            }
             Self::SpawnRepoScene => "Open a new 3D Repo scene window",
             Self::SaveState => "Write current WM layout & session bindings to disk",
             Self::Workspace1 => "Activate workspace 1 on the active output",
@@ -279,9 +300,12 @@ impl KeybindAction {
             | Self::TogglePerfHud
             | Self::ToggleProjection
             | Self::ToggleOverview
+            | Self::ToggleFitAllOverview
             | Self::ResetCamera
             | Self::AddOutputWindow
             | Self::SpawnTerminal
+            | Self::SplitTerminalVertical
+            | Self::SplitTerminalHorizontal
             | Self::SpawnRepoScene
             | Self::SaveState => "Stage",
             Self::Workspace1
@@ -329,9 +353,12 @@ impl KeybindAction {
             Self::TogglePerfHud => HostKeyCommand::TogglePerfHud,
             Self::ToggleProjection => HostKeyCommand::Wm(WmAction::ToggleProjection),
             Self::ToggleOverview => HostKeyCommand::Wm(WmAction::ToggleOverview),
+            Self::ToggleFitAllOverview => HostKeyCommand::Wm(WmAction::ToggleFitAllOverview),
             Self::ResetCamera => HostKeyCommand::ResetCamera,
             Self::AddOutputWindow => HostKeyCommand::AddOutputWindow,
             Self::SpawnTerminal => HostKeyCommand::SpawnTerminal,
+            Self::SplitTerminalVertical => HostKeyCommand::SplitTerminalVertical,
+            Self::SplitTerminalHorizontal => HostKeyCommand::SplitTerminalHorizontal,
             Self::SpawnRepoScene => HostKeyCommand::SpawnRepoScene,
             Self::SaveState => HostKeyCommand::SaveState,
             Self::Workspace1 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(0)),
@@ -383,9 +410,12 @@ impl KeybindAction {
             Self::TogglePerfHud => (KeyCode::F1, false),
             Self::ToggleProjection => (KeyCode::Digit3, false),
             Self::ToggleOverview => (KeyCode::KeyO, false),
+            Self::ToggleFitAllOverview => (KeyCode::KeyG, false),
             Self::ResetCamera => (KeyCode::Digit0, false),
             Self::AddOutputWindow => (KeyCode::KeyO, true),
             Self::SpawnTerminal => (KeyCode::KeyT, false),
+            Self::SplitTerminalVertical => (KeyCode::KeyD, false),
+            Self::SplitTerminalHorizontal => (KeyCode::KeyD, true),
             Self::SpawnRepoScene => (KeyCode::KeyB, true),
             Self::SaveState => return None,
             Self::Workspace1 => (KeyCode::Digit1, false),
@@ -2041,5 +2071,40 @@ mod tests {
             ),
             Some(HostKeyCommand::KillFocused)
         );
+    }
+
+    #[test]
+    fn split_terminal_and_fit_all_overview_defaults_have_zero_conflicts() {
+        let super_mods = Modifiers {
+            super_key: true,
+            ..Modifiers::default()
+        };
+        let super_shift = Modifiers {
+            super_key: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        assert_eq!(
+            reg.lookup_command(KeyCode::KeyD, super_mods),
+            Some(HostKeyCommand::SplitTerminalVertical)
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::KeyD, super_shift),
+            Some(HostKeyCommand::SplitTerminalHorizontal)
+        );
+        assert_eq!(
+            reg.lookup_command(KeyCode::KeyG, super_mods),
+            Some(HostKeyCommand::Wm(WmAction::ToggleFitAllOverview))
+        );
+        assert!(reg
+            .conflicts_for(KeybindAction::SplitTerminalVertical)
+            .is_empty());
+        assert!(reg
+            .conflicts_for(KeybindAction::SplitTerminalHorizontal)
+            .is_empty());
+        assert!(reg
+            .conflicts_for(KeybindAction::ToggleFitAllOverview)
+            .is_empty());
     }
 }

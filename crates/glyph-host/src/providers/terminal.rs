@@ -691,8 +691,23 @@ impl TerminalHub {
     /// Spawn options for a new terminal: `command` (or the login shell) plus the spawn env.
     #[must_use]
     pub fn spawn_options(&self, id: String, command: Option<Vec<String>>) -> SpawnOptions {
+        self.spawn_options_with_cwd(id, command, None)
+    }
+
+    /// Spawn options for a new terminal with an optional initial working directory (`cwd`).
+    #[must_use]
+    pub fn spawn_options_with_cwd(
+        &self,
+        id: String,
+        command: Option<Vec<String>>,
+        cwd: Option<String>,
+    ) -> SpawnOptions {
         let mut opts = SpawnOptions::shell(id, DEFAULT_COLS, DEFAULT_ROWS);
         opts.argv = command.filter(|argv| !argv.is_empty());
+        opts.cwd = cwd.and_then(|dir| {
+            let trimmed = dir.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         if !self.spawn_env_overrides.is_empty() {
             opts.env = Some(self.spawn_env_overrides.clone());
         }
@@ -705,6 +720,18 @@ impl TerminalHub {
         alloc_surface: &mut impl FnMut() -> SurfaceId,
         title: Option<String>,
         command: Option<Vec<String>>,
+    ) -> Result<TerminalProvider, String> {
+        self.spawn_terminal_with_cwd(alloc_surface, title, command, None)
+    }
+
+    /// Spawn a new terminal in `g3d-termd` starting in `cwd` when supplied (or a local demo
+    /// terminal when offline).
+    pub fn spawn_terminal_with_cwd(
+        &mut self,
+        alloc_surface: &mut impl FnMut() -> SurfaceId,
+        title: Option<String>,
+        command: Option<Vec<String>>,
+        cwd: Option<String>,
     ) -> Result<TerminalProvider, String> {
         let idx = self.next_spawn_idx;
         self.next_spawn_idx += 1;
@@ -723,7 +750,7 @@ impl TerminalHub {
             ));
         };
 
-        let opts = self.spawn_options(term_id, command);
+        let opts = self.spawn_options_with_cwd(term_id, command, cwd);
         let session = hub
             .spawn(&opts)
             .map_err(|e| format!("g3d-termd spawn failed: {e}"))?;
@@ -994,6 +1021,18 @@ impl TerminalProvider {
     pub fn termd_id(&self) -> Option<&str> {
         match &self.backend {
             TerminalBackend::Live(session) if self.remote.is_none() => Some(session.id()),
+            TerminalBackend::Live(_) | TerminalBackend::OfflineDemo { .. } => None,
+        }
+    }
+
+    /// Current working directory reported by a live local terminal (via OSC 7 / shell integration),
+    /// if non-empty. Always `None` for remote or offline demo terminals.
+    #[must_use]
+    pub fn pwd(&self) -> Option<&str> {
+        match &self.backend {
+            TerminalBackend::Live(session) if self.remote.is_none() => {
+                session.pwd().map(str::trim).filter(|dir| !dir.is_empty())
+            }
             TerminalBackend::Live(_) | TerminalBackend::OfflineDemo { .. } => None,
         }
     }
@@ -1890,5 +1929,11 @@ mod tests {
             .expect_err("offline kill must error");
         assert!(kill_err.contains("offline"), "{kill_err}");
         assert!(hub.kill_terminal("  ").is_err());
+
+        let with_cwd =
+            hub.spawn_options_with_cwd("t2".to_owned(), None, Some("  /tmp/work  ".to_owned()));
+        assert_eq!(with_cwd.cwd.as_deref(), Some("/tmp/work"));
+        let blank_cwd = hub.spawn_options_with_cwd("t3".to_owned(), None, Some("   ".to_owned()));
+        assert_eq!(blank_cwd.cwd, None);
     }
 }

@@ -24,7 +24,7 @@ use crate::geom::{Bounds3D, ClipBox, Rect2D, Transform3D};
 use crate::ids::WindowId;
 use crate::layout::{
     Centering, Direction, FocusResult, LayoutEngine, LayoutHint, LayoutInput, LayoutMode,
-    PlacedWindow, Side,
+    PlacedWindow, Side, SplitPlacement,
 };
 
 /// A column's width.
@@ -999,6 +999,81 @@ impl LayoutEngine for StripLayout {
         }
         let at = near.and_then(|n| self.find(n)).map(|(c, _)| c + 1);
         self.add_column(id, self.default_width, at, activate);
+    }
+
+    fn insert_split_window(
+        &mut self,
+        id: WindowId,
+        near: Option<WindowId>,
+        split: SplitPlacement,
+        input: LayoutInput,
+        activate: bool,
+    ) {
+        if self.find(id).is_some() {
+            if activate {
+                self.focus(id);
+            }
+            return;
+        }
+        match split {
+            SplitPlacement::Default => {
+                self.insert_window(id, near, activate);
+            }
+            SplitPlacement::Vertical => {
+                let target_col = near
+                    .and_then(|n| self.find(n))
+                    .map(|(c, _)| c)
+                    .or_else(|| (!self.columns.is_empty()).then_some(self.active));
+                let Some(c) = target_col else {
+                    self.add_column(id, self.default_width, None, activate);
+                    return;
+                };
+                let work = work_of(input.working_area.width, input.pad);
+                let cur_w = column_width(&self.columns[c], work, input.gap);
+                let half_w = share(work, input.gap, 0.5);
+                let half_preset = self
+                    .width_presets
+                    .iter()
+                    .position(|p| (*p - 0.5).abs() < 1e-3);
+                if self.columns[c].full_width || cur_w > half_w + 1.0 {
+                    self.columns[c].full_width = false;
+                    self.columns[c].width = ColumnWidth::Proportion(0.5);
+                    self.columns[c].preset = half_preset;
+                }
+                let inserted =
+                    self.add_column(id, ColumnWidth::Proportion(0.5), Some(c + 1), activate);
+                if let Some(col) = self.columns.get_mut(inserted) {
+                    col.preset = half_preset;
+                }
+            }
+            SplitPlacement::Horizontal => {
+                let target = near.and_then(|n| self.find(n)).or_else(|| {
+                    self.columns
+                        .get(self.active)
+                        .map(|col| (self.active, col.active))
+                });
+                let Some((c, p)) = target else {
+                    self.add_column(id, self.default_width, None, activate);
+                    return;
+                };
+                if self.columns[c].display == Display::Tabbed {
+                    self.columns[c].display = Display::Normal;
+                }
+                let work_h = work_of(input.working_area.height, input.pad);
+                let reset_focused_height = if self.columns[c].panes.len() == 1 {
+                    true
+                } else {
+                    let heights =
+                        pane_heights(&self.columns[c], work_h, input.gap, &self.height_presets);
+                    !matches!(self.columns[c].panes[p].height, PaneHeight::Auto(_))
+                        && heights.get(p).copied().unwrap_or(0.0) >= work_h * 0.85
+                };
+                if reset_focused_height {
+                    self.columns[c].panes[p].height = PaneHeight::Auto(1.0);
+                }
+                self.add_pane(c, Some(p + 1), id, activate);
+            }
+        }
     }
 
     fn remove_window(&mut self, id: WindowId) -> bool {

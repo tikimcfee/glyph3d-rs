@@ -36,6 +36,19 @@ pub enum Side {
     Right,
 }
 
+/// How a newly opened window should split relative to the active/focused window in its workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitPlacement {
+    /// Standard layout insertion (new column beside active at default width).
+    #[default]
+    Default,
+    /// Vertical divider (side-by-side): new column immediately right of focused, fitting both in view.
+    Vertical,
+    /// Horizontal divider (stacked top/bottom): new pane inside the focused column below focused.
+    Horizontal,
+}
+
 /// Scrolling view centering rule (clean-room niri semantics).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Centering {
@@ -109,6 +122,19 @@ pub struct LayoutHint {
 pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     fn mode(&self) -> LayoutMode;
     fn insert_window(&mut self, id: WindowId, near: Option<WindowId>, activate: bool);
+    /// Insert `id` relative to `near` using explicit [`SplitPlacement`] semantics (side-by-side
+    /// vertical split or stacked top/bottom horizontal split). Layouts without split semantics
+    /// fall back to [`Self::insert_window`].
+    fn insert_split_window(
+        &mut self,
+        id: WindowId,
+        near: Option<WindowId>,
+        _split: SplitPlacement,
+        _input: LayoutInput,
+        activate: bool,
+    ) {
+        self.insert_window(id, near, activate);
+    }
     fn remove_window(&mut self, id: WindowId) -> bool;
     fn focus_window(&mut self, id: WindowId) -> bool;
     fn active_window(&self) -> Option<WindowId>;

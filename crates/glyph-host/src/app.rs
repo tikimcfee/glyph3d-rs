@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use glyph_compose::{
     ComposeFrame, HudLayerDraw, SceneDump, StageCompositor, StageTarget, SurfaceOverlay,
     WindowContent, WindowDraw,
@@ -27,7 +27,8 @@ use glyph_ui::{
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
-    OutputId, Rect2D, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState, WorkspaceId,
+    OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState,
+    WorkspaceId,
 };
 use term_cells::Screen;
 use term_session::{DaemonEvent, TermInfo};
@@ -38,6 +39,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
 use crate::anim::WindowAnimator;
+use crate::camera_framing::{
+    compute_fit_all_ortho, compute_fit_all_perspective, compute_perspective_landing,
+    compute_perspective_target, perspective_ortho_equivalent_distance,
+};
 use crate::clipboard::HostClipboard;
 use crate::control_server::{handle_wm_control, ControlServer};
 use crate::dock::{
@@ -483,6 +488,9 @@ pub struct StageApp {
     pointer_output: Option<OutputId>,
     left_mouse_down: bool,
     alt_orbit_drag: Option<(OutputId, Vec2)>,
+    /// Outputs whose 3D perspective orbit/distance was manually adjusted (`Alt+drag` / `Alt+scroll`)
+    /// so `step_animations` preserves the user's angle/distance until `Mod+0` or leaving 3D mode.
+    user_orbited_3d: HashSet<OutputId>,
     next_surface_id: u64,
     next_texture_id: u64,
     next_layer_id: u64,
@@ -589,6 +597,7 @@ impl StageApp {
             pointer_output: None,
             left_mouse_down: false,
             alt_orbit_drag: None,
+            user_orbited_3d: HashSet::new(),
             next_surface_id: 1,
             next_texture_id: 1,
             next_layer_id: 1000,
@@ -844,6 +853,10 @@ impl StageApp {
         self.autosave.mark_saved();
 
         self.drain_wm_effects();
+        self.sync_output_camera_target(primary_out);
+        if let Some(screen) = self.screens.get_mut(primary_out) {
+            screen.snap_camera();
+        }
         self.screens.mark_redraw_all();
         self.booted = true;
 
@@ -1201,9 +1214,10 @@ impl StageApp {
                 self.wm
                     .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
             }
+            self.user_orbited_3d.clear();
+            self.sync_output_camera_target(primary_out);
             if let Some(screen) = self.screens.get_mut(primary_out) {
-                screen.camera.projection = self.wm.projection;
-                screen.target_camera.projection = self.wm.projection;
+                screen.snap_camera();
             }
             log::info!(
                 "glyph-host: restored stage layout from {} ({} matched window(s), {} workspace(s))",
@@ -1755,6 +1769,10 @@ impl StageApp {
             scale_factor,
         });
         self.install_output_hud_layers(out_id);
+        self.sync_output_camera_target(out_id);
+        if let Some(screen) = self.screens.get_mut(out_id) {
+            screen.snap_camera();
+        }
         Ok(out_id)
     }
 
@@ -1934,6 +1952,9 @@ impl StageApp {
                 | DockAction::SetSide(_)
                 | DockAction::SetWidth(_)
                 | DockAction::ToggleMinimap => {}
+                DockAction::ToggleFitAllOverview => {
+                    self.dispatch_wm_action(WmAction::ToggleFitAllOverview);
+                }
                 DockAction::ToggleSettings => {
                     self.dispatch_host_key_command(
                         event_loop,
@@ -1971,6 +1992,15 @@ impl StageApp {
         provider: HostProvider,
         workspace: Option<WorkspaceId>,
     ) -> Option<(WindowId, SurfaceId)> {
+        self.register_provider_window_split(provider, workspace, SplitPlacement::Default)
+    }
+
+    fn register_provider_window_split(
+        &mut self,
+        provider: HostProvider,
+        workspace: Option<WorkspaceId>,
+        split: SplitPlacement,
+    ) -> Option<(WindowId, SurfaceId)> {
         let meta = provider.as_provider().meta().clone();
         let sid = provider.as_provider().surface_id();
         let spec = WindowSpec {
@@ -1982,7 +2012,7 @@ impl StageApp {
             takes_key_focus: meta.takes_key_focus,
             workspace,
         };
-        let win_id = self.wm.open_window(spec)?;
+        let win_id = self.wm.open_window_split(spec, split)?;
         self.providers.insert(sid, provider);
         self.mark_state_dirty();
         if let Some(ctrl) = &self.control_server {
@@ -1994,10 +2024,43 @@ impl StageApp {
         Some((win_id, sid))
     }
 
+    fn focused_terminal_cwd(&self) -> Option<String> {
+        let win_id = self.wm.seat.keyboard_focus?;
+        let win = self.wm.windows.get(&win_id)?;
+        match self.providers.get(&win.surface)? {
+            HostProvider::Terminal(term) => {
+                let live_pwd = term.pwd();
+                let cached_cwd = term.termd_id().and_then(|id| {
+                    self.cached_termd_list
+                        .iter()
+                        .find(|info| info.id == id)
+                        .map(|info| info.cwd.as_str())
+                });
+                resolve_split_cwd_from_candidates(live_pwd, cached_cwd, None)
+            }
+            HostProvider::Scene3D(scene) => {
+                resolve_split_cwd_from_candidates(None, None, Some(scene.repo_dir()))
+            }
+            HostProvider::Wayland(_)
+            | HostProvider::ExternalRing(_)
+            | HostProvider::RemoteStream(_) => None,
+        }
+    }
+
     fn spawn_terminal(
         &mut self,
         title: Option<String>,
         command: Option<Vec<String>>,
+    ) -> Result<(WindowId, SurfaceId), String> {
+        self.spawn_terminal_with_placement(title, command, None, SplitPlacement::Default)
+    }
+
+    fn spawn_terminal_with_placement(
+        &mut self,
+        title: Option<String>,
+        command: Option<Vec<String>>,
+        cwd: Option<String>,
+        split: SplitPlacement,
     ) -> Result<(WindowId, SurfaceId), String> {
         let mut next_sid = self.next_surface_id;
         let provider = {
@@ -2005,7 +2068,7 @@ impl StageApp {
                 .terminal_hub
                 .as_mut()
                 .ok_or_else(|| "terminal hub not initialized".to_owned())?;
-            hub.spawn_terminal(
+            hub.spawn_terminal_with_cwd(
                 &mut || {
                     let id = SurfaceId(next_sid);
                     next_sid += 1;
@@ -2013,6 +2076,7 @@ impl StageApp {
                 },
                 title.clone(),
                 command.clone(),
+                cwd.clone(),
             )
         };
         let provider = match provider {
@@ -2032,12 +2096,18 @@ impl StageApp {
             }
         };
         self.next_surface_id = next_sid;
-        match self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None) {
+        match self.register_provider_window_split(
+            HostProvider::Terminal(Box::new(provider)),
+            None,
+            split,
+        ) {
             Some((win_id, sid)) => {
                 tracing::info!(
                     target: "glyph_host::terminal",
                     window_id = win_id.0,
                     surface_id = sid.0,
+                    ?split,
+                    cwd = ?cwd,
                     "spawned terminal window"
                 );
                 self.diagnostics.record(
@@ -2593,6 +2663,16 @@ impl StageApp {
             HostKeyCommand::SpawnTerminal => {
                 let _ = self.spawn_terminal(None, None);
             }
+            HostKeyCommand::SplitTerminalVertical => {
+                let cwd = self.focused_terminal_cwd();
+                let _ =
+                    self.spawn_terminal_with_placement(None, None, cwd, SplitPlacement::Vertical);
+            }
+            HostKeyCommand::SplitTerminalHorizontal => {
+                let cwd = self.focused_terminal_cwd();
+                let _ =
+                    self.spawn_terminal_with_placement(None, None, cwd, SplitPlacement::Horizontal);
+            }
             HostKeyCommand::SpawnRepoScene => {
                 let cwd = std::env::current_dir().ok();
                 let home = std::env::var_os("HOME")
@@ -2639,9 +2719,12 @@ impl StageApp {
                 }
             }
             HostKeyCommand::ResetCamera => {
+                self.user_orbited_3d.remove(&output_id);
                 if let Some(screen) = self.screens.get_mut(output_id) {
                     screen.reset_camera();
                 }
+                self.sync_output_camera_target(output_id);
+                self.screens.mark_redraw(output_id);
             }
             HostKeyCommand::TogglePalette => {
                 if self.palette.is_open() {
@@ -3527,17 +3610,63 @@ impl StageApp {
                     self.screens.mark_redraw(output);
                 }
                 WmEffect::ProjectionChanged { output, projection } => {
-                    if let Some(screen) = self.screens.get_mut(output) {
-                        screen.target_camera.projection = projection;
+                    let output_ids = self.screens.output_ids();
+                    match projection {
+                        CameraProjection::Perspective => {
+                            for out_id in &output_ids {
+                                if !self.user_orbited_3d.contains(out_id) {
+                                    if let Some(screen) = self.screens.get_mut(*out_id) {
+                                        if screen.camera.projection == CameraProjection::Ortho {
+                                            // Seed a straight-on perspective pose that matches
+                                            // the current ortho view 1:1 so `step_camera` swoops
+                                            // smoothly into the angled 3D landing view.
+                                            let vis_h = screen.logical_size.1
+                                                / screen.camera.zoom.max(0.08);
+                                            screen.camera.projection =
+                                                CameraProjection::Perspective;
+                                            screen.camera.yaw = 0.0;
+                                            screen.camera.pitch = 0.0;
+                                            screen.camera.zoom = 1.0;
+                                            screen.camera.distance =
+                                                perspective_ortho_equivalent_distance(
+                                                    vis_h,
+                                                    screen.camera.fov_y,
+                                                );
+                                        }
+                                    }
+                                }
+                                self.sync_output_camera_target(*out_id);
+                                if !self.live_config.anim.enabled {
+                                    if let Some(screen) = self.screens.get_mut(*out_id) {
+                                        screen.snap_camera();
+                                    }
+                                }
+                                self.screens.mark_redraw(*out_id);
+                            }
+                        }
+                        CameraProjection::Ortho => {
+                            self.user_orbited_3d.clear();
+                            for out_id in &output_ids {
+                                self.sync_output_camera_target(*out_id);
+                                if !self.live_config.anim.enabled {
+                                    if let Some(screen) = self.screens.get_mut(*out_id) {
+                                        screen.snap_camera();
+                                    }
+                                }
+                                self.screens.mark_redraw(*out_id);
+                            }
+                        }
                     }
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::ProjectionChanged { output, projection });
                     }
-                    self.screens.mark_redraw(output);
                 }
                 WmEffect::OverviewChanged { output, overview } => {
-                    if let Some(screen) = self.screens.get_mut(output) {
-                        screen.target_camera.zoom = if overview { 0.55 } else { 1.0 };
+                    self.sync_output_camera_target(output);
+                    if !self.live_config.anim.enabled {
+                        if let Some(screen) = self.screens.get_mut(output) {
+                            screen.snap_camera();
+                        }
                     }
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::OverviewChanged { output, overview });
@@ -3546,6 +3675,127 @@ impl StageApp {
                 }
                 WmEffect::WorkingAreaChanged { output, .. } | WmEffect::Damage { output } => {
                     self.screens.mark_redraw(output);
+                }
+            }
+        }
+    }
+
+    /// Compute and apply the framed `target_camera` for `out_id` based on current projection,
+    /// overview / Fit-All state, dock exclusive zone (`working_area`), and live `ComposeConfig`.
+    fn sync_output_camera_target(&mut self, out_id: OutputId) {
+        let Some(out) = self.wm.outputs.get(&out_id) else {
+            return;
+        };
+        let Some(anchor) = self.wm.active_output_anchor(out_id) else {
+            return;
+        };
+        let overview = out.overview;
+        let overview_fit_all = out.overview_fit_all;
+        let proj = self.wm.projection;
+        let wa = self.wm.working_area(out_id);
+        let compose_cfg = self.live_config.compose.clone();
+        let user_orbited = self.user_orbited_3d.contains(&out_id);
+
+        let Some(screen_ref) = self.screens.get(out_id) else {
+            return;
+        };
+        let logical_size = screen_ref.logical_size;
+        let fov_y = screen_ref.target_camera.fov_y;
+        let cur_yaw = screen_ref.target_camera.yaw;
+        let cur_pitch = screen_ref.target_camera.pitch;
+        let cur_distance = screen_ref.target_camera.distance;
+
+        match proj {
+            CameraProjection::Ortho => {
+                let (target, zoom) = if overview && overview_fit_all {
+                    compute_fit_all_ortho(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        compose_cfg.fit_all_min_zoom,
+                    )
+                } else {
+                    let z = if overview {
+                        compose_cfg.overview_zoom
+                    } else {
+                        1.0
+                    };
+                    (
+                        Vec3::new(
+                            anchor.x + logical_size.0 * 0.5,
+                            anchor.y - logical_size.1 * 0.5,
+                            anchor.z,
+                        ),
+                        z,
+                    )
+                };
+                if let Some(screen) = self.screens.get_mut(out_id) {
+                    screen.target_camera.projection = CameraProjection::Ortho;
+                    screen.target_camera.target = target;
+                    screen.target_camera.zoom = zoom;
+                }
+            }
+            CameraProjection::Perspective => {
+                if overview && overview_fit_all {
+                    let (yaw, pitch) = if user_orbited {
+                        (cur_yaw, cur_pitch)
+                    } else {
+                        (
+                            compose_cfg.perspective_yaw_deg.to_radians(),
+                            compose_cfg.perspective_pitch_deg.to_radians(),
+                        )
+                    };
+                    let (target, distance) = compute_fit_all_perspective(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        yaw,
+                        pitch,
+                        fov_y,
+                        compose_cfg.fit_all_min_zoom,
+                    );
+                    if let Some(screen) = self.screens.get_mut(out_id) {
+                        screen.target_camera.projection = CameraProjection::Perspective;
+                        screen.target_camera.zoom = 1.0;
+                        screen.target_camera.yaw = yaw;
+                        screen.target_camera.pitch = pitch;
+                        screen.target_camera.distance = distance;
+                        screen.target_camera.target = target;
+                    }
+                } else if user_orbited {
+                    let target = compute_perspective_target(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        cur_yaw,
+                        cur_pitch,
+                        cur_distance,
+                        fov_y,
+                    );
+                    if let Some(screen) = self.screens.get_mut(out_id) {
+                        screen.target_camera.projection = CameraProjection::Perspective;
+                        screen.target_camera.zoom = 1.0;
+                        screen.target_camera.target = target;
+                    }
+                } else {
+                    let landing = compute_perspective_landing(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        &compose_cfg,
+                        fov_y,
+                    );
+                    if let Some(screen) = self.screens.get_mut(out_id) {
+                        let near = screen.target_camera.near;
+                        let far = screen.target_camera.far;
+                        screen.target_camera = landing;
+                        screen.target_camera.near = near;
+                        screen.target_camera.far = far;
+                    }
                 }
             }
         }
@@ -3572,30 +3822,18 @@ impl StageApp {
             false
         };
 
-        // Sync each output's target camera to the active workspace's output anchor (never adding
-        // `view_offset`, which `WmState` already applies to window poses, and never shifting Y by
-        // `bar_height`).
+        // Sync each output's target camera to the active workspace's framing (Ortho 1:1, standard
+        // overview, Fit-All / Fit-Most overview, or angled 3D Perspective landing).
         let output_ids = self.screens.output_ids();
         for out_id in output_ids {
-            if let (Some(out), Some(anchor)) = (
-                self.wm.outputs.get(&out_id),
-                self.wm.active_output_anchor(out_id),
-            ) {
-                let overview = out.overview;
-                let proj = self.wm.projection;
-                if let Some(screen) = self.screens.get_mut(out_id) {
-                    screen.target_camera.projection = proj;
-                    screen.target_camera.zoom = if overview { 0.55 } else { 1.0 };
-                    screen.target_camera.target.x = anchor.x + screen.logical_size.0 * 0.5;
-                    screen.target_camera.target.y = anchor.y - screen.logical_size.1 * 0.5;
-                    screen.target_camera.target.z = anchor.z;
-                    if anim_enabled {
-                        if screen.step_camera(dt) {
-                            animating = true;
-                        }
-                    } else {
-                        screen.snap_camera();
+            self.sync_output_camera_target(out_id);
+            if let Some(screen) = self.screens.get_mut(out_id) {
+                if anim_enabled {
+                    if screen.step_camera(dt) {
+                        animating = true;
                     }
+                } else {
+                    screen.snap_camera();
                 }
             }
         }
@@ -3692,6 +3930,7 @@ impl StageApp {
             focused_title,
             projection_label,
             overview: out.overview,
+            fit_all_overview: out.overview && out.overview_fit_all,
             minimap_visible: dock_cfg.minimap_visible,
             settings_open: self.settings.is_open(),
             window_count: self.wm.windows.len(),
@@ -4136,6 +4375,16 @@ impl StageApp {
         let titlebar_height_changed =
             (next.theme.titlebar_height - self.theme.titlebar_height).abs() > 1e-3;
         let dock_changed = next.dock != self.live_config.dock;
+        let compose_3d_changed = (next.compose.perspective_yaw_deg
+            - self.live_config.compose.perspective_yaw_deg)
+            .abs()
+            > 1e-4
+            || (next.compose.perspective_pitch_deg
+                - self.live_config.compose.perspective_pitch_deg)
+                .abs()
+                > 1e-4
+            || (next.compose.perspective_rows - self.live_config.compose.perspective_rows).abs()
+                > 1e-4;
         self.wm.apply_config(next.wm.clone())?;
         self.animator.set_config(next.anim.clone())?;
         self.screens
@@ -4146,30 +4395,11 @@ impl StageApp {
         if dock_changed {
             self.mark_state_dirty();
         }
+        if compose_3d_changed {
+            self.user_orbited_3d.clear();
+        }
         if titlebar_height_changed {
             self.wm.force_reconfigure_all();
-        }
-        if !next.anim.enabled {
-            self.wm.snap_views();
-            self.animator.snap_all(&self.wm);
-            let output_ids = self.screens.output_ids();
-            for out_id in output_ids {
-                if let (Some(out), Some(anchor)) = (
-                    self.wm.outputs.get(&out_id),
-                    self.wm.active_output_anchor(out_id),
-                ) {
-                    let overview = out.overview;
-                    let proj = self.wm.projection;
-                    if let Some(screen) = self.screens.get_mut(out_id) {
-                        screen.target_camera.projection = proj;
-                        screen.target_camera.zoom = if overview { 0.55 } else { 1.0 };
-                        screen.target_camera.target.x = anchor.x + screen.logical_size.0 * 0.5;
-                        screen.target_camera.target.y = anchor.y - screen.logical_size.1 * 0.5;
-                        screen.target_camera.target.z = anchor.z;
-                        screen.snap_camera();
-                    }
-                }
-            }
         }
         if let Some(comp) = self.compositor.as_mut() {
             comp.set_theme(self.theme.clone());
@@ -4186,6 +4416,19 @@ impl StageApp {
         self.live_config = next;
         self.config_error = None;
         self.config_gen = self.config_gen.saturating_add(1);
+        if !self.live_config.anim.enabled {
+            self.wm.snap_views();
+            self.animator.snap_all(&self.wm);
+        }
+        let output_ids = self.screens.output_ids();
+        for out_id in output_ids {
+            self.sync_output_camera_target(out_id);
+            if !self.live_config.anim.enabled {
+                if let Some(screen) = self.screens.get_mut(out_id) {
+                    screen.snap_camera();
+                }
+            }
+        }
         if let Some(srv) = self.control_server.as_ref() {
             srv.broadcast_event(&WmEvent::ConfigReloaded {
                 gen: self.config_gen,
@@ -5189,6 +5432,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed_out) {
                         self.alt_orbit_drag = None;
                     }
+                    self.user_orbited_3d.remove(&closed_out);
                     self.wm.dispatch(WmAction::RemoveOutput(closed_out));
                     if !closing_last {
                         self.mark_state_dirty();
@@ -5547,12 +5791,33 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
                     if drag_out == output_id {
                         let delta = logical_pt - prev_pt;
                         self.alt_orbit_drag = Some((output_id, logical_pt));
+                        let entering_perspective =
+                            self.wm.projection != CameraProjection::Perspective;
+                        self.user_orbited_3d.insert(output_id);
                         if let Some(scr) = self.screens.get_mut(output_id) {
+                            if entering_perspective
+                                && scr.camera.projection == CameraProjection::Ortho
+                            {
+                                let vis_h = scr.logical_size.1 / scr.camera.zoom.max(0.08);
+                                let d = perspective_ortho_equivalent_distance(
+                                    vis_h,
+                                    scr.target_camera.fov_y,
+                                );
+                                scr.camera.projection = CameraProjection::Perspective;
+                                scr.camera.yaw = 0.0;
+                                scr.camera.pitch = 0.0;
+                                scr.camera.zoom = 1.0;
+                                scr.camera.distance = d;
+                                scr.target_camera.yaw = 0.0;
+                                scr.target_camera.pitch = 0.0;
+                                scr.target_camera.zoom = 1.0;
+                                scr.target_camera.distance = d;
+                            }
                             apply_alt_orbit_drag(&mut scr.target_camera, delta);
                             scr.needs_redraw = true;
                             scr.window.request_redraw();
                         }
-                        if self.wm.projection != CameraProjection::Perspective {
+                        if entering_perspective {
                             self.wm
                                 .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
                             self.drain_wm_effects();
@@ -6057,6 +6322,18 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
 
                 // Alt+scroll zooms perspective distance smoothly.
                 if self.modifiers.alt_key() {
+                    if self.wm.projection == CameraProjection::Perspective {
+                        self.user_orbited_3d.insert(output_id);
+                        if self
+                            .wm
+                            .outputs
+                            .get(&output_id)
+                            .is_some_and(|o| o.overview && o.overview_fit_all)
+                        {
+                            self.wm.dispatch(WmAction::ToggleFitAllOverview);
+                            self.drain_wm_effects();
+                        }
+                    }
                     if let Some(scr) = self.screens.get_mut(output_id) {
                         let factor = (1.0 - dy * 0.08).clamp(0.5, 1.5);
                         scr.target_camera.distance =
@@ -6152,6 +6429,25 @@ fn collect_local_agent_palette_jumps(
     }
     agent_jumps.sort_by(|a, b| a.0.cmp(&b.0));
     agent_jumps.into_iter().map(|(_, c)| c).collect()
+}
+
+fn resolve_split_cwd_from_candidates(
+    live_pwd: Option<&str>,
+    cached_cwd: Option<&str>,
+    repo_dir: Option<&Path>,
+) -> Option<String> {
+    for raw in [live_pwd, cached_cwd].into_iter().flatten() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(dir) = repo_dir.filter(|p| p.is_dir()) {
+        if let Some(s) = dir.to_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_owned());
+        }
+    }
+    None
 }
 
 fn shorten_cwd_for_dock(cwd: &str, home: Option<&str>) -> String {
@@ -6662,5 +6958,41 @@ mod tests {
         assert_eq!(hidden[1].title, "t-hid-b");
         assert_eq!(hidden[1].subtitle, "~/dev/repo");
         assert!((hidden[1].kill_armed_progress - 0.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn resolve_split_cwd_prefers_live_pwd_then_cached_then_repo_and_rejects_missing() {
+        let dir_live = ScratchDir::new("split-cwd-live");
+        let dir_cached = ScratchDir::new("split-cwd-cached");
+        let dir_repo = ScratchDir::new("split-cwd-repo");
+        let missing = dir_live.0.join("does-not-exist");
+
+        // 1. Live OSC-7 pwd wins over cached TermInfo::cwd.
+        let got = resolve_split_cwd_from_candidates(
+            Some(dir_live.0.to_str().unwrap()),
+            Some(dir_cached.0.to_str().unwrap()),
+            Some(&dir_repo.0),
+        );
+        assert_eq!(got.as_deref(), dir_live.0.to_str());
+
+        // 2. Missing/blank live pwd falls back cleanly to cached cwd.
+        let got = resolve_split_cwd_from_candidates(
+            Some(missing.to_str().unwrap()),
+            Some(dir_cached.0.to_str().unwrap()),
+            Some(&dir_repo.0),
+        );
+        assert_eq!(got.as_deref(), dir_cached.0.to_str());
+
+        // 3. Repo directory works when focused surface is a 3D Repo.
+        let got = resolve_split_cwd_from_candidates(Some("   "), None, Some(&dir_repo.0));
+        assert_eq!(got.as_deref(), dir_repo.0.to_str());
+
+        // 4. All missing -> None (g3d-termd uses default login shell CWD).
+        let got = resolve_split_cwd_from_candidates(
+            Some(missing.to_str().unwrap()),
+            Some(missing.to_str().unwrap()),
+            Some(&missing),
+        );
+        assert_eq!(got, None);
     }
 }

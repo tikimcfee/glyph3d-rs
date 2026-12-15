@@ -698,3 +698,59 @@ fn drag_hint_for_matches_drop_window_after_removing_dragged() {
     assert!(hint.label.contains("column"));
     assert_eq!(s.windows().len(), 3);
 }
+
+#[test]
+fn vertical_split_shrinks_full_or_wide_column_to_50_50_keeping_both_in_view() {
+    let mut s = strip(1); // [w(1)] at 0.5
+    let inp = input(Centering::OnOverflow);
+    s.toggle_full_width();
+    assert!(s.columns[0].full_width);
+
+    // Split vertical from full-width col 0 -> both columns become 0.5 side-by-side and fit with 0 scroll!
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, true);
+    assert_eq!(s.columns.len(), 2);
+    assert!(!s.columns[0].full_width);
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s.active_pane(), Some(w(2)));
+    close(s.view_target(inp, 0.0), 0.0);
+
+    // Split vertical from a 2/3 column also normalizes it to 0.5 so both fit side-by-side.
+    let mut s2 = strip(1);
+    s2.set_width(ColumnWidth::Proportion(2.0 / 3.0));
+    s2.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, true);
+    assert_eq!(s2.columns[0].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s2.columns[1].width, ColumnWidth::Proportion(0.5));
+    close(s2.view_target(inp, 0.0), 0.0);
+
+    // Split vertical from a narrower 1/3 column preserves 1/3 and opens 0.5 beside it (both fit).
+    let mut s3 = strip(1);
+    s3.set_width(ColumnWidth::Proportion(1.0 / 3.0));
+    s3.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, true);
+    assert_eq!(s3.columns[0].width, ColumnWidth::Proportion(1.0 / 3.0));
+    assert_eq!(s3.columns[1].width, ColumnWidth::Proportion(0.5));
+    close(s3.view_target(inp, 0.0), 0.0);
+}
+
+#[test]
+fn horizontal_split_stacks_top_bottom_and_untabs_tabbed_column() {
+    let mut s = strip(1); // [w(1)]
+    let inp = input(Centering::OnOverflow);
+    s.columns[0].display = Display::Tabbed;
+    s.columns[0].panes[0].height = PaneHeight::Fixed(560.0);
+
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Horizontal, inp, true);
+    assert_eq!(s.columns.len(), 1);
+    assert_eq!(s.columns[0].display, Display::Normal);
+    assert_eq!(s.columns[0].panes.len(), 2);
+    assert_eq!(s.columns[0].panes[0].id, w(1));
+    assert_eq!(s.columns[0].panes[1].id, w(2));
+    assert_eq!(s.active_pane(), Some(w(2)));
+
+    let placed = s.place(VIEW, GAP, PAD);
+    assert_eq!(placed.len(), 2);
+    assert!(placed[0].shown && placed[1].shown);
+    // 50/50 split vertically with `GAP` between them.
+    close(placed[0].rect.height, placed[1].rect.height);
+    close(placed[1].rect.y, placed[0].rect.bottom() + GAP);
+}
