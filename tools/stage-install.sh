@@ -81,7 +81,7 @@ write_over() {
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> Building release binaries (glyph3d-native, stagectl)..."
-    (cd "$REPO_ROOT" && cargo build --release -p glyph3d-native -p glyph-port --bin stagectl)
+    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph3d-native --bin glyph3d-native -p glyph-port --bin stagectl)
 fi
 
 for req in glyph3d-native stagectl; do
