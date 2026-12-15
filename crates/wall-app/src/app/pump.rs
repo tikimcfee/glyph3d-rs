@@ -293,7 +293,7 @@ fn run_legacy_ssh_conversions(
         {
             let mut appeared =
                 TerminalAppeared::adopted(canonical_id.clone(), u32::from(cols), u32::from(rows))
-                    .with_conn_state(conn_state)
+                    .with_conn_state(super::conn_state_to_wall(&conn_state))
                     .with_role(role)
                     .with_owner(sessions.owner(&canonical_id).cloned())
                     .with_last_writer(sessions.last_writer(&canonical_id).cloned());
@@ -685,7 +685,7 @@ fn apply_external_appeared(wall: &mut Wall, sessions: &mut Sessions) -> bool {
                     wall.terminal_owner(&id, sessions.owner(&id).cloned());
                     wall.terminal_writer(&id, sessions.last_writer(&id).cloned());
                     if let Some(state) = sessions.conn_state(&id) {
-                        wall.terminal_conn_state(&id, state.clone());
+                        wall.terminal_conn_state(&id, super::conn_state_to_wall(state));
                     }
                     wall.terminal_resized(&id, u32::from(cols), u32::from(rows));
                 } else {
@@ -695,7 +695,7 @@ fn apply_external_appeared(wall: &mut Wall, sessions: &mut Sessions) -> bool {
                         appeared = appeared.with_title(title);
                     }
                     if let Some(state) = sessions.conn_state(&id) {
-                        appeared = appeared.with_conn_state(state.clone());
+                        appeared = appeared.with_conn_state(super::conn_state_to_wall(state));
                     }
                     if let Some(role) = sessions.role(&id) {
                         appeared = appeared.with_role(role);
@@ -814,7 +814,10 @@ fn apply_fleet_lifecycle_pump(
                         wall.terminal_role(&remote_id, role);
                         wall.terminal_owner(&remote_id, sessions.owner(&remote_id).cloned());
                         wall.terminal_writer(&remote_id, sessions.last_writer(&remote_id).cloned());
-                        wall.terminal_conn_state(&remote_id, conn_state);
+                        wall.terminal_conn_state(
+                            &remote_id,
+                            super::conn_state_to_wall(&conn_state),
+                        );
                         wall.terminal_resized(&remote_id, u32::from(cols), u32::from(rows));
                     } else {
                         let mut appeared = if restored {
@@ -830,7 +833,7 @@ fn apply_fleet_lifecycle_pump(
                                 u32::from(rows),
                             )
                         }
-                        .with_conn_state(conn_state)
+                        .with_conn_state(super::conn_state_to_wall(&conn_state))
                         .with_role(role)
                         .with_owner(sessions.owner(&remote_id).cloned())
                         .with_last_writer(sessions.last_writer(&remote_id).cloned());
@@ -860,7 +863,7 @@ fn apply_fleet_lifecycle_pump(
                         wall.terminal_owner(&local_id, sessions.owner(&local_id).cloned());
                         wall.terminal_writer(&local_id, sessions.last_writer(&local_id).cloned());
                         if let Some(state) = sessions.conn_state(&local_id) {
-                            wall.terminal_conn_state(&local_id, state.clone());
+                            wall.terminal_conn_state(&local_id, super::conn_state_to_wall(state));
                         }
                         wall.terminal_resized(&local_id, u32::from(cols), u32::from(rows));
                     } else {
@@ -873,7 +876,7 @@ fn apply_fleet_lifecycle_pump(
                             appeared = appeared.with_title(title);
                         }
                         if let Some(state) = sessions.conn_state(&local_id) {
-                            appeared = appeared.with_conn_state(state.clone());
+                            appeared = appeared.with_conn_state(super::conn_state_to_wall(state));
                         }
                         if let Some(role) = sessions.role(&local_id) {
                             appeared = appeared.with_role(role);
@@ -1040,7 +1043,7 @@ fn apply_session_news<'a>(
                 }
             }
             News::ConnState { id, state } => {
-                if wall.terminal_conn_state(&id, state) {
+                if wall.terminal_conn_state(&id, super::conn_state_to_wall(&state)) {
                     out.heard = true;
                     out.ui_heard = true;
                 }
@@ -1161,7 +1164,7 @@ fn apply_session_news<'a>(
                         id,
                         cols,
                         rows,
-                        conn_state,
+                        conn_state: super::conn_state_to_wall(&conn_state),
                         role,
                         restored,
                     },
@@ -1890,7 +1893,7 @@ mod tests {
 
     #[test]
     fn session_news_wires_conn_state_reconnecting_disconnected_and_dismissible_ended_into_wall() {
-        use wall_core::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
+        use wall_core::conn::{LostReason, PanelConnState, ReconnectReason};
         use wall_core::model::WallEffect;
         use wall_core::status::TermdState;
         use wall_core::store::{Storage, WallStore};
@@ -1931,8 +1934,8 @@ mod tests {
                 },
                 News::ConnState {
                     id: "t1".into(),
-                    state: PanelConnState::Reconnecting {
-                        reason: ReconnectReason::TermdRestart,
+                    state: term_session::PanelConnState::Reconnecting {
+                        reason: term_session::ReconnectReason::TermdRestart,
                         host: None,
                     },
                 },
@@ -1974,7 +1977,7 @@ mod tests {
                 },
                 News::ConnState {
                     id: "t1".into(),
-                    state: PanelConnState::Live {
+                    state: term_session::PanelConnState::Live {
                         instance: "inst-1".into(),
                         generation: 2,
                     },
@@ -2002,8 +2005,8 @@ mod tests {
                 },
                 News::ConnState {
                     id: "t1".into(),
-                    state: PanelConnState::Lost {
-                        reason: LostReason::BrainFailed,
+                    state: term_session::PanelConnState::Lost {
+                        reason: term_session::LostReason::BrainFailed,
                         host: None,
                         detail: "brain crashed 5 times".into(),
                     },
@@ -2033,8 +2036,8 @@ mod tests {
             vec![
                 News::ConnState {
                     id: "peer-a/rs-wall/t2".into(),
-                    state: PanelConnState::Ended {
-                        exit: Some(PanelExitInfo {
+                    state: term_session::PanelConnState::Ended {
+                        exit: Some(term_session::PanelExitInfo {
                             code: Some(0),
                             signal: None,
                         }),
@@ -4778,7 +4781,7 @@ mod tests {
     /// panel) nor gets overwritten by stale `RemoteAttached` metadata (already-mounted panel).
     #[test]
     fn remote_attached_applies_inline_ahead_of_newer_state_in_same_batch() {
-        use wall_core::conn::{PanelConnState, Role};
+        use wall_core::conn::Role;
         use wall_core::store::{Storage, WallStore};
         use wall_core::wall::{Wall, WallOptions};
 
@@ -4832,7 +4835,7 @@ mod tests {
             })
         };
 
-        let live_state = PanelConnState::Live {
+        let live_state = term_session::PanelConnState::Live {
             instance: "inst-2".into(),
             generation: 2,
         };

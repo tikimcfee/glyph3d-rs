@@ -66,7 +66,7 @@ pub(super) fn adopt_returned_termd(
                     appeared = appeared.with_title(title);
                 }
                 if let Some(state) = sessions.conn_state(id) {
-                    appeared = appeared.with_conn_state(state.clone());
+                    appeared = appeared.with_conn_state(super::conn_state_to_wall(state));
                 }
                 if let Some(role) = sessions.role(id) {
                     appeared = appeared.with_role(role);
@@ -542,7 +542,7 @@ impl App {
                         appeared = appeared.with_title(title);
                     }
                     if let Some(state) = ready.sessions.conn_state(&id) {
-                        appeared = appeared.with_conn_state(state.clone());
+                        appeared = appeared.with_conn_state(super::conn_state_to_wall(state));
                     }
                     if let Some(role) = ready.sessions.role(&id) {
                         appeared = appeared.with_role(role);
@@ -618,7 +618,7 @@ impl App {
                                 u32::from(cols),
                                 u32::from(rows),
                             )
-                            .with_conn_state(conn_state)
+                            .with_conn_state(super::conn_state_to_wall(&conn_state))
                             .with_role(role)
                             .with_owner(ready.sessions.owner(remote_id).cloned())
                             .with_last_writer(ready.sessions.last_writer(remote_id).cloned());

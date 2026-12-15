@@ -2,6 +2,7 @@
 //! session threads, tracks daemon restarts/disconnects, and spawns/adopts/kills terminals.
 
 use crate::coalesce::CoalescePolicy;
+use crate::conn::PanelConnState;
 use crate::inbox::SessionInbox;
 use crate::session::{run_async_cmd_worker, AsyncCmd, AsyncCmdQueue, CachedLease, TerminalSession};
 use glyph_vt::Theme;
@@ -13,7 +14,6 @@ use termd_client::{
     subscribe_raw, Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Mode, Role,
     Subscribe, Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
 };
-use wall_core::conn::PanelConnState;
 
 /// Initial visibility and ownership-recovery seed handed to a freshly subscribed
 /// [`TerminalSession`] (e.g. preserving `was_durable_owner` or `last_transient_lease` across a
@@ -117,7 +117,7 @@ pub struct HubOptions {
 impl Default for HubOptions {
     fn default() -> Self {
         Self {
-            client_name: "glyph3d-wall".into(),
+            client_name: "glyph-stage".into(),
             connect: ConnectOptions::default(),
             theme: Theme::default(),
             coalesce: CoalescePolicy::default(),

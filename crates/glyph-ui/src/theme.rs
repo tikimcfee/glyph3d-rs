@@ -39,13 +39,17 @@ impl Color {
         ])
     }
 
-    #[must_use]
-    pub fn from_ui_kit(c: ui_kit::Rgba) -> Self {
-        Self::from_u8(c.0)
-    }
-
-    pub fn parse_hex(s: &str) -> Result<Self, String> {
-        ui_kit::Rgba::parse(s).map(Self::from_ui_kit)
+    /// Parse `#rrggbb` or `#rrggbbaa` into sRGB `0..=1` RGBA floats.
+    pub fn parse_hex(text: &str) -> Result<Self, String> {
+        let hex = text
+            .strip_prefix('#')
+            .ok_or_else(|| format!("colour '{text}' must start with #"))?;
+        if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("colour '{text}' must be #rrggbb or #rrggbbaa"));
+        }
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
+        let a = if hex.len() == 8 { byte(6) } else { 0xff };
+        Ok(Self::from_u8([byte(0), byte(2), byte(4), a]))
     }
 
     #[must_use]
@@ -234,32 +238,6 @@ impl ThemeTokens {
             titlebar_height: 24.0,
             border_width: 1.5,
             font_px: 13.0,
-        }
-    }
-
-    /// Convert from a shared `ui_kit::Theme` into `glyph-ui` shader tokens.
-    #[must_use]
-    pub fn from_ui_kit(theme: &ui_kit::Theme) -> Self {
-        let base = Self::dark();
-        Self {
-            bg_bar: Color::from_ui_kit(theme.surface.bar),
-            bg_panel: Color::from_ui_kit(theme.surface.panel),
-            bg_raised: Color::from_ui_kit(theme.surface.raised),
-            bg_selected: Color::from_ui_kit(theme.surface.selected),
-            bg_scrim: Color::from_ui_kit(theme.surface.scrim),
-            border_subtle: Color::from_ui_kit(theme.border.subtle),
-            border_focused: Color::from_ui_kit(theme.border.focus),
-            border_urgent: Color::from_ui_kit(theme.tone.error),
-            text_primary: Color::from_ui_kit(theme.text.primary),
-            text_muted: Color::from_ui_kit(theme.text.muted),
-            accent: Color::from_ui_kit(theme.tone.info),
-            radius_sm: theme.radius.sm,
-            radius_md: theme.radius.md,
-            spacing: theme.space.md,
-            bar_height: theme.size.status_bar.max(base.bar_height),
-            titlebar_height: base.titlebar_height,
-            border_width: base.border_width,
-            font_px: theme.font.body,
         }
     }
 

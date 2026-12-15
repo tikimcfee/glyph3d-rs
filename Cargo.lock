@@ -1595,7 +1595,6 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
- "term-session",
 ]
 
 [[package]]
@@ -2080,7 +2079,6 @@ dependencies = [
  "glam",
  "serde",
  "serde_json",
- "ui-kit",
 ]
 
 [[package]]
@@ -4437,12 +4435,12 @@ version = "0.1.0"
 dependencies = [
  "glyph-vt",
  "libc",
+ "local-sock",
  "log",
  "serde",
  "serde_json",
  "term-cells",
  "termd-client",
- "wall-core",
 ]
 
 [[package]]

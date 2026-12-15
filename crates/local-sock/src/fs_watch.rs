@@ -5,7 +5,7 @@
 //! - [`SocketWatcher`]: blocking wait over a `g3d-termd` socket directory (and
 //!   optional daemon log file for `brain_failed` recovery) with an explicit `WatchWake` trigger.
 //! - [`PathWatcher`] (`pub`): background-thread watcher over one or more file paths (used for
-//!   live wall config reload and `GLYPH_WALL_SHADER_DIR` WGSL hot reload), handling in-place
+//!   live config reload and WGSL hot reload), handling in-place
 //!   saves, atomic-rename saves, late parent/file creation, symlink target replacement, and
 //!   deletion while ignoring unrelated sibling-file churn. Files up to 1 MiB compare by content
 //!   (same-content rewrites stay silent); larger ones by `(dev, ino, len, mtime)`.
@@ -95,6 +95,16 @@ impl PathWatcher {
         paths: Vec<PathBuf>,
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<(Self, Vec<Option<Vec<u8>>>)> {
+        Self::try_start_with_snapshot(thread_name, paths, on_change).ok()
+    }
+
+    /// Fallible variant of [`Self::start_with_snapshot`] returning the underlying OS error when
+    /// `paths` is empty, the platform lacks an OS watcher, or the watch setup / thread spawn fails.
+    pub fn try_start_with_snapshot(
+        thread_name: &str,
+        paths: Vec<PathBuf>,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<(Self, Vec<Option<Vec<u8>>>)> {
         let mut deduped = Vec::new();
         for p in paths {
             if !p.as_os_str().is_empty() && !deduped.contains(&p) {
@@ -102,17 +112,23 @@ impl PathWatcher {
             }
         }
         if deduped.is_empty() {
-            return None;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PathWatcher requires at least one non-empty path",
+            ));
         }
         #[cfg(unix)]
         {
-            path_watch::UnixPathWatcher::start(thread_name, deduped, on_change)
+            path_watch::UnixPathWatcher::try_start(thread_name, deduped, on_change)
                 .map(|(inner, snap)| (Self { _inner: inner }, snap))
         }
         #[cfg(not(unix))]
         {
             let _ = (thread_name, deduped, on_change);
-            None
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "PathWatcher is only supported on Unix platforms",
+            ))
         }
     }
 }
@@ -934,36 +950,23 @@ mod path_watch {
     }
 
     impl UnixPathWatcher {
-        pub(super) fn start(
+        pub(super) fn try_start(
             thread_name: &str,
             paths: Vec<PathBuf>,
             on_change: Arc<dyn Fn() + Send + Sync>,
-        ) -> Option<(Self, Vec<Option<Vec<u8>>>)> {
-            let (stop_rd, stop_wr) = match make_nonblocking_pipe() {
-                Ok(pair) => pair,
-                Err(e) => {
-                    log::warn!("{thread_name}: stop pipe failed ({e}); live watch disabled");
-                    return None;
-                }
-            };
-            let mut backend = match Backend::new(paths.clone(), stop_rd) {
-                Ok(b) => b,
-                Err(e) => {
-                    log::warn!("{thread_name}: OS watcher unavailable ({e}); live watch disabled");
-                    return None;
-                }
-            };
+        ) -> io::Result<(Self, Vec<Option<Vec<u8>>>)> {
+            let (stop_rd, stop_wr) = make_nonblocking_pipe()?;
+            let mut backend = Backend::new(paths.clone(), stop_rd)?;
             // Arm watches and capture the baseline snapshot BEFORE returning to the caller so
             // any edit written immediately after start is guaranteed to fire.
             backend.arm();
-            let path_count = paths.len();
             let initial_snap = snapshot_files(&paths);
             let caller_snap: Vec<Option<Vec<u8>>> = initial_snap
                 .iter()
                 .cloned()
                 .map(FileSnap::into_content)
                 .collect();
-            match thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name(thread_name.to_owned())
                 .spawn(move || {
                     let mut last_snap = initial_snap;
@@ -980,24 +983,14 @@ mod path_watch {
                             }
                         }
                     }
-                }) {
-                Ok(handle) => {
-                    log::debug!("{thread_name}: watching {path_count} path(s)");
-                    Some((
-                        Self {
-                            stop_wr: Some(stop_wr),
-                            thread: Some(handle),
-                        },
-                        caller_snap,
-                    ))
-                }
-                Err(e) => {
-                    log::warn!(
-                        "{thread_name}: spawning watcher thread failed ({e}); live watch disabled"
-                    );
-                    None
-                }
-            }
+                })?;
+            Ok((
+                Self {
+                    stop_wr: Some(stop_wr),
+                    thread: Some(handle),
+                },
+                caller_snap,
+            ))
         }
     }
 

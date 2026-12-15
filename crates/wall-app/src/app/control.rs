@@ -459,7 +459,7 @@ impl App {
                         .with_title(title)
                         .with_modes(modes);
                     if let Some(state) = sessions.conn_state(id) {
-                        appeared = appeared.with_conn_state(state.clone());
+                        appeared = appeared.with_conn_state(super::conn_state_to_wall(state));
                     }
                     if let Some(role) = sessions.role(id) {
                         appeared = appeared.with_role(role);

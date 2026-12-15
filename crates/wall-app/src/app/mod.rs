@@ -333,6 +333,127 @@ pub(super) fn restored_remote_failure_state(
     }
 }
 
+/// Converts an app-agnostic [`term_session::PanelConnState`] into [`wall_core::conn::PanelConnState`].
+pub(super) fn conn_state_to_wall(
+    state: &term_session::PanelConnState,
+) -> wall_core::conn::PanelConnState {
+    match state {
+        term_session::PanelConnState::Live {
+            instance,
+            generation,
+        } => wall_core::conn::PanelConnState::Live {
+            instance: instance.clone(),
+            generation: *generation,
+        },
+        term_session::PanelConnState::Reconnecting { reason, host } => {
+            wall_core::conn::PanelConnState::Reconnecting {
+                reason: match reason {
+                    term_session::ReconnectReason::TermdRestart => {
+                        wall_core::conn::ReconnectReason::TermdRestart
+                    }
+                    term_session::ReconnectReason::HostOffline => {
+                        wall_core::conn::ReconnectReason::HostOffline
+                    }
+                    term_session::ReconnectReason::BusDropped => {
+                        wall_core::conn::ReconnectReason::BusDropped
+                    }
+                    term_session::ReconnectReason::Waking => {
+                        wall_core::conn::ReconnectReason::Waking
+                    }
+                    term_session::ReconnectReason::NetworkChanged => {
+                        wall_core::conn::ReconnectReason::NetworkChanged
+                    }
+                },
+                host: host.clone(),
+            }
+        }
+        term_session::PanelConnState::Lost {
+            reason,
+            host,
+            detail,
+        } => wall_core::conn::PanelConnState::Lost {
+            reason: match reason {
+                term_session::LostReason::BrainFailed => wall_core::conn::LostReason::BrainFailed,
+                term_session::LostReason::HolderLost => wall_core::conn::LostReason::HolderLost,
+                term_session::LostReason::NamespaceReset => {
+                    wall_core::conn::LostReason::NamespaceReset
+                }
+                term_session::LostReason::HostUnreachable => {
+                    wall_core::conn::LostReason::HostUnreachable
+                }
+                term_session::LostReason::BridgeFailed => wall_core::conn::LostReason::BridgeFailed,
+                term_session::LostReason::BusStreamUnavailable => {
+                    wall_core::conn::LostReason::BusStreamUnavailable
+                }
+                term_session::LostReason::Timeout => wall_core::conn::LostReason::Timeout,
+                term_session::LostReason::Refused => wall_core::conn::LostReason::Refused,
+                term_session::LostReason::Failed => wall_core::conn::LostReason::Failed,
+            },
+            host: host.clone(),
+            detail: detail.clone(),
+        },
+        term_session::PanelConnState::Ended {
+            exit,
+            ended_at_ms,
+            ended_at_approx,
+            dismissible,
+        } => wall_core::conn::PanelConnState::Ended {
+            exit: exit.as_ref().map(|e| wall_core::conn::PanelExitInfo {
+                code: e.code,
+                signal: e.signal.clone(),
+            }),
+            ended_at_ms: *ended_at_ms,
+            ended_at_approx: *ended_at_approx,
+            dismissible: *dismissible,
+        },
+    }
+}
+
+/// Converts a wall-core [`wall_core::keymap::TerminalKey`] into a [`term_session::TermKey`].
+pub(super) fn wall_key_to_term(k: &wall_core::keymap::TerminalKey) -> term_session::TermKey {
+    term_session::TermKey {
+        code: k.code.clone(),
+        key: k.key.clone(),
+        mods: k.mods.iter().map(|m| (*m).to_string()).collect(),
+        text: k.text.clone(),
+        action: match k.action {
+            wall_core::keymap::TerminalKeyAction::Press => term_session::KeyAction::Press,
+            wall_core::keymap::TerminalKeyAction::Repeat => term_session::KeyAction::Repeat,
+            wall_core::keymap::TerminalKeyAction::Release => term_session::KeyAction::Release,
+        },
+        option_as_alt: match k.option_as_alt {
+            wall_core::keymap::OptionAsAlt::Auto => term_session::OptionAsAlt::Auto,
+            wall_core::keymap::OptionAsAlt::True => term_session::OptionAsAlt::True,
+            wall_core::keymap::OptionAsAlt::False => term_session::OptionAsAlt::False,
+        },
+    }
+}
+
+/// Converts a wall-core [`wall_core::pointer::TerminalMouseEvent`] into a
+/// [`term_session::TermMouseEvent`].
+pub(super) fn wall_mouse_to_term(
+    ev: &wall_core::pointer::TerminalMouseEvent,
+) -> term_session::TermMouseEvent {
+    term_session::TermMouseEvent {
+        action: match ev.action {
+            wall_core::mouse::MouseAction::Press => term_session::MouseAction::Press,
+            wall_core::mouse::MouseAction::Release => term_session::MouseAction::Release,
+            wall_core::mouse::MouseAction::Move => term_session::MouseAction::Move,
+        },
+        button: match ev.button {
+            wall_core::pointer::ProgramMouseButton::Left => term_session::MouseButton::Left,
+            wall_core::pointer::ProgramMouseButton::Middle => term_session::MouseButton::Middle,
+            wall_core::pointer::ProgramMouseButton::Right => term_session::MouseButton::Right,
+            wall_core::pointer::ProgramMouseButton::Back => term_session::MouseButton::Extra(8),
+            wall_core::pointer::ProgramMouseButton::Forward => term_session::MouseButton::Extra(9),
+            wall_core::pointer::ProgramMouseButton::None => term_session::MouseButton::None,
+        },
+        col: ev.col,
+        row: ev.row,
+        mods: ev.mod_names().iter().map(|m| (*m).to_string()).collect(),
+    }
+}
+
 struct App {
     /// Before `ctx`: dropped first, and cleared in `exiting` while the event
     /// loop's display connection is still open.

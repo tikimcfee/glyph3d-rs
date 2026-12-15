@@ -22,7 +22,8 @@ pub fn repo_assets_dir() -> PathBuf {
 
 /// Installed resource roots relative to `exe`:
 /// - macOS `.app` bundle (`Contents/MacOS/<bin>` -> `Contents/Resources`)
-/// - Unix/XDG prefix install (`<prefix>/bin/<bin>` -> `<prefix>/share/glyph3d-wall`)
+/// - Unix/XDG prefix install (`<prefix>/bin/<bin>` -> `<prefix>/share/glyph3d`, with legacy
+///   fallback to `<prefix>/share/glyph3d-wall` during the Stage transition)
 fn installed_resource_dirs_for(exe: &Path) -> Vec<PathBuf> {
     let Some(bin_dir) = exe.parent() else {
         return Vec::new();
@@ -30,11 +31,12 @@ fn installed_resource_dirs_for(exe: &Path) -> Vec<PathBuf> {
     let Some(prefix) = bin_dir.parent() else {
         return Vec::new();
     };
-    let mut dirs = Vec::with_capacity(2);
+    let mut dirs = Vec::with_capacity(3);
     if bin_dir.file_name().is_some_and(|n| n == "MacOS") {
         dirs.push(prefix.join("Resources"));
     }
     if bin_dir.file_name().is_some_and(|n| n == "bin") {
+        dirs.push(prefix.join("share/glyph3d"));
         dirs.push(prefix.join("share/glyph3d-wall"));
     }
     dirs
@@ -42,8 +44,8 @@ fn installed_resource_dirs_for(exe: &Path) -> Vec<PathBuf> {
 
 /// Resolve a runtime asset in one place:
 /// 1. `explicit` flag path (`--emoji-sheet PATH`), when given
-/// 2. Bundle `Contents/Resources/<rel>` (macOS `.app`) or `<prefix>/share/glyph3d-wall/<rel>`
-///    (Linux/XDG prefix install), when present on disk
+/// 2. Bundle `Contents/Resources/<rel>` (macOS `.app`), `<prefix>/share/glyph3d/<rel>`, or
+///    legacy `<prefix>/share/glyph3d-wall/<rel>` (Unix/XDG prefix install), when present on disk
 /// 3. Repository checkout `<repo>/assets/<rel>`
 pub fn resolve_runtime_asset(explicit: Option<&Path>, rel: &str) -> PathBuf {
     resolve_runtime_asset_with(
@@ -91,4 +93,55 @@ pub fn resolve_emoji_sheet(explicit: Option<&Path>) -> PathBuf {
 
 pub fn default_emoji_sheet() -> PathBuf {
     resolve_emoji_sheet(None)
+}
+
+#[cfg(test)]
+mod runtime_asset_tests {
+    use super::*;
+
+    #[test]
+    fn share_glyph3d_preferred_over_legacy_glyph3d_wall_with_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "g3d-text-assets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let exe = root.join("local/bin/glyph3d-native");
+        let missing_repo = root.join("no-repo-assets");
+        let legacy = root.join("local/share/glyph3d-wall/atlas/emoji-sheet.bin");
+        let neutral = root.join("local/share/glyph3d/atlas/emoji-sheet.bin");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"legacy").unwrap();
+
+        // 1. Legacy share/glyph3d-wall works when neutral share/glyph3d is absent.
+        assert_eq!(
+            resolve_runtime_asset_with(None, Some(&exe), &missing_repo, "atlas/emoji-sheet.bin"),
+            legacy
+        );
+
+        // 2. Neutral share/glyph3d takes priority once present.
+        std::fs::create_dir_all(neutral.parent().unwrap()).unwrap();
+        std::fs::write(&neutral, b"neutral").unwrap();
+        assert_eq!(
+            resolve_runtime_asset_with(None, Some(&exe), &missing_repo, "atlas/emoji-sheet.bin"),
+            neutral
+        );
+
+        // 3. Explicit path always overrides installed assets.
+        let explicit = root.join("explicit.bin");
+        assert_eq!(
+            resolve_runtime_asset_with(
+                Some(&explicit),
+                Some(&exe),
+                &missing_repo,
+                "atlas/emoji-sheet.bin",
+            ),
+            explicit
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

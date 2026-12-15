@@ -8,6 +8,7 @@
 #[cfg(unix)]
 pub mod creds;
 pub mod dir;
+pub mod fs_watch;
 #[cfg(unix)]
 pub mod pipe;
 #[cfg(unix)]
@@ -21,6 +22,9 @@ pub use dir::{
     ensure_private_dir, ensure_trusted_output_parent, sweep_stale_tmp_files,
     verify_existing_private_dir,
 };
+pub use fs_watch::PathWatcher;
+#[cfg(unix)]
+pub use fs_watch::{SocketWatcher, WatchEvent, WatchWake};
 #[cfg(unix)]
 pub use pipe::{drain_fd, signal_fd, SelfPipe};
 #[cfg(unix)]

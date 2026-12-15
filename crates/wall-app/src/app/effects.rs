@@ -185,7 +185,8 @@ impl App {
                                 )
                                 .answering(request);
                                 if let Some(state) = sessions.conn_state(&id) {
-                                    appeared = appeared.with_conn_state(state.clone());
+                                    appeared =
+                                        appeared.with_conn_state(super::conn_state_to_wall(state));
                                 }
                                 if let Some(role) = sessions.role(&id) {
                                     appeared = appeared.with_role(role);
@@ -219,7 +220,8 @@ impl App {
                                     appeared = appeared.with_title(title);
                                 }
                                 if let Some(state) = sessions.conn_state(&id) {
-                                    appeared = appeared.with_conn_state(state.clone());
+                                    appeared =
+                                        appeared.with_conn_state(super::conn_state_to_wall(state));
                                 }
                                 if let Some(role) = sessions.role(&id) {
                                     appeared = appeared.with_role(role);
@@ -252,7 +254,8 @@ impl App {
                                         )
                                         .answering(request);
                                         if let Some(state) = sessions.conn_state(&spawn_id) {
-                                            appeared = appeared.with_conn_state(state.clone());
+                                            appeared = appeared
+                                                .with_conn_state(super::conn_state_to_wall(state));
                                         }
                                         if let Some(role) = sessions.role(&spawn_id) {
                                             appeared = appeared.with_role(role);
@@ -285,7 +288,7 @@ impl App {
                                 self.pending_remote_attaches.remove(&id);
                                 let mut appeared =
                                     TerminalAppeared::new(id.clone(), u32::from(c), u32::from(r))
-                                        .with_conn_state(conn_state)
+                                        .with_conn_state(super::conn_state_to_wall(&conn_state))
                                         .with_role(role);
                                 if let Some(title) = sessions.default_title_for(&id) {
                                     appeared = appeared.with_title(title);
@@ -330,7 +333,9 @@ impl App {
                                                 u32::from(r),
                                             );
                                             if let Some(state) = sessions.conn_state(&spawn_id) {
-                                                appeared = appeared.with_conn_state(state.clone());
+                                                appeared = appeared.with_conn_state(
+                                                    super::conn_state_to_wall(state),
+                                                );
                                             }
                                             if let Some(role) = sessions.role(&spawn_id) {
                                                 appeared = appeared.with_role(role);
@@ -427,10 +432,12 @@ impl App {
                                     .key_sent(&id, screen.generation, Instant::now());
                             }
                         }
-                        sessions.key(&id, &key);
+                        sessions.key(&id, &super::wall_key_to_term(&key));
                     }
                     WallEffect::PasteTerminal { id, text } => sessions.paste(&id, &text),
-                    WallEffect::SendMouse { id, event } => sessions.mouse(&id, &event),
+                    WallEffect::SendMouse { id, event } => {
+                        sessions.mouse(&id, &super::wall_mouse_to_term(&event))
+                    }
                     // wall-core emits +lines for up-into-history; Sessions::scroll takes negative for up.
                     WallEffect::ScrollTerminal { id, lines, cell } => {
                         sessions.scroll(&id, lines.saturating_neg(), cell.x, cell.y)

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Glyph3D Stage
+GenericName=3D Window Host
+Comment=3D strip window manager and GPU terminal/code host
+Exec=glyph3d-native --stage
+TryExec=glyph3d-native
+Terminal=false
+Categories=Development;System;TerminalEmulator;
+Keywords=stage;terminal;console;shell;multiplexer;termd;gpu;3d;
+StartupNotify=true
+StartupWMClass=glyph3d-native
