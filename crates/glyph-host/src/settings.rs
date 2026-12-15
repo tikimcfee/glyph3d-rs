@@ -142,9 +142,9 @@ impl SettingsTab {
     }
 }
 
-/// Every configurable Stage property exposed across the property tabs (44 `StageLiveConfig`
-/// properties covering colors, theme, geometry, WM layout, primary modifier, dock sidebar,
-/// animation, and behavior).
+/// Every configurable Stage property exposed across the property tabs (49 `StageLiveConfig`
+/// properties covering colors, theme, geometry, 3D/overview camera framing, WM layout, primary
+/// modifier, dock sidebar, animation, and behavior).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PropId {
     // Colors & Theme (13)
@@ -178,6 +178,11 @@ pub enum PropId {
     ThemeRadiusMd,
     ThemeBorderWidth,
     ComposeFloorGrid,
+    ComposePerspectiveYawDeg,
+    ComposePerspectivePitchDeg,
+    ComposePerspectiveRows,
+    ComposeOverviewZoom,
+    ComposeFitAllMinZoom,
 
     // Behavior & Dock (16)
     KeybindWmMod,
@@ -228,7 +233,7 @@ impl PropId {
         Self::ThemeTextMuted,
     ];
 
-    const GEOMETRY_PROPS: [Self; 15] = [
+    const GEOMETRY_PROPS: [Self; 20] = [
         Self::WmGap,
         Self::WmPad,
         Self::WmWorkspaceYSpacing,
@@ -244,6 +249,11 @@ impl PropId {
         Self::ThemeRadiusMd,
         Self::ThemeBorderWidth,
         Self::ComposeFloorGrid,
+        Self::ComposePerspectiveYawDeg,
+        Self::ComposePerspectivePitchDeg,
+        Self::ComposePerspectiveRows,
+        Self::ComposeOverviewZoom,
+        Self::ComposeFitAllMinZoom,
     ];
 
     const BEHAVIOR_PROPS: [Self; 16] = [
@@ -306,6 +316,11 @@ impl PropId {
             Self::ThemeRadiusMd => "theme.radius_md",
             Self::ThemeBorderWidth => "theme.border_width",
             Self::ComposeFloorGrid => "compose.floor_grid",
+            Self::ComposePerspectiveYawDeg => "compose.perspective_yaw_deg",
+            Self::ComposePerspectivePitchDeg => "compose.perspective_pitch_deg",
+            Self::ComposePerspectiveRows => "compose.perspective_rows",
+            Self::ComposeOverviewZoom => "compose.overview_zoom",
+            Self::ComposeFitAllMinZoom => "compose.fit_all_min_zoom",
             Self::KeybindWmMod => "keybinds.wm_mod",
             Self::DockSide => "dock.side",
             Self::DockWidth => "dock.width",
@@ -366,6 +381,11 @@ impl PropId {
             Self::ThemeRadiusMd => "Medium Corner Radius",
             Self::ThemeBorderWidth => "Chrome Border Width",
             Self::ComposeFloorGrid => "3D Floor Grid",
+            Self::ComposePerspectiveYawDeg => "3D Landing Yaw",
+            Self::ComposePerspectivePitchDeg => "3D Landing Pitch",
+            Self::ComposePerspectiveRows => "3D Landing Rows",
+            Self::ComposeOverviewZoom => "2D Overview Zoom",
+            Self::ComposeFitAllMinZoom => "Fit-All Min Zoom",
             Self::KeybindWmMod => "Primary Modifier",
             Self::DockSide => "Dock Sidebar Edge",
             Self::DockWidth => "Dock Sidebar Width",
@@ -416,6 +436,19 @@ impl PropId {
             Self::ThemeRadiusMd => "Corner rounding radius for floating panels and cards",
             Self::ThemeBorderWidth => "Stroke thickness for window and panel borders",
             Self::ComposeFloorGrid => "Render the procedural reference floor grid in 3D mode",
+            Self::ComposePerspectiveYawDeg => {
+                "Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left"
+            }
+            Self::ComposePerspectivePitchDeg => {
+                "Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down"
+            }
+            Self::ComposePerspectiveRows => {
+                "Workspace rows framed by default when jumping to 3D Perspective"
+            }
+            Self::ComposeOverviewZoom => "Zoom level for standard 2D Overview (Mod+O)",
+            Self::ComposeFitAllMinZoom => {
+                "Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G)"
+            }
             Self::KeybindWmMod => "Primary modifier key for Stage shortcuts and drag",
             Self::DockSide => "Screen edge where the Stage dock sidebar attaches",
             Self::DockWidth => "Expanded width of the Stage dock sidebar in logical pixels",
@@ -567,6 +600,30 @@ impl PropId {
                 max: 1.0,
                 unit: "",
             },
+            Self::ComposePerspectiveYawDeg | Self::ComposePerspectivePitchDeg => PropKind::Float {
+                step: 2.0,
+                min: -75.0,
+                max: 75.0,
+                unit: "deg",
+            },
+            Self::ComposePerspectiveRows => PropKind::Float {
+                step: 0.2,
+                min: 1.0,
+                max: 8.0,
+                unit: "rows",
+            },
+            Self::ComposeOverviewZoom => PropKind::Float {
+                step: 0.05,
+                min: 0.15,
+                max: 1.0,
+                unit: "x",
+            },
+            Self::ComposeFitAllMinZoom => PropKind::Float {
+                step: 0.02,
+                min: 0.08,
+                max: 0.8,
+                unit: "x",
+            },
         }
     }
 
@@ -622,6 +679,11 @@ impl PropId {
             Self::ThemeRadiusSm => cfg.theme.radius_sm,
             Self::ThemeRadiusMd => cfg.theme.radius_md,
             Self::ThemeBorderWidth => cfg.theme.border_width,
+            Self::ComposePerspectiveYawDeg => cfg.compose.perspective_yaw_deg,
+            Self::ComposePerspectivePitchDeg => cfg.compose.perspective_pitch_deg,
+            Self::ComposePerspectiveRows => cfg.compose.perspective_rows,
+            Self::ComposeOverviewZoom => cfg.compose.overview_zoom,
+            Self::ComposeFitAllMinZoom => cfg.compose.fit_all_min_zoom,
             Self::DockWidth => cfg.dock.width,
             Self::WmViewEaseRate => cfg.wm.view_ease_rate,
             Self::WmViewSnap => cfg.wm.view_snap,
@@ -652,6 +714,11 @@ impl PropId {
             Self::ThemeRadiusSm => cfg.theme.radius_sm = v,
             Self::ThemeRadiusMd => cfg.theme.radius_md = v,
             Self::ThemeBorderWidth => cfg.theme.border_width = v,
+            Self::ComposePerspectiveYawDeg => cfg.compose.perspective_yaw_deg = v,
+            Self::ComposePerspectivePitchDeg => cfg.compose.perspective_pitch_deg = v,
+            Self::ComposePerspectiveRows => cfg.compose.perspective_rows = v,
+            Self::ComposeOverviewZoom => cfg.compose.overview_zoom = v,
+            Self::ComposeFitAllMinZoom => cfg.compose.fit_all_min_zoom = v,
             Self::DockWidth => cfg.dock.width = v,
             Self::WmViewEaseRate => cfg.wm.view_ease_rate = v,
             Self::WmViewSnap => cfg.wm.view_snap = v,
@@ -903,8 +970,12 @@ impl PropId {
             PropKind::Float { min, max, .. } => {
                 let trimmed = raw
                     .trim()
+                    .trim_end_matches("rows")
+                    .trim_end_matches("deg")
+                    .trim_end_matches('°')
                     .trim_end_matches("px")
                     .trim_end_matches("/s")
+                    .trim_end_matches('x')
                     .trim();
                 let val: f32 = trimmed
                     .parse()
@@ -3556,6 +3627,7 @@ mod tests {
                 focused_title: "shell".to_owned(),
                 projection_label: "2D".to_owned(),
                 overview: false,
+                fit_all_overview: false,
                 minimap_visible: loaded.dock.minimap_visible,
                 settings_open: win.is_open(),
                 window_count: 1,
@@ -4321,5 +4393,44 @@ mod tests {
                 .any(|h| h.id == "settings:kb:rec:kill_focused"),
             "search '{shortcut_query}' must list KillFocused keybind row"
         );
+    }
+
+    #[test]
+    fn settings_search_finds_split_keybinds_fit_all_and_3d_camera_props() {
+        let cfg = StageLiveConfig::default();
+        let reg = KeybindRegistry::default_for(StageModKey::Super);
+        let theme = ThemeTokens::dark();
+        let mut win = SettingsWindow::new();
+        win.open_tab(SettingsTab::Keybindings);
+
+        // Search "split" surfaces both Mod+D and Mod+Shift+D keybinds.
+        let _ = win.handle_text("split");
+        let (_, dl_split) = win.build_draw_list((1440.0, 900.0), &cfg, &reg, &theme, None);
+        validate_draw_list(&dl_split).expect("split search valid");
+        assert!(dl_split
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "settings:kb:rec:split_terminal_vertical"));
+        assert!(dl_split
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "settings:kb:rec:split_terminal_horizontal"));
+
+        // Clear and search "yaw" across all tabs surfaces `compose.perspective_yaw_deg`.
+        let _ = click_hit(
+            &mut win,
+            "settings:search:clear",
+            (1440.0, 900.0),
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let _ = win.handle_text("yaw");
+        let (_, dl_yaw) = win.build_draw_list((1440.0, 900.0), &cfg, &reg, &theme, None);
+        validate_draw_list(&dl_yaw).expect("yaw search valid");
+        assert!(dl_yaw
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "settings:prop:inc:compose.perspective_yaw_deg"));
     }
 }

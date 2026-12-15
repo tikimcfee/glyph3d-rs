@@ -113,6 +113,9 @@ pub struct DockSidebarModel {
     pub focused_title: String,
     pub projection_label: String,
     pub overview: bool,
+    /// True when the active overview uses Fit-All / Fit-Most framing (`Mod+G`).
+    #[serde(default)]
+    pub fit_all_overview: bool,
     pub minimap_visible: bool,
     pub settings_open: bool,
     pub window_count: usize,
@@ -598,36 +601,67 @@ pub fn build_dock_sidebar_with_capacities(
 
         let half_w = ((cw - btn_gap) * 0.5).max(0.0);
 
-        // Row 1: Projection (Ortho 2D / 3D Stage) + Overview
+        // Row 1: Projection (Ortho 2D / 3D Stage) + Overview + Fit All
         if y + ctrl_btn_h <= max_y {
+            let third_w = ((cw - btn_gap * 2.0) / 3.0).max(0.0);
+            let compact = third_w < 64.0;
             let proj_raw = model.projection_label.trim();
-            let proj_label = if proj_raw.is_empty() {
+            let proj_full = if proj_raw.is_empty() {
                 "Ortho 2D"
             } else {
                 proj_raw
             };
-            let proj_lower = proj_label.to_ascii_lowercase();
+            let proj_lower = proj_full.to_ascii_lowercase();
             let is_3d = proj_lower.contains("3d") || proj_lower.contains("persp");
+            let proj_label = if compact {
+                if is_3d {
+                    "3D"
+                } else {
+                    "2D"
+                }
+            } else {
+                proj_full
+            };
+            let overview_label = if compact { "View" } else { "Overview" };
+            let fit_label = if compact { "Fit" } else { "Fit All" };
+            let std_overview_active = model.overview && !model.fit_all_overview;
+            let fit_overview_active = model.overview && model.fit_all_overview;
             push_button(
                 &mut dl,
                 bounds,
-                [content_x, y, half_w, ctrl_btn_h],
+                [content_x, y, third_w, ctrl_btn_h],
                 "toggle_projection",
                 proj_label,
                 is_3d,
                 true,
-                small_px,
+                caption_px,
                 theme,
             );
             push_button(
                 &mut dl,
                 bounds,
-                [content_x + half_w + btn_gap, y, half_w, ctrl_btn_h],
+                [content_x + third_w + btn_gap, y, third_w, ctrl_btn_h],
                 "toggle_overview",
-                "Overview",
-                model.overview,
+                overview_label,
+                std_overview_active,
                 true,
-                small_px,
+                caption_px,
+                theme,
+            );
+            push_button(
+                &mut dl,
+                bounds,
+                [
+                    content_x + (third_w + btn_gap) * 2.0,
+                    y,
+                    (cw - (third_w + btn_gap) * 2.0).max(0.0),
+                    ctrl_btn_h,
+                ],
+                "dock:toggle_fit_all",
+                fit_label,
+                fit_overview_active,
+                true,
+                caption_px,
                 theme,
             );
             y += ctrl_btn_h + btn_gap;
@@ -1571,6 +1605,7 @@ mod tests {
             focused_title: "shell — glyph3d-rs".into(),
             projection_label: "Ortho 2D".into(),
             overview: false,
+            fit_all_overview: false,
             minimap_visible: true,
             settings_open: false,
             window_count: 4,
@@ -1644,6 +1679,7 @@ mod tests {
                 "ws:3",
                 "toggle_projection",
                 "toggle_overview",
+                "dock:toggle_fit_all",
                 "dock:toggle_minimap",
                 "dock:toggle_settings",
                 "dock:spawn_terminal",

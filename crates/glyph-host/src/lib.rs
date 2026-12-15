@@ -5,6 +5,7 @@
 
 pub mod anim;
 pub mod app;
+pub mod camera_framing;
 pub mod clipboard;
 pub mod control_server;
 pub mod dock;

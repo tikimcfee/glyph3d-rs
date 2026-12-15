@@ -24,7 +24,7 @@ pub use ids::{ConfigureSerial, LayerSurfaceId, OutputId, SurfaceId, WindowId, Wo
 pub use layer::{KeyboardInteractivity, LayerAnchor, LayerSurface, LayerZ, PlacedLayer};
 pub use layout::{
     Centering, Direction, FocusResult, LayoutEngine, LayoutHint, LayoutInput, LayoutMode,
-    PlacedWindow, Side,
+    PlacedWindow, Side, SplitPlacement,
 };
 pub use output::Output;
 pub use seat::{ChromePart, HitTarget, PointerHit, Seat, FAR_POINTER};

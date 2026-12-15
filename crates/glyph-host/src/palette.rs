@@ -122,7 +122,22 @@ pub fn builtin_commands_with_dmabuf(
             "O",
             HostKeyCommand::Wm(WmAction::ToggleOverview),
         ),
+        cmd(
+            "Fit-All Overview",
+            "G",
+            HostKeyCommand::Wm(WmAction::ToggleFitAllOverview),
+        ),
         cmd("New Terminal", "T", HostKeyCommand::SpawnTerminal),
+        cmd(
+            "Split Terminal Right (Vertical)",
+            "D",
+            HostKeyCommand::SplitTerminalVertical,
+        ),
+        cmd(
+            "Split Terminal Down (Horizontal)",
+            "Shift+D",
+            HostKeyCommand::SplitTerminalHorizontal,
+        ),
         cmd("Open 3D Repo", "Shift+B", HostKeyCommand::SpawnRepoScene),
         cmd(
             "Toggle Tabbed Column",
@@ -710,7 +725,10 @@ mod tests {
         for want in [
             "Toggle 3D Perspective",
             "Toggle Overview",
+            "Fit-All Overview",
             "New Terminal",
+            "Split Terminal Right (Vertical)",
+            "Split Terminal Down (Horizontal)",
             "Open 3D Repo",
             "Toggle Tabbed Column",
             "Toggle Fullscreen",
@@ -731,17 +749,28 @@ mod tests {
         assert_eq!(cmds[0].shortcut, "Ctrl+Alt+3");
         let super_cmds = builtin_commands(StageModKey::Super);
         let sup = mod_label(StageModKey::Super);
-        assert_eq!(super_cmds[2].label, "New Terminal");
-        assert_eq!(super_cmds[2].shortcut, format!("{sup}+T"));
-        assert_eq!(super_cmds[3].label, "Open 3D Repo");
-        assert_eq!(super_cmds[3].shortcut, format!("{sup}+Shift+B"));
-        assert_eq!(super_cmds[4].label, "Toggle Tabbed Column");
-        assert_eq!(super_cmds[4].shortcut, format!("{sup}+E"));
-        let dock_cmd = super_cmds
-            .iter()
-            .find(|c| c.label == "Toggle Dock Sidebar")
-            .expect("Toggle Dock Sidebar");
-        assert_eq!(dock_cmd.shortcut, format!("{sup}+B"));
+        let by_label = |label: &str| {
+            super_cmds
+                .iter()
+                .find(|c| c.label == label)
+                .unwrap_or_else(|| panic!("missing builtin {label}"))
+        };
+        assert_eq!(by_label("Fit-All Overview").shortcut, format!("{sup}+G"));
+        assert_eq!(by_label("New Terminal").shortcut, format!("{sup}+T"));
+        assert_eq!(
+            by_label("Split Terminal Right (Vertical)").shortcut,
+            format!("{sup}+D")
+        );
+        assert_eq!(
+            by_label("Split Terminal Down (Horizontal)").shortcut,
+            format!("{sup}+Shift+D")
+        );
+        assert_eq!(by_label("Open 3D Repo").shortcut, format!("{sup}+Shift+B"));
+        assert_eq!(
+            by_label("Toggle Tabbed Column").shortcut,
+            format!("{sup}+E")
+        );
+        assert_eq!(by_label("Toggle Dock Sidebar").shortcut, format!("{sup}+B"));
         assert_eq!(mod_label_for(StageModKey::Super, true), "Cmd");
         assert_eq!(mod_label_for(StageModKey::Super, false), "Super");
         assert_eq!(mod_label_for(StageModKey::CtrlAlt, true), "Ctrl+Alt");

@@ -19,7 +19,9 @@ use crate::ids::{ConfigureSerial, LayerSurfaceId, OutputId, SurfaceId, WindowId,
 use crate::layer::{
     arrange_layers, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerZ, PlacedLayer,
 };
-use crate::layout::{Centering, Direction, FocusResult, LayoutEngine, LayoutInput, PlacedWindow};
+use crate::layout::{
+    Centering, Direction, FocusResult, LayoutEngine, LayoutInput, PlacedWindow, SplitPlacement,
+};
 use crate::output::Output;
 use crate::seat::{HitTarget, PointerHit, Seat};
 use crate::store::{
@@ -664,10 +666,40 @@ impl WmState {
     /// Register a new window bound to `spec.surface` on `spec.workspace` (or the active
     /// workspace). It takes the keyboard focus when it asks to and its workspace is active.
     pub fn open_window(&mut self, spec: WindowSpec) -> Option<WindowId> {
+        self.open_window_split(spec, SplitPlacement::Default)
+    }
+
+    /// Register a new window using explicit [`SplitPlacement`] semantics (`Vertical` = side-by-side
+    /// column fitted in view, `Horizontal` = stacked pane inside the focused column).
+    pub fn open_window_split(
+        &mut self,
+        spec: WindowSpec,
+        split: SplitPlacement,
+    ) -> Option<WindowId> {
         let ws_id = spec.workspace.or_else(|| self.active_workspace())?;
-        if !self.workspaces.contains_key(&ws_id) {
-            return None;
-        }
+        let output = self.workspaces.get(&ws_id)?.output;
+        let focused_on_ws = self
+            .seat
+            .keyboard_focus
+            .filter(|&w| self.window_workspace.get(&w).copied() == Some(ws_id));
+        let effective_split = if split != SplitPlacement::Default {
+            if self
+                .workspaces
+                .get(&ws_id)
+                .is_some_and(|ws| ws.fullscreen_window.is_some())
+            {
+                self.exit_fullscreen(ws_id);
+            }
+            if focused_on_ws.is_some_and(|f| self.is_floating(f)) {
+                SplitPlacement::Default
+            } else {
+                split
+            }
+        } else {
+            SplitPlacement::Default
+        };
+
+        let input = self.layout_input(output);
         let win_id = WindowId(self.alloc_id());
         let win = Window::new(
             win_id,
@@ -682,8 +714,16 @@ impl WmState {
         self.window_workspace.insert(win_id, ws_id);
         self.surface_window.insert(spec.surface, win_id);
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-            let near = ws.layout.active_window();
-            ws.layout.insert_window(win_id, near, spec.takes_key_focus);
+            let near = focused_on_ws
+                .filter(|f| !ws.floating.contains(f))
+                .or_else(|| ws.layout.active_window());
+            ws.layout.insert_split_window(
+                win_id,
+                near,
+                effective_split,
+                input,
+                spec.takes_key_focus,
+            );
         }
         if spec.takes_key_focus && self.is_active_workspace(ws_id) {
             self.set_focus(Some(win_id));
@@ -1306,7 +1346,31 @@ impl WmState {
                     return;
                 };
                 if let Some(out) = self.outputs.get_mut(&output) {
-                    out.overview = !out.overview;
+                    if !out.overview || out.overview_fit_all {
+                        out.overview = true;
+                        out.overview_fit_all = false;
+                    } else {
+                        out.overview = false;
+                        out.overview_fit_all = false;
+                    }
+                    let overview = out.overview;
+                    self.effects
+                        .push(WmEffect::OverviewChanged { output, overview });
+                    self.effects.push(WmEffect::Damage { output });
+                }
+            }
+            WmAction::ToggleFitAllOverview => {
+                let Some(output) = self.seat.active_output else {
+                    return;
+                };
+                if let Some(out) = self.outputs.get_mut(&output) {
+                    if !out.overview || !out.overview_fit_all {
+                        out.overview = true;
+                        out.overview_fit_all = true;
+                    } else {
+                        out.overview = false;
+                        out.overview_fit_all = false;
+                    }
                     let overview = out.overview;
                     self.effects
                         .push(WmEffect::OverviewChanged { output, overview });
@@ -2316,6 +2380,7 @@ impl WmState {
                 out.active_workspace = mapped_active.unwrap_or(out.workspaces[0]);
                 if let Some(&ov) = saved_overview_for_live.get(&out_id) {
                     out.overview = ov;
+                    out.overview_fit_all = false;
                 }
             }
         }

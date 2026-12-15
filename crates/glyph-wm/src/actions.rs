@@ -49,6 +49,7 @@ pub enum WmAction {
     },
     RaiseFloating(WindowId),
     ToggleOverview,
+    ToggleFitAllOverview,
     ToggleProjection,
     SetProjection(CameraProjection),
     SwitchWorkspace(WorkspaceId),

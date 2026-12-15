@@ -26,6 +26,10 @@ const MAX_PITCH_RAD: f32 = 1.45;
 pub enum HostKeyCommand {
     Wm(WmAction),
     SpawnTerminal,
+    /// Open a new terminal split vertically (side-by-side right of focused, fitting both in view).
+    SplitTerminalVertical,
+    /// Open a new terminal split horizontally (stacked below focused in the same column).
+    SplitTerminalHorizontal,
     SpawnRepoScene,
     /// Open a 3D Repo window at an explicit directory path (e.g. from Command Palette `repo <path>`).
     SpawnRepoAt(PathBuf),
@@ -222,10 +226,11 @@ pub fn wm_chord_held(mods: Modifiers, wm_mod: StageModKey) -> bool {
 /// - `Mod+R` / `Mod+Shift+R`: cycle width preset forward / backward
 /// - `Mod+F`: toggle full width; `Mod+Shift+F` or `Mod+V`: toggle floating; `Mod+↵`: toggle fullscreen
 /// - `Mod+E`: toggle tabbed column
-/// - `Mod+O`: toggle overview; `Mod+Shift+O`: open a second output window
+/// - `Mod+O`: toggle overview; `Mod+G`: toggle Fit-All / Fit-Most overview; `Mod+Shift+O`: open a second output window
 /// - `Mod+3` or `Mod+P`: toggle Ortho ↔ Perspective 3D
 /// - `Mod+K` or `Mod+Space`: toggle the command palette
-/// - `Mod+T` or `Mod+N`: spawn terminal; `Mod+B` or `Mod+\`: toggle dock sidebar; `Mod+Shift+B`: open 3D Repo; `Mod+W`: hide terminal / close window; `Mod+X` (×2 in 3s): permanently kill focused
+/// - `Mod+T` or `Mod+N`: spawn terminal; `Mod+D`: split terminal vertical (side-by-side); `Mod+Shift+D`: split terminal horizontal (stacked)
+/// - `Mod+B` or `Mod+\`: toggle dock sidebar; `Mod+Shift+B`: open 3D Repo; `Mod+W`: hide terminal / close window; `Mod+X` (×2 in 3s): permanently kill focused
 /// - `Mod+,`: toggle floating Settings window; `Mod+M`: toggle minimap
 /// - `Mod+1..9`: switch workspace (`Mod+Shift+3` reaches workspace 3 while `Mod+3` toggles 3D)
 /// - `Mod+0`: reset camera
@@ -1088,6 +1093,18 @@ mod tests {
         assert_eq!(
             match_wm_keybind(KeyCode::KeyO, super_only(), StageModKey::Super),
             Some(HostKeyCommand::Wm(WmAction::ToggleOverview))
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyG, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::Wm(WmAction::ToggleFitAllOverview))
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyD, super_only(), StageModKey::Super),
+            Some(HostKeyCommand::SplitTerminalVertical)
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyD, super_shift(), StageModKey::Super),
+            Some(HostKeyCommand::SplitTerminalHorizontal)
         );
         assert_eq!(
             match_wm_keybind(KeyCode::KeyO, super_shift(), StageModKey::Super),

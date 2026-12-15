@@ -21,6 +21,10 @@ pub struct Output {
     pub workspaces: Vec<WorkspaceId>,
     /// Whether this output is currently in zoomed-out overview mode.
     pub overview: bool,
+    /// Whether an active overview should use dynamic Fit-All / Fit-Most framing (`Mod+G`) rather
+    /// than fixed local overview zoom (`Mod+O`).
+    #[serde(default)]
+    pub overview_fit_all: bool,
 }
 
 impl Output {
@@ -41,6 +45,7 @@ impl Output {
             active_workspace: initial_workspace,
             workspaces: vec![initial_workspace],
             overview: false,
+            overview_fit_all: false,
         }
     }
 }

@@ -316,6 +316,7 @@ pub enum DockAction {
     FlipSide,
     SetSide(DockSide),
     SetWidth(f32),
+    ToggleFitAllOverview,
     ToggleMinimap,
     ToggleSettings,
     SpawnTerminal,
@@ -396,6 +397,7 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
     match hit_id {
         "dock:toggle_collapse" => return Some(DockAction::ToggleCollapse),
         "dock:flip_side" => return Some(DockAction::FlipSide),
+        "dock:toggle_fit_all" => return Some(DockAction::ToggleFitAllOverview),
         "dock:toggle_minimap" => return Some(DockAction::ToggleMinimap),
         "dock:toggle_settings" => return Some(DockAction::ToggleSettings),
         "dock:spawn_terminal" => return Some(DockAction::SpawnTerminal),
@@ -1427,6 +1429,10 @@ mod tests {
         assert_eq!(
             parse_dock_hit_action("dock:kill_hidden:stage-123-4"),
             Some(DockAction::KillHidden("stage-123-4".into()))
+        );
+        assert_eq!(
+            parse_dock_hit_action("dock:toggle_fit_all"),
+            Some(DockAction::ToggleFitAllOverview)
         );
         assert_eq!(parse_dock_hit_action("dock:attach:"), None);
         assert_eq!(parse_dock_hit_action("dock:kill_hidden:"), None);

@@ -1408,3 +1408,45 @@ fn snap_views_and_force_reconfigure_all_update_every_window() {
     let cfgs = configures(&s.drain_effects());
     assert!(cfgs.contains(&a) && cfgs.contains(&b) && cfgs.contains(&c));
 }
+
+#[test]
+fn open_window_split_exits_fullscreen_and_fit_all_overview_toggles_cleanly() {
+    let (mut s, out, ws) = wm();
+    let a = open(&mut s, 10);
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert_eq!(s.workspaces[&ws].fullscreen_window, Some(a));
+
+    // Vertical split from fullscreen exits fullscreen and places a & b side-by-side (zero jump).
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(11), "b", "term"),
+            SplitPlacement::Vertical,
+        )
+        .expect("vertical split");
+    assert_eq!(s.workspaces[&ws].fullscreen_window, None);
+    assert_eq!(s.focused_window(), Some(b));
+    close(s.workspaces[&ws].target_view_offset, 0.0);
+    assert!(s.windows[&b].local_rect.x > s.windows[&a].local_rect.x);
+
+    // Horizontal split stacks c below b in the same column.
+    let c = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(12), "c", "term"),
+            SplitPlacement::Horizontal,
+        )
+        .expect("horizontal split");
+    assert_eq!(s.focused_window(), Some(c));
+    close(s.windows[&c].local_rect.x, s.windows[&b].local_rect.x);
+    assert!(s.windows[&c].local_rect.y > s.windows[&b].local_rect.y);
+
+    // Overview <-> Fit-All Overview transitions keep Output::overview true when active.
+    assert!(!s.outputs[&out].overview && !s.outputs[&out].overview_fit_all);
+    s.dispatch(WmAction::ToggleFitAllOverview);
+    assert!(s.outputs[&out].overview && s.outputs[&out].overview_fit_all);
+    s.dispatch(WmAction::ToggleOverview);
+    assert!(s.outputs[&out].overview && !s.outputs[&out].overview_fit_all);
+    s.dispatch(WmAction::ToggleFitAllOverview);
+    assert!(s.outputs[&out].overview && s.outputs[&out].overview_fit_all);
+    s.dispatch(WmAction::ToggleFitAllOverview);
+    assert!(!s.outputs[&out].overview && !s.outputs[&out].overview_fit_all);
+}
