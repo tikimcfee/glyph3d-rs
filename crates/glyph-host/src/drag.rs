@@ -10,7 +10,8 @@ use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::UiDrawList;
 use glyph_wm::state::{FLOAT_MIN_HEIGHT, FLOAT_MIN_WIDTH};
 use glyph_wm::{
-    CameraProjection, HitTarget, OutputId, Ray3D, Rect2D, WindowId, WmAction, WmState, WorkspaceId,
+    CameraProjection, HitTarget, NavigationMode, OutputId, Ray3D, Rect2D, WindowId, WmAction,
+    WmState, WorkspaceId,
 };
 use winit::window::CursorIcon;
 
@@ -336,6 +337,11 @@ fn screen_to_workspace_strip(
     let ray = camera.screen_ray(screen_px, viewport);
     let wa = wm.working_area(output_id);
 
+    let scroll_x_for = |view_offset: f32| match wm.navigation_mode {
+        NavigationMode::CameraPan => 0.0,
+        NavigationMode::RowSlide => view_offset,
+    };
+
     if out.overview || wm.projection == CameraProjection::Perspective {
         let mut best: Option<(f32, WorkspaceId, Vec2)> = None;
         for &ws_id in &out.workspaces {
@@ -345,7 +351,7 @@ fn screen_to_workspace_strip(
             let Some(world_ydown) = ray_on_z_plane(ray, ws.world_origin.z) else {
                 continue;
             };
-            let strip_x = world_ydown.x - ws.world_origin.x + ws.view_offset;
+            let strip_x = world_ydown.x - ws.world_origin.x + scroll_x_for(ws.view_offset);
             let strip_y = world_ydown.y + ws.world_origin.y;
             let y_dist = if strip_y < 0.0 {
                 -strip_y
@@ -369,7 +375,7 @@ fn screen_to_workspace_strip(
             return Some((
                 ws_id,
                 Vec2::new(
-                    world_ydown.x - ws.world_origin.x + ws.view_offset,
+                    world_ydown.x - ws.world_origin.x + scroll_x_for(ws.view_offset),
                     world_ydown.y + ws.world_origin.y,
                 ),
             ));
@@ -1689,5 +1695,100 @@ mod tests {
         let resized = wm.floating_rect(w2).expect("resized rect");
         close(resized.width, start.width + 40.0);
         close(resized.height, start.height + 30.0);
+    }
+
+    #[test]
+    fn camera_pan_tiled_and_floating_drag_work_at_far_panned_column() {
+        let (mut wm, out_id, ws_id, mut cam, _, _) = setup_wm();
+        assert_eq!(wm.navigation_mode, NavigationMode::CameraPan);
+        let w3 = wm
+            .open_window(WindowSpec::new(SurfaceId(12), "w3", "term"))
+            .unwrap();
+        let w4 = wm
+            .open_window(WindowSpec::new(SurfaceId(13), "w4", "term"))
+            .unwrap();
+        let w5 = wm
+            .open_window(WindowSpec::new(SurfaceId(14), "w5", "term"))
+            .unwrap();
+        wm.snap_views();
+
+        let wa = wm.working_area(out_id);
+        let (target, zoom) =
+            crate::camera_framing::compute_ortho_camera(&wm, out_id, VP, wa, false, 0.55);
+        cam.target = target;
+        cam.zoom = zoom;
+        assert!(wm.windows[&w5].pose.translation.x > 2000.0);
+
+        // Start a tiled drag on w5's titlebar at far panned world X and verify strip_pt + hint match!
+        let vp_mat = cam.view_proj(VP);
+        let w5_tl = wm.windows[&w5].pose.translation;
+        let ndc = vp_mat.project_point3(w5_tl + glam::Vec3::new(100.0, -10.0, 0.0));
+        let press_px = Vec2::new((ndc.x + 1.0) * 0.5 * VP.0, (1.0 - ndc.y) * 0.5 * VP.1);
+        let mut drag = DragController::new();
+        let tbs = HashMap::new();
+        let ev_p = drag.on_mouse_press(
+            out_id,
+            press_px,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            26.0,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+        );
+        assert!(
+            ev_p.consumed,
+            "press on far panned titlebar must start drag"
+        );
+        let w4_tl = wm.windows[&w4].pose.translation;
+        let ndc_dst = vp_mat.project_point3(w4_tl + glam::Vec3::new(100.0, -200.0, 0.0));
+        let dst_px = Vec2::new(
+            (ndc_dst.x + 1.0) * 0.5 * VP.0,
+            (1.0 - ndc_dst.y) * 0.5 * VP.1,
+        );
+        let ev_m = drag.on_mouse_move(out_id, dst_px, VP, &cam, &wm);
+        assert!(ev_m.consumed);
+        let hint = drag.drag_hint(&wm).expect("hint at far column");
+        assert!(
+            hint.x > 1400.0,
+            "CameraPan drag hint must sit at true world X (> 1400), got {:?}",
+            hint
+        );
+        let ev_r = drag.on_mouse_release(out_id, dst_px, VP, &cam, &wm, MouseButton::Left);
+        apply(&mut wm, &ev_r);
+        assert!(wm.workspaces[&ws_id].layout.windows().contains(&w3));
+
+        // Floating window at far panned offset also drags 1:1 with cursor!
+        wm.dispatch(WmAction::FocusWindow(w5));
+        wm.dispatch(WmAction::ToggleFloating);
+        wm.snap_views();
+        let f_start = wm.floating_rect(w5).expect("floating rect");
+        let f_tl = wm.windows[&w5].pose.translation;
+        let f_ndc = cam
+            .view_proj(VP)
+            .project_point3(f_tl + glam::Vec3::new(60.0, -10.0, 0.0));
+        let f_press = Vec2::new((f_ndc.x + 1.0) * 0.5 * VP.0, (1.0 - f_ndc.y) * 0.5 * VP.1);
+        let ev_fp = drag.on_mouse_press(
+            out_id,
+            f_press,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            26.0,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+        );
+        assert!(ev_fp.consumed, "floating titlebar press at far camera X");
+        let ev_fm = drag.on_mouse_move(out_id, f_press + Vec2::new(45.0, 25.0), VP, &cam, &wm);
+        apply(&mut wm, &ev_fm);
+        let f_moved = wm.floating_rect(w5).expect("moved floating rect");
+        close(f_moved.x, f_start.x + 45.0);
+        close(f_moved.y, f_start.y + 25.0);
     }
 }

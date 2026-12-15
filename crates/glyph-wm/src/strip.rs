@@ -65,6 +65,33 @@ pub struct Pane {
     pub height: PaneHeight,
 }
 
+/// Saved pre-split sizing for a column narrowed during `Mod+D` vertical split so closing
+/// split-born columns restores the original column width without pulling off-screen columns in.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedColumnWidth {
+    pub width: ColumnWidth,
+    #[serde(default)]
+    pub preset: Option<usize>,
+    #[serde(default)]
+    pub full_width: bool,
+}
+
+/// Split-group provenance tracked on columns participating in a `Mod+D` vertical split.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnSplitGroup {
+    pub group_id: u64,
+    /// `true` for columns created by `Mod+D`; `false` for pre-existing columns narrowed to fit.
+    #[serde(default)]
+    pub split_born: bool,
+    /// Original sizing of this column before joining `group_id` (`Some` on pre-existing columns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_split: Option<SavedColumnWidth>,
+    /// Original sizing of the lone column that spawned `group_id` (used when the original column
+    /// itself is closed first and a split-born peer becomes the sole survivor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_single: Option<SavedColumnWidth>,
+}
+
 /// One column: a stack of panes, its width, and which pane is active (remembered per column).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Column {
@@ -80,6 +107,9 @@ pub struct Column {
     pub full_width: bool,
     #[serde(default)]
     pub display: Display,
+    /// Optional vertical-split group membership so closing a split column restores/refills peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_group: Option<ColumnSplitGroup>,
 }
 
 impl Column {
@@ -96,7 +126,26 @@ impl Column {
             preset: None,
             full_width: false,
             display: Display::Normal,
+            split_group: None,
         }
+    }
+
+    /// Snapshot this column's current sizing for later split-revert restoration.
+    #[must_use]
+    fn saved_width(&self) -> SavedColumnWidth {
+        SavedColumnWidth {
+            width: self.width,
+            preset: self.preset,
+            full_width: self.full_width,
+        }
+    }
+
+    /// Restore a saved pre-split column sizing and dissolve split-group membership.
+    fn restore_width(&mut self, saved: SavedColumnWidth) {
+        self.width = saved.width;
+        self.preset = saved.preset;
+        self.full_width = saved.full_width;
+        self.split_group = None;
     }
 
     /// The active pane's window.
@@ -174,6 +223,9 @@ pub struct StripLayout {
     /// Height presets (proportions of the working height) [`PaneHeight::Preset`] indexes.
     #[serde(default = "default_presets")]
     pub height_presets: Vec<f32>,
+    /// Monotonic counter allocating unique `group_id`s for `Mod+D` vertical split groups.
+    #[serde(default)]
+    next_split_group_id: u64,
 }
 
 const fn default_width() -> ColumnWidth {
@@ -301,6 +353,69 @@ impl StripLayout {
             default_width: DEFAULT_WIDTH,
             width_presets: default_presets(),
             height_presets: default_presets(),
+            next_split_group_id: 1,
+        }
+    }
+
+    fn alloc_split_group_id(&mut self) -> u64 {
+        let id = self.next_split_group_id.max(1);
+        self.next_split_group_id = id.saturating_add(1);
+        id
+    }
+
+    /// Rebalance or restore remaining members of `removed_group` after one column in that split
+    /// group was closed.
+    fn rebalance_split_group_after_removal(&mut self, removed_group: ColumnSplitGroup) {
+        let gid = removed_group.group_id;
+        let remaining: Vec<usize> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, col)| col.split_group.filter(|g| g.group_id == gid).map(|_| i))
+            .collect();
+        if remaining.is_empty() {
+            return;
+        }
+        if remaining.len() == 1 {
+            let idx = remaining[0];
+            let col = &mut self.columns[idx];
+            let restore = col
+                .split_group
+                .and_then(|g| g.pre_split.or(g.fallback_single))
+                .or(removed_group.pre_split)
+                .or(removed_group.fallback_single);
+            if let Some(saved) = restore {
+                col.restore_width(saved);
+            } else {
+                col.split_group = None;
+            }
+            return;
+        }
+        let any_split_born = remaining
+            .iter()
+            .any(|&i| self.columns[i].split_group.is_some_and(|g| g.split_born));
+        if !any_split_born {
+            for idx in remaining {
+                let col = &mut self.columns[idx];
+                if let Some(saved) = col.split_group.and_then(|g| g.pre_split) {
+                    col.restore_width(saved);
+                } else {
+                    col.split_group = None;
+                }
+            }
+            return;
+        }
+        let prop = 1.0 / remaining.len() as f32;
+        let matched_preset = self
+            .width_presets
+            .iter()
+            .position(|p| (*p - prop).abs() < 1e-3);
+        let width = ColumnWidth::Proportion(prop);
+        for idx in remaining {
+            let col = &mut self.columns[idx];
+            col.full_width = false;
+            col.width = width;
+            col.preset = matched_preset;
         }
     }
 
@@ -418,22 +533,47 @@ impl StripLayout {
             }
             return true;
         }
-        self.columns.remove(c);
+        let removed_col = self.columns.remove(c);
+        // Record surviving peers of a vertical-split group BEFORE rebalancing dissolves it so
+        // closing a split column keeps focus inside its split group instead of jumping out onto
+        // an off-screen right neighbor.
+        let (split_peers, split_peer_focus) = if let Some(group) = removed_col.split_group {
+            let peers: Vec<usize> = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, col)| {
+                    col.split_group
+                        .filter(|g| g.group_id == group.group_id)
+                        .map(|_| i)
+                })
+                .collect();
+            let nearest_peer = peers
+                .iter()
+                .copied()
+                .rev()
+                .find(|&i| i < c)
+                .or_else(|| peers.iter().copied().find(|&i| i >= c));
+            self.rebalance_split_group_after_removal(group);
+            (peers, nearest_peer)
+        } else {
+            (Vec::new(), None)
+        };
         let prev = self.prev_on_removal.take();
         self.came_from = None;
         if self.columns.is_empty() {
             self.active = 0;
         } else if c == self.active {
-            self.active = match prev {
-                Some(prev) if prev != c => {
-                    let target = if prev > c { prev - 1 } else { prev };
-                    if target < self.columns.len() {
-                        target
-                    } else {
-                        c.min(self.columns.len() - 1)
-                    }
-                }
-                _ => c.min(self.columns.len() - 1),
+            let prev_target = prev
+                .filter(|&p| p != c)
+                .map(|p| if p > c { p - 1 } else { p })
+                .filter(|&t| t < self.columns.len());
+            self.active = if let Some(peer) = split_peer_focus {
+                prev_target
+                    .filter(|t| split_peers.contains(t))
+                    .unwrap_or(peer)
+            } else {
+                prev_target.unwrap_or_else(|| c.min(self.columns.len() - 1))
             };
         } else {
             if c < self.active {
@@ -467,6 +607,7 @@ impl StripLayout {
             pane.height = PaneHeight::Auto(1.0);
             let target = if target > c { target - 1 } else { target };
             let into = &mut self.columns[target];
+            into.split_group = None;
             into.panes.push(pane);
             into.active = into.panes.len() - 1;
             self.active = target;
@@ -477,6 +618,7 @@ impl StripLayout {
         let width = col.width;
         let p = col.active;
         let col = &mut self.columns[c];
+        col.split_group = None;
         let pane = col.panes.remove(p);
         if col.active >= col.panes.len() {
             col.active = col.panes.len() - 1;
@@ -500,6 +642,7 @@ impl StripLayout {
             return false;
         }
         let right = &mut self.columns[c + 1];
+        right.split_group = None;
         let mut pane = right.panes.remove(0);
         if right.panes.is_empty() {
             let removed = c + 1;
@@ -514,6 +657,7 @@ impl StripLayout {
             right.active -= 1;
         }
         pane.height = PaneHeight::Auto(1.0);
+        self.columns[c].split_group = None;
         self.columns[c].panes.push(pane);
         true
     }
@@ -528,6 +672,7 @@ impl StripLayout {
         if col.panes.len() < 2 {
             return false;
         }
+        col.split_group = None;
         let Some(pane) = col.panes.pop() else {
             return false;
         };
@@ -557,6 +702,7 @@ impl StripLayout {
         if col.panes.len() < 2 || col.display == Display::Tabbed {
             return false;
         }
+        col.split_group = None;
         let pane = col.panes.remove(p);
         if p < col.active || col.active >= col.panes.len() {
             col.active = col.active.saturating_sub(1);
@@ -578,6 +724,8 @@ impl StripLayout {
             Side::Right if c + 1 < self.columns.len() => c + 1,
             _ => return false,
         };
+        self.columns[c].split_group = None;
+        self.columns[to].split_group = None;
         self.columns.swap(c, to);
         self.active = to;
         self.prev_on_removal = None;
@@ -591,7 +739,8 @@ impl StripLayout {
             return;
         }
         let to = to.min(self.columns.len() - 1);
-        let col = self.columns.remove(self.active);
+        let mut col = self.columns.remove(self.active);
+        col.split_group = None;
         self.columns.insert(to, col);
         self.active = to;
         self.prev_on_removal = None;
@@ -709,6 +858,7 @@ impl StripLayout {
         col.width = ColumnWidth::Proportion(p);
         col.preset = Some(next);
         col.full_width = false;
+        col.split_group = None;
         true
     }
 
@@ -718,6 +868,7 @@ impl StripLayout {
             col.width = width;
             col.preset = None;
             col.full_width = false;
+            col.split_group = None;
         }
     }
 
@@ -1070,16 +1221,72 @@ impl LayoutEngine for StripLayout {
                 let prop = 1.0 / next_count as f32;
                 let each_px = share(work, input.gap, prop);
                 if each_px >= MIN_SPLIT_COL_PX {
+                    let existing_gid = self.columns[vis_start]
+                        .split_group
+                        .map(|g| g.group_id)
+                        .filter(|&gid| {
+                            self.columns[vis_start..=vis_end]
+                                .iter()
+                                .all(|col| col.split_group.is_some_and(|g| g.group_id == gid))
+                        });
+                    let (group_id, fallback_single) = if let Some(gid) = existing_gid {
+                        let fb = self.columns[vis_start]
+                            .split_group
+                            .and_then(|g| g.fallback_single);
+                        (gid, fb)
+                    } else {
+                        let gid = self.alloc_split_group_id();
+                        let fb =
+                            (vis_start == vis_end).then(|| self.columns[vis_start].saved_width());
+                        (gid, fb)
+                    };
                     let matched_preset = self
                         .width_presets
                         .iter()
                         .position(|p| (*p - prop).abs() < 1e-3);
                     let width = ColumnWidth::Proportion(prop);
-                    self.add_column(id, width, Some(c + 1), activate);
-                    for col in &mut self.columns[vis_start..=(vis_end + 1)] {
+                    // Preserve each pre-existing column's earliest saved width before narrowing.
+                    let saved_members: Vec<ColumnSplitGroup> = self.columns[vis_start..=vis_end]
+                        .iter()
+                        .map(|col| match col.split_group {
+                            Some(g) if g.group_id == group_id => g,
+                            Some(g) => ColumnSplitGroup {
+                                group_id,
+                                split_born: g.split_born,
+                                pre_split: g.pre_split.or_else(|| Some(col.saved_width())),
+                                fallback_single,
+                            },
+                            None => ColumnSplitGroup {
+                                group_id,
+                                split_born: false,
+                                pre_split: Some(col.saved_width()),
+                                fallback_single,
+                            },
+                        })
+                        .collect();
+                    let inserted = self.add_column(id, width, Some(c + 1), activate);
+                    let mut member_idx = 0usize;
+                    for (col_idx, col) in self
+                        .columns
+                        .iter_mut()
+                        .enumerate()
+                        .take(vis_end + 2)
+                        .skip(vis_start)
+                    {
                         col.full_width = false;
                         col.width = width;
                         col.preset = matched_preset;
+                        if col_idx == inserted {
+                            col.split_group = Some(ColumnSplitGroup {
+                                group_id,
+                                split_born: true,
+                                pre_split: None,
+                                fallback_single,
+                            });
+                        } else {
+                            col.split_group = Some(saved_members[member_idx]);
+                            member_idx += 1;
+                        }
                     }
                 } else {
                     let floor_w = ColumnWidth::Fixed(MIN_SPLIT_COL_PX.min(work));
@@ -1189,6 +1396,7 @@ impl LayoutEngine for StripLayout {
             return false;
         };
         col.full_width = !col.full_width;
+        col.split_group = None;
         true
     }
 
@@ -1211,6 +1419,7 @@ impl LayoutEngine for StripLayout {
             return false;
         }
         col.full_width = full;
+        col.split_group = None;
         true
     }
 
@@ -1358,11 +1567,24 @@ impl LayoutEngine for StripLayout {
                     }
                     col.preset = col.preset.filter(|&p| p < loaded.width_presets.len());
                     col.width = sanitize_column_width(col.width);
+                    col.split_group = col
+                        .split_group
+                        .map(|g| sanitize_split_group(g, loaded.width_presets.len()));
                     for pane in &mut col.panes {
                         pane.height =
                             sanitize_pane_height(pane.height, loaded.height_presets.len());
                     }
                 }
+                let max_gid = loaded
+                    .columns
+                    .iter()
+                    .filter_map(|c| c.split_group.map(|g| g.group_id))
+                    .max()
+                    .unwrap_or(0);
+                loaded.next_split_group_id = loaded
+                    .next_split_group_id
+                    .max(max_gid.saturating_add(1))
+                    .max(1);
                 *self = loaded;
                 true
             }
@@ -1416,12 +1638,25 @@ impl LayoutEngine for StripLayout {
                 col.panes = new_panes;
                 col.preset = col.preset.filter(|&p| p < loaded.width_presets.len());
                 col.width = sanitize_column_width(col.width);
+                col.split_group = col
+                    .split_group
+                    .map(|g| sanitize_split_group(g, loaded.width_presets.len()));
                 orig_to_new[orig_c] = Some(kept_cols.len());
                 kept_cols.push(col);
             }
         }
 
         loaded.columns = kept_cols;
+        let max_gid = loaded
+            .columns
+            .iter()
+            .filter_map(|c| c.split_group.map(|g| g.group_id))
+            .max()
+            .unwrap_or(0);
+        loaded.next_split_group_id = loaded
+            .next_split_group_id
+            .max(max_gid.saturating_add(1))
+            .max(1);
         loaded.active = if loaded.columns.is_empty() {
             0
         } else if let Some(Some(mapped)) = orig_to_new.get(orig_active) {
@@ -1489,6 +1724,27 @@ fn sanitize_pane_height(h: PaneHeight, preset_count: usize) -> PaneHeight {
         }
         PaneHeight::Preset(k) if k < preset_count => PaneHeight::Preset(k),
         _ => PaneHeight::Auto(1.0),
+    }
+}
+
+fn sanitize_saved_width(saved: SavedColumnWidth, preset_count: usize) -> SavedColumnWidth {
+    SavedColumnWidth {
+        width: sanitize_column_width(saved.width),
+        preset: saved.preset.filter(|&p| p < preset_count),
+        full_width: saved.full_width,
+    }
+}
+
+fn sanitize_split_group(group: ColumnSplitGroup, preset_count: usize) -> ColumnSplitGroup {
+    ColumnSplitGroup {
+        group_id: group.group_id.max(1),
+        split_born: group.split_born,
+        pre_split: group
+            .pre_split
+            .map(|s| sanitize_saved_width(s, preset_count)),
+        fallback_single: group
+            .fallback_single
+            .map(|s| sanitize_saved_width(s, preset_count)),
     }
 }
 

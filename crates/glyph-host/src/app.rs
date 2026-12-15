@@ -27,8 +27,8 @@ use glyph_ui::{
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
-    OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState,
-    WorkspaceId,
+    NavigationMode, OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction,
+    WmEffect, WmState, WorkspaceId,
 };
 use term_cells::Screen;
 use term_session::{DaemonEvent, TermInfo};
@@ -2805,6 +2805,27 @@ impl StageApp {
                 self.dock.toggle_minimap();
                 self.sync_dock_layers_all();
                 self.mark_state_dirty();
+            }
+            HostKeyCommand::ToggleNavigationMode => {
+                let mut next = self.live_config.clone();
+                next.wm.navigation_mode = match next.wm.navigation_mode {
+                    NavigationMode::CameraPan => NavigationMode::RowSlide,
+                    NavigationMode::RowSlide => NavigationMode::CameraPan,
+                };
+                let label = match next.wm.navigation_mode {
+                    NavigationMode::CameraPan => "Camera Pan",
+                    NavigationMode::RowSlide => "Row Slide",
+                };
+                if let Err(err) = self.apply_live_config_inner(next, false, false) {
+                    tracing::warn!(
+                        target: "glyph_host::config",
+                        error = %err,
+                        "ToggleNavigationMode failed"
+                    );
+                } else {
+                    self.diagnostics
+                        .record("info", "wm", format!("navigation mode -> {label}"));
+                }
             }
             HostKeyCommand::ToggleSettings => {
                 if !self.settings.is_open() {

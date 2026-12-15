@@ -1272,8 +1272,11 @@ mod tests {
         assert_eq!(legacy.compose.overview_zoom, 0.55);
         assert_eq!(legacy.compose.fit_all_min_zoom, 0.18);
 
-        // Valid patch updates all 5 fields cleanly.
+        // Valid patch updates all 5 fields cleanly (plus wm.navigation_mode).
         let patch = StageConfigPatch::from_json_value(serde_json::json!({
+            "wm": {
+                "navigation_mode": "row_slide"
+            },
             "compose": {
                 "perspective_yaw_deg": 22.0,
                 "perspective_pitch_deg": -24.0,
@@ -1284,6 +1287,15 @@ mod tests {
         }))
         .expect("valid compose framing patch");
         let merged = patch.apply_to(&base).expect("apply valid compose framing");
+        assert_eq!(base.wm.navigation_mode, glyph_wm::NavigationMode::CameraPan);
+        assert_eq!(
+            legacy.wm.navigation_mode,
+            glyph_wm::NavigationMode::CameraPan
+        );
+        assert_eq!(
+            merged.wm.navigation_mode,
+            glyph_wm::NavigationMode::RowSlide
+        );
         assert_eq!(merged.compose.perspective_yaw_deg, 22.0);
         assert_eq!(merged.compose.perspective_pitch_deg, -24.0);
         assert_eq!(merged.compose.perspective_rows, 3.8);

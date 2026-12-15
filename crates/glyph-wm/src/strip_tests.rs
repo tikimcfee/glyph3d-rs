@@ -819,3 +819,109 @@ fn horizontal_split_stacks_top_bottom_and_untabs_tabbed_column() {
     close(placed[0].rect.height, placed[1].rect.height);
     close(placed[1].rect.y, placed[0].rect.bottom() + GAP);
 }
+
+#[test]
+fn closing_split_columns_reverts_widths_and_keeps_offscreen_right_column_offscreen() {
+    let inp = input(Centering::OnOverflow); // VIEW = (1000, 600), GAP = 10, PAD = 10
+
+    // Case 1a & 1b: Full-width A with off-screen X to its right -> Mod+D -> [A 50%, B 50%, X 50%].
+    // Closing B reverts A to FullWidth and keeps X strictly off-screen (>= VIEW.0)!
+    let mut s = strip(2); // [A=w(1), X=w(2)]
+    s.toggle_full_width();
+    assert!(s.columns[0].full_width);
+    assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3, "X starts off-screen");
+
+    s.insert_split_window(w(3), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(ids(&s), vec![vec![1], vec![3], vec![2]]);
+    assert!(!s.columns[0].full_width);
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
+    close(s.view_target(inp, 0.0), 0.0);
+
+    // Close split-born B (w(3)): A reverts to FullWidth, focus stays on A, view_offset stays 0, X stays off-screen!
+    assert!(s.remove(w(3)));
+    assert_eq!(ids(&s), vec![vec![1], vec![2]]);
+    assert_eq!(s.active_pane(), Some(w(1)));
+    assert!(s.columns[0].full_width);
+    assert_eq!(s.columns[0].split_group, None);
+    close(s.view_target(inp, 0.0), 0.0);
+    assert!(
+        rect_of(&s, 2).x >= VIEW.0 - 1e-3,
+        "off-screen X must NOT pull into viewport after closing B: {:?}",
+        rect_of(&s, 2)
+    );
+
+    // Focus-switched 1-level split: [A, B, X] -> focus(A) -> focus(B) (clears prev_on_removal) ->
+    // close B must STILL focus surviving peer A, never jumping to off-screen X!
+    s.insert_split_window(w(7), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
+    s.focus(w(1));
+    s.focus(w(7));
+    assert_eq!(s.prev_on_removal, None);
+    assert!(s.remove(w(7)));
+    assert_eq!(s.active_pane(), Some(w(1)));
+    assert!(s.columns[0].full_width);
+    close(s.view_target(inp, 0.0), 0.0);
+    assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3);
+
+    // Case 1b: Re-split A -> [A, B, X], then close ORIGINAL A -> sole survivor B reverts to FullWidth!
+    s.insert_split_window(w(4), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert!(s.remove(w(1)));
+    assert_eq!(ids(&s), vec![vec![4], vec![2]]);
+    assert_eq!(s.active_pane(), Some(w(4)));
+    assert!(s.columns[0].full_width);
+    assert_eq!(s.columns[0].split_group, None);
+    close(s.view_target(inp, 0.0), 0.0);
+    assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3);
+
+    // Case 2: 1 (FullWidth) -> Mod+D -> 2 (50/50) -> Mod+D -> 3 (33/33/33) -> close C -> 50/50 -> close B -> FullWidth!
+    s.insert_split_window(w(5), Some(w(4)), SplitPlacement::Vertical, inp, 0.0, true);
+    s.insert_split_window(w(6), Some(w(5)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(1.0 / 3.0));
+    assert_eq!(s.columns[1].width, ColumnWidth::Proportion(1.0 / 3.0));
+    assert_eq!(s.columns[2].width, ColumnWidth::Proportion(1.0 / 3.0));
+    assert!(s.remove(w(6)));
+    assert_eq!(s.active_pane(), Some(w(5)));
+    assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
+    close(s.view_target(inp, 0.0), 0.0);
+    assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3);
+    assert!(s.remove(w(5)));
+    assert_eq!(
+        s.active_pane(),
+        Some(w(4)),
+        "closing 2nd split must focus surviving split peer w(4), not off-screen X"
+    );
+    assert!(s.columns[0].full_width);
+    assert_eq!(s.columns[0].split_group, None);
+    close(s.view_target(inp, 0.0), 0.0);
+    assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3);
+
+    // Case 3: Pre-existing [A 50%, B 50%, X 50%] -> Mod+D -> [A 33%, B 33%, C 33%, X 50%] -> close C
+    // restores A and B to their exact pre-split 50% | 50% and dissolves the group!
+    let mut s3 = strip(3); // [A=1, B=2, X=3] at 0.5
+    s3.focus(w(2));
+    s3.insert_split_window(w(4), Some(w(2)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(s3.columns[0].width, ColumnWidth::Proportion(1.0 / 3.0));
+    assert_eq!(s3.columns[1].width, ColumnWidth::Proportion(1.0 / 3.0));
+    assert_eq!(s3.columns[2].width, ColumnWidth::Proportion(1.0 / 3.0));
+    assert_eq!(s3.columns[3].width, ColumnWidth::Proportion(0.5));
+    assert!(s3.remove(w(4)));
+    assert_eq!(s3.columns[0].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s3.columns[1].width, ColumnWidth::Proportion(0.5));
+    assert_eq!(s3.columns[0].split_group, None);
+    assert_eq!(s3.columns[1].split_group, None);
+    close(s3.view_target(inp, 0.0), 0.0);
+    assert!(rect_of(&s3, 3).x >= VIEW.0 - 1e-3);
+
+    // Case 4: Explicit manual resize breaks split-group membership so closing a peer never
+    // overwrites the user's manual width!
+    let mut s4 = strip(1); // [A=1]
+    s4.toggle_full_width();
+    s4.insert_split_window(w(2), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
+    s4.focus(w(1));
+    s4.set_width(ColumnWidth::Fixed(320.0));
+    assert_eq!(s4.columns[0].split_group, None);
+    assert!(s4.remove(w(2)));
+    assert_eq!(s4.columns[0].width, ColumnWidth::Fixed(320.0));
+    assert!(!s4.columns[0].full_width);
+}
