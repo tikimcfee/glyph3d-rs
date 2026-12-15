@@ -838,9 +838,10 @@ fn closing_split_columns_reverts_widths_and_keeps_offscreen_right_column_offscre
     assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
     close(s.view_target(inp, 0.0), 0.0);
 
-    // Close split-born B (w(3)): A reverts to FullWidth, view_offset stays 0, X stays off-screen!
+    // Close split-born B (w(3)): A reverts to FullWidth, focus stays on A, view_offset stays 0, X stays off-screen!
     assert!(s.remove(w(3)));
     assert_eq!(ids(&s), vec![vec![1], vec![2]]);
+    assert_eq!(s.active_pane(), Some(w(1)));
     assert!(s.columns[0].full_width);
     assert_eq!(s.columns[0].split_group, None);
     close(s.view_target(inp, 0.0), 0.0);
@@ -850,10 +851,23 @@ fn closing_split_columns_reverts_widths_and_keeps_offscreen_right_column_offscre
         rect_of(&s, 2)
     );
 
+    // Focus-switched 1-level split: [A, B, X] -> focus(A) -> focus(B) (clears prev_on_removal) ->
+    // close B must STILL focus surviving peer A, never jumping to off-screen X!
+    s.insert_split_window(w(7), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
+    s.focus(w(1));
+    s.focus(w(7));
+    assert_eq!(s.prev_on_removal, None);
+    assert!(s.remove(w(7)));
+    assert_eq!(s.active_pane(), Some(w(1)));
+    assert!(s.columns[0].full_width);
+    close(s.view_target(inp, 0.0), 0.0);
+    assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3);
+
     // Case 1b: Re-split A -> [A, B, X], then close ORIGINAL A -> sole survivor B reverts to FullWidth!
     s.insert_split_window(w(4), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
     assert!(s.remove(w(1)));
     assert_eq!(ids(&s), vec![vec![4], vec![2]]);
+    assert_eq!(s.active_pane(), Some(w(4)));
     assert!(s.columns[0].full_width);
     assert_eq!(s.columns[0].split_group, None);
     close(s.view_target(inp, 0.0), 0.0);
@@ -866,13 +880,20 @@ fn closing_split_columns_reverts_widths_and_keeps_offscreen_right_column_offscre
     assert_eq!(s.columns[1].width, ColumnWidth::Proportion(1.0 / 3.0));
     assert_eq!(s.columns[2].width, ColumnWidth::Proportion(1.0 / 3.0));
     assert!(s.remove(w(6)));
+    assert_eq!(s.active_pane(), Some(w(5)));
     assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
     assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
     close(s.view_target(inp, 0.0), 0.0);
     assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3);
     assert!(s.remove(w(5)));
+    assert_eq!(
+        s.active_pane(),
+        Some(w(4)),
+        "closing 2nd split must focus surviving split peer w(4), not off-screen X"
+    );
     assert!(s.columns[0].full_width);
     assert_eq!(s.columns[0].split_group, None);
+    close(s.view_target(inp, 0.0), 0.0);
     assert!(rect_of(&s, 2).x >= VIEW.0 - 1e-3);
 
     // Case 3: Pre-existing [A 50%, B 50%, X 50%] -> Mod+D -> [A 33%, B 33%, C 33%, X 50%] -> close C

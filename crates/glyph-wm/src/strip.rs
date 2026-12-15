@@ -534,24 +534,46 @@ impl StripLayout {
             return true;
         }
         let removed_col = self.columns.remove(c);
-        if let Some(group) = removed_col.split_group {
+        // Record surviving peers of a vertical-split group BEFORE rebalancing dissolves it so
+        // closing a split column keeps focus inside its split group instead of jumping out onto
+        // an off-screen right neighbor.
+        let (split_peers, split_peer_focus) = if let Some(group) = removed_col.split_group {
+            let peers: Vec<usize> = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, col)| {
+                    col.split_group
+                        .filter(|g| g.group_id == group.group_id)
+                        .map(|_| i)
+                })
+                .collect();
+            let nearest_peer = peers
+                .iter()
+                .copied()
+                .rev()
+                .find(|&i| i < c)
+                .or_else(|| peers.iter().copied().find(|&i| i >= c));
             self.rebalance_split_group_after_removal(group);
-        }
+            (peers, nearest_peer)
+        } else {
+            (Vec::new(), None)
+        };
         let prev = self.prev_on_removal.take();
         self.came_from = None;
         if self.columns.is_empty() {
             self.active = 0;
         } else if c == self.active {
-            self.active = match prev {
-                Some(prev) if prev != c => {
-                    let target = if prev > c { prev - 1 } else { prev };
-                    if target < self.columns.len() {
-                        target
-                    } else {
-                        c.min(self.columns.len() - 1)
-                    }
-                }
-                _ => c.min(self.columns.len() - 1),
+            let prev_target = prev
+                .filter(|&p| p != c)
+                .map(|p| if p > c { p - 1 } else { p })
+                .filter(|&t| t < self.columns.len());
+            self.active = if let Some(peer) = split_peer_focus {
+                prev_target
+                    .filter(|t| split_peers.contains(t))
+                    .unwrap_or(peer)
+            } else {
+                prev_target.unwrap_or_else(|| c.min(self.columns.len() - 1))
             };
         } else {
             if c < self.active {

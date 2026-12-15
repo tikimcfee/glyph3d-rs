@@ -458,9 +458,7 @@ impl PropId {
             Self::DockWidth => "Expanded width of the Stage dock sidebar in logical pixels",
             Self::DockCollapsed => "Collapse the dock sidebar to its compact edge pull-tab",
             Self::DockMinimapVisible => "Show or hide the Stage workspace minimap overlay",
-            Self::WmNavigationMode => {
-                "Camera Pan moves the camera across fixed columns; Row Slide slides each row independently"
-            }
+            Self::WmNavigationMode => "Pan camera across fixed columns, or slide each row",
             Self::WmCentering => "When the horizontal strip scrolls to center focus",
             Self::AnimEnabled => "Enable smooth easing for moves, fades, and camera motion",
             Self::WmViewEaseRate => "Exponential rate (1/s) for workspace strip scrolling",
