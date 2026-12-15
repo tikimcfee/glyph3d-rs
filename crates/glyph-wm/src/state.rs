@@ -20,7 +20,8 @@ use crate::layer::{
     arrange_layers, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerZ, PlacedLayer,
 };
 use crate::layout::{
-    Centering, Direction, FocusResult, LayoutEngine, LayoutInput, PlacedWindow, SplitPlacement,
+    Centering, Direction, FocusResult, LayoutEngine, LayoutInput, NavigationMode, PlacedWindow,
+    SplitPlacement,
 };
 use crate::output::Output;
 use crate::seat::{HitTarget, PointerHit, Seat};
@@ -59,6 +60,7 @@ pub struct WmConfig {
     pub gap: f32,
     pub pad: f32,
     pub centering: Centering,
+    pub navigation_mode: NavigationMode,
     pub workspace_z_spacing: f32,
     pub workspace_y_spacing: f32,
     pub fullscreen_z_lift: f32,
@@ -74,6 +76,7 @@ impl Default for WmConfig {
             gap: 8.0,
             pad: 8.0,
             centering: Centering::OnOverflow,
+            navigation_mode: NavigationMode::CameraPan,
             workspace_z_spacing: 0.0,
             workspace_y_spacing: 120.0,
             fullscreen_z_lift: FULLSCREEN_Z_LIFT,
@@ -131,6 +134,7 @@ pub struct WmConfigPatch {
     pub gap: Option<f32>,
     pub pad: Option<f32>,
     pub centering: Option<Centering>,
+    pub navigation_mode: Option<NavigationMode>,
     pub workspace_z_spacing: Option<f32>,
     pub workspace_y_spacing: Option<f32>,
     pub fullscreen_z_lift: Option<f32>,
@@ -152,6 +156,9 @@ impl WmConfigPatch {
         }
         if let Some(v) = self.centering {
             next.centering = v;
+        }
+        if let Some(v) = self.navigation_mode {
+            next.navigation_mode = v;
         }
         if let Some(v) = self.workspace_z_spacing {
             next.workspace_z_spacing = v;
@@ -214,6 +221,7 @@ pub struct WmState {
     pub gap: f32,
     pub pad: f32,
     pub centering: Centering,
+    pub navigation_mode: NavigationMode,
     pub workspace_z_spacing: f32,
     pub workspace_y_spacing: f32,
     pub fullscreen_z_lift: f32,
@@ -259,6 +267,7 @@ impl WmState {
             gap: cfg.gap,
             pad: cfg.pad,
             centering: cfg.centering,
+            navigation_mode: cfg.navigation_mode,
             workspace_z_spacing: cfg.workspace_z_spacing,
             workspace_y_spacing: cfg.workspace_y_spacing,
             fullscreen_z_lift: cfg.fullscreen_z_lift,
@@ -359,8 +368,12 @@ impl WmState {
         let ws = self.workspaces.get(&workspace)?;
         let input = self.layout_input(ws.output);
         let hint = ws.layout.drag_hint_for(window, strip_pt, input)?;
+        let scroll_x = match self.navigation_mode {
+            NavigationMode::CameraPan => 0.0,
+            NavigationMode::RowSlide => ws.view_offset,
+        };
         Some(Rect2D::new(
-            ws.world_origin.x - ws.view_offset + hint.local_rect.x,
+            ws.world_origin.x - scroll_x + hint.local_rect.x,
             -ws.world_origin.y + hint.local_rect.y,
             hint.local_rect.width,
             hint.local_rect.height,
@@ -417,6 +430,24 @@ impl WmState {
         let ws = self.workspaces.get(&out.active_workspace)?;
         let input = self.layout_input(output);
         Some(self.output_anchor(ws, input))
+    }
+
+    /// Current eased horizontal scroll offset (`view_offset`) of `output`'s active workspace.
+    #[must_use]
+    pub fn active_view_offset(&self, output: OutputId) -> f32 {
+        self.outputs
+            .get(&output)
+            .and_then(|o| self.workspaces.get(&o.active_workspace))
+            .map_or(0.0, |ws| ws.view_offset)
+    }
+
+    /// Target horizontal scroll offset (`target_view_offset`) of `output`'s active workspace.
+    #[must_use]
+    pub fn active_target_view_offset(&self, output: OutputId) -> f32 {
+        self.outputs
+            .get(&output)
+            .and_then(|o| self.workspaces.get(&o.active_workspace))
+            .map_or(0.0, |ws| ws.target_view_offset)
     }
 
     /// Return the tab sibling window IDs if `window` sits in a tabbed column with 2+ panes.
@@ -1653,6 +1684,7 @@ impl WmState {
             gap: self.gap,
             pad: self.pad,
             centering: self.centering,
+            navigation_mode: self.navigation_mode,
             workspace_z_spacing: self.workspace_z_spacing,
             workspace_y_spacing: self.workspace_y_spacing,
             fullscreen_z_lift: self.fullscreen_z_lift,
@@ -1669,6 +1701,7 @@ impl WmState {
         self.gap = cfg.gap;
         self.pad = cfg.pad;
         self.centering = cfg.centering;
+        self.navigation_mode = cfg.navigation_mode;
         self.workspace_z_spacing = cfg.workspace_z_spacing;
         self.workspace_y_spacing = cfg.workspace_y_spacing;
         self.fullscreen_z_lift = cfg.fullscreen_z_lift;
@@ -1819,7 +1852,12 @@ impl WmState {
             .map(|(&id, w)| (id, w.bounds.depth))
             .collect();
         let depth_of = |id: WindowId| depths.get(&id).copied().unwrap_or(0.0);
-        let scrolled = ws.world_origin - Vec3::new(ws.view_offset, 0.0, 0.0);
+        let (scrolled, viewport_x_offset) = match self.navigation_mode {
+            NavigationMode::CameraPan => (ws.world_origin, ws.view_offset),
+            NavigationMode::RowSlide => {
+                (ws.world_origin - Vec3::new(ws.view_offset, 0.0, 0.0), 0.0)
+            }
+        };
         let mut placed = ws.layout.layout(input, scrolled, &depth_of);
         let anchor = self.output_anchor(ws, input);
         let presented = ws
@@ -1829,7 +1867,9 @@ impl WmState {
             if let Some(p) = placed.iter_mut().find(|p| p.id == fs) {
                 let local_rect = Rect2D::new(0.0, 0.0, out_size.0, out_size.1);
                 p.local_rect = local_rect;
-                p.pose = Transform3D::from_translation(anchor + Vec3::Z * self.fullscreen_z_lift);
+                p.pose = Transform3D::from_translation(
+                    anchor + Vec3::new(viewport_x_offset, 0.0, self.fullscreen_z_lift),
+                );
                 p.bounds = Bounds3D::volume(out_size.0, out_size.1, depth_of(fs));
                 p.clip = ClipBox::from_slab(p.pose, p.bounds);
                 p.shown = true;
@@ -1842,7 +1882,7 @@ impl WmState {
             let pose = Transform3D::from_translation(
                 anchor
                     + Vec3::new(
-                        rect.x,
+                        rect.x + viewport_x_offset,
                         -rect.y,
                         self.floating_z_lift + i as f32 * self.floating_z_step,
                     ),

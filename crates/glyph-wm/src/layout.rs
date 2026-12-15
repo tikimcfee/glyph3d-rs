@@ -58,6 +58,19 @@ pub enum Centering {
     OnOverflow,
 }
 
+/// How horizontal workspace navigation (`Mod+Left`/`Right`) moves focus across columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigationMode {
+    /// Default: windows stay pinned at fixed world X coordinates across all rows while the camera
+    /// pans smoothly across the spatial grid to focus the active window/viewport.
+    #[default]
+    CameraPan,
+    /// Per-row sliding strip: each workspace slides its own windows horizontally by `-view_offset`
+    /// while the camera stays anchored to the viewport origin.
+    RowSlide,
+}
+
 /// Result of directional focus navigation inside a workspace layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusResult {

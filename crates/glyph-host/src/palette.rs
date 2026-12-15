@@ -189,6 +189,11 @@ pub fn builtin_commands_with_dmabuf(
         cmd("Open Settings", ",", HostKeyCommand::ToggleSettings),
         cmd("Toggle Dock Sidebar", "B", HostKeyCommand::ToggleDock),
         cmd("Toggle Minimap", "M", HostKeyCommand::ToggleMinimap),
+        cmd(
+            "Toggle Navigation Mode (Camera Pan / Row Slide)",
+            "",
+            HostKeyCommand::ToggleNavigationMode,
+        ),
         cmd("Save Layout State", "", HostKeyCommand::SaveState),
         cmd("Refresh App Cache", "", HostKeyCommand::RefreshAppCache),
     ]
@@ -741,6 +746,7 @@ mod tests {
             "Launch Kate (Wayland)",
             "Launch mpv (Wayland)",
             "Reset Camera",
+            "Toggle Navigation Mode (Camera Pan / Row Slide)",
             "Save Layout State",
             "Refresh App Cache",
         ] {
@@ -802,7 +808,10 @@ mod tests {
         assert!(labels.iter().any(|l| l == "Toggle Perf HUD"));
         assert!(labels.iter().any(|l| l == "Toggle Dock Sidebar"));
         assert!(labels.iter().any(|l| l == "Toggle Minimap"));
-        assert_eq!(labels.len(), 8);
+        assert!(labels
+            .iter()
+            .any(|l| l == "Toggle Navigation Mode (Camera Pan / Row Slide)"));
+        assert_eq!(labels.len(), 9);
         type_str(&mut p, " full");
         assert_eq!(p.model().items[0].0, "Toggle Fullscreen");
         assert_eq!(p.model().items.len(), 1);

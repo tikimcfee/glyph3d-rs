@@ -153,7 +153,16 @@ fn focus_moves_across_columns_and_the_view_eases_after_it() {
     assert!(s.tick(1.0 / 60.0), "still easing");
     settle(&mut s);
     close(s.workspaces[&w1].view_offset, 495.0);
+    // In default `CameraPan`, tiled window `c` stays at its fixed world X (`1000.0`).
+    close(s.windows[&c].pose.translation.x, 1000.0);
+    // Switching to `RowSlide` slides `c` left by `view_offset` (`1000.0 - 495.0`).
+    let mut rs_cfg = s.config();
+    rs_cfg.navigation_mode = NavigationMode::RowSlide;
+    s.apply_config(rs_cfg).expect("RowSlide");
     close(s.windows[&c].pose.translation.x, 1000.0 - 495.0);
+    let mut cp_cfg = s.config();
+    cp_cfg.navigation_mode = NavigationMode::CameraPan;
+    s.apply_config(cp_cfg).expect("CameraPan");
     s.drain_effects();
     s.dispatch(WmAction::FocusFirst);
     assert_eq!(s.focused_window(), Some(a));
@@ -1045,12 +1054,14 @@ fn drag_hint_world_matches_window_pose_across_bar_scroll_and_rows() {
     let view_offset = s.workspaces[&w1].view_offset;
     assert!(view_offset > 0.0);
 
-    // Verify strip-to-world parity for a placed window `a`:
+    // Verify strip-to-world parity for placed window `a` in default `CameraPan` mode:
+    // tiled windows stay pinned at their true fixed world X (never subtracting `view_offset`).
+    assert_eq!(s.navigation_mode, NavigationMode::CameraPan);
     let ws1 = &s.workspaces[&w1];
     let win_a = &s.windows[&a];
     close(
         win_a.pose.translation.x,
-        ws1.world_origin.x - ws1.view_offset + win_a.local_rect.x,
+        ws1.world_origin.x + win_a.local_rect.x,
     );
     close(
         win_a.pose.translation.y,
@@ -1070,7 +1081,24 @@ fn drag_hint_world_matches_window_pose_across_bar_scroll_and_rows() {
     close(compose_world_tl.y, win_a.pose.translation.y);
     close(world_hint.width, win_a.local_rect.width);
 
-    // Also verify on a second workspace row (non-zero row_y offset).
+    // Switching to `RowSlide` slides tiled windows left by `-view_offset` and keeps drag_hint parity.
+    let mut rs_cfg = s.config();
+    rs_cfg.navigation_mode = NavigationMode::RowSlide;
+    s.apply_config(rs_cfg).expect("apply RowSlide");
+    let ws1_rs = &s.workspaces[&w1];
+    let win_a_rs = &s.windows[&a];
+    close(
+        win_a_rs.pose.translation.x,
+        ws1_rs.world_origin.x - ws1_rs.view_offset + win_a_rs.local_rect.x,
+    );
+    let rs_hint = s.drag_hint_world(c, w1, strip_pt).expect("rs drag hint");
+    close(rs_hint.x, win_a_rs.pose.translation.x);
+    close(-rs_hint.y, win_a_rs.pose.translation.y);
+
+    // Restore default `CameraPan` and verify on a second workspace row (non-zero row_y offset).
+    let mut cp_cfg = s.config();
+    cp_cfg.navigation_mode = NavigationMode::CameraPan;
+    s.apply_config(cp_cfg).expect("restore CameraPan");
     s.dispatch(WmAction::FocusWindow(b));
     s.dispatch(WmAction::MoveDir(Direction::Down));
     let w2 = ws_of(&s, b);
@@ -1472,4 +1500,71 @@ fn open_window_split_exits_fullscreen_and_fit_all_overview_toggles_cleanly() {
     assert!(s.outputs[&out].overview && s.outputs[&out].overview_fit_all);
     s.dispatch(WmAction::ToggleFitAllOverview);
     assert!(!s.outputs[&out].overview && !s.outputs[&out].overview_fit_all);
+}
+
+#[test]
+fn camera_pan_keeps_all_tiled_world_x_invariant_while_floating_and_fullscreen_follow_view_offset() {
+    let (mut s, out, ws) = wm();
+    assert_eq!(s.navigation_mode, NavigationMode::CameraPan);
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    let d = open(&mut s, 13);
+    let e = open(&mut s, 14);
+    let f = open(&mut s, 15);
+    settle(&mut s);
+
+    // Record true fixed world X of all 6 tiled columns while focused on col 5 (view_offset > 1500).
+    let vo_right = s.workspaces[&ws].view_offset;
+    assert!(
+        vo_right > 1500.0,
+        "expected large view_offset, got {vo_right}"
+    );
+    let xs_before: Vec<f32> = [a, b, c, d, e, f]
+        .iter()
+        .map(|w| s.windows[w].pose.translation.x)
+        .collect();
+
+    // Navigate back to col 0 (`Mod+Left` across strip): view_offset changes, EVERY tiled window's
+    // world X stays 100% invariant!
+    s.dispatch(WmAction::FocusWindow(a));
+    settle(&mut s);
+    assert!(
+        (s.workspaces[&ws].view_offset - vo_right).abs() > 1500.0,
+        "view_offset should move back toward col 0"
+    );
+    let xs_after: Vec<f32> = [a, b, c, d, e, f]
+        .iter()
+        .map(|w| s.windows[w].pose.translation.x)
+        .collect();
+    for (i, (x0, x1)) in xs_before.iter().zip(xs_after.iter()).enumerate() {
+        close(*x0, *x1);
+        assert!(i < 6);
+    }
+
+    // Float window `f` while viewing col 5 (view_offset > 1000): its world pose sits inside the
+    // panned viewport (`anchor.x + view_offset + rect.x`)!
+    s.dispatch(WmAction::FocusWindow(e));
+    s.dispatch(WmAction::FocusWindow(f));
+    settle(&mut s);
+    let vo_at_f = s.workspaces[&ws].view_offset;
+    s.dispatch(WmAction::ToggleFloating);
+    settle(&mut s);
+    let anchor = s.active_output_anchor(out).unwrap();
+    let f_rect = s.floating_rect(f).expect("f floating rect");
+    close(
+        s.windows[&f].pose.translation.x,
+        anchor.x + s.workspaces[&ws].view_offset + f_rect.x,
+    );
+    assert!(vo_at_f > 1000.0);
+
+    // Fullscreen window `e` at panned offset also sits at `anchor.x + view_offset`!
+    s.dispatch(WmAction::FocusWindow(e));
+    settle(&mut s);
+    s.dispatch(WmAction::ToggleFullscreen);
+    settle(&mut s);
+    close(
+        s.windows[&e].pose.translation.x,
+        anchor.x + s.workspaces[&ws].view_offset,
+    );
 }

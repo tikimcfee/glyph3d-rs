@@ -24,7 +24,7 @@ pub use ids::{ConfigureSerial, LayerSurfaceId, OutputId, SurfaceId, WindowId, Wo
 pub use layer::{KeyboardInteractivity, LayerAnchor, LayerSurface, LayerZ, PlacedLayer};
 pub use layout::{
     Centering, Direction, FocusResult, LayoutEngine, LayoutHint, LayoutInput, LayoutMode,
-    PlacedWindow, Side, SplitPlacement,
+    NavigationMode, PlacedWindow, Side, SplitPlacement,
 };
 pub use output::Output;
 pub use seat::{ChromePart, HitTarget, PointerHit, Seat, FAR_POINTER};
@@ -33,7 +33,8 @@ pub use store::{
     OutputSnapshot, StoreError, WindowSnapshot, WmSnapshot, WorkspaceSnapshot, STORE_VERSION,
 };
 pub use strip::{
-    Column, ColumnWidth, Display, InsertPosition, Pane, PaneHeight, PlacedPane, StripLayout,
+    Column, ColumnSplitGroup, ColumnWidth, Display, InsertPosition, Pane, PaneHeight, PlacedPane,
+    SavedColumnWidth, StripLayout,
 };
 pub use surface::{SizeConstraints, Window, WindowConfigure, WindowStateFlags};
 pub use workspace::Workspace;

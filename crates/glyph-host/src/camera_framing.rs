@@ -6,7 +6,7 @@
 
 use glam::Vec3;
 use glyph_compose::StageCamera;
-use glyph_wm::{CameraProjection, OutputId, Rect2D, WmState};
+use glyph_wm::{CameraProjection, NavigationMode, OutputId, Rect2D, WmState};
 
 use crate::live_config::ComposeConfig;
 
@@ -180,6 +180,52 @@ pub fn collect_output_unscrolled_bbox(wm: &WmState, output_id: OutputId) -> Opti
     })
 }
 
+/// World-space XY center of the focused visible non-floating window on `output_id`, if any.
+///
+/// Floating windows are intentionally excluded so dragging a floating window never causes the
+/// camera to chase the dragged window around in `NavigationMode::CameraPan`.
+#[must_use]
+fn focused_tiled_world_center(wm: &WmState, output_id: OutputId) -> Option<(f32, f32, f32)> {
+    let wid = wm.seat.keyboard_focus?;
+    let ws_id = wm.window_workspace.get(&wid)?;
+    let ws = wm.workspaces.get(ws_id)?;
+    if ws.output != output_id || ws.floating.contains(&wid) {
+        return None;
+    }
+    let win = wm.windows.get(&wid)?;
+    if !win.visible {
+        return None;
+    }
+    let cx = win.pose.translation.x + win.bounds.width * 0.5;
+    let cy = win.pose.translation.y - win.bounds.height * 0.5;
+    let cz = win.pose.translation.z;
+    if cx.is_finite() && cy.is_finite() && cz.is_finite() {
+        Some((cx, cy, cz))
+    } else {
+        None
+    }
+}
+
+/// Clamp `focus` along one axis inside a framed bounding interval `[min_v, max_v]` given
+/// half-visible extent `half_vis`:
+/// - When the entire interval fits (`span <= 2 * half_vis`), keep 100% of `[min_v, max_v]` inside
+///   view while sliding toward `focus` within any available slack.
+/// - When larger than the viewport (Fit-Most), clamp `focus` so zero outer margin is wasted.
+#[inline]
+fn clamp_axis_to_frame(focus: f32, min_v: f32, max_v: f32, half_vis: f32) -> f32 {
+    let span = (max_v - min_v).max(1.0);
+    let (lo, hi) = if span <= 2.0 * half_vis {
+        (max_v - half_vis, min_v + half_vis)
+    } else {
+        (min_v + half_vis, max_v - half_vis)
+    };
+    if lo <= hi {
+        focus.clamp(lo, hi)
+    } else {
+        (min_v + max_v) * 0.5
+    }
+}
+
 /// Distance at which a straight-on perspective camera (`yaw = 0`, `pitch = 0`) frames exactly
 /// `logical_h` world units vertically — used to seed the `Ortho -> Perspective` fly-out transition
 /// cleanly from 1:1 view without a harsh jump.
@@ -212,11 +258,12 @@ fn ortho_target_for_working_area(
 /// Compute `(target, zoom)` for standard 2D Orthographic mode (`1:1` normal view or `Mod+O`
 /// overview).
 ///
-/// Anchors directly on the active workspace's viewport items `(active_cx, active_cy)` centered
-/// symmetrically inside `working_area` (clearing the left/right dock). At `zoom = 1.0` this
-/// reduces identically to pixel-exact `1:1` mapping; in `Mod+O` overview it frames the active
-/// viewport items with neighboring rows/columns visible, keeps non-active rows stationary when
-/// sliding the active row, and smoothly tracks workspace switches.
+/// - In [`NavigationMode::CameraPan`] (default): `1:1` pans horizontally by the active
+///   workspace's `target_view_offset` across fixed world columns; `Mod+O` overview focuses
+///   directly on the focused tiled window's fixed world center (falling back to the panned
+///   viewport center) centered symmetrically inside `working_area`.
+/// - In [`NavigationMode::RowSlide`]: anchors symmetrically on `(active_cx, active_cy)` inside
+///   `working_area` so sliding one row leaves other rows pixel-locked.
 #[must_use]
 pub fn compute_ortho_camera(
     wm: &WmState,
@@ -239,18 +286,30 @@ pub fn compute_ortho_camera(
     };
     let active_cx = anchor.x + wa.x + wa.width * 0.5;
     let active_cy = anchor.y - wa.y - wa.height * 0.5;
-    let target =
-        ortho_target_for_working_area(active_cx, active_cy, anchor.z, logical_size, wa, zoom);
+    let (cx, cy) = match wm.navigation_mode {
+        NavigationMode::CameraPan => {
+            let panned_cx = active_cx + wm.active_target_view_offset(output_id);
+            if overview {
+                focused_tiled_world_center(wm, output_id)
+                    .map_or((panned_cx, active_cy), |(fx, fy, _)| (fx, fy))
+            } else {
+                (panned_cx, active_cy)
+            }
+        }
+        NavigationMode::RowSlide => (active_cx, active_cy),
+    };
+    let target = ortho_target_for_working_area(cx, cy, anchor.z, logical_size, wa, zoom);
     (target, zoom)
 }
 
 /// Compute `(target, zoom)` for Fit-All / Fit-Most 2D Orthographic Overview (`Mod+G`).
 ///
-/// Anchors horizontal focus stably on the viewport center `active_cx` and sizes zoom against the
-/// `view_offset`-invariant unscrolled extent around `active_cx`, so sliding any single row
-/// horizontally never drifts `camera.target.x` or `zoom` and never moves other rows on screen.
-/// Vertically tracks `active_cy` within the Fit-All / Fit-Most bounds so switching workspaces
-/// glides cleanly toward the active row whenever Fit-Most or vertical slack applies.
+/// - In [`NavigationMode::CameraPan`]: fits the true fixed world bounding box tightly inside
+///   `working_area` (with [`FIT_ALL_MARGIN_FRAC`] margin clearing the dock); when Fit-Most kicks
+///   in below `min_zoom`, tracks `(focused_wx, focused_wy)` smoothly with zero wasted margin.
+/// - In [`NavigationMode::RowSlide`]: anchors horizontal focus on `active_cx` and sizes zoom
+///   against the `view_offset`-invariant unscrolled extent so sliding one row never drifts other
+///   rows on screen.
 #[must_use]
 pub fn compute_fit_all_ortho(
     wm: &WmState,
@@ -268,40 +327,70 @@ pub fn compute_fit_all_ortho(
     let min_z = min_zoom.clamp(0.08, FIT_ALL_MAX_ZOOM);
     let active_cx = anchor.x + wa.x + wa.width * 0.5;
     let active_cy = anchor.y - wa.y - wa.height * 0.5;
-
-    let Some(bbox) = collect_output_unscrolled_bbox(wm, output_id) else {
-        let zoom = FIT_ALL_MAX_ZOOM;
-        return (
-            ortho_target_for_working_area(active_cx, active_cy, anchor.z, logical_size, wa, zoom),
-            zoom,
-        );
-    };
-
     let avail_w = (wa.width * (1.0 - 2.0 * FIT_ALL_MARGIN_FRAC)).max(1.0);
     let avail_h = (wa.height * (1.0 - 2.0 * FIT_ALL_MARGIN_FRAC)).max(1.0);
-    let max_half_x = (bbox.max_x - active_cx)
-        .abs()
-        .max((active_cx - bbox.min_x).abs())
-        .max(wa.width * 0.5);
-    let span_x = (2.0 * max_half_x).max(1.0);
-    let raw_zoom = (avail_w / span_x).min(avail_h / bbox.height());
-    let zoom = raw_zoom.clamp(min_z, FIT_ALL_MAX_ZOOM);
 
-    let half_vis_h = avail_h / (2.0 * zoom);
-    let (lo_y, hi_y) = if bbox.height() <= 2.0 * half_vis_h {
-        (bbox.max_y - half_vis_h, bbox.min_y + half_vis_h)
-    } else {
-        (bbox.min_y + half_vis_h, bbox.max_y - half_vis_h)
-    };
-    let cy = active_cy.clamp(lo_y, hi_y);
-
-    let target = ortho_target_for_working_area(active_cx, cy, anchor.z, logical_size, wa, zoom);
-    (target, zoom)
+    match wm.navigation_mode {
+        NavigationMode::CameraPan => {
+            let fallback_x = active_cx + wm.active_target_view_offset(output_id);
+            let Some(bbox) = collect_output_window_bbox(wm, output_id) else {
+                let zoom = FIT_ALL_MAX_ZOOM;
+                return (
+                    ortho_target_for_working_area(
+                        fallback_x,
+                        active_cy,
+                        anchor.z,
+                        logical_size,
+                        wa,
+                        zoom,
+                    ),
+                    zoom,
+                );
+            };
+            let raw_zoom = (avail_w / bbox.width()).min(avail_h / bbox.height());
+            let zoom = raw_zoom.clamp(min_z, FIT_ALL_MAX_ZOOM);
+            let half_vis_w = avail_w / (2.0 * zoom);
+            let half_vis_h = avail_h / (2.0 * zoom);
+            let (focus_x, focus_y) = focused_tiled_world_center(wm, output_id)
+                .map_or((fallback_x, active_cy), |(fx, fy, _)| (fx, fy));
+            let cx = clamp_axis_to_frame(focus_x, bbox.min_x, bbox.max_x, half_vis_w);
+            let cy = clamp_axis_to_frame(focus_y, bbox.min_y, bbox.max_y, half_vis_h);
+            let target = ortho_target_for_working_area(cx, cy, anchor.z, logical_size, wa, zoom);
+            (target, zoom)
+        }
+        NavigationMode::RowSlide => {
+            let Some(bbox) = collect_output_unscrolled_bbox(wm, output_id) else {
+                let zoom = FIT_ALL_MAX_ZOOM;
+                return (
+                    ortho_target_for_working_area(
+                        active_cx,
+                        active_cy,
+                        anchor.z,
+                        logical_size,
+                        wa,
+                        zoom,
+                    ),
+                    zoom,
+                );
+            };
+            let max_half_x = (bbox.max_x - active_cx)
+                .abs()
+                .max((active_cx - bbox.min_x).abs())
+                .max(wa.width * 0.5);
+            let span_x = (2.0 * max_half_x).max(1.0);
+            let raw_zoom = (avail_w / span_x).min(avail_h / bbox.height());
+            let zoom = raw_zoom.clamp(min_z, FIT_ALL_MAX_ZOOM);
+            let half_vis_h = avail_h / (2.0 * zoom);
+            let cy = clamp_axis_to_frame(active_cy, bbox.min_y, bbox.max_y, half_vis_h);
+            let target =
+                ortho_target_for_working_area(active_cx, cy, anchor.z, logical_size, wa, zoom);
+            (target, zoom)
+        }
+    }
 }
 
 /// Compute `(target, distance)` for Fit-All / Fit-Most when triggered in 3D Perspective mode,
-/// preserving `(yaw, pitch, fov_y)` with `view_offset`-invariant horizontal framing so sliding
-/// one row never shifts other rows.
+/// preserving `(yaw, pitch, fov_y)`.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -332,48 +421,63 @@ pub fn compute_fit_all_perspective(
     let active_cy = anchor.y - wa.y - wa.height * 0.5;
     let wa_cx = wa.x + wa.width * 0.5;
     let vp_cx = vp_w * 0.5;
-
-    let Some(bbox) = collect_output_unscrolled_bbox(wm, output_id) else {
-        let d = (wa.height * 1.4 / (2.0 * half_tan)).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
-        let world_per_px = (2.0 * d * half_tan) / vp_h;
-        let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
-        return (Vec3::new(active_cx - dock_shift_x, active_cy, anchor.z), d);
-    };
-
     let wa_h_frac = (wa.height / vp_h).clamp(0.1, 1.0);
     let wa_aspect = (wa.width / vp_h).max(0.1);
     let margin = 1.0 / (1.0 - 2.0 * FIT_ALL_MARGIN_FRAC);
-    let max_half_x = (bbox.max_x - active_cx)
-        .abs()
-        .max((active_cx - bbox.min_x).abs())
-        .max(wa.width * 0.5);
-    let span_x = (2.0 * max_half_x).max(1.0);
-    let d_h = (bbox.height() * margin) / (2.0 * half_tan * wa_h_frac);
-    let d_w = (span_x * margin) / (2.0 * half_tan * wa_aspect);
-    let distance = d_h.max(d_w).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
-
-    let half_vis_h = distance * half_tan * wa_h_frac / margin;
-    let (lo_y, hi_y) = if bbox.height() <= 2.0 * half_vis_h {
-        (bbox.max_y - half_vis_h, bbox.min_y + half_vis_h)
-    } else {
-        (bbox.min_y + half_vis_h, bbox.max_y - half_vis_h)
-    };
-    let cy = active_cy.clamp(lo_y, hi_y);
-
-    let world_per_px = (2.0 * distance * half_tan) / vp_h;
-    let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
     let _ = pitch;
-    (Vec3::new(active_cx - dock_shift_x, cy, anchor.z), distance)
+
+    match wm.navigation_mode {
+        NavigationMode::CameraPan => {
+            let fallback_x = active_cx + wm.active_target_view_offset(output_id);
+            let Some(bbox) = collect_output_window_bbox(wm, output_id) else {
+                let d = (wa.height * 1.4 / (2.0 * half_tan)).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
+                let world_per_px = (2.0 * d * half_tan) / vp_h;
+                let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
+                return (Vec3::new(fallback_x - dock_shift_x, active_cy, anchor.z), d);
+            };
+            let d_h = (bbox.height() * margin) / (2.0 * half_tan * wa_h_frac);
+            let d_w = (bbox.width() * margin) / (2.0 * half_tan * wa_aspect);
+            let distance = d_h.max(d_w).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
+            let half_vis_h = distance * half_tan * wa_h_frac / margin;
+            let half_vis_w = distance * half_tan * wa_aspect / margin;
+            let (focus_x, focus_y) = focused_tiled_world_center(wm, output_id)
+                .map_or((fallback_x, active_cy), |(fx, fy, _)| (fx, fy));
+            let cx = clamp_axis_to_frame(focus_x, bbox.min_x, bbox.max_x, half_vis_w);
+            let cy = clamp_axis_to_frame(focus_y, bbox.min_y, bbox.max_y, half_vis_h);
+            let world_per_px = (2.0 * distance * half_tan) / vp_h;
+            let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
+            (Vec3::new(cx - dock_shift_x, cy, anchor.z), distance)
+        }
+        NavigationMode::RowSlide => {
+            let Some(bbox) = collect_output_unscrolled_bbox(wm, output_id) else {
+                let d = (wa.height * 1.4 / (2.0 * half_tan)).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
+                let world_per_px = (2.0 * d * half_tan) / vp_h;
+                let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
+                return (Vec3::new(active_cx - dock_shift_x, active_cy, anchor.z), d);
+            };
+            let max_half_x = (bbox.max_x - active_cx)
+                .abs()
+                .max((active_cx - bbox.min_x).abs())
+                .max(wa.width * 0.5);
+            let span_x = (2.0 * max_half_x).max(1.0);
+            let d_h = (bbox.height() * margin) / (2.0 * half_tan * wa_h_frac);
+            let d_w = (span_x * margin) / (2.0 * half_tan * wa_aspect);
+            let distance = d_h.max(d_w).clamp(PERSPECTIVE_MIN_DISTANCE, max_d);
+            let half_vis_h = distance * half_tan * wa_h_frac / margin;
+            let cy = clamp_axis_to_frame(active_cy, bbox.min_y, bbox.max_y, half_vis_h);
+            let world_per_px = (2.0 * distance * half_tan) / vp_h;
+            let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
+            (Vec3::new(active_cx - dock_shift_x, cy, anchor.z), distance)
+        }
+    }
 }
 
 /// Compute the default 3D Perspective landing camera (`Mod+3` / `Mod+P` and `Mod+0` reset in 3D):
 ///
 /// - Eye positioned **above** (`pitch < 0`) and **to the right** (`yaw > 0`), looking **down and
 ///   to the left** across the workspace grid.
-/// - Pulled back to frame `cfg.perspective_rows` (~3–4 rows × ~2–3 columns) focused directly on
-///   the active workspace's viewport items and shifted horizontally to clear the dock exclusive
-///   zone, so sliding the active row never moves other rows and switching workspaces glides
-///   smoothly to the active row.
+/// - Pulled back to frame `cfg.perspective_rows` (~3–4 rows × ~2–3 columns) focused on the active
+///   window/viewport and shifted horizontally to clear the dock exclusive zone.
 #[must_use]
 pub fn compute_perspective_landing(
     wm: &WmState,
@@ -415,12 +519,14 @@ pub fn compute_perspective_landing(
     }
 }
 
-/// Compute the viewport-focused 3D perspective `target` for `output_id` at `(yaw, pitch, distance)`.
+/// Compute the 3D perspective `target` for `output_id` at `(yaw, pitch, distance)`.
 ///
-/// Anchors directly on the active workspace's viewport center `(active_cx, active_cy, anchor.z)`
-/// shifted to clear the dock exclusive zone (`working_area`). Independent of every workspace's
-/// horizontal `view_offset` so sliding one row never drifts the camera or moves other rows, while
-/// switching workspaces glides smoothly to keep the active workspace's viewport items centered.
+/// - In [`NavigationMode::CameraPan`] (default): focuses directly on the focused tiled window's
+///   true world center `(focused_wx, focused_wy)` (falling back to `(active_cx + target_view_offset,
+///   active_cy)` when empty or floating), so `Mod+Left`/`Right` smoothly flies the 3D camera
+///   across the fixed multi-row grid without moving any window.
+/// - In [`NavigationMode::RowSlide`]: anchors on `(active_cx, active_cy, anchor.z)` so sliding
+///   one row leaves other rows pixel-locked while workspace switches glide smoothly between rows.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -448,6 +554,14 @@ pub fn compute_perspective_target(
 
     let active_cx = anchor.x + wa.x + wa.width * 0.5;
     let active_cy = anchor.y - wa.y - wa.height * 0.5;
+    let (cx, cy) = match wm.navigation_mode {
+        NavigationMode::CameraPan => {
+            let panned_cx = active_cx + wm.active_target_view_offset(output_id);
+            focused_tiled_world_center(wm, output_id)
+                .map_or((panned_cx, active_cy), |(fx, fy, _)| (fx, fy))
+        }
+        NavigationMode::RowSlide => (active_cx, active_cy),
+    };
 
     let wa_cx = wa.x + wa.width * 0.5;
     let vp_cx = vp_w * 0.5;
@@ -455,7 +569,7 @@ pub fn compute_perspective_target(
     let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
     let _ = pitch;
 
-    Vec3::new(active_cx - dock_shift_x, active_cy, anchor.z)
+    Vec3::new(cx - dock_shift_x, cy, anchor.z)
 }
 
 #[cfg(test)]
@@ -706,6 +820,9 @@ mod tests {
     #[test]
     fn sliding_row_zero_never_moves_other_rows_and_switching_rows_moves_camera_focus() {
         let (mut wm, out) = wm_with_dock(240.0);
+        let mut rs_cfg = wm.config();
+        rs_cfg.navigation_mode = NavigationMode::RowSlide;
+        wm.apply_config(rs_cfg).expect("enable RowSlide");
         let mut sid = 1u64;
         // Build 3 rows x 3 columns (each 50% width so each row overflows and scrolls horizontally).
         let mut rows_wins: Vec<Vec<glyph_wm::WindowId>> = Vec::new();
@@ -910,5 +1027,120 @@ mod tests {
                 && (p3_px.y - (wa.y + wa.height * 0.5)).abs() < 15.0,
             "Mod+3 Row 2 viewport center should project near working_area center: {p3_px:?}"
         );
+    }
+
+    #[test]
+    fn camera_pan_flies_camera_across_fixed_world_columns_and_hit_tests_at_far_x() {
+        use glyph_wm::HitTarget;
+
+        let (mut wm, out) = wm_with_dock(240.0);
+        assert_eq!(wm.navigation_mode, NavigationMode::CameraPan);
+        let mut sid = 1u64;
+        // 3 rows x 6 columns -> col 5 sits past world x = 3200!
+        let mut grid: Vec<Vec<glyph_wm::WindowId>> = Vec::new();
+        for row in 0..3 {
+            if row > 0 {
+                wm.dispatch(WmAction::CreateWorkspace {
+                    output: out,
+                    name: format!("ws-{}", row + 1),
+                });
+            }
+            let mut row_wins = Vec::new();
+            for _ in 0..6 {
+                let wid = wm
+                    .open_window(WindowSpec::new(SurfaceId(sid), format!("w{sid}"), "term"))
+                    .unwrap();
+                row_wins.push(wid);
+                sid += 1;
+            }
+            grid.push(row_wins);
+        }
+        wm.dispatch(WmAction::FocusWindow(grid[0][0]));
+        wm.snap_views();
+
+        let vp = (1440.0, 900.0);
+        let wa = wm.working_area(out);
+        let cfg = ComposeConfig::default();
+        let fov = StageCamera::default().fov_y;
+
+        // Record true fixed world X of EVERY window across all 3 rows before navigating right.
+        let all_x_before: Vec<f32> = grid
+            .iter()
+            .flatten()
+            .map(|w| wm.windows[w].pose.translation.x)
+            .collect();
+        let (o1_t0, _) = compute_ortho_camera(&wm, out, vp, wa, false, cfg.overview_zoom);
+        let (ov_t0, _) = compute_ortho_camera(&wm, out, vp, wa, true, cfg.overview_zoom);
+        let p3_0 = compute_perspective_landing(&wm, out, vp, wa, &cfg, fov);
+
+        // Navigate across the strip to Row 0 Col 5 (world x > 3000!).
+        let far_win = grid[0][5];
+        assert!(wm.windows[&far_win].pose.translation.x > 2400.0);
+        wm.dispatch(WmAction::FocusWindow(far_win));
+        wm.snap_views();
+
+        // 1. ZERO windows moved in world X!
+        let all_x_after: Vec<f32> = grid
+            .iter()
+            .flatten()
+            .map(|w| wm.windows[w].pose.translation.x)
+            .collect();
+        for (i, (x0, x1)) in all_x_before.iter().zip(all_x_after.iter()).enumerate() {
+            assert!(
+                (*x0 - *x1).abs() < 1e-4,
+                "CameraPan must NEVER shift window {i} world X: {x0} -> {x1}"
+            );
+        }
+
+        // 2. Camera target.x moved right by > 2000 world units across 1:1 Ortho, Mod+O, and Mod+3!
+        let (o1_t1, o1_z1) = compute_ortho_camera(&wm, out, vp, wa, false, cfg.overview_zoom);
+        let (ov_t1, ov_z1) = compute_ortho_camera(&wm, out, vp, wa, true, cfg.overview_zoom);
+        let p3_1 = compute_perspective_landing(&wm, out, vp, wa, &cfg, fov);
+        assert!(o1_t1.x > o1_t0.x + 2000.0, "1:1 ortho camera panned");
+        assert!(ov_t1.x > ov_t0.x + 2000.0, "Mod+O camera panned");
+        assert!(
+            p3_1.target.x > p3_0.target.x + 2000.0,
+            "Mod+3 camera panned"
+        );
+
+        // 3. Ray picking / pointer hit-testing works accurately on far_win (world_x > 2400)
+        //    in 1:1 Ortho, Mod+O Overview, AND Mod+3 3D Perspective!
+        let fw = &wm.windows[&far_win];
+        let far_center = Vec3::new(
+            fw.pose.translation.x + fw.bounds.width * 0.5,
+            fw.pose.translation.y - fw.bounds.height * 0.5,
+            fw.pose.translation.z,
+        );
+        let o1_cam = StageCamera {
+            projection: CameraProjection::Ortho,
+            target: o1_t1,
+            zoom: o1_z1,
+            ..StageCamera::default()
+        };
+        let ov_cam = StageCamera {
+            projection: CameraProjection::Ortho,
+            target: ov_t1,
+            zoom: ov_z1,
+            ..StageCamera::default()
+        };
+        for (label, cam, proj) in [
+            ("1:1 Ortho", o1_cam, CameraProjection::Ortho),
+            ("Mod+O", ov_cam, CameraProjection::Ortho),
+            ("Mod+3", p3_1, CameraProjection::Perspective),
+        ] {
+            wm.dispatch(WmAction::SetProjection(proj));
+            let px = ndc_to_px(cam.view_proj(vp).project_point3(far_center), vp);
+            assert!(
+                wa.contains(px),
+                "{label}: far window center {px:?} must land inside working_area {wa:?}"
+            );
+            let ray = cam.screen_ray(px, vp);
+            let hit = wm.hit_test_ray(out, ray);
+            assert_eq!(
+                hit.target,
+                HitTarget::Window(far_win),
+                "{label}: ray pick at {px:?} must hit far_win"
+            );
+        }
     }
 }

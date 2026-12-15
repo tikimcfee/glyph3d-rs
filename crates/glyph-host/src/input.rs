@@ -60,6 +60,8 @@ pub enum HostKeyCommand {
     ToggleDock,
     /// Show or hide the Stage minimap overlay (`Mod+M`).
     ToggleMinimap,
+    /// Toggle horizontal navigation mode between Camera Pan (default) and Row Slide.
+    ToggleNavigationMode,
 }
 
 /// Convert `winit::keyboard::ModifiersState` into `glyph_port::Modifiers`.
@@ -1597,13 +1599,13 @@ mod tests {
                 break;
             }
         }
-        let anchor = wm.active_output_anchor(out_id).expect("anchor");
+        // Default `CameraPan`: camera pans to `target_view_offset` while windows stay fixed in world X.
+        let wa = wm.working_area(out_id);
+        let (target, zoom) =
+            crate::camera_framing::compute_ortho_camera(&wm, out_id, viewport, wa, false, 0.55);
         let mut cam = default_camera_for_viewport(viewport);
-        cam.target = glam::Vec3::new(
-            anchor.x + viewport.0 * 0.5,
-            anchor.y - viewport.1 * 0.5,
-            anchor.z,
-        );
+        cam.target = target;
+        cam.zoom = zoom;
         // Active third window must land cleanly inside the viewport and below the 28px top bar.
         let win3 = &wm.windows[&w3];
         let ray = cam.screen_ray(Vec2::new(viewport.0 * 0.6, 120.0), viewport);
@@ -1614,9 +1616,22 @@ mod tests {
             "tiled window top ({}) must stay below 28px status bar",
             -win3.pose.translation.y
         );
-        // And w1 scrolled left by exactly 1x view_offset, not 2x.
         let win1 = &wm.windows[&w1];
         assert!(win1.pose.translation.x < win3.pose.translation.x);
+
+        // Switching to `RowSlide` slides windows left by `-view_offset` while camera stays at anchor.
+        let mut rs_cfg = wm.config();
+        rs_cfg.navigation_mode = glyph_wm::NavigationMode::RowSlide;
+        wm.apply_config(rs_cfg).expect("apply RowSlide");
+        let (rs_target, rs_zoom) =
+            crate::camera_framing::compute_ortho_camera(&wm, out_id, viewport, wa, false, 0.55);
+        cam.target = rs_target;
+        cam.zoom = rs_zoom;
+        let ray_rs = cam.screen_ray(Vec2::new(viewport.0 * 0.6, 120.0), viewport);
+        assert_eq!(
+            wm.hit_test_ray(out_id, ray_rs).target,
+            HitTarget::Window(w3)
+        );
     }
 
     #[test]

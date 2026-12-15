@@ -16,7 +16,7 @@ use glyph_ui::{
     SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem, ThemeTokens,
     UiDrawList, SETTINGS_DEFAULT_SIZE,
 };
-use glyph_wm::{Centering, Rect2D};
+use glyph_wm::{Centering, NavigationMode, Rect2D};
 use winit::keyboard::{Key, KeyCode, NamedKey};
 use winit::window::CursorIcon;
 
@@ -142,7 +142,7 @@ impl SettingsTab {
     }
 }
 
-/// Every configurable Stage property exposed across the property tabs (49 `StageLiveConfig`
+/// Every configurable Stage property exposed across the property tabs (50 `StageLiveConfig`
 /// properties covering colors, theme, geometry, 3D/overview camera framing, WM layout, primary
 /// modifier, dock sidebar, animation, and behavior).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,12 +184,13 @@ pub enum PropId {
     ComposeOverviewZoom,
     ComposeFitAllMinZoom,
 
-    // Behavior & Dock (16)
+    // Behavior & Dock (17)
     KeybindWmMod,
     DockSide,
     DockWidth,
     DockCollapsed,
     DockMinimapVisible,
+    WmNavigationMode,
     WmCentering,
     AnimEnabled,
     WmViewEaseRate,
@@ -256,12 +257,13 @@ impl PropId {
         Self::ComposeFitAllMinZoom,
     ];
 
-    const BEHAVIOR_PROPS: [Self; 16] = [
+    const BEHAVIOR_PROPS: [Self; 17] = [
         Self::KeybindWmMod,
         Self::DockSide,
         Self::DockWidth,
         Self::DockCollapsed,
         Self::DockMinimapVisible,
+        Self::WmNavigationMode,
         Self::WmCentering,
         Self::AnimEnabled,
         Self::WmViewEaseRate,
@@ -326,6 +328,7 @@ impl PropId {
             Self::DockWidth => "dock.width",
             Self::DockCollapsed => "dock.collapsed",
             Self::DockMinimapVisible => "dock.minimap_visible",
+            Self::WmNavigationMode => "wm.navigation_mode",
             Self::WmCentering => "wm.centering",
             Self::AnimEnabled => "anim.enabled",
             Self::WmViewEaseRate => "wm.view_ease_rate",
@@ -391,6 +394,7 @@ impl PropId {
             Self::DockWidth => "Dock Sidebar Width",
             Self::DockCollapsed => "Collapse Dock Sidebar",
             Self::DockMinimapVisible => "Show Workspace Minimap",
+            Self::WmNavigationMode => "Navigation Mode",
             Self::WmCentering => "Strip Centering Mode",
             Self::AnimEnabled => "Smooth Animations",
             Self::WmViewEaseRate => "Strip Scroll Ease Rate",
@@ -454,6 +458,9 @@ impl PropId {
             Self::DockWidth => "Expanded width of the Stage dock sidebar in logical pixels",
             Self::DockCollapsed => "Collapse the dock sidebar to its compact edge pull-tab",
             Self::DockMinimapVisible => "Show or hide the Stage workspace minimap overlay",
+            Self::WmNavigationMode => {
+                "Camera Pan moves the camera across fixed columns; Row Slide slides each row independently"
+            }
             Self::WmCentering => "When the horizontal strip scrolls to center focus",
             Self::AnimEnabled => "Enable smooth easing for moves, fades, and camera motion",
             Self::WmViewEaseRate => "Exponential rate (1/s) for workspace strip scrolling",
@@ -470,9 +477,11 @@ impl PropId {
 
     const fn kind(self) -> PropKind {
         match self {
-            Self::ThemePreset | Self::KeybindWmMod | Self::DockSide | Self::WmCentering => {
-                PropKind::Enum
-            }
+            Self::ThemePreset
+            | Self::KeybindWmMod
+            | Self::DockSide
+            | Self::WmNavigationMode
+            | Self::WmCentering => PropKind::Enum,
             Self::ComposeFloorGrid
             | Self::DockCollapsed
             | Self::DockMinimapVisible
@@ -762,6 +771,7 @@ impl PropId {
             Self::DockCollapsed => cfg.dock.collapsed != defaults.dock.collapsed,
             Self::DockMinimapVisible => cfg.dock.minimap_visible != defaults.dock.minimap_visible,
             Self::AnimEnabled => cfg.anim.enabled != defaults.anim.enabled,
+            Self::WmNavigationMode => cfg.wm.navigation_mode != defaults.wm.navigation_mode,
             Self::WmCentering => cfg.wm.centering != defaults.wm.centering,
             _ => {
                 if let (Some(a), Some(b)) = (self.get_color(cfg), self.get_color(&base)) {
@@ -815,6 +825,11 @@ impl PropId {
                     Self::DockSide => match cfg.dock.side {
                         DockSide::Left => "Left",
                         DockSide::Right => "Right",
+                    }
+                    .to_owned(),
+                    Self::WmNavigationMode => match cfg.wm.navigation_mode {
+                        NavigationMode::CameraPan => "Camera Pan",
+                        NavigationMode::RowSlide => "Row Slide",
                     }
                     .to_owned(),
                     Self::WmCentering => match cfg.wm.centering {
@@ -921,6 +936,13 @@ impl PropId {
                 cfg.dock.side = match cfg.dock.side {
                     DockSide::Left => DockSide::Right,
                     DockSide::Right => DockSide::Left,
+                };
+                true
+            }
+            Self::WmNavigationMode => {
+                cfg.wm.navigation_mode = match cfg.wm.navigation_mode {
+                    NavigationMode::CameraPan => NavigationMode::RowSlide,
+                    NavigationMode::RowSlide => NavigationMode::CameraPan,
                 };
                 true
             }
@@ -1033,6 +1055,10 @@ impl PropId {
                     DockSide::Left => "Left".to_owned(),
                     DockSide::Right => "Right".to_owned(),
                 },
+                Self::WmNavigationMode => match cfg.wm.navigation_mode {
+                    NavigationMode::CameraPan => "Camera Pan camera_pan".to_owned(),
+                    NavigationMode::RowSlide => "Row Slide row_slide".to_owned(),
+                },
                 Self::WmCentering => match cfg.wm.centering {
                     Centering::Never => "Never".to_owned(),
                     Centering::OnOverflow => "On Overflow on_overflow".to_owned(),
@@ -1067,6 +1093,7 @@ impl PropId {
             Self::DockCollapsed => cfg.dock.collapsed = defaults.dock.collapsed,
             Self::DockMinimapVisible => cfg.dock.minimap_visible = defaults.dock.minimap_visible,
             Self::AnimEnabled => cfg.anim.enabled = defaults.anim.enabled,
+            Self::WmNavigationMode => cfg.wm.navigation_mode = defaults.wm.navigation_mode,
             Self::WmCentering => cfg.wm.centering = defaults.wm.centering,
             _ => {
                 if let Some(c) = self.get_color(&base) {
@@ -3197,8 +3224,29 @@ mod tests {
         cfg = *next;
         assert!((cfg.wm.gap - 10.0).abs() < 1e-3);
 
-        // 4. Behavior tab: bool toggle flips anim.enabled.
+        // 4. Behavior tab: enum toggle flips wm.navigation_mode, scroll reveals anim.enabled bool toggle.
         win.open_tab(SettingsTab::Behavior);
+        let (_, nav_next) = click_hit(
+            &mut win,
+            "settings:prop:next:wm.navigation_mode",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let SettingsOutcome::ApplyConfig { next, .. } = nav_next else {
+            panic!("expected ApplyConfig on wm.navigation_mode next");
+        };
+        cfg = *next;
+        assert_eq!(cfg.wm.navigation_mode, NavigationMode::RowSlide);
+        let (rect, _) = win.build_draw_list(viewport, &cfg, &reg, &theme, None);
+        win.handle_scroll(
+            Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
+            viewport,
+            -2.0,
+            &cfg,
+            &reg,
+        );
         let (_, tog) = click_hit(
             &mut win,
             "settings:prop:toggle:anim.enabled",
@@ -4432,5 +4480,40 @@ mod tests {
             .hit_boxes
             .iter()
             .any(|h| h.id == "settings:prop:inc:compose.perspective_yaw_deg"));
+
+        // Clear and search "navigation" surfaces `wm.navigation_mode`, and stepping cycles
+        // Camera Pan <-> Row Slide cleanly.
+        let mut cfg = cfg;
+        let _ = click_hit(
+            &mut win,
+            "settings:search:clear",
+            (1440.0, 900.0),
+            &cfg,
+            &reg,
+            &theme,
+        );
+        let _ = win.handle_text("navigation");
+        let (_, dl_nav) = win.build_draw_list((1440.0, 900.0), &cfg, &reg, &theme, None);
+        validate_draw_list(&dl_nav).expect("navigation search valid");
+        assert!(dl_nav
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "settings:prop:next:wm.navigation_mode"));
+        let (_, outcome) = click_hit(
+            &mut win,
+            "settings:prop:next:wm.navigation_mode",
+            (1440.0, 900.0),
+            &cfg,
+            &reg,
+            &theme,
+        );
+        match outcome {
+            SettingsOutcome::ApplyConfig { next, .. } => {
+                assert_eq!(next.wm.navigation_mode, NavigationMode::RowSlide);
+                cfg = *next;
+            }
+            other => panic!("expected ApplyConfig for wm.navigation_mode, got {other:?}"),
+        }
+        assert_eq!(cfg.wm.navigation_mode, NavigationMode::RowSlide);
     }
 }
