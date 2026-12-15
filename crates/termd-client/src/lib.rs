@@ -43,8 +43,8 @@ pub mod code {
 
 pub use client::{
     namespace_left, subscribe_cells, subscribe_raw, BusDialError, ConnectOptions, Error, Event,
-    SubscribeExt, TakeOptions, Termd, TermdHandle, View, WelcomeExt, DEFAULT_REQUEST_TIMEOUT,
-    NAMESPACE_LEFT,
+    SubscribeExt, TakeOptions, Termd, TermdHandle, TerminalsFollow, TerminalsFollowEvent, View,
+    WelcomeExt, DEFAULT_REQUEST_TIMEOUT, NAMESPACE_LEFT,
 };
 pub use g3d_wire::msg::{
     exit_reason, Capture, CaptureFormat, CaptureGridReply, CaptureReply, Colors, Create,
@@ -54,10 +54,13 @@ pub use g3d_wire::msg::{
     MouseTracking, Op, OptionAsAlt, OwnerInfo, Paste, Release, ReleaseReply, RepaintOp, Request,
     Resize, Role, Size, StateEvent, StateReason, StateYou, StatusFollow, StatusFollowReply,
     Subscribe, SubscribeReply, SubscriberCounts, Suspend, SyncReply, Take, TakeReply, TermInfo,
-    Upgrade, UpgradeReply, ViewReply, Viewport, Welcome, WireError, WriterInfo, WrittenReply,
-    DAEMON_FEATURES, FEATURES, PROTO,
+    TerminalChange, TerminalsFollowReply, Upgrade, UpgradeReply, ViewReply, Viewport, Welcome,
+    WireError, WriterInfo, WrittenReply, DAEMON_FEATURES, FEATURES, PROTO,
 };
-pub use paths::{find_termd, validate_name, Target, MAX_SOCKET_PATH_BYTES};
+pub use paths::{
+    find_termd, scan_local_namespaces, try_scan_local_namespaces, validate_name, Target,
+    MAX_SOCKET_PATH_BYTES,
+};
 
 /// Alias for [`SubscribeReply`] preserved for callers migrating from pre-1.10 `termd-client`.
 pub type Subscription = SubscribeReply;

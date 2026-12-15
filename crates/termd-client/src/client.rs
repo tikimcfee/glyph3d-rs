@@ -23,9 +23,9 @@ use crate::msg::{
     Capture, CaptureReply, Create, CreateReply, Empty, EndedInfo, Event as WireEvent, HandleOnly,
     Hello, Key, Kill, ListReply, Mode, Mouse, Op, OwnerInfo, Paste, Release, ReleaseReply,
     RepaintOp, ReplyHead, Request, Resize, Role, Size, StateEvent, StatusFollow, StatusFollowReply,
-    Subscribe, SubscribeReply, Suspend, SyncReply, Take, TakeReply, TermInfo, Upgrade,
-    UpgradeReply, View as WireView, ViewReply, Viewport, Welcome, WireError, WriterInfo,
-    WrittenReply, PROTO,
+    Subscribe, SubscribeReply, Suspend, SyncReply, Take, TakeReply, TermInfo, TerminalChange,
+    TerminalsFollowReply, Upgrade, UpgradeReply, View as WireView, ViewReply, Viewport, Welcome,
+    WireError, WriterInfo, WrittenReply, PROTO,
 };
 use crate::paths::{self, Target};
 use crate::Subscription;
@@ -392,6 +392,89 @@ pub enum Event {
     },
 }
 
+/// Typed push event from `g3d-termd`'s `terminals_follow` feed (protocol 1.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalsFollowEvent {
+    /// Fresh full terminal set received after a transparent daemon reconnect.
+    Snapshot(Vec<TermInfo>),
+    /// A new terminal started in the followed namespace.
+    Created(Box<TermInfo>),
+    /// A terminal's program exited (`code` or `signal`, output byte cursor `seq`).
+    Exited {
+        id: String,
+        handle: u32,
+        code: Option<i32>,
+        signal: Option<String>,
+        seq: u64,
+    },
+    /// A terminal closed and its handle was retired (final event for this terminal).
+    Closed { id: String, handle: u32 },
+    /// This follower fell behind the daemon's queue bound; call `terminals_follow` again to resync.
+    Lagged,
+    /// The followed namespace is leaving on purpose (`exit_reason`: `stop`, `sigterm`, `idle`, ...).
+    NamespaceExiting { exit_reason: Option<String> },
+}
+
+/// Active `terminals_follow` subscription on a [`Termd`] / [`TermdHandle`] connection.
+///
+/// Carries the atomic initial terminal snapshot returned by `Op::TerminalsFollow` alongside the
+/// push channel for subsequent [`TerminalsFollowEvent`] changes (zero polling timers). Dropping
+/// this handle does not block on socket I/O; call [`TerminalsFollow::unfollow`] (or
+/// [`TermdHandle::terminals_unfollow`]) to send `Op::TerminalsUnfollow` explicitly.
+pub struct TerminalsFollow {
+    initial: Vec<TermInfo>,
+    rx: mpsc::Receiver<TerminalsFollowEvent>,
+    handle: TermdHandle,
+}
+
+impl TerminalsFollow {
+    /// Atomic terminal set at the moment `terminals_follow` began.
+    #[must_use]
+    pub fn initial(&self) -> &[TermInfo] {
+        &self.initial
+    }
+
+    /// Takes ownership of the initial terminal snapshot, leaving an empty slice behind.
+    pub fn take_initial(&mut self) -> Vec<TermInfo> {
+        std::mem::take(&mut self.initial)
+    }
+
+    /// Borrowing access to the pushed [`TerminalsFollowEvent`] channel.
+    #[must_use]
+    pub fn events(&self) -> &mpsc::Receiver<TerminalsFollowEvent> {
+        &self.rx
+    }
+
+    /// Non-blocking receive of the next [`TerminalsFollowEvent`].
+    pub fn try_recv(&self) -> Result<TerminalsFollowEvent, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Blocking receive of the next [`TerminalsFollowEvent`].
+    pub fn recv(&self) -> Result<TerminalsFollowEvent, mpsc::RecvError> {
+        self.rx.recv()
+    }
+
+    /// Blocking receive with timeout for the next [`TerminalsFollowEvent`].
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<TerminalsFollowEvent, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    /// Consumes the handle and returns `(initial_snapshot, events_rx)` without unfollowing.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<TermInfo>, mpsc::Receiver<TerminalsFollowEvent>) {
+        (self.initial, self.rx)
+    }
+
+    /// Stops pushed terminal lifecycle events on the underlying connection (`Op::TerminalsUnfollow`).
+    pub fn unfollow(self) -> Result<(), Error> {
+        self.handle.terminals_unfollow()
+    }
+}
+
 /// What [`Event::Disconnected`] says for a status follower whose namespace left on purpose
 /// without saying which way.
 pub const NAMESPACE_LEFT: &str =
@@ -497,6 +580,10 @@ enum PendingEffect {
         interval_ms: Option<u64>,
     },
     StatusUnfollow,
+    TerminalsFollow {
+        tx: mpsc::Sender<TerminalsFollowEvent>,
+    },
+    TerminalsUnfollow,
 }
 
 struct PendingReq {
@@ -513,6 +600,7 @@ struct ConnState {
 struct SubTable {
     by_handle: BTreeMap<u32, TrackedSub>,
     status_follow: Option<Option<u64>>,
+    terminals_follow: bool,
     /// Connection-wide suspend flag (`Op::Suspend { all: Some(true), suspended }`), orthogonal to
     /// per-handle [`TrackedSub::handle_suspended`].
     conn_suspended: bool,
@@ -527,6 +615,7 @@ struct Shared {
     conn: Mutex<ConnState>,
     conn_cv: Condvar,
     subs: Mutex<SubTable>,
+    terminals_follow_tx: Mutex<Option<mpsc::Sender<TerminalsFollowEvent>>>,
     closed_by_client: AtomicBool,
     dialing: AtomicBool,
     redial_requested: AtomicBool,
@@ -1252,6 +1341,31 @@ impl TermdHandle {
         Ok(())
     }
 
+    /// Subscribes to pushed terminal lifecycle events (`Op::TerminalsFollow`, protocol 1.8),
+    /// returning the atomic initial terminal snapshot paired with a typed push receiver
+    /// ([`TerminalsFollow`]).
+    ///
+    /// Automatically restores the subscription in the 1-RTT reconnect burst after a daemon
+    /// restart, emitting [`TerminalsFollowEvent::Snapshot`] with the fresh terminal set.
+    pub fn terminals_follow(&self) -> Result<TerminalsFollow, Error> {
+        let (tx, rx) = mpsc::channel();
+        let reply: TerminalsFollowReply =
+            self.request_with_effect(Op::TerminalsFollow, PendingEffect::TerminalsFollow { tx })?;
+        Ok(TerminalsFollow {
+            initial: reply.terminals,
+            rx,
+            handle: self.clone(),
+        })
+    }
+
+    /// Stops pushed terminal lifecycle events (`Op::TerminalsUnfollow`) and closes any active
+    /// [`TerminalsFollow`] channel on this connection.
+    pub fn terminals_unfollow(&self) -> Result<(), Error> {
+        let _: Empty =
+            self.request_with_effect(Op::TerminalsUnfollow, PendingEffect::TerminalsUnfollow)?;
+        Ok(())
+    }
+
     /// Liveness round trip (`ping`).
     pub fn ping(&self) -> Result<(), Error> {
         let _: Empty = self.request(Op::Ping)?;
@@ -1686,8 +1800,10 @@ impl Termd {
             subs: Mutex::new(SubTable {
                 by_handle: BTreeMap::new(),
                 status_follow: None,
+                terminals_follow: false,
                 conn_suspended: false,
             }),
+            terminals_follow_tx: Mutex::new(None),
             closed_by_client: AtomicBool::new(false),
             dialing: AtomicBool::new(false),
             redial_requested: AtomicBool::new(false),
@@ -2107,7 +2223,9 @@ fn reader_loop(
                 // bounded retry rather than racing a redundant 0-sub reconnect inside `reader_loop`.
                 let bus_stream_nothing_to_restore = target.bus_stream_target().is_some() && {
                     let table = shared.subs.lock().expect("subs mutex poisoned");
-                    table.by_handle.is_empty() && table.status_follow.is_none()
+                    table.by_handle.is_empty()
+                        && table.status_follow.is_none()
+                        && !table.terminals_follow
                 };
                 if !verdict.recoverable || bus_stream_nothing_to_restore {
                     fail_all_pending(
@@ -2159,29 +2277,29 @@ fn reader_loop(
                     &client_name,
                     prev_instance.as_deref(),
                 ) {
-                    Ok(Some((
-                        new_sock,
-                        new_decoder,
-                        instance,
-                        generation,
-                        closed_handles,
-                        early_frames,
-                    ))) => {
-                        sock = new_sock;
-                        decoder = new_decoder;
-                        buffered = early_frames;
+                    Ok(Some(restored)) => {
+                        sock = restored.sock;
+                        decoder = restored.decoder;
+                        buffered = restored.early_frames;
                         if !push_event(
                             &events_tx,
                             wake.as_ref(),
                             Event::Reconnected {
                                 restart: verdict.planned,
-                                instance,
-                                generation,
+                                instance: restored.instance,
+                                generation: restored.generation,
                             },
                         ) {
                             return;
                         }
-                        for (dead_handle, ended) in closed_handles {
+                        if let Some(terminals) = restored.terminals_snapshot {
+                            push_terminals_follow_event(
+                                &shared,
+                                wake.as_ref(),
+                                TerminalsFollowEvent::Snapshot(terminals),
+                            );
+                        }
+                        for (dead_handle, ended) in restored.closed_handles {
                             if !push_event(
                                 &events_tx,
                                 wake.as_ref(),
@@ -2324,18 +2442,25 @@ fn fail_all_pending(
         }));
     }
     shared.conn_cv.notify_all();
+    drop(state);
+    if permanent {
+        if let Ok(mut tx_slot) = shared.terminals_follow_tx.lock() {
+            *tx_slot = None;
+        }
+    }
 }
 
 type ClosedHandleNotice = (u32, Option<EndedInfo>);
 
-type RestoreOutcome = (
-    UnixStream,
-    FrameDecoder,
-    Option<String>,
-    Option<u64>,
-    Vec<ClosedHandleNotice>,
-    VecDeque<Frame>,
-);
+struct RestoreOutcome {
+    sock: UnixStream,
+    decoder: FrameDecoder,
+    instance: Option<String>,
+    generation: Option<u64>,
+    closed_handles: Vec<ClosedHandleNotice>,
+    terminals_snapshot: Option<Vec<TermInfo>>,
+    early_frames: VecDeque<Frame>,
+}
 
 fn reconnect_and_restore(
     shared: &Arc<Shared>,
@@ -2461,11 +2586,12 @@ fn reconnect_and_restore(
     let _ = new_sock.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = new_sock.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let (subs_snapshot, status_follow, conn_suspended) = {
+    let (subs_snapshot, status_follow, terminals_follow, conn_suspended) = {
         let table = shared.subs.lock().expect("subs mutex poisoned");
         (
             table.by_handle.values().cloned().collect::<Vec<_>>(),
             table.status_follow,
+            table.terminals_follow,
             table.conn_suspended,
         )
     };
@@ -2474,6 +2600,7 @@ fn reconnect_and_restore(
     let supports_state_table = welcome.has_feature("state_table");
     let supports_suspend = welcome.has_feature("suspend");
     let supports_cells = welcome.has_feature("cells");
+    let supports_terminals_follow = welcome.has_feature("terminals_follow");
 
     let mut burst = Vec::with_capacity(subs_snapshot.len() * 192 + 128);
     let mut suspend_req: Option<u64> = None;
@@ -2561,6 +2688,20 @@ fn reconnect_and_restore(
         status_req = Some(req);
     }
 
+    let mut terminals_follow_req: Option<u64> = None;
+    if terminals_follow && supports_terminals_follow {
+        let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
+        burst.extend_from_slice(&frame::encode_json(
+            ty::REQUEST,
+            0,
+            &Request {
+                req,
+                op: Op::TerminalsFollow,
+            },
+        ));
+        terminals_follow_req = Some(req);
+    }
+
     if !burst.is_empty() {
         if let Err(io_err) = new_sock.write_all(&burst) {
             let _ = new_sock.shutdown(Shutdown::Both);
@@ -2575,8 +2716,13 @@ fn reconnect_and_restore(
     let mut early_frames = VecDeque::new();
     let mut closed_handles = Vec::new();
     let mut updated_subs = BTreeMap::new();
+    let mut terminals_snapshot: Option<Vec<TermInfo>> = None;
 
-    while !pending_subs.is_empty() || status_req.is_some() || suspend_req.is_some() {
+    while !pending_subs.is_empty()
+        || status_req.is_some()
+        || terminals_follow_req.is_some()
+        || suspend_req.is_some()
+    {
         let frame = match read_next_frame(&mut new_sock, &mut new_decoder) {
             Ok(f) => f,
             Err(err) => {
@@ -2617,6 +2763,17 @@ fn reconnect_and_restore(
             }
             if status_req == Some(head.req) {
                 status_req = None;
+                continue;
+            }
+            if terminals_follow_req == Some(head.req) {
+                terminals_follow_req = None;
+                if head.ok {
+                    if let Ok(reply) =
+                        serde_json::from_slice::<TerminalsFollowReply>(&frame.payload)
+                    {
+                        terminals_snapshot = Some(reply.terminals);
+                    }
+                }
                 continue;
             }
             if let Some(mut tracked) = pending_subs.remove(&head.req) {
@@ -2698,14 +2855,15 @@ fn reconnect_and_restore(
         shared.conn_cv.notify_all();
     }
 
-    Ok(Some((
-        new_sock,
-        new_decoder,
+    Ok(Some(RestoreOutcome {
+        sock: new_sock,
+        decoder: new_decoder,
         instance,
         generation,
         closed_handles,
+        terminals_snapshot,
         early_frames,
-    )))
+    }))
 }
 
 fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result<Vec<u8>, Error>) {
@@ -2784,6 +2942,43 @@ fn apply_pending_effect(shared: &Shared, effect: PendingEffect, outcome: &Result
                 let mut table = shared.subs.lock().expect("subs mutex poisoned");
                 table.status_follow = None;
             }
+        }
+        PendingEffect::TerminalsFollow { tx } => {
+            if outcome.is_ok() {
+                if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
+                    *slot = Some(tx);
+                }
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                table.terminals_follow = true;
+            }
+        }
+        PendingEffect::TerminalsUnfollow => {
+            if outcome.is_ok() {
+                if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
+                    *slot = None;
+                }
+                let mut table = shared.subs.lock().expect("subs mutex poisoned");
+                table.terminals_follow = false;
+            }
+        }
+    }
+}
+
+fn push_terminals_follow_event(
+    shared: &Arc<Shared>,
+    wake: &(dyn Fn() + Send),
+    ev: TerminalsFollowEvent,
+) {
+    let mut slot = match shared.terminals_follow_tx.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(tx) = slot.as_ref() {
+        if tx.send(ev).is_ok() {
+            drop(slot);
+            wake();
+        } else {
+            *slot = None;
         }
     }
 }
@@ -3032,16 +3227,51 @@ fn route_json_event(
             exit_reason,
         } => {
             if let Ok(mut why) = shared.namespace_exit_reason.lock() {
-                *why = exit_reason;
+                *why = exit_reason.clone();
             }
             shared.namespace_exiting.store(true, Ordering::Release);
+            push_terminals_follow_event(
+                shared,
+                wake,
+                TerminalsFollowEvent::NamespaceExiting { exit_reason },
+            );
             true
         }
-        WireEvent::Status(_)
-        | WireEvent::Terminal(_)
-        | WireEvent::TerminalsLagged
-        | WireEvent::Namespace { exiting: false, .. }
-        | WireEvent::Unknown => true,
+        WireEvent::Terminal(change) => {
+            let ev = match change {
+                TerminalChange::Created(info) => {
+                    Some(TerminalsFollowEvent::Created(Box::new(info)))
+                }
+                TerminalChange::Exited {
+                    id,
+                    handle,
+                    code,
+                    signal,
+                    seq,
+                } => Some(TerminalsFollowEvent::Exited {
+                    id,
+                    handle,
+                    code,
+                    signal,
+                    seq,
+                }),
+                TerminalChange::Closed { id, handle } => {
+                    Some(TerminalsFollowEvent::Closed { id, handle })
+                }
+                TerminalChange::Unknown => None,
+            };
+            if let Some(ev) = ev {
+                push_terminals_follow_event(shared, wake, ev);
+            }
+            true
+        }
+        WireEvent::TerminalsLagged => {
+            push_terminals_follow_event(shared, wake, TerminalsFollowEvent::Lagged);
+            true
+        }
+        WireEvent::Status(_) | WireEvent::Namespace { exiting: false, .. } | WireEvent::Unknown => {
+            true
+        }
     }
 }
 
@@ -3119,6 +3349,7 @@ mod tests {
                 "writer_meta".into(),
                 "state_table".into(),
                 "suspend".into(),
+                "terminals_follow".into(),
             ],
             max_frame,
             instance: Some(instance.into()),
@@ -4722,6 +4953,230 @@ mod tests {
             }
         }
 
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn terminals_follow_delivers_snapshot_push_events_and_restores_across_reconnect() {
+        let scratch = ScratchDir::new("tfollow");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let wake_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = Arc::clone(&wake_hits);
+
+        let term_json = |id: &str, handle: u32| {
+            serde_json::json!({
+                "id": id,
+                "handle": handle,
+                "pid": 1000 + handle,
+                "argv": ["/bin/sh"],
+                "cwd": "/tmp",
+                "cols": 80,
+                "rows": 24,
+                "title": id,
+                "alt": false,
+                "seq": 0,
+                "created_at": 1700000000000u64 + u64::from(handle),
+                "subscribers": { "own": 0, "attach": 0, "watch": 0 }
+            })
+        };
+
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec1 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-tf", 1, 0),
+            ))
+            .unwrap();
+
+            // 1. Op::TerminalsFollow -> initial snapshot with t1, then push Created/Exited/Closed/Lagged.
+            let f = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(v["op"], "terminals_follow");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": v["req"],
+                    "ok": true,
+                    "terminals": [term_json("t1", 1)]
+                }),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::EVENT,
+                0,
+                &serde_json::json!({
+                    "ev": "terminal",
+                    "change": "created",
+                    "id": "t2",
+                    "handle": 2,
+                    "pid": 1002,
+                    "argv": ["/bin/sh"],
+                    "cwd": "/tmp",
+                    "cols": 80,
+                    "rows": 24,
+                    "title": "t2",
+                    "alt": false,
+                    "seq": 0,
+                    "created_at": 1700000000002u64,
+                    "subscribers": { "own": 1, "attach": 0, "watch": 0 }
+                }),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::EVENT,
+                0,
+                &serde_json::json!({
+                    "ev": "terminal",
+                    "change": "exited",
+                    "id": "t2",
+                    "handle": 2,
+                    "code": 0,
+                    "seq": 42
+                }),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::EVENT,
+                0,
+                &serde_json::json!({
+                    "ev": "terminal",
+                    "change": "closed",
+                    "id": "t2",
+                    "handle": 2
+                }),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::EVENT,
+                0,
+                &serde_json::json!({ "ev": "terminals_lagged" }),
+            ))
+            .unwrap();
+
+            // 2. Trigger a planned restart -> client must pipeline Op::TerminalsFollow on gen 2.
+            let ping = read_raw_frame(&mut s1, &mut dec1).unwrap();
+            let pv: serde_json::Value = serde_json::from_slice(&ping.payload).unwrap();
+            assert_eq!(pv["op"], "ping");
+            s1.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({ "req": pv["req"], "ok": true }),
+            ))
+            .unwrap();
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "brain upgrade"),
+            ))
+            .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec2 = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            s2.write_all(&frame::encode_json(
+                ty::WELCOME,
+                0,
+                &mock_welcome("inst-tf", 2, 0),
+            ))
+            .unwrap();
+            let rf = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let rv: serde_json::Value = serde_json::from_slice(&rf.payload).unwrap();
+            assert_eq!(rv["op"], "terminals_follow");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({
+                    "req": rv["req"],
+                    "ok": true,
+                    "terminals": [term_json("t1", 1), term_json("t3", 3)]
+                }),
+            ))
+            .unwrap();
+            s2.write_all(&frame::encode_json(
+                ty::EVENT,
+                0,
+                &serde_json::json!({
+                    "ev": "namespace",
+                    "exiting": true,
+                    "exit_reason": "stop"
+                }),
+            ))
+            .unwrap();
+
+            // 3. Handle explicit terminals_unfollow before EOF.
+            let uf = read_raw_frame(&mut s2, &mut dec2).unwrap();
+            let uv: serde_json::Value = serde_json::from_slice(&uf.payload).unwrap();
+            assert_eq!(uv["op"], "terminals_unfollow");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({ "req": uv["req"], "ok": true }),
+            ))
+            .unwrap();
+            drop(s2);
+        });
+
+        let client = Termd::connect(
+            &Target::socket(scratch.socket()),
+            "ut",
+            Box::new(move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+
+        let follow = client.terminals_follow().unwrap();
+        assert_eq!(follow.initial().len(), 1);
+        assert_eq!(follow.initial()[0].id, "t1");
+
+        match follow.recv_timeout(Duration::from_secs(3)).unwrap() {
+            TerminalsFollowEvent::Created(info) => assert_eq!(info.id, "t2"),
+            other => panic!("expected Created(t2), got {other:?}"),
+        }
+        assert_eq!(
+            follow.recv_timeout(Duration::from_secs(3)).unwrap(),
+            TerminalsFollowEvent::Exited {
+                id: "t2".into(),
+                handle: 2,
+                code: Some(0),
+                signal: None,
+                seq: 42,
+            }
+        );
+        assert_eq!(
+            follow.recv_timeout(Duration::from_secs(3)).unwrap(),
+            TerminalsFollowEvent::Closed {
+                id: "t2".into(),
+                handle: 2,
+            }
+        );
+        assert_eq!(
+            follow.recv_timeout(Duration::from_secs(3)).unwrap(),
+            TerminalsFollowEvent::Lagged
+        );
+        assert!(wake_hits.load(Ordering::Relaxed) >= 4);
+
+        client.ping().unwrap();
+        match follow.recv_timeout(Duration::from_secs(3)).unwrap() {
+            TerminalsFollowEvent::Snapshot(list) => {
+                let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
+                assert_eq!(ids, vec!["t1", "t3"]);
+            }
+            other => panic!("expected reconnect Snapshot, got {other:?}"),
+        }
+        assert_eq!(
+            follow.recv_timeout(Duration::from_secs(3)).unwrap(),
+            TerminalsFollowEvent::NamespaceExiting {
+                exit_reason: Some("stop".into()),
+            }
+        );
+        follow.unfollow().unwrap();
         drop(client);
         server.join().unwrap();
     }

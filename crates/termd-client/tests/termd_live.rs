@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termd_client::{
-    code, find_termd, ConnectOptions, Create, Error, Event, Key, Mouse, MouseAction, MouseButton,
-    Role, Subscribe, SubscribeExt, TakeOptions, Target, Termd, View, WelcomeExt,
+    code, find_termd, scan_local_namespaces, ConnectOptions, Create, Error, Event, Key, Mouse,
+    MouseAction, MouseButton, Role, Subscribe, SubscribeExt, TakeOptions, Target, Termd,
+    TerminalsFollowEvent, View, WelcomeExt,
 };
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -1669,4 +1670,67 @@ fn scratch_daemon_exits_when_test_process_is_sigkilled() {
         "scratch daemon leaked after SIGKILL: holder_alive={holder_alive} (pid {holder}) term_alive={term_alive} (pid {term_pid}) sock_left={sock_left} dir_left={dir_left} ({})",
         dir.display()
     );
+}
+
+#[test]
+fn terminals_follow_snapshot_and_live_created_exited_closed_events() {
+    let Some(bin) = require_termd_bin() else {
+        return;
+    };
+    let scratch = ScratchDaemon::new("tfollow", bin);
+    let watcher = scratch.start_client(Box::new(|| {}));
+    let actor = Termd::connect(&scratch.target(), "tfollow-actor", Box::new(|| {})).unwrap();
+
+    // `scan_local_namespaces` discovers our isolated scratch daemon's socket cleanly.
+    assert_eq!(
+        scan_local_namespaces(Some(&scratch.dir)),
+        vec![scratch.ns.clone()]
+    );
+
+    // Seed one pre-existing terminal before following.
+    actor
+        .create(&fast_create("seed-1", 80, 24, vec!["/bin/sleep", "30"]))
+        .unwrap();
+
+    let follow = watcher.terminals_follow().unwrap();
+    assert!(
+        follow.initial().iter().any(|t| t.id == "seed-1"),
+        "initial snapshot must include seed-1: {:?}",
+        follow.initial()
+    );
+
+    // Spawning a new terminal on another connection immediately pushes Created,
+    // and killing it immediately pushes Exited + Closed.
+    actor
+        .create(&fast_create("live-2", 80, 24, vec!["/bin/sleep", "30"]))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_created = false;
+    while !saw_created && Instant::now() < deadline {
+        match follow.recv_timeout(Duration::from_secs(3)).unwrap() {
+            TerminalsFollowEvent::Created(info) if info.id == "live-2" => {
+                saw_created = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_created, "expected Created push event for live-2");
+
+    actor.kill("live-2").unwrap();
+    let mut saw_exited = false;
+    let mut saw_closed = false;
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while (!saw_exited || !saw_closed) && Instant::now() < close_deadline {
+        match follow.recv_timeout(Duration::from_secs(3)).unwrap() {
+            TerminalsFollowEvent::Exited { ref id, .. } if id == "live-2" => saw_exited = true,
+            TerminalsFollowEvent::Closed { ref id, .. } if id == "live-2" => saw_closed = true,
+            _ => {}
+        }
+    }
+    assert!(saw_exited, "expected Exited push event for live-2");
+    assert!(saw_closed, "expected Closed push event for live-2");
+
+    // Explicit unfollow cleanly stops the feed.
+    follow.unfollow().unwrap();
+    actor.kill("seed-1").unwrap();
 }
