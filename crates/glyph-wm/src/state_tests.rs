@@ -1439,6 +1439,29 @@ fn open_window_split_exits_fullscreen_and_fit_all_overview_toggles_cleanly() {
     close(s.windows[&c].local_rect.x, s.windows[&b].local_rect.x);
     assert!(s.windows[&c].local_rect.y > s.windows[&b].local_rect.y);
 
+    // Repeated vertical splits subdivide 1 -> 2 -> 3 -> 4 side-by-side inside the viewport!
+    let d = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(13), "d", "term"),
+            SplitPlacement::Vertical,
+        )
+        .expect("3rd column split");
+    let e = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(14), "e", "term"),
+            SplitPlacement::Vertical,
+        )
+        .expect("4th column split");
+    close(s.workspaces[&ws].target_view_offset, 0.0);
+    let wa = s.working_area(out);
+    for wid in [a, b, c, d, e] {
+        let r = s.windows[&wid].local_rect;
+        assert!(
+            r.x >= 0.0 && r.right() <= wa.width + 1e-2,
+            "split window {wid:?} spilled outside working area: {r:?} wa={wa:?}"
+        );
+    }
+
     // Overview <-> Fit-All Overview transitions keep Output::overview true when active.
     assert!(!s.outputs[&out].overview && !s.outputs[&out].overview_fit_all);
     s.dispatch(WmAction::ToggleFitAllOverview);

@@ -717,11 +717,13 @@ impl WmState {
             let near = focused_on_ws
                 .filter(|f| !ws.floating.contains(f))
                 .or_else(|| ws.layout.active_window());
+            let current_view_offset = ws.target_view_offset;
             ws.layout.insert_split_window(
                 win_id,
                 near,
                 effective_split,
                 input,
+                current_view_offset,
                 spec.takes_key_focus,
             );
         }

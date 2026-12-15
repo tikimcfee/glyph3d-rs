@@ -131,6 +131,7 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
         near: Option<WindowId>,
         _split: SplitPlacement,
         _input: LayoutInput,
+        _current_view_offset: f32,
         activate: bool,
     ) {
         self.insert_window(id, near, activate);

@@ -142,6 +142,13 @@ pub const HINT_BETWEEN_HEIGHT: f32 = 300.0;
 /// The smallest a column or pane is laid out, in logical units.
 const MIN_SIZE: f32 = 1.0;
 
+/// Minimum logical column width allowed when subdividing visible columns on `Mod+D` vertical split.
+const MIN_SPLIT_COL_PX: f32 = 180.0;
+
+/// Sub-pixel tolerance when checking whether columns fit inside the viewport so repeating
+/// fractions (`1/3`, `1/6`) never trigger spurious viewport drift.
+const VIEW_FIT_EPS: f32 = 1e-2;
+
 /// Clean-room niri scrolling strip of stacked/tabbed columns.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StripLayout {
@@ -848,7 +855,7 @@ impl StripLayout {
         let margin = pad.min((view_w - w) / 2.0);
         let centre = x + w / 2.0 - view_w / 2.0;
         let fit = || {
-            if x - margin >= now && x + w + margin <= now + view_w {
+            if x - margin >= now - VIEW_FIT_EPS && x + w + margin <= now + view_w + VIEW_FIT_EPS {
                 now
             } else if x < now {
                 x - margin
@@ -867,7 +874,7 @@ impl StripLayout {
                     .is_none_or(|&(cx, cw)| {
                         let left = cx.min(x);
                         let right = (cx + cw).max(x + w);
-                        right - left + 2.0 * margin <= view_w
+                        right - left + 2.0 * margin <= view_w + VIEW_FIT_EPS
                     });
                 if both_fit {
                     fit()
@@ -1007,6 +1014,7 @@ impl LayoutEngine for StripLayout {
         near: Option<WindowId>,
         split: SplitPlacement,
         input: LayoutInput,
+        current_view_offset: f32,
         activate: bool,
     ) {
         if self.find(id).is_some() {
@@ -1028,22 +1036,57 @@ impl LayoutEngine for StripLayout {
                     self.add_column(id, self.default_width, None, activate);
                     return;
                 };
-                let work = work_of(input.working_area.width, input.pad);
-                let cur_w = column_width(&self.columns[c], work, input.gap);
-                let half_w = share(work, input.gap, 0.5);
-                let half_preset = self
-                    .width_presets
-                    .iter()
-                    .position(|p| (*p - 0.5).abs() < 1e-3);
-                if self.columns[c].full_width || cur_w > half_w + 1.0 {
-                    self.columns[c].full_width = false;
-                    self.columns[c].width = ColumnWidth::Proportion(0.5);
-                    self.columns[c].preset = half_preset;
+                let view_w = input.working_area.width;
+                let work = work_of(view_w, input.pad);
+                let spans = self.column_spans(view_w, input.gap, input.pad);
+                let view_left = current_view_offset;
+                let view_right = current_view_offset + view_w;
+
+                // Subdivide the contiguous visible viewport columns (always including `c`) equally
+                // inside `work` so repeated `Mod+D` presses split 1 -> 2 -> 3 -> 4 side-by-side
+                // inside the same viewport with zero off-screen jump.
+                let mut vis_start = c;
+                while vis_start > 0 {
+                    let (x, w) = spans[vis_start - 1];
+                    let cx = x + w * 0.5;
+                    if cx >= view_left - VIEW_FIT_EPS && cx <= view_right + VIEW_FIT_EPS {
+                        vis_start -= 1;
+                    } else {
+                        break;
+                    }
                 }
-                let inserted =
-                    self.add_column(id, ColumnWidth::Proportion(0.5), Some(c + 1), activate);
-                if let Some(col) = self.columns.get_mut(inserted) {
-                    col.preset = half_preset;
+                let mut vis_end = c;
+                while vis_end + 1 < spans.len() {
+                    let (x, w) = spans[vis_end + 1];
+                    let cx = x + w * 0.5;
+                    if cx >= view_left - VIEW_FIT_EPS && cx <= view_right + VIEW_FIT_EPS {
+                        vis_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                let next_count = (vis_end - vis_start + 1) + 1;
+                let prop = 1.0 / next_count as f32;
+                let each_px = share(work, input.gap, prop);
+                if each_px >= MIN_SPLIT_COL_PX {
+                    let matched_preset = self
+                        .width_presets
+                        .iter()
+                        .position(|p| (*p - prop).abs() < 1e-3);
+                    let width = ColumnWidth::Proportion(prop);
+                    self.add_column(id, width, Some(c + 1), activate);
+                    for col in &mut self.columns[vis_start..=(vis_end + 1)] {
+                        col.full_width = false;
+                        col.width = width;
+                        col.preset = matched_preset;
+                    }
+                } else {
+                    let floor_w = ColumnWidth::Fixed(MIN_SPLIT_COL_PX.min(work));
+                    let inserted = self.add_column(id, floor_w, Some(c + 1), activate);
+                    if let Some(col) = self.columns.get_mut(inserted) {
+                        col.preset = None;
+                    }
                 }
             }
             SplitPlacement::Horizontal => {
