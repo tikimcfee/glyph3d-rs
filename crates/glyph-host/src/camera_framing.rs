@@ -282,7 +282,7 @@ pub fn compute_fit_all_perspective(
     let wa_cx = wa.x + wa.width * 0.5;
     let vp_cx = vp_w * 0.5;
     let world_per_px = (2.0 * distance * half_tan) / vp_h;
-    let dock_shift_x = (wa_cx - vp_cx) * world_per_px * yaw.cos().abs().max(0.3);
+    let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
     let _ = pitch;
     (Vec3::new(cx - dock_shift_x, cy, focus_z), distance)
 }
@@ -365,12 +365,29 @@ pub fn compute_perspective_target(
 
     let active_cx = anchor.x + wa.x + wa.width * 0.5;
     let active_cy = anchor.y - wa.y - wa.height * 0.5;
+    let focus_x = focused_window_world_center(wm, output_id).map_or(active_cx, |(fx, _, _)| fx);
 
-    // Bias vertical target toward the populated workspace cluster so being on Row 0 with several
-    // rows below fills the 3D view with rows 0..3 instead of half-empty sky above Row 0.
-    let cy = if let Some(bbox) = collect_output_window_bbox(wm, output_id) {
+    // Bias both horizontal and vertical targets toward the populated workspace cluster so being on
+    // Row 0 / Col 0 with rows below and columns to the right frames the populated grid cleanly
+    // inside `working_area` instead of leaving void on one side and clipping the other.
+    let (cx, cy) = if let Some(bbox) = collect_output_window_bbox(wm, output_id) {
+        let wa_aspect = (wa.width / vp_h).max(0.1);
+        let half_vis_x = (distance * half_tan * wa_aspect) / yaw.cos().abs().max(0.25);
+        let cx = if bbox.width() <= 2.0 * half_vis_x {
+            bbox.center_x()
+        } else {
+            let margin_x = half_vis_x * 0.72;
+            let lo = bbox.min_x + margin_x;
+            let hi = bbox.max_x - margin_x;
+            if lo <= hi {
+                focus_x.clamp(lo, hi)
+            } else {
+                bbox.center_x()
+            }
+        };
+
         let half_vis_y = (distance * half_tan) / pitch.cos().abs().max(0.25);
-        if bbox.height() <= 2.0 * half_vis_y {
+        let cy = if bbox.height() <= 2.0 * half_vis_y {
             bbox.center_y()
         } else {
             let margin_y = half_vis_y * 0.72;
@@ -381,17 +398,18 @@ pub fn compute_perspective_target(
             } else {
                 bbox.center_y()
             }
-        }
+        };
+        (cx, cy)
     } else {
-        active_cy
+        (active_cx, active_cy)
     };
 
     let wa_cx = wa.x + wa.width * 0.5;
     let vp_cx = vp_w * 0.5;
     let world_per_px = (2.0 * distance.max(10.0) * half_tan) / vp_h;
-    let dock_shift_x = (wa_cx - vp_cx) * world_per_px * yaw.cos().abs().max(0.3);
+    let dock_shift_x = (wa_cx - vp_cx) * world_per_px / yaw.cos().abs().max(0.3);
 
-    Vec3::new(active_cx - dock_shift_x, cy, anchor.z)
+    Vec3::new(cx - dock_shift_x, cy, anchor.z)
 }
 
 #[cfg(test)]
@@ -545,8 +563,8 @@ mod tests {
     fn perspective_landing_looks_down_and_left_and_frames_multiple_rows() {
         let (mut wm, out) = wm_with_dock(240.0);
         let mut sid = 1u64;
-        // Create 4 workspaces (rows 0..3), keep focus on row 0.
-        let mut first_win = None;
+        // Create 4 workspaces (rows 0..3) × 3 columns each, keep focus on row 0 col 0.
+        let mut row0_wins = Vec::new();
         for row in 0..4 {
             if row > 0 {
                 wm.dispatch(WmAction::CreateWorkspace {
@@ -554,17 +572,17 @@ mod tests {
                     name: format!("ws-{}", row + 1),
                 });
             }
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let wid = wm
                     .open_window(WindowSpec::new(SurfaceId(sid), format!("w{sid}"), "term"))
                     .unwrap();
-                if first_win.is_none() {
-                    first_win = Some(wid);
+                if row == 0 {
+                    row0_wins.push(wid);
                 }
                 sid += 1;
             }
         }
-        wm.dispatch(WmAction::FocusWindow(first_win.unwrap()));
+        wm.dispatch(WmAction::FocusWindow(row0_wins[0]));
         wm.snap_views();
 
         let vp = (1440.0, 900.0);
@@ -600,6 +618,23 @@ mod tests {
             "target.y ({}) should bias below row 0 center ({row0_center_y}) into populated cluster",
             cam.target.y
         );
+
+        // All 3 columns of Row 0 must project strictly inside `working_area` horizontally
+        // (clearing the 240px left dock and never clipping off the right viewport edge).
+        let view_proj = cam.view_proj(vp);
+        for &wid in &row0_wins {
+            let win = &wm.windows[&wid];
+            let tl = ndc_to_px(view_proj.project_point3(win.pose.translation), vp);
+            let tr = ndc_to_px(
+                view_proj
+                    .project_point3(win.pose.translation + Vec3::new(win.bounds.width, 0.0, 0.0)),
+                vp,
+            );
+            assert!(
+                tl.x >= wa.x - 1.0 && tr.x <= wa.x + wa.width + 1.0,
+                "row 0 window {wid:?} clipped horizontally: tl={tl:?} tr={tr:?} wa={wa:?}"
+            );
+        }
 
         // Ortho-equivalent distance is closer than 3D landing distance so Ortho -> 3D swoops back smoothly.
         let ortho_d = perspective_ortho_equivalent_distance(vp.1, cam.fov_y);
