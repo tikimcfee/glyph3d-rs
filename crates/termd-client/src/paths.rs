@@ -230,6 +230,68 @@ pub fn check_socket_parent(socket_path: &Path, uid: u32) -> io::Result<()> {
     local_sock::check_socket_parent(socket_path, uid)
 }
 
+/// Scans `dir` (or the default [`socket_dir`] when `None`) for local `g3d-termd` namespace
+/// sockets (`termd-<ns>.sock`), verifying private-directory ownership and permissions before
+/// reading entries.
+///
+/// Rejects symlinks, non-socket files, `.` / `..`, and invalid namespace names. Returns a
+/// deterministically sorted, deduplicated list of namespace names, or an `io::Error` if the
+/// directory does not exist or fails private-directory verification.
+#[cfg(unix)]
+pub fn try_scan_local_namespaces(dir: Option<&Path>) -> io::Result<Vec<String>> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let resolved = match dir {
+        Some(path) => path.to_path_buf(),
+        None => socket_dir(),
+    };
+    local_sock::check_socket_dir(&resolved, current_uid())?;
+    local_sock::verify_existing_private_dir(&resolved, "termd socket dir")
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+
+    let mut namespaces = Vec::new();
+    for entry in std::fs::read_dir(&resolved)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(ns) = name
+            .strip_prefix("termd-")
+            .and_then(|rest| rest.strip_suffix(".sock"))
+        else {
+            continue;
+        };
+        if ns == "." || ns == ".." || validate_name("namespace", ns).is_err() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() || !ft.is_socket() {
+            continue;
+        }
+        namespaces.push(ns.to_owned());
+    }
+    namespaces.sort();
+    namespaces.dedup();
+    Ok(namespaces)
+}
+
+/// Scans `dir` (or the default [`socket_dir`] when `None`) for local `g3d-termd` namespace
+/// sockets (`termd-<ns>.sock`), returning a sorted list of valid namespace names.
+///
+/// Fails closed (returns an empty `Vec`) when the directory does not exist, is a symlink, or
+/// fails private-directory ownership/mode verification (`0700`, owned by the current user).
+#[cfg(unix)]
+#[must_use]
+pub fn scan_local_namespaces(dir: Option<&Path>) -> Vec<String> {
+    try_scan_local_namespaces(dir).unwrap_or_default()
+}
+
 /// Queries the effective UID of the peer at the other end of a connected `UnixStream`.
 #[cfg(unix)]
 pub fn peer_uid(sock: &std::os::unix::net::UnixStream) -> io::Result<u32> {
@@ -516,6 +578,86 @@ mod tests {
             explicit
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_local_namespaces_filters_invalid_entries_and_enforces_private_dir() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let root = PathBuf::from(format!("/tmp/g3d-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+
+        let dir = root.join("g3d");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+
+        // Valid sockets (unsorted creation order to verify deterministic sort).
+        let _l1 = UnixListener::bind(dir.join("termd-rs-stage.sock")).unwrap();
+        let _l2 = UnixListener::bind(dir.join("termd-agents.sock")).unwrap();
+        let _l3 = UnixListener::bind(dir.join("termd-dev_1.0.sock")).unwrap();
+
+        // Entries that MUST be skipped:
+        // - regular file, subdirectory, symlink to a real socket
+        std::fs::write(dir.join("termd-regular.sock"), b"not a socket").unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.join("termd-subdir.sock"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("termd-agents.sock"),
+            dir.join("termd-symlink.sock"),
+        )
+        .unwrap();
+        // - wrong prefix/suffix, empty name, dot names, invalid characters, over-length name
+        let _wrong_prefix = UnixListener::bind(dir.join("wall-rs-wall.sock")).unwrap();
+        std::fs::write(dir.join("termd-agents.log"), b"log").unwrap();
+        let _empty = UnixListener::bind(dir.join("termd-.sock")).unwrap();
+        let _dot = UnixListener::bind(dir.join("termd-..sock")).unwrap();
+        let _dotdot = UnixListener::bind(dir.join("termd-...sock")).unwrap();
+        let _bad_space = UnixListener::bind(dir.join("termd-bad space.sock")).unwrap();
+
+        assert_eq!(
+            scan_local_namespaces(Some(&dir)),
+            vec!["agents", "dev_1.0", "rs-stage"]
+        );
+
+        // Missing directory fails closed (empty Vec; try_scan returns NotFound).
+        let missing = root.join("does-not-exist");
+        assert!(scan_local_namespaces(Some(&missing)).is_empty());
+        assert_eq!(
+            try_scan_local_namespaces(Some(&missing))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Symlinked directory is refused.
+        let sym_dir = root.join("sym-g3d");
+        std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
+        assert!(scan_local_namespaces(Some(&sym_dir)).is_empty());
+        assert_eq!(
+            try_scan_local_namespaces(Some(&sym_dir))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Group/world-accessible directory is refused.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(scan_local_namespaces(Some(&dir)).is_empty());
+        assert_eq!(
+            try_scan_local_namespaces(Some(&dir)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Restore mode before cleanup.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
