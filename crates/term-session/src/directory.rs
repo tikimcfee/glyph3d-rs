@@ -127,8 +127,8 @@ struct Place {
     /// has not finished.
     attempts_begun: u64,
     attempt_done: u64,
-    /// Asked for by name ([`TerminalDirectory::watch`]), so it stays when its daemon ends.
-    /// A group only found by [`TerminalDirectory::watch_local_groups`] leaves with its socket.
+    /// Asked for by name ([`TerminalDirectory::watch`]), so it stays when its daemon ends,
+    /// until [`TerminalDirectory::release`]. A group only found by discovery leaves with it.
     pinned: bool,
     /// Discovery lists it now (its socket is in the local scan, or its host serves it).
     found: bool,
@@ -277,6 +277,20 @@ impl TerminalDirectory {
             matches!(k, Target::BusStream { socket_path, host: h, .. }
                 if socket_path == socket && *h == host)
         });
+    }
+
+    /// Undoes the pin of [`Self::watch`], [`Self::spawn`] and [`Self::attach`] on `target`, for
+    /// when nothing holds a terminal there any more: it stays while discovery lists it, and
+    /// leaves (now, or when discovery stops listing it) like a group only discovered.
+    pub fn release(&self, target: &Target) {
+        let mut st = self.shared.lock();
+        if st.closed {
+            return;
+        }
+        if let Some(place) = st.places.get_mut(target) {
+            place.pinned = false;
+        }
+        self.shared.prune(st, |k| k == target);
     }
 
     /// Stops the whole group `target` through termd's own `stop`: every terminal in it ends,
@@ -478,43 +492,49 @@ impl Shared {
     /// gets one fresh attempt: a remote group's socket is the bus's, which does not change when
     /// the group comes back.
     fn discovered(&self, found: &BTreeSet<Target>, scope: impl Fn(&Target) -> bool) {
-        let (changed, hubs) = {
-            let mut st = self.lock();
-            if st.closed {
-                return;
-            }
-            let State {
-                places, snapshot, ..
-            } = &mut *st;
-            let mut gone: Vec<Target> = Vec::new();
-            for (k, place) in places.iter_mut().filter(|(k, _)| scope(k)) {
-                let listed = found.contains(k);
-                let down = matches!(snapshot.namespaces.get(k), Some(NsState::Down(_)));
-                if listed && !place.found && down {
-                    if let Some(nudge) = &place.nudge {
-                        nudge.trigger();
-                    }
-                }
-                place.found = listed;
-                if !listed && !place.pinned {
-                    gone.push(k.clone());
+        let mut st = self.lock();
+        if st.closed {
+            return;
+        }
+        let State {
+            places, snapshot, ..
+        } = &mut *st;
+        for (k, place) in places.iter_mut().filter(|(k, _)| scope(k)) {
+            let listed = found.contains(k);
+            let down = matches!(snapshot.namespaces.get(k), Some(NsState::Down(_)));
+            if listed && !place.found && down {
+                if let Some(nudge) = &place.nudge {
+                    nudge.trigger();
                 }
             }
-            let mut hubs = Vec::new();
-            for k in &gone {
-                if let Some(mut place) = st.places.remove(k) {
-                    hubs.extend(place.hub.take());
-                }
-                let snap = Arc::make_mut(&mut st.snapshot);
-                snap.namespaces.remove(k);
-                snap.version += 1;
+            place.found = listed;
+        }
+        self.prune(st, scope);
+    }
+
+    /// Drops each group `scope` covers that is neither pinned nor listed by discovery: its
+    /// controller ends and it leaves the snapshot.
+    fn prune(&self, mut st: MutexGuard<'_, State>, scope: impl Fn(&Target) -> bool) {
+        let gone: Vec<Target> = st
+            .places
+            .iter()
+            .filter(|(k, p)| scope(k) && !p.pinned && !p.found)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut hubs = Vec::new();
+        for k in &gone {
+            if let Some(mut place) = st.places.remove(k) {
+                hubs.extend(place.hub.take());
             }
-            (!gone.is_empty(), hubs)
-        };
+            let snap = Arc::make_mut(&mut st.snapshot);
+            snap.namespaces.remove(k);
+            snap.version += 1;
+        }
+        drop(st);
         for hub in &hubs {
             hub.shutdown();
         }
-        self.after_change(changed);
+        self.after_change(!gone.is_empty());
     }
 
     fn after_change(&self, changed: bool) {
@@ -1142,6 +1162,45 @@ mod request_tests {
         };
         assert!(result.is_err());
         assert!(dir.snapshot().namespaces.is_empty());
+        assert!(dir.shared.lock().places.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    fn directory() -> TerminalDirectory {
+        TerminalDirectory::new(HubOptions::default(), Arc::new(|| {}))
+    }
+
+    /// A released group leaves at once when discovery does not list it, and only once
+    /// discovery stops listing it when it does.
+    #[test]
+    fn a_released_group_leaves_with_discovery() {
+        let dir = directory();
+        let sock = Path::new("/nonexistent/g3d-release/stream.sock");
+        let held = Target::bus_stream(sock, "box", "held");
+        let served = Target::bus_stream(sock, "box", "served");
+        let listed =
+            |dir: &TerminalDirectory, t: &Target| dir.snapshot().namespaces.contains_key(t);
+
+        dir.watch(&held);
+        dir.release(&held);
+        assert!(!listed(&dir, &held), "unlisted: leaves at once");
+
+        dir.set_remote_groups(sock, "box", &["served".into()]);
+        dir.watch(&served);
+        dir.set_remote_groups(sock, "box", &[]);
+        assert!(
+            listed(&dir, &served),
+            "pinned: stays when its host stops serving it"
+        );
+        dir.set_remote_groups(sock, "box", &["served".into()]);
+        dir.release(&served);
+        assert!(listed(&dir, &served), "released but served: stays");
+        dir.set_remote_groups(sock, "box", &[]);
+        assert!(!listed(&dir, &served), "released: leaves with its host");
         assert!(dir.shared.lock().places.is_empty());
     }
 }
