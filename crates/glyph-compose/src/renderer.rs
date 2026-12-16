@@ -724,7 +724,7 @@ impl StageCompositor {
     }
 
     /// Default [`GlyphRenderMode`] used when [`ComposeFrame::glyph_mode`] and
-    /// [`WindowDraw::glyph_mode`] are `None` (defaults to [`GlyphRenderMode::AnalyticSlug`]).
+    /// [`WindowDraw::glyph_mode`](crate::WindowDraw::glyph_mode) are `None` (defaults to [`GlyphRenderMode::AnalyticSlug`]).
     #[must_use]
     pub const fn glyph_mode(&self) -> GlyphRenderMode {
         self.glyph_mode
