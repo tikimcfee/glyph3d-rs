@@ -3,10 +3,12 @@
 //! since the last publish) and is the only writer of what [`SessionShared`] publishes.
 
 use super::{
-    clear_opens_frame, clear_screen_cells, current_text_weight, daemon_repaints_after_grow,
-    daemon_speaks_1_11, epoch_now_ms, feed_vt_slice, publish_snapshot,
-    release_clear_hold_on_safety_timeout, step_cells_clear_hold, AsyncCmd, CachedLease, ExitInfo,
-    PendingFillDelta, SessionShared, StateCursor, TakeRefusal,
+    cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, clear_screen_cells,
+    current_text_weight, daemon_repaints_after_grow, daemon_speaks_1_11, epoch_now_ms,
+    feed_vt_slice, merge_wire_modes_for_proto, release_clear_hold_on_safety_timeout,
+    step_cells_clear_hold, sync_screen_into, wire_modes_to_cell_modes, AsyncCmd, CachedLease,
+    ExitInfo, PendingFillDelta, ScreenFillDelta, ScrollbackState, SessionShared, StateCursor,
+    TakeRefusal,
 };
 use crate::cells::{Applied, CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
@@ -18,9 +20,9 @@ use glyph_vt::{Theme, Vt};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
-use term_cells::Screen;
+use term_cells::{Modes, Screen};
 use termd_client::{
-    code, EndedInfo, Event, Modes as WireModes, OwnerInfo, Role, StateEvent, StateReason,
+    code, EndedInfo, Event, Modes as WireModes, OwnerInfo, Role, StateEvent, StateReason, StateYou,
     TakeOptions, WelcomeExt, WriterInfo,
 };
 
@@ -1412,51 +1414,366 @@ impl SessionWorker {
         }
     }
 
+    /// Publishes what changed since the last publish, and wakes the reader if anything did.
     fn publish(&mut self, sync_active: bool, daemon_proto_1_11: bool) {
-        let visible = self.visible();
-        publish_snapshot(
-            &self.vt_mutex,
-            &mut self.working_screen,
-            &mut self.fill_scratch,
-            self.cells_active.then_some((
-                &mut self.cells_fill,
-                &mut self.cells_changed,
-                sync_active,
-            )),
-            daemon_proto_1_11,
-            &self.shared,
-            self.state_events_active,
-            &mut self.seen_cursor,
-            &mut self.latest_state_event,
-            &mut self.synthetic_ver,
-            &mut self.synth_dirty,
-            self.created_at,
-            &mut self.osc_title,
-            &mut self.prev_vt_title,
-            &self.pwd,
-            self.mouse_sgr,
-            self.state_modes,
-            self.viewing_scrollback,
-            self.scrollback_offset,
-            self.scrollback_max,
-            &mut self.bell_delta,
-            &mut self.vt_errors_since_publish,
-            self.current_role,
-            &self.current_owner,
-            &self.current_writer,
-            self.transient_own,
-            &self.last_transient_lease,
-            self.was_durable_owner,
-            self.current_suspended,
-            &self.conn_state,
-            visible,
-            self.screen_cleared,
-            &mut self.cleared_for_delta,
-            &self.exit_info,
-            self.closed,
-            &self.last_error,
-            &mut self.meta_dirty,
-            self.wake.as_ref(),
+        self.fill_scratch.has_fill = false;
+        let parsed_snapshot = self.shared.bytes_parsed.load(Ordering::Relaxed);
+        let publish_screen = self.visible() || self.screen_cleared;
+        let (mut screen_changed, cursor_color) = if publish_screen {
+            let (changed, color) = self.fill_working_screen(sync_active);
+            (changed, Some(color))
+        } else {
+            (false, None)
+        };
+        if publish_screen && !self.screen_cleared {
+            if self.viewing_scrollback && self.working_screen.cursor.visible {
+                self.working_screen.cursor.visible = false;
+                self.working_screen.generation += 1;
+                screen_changed = true;
+            }
+            self.follow_screen_title();
+        }
+        if !self.state_events_active && (self.synth_dirty || (publish_screen && screen_changed)) {
+            self.synthesize_state();
+        }
+
+        let stored =
+            self.store_published(publish_screen, cursor_color, sync_active, daemon_proto_1_11);
+        let news = screen_changed || stored || self.fill_scratch.has_fill;
+        if news {
+            self.shared.publishes.fetch_add(1, Ordering::Relaxed);
+            self.shared.has_news.store(true, Ordering::Release);
+        }
+        // Also when these bytes left the screen as it was (e.g. no-op control sequences), so
+        // waiters know they were processed and checked.
+        if publish_screen {
+            self.shared
+                .published_bytes
+                .store(parsed_snapshot, Ordering::Release);
+        }
+        if news {
+            (self.wake)();
+        }
+    }
+
+    /// Brings `working_screen` up to date and keeps the fill for the reader. Returns whether the
+    /// screen changed, and its cursor color.
+    fn fill_working_screen(&mut self, sync_active: bool) -> (bool, u32) {
+        if self.screen_cleared {
+            let cleared = std::mem::take(&mut self.cleared_for_delta);
+            let vt_errors = std::mem::take(&mut self.vt_errors_since_publish);
+            if cleared || vt_errors > 0 {
+                self.fill_scratch.has_fill = true;
+                self.fill_scratch.delta = ScreenFillDelta {
+                    resized: cleared,
+                    vt_errors,
+                    ..ScreenFillDelta::default()
+                };
+            }
+            let vt = self.vt_mutex.lock().expect("vt mutex poisoned");
+            return (cleared, vt.cursor_color());
+        }
+        if self.cells_active {
+            return (
+                self.finish_cells_screen(sync_active),
+                self.working_screen.cursor_color,
+            );
+        }
+        let mut vt = self.vt_mutex.lock().expect("vt mutex poisoned");
+        let changed = vt.fill(&mut self.working_screen);
+        let vt_errors = std::mem::take(&mut self.vt_errors_since_publish);
+        if changed {
+            self.fill_scratch
+                .capture_from_vt(vt.last_fill_delta(), vt_errors);
+        } else if vt_errors > 0 {
+            self.fill_scratch.has_fill = true;
+            self.fill_scratch.delta = ScreenFillDelta {
+                vt_errors,
+                ..ScreenFillDelta::default()
+            };
+        }
+        (changed, vt.cursor_color())
+    }
+
+    /// Cells session: every frame is already in `working_screen`, so only the modes and title
+    /// (from `EVENT state` and `SYNC_ACTIVE`) are written here. No `Vt`.
+    fn finish_cells_screen(&mut self, sync_active: bool) -> bool {
+        let mut changed = std::mem::take(&mut self.cells_changed);
+        let next_modes = cells_screen_modes(self.state_modes, sync_active);
+        let mut meta_changed = false;
+        if self.working_screen.modes != next_modes {
+            self.working_screen.modes = next_modes;
+            meta_changed = true;
+        }
+        if self.working_screen.title != self.osc_title {
+            self.working_screen.title.clone_from(&self.osc_title);
+            meta_changed = true;
+        }
+        if meta_changed {
+            self.working_screen.generation += 1;
+            changed = true;
+        }
+        self.vt_errors_since_publish = 0;
+        if let Some(delta) = self.cells_fill.take() {
+            self.fill_scratch.has_fill = true;
+            self.fill_scratch.delta = delta;
+        }
+        changed
+    }
+
+    /// Takes on a title the program set on the screen itself.
+    fn follow_screen_title(&mut self) {
+        if self.working_screen.title == self.prev_vt_title {
+            return;
+        }
+        self.prev_vt_title.clone_from(&self.working_screen.title);
+        if !self.state_events_active && self.osc_title != self.working_screen.title {
+            self.osc_title.clone_from(&self.working_screen.title);
+            self.meta_dirty = true;
+            self.synth_dirty = true;
+        }
+    }
+
+    /// For a daemon without `state_table` (before protocol 1.10): a `StateEvent` made from what the
+    /// `Vt` and the one-field events said, so readers have one `News::State` to follow.
+    fn synthesize_state(&mut self) {
+        let effective_modes = self
+            .state_modes
+            .map(wire_modes_to_cell_modes)
+            .unwrap_or(self.working_screen.modes);
+        let (inst, gen) = match &self.conn_state {
+            PanelConnState::Live {
+                instance,
+                generation,
+            } => (instance.clone(), *generation),
+            _ => (String::new(), 0),
+        };
+        let needs_synth = self.synth_dirty
+            || self.latest_state_event.as_ref().is_none_or(|prev| {
+                prev.cols != self.working_screen.cols
+                    || prev.rows != self.working_screen.rows
+                    || prev.title != self.osc_title
+                    || wire_modes_to_cell_modes(prev.modes) != effective_modes
+            });
+        if needs_synth {
+            self.synthetic_ver += 1;
+            self.synth_dirty = false;
+            self.seen_cursor = Some(StateCursor {
+                instance: inst,
+                generation: gen,
+                ver: self.synthetic_ver,
+            });
+            self.latest_state_event = Some(StateEvent {
+                ver: self.synthetic_ver,
+                generation: gen,
+                created_at: self.created_at.unwrap_or(0),
+                cols: self.working_screen.cols,
+                rows: self.working_screen.rows,
+                modes: cell_modes_to_wire_modes(effective_modes, self.mouse_sgr),
+                title: self.osc_title.clone(),
+                pwd: self.pwd.clone().unwrap_or_default(),
+                owner: self.current_owner.clone(),
+                last_writer: self.current_writer.clone(),
+                you: StateYou {
+                    conn: 0,
+                    role: self.current_role,
+                    transient: self.transient_own,
+                    lease: self.last_transient_lease.as_ref().map(|l| l.lease.clone()),
+                    viewport: None,
+                    suspended: self.current_suspended,
+                },
+                reason: None,
+            });
+            self.meta_dirty = true;
+        }
+    }
+
+    /// Copies the screen and what is known about the terminal into the published slot. Returns
+    /// whether that changed anything a reader sees.
+    fn store_published(
+        &mut self,
+        publish_screen: bool,
+        cursor_color: Option<u32>,
+        sync_active: bool,
+        daemon_proto_1_11: bool,
+    ) -> bool {
+        let mut slot = self
+            .shared
+            .published
+            .lock()
+            .expect("published mutex poisoned");
+        let slot = &mut *slot;
+        let mut copied = false;
+        if publish_screen {
+            copied = sync_screen_into(&self.working_screen, &self.osc_title, &mut slot.screen);
+            if self.fill_scratch.has_fill {
+                slot.pending_delta.merge(
+                    &self.fill_scratch.delta,
+                    self.working_screen.cols,
+                    self.working_screen.rows,
+                );
+            }
+        }
+        let base_modes = if publish_screen {
+            slot.screen.modes
+        } else {
+            slot.meta.modes
+        };
+        let modes = self.published_modes(base_modes, sync_active, daemon_proto_1_11);
+        if self.cells_active && !publish_screen {
+            self.working_screen.modes = modes;
+        }
+        if daemon_proto_1_11 {
+            slot.screen.modes = modes;
+        }
+
+        let meta = &mut slot.meta;
+        let mut updated = std::mem::take(&mut self.meta_dirty);
+        updated |= replace_if_changed(&mut meta.state_cursor, &self.seen_cursor);
+        updated |= replace_if_changed(&mut meta.state_event, &self.latest_state_event);
+        updated |= replace_if_changed(&mut meta.created_at, &self.created_at);
+        updated |= replace_if_changed(&mut meta.modes, &modes);
+        if let Some(color) = cursor_color {
+            updated |= replace_if_changed(&mut meta.cursor_color, &color);
+        }
+        updated |= replace_if_changed(&mut meta.osc_title, &self.osc_title);
+        updated |= replace_if_changed(&mut meta.pwd, &self.pwd);
+        updated |= replace_if_changed(&mut meta.mouse_sgr, &self.mouse_sgr);
+        let scrollback = ScrollbackState {
+            offset: self.scrollback_offset,
+            max: self.scrollback_max.max(self.scrollback_offset),
+            viewing: self.viewing_scrollback,
+            at_bottom: self.scrollback_offset == 0 && !self.viewing_scrollback,
+        };
+        updated |= replace_if_changed(&mut meta.scrollback, &scrollback);
+        updated |= self.bell_delta > 0;
+        meta.bell_total += std::mem::take(&mut self.bell_delta);
+        updated |= replace_if_changed(&mut meta.role, &self.current_role);
+        updated |= replace_if_changed(&mut meta.owner, &self.current_owner);
+        updated |= replace_if_changed(&mut meta.last_writer, &self.current_writer);
+        updated |= replace_if_changed(&mut meta.transient_own, &self.transient_own);
+        updated |= replace_if_changed(&mut meta.cached_lease, &self.last_transient_lease);
+        updated |= replace_if_changed(&mut meta.was_durable_owner, &self.was_durable_owner);
+        updated |= replace_if_changed(&mut meta.suspended, &self.current_suspended);
+        updated |= replace_if_changed(&mut meta.conn_state, &self.conn_state);
+        updated |= replace_if_changed(&mut meta.exit, &self.exit_info);
+        updated |= replace_if_changed(&mut meta.closed, &self.closed);
+        updated |= replace_if_changed(&mut meta.last_error, &self.last_error);
+        if updated {
+            meta.meta_gen += 1;
+        }
+        copied || updated
+    }
+
+    fn published_modes(&self, base: Modes, sync_active: bool, daemon_proto_1_11: bool) -> Modes {
+        match (self.cells_active, self.state_modes) {
+            (true, Some(wire)) => cells_screen_modes(Some(wire), sync_active),
+            (true, None) => Modes {
+                synchronized_output: sync_active,
+                ..base
+            },
+            (false, Some(wire)) => merge_wire_modes_for_proto(base, wire, daemon_proto_1_11),
+            (false, None) => base,
+        }
+    }
+}
+
+/// Copies `next` over `current` if they differ, and says whether they did.
+fn replace_if_changed<T: Clone + PartialEq>(current: &mut T, next: &T) -> bool {
+    let changed = *current != *next;
+    if changed {
+        current.clone_from(next);
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::dummy_shared;
+    use std::sync::atomic::AtomicBool;
+
+    /// A live 80x24 worker that nothing feeds: no hub, and an inbox of its own.
+    fn live_worker(shared: &Arc<SessionShared>, role: Role) -> SessionWorker {
+        let theme = Theme::default();
+        SessionWorker::new(WorkerStart {
+            handle: 1,
+            session_id: "t".to_owned(),
+            cols: 80,
+            rows: 24,
+            role,
+            transient_own: false,
+            lease: None,
+            was_durable_owner: false,
+            created_at: None,
+            conn_state: PanelConnState::Live {
+                instance: "inst".into(),
+                generation: 1,
+            },
+            panel_visible: true,
+            window_suspended: false,
+            state_events_active: true,
+            cells_mode: false,
+            vt_mutex: Arc::new(Mutex::new(Vt::new(80, 24, &theme))),
+            theme,
+            policy: CoalescePolicy::default(),
+            inbox: Arc::new(SessionInbox::new(4096)),
+            shared: Arc::clone(shared),
+            hub_weak: Weak::new(),
+            wake: Arc::new(|| {}),
+        })
+    }
+
+    #[test]
+    fn status_scrollback_update_preserves_unread_worker_meta_gen() {
+        let shared = dummy_shared();
+        let seen_meta_gen = shared.published.lock().unwrap().meta.meta_gen;
+        {
+            let mut slot = shared.published.lock().unwrap();
+            slot.meta.role = Role::Attach;
+            slot.meta.meta_gen += 1;
+        }
+        // A scrollback reply published by the worker advances `max` without clobbering unread
+        // worker `meta_gen` changes.
+        let mut worker = live_worker(&shared, Role::Attach);
+        worker.scrollback_max = 42;
+        worker.meta_dirty = true;
+        worker.publish(false, false);
+        let slot = shared.published.lock().unwrap();
+        assert_eq!(slot.meta.scrollback.max, 42);
+        assert_eq!(slot.meta.role, Role::Attach);
+        assert!(slot.meta.meta_gen > seen_meta_gen);
+    }
+
+    #[test]
+    fn publish_advances_published_bytes_after_screen_publish() {
+        let shared = dummy_shared();
+        let mut worker = live_worker(&shared, Role::Own);
+
+        // Feeding bytes into `Vt` and advancing `bytes_parsed` must NOT advance `published_bytes`
+        // while the coalescer has not published yet (or while the panel is hidden).
+        worker.vt_mutex.lock().unwrap().feed(b"hello");
+        shared.bytes_parsed.fetch_add(5, Ordering::Relaxed);
+        assert_eq!(shared.published_bytes.load(Ordering::Acquire), 0);
+        worker.panel_visible = false;
+        worker.publish(false, false);
+        assert_eq!(
+            shared.published_bytes.load(Ordering::Acquire),
+            0,
+            "hidden publish must not advance published_bytes before the screen is published"
         );
+
+        // Once published visibly, `published_bytes` catches up with `has_news` and the updated
+        // screen already visible in the published slot.
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        worker.wake = Arc::new(move || woke_cb.store(true, Ordering::Release));
+        worker.panel_visible = true;
+        worker.publish(false, false);
+        assert_eq!(shared.published_bytes.load(Ordering::Acquire), 5);
+        assert!(shared.has_news.load(Ordering::Acquire));
+        assert!(woke.load(Ordering::Acquire));
+        let slot = shared.published.lock().unwrap();
+        assert_eq!(slot.screen.row(0)[0].content, u32::from('h'));
     }
 }
