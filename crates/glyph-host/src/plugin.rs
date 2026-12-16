@@ -1,7 +1,7 @@
 //! Opt-in dev-only Tier-2 `cdylib` hot-reload host (`UiPluginHost`) backed by the unified
 //! [`glyph_plugin_abi::ByteSlicePlugin`] contract.
 //!
-//! Disabled by default; enabled only when `--stage-dev-plugins` (or `GLYPH_STAGE_DEV_PLUGINS=1`)
+//! Disabled by default; enabled only when `--stage-dev-plugins`
 //! is passed. Every load (Unix only):
 //!
 //! 1. validates the allowlisted directory (`--stage-plugin-dir`, else the parent of
@@ -62,7 +62,7 @@ const BUILTIN_LABEL: &str = "built-in glyph-ui";
 /// Startup configuration for Tier-2 dev plugin hot-reload.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginConfig {
-    /// Explicit opt-in (`--stage-dev-plugins` / `GLYPH_STAGE_DEV_PLUGINS=1`).
+    /// Explicit opt-in (`--stage-dev-plugins`).
     pub enabled: bool,
     /// Allowlisted parent directory for `cdylib` artifacts (`--stage-plugin-dir`).
     pub allow_dir: Option<PathBuf>,
