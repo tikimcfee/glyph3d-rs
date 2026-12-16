@@ -48,7 +48,7 @@ use term_cells::Screen;
 use term_session::{DaemonEvent, TermInfo};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
@@ -119,7 +119,8 @@ pub enum HostUserEvent {
 /// Top-level `glyph-host` multi-output compositor application.
 pub struct StageApp {
     opts: StageOptions,
-    proxy: EventLoopProxy<HostUserEvent>,
+    /// Wakes the event loop from another thread (`HostUserEvent::Wake` in `run_stage_app`).
+    wake: Arc<dyn Fn() + Send + Sync>,
     gpu: Option<GpuContext>,
     compositor: Option<StageCompositor>,
     // Declared before `screens` so any Wayland clipboard drops before its display window.
@@ -222,7 +223,7 @@ pub struct StageApp {
 
 impl StageApp {
     #[must_use]
-    pub fn new(opts: StageOptions, proxy: EventLoopProxy<HostUserEvent>) -> Self {
+    pub fn new(opts: StageOptions, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
         let wm_mod_cli_override = opts.wm_mod_explicit.then_some(opts.wm_mod);
@@ -238,7 +239,7 @@ impl StageApp {
         });
         Self {
             opts,
-            proxy,
+            wake,
             gpu: None,
             compositor: None,
             clipboard: None,
@@ -348,10 +349,7 @@ impl StageApp {
     }
 
     fn make_wake_fn(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let proxy = self.proxy.clone();
-        Arc::new(move || {
-            let _ = proxy.send_event(HostUserEvent::Wake);
-        })
+        Arc::clone(&self.wake)
     }
 }
 
@@ -431,7 +429,10 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed creating winit event loop: {e}"))?;
     let proxy = event_loop.create_proxy();
-    let mut app = StageApp::new(opts, proxy);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = proxy.send_event(HostUserEvent::Wake);
+    });
+    let mut app = StageApp::new(opts, wake);
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("winit event loop error: {e}"))?;
