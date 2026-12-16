@@ -171,7 +171,6 @@ pub enum PropId {
     WmFloatingZLift,
     WmFloatingZStep,
     ThemeFontPx,
-    ThemeBarHeight,
     ThemeTitlebarHeight,
     ThemeSpacing,
     ThemeRadiusSm,
@@ -234,7 +233,7 @@ impl PropId {
         Self::ThemeTextMuted,
     ];
 
-    const GEOMETRY_PROPS: [Self; 20] = [
+    const GEOMETRY_PROPS: [Self; 19] = [
         Self::WmGap,
         Self::WmPad,
         Self::WmWorkspaceYSpacing,
@@ -243,7 +242,6 @@ impl PropId {
         Self::WmFloatingZLift,
         Self::WmFloatingZStep,
         Self::ThemeFontPx,
-        Self::ThemeBarHeight,
         Self::ThemeTitlebarHeight,
         Self::ThemeSpacing,
         Self::ThemeRadiusSm,
@@ -311,7 +309,6 @@ impl PropId {
             Self::WmFloatingZLift => "wm.floating_z_lift",
             Self::WmFloatingZStep => "wm.floating_z_step",
             Self::ThemeFontPx => "theme.font_px",
-            Self::ThemeBarHeight => "theme.bar_height",
             Self::ThemeTitlebarHeight => "theme.titlebar_height",
             Self::ThemeSpacing => "theme.spacing",
             Self::ThemeRadiusSm => "theme.radius_sm",
@@ -377,7 +374,6 @@ impl PropId {
             Self::WmFloatingZLift => "Floating Base Z Lift",
             Self::WmFloatingZStep => "Floating Stack Z Step",
             Self::ThemeFontPx => "UI Font Size",
-            Self::ThemeBarHeight => "Bar Height",
             Self::ThemeTitlebarHeight => "Titlebar Height",
             Self::ThemeSpacing => "UI Spacing",
             Self::ThemeRadiusSm => "Small Corner Radius",
@@ -433,7 +429,6 @@ impl PropId {
             Self::WmFloatingZLift => "Base forward Z lift for floating windows over the strip",
             Self::WmFloatingZStep => "Z separation between each stacked floating window",
             Self::ThemeFontPx => "Base font size for HUD bars, titlebars, and panels",
-            Self::ThemeBarHeight => "Height of bar chrome and horizontal header strips",
             Self::ThemeTitlebarHeight => "Height of each window's native Stage titlebar",
             Self::ThemeSpacing => "Standard interior spacing between native UI elements",
             Self::ThemeRadiusSm => "Corner rounding radius for pills, badges, and buttons",
@@ -530,12 +525,6 @@ impl PropId {
                 step: 1.0,
                 min: 8.0,
                 max: 36.0,
-                unit: "px",
-            },
-            Self::ThemeBarHeight => PropKind::Float {
-                step: 2.0,
-                min: 18.0,
-                max: 64.0,
                 unit: "px",
             },
             Self::ThemeTitlebarHeight => PropKind::Float {
@@ -680,7 +669,6 @@ impl PropId {
             Self::WmFloatingZLift => cfg.wm.floating_z_lift,
             Self::WmFloatingZStep => cfg.wm.floating_z_step,
             Self::ThemeFontPx => cfg.theme.font_px,
-            Self::ThemeBarHeight => cfg.theme.bar_height,
             Self::ThemeTitlebarHeight => cfg.theme.titlebar_height,
             Self::ThemeSpacing => cfg.theme.spacing,
             Self::ThemeRadiusSm => cfg.theme.radius_sm,
@@ -715,7 +703,6 @@ impl PropId {
             Self::WmFloatingZLift => cfg.wm.floating_z_lift = v,
             Self::WmFloatingZStep => cfg.wm.floating_z_step = v,
             Self::ThemeFontPx => cfg.theme.font_px = v,
-            Self::ThemeBarHeight => cfg.theme.bar_height = v,
             Self::ThemeTitlebarHeight => cfg.theme.titlebar_height = v,
             Self::ThemeSpacing => cfg.theme.spacing = v,
             Self::ThemeRadiusSm => cfg.theme.radius_sm = v,
@@ -1081,8 +1068,8 @@ impl PropId {
         match self {
             Self::ThemePreset => {
                 cfg.theme_preset = defaults.theme_preset.clone();
-                // Preserve Geometry tab theme dimensions (font_px, bar_height, titlebar_height,
-                // spacing, radius_sm, radius_md, border_width) when resetting the Colors tab.
+                // Preserve Geometry tab theme dimensions (font_px, titlebar_height, spacing,
+                // radius_sm, radius_md, border_width) when resetting the Colors tab.
                 copy_theme_colors(&mut cfg.theme, &defaults.theme);
             }
             Self::ComposeFloorGrid => cfg.compose.floor_grid = defaults.compose.floor_grid,
@@ -3456,7 +3443,6 @@ mod tests {
         cfg.theme = ThemeTokens::warm();
         cfg.theme.accent = Color::parse_hex("#ff00aa").unwrap();
         cfg.theme.font_px = 18.0;
-        cfg.theme.bar_height = 40.0;
         cfg.theme.titlebar_height = 34.0;
         cfg.theme.spacing = 12.0;
         cfg.theme.radius_sm = 6.0;
@@ -3473,7 +3459,6 @@ mod tests {
         assert_eq!(next.theme.accent, ThemeTokens::dark().accent);
         assert_eq!(next.theme.bg_panel, ThemeTokens::dark().bg_panel);
         assert!((next.theme.font_px - 18.0).abs() < 1e-3);
-        assert!((next.theme.bar_height - 40.0).abs() < 1e-3);
         assert!((next.theme.titlebar_height - 34.0).abs() < 1e-3);
         assert!((next.theme.spacing - 12.0).abs() < 1e-3);
         assert!((next.theme.radius_sm - 6.0).abs() < 1e-3);

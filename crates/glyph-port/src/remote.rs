@@ -371,26 +371,6 @@ pub fn read_packet<R: Read>(r: &mut R) -> Result<RemotePacket, String> {
                 payload,
             })
         }
-        b'{' | b'"' => {
-            if wire_len > MAX_REMOTE_JSON_BYTES {
-                return Err(format!(
-                    "legacy remote JSON packet size {wire_len} exceeds maximum {MAX_REMOTE_JSON_BYTES}"
-                ));
-            }
-            let mut body = vec![0u8; wire_len];
-            body[0] = kind[0];
-            r.read_exact(&mut body[1..])
-                .map_err(|e| format!("failed reading legacy JSON remote packet: {e}"))?;
-            let pkt: RemotePacket = serde_json::from_slice(&body)
-                .map_err(|e| format!("invalid legacy JSON remote packet: {e}"))?;
-            if matches!(pkt, RemotePacket::Frame { .. }) {
-                return Err(
-                    "remote Frame packets must use binary framing (WIRE_KIND_BINARY_FRAME)"
-                        .to_owned(),
-                );
-            }
-            Ok(pkt)
-        }
         other => Err(format!("unknown remote wire packet kind 0x{other:02x}")),
     }
 }
@@ -688,77 +668,6 @@ pub struct RemoteStreamClient {
 }
 
 impl RemoteStreamClient {
-    /// Connect synchronously to a remote pixel stream at `addr` (`host:port`, `unix:/path`, or
-    /// `/path`) and start background reader/writer threads.
-    pub fn connect(addr: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
-        let transport = RemoteTransport::connect(addr)?;
-        let read_transport = transport
-            .try_clone()
-            .map_err(|e| format!("failed cloning remote read stream: {e}"))?;
-        let mut write_transport = transport
-            .try_clone()
-            .map_err(|e| format!("failed cloning remote write stream: {e}"))?;
-
-        let _ = read_transport.set_read_timeout(None);
-        let _ = write_transport.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
-
-        let transport_ctl = Arc::new(Mutex::new(Some(transport)));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let closed = Arc::new(AtomicBool::new(false));
-        let events = Arc::new((Mutex::new(RemoteEventQueue::default()), Condvar::new()));
-        let (outbound_tx, outbound_rx) = mpsc::sync_channel::<RemotePacket>(OUTBOUND_QUEUE_CAP);
-
-        let shutdown_w = Arc::clone(&shutdown);
-        let closed_w = Arc::clone(&closed);
-        let writer_thread = thread::Builder::new()
-            .name("glyph-port-remote-writer".to_owned())
-            .spawn(move || {
-                while let Ok(packet) = outbound_rx.recv() {
-                    if shutdown_w.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let is_close = matches!(packet, RemotePacket::Close);
-                    if write_packet(&mut write_transport, &packet).is_err() || is_close {
-                        let _ = write_transport.shutdown(Shutdown::Write);
-                        if !is_close {
-                            closed_w.store(true, Ordering::Release);
-                        }
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| format!("failed spawning remote stream writer thread: {e}"))?;
-
-        let shutdown_r = Arc::clone(&shutdown);
-        let closed_r = Arc::clone(&closed);
-        let events_r = Arc::clone(&events);
-        let outbound_r = outbound_tx.clone();
-        let reader_thread = thread::Builder::new()
-            .name("glyph-port-remote-reader".to_owned())
-            .spawn(move || {
-                reader_loop(
-                    read_transport,
-                    shutdown_r,
-                    closed_r,
-                    events_r,
-                    outbound_r,
-                    wake,
-                );
-            })
-            .map_err(|e| format!("failed spawning remote stream reader thread: {e}"))?;
-
-        Ok(Self {
-            addr: addr.trim().to_owned(),
-            transport_ctl,
-            shutdown,
-            closed,
-            events,
-            outbound_tx: Some(outbound_tx),
-            reader_thread: Some(reader_thread),
-            writer_thread: Some(writer_thread),
-        })
-    }
-
     /// Validate `addr` and connect on a background thread so UI threads never block on network I/O.
     ///
     /// Emits [`RemoteStreamEvent::Connected`] on success or [`RemoteStreamEvent::Closed`] on error.
@@ -1136,6 +1045,26 @@ mod tests {
 
     use super::*;
 
+    /// Connect in the background and wait for the `Connected` event.
+    fn connect_ready(addr: &str, wake: Arc<dyn Fn() + Send + Sync>) -> RemoteStreamClient {
+        let client = RemoteStreamClient::connect_background(addr, wake).expect("connect");
+        match client.recv_event_timeout(Duration::from_secs(2)) {
+            Some(RemoteStreamEvent::Connected) => client,
+            other => panic!("expected Connected, got {other:?}"),
+        }
+    }
+
+    /// Every packet carries a kind byte; a bare JSON body without one is refused.
+    #[test]
+    fn remote_packet_without_a_kind_byte_is_rejected() {
+        let json = serde_json::to_vec(&RemotePacket::Close).expect("serialize");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&json);
+        let err = read_packet(&mut Cursor::new(raw)).expect_err("untagged JSON");
+        assert!(err.contains("unknown remote wire packet kind"), "{err}");
+    }
+
     #[test]
     fn rle4_roundtrip_empty_long_runs_and_mixed_pixels() {
         assert!(encode_rle4(&[]).is_empty());
@@ -1353,7 +1282,7 @@ mod tests {
             wakes_bg.fetch_add(1, Ordering::SeqCst);
         });
 
-        let client = RemoteStreamClient::connect(&addr, wake).expect("connect TCP client");
+        let client = connect_ready(&addr, wake);
 
         match client
             .recv_event_timeout(Duration::from_secs(2))
@@ -1458,7 +1387,7 @@ mod tests {
 
         let addr = format!("unix:{}", sock.display());
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let client = RemoteStreamClient::connect(&addr, wake).expect("connect unix");
+        let client = connect_ready(&addr, wake);
 
         match client
             .recv_event_timeout(Duration::from_secs(2))
@@ -1498,7 +1427,7 @@ mod tests {
         });
 
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let client = RemoteStreamClient::connect(&addr, wake).expect("connect");
+        let client = connect_ready(&addr, wake);
         let t0 = Instant::now();
         drop(client);
         assert!(
@@ -1564,13 +1493,21 @@ mod tests {
             while stream.read(&mut sink).unwrap_or(0) > 0 {}
         });
 
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let client = RemoteStreamClient::connect(&addr, wake).expect("connect");
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake_tx = Mutex::new(wake_tx);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send(());
+        });
+        let client = connect_ready(&addr, wake);
 
-        // Wait until Closed arrives so all 20 frames were processed before draining.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !client.is_closed() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        // Wait on wakes until Closed arrives so all 20 frames were processed before draining.
+        while !client.is_closed() {
+            wake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wake before the stream closes");
         }
         let events = client.drain_events();
         drop(client);
@@ -1626,9 +1563,9 @@ mod tests {
             );
         }
 
-        // Synchronous connect also refuses non-loopback endpoints immediately without dialing.
+        // Connecting also refuses non-loopback endpoints immediately without dialing.
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let conn_err = match RemoteStreamClient::connect("203.0.113.5:9000", Arc::clone(&wake)) {
+        let conn_err = match RemoteStreamClient::connect_background("203.0.113.5:9000", wake) {
             Ok(_) => panic!("non-loopback connect must fail"),
             Err(err) => err,
         };
