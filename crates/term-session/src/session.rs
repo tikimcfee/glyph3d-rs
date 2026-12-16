@@ -84,8 +84,6 @@ impl Default for ScrollbackState {
     }
 }
 
-impl ScrollbackState {}
-
 /// How a terminal's process exited (`Event::Exit`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitInfo {
@@ -305,7 +303,7 @@ pub(crate) struct SessionShared {
     panel_visible: AtomicBool,
     awaiting_unsuspend_state: AtomicBool,
     /// The caller asked for this session's transient lease itself (`take` with `transient`,
-    /// not a recall: the wall's fullscreen hold) and alone lets it go (`release`). Until it
+    /// not a recall) and alone lets it go (`release`). Until it
     /// does, the session leaves that lease alone: no release when the panel or window is
     /// hidden, and no recall after a reconnect (the caller asks again if it still wants it).
     caller_lease: AtomicBool,
@@ -1062,7 +1060,7 @@ impl TerminalSession {
         {
             if take_first {
                 // Never blindly steal ownership before post-unsuspend `EVENT state` reveals the
-                // current owner; emit a refusal so `wall-core` snaps any preview box back.
+                // current owner; emit a refusal so the host snaps any preview box back.
                 if let Ok(mut guard) = self.shared.published.lock() {
                     guard.pending_take_refusals.push(TakeRefusal {
                         code: code::BUSY.to_owned(),

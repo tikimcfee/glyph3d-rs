@@ -1231,7 +1231,7 @@ impl SessionWorker {
                     });
                 }
             } else {
-                // Demoted while hidden: push a refusal so `wall-core` snaps the
+                // Demoted while hidden: push a refusal so the host snaps the
                 // preview box back and offers ownership confirmation cleanly.
                 if let Ok(mut guard) = self.shared.published.lock() {
                     guard.pending_take_refusals.push(TakeRefusal {

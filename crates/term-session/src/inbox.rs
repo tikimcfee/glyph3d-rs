@@ -31,7 +31,7 @@ pub(crate) enum WorkerControl {
     DurableReclaimRefused,
     /// User resize queued while `awaiting_unsuspend_state == true`; dispatched once the
     /// post-unsuspend `EVENT state` settles role/owner (or rejected with `NOT_OWNER` if demoted
-    /// while hidden, so `wall-core` snaps the preview box back).
+    /// while hidden, so the host snaps the preview box back).
     DeferredResize {
         cols: u16,
         rows: u16,

@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use termd_client::{
-    subscribe_raw, Colors, ConnectOptions, Create, Error, Event, Flow, IfExists, Mode, Role,
-    Subscribe, Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
+    subscribe_raw, Colors, ConnectOptions, Create, Error, Event, IfExists, Mode, Role, Subscribe,
+    Subscription, Suspend, Target, TermInfo, Termd, TermdHandle, Welcome, WelcomeExt,
 };
 
 /// Current lifecycle state of the underlying `g3d-termd` connection.
@@ -563,7 +563,6 @@ impl SessionHub {
             .inner
             .termd_handle()
             .create_and_subscribe(&create_req, &sub_req)?;
-        let _ = Flow::Lossy;
         self.start_subscribed_session(&created.id, sub, state_events, cells, pending)
     }
 
