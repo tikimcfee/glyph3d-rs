@@ -1661,28 +1661,7 @@ impl Termd {
             Err(err) => return Err(err),
         }
 
-        let bin = match options.termd_bin.as_deref() {
-            Some(explicit) => {
-                if !explicit.is_file() {
-                    return Err(Error::Start(format!(
-                        "g3d-termd binary does not exist at {}",
-                        explicit.display()
-                    )));
-                }
-                explicit.to_path_buf()
-            }
-            None => paths::find_termd().map_err(Error::Start)?,
-        };
-
-        let mut cmd = Command::new(&bin);
-        cmd.args(target.daemon_args());
-        scrub_spawn_env(&mut cmd);
-        if let Some(dir) = target.explicit_termd_dir() {
-            cmd.env("G3D_TERMD_DIR", dir);
-        }
-        let output = cmd
-            .output()
-            .map_err(|err| Error::Start(format!("failed to execute {}: {err}", bin.display())))?;
+        let (bin, output) = Self::start_daemon(target, &options)?;
         let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
 
         let deadline = Instant::now() + options.startup_timeout;
@@ -1728,6 +1707,43 @@ impl Termd {
                 }
             }
         }
+    }
+
+    /// Runs `g3d-termd --daemon` for a local `target` and waits for that command (not the
+    /// daemon) to exit. The holder binds its socket before it detaches, so once this returns
+    /// `Ok` a fresh daemon is listening; a concurrent starter's daemon may still be binding.
+    pub fn start_daemon(
+        target: &Target,
+        options: &ConnectOptions,
+    ) -> Result<(PathBuf, std::process::Output), Error> {
+        if target.bus_stream_target().is_some() {
+            return Err(Error::Start(
+                "cannot spawn local g3d-termd for Target::BusStream".into(),
+            ));
+        }
+        let bin = match options.termd_bin.as_deref() {
+            Some(explicit) => {
+                if !explicit.is_file() {
+                    return Err(Error::Start(format!(
+                        "g3d-termd binary does not exist at {}",
+                        explicit.display()
+                    )));
+                }
+                explicit.to_path_buf()
+            }
+            None => paths::find_termd().map_err(Error::Start)?,
+        };
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(target.daemon_args());
+        scrub_spawn_env(&mut cmd);
+        if let Some(dir) = target.explicit_termd_dir() {
+            cmd.env("G3D_TERMD_DIR", dir);
+        }
+        let output = cmd
+            .output()
+            .map_err(|err| Error::Start(format!("failed to execute {}: {err}", bin.display())))?;
+        Ok((bin, output))
     }
 
     /// Connects to an already-running daemon (or `Target::BusStream`) without starting one.
@@ -2139,19 +2155,10 @@ fn push_event(tx: &mpsc::Sender<Event>, wake: &(dyn Fn() + Send), event: Event) 
     true
 }
 
-fn send_fire_and_forget_repaint(shared: &Arc<Shared>, handle: u32) {
+/// Writes `op` without waiting for its reply (the reader drops replies nobody waits on).
+fn send_fire_and_forget(shared: &Arc<Shared>, op: Op) {
     let req = shared.next_req.fetch_add(1, Ordering::Relaxed);
-    let wire_bytes = frame::encode_json(
-        ty::REQUEST,
-        0,
-        &Request {
-            req,
-            op: Op::Repaint(RepaintOp {
-                handle,
-                history_rows: None,
-            }),
-        },
-    );
+    let wire_bytes = frame::encode_json(ty::REQUEST, 0, &Request { req, op });
     if let Ok(mut guard) = shared.writer.try_lock() {
         if let Some(stream) = guard.as_mut() {
             let _ = stream.write_all(&wire_bytes);
@@ -2160,7 +2167,7 @@ fn send_fire_and_forget_repaint(shared: &Arc<Shared>, handle: u32) {
     }
     let shared_clone = Arc::clone(shared);
     let _ = thread::Builder::new()
-        .name("termd-repaint".into())
+        .name("termd-fire-and-forget".into())
         .spawn(move || {
             if let Ok(mut guard) = shared_clone.writer.lock() {
                 if let Some(stream) = guard.as_mut() {
@@ -2835,6 +2842,16 @@ fn reconnect_and_restore(
     {
         let mut table = shared.subs.lock().expect("subs mutex poisoned");
         table.by_handle = updated_subs;
+        if terminals_follow && terminals_snapshot.is_none() {
+            // The new daemon lacks `terminals_follow` or refused it: end the follower's channel
+            // so it sees `Disconnected` instead of waiting on a feed that will never come.
+            table.terminals_follow = false;
+        }
+    }
+    if terminals_follow && terminals_snapshot.is_none() {
+        if let Ok(mut slot) = shared.terminals_follow_tx.lock() {
+            *slot = None;
+        }
     }
     *shared.welcome.lock().expect("welcome mutex poisoned") = welcome;
     if max_frame > 0 {
@@ -2978,7 +2995,16 @@ fn push_terminals_follow_event(
             drop(slot);
             wake();
         } else {
+            // The follower dropped its receiver: stop the daemon's feed so it is not re-followed
+            // on every reconnect.
             *slot = None;
+            drop(slot);
+            shared
+                .subs
+                .lock()
+                .expect("subs mutex poisoned")
+                .terminals_follow = false;
+            send_fire_and_forget(shared, Op::TerminalsUnfollow);
         }
     }
 }
@@ -3180,7 +3206,13 @@ fn route_json_event(
                 .get(&handle)
                 .is_some_and(|t| t.mode == Mode::Cells);
             if !is_cells {
-                send_fire_and_forget_repaint(shared, handle);
+                send_fire_and_forget(
+                    shared,
+                    Op::Repaint(RepaintOp {
+                        handle,
+                        history_rows: None,
+                    }),
+                );
             }
             alive
         }
@@ -5160,9 +5192,10 @@ mod tests {
             follow.recv_timeout(Duration::from_secs(3)).unwrap(),
             TerminalsFollowEvent::Lagged
         );
-        assert!(wake_hits.load(Ordering::Relaxed) >= 4);
-
+        // The reader wakes after each send; the ping reply follows the lagged frame on the wire,
+        // so once it is back every one of those four wakes has run.
         client.ping().unwrap();
+        assert!(wake_hits.load(Ordering::Relaxed) >= 4);
         match follow.recv_timeout(Duration::from_secs(3)).unwrap() {
             TerminalsFollowEvent::Snapshot(list) => {
                 let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
@@ -5177,6 +5210,114 @@ mod tests {
             }
         );
         follow.unfollow().unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// Mock daemon handshake: reads `HELLO`, sends `WELCOME` built from `welcome`.
+    fn mock_accept(listener: &UnixListener, welcome: &Welcome) -> (UnixStream, FrameDecoder) {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut dec = FrameDecoder::default();
+        let _ = read_raw_frame(&mut s, &mut dec).unwrap();
+        s.write_all(&frame::encode_json(ty::WELCOME, 0, welcome))
+            .unwrap();
+        (s, dec)
+    }
+
+    fn read_request(s: &mut UnixStream, dec: &mut FrameDecoder) -> serde_json::Value {
+        let f = read_raw_frame(s, dec).expect("request frame");
+        serde_json::from_slice(&f.payload).unwrap()
+    }
+
+    fn reply_ok(s: &mut UnixStream, req: &serde_json::Value, extra: serde_json::Value) {
+        let mut body = serde_json::json!({ "req": req["req"], "ok": true });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        s.write_all(&frame::encode_json(ty::REPLY, 0, &body))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_dropped_terminals_follower_unfollows_on_the_next_event() {
+        let scratch = ScratchDir::new("tfdrop");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (dropped_tx, dropped_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s, mut dec) = mock_accept(&listener, &mock_welcome("inst-d", 1, 0));
+            let req = read_request(&mut s, &mut dec);
+            assert_eq!(req["op"], "terminals_follow");
+            reply_ok(&mut s, &req, serde_json::json!({ "terminals": [] }));
+            dropped_rx.recv().unwrap();
+            // A follow event for nobody, then a bell the test waits on: once the bell is out,
+            // the reader has handled the follow event before it.
+            s.write_all(&frame::encode_json(
+                ty::EVENT,
+                0,
+                &serde_json::json!({ "ev": "terminal", "change": "closed", "id": "t9", "handle": 9 }),
+            ))
+            .unwrap();
+            s.write_all(&frame::encode_json(
+                ty::EVENT,
+                9,
+                &serde_json::json!({ "ev": "bell" }),
+            ))
+            .unwrap();
+            let next = read_request(&mut s, &mut dec);
+            assert_eq!(next["op"], "terminals_unfollow", "got {next}");
+            let ping = read_request(&mut s, &mut dec);
+            assert_eq!(ping["op"], "ping");
+            reply_ok(&mut s, &ping, serde_json::json!({}));
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        drop(client.terminals_follow().unwrap());
+        dropped_tx.send(()).unwrap();
+        assert!(matches!(
+            client.events().recv().unwrap(),
+            Event::Bell { handle: 9 }
+        ));
+        client.ping().unwrap();
+        assert!(!client.handle.shared.subs.lock().unwrap().terminals_follow);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reconnecting_to_a_daemon_without_terminals_follow_ends_the_follower() {
+        let scratch = ScratchDir::new("tfgone");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s1, mut dec1) = mock_accept(&listener, &mock_welcome("inst-g", 1, 0));
+            let req = read_request(&mut s1, &mut dec1);
+            assert_eq!(req["op"], "terminals_follow");
+            reply_ok(&mut s1, &req, serde_json::json!({ "terminals": [] }));
+            s1.write_all(&frame::encode_json(
+                ty::ERROR,
+                0,
+                &WireError::new(code::RESTART, "brain upgrade"),
+            ))
+            .unwrap();
+            drop(s1);
+            let mut old = mock_welcome("inst-g", 2, 0);
+            old.features.retain(|f| f != "terminals_follow");
+            let (_s2, _dec2) = mock_accept(&listener, &old);
+            release_rx.recv().unwrap();
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let follow = client.terminals_follow().unwrap();
+        loop {
+            match client.events().recv().unwrap() {
+                Event::Reconnected { .. } => break,
+                Event::Reconnecting { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(follow.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        release_tx.send(()).unwrap();
         drop(client);
         server.join().unwrap();
     }

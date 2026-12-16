@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_SOCKET_PATH_BYTES: usize = 100;
 
 /// Which `g3d-termd` daemon to connect to or start.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Target {
     /// Named namespace resolved via `$G3D_TERMD_DIR`, `/run/user/<uid>/g3d`, or `/tmp/g3d-<uid>`.
     Namespace(String),
