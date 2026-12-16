@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Atomically install Stage and Agent Manager.
+# Atomically install Stage.
 #
 # Usage:
 #   tools/stage-install.sh [--no-build] [--uninstall]
@@ -7,10 +7,9 @@
 # What it installs (default prefix: ~/.local):
 #   $G3D_PREFIX/bin/glyph3d-stage   Stage
 #   $G3D_PREFIX/bin/stagectl        Control a running Stage from a shell
-#   $G3D_PREFIX/bin/agent-manager   Agent Manager
 #   $G3D_PREFIX/bin/g3d-stage       Start Stage detached (--fg, --installed)
 #   $G3D_PREFIX/share/glyph3d/      Glyph atlas, fonts and BUILD stamp
-#   Linux: a desktop entry for each app
+#   Linux: a desktop entry
 #
 # Every file is written beside its destination and atomically renamed into place so any
 # currently running Stage instance keeps using the binary it started with untouched.
@@ -19,8 +18,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DO_BUILD=1
-BINS=(glyph3d-stage stagectl agent-manager)
-DESKTOP_APPS=(glyph3d-stage agent-manager)
+BINS=(glyph3d-stage stagectl)
+DESKTOP_APPS=(glyph3d-stage)
 UNINSTALL=0
 
 while [[ $# -gt 0 ]]; do
@@ -84,7 +83,7 @@ write_over() {
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> Building release binaries (${BINS[*]})..."
-    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph-host -p glyph-port -p agent-manager "${BINS[@]/#/--bin=}")
+    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph-host -p glyph-port "${BINS[@]/#/--bin=}")
 fi
 
 for req in "${BINS[@]}"; do

@@ -52,10 +52,7 @@ impl StageApp {
         if let Some(sock_path) = self.opts.control_socket.clone() {
             let wake = self.make_wake_fn();
             match ControlServer::bind(&sock_path, wake) {
-                Ok(server) => {
-                    self.control_server = Some(server);
-                    self.launcher.stage_socket = Some(sock_path.clone());
-                }
+                Ok(server) => self.control_server = Some(server),
                 Err(err) => {
                     tracing::error!(
                         target: "glyph_host::control",

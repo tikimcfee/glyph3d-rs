@@ -12,7 +12,7 @@ This is the one guide to Stage; each file's `//!` header holds its details.
 ```sh
 cargo run --release -p glyph-host --bin glyph3d-stage            # open Stage (-- --help)
 cargo run --release -p glyph-port --bin stagectl -- --socket S ping   # talk to it
-tools/stage-install.sh   # build and install glyph3d-stage, stagectl, agent-manager, g3d-stage
+tools/stage-install.sh   # build and install glyph3d-stage, stagectl, g3d-stage
 tools/stage-install.sh --uninstall
 ```
 
@@ -37,7 +37,6 @@ glyph-ui ─────────────────┼──> glyph-com
                           │         │             │
                           └──> glyph-host <───────┘   (binary: glyph3d-stage)
 glyph-plugin-abi, glyph-wayland ──> glyph-host
-glyph-ui, glyph-compose, fleet-client ──> agent-manager (binary: agent-manager)
 ```
 
 An arrow means "is used by". Each line ends with what the crate must not depend on.
@@ -64,7 +63,6 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
 - `glyph-plugin-abi`, `glyph-ui-live`: the C ABI for hot-reloaded UI plugins, and one plugin.
   The ABI has no dependencies; the plugin is outside `glyph3d-stage`'s dependency tree.
 - `glyph-host`: the Stage app. Event loop, providers, control server, dock, settings.
-- `agent-manager`: the fleet's agents, tasks, friction, usage and sessions in their own window.
 
 No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-compose` and
 `glyph-wayland` know nothing of agents or the bus. Fleet facts enter Stage only through
@@ -97,11 +95,8 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   loads. A file that cannot be read or parsed blocks saving.
 - SIGTERM, SIGINT and SIGHUP end Stage through its normal exit, so the layout is saved
   (`glyph-host/src/signals.rs`).
-- `fleet_client::Fleet` is the one fleet model for Stage, Agent Manager and tinytab (another
-  repository). Stage reads it in `fleet_bridge.rs`.
-- Stage gives the apps it launches its control socket as `GLYPH_STAGE_SOCKET`. Enter on an
-  agent in Agent Manager sends `OpenTerminal { ns, id }` there (`agent-manager/src/stage.rs`),
-  and Stage focuses or opens that terminal. Kills and group stops name their group too.
+- `fleet_client::Fleet` is the one fleet model for Stage and tinytab (another repository). Stage reads it in `fleet_bridge.rs`.
+- Kills and group stops name their group as well as the terminal.
 - Waits are on sockets, channels and file watches. Nothing polls.
 
 Not wired yet: groups on other hosts (`host_groups_changed` in `app/terminals.rs` has no caller).
@@ -138,10 +133,6 @@ through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallbac
   `to_host_command`). If it needs a new `HostKeyCommand` (`glyph-host/src/input.rs`), handle
   it in `dispatch_host_key_command` (`glyph-host/src/app/input.rs`).
 - **A palette entry:** `builtin_commands` in `glyph-host/src/palette.rs`.
-- **A page in Agent Manager:** a `Tab` in `crates/agent-manager/src/pages.rs` (and `Tab::ALL`),
-  its rows there, its keys in `nav.rs`, its drawing in `draw.rs`. The data is
-  `agent_manager_core::Model`'s, through `fleet_client::Fleet`; add its `Slice` to `SLICES` in
-  `main.rs`. `--fixture` runs on the core's fixture instead of the bus.
 
 ## Three features kept on purpose
 
@@ -164,8 +155,7 @@ reaches the GPU, so a bad edit leaves the running pipelines alone.
 ## Test
 
 ```sh
-cargo nextest run -p glyph-host -p term-session -p fleet-client -p agent-manager
-cargo run -p agent-manager -- --fixture --shot DIR   # every page as PNGs, no bus
+cargo nextest run -p glyph-host -p term-session -p fleet-client
 tools/stage-perf.sh                                  # a private Stage, timed through stagectl
 ```
 

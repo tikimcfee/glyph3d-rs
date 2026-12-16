@@ -213,7 +213,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
 - **Stage and its terminals** (`term-cells`, `glyph-vt`, `termd-client`,
   `term-session`, `local-sock`, `fleet-client`, `glyph-wm`, `glyph-port`,
   `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
-  `glyph-ui-live`, `glyph-host`, `agent-manager`): `docs/stage.md` has the
+  `glyph-ui-live`, `glyph-host`): `docs/stage.md` has the
   crate map, what each owns and must not depend on, and how a terminal
   reaches the screen. `crates/glyph-vt/NOTICE` holds the vendored VT core's
   attributions (MIT + Unicode-3.0). Shared with the renderer:

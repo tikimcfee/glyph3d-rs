@@ -398,15 +398,6 @@ fn parse_subcommand(
             }
             Ok(ParsedAction::Command(ControlCommand::KillApp { pid }))
         }
-        "open" => match args {
-            [ns, id] if !ns.trim().is_empty() && !id.trim().is_empty() => {
-                Ok(ParsedAction::Command(ControlCommand::OpenTerminal {
-                    ns: ns.trim().to_owned(),
-                    id: id.trim().to_owned(),
-                }))
-            }
-            _ => Err("usage: stagectl open <GROUP> <TERMINAL_ID>".to_owned()),
-        },
         "stop-group" => match args {
             [group] if !group.trim().is_empty() => {
                 Ok(ParsedAction::Command(ControlCommand::StopGroup {

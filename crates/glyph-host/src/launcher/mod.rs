@@ -185,8 +185,6 @@ pub struct AppLauncher {
     scan_count: u64,
     entries: Vec<AppEntry>,
     registry: TrackedProcessRegistry,
-    /// Stage's control socket, given to the apps it launches as `GLYPH_STAGE_SOCKET`.
-    pub stage_socket: Option<PathBuf>,
 }
 
 impl AppLauncher {
@@ -223,7 +221,6 @@ impl AppLauncher {
             scan_count: 0,
             entries: Vec::new(),
             registry: TrackedProcessRegistry::new(),
-            stage_socket: None,
         }
     }
 
@@ -317,7 +314,6 @@ impl AppLauncher {
             &self.profile_root,
             Some(&self.app_log_dir),
             working_dir.as_deref(),
-            self.stage_socket.as_deref(),
         )
     }
 
