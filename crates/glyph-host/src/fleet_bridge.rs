@@ -391,21 +391,23 @@ impl FleetBridge {
     pub fn start_with_socket(socket_path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let seen: Arc<Mutex<Arc<Seen>>> = Arc::default();
         let me: Arc<OnceLock<Weak<Fleet>>> = Arc::default();
-        let (w_seen, w_me) = (Arc::clone(&seen), Arc::clone(&me));
+        let (w_seen, w_me, w_wake) = (Arc::clone(&seen), Arc::clone(&me), Arc::clone(&wake));
         let on_publish = Arc::new(move || {
             let Some(fleet) = w_me.get().and_then(Weak::upgrade) else {
                 return;
             };
             if reproject(&w_seen, &fleet.snapshot()) {
-                wake();
+                w_wake();
             }
         });
         match Fleet::start(socket_path, CLIENT_NAME, on_publish, &[Slice::Agents]) {
             Ok(fleet) => {
                 let fleet = Arc::new(fleet);
                 let _ = me.set(Arc::downgrade(&fleet));
-                // A publish before `me` was set is read here.
-                reproject(&seen, &fleet.snapshot());
+                // A publish before `me` was set is read (and woken for) here.
+                if reproject(&seen, &fleet.snapshot()) {
+                    wake();
+                }
                 Self {
                     fleet: Some(fleet),
                     fixed: false,
