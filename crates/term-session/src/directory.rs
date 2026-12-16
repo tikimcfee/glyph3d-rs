@@ -197,11 +197,7 @@ impl TerminalDirectory {
 
     /// Starts following `target` (idempotent). Never starts a daemon.
     pub fn watch(&self, target: &Target) {
-        let key = target.clone();
-        watch(&self.shared, &key);
-        if let Some(place) = self.shared.lock().places.get_mut(&key) {
-            place.pinned = true;
-        }
+        watch(&self.shared, target, true);
     }
 
     /// Lists every local group (idempotent): scans the termd socket directory now, then follows
@@ -246,7 +242,7 @@ impl TerminalDirectory {
                     return;
                 };
                 for target in &found {
-                    watch(&shared, target);
+                    watch(&shared, target, false);
                 }
                 shared.forget_ended(&found, |k| {
                     matches!(k, Target::Namespace(_) | Target::NamespaceIn { .. })
@@ -271,7 +267,7 @@ impl TerminalDirectory {
             .map(|ns| Target::bus_stream(socket, host, ns))
             .collect();
         for target in &found {
-            watch(&self.shared, target);
+            watch(&self.shared, target, false);
         }
         let host = host.to_ascii_lowercase();
         self.shared.forget_ended(&found, |k| {
@@ -336,7 +332,7 @@ impl TerminalDirectory {
     /// for one fresh connection attempt. The fresh list replaces the current one in order with
     /// the namespace's other events; a refresh that fails leaves the list as it is.
     pub fn refresh(&self) {
-        let runs: Vec<(Target, SessionHub, u64)> = {
+        let runs: Vec<(Target, SessionHub, u64, u64)> = {
             let mut st = self.shared.lock();
             st.places
                 .iter_mut()
@@ -351,7 +347,7 @@ impl TerminalDirectory {
                     match place.refresh {
                         Refresh::Idle => {
                             place.refresh = Refresh::Running;
-                            Some((key.clone(), hub.clone(), place.conn))
+                            Some((key.clone(), hub.clone(), place.generation, place.conn))
                         }
                         Refresh::Running | Refresh::Again => {
                             place.refresh = Refresh::Again;
@@ -361,14 +357,14 @@ impl TerminalDirectory {
                 })
                 .collect()
         };
-        for (key, hub, conn) in runs {
+        for (key, hub, generation, conn) in runs {
             let shared = Arc::clone(&self.shared);
             let job_key = key.clone();
             let spawned = thread::Builder::new()
                 .name("term-dir-refresh".into())
-                .spawn(move || run_refresh(&shared, &job_key, &hub, conn));
+                .spawn(move || run_refresh(&shared, &job_key, &hub, generation, conn));
             if spawned.is_err() {
-                if let Some(place) = self.shared.lock().places.get_mut(&key) {
+                if let Some(place) = self.shared.lock().place(&key, generation) {
                     place.refresh = Refresh::Idle;
                 }
                 self.shared.changed.notify_all();
@@ -396,7 +392,7 @@ impl TerminalDirectory {
         match job {
             // Whoever holds a terminal there is told when its group goes, and gets it back.
             Job::Session(_) => self.watch(&key),
-            _ => watch(&self.shared, &key),
+            _ => watch(&self.shared, &key, false),
         }
         let ticket = {
             let mut st = self.shared.lock();
@@ -708,6 +704,40 @@ impl Shared {
         }
     }
 
+    /// Hands a refresh's follow to the place `generation` made, if it is still on connection
+    /// `conn`; returns whether to run once more (`Again`). A place replaced since is not touched.
+    fn refreshed(
+        &self,
+        key: &Target,
+        generation: u64,
+        conn: u64,
+        fresh: Result<TerminalsFollow, Error>,
+    ) -> bool {
+        let mut stale = None;
+        let again = {
+            let mut st = self.lock();
+            let Some(place) = st.place(key, generation) else {
+                return false;
+            };
+            let current = place.conn == conn && place.hub.is_some();
+            match fresh {
+                Ok(follow) if current => place.handoff = Some(follow),
+                Ok(follow) => stale = Some(follow),
+                Err(err) => log::info!("term-session: refreshing {} failed: {err}", label(key)),
+            }
+            let again = current && place.refresh == Refresh::Again;
+            place.refresh = if again {
+                Refresh::Running
+            } else {
+                Refresh::Idle
+            };
+            again
+        };
+        self.changed.notify_all();
+        drop(stale);
+        again
+    }
+
     /// Nudges the down remote namespaces behind `socket` whose host (or every host, for `None`)
     /// just came up.
     fn link_up(&self, socket: &Path, host: Option<&str>) {
@@ -748,16 +778,23 @@ fn sorted(mut terms: Vec<TermInfo>) -> Vec<TermInfo> {
     terms
 }
 
-fn watch(shared: &Arc<Shared>, key: &Target) {
+/// Watches `key` unless it already is; `pin` marks it asked for by name ([`Place::pinned`]),
+/// under the same lock, so discovery cannot drop it in between.
+fn watch(shared: &Arc<Shared>, key: &Target, pin: bool) {
     let changed = {
         let mut st = shared.lock();
-        if st.closed || st.places.contains_key(key) {
+        if st.closed {
+            return;
+        }
+        if let Some(place) = st.places.get_mut(key) {
+            place.pinned |= pin;
             return;
         }
         st.next_generation += 1;
         let generation = st.next_generation;
         let mut place = Place {
             generation,
+            pinned: pin,
             ..Place::default()
         };
         let state = match key.resolve_socket() {
@@ -983,37 +1020,10 @@ fn ended(
     }
 }
 
-/// One refresh run for `key` on connection `conn`, repeated once per `Again`.
-fn run_refresh(shared: &Shared, key: &Target, hub: &SessionHub, conn: u64) {
-    loop {
-        let fresh = hub.client().terminals_follow();
-        let mut stale = None;
-        let again = {
-            let mut st = shared.lock();
-            let closed = st.closed;
-            let Some(place) = st.places.get_mut(key) else {
-                return;
-            };
-            let current = !closed && place.conn == conn && place.hub.is_some();
-            match fresh {
-                Ok(follow) if current => place.handoff = Some(follow),
-                Ok(follow) => stale = Some(follow),
-                Err(err) => log::info!("term-session: refreshing {} failed: {err}", label(key)),
-            }
-            let again = current && place.refresh == Refresh::Again;
-            place.refresh = if again {
-                Refresh::Running
-            } else {
-                Refresh::Idle
-            };
-            again
-        };
-        shared.changed.notify_all();
-        drop(stale);
-        if !again {
-            return;
-        }
-    }
+/// One refresh run for `key` on connection `conn` of place `generation`, repeated once per
+/// `Again`.
+fn run_refresh(shared: &Shared, key: &Target, hub: &SessionHub, generation: u64, conn: u64) {
+    while shared.refreshed(key, generation, conn, hub.client().terminals_follow()) {}
 }
 
 fn refollow(hub: &SessionHub, follow: &mut TerminalsFollow) -> Result<Edit, Error> {
@@ -1100,8 +1110,8 @@ mod generation_tests {
         sh.lock().snapshot.namespaces.get(key).cloned()
     }
 
-    /// A group that ends and comes back fast gets a new place; its old controller, finishing
-    /// late, changes nothing there and is told to stop.
+    /// A group that ends and comes back fast gets a new place; its old controller (or refresh),
+    /// finishing late, changes nothing there and is told to stop.
     #[test]
     fn a_replaced_places_old_controller_changes_nothing() {
         let sh = shared();
@@ -1116,6 +1126,11 @@ mod generation_tests {
         assert!(!sh.start_pending(&key, old));
         assert!(sh.begin_attempt(&key, old).is_none());
         assert!(sh.take_handoff(&key, old).is_err());
+        // Both places are on their first connection: only the generation tells them apart.
+        sh.lock().places.get_mut(&key).unwrap().refresh = Refresh::Running;
+        let failed = Err(Error::Start("the old refresh failed".into()));
+        assert!(!sh.refreshed(&key, old, 0, failed));
+        assert!(sh.lock().places[&key].refresh == Refresh::Running);
         assert_eq!(state(&sh, &key), Some(NsState::Connecting));
         assert!(sh.go_down(&key, new, &err, None));
         assert!(matches!(state(&sh, &key), Some(NsState::Down(_))));
