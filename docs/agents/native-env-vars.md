@@ -1,6 +1,6 @@
 # native: debug env vars
 
-Moved out of `native/AGENTS.md` on 2026-12-05 (t37), unchanged, the terminal wall's included.
+Moved out of `native/AGENTS.md` on 2026-12-05 (t37).
 
 ## Debug env vars
 
@@ -166,81 +166,13 @@ The dev-only CubeCL instruments (`--cubecl-*`) and their env vars
 the engine on 2026-10-09; `git show 659efdb:native/AGENTS.md` has their
 documentation.
 
-### Terminal wall env vars (2026-11-26)
+### Terminal env vars
 
 - `G3D_TERMD_DIR=<dir>` — overrides the socket and state directory (`/run/user/<uid>/g3d`
   on Linux when present, else `/tmp/g3d-<uid>`) for `termd-client`
-  (`termd-<ns>.sock`), `wall-control` (`wall-<ns>.sock`), daemon logs, and
-  `wall_core::store::default_store_dir` (`wall-<ns>.json`). Tests and scratch
-  probes set this to a short path under `/tmp` so they run against a daemon
-  and a store of their own, not the live ones or `~/Library/Application
-  Support/glyph3d/wall` / `${XDG_STATE_HOME:-~/.local/state}/glyph3d/wall`.
+  (`termd-<ns>.sock`) and daemon logs. Tests and scratch probes set this to a
+  short path under `/tmp` so they run against a daemon of their own, not the
+  live one.
 - `G3D_TERMD_BIN=<path>` — explicit path to the `g3d-termd` executable used by
   `termd_client::paths::find_termd` before searching sibling binaries, sibling
   `glyph3d-js/bin/g3d-termd`, or `PATH`.
-- `GLYPH_WALL_MODE=live`, `GLYPH_WALL_TREE=<dir>` — windowed
-  (`wall/run_mode.rs`, 2026-11-27): the wall runs live under relax from
-  `<dir>` (`tools/wall-relax.sh` sets both), so its topbar offers
-  `live · finish`; otherwise it is compiled, its tree read from the install's
-  `BUILD` stamp (`tree <path>`, `tools/wall-install.sh`) or from a
-  `<tree>/target/release` binary's place, and offers `edit live`.
-  `GLYPH_WALL_TAKEOVER=1` (set by `tools/wall-mode.sh`): when the
-  namespace's control socket is held, ask that wall to `app.quit` and bind
-  once it has gone (30 s), instead of refusing. `GLYPH_WALL_LOG=<command>`
-  (set by the same script): what `wall.mode` names as the command that
-  prints this wall's output.
-- `GLYPH_WALL_HUD=1` — windowed (`egui-ui`): opens the `F1` wall debug HUD on
-  startup (any non-empty value other than `"0"`; `wallctl app.hud` toggles it
-  live).
-- `GLYPH_WALL_STARTUP=1` (`wall/startup.rs`) — prints `[wall-startup]
-  t=+...ms dt=...ms phase=<name>` phase spans from `process_start` through
-  first-frame paper paint and background `termd` connect/adopt (`OnceLock`-gated,
-  zero syscalls when unset).
-- `GLYPH_WALL_PERF=1` (plus `GLYPH_WALL_PERF_MAX_MS`,
-  `GLYPH_WALL_PERF_IDLE_MS`, `GLYPH_WALL_PERF_SETTLE_MS`, `wall/perf.rs`) —
-  windowed: activates `WallPerf` per-frame `App::pump` vs `App::draw` CPU
-  timing, upload counters, optional idle zero-frame settle/measure window, and
-  optional flood stall watchdog, printing one `wall-perf:` summary line on exit
-  (`wallctl app.perf [reset]` queries live counters).
-- `GLYPH_WALL_CLIPBOARD=memory` — windowed: routes wall copy/paste and
-  `wallctl app.clipboard` through an in-process clipboard buffer instead of the
-  OS clipboard so smoke scripts never touch a user's clipboard.
-- `GLYPH_WALL_VISIBILITY=always` — windowed, for smoke scripts: the agents
-  feed runs as if the window were visible while the OS reports it covered
-  (`WindowEvent::Occluded`) or minimised, where it would otherwise stop until
-  the window is shown again. Unset, empty or `window` keeps that default; any
-  other value (a typo such as `alwyas`, or `1`) prints a `wall:` warning naming
-  it on stderr at startup and keeps the default too.
-  The `wall-smoke*.sh` scripts set it, since anything on a person's desktop
-  can cover their window mid-run; `wallctl app.where`'s `window` line says
-  `visible=`, `occluded=`, how many times the window was `covered=` since it
-  opened, and `agents_feed=always|window`, and `tools/lib/window-note.sh`
-  prints it with each smoke's summary.
-- `GLYPH_WALL_SHOT=<path.png>` — counted `--frames N` wall run: renders the
-  final frame (`N`) offscreen (including the `egui` panel overlay) and saves it
-  as an RGBA PNG (`wallctl app.shot <path.png>` captures a live window frame at
-  any time).
-- `GLYPH_WALL_SPAWN=<count>` — counted `--frames N` wall run: executes
-  `wall.spawn` `<count>` times at frame 10.
-- `GLYPH_WALL_RUN="verb1; verb2; ..."` — counted `--frames N` wall run: executes
-  `;`-separated wall verb lines at frame 10 and prints each `wall> <line>` and
-  reply.
-- `GLYPH_WALL_PASTE=<text>` — counted `--frames N` wall run: pastes `<text>`
-  into the focused terminal at frame 30.
-- `GLYPH_WALL_TYPE=<text>` — counted `--frames N` wall run: feeds `<text>` one
-  character at a time (`\n` as `Enter`) through `Wall::key` at frame 30.
-- `GLYPH_WALL_HOVER=<terminal-id>` — windowed: moves the cursor onto
-  `<terminal-id>`'s title bar right after `open()` so hovered title-bar chrome
-  (`bar_buttons`) is active from frame 0.
-- `GLYPH_WALL_SHADER_DIR=<dir>` — `WallRenderer`: loads
-  `wall_{cells,paper,shapes}.wgsl` from `<dir>` and watches them with the
-  shared `inotify`/`kqueue` `PathWatcher` (zero polling timers), waking the
-  event loop on changes, validating edits with `naga`, and hot-swapping
-  pipelines on the next frame (on compile error, keeps the working pipeline and
-  surfaces the error on the wall notice banner; set automatically by
-  `tools/wall-relax.sh`).
-- `GLYPH_WALL_EDGE_SHOT`, `GLYPH_WALL_LINK_SHOT`, `GLYPH_WALL_SCROLL_SHOT` —
-  `crates/wall-render/src/renderer/tests/{cells,chrome}.rs` `#[cfg(test)]` only: optional PNG dump paths
-  for the offscreen edge-glyph, OSC-8 link underline, and scroll-upload GPU
-  unit tests.
-

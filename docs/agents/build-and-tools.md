@@ -82,7 +82,7 @@ cargo glyph test --frozen  assert currency instead of building it
 cargo glyph test --relax   the inner tier under makepad's relax JIT, nothing
                            built natively; never a landing run
 cargo glyph run --demo     build if stale, then launch the renderer; arguments
-                           pass through, and none opens the wall (--launcher
+                           pass through, and none prints help (--launcher
                            opens its terminal launcher)
 ```
 
@@ -203,8 +203,7 @@ day. `tools/check-all.sh` still works; it is a thin door onto `cargo glyph test`
   renderer launch, and pick-oracle and pixel-ab launch many. The fast loop
   under relax is one target or one test (`relax --allow-c test <pkg> --lib
   -- <filter>` from the package's directory: 4.5-30 s after an edit), one
-  render (`relax --allow-c run glyph3d-native -- <args>`, 18 s warm), and
-  the live wall (`tools/wall-relax.sh`).
+  render (`relax --allow-c run glyph3d-native -- <args>`, 18 s warm).
   relax runs a test in the directory it was started in, where cargo starts
   each test binary in its package's: the runner starts `relax test` there
   (`relax::package_dir`), or a test's relative path means something

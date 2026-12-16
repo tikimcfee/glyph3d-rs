@@ -725,29 +725,9 @@ and the union is not:
   is shared by every engine and every witness but that twin. No golden view
   lays a stop wider than one cell, so their pixels are `tests/tab_stops.rs`'s
   three-field agreement and nothing more.
-- **The terminal wall (`native/src/wall/`) has eight golden views and no
-  windowed gate** (golden views since 2026-12-03: `wall-split`, `wall-tile`,
-  `wall-fullscreen`, `wall-mixed`, `wall-labels`, rendered offscreen by
-  `--wall-golden` from fixed `native/fixtures/wall-replay/*.vt` through the
-  real `wall.*` verbs, adopted on metal-apple and vulkan-nvidia (since
-  2026-12-11 `wall-split` draws a stacked column and `wall-tile` a tabs
-  column, `wall-mixed`, `wall-labels`, `wall-edges` and `wall-chips` columns;
-  those six were re-adopted on vulkan-nvidia on 2026-12-11 after a look at each,
-  and wait on metal-apple); `wall-edges`,
-  the graph's bundled edges and a message caught in flight, and `wall-clips`,
-  a ribbon between two clips with its tie marks and a ghosted pinned clip,
-  since 2026-12-04; `wall-chips`, an agent team's header with its members'
-  open tasks as chips, one hovered, since 2026-12-05; adopted on metal-apple).
-  They see the wall's chrome, layout and cells in those eight layouts only: nothing live
-  (termd, input, resize timing, the window, egui panels) reaches them. Its crate unit tests
-  (`term-cells`, `termd-client`, `glyph-vt`, `glyph-font`, `wall-core`,
-  `wall-control`, `wall-agents`, `term-session`) and `native::wall::*` unit/GPU
-  tests (including offscreen `WallRenderer` cell/shape/chrome renders and
-  headless egui panel passes) run inside `cargo-test`, and `cargo-build`,
-  `cargo-clippy`, `cargo-fmt`, `cargo-doc`, `cargo-check-no-ui` (every feature rung), and
-  `orphans` check its code; `tools/wall-smoke.sh`,
-  `tools/wall-smoke-text.sh`, `tools/vt-diff.sh`, `tools/wall-perf.sh`, and
-  `tools/wall-bundle.sh` and `tools/wall-install.sh` run outside `build.toml`.
+- **The terminal crates have no golden view** (`term-cells`, `termd-client`,
+  `glyph-vt`, `glyph-font`, `term-session`): their unit tests run inside
+  `cargo-test`, and `tools/vt-diff.sh` runs outside `build.toml`.
 - **PROVENANCE.md's prose is generated but only partially validated.** The
   fixture count is READ FROM build.toml at generation time — the generator
   refuses to write an unverifiable number — but the rest of the prose is

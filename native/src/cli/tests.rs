@@ -1074,8 +1074,8 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
     let _ = std::fs::remove_dir_all(&root);
 
     let missing_repo = root.join("missing-repo-assets");
-    let app_macos = root.join("Glyph3D Wall.app/Contents/MacOS/glyph3d-native");
-    let app_resources = root.join("Glyph3D Wall.app/Contents/Resources");
+    let app_macos = root.join("Glyph3D.app/Contents/MacOS/glyph3d-native");
+    let app_resources = root.join("Glyph3D.app/Contents/Resources");
     std::fs::create_dir_all(app_macos.parent().unwrap()).unwrap();
     std::fs::create_dir_all(app_resources.join("atlas")).unwrap();
     std::fs::create_dir_all(app_resources.join("fonts")).unwrap();
@@ -1140,9 +1140,9 @@ fn runtime_asset_lookup_orders_explicit_then_bundle_then_repo() {
         missing_repo.join("atlas/codepoints.bin")
     );
 
-    // 3. On Linux/XDG prefix installs (<prefix>/bin/glyph3d-native), <prefix>/share/glyph3d-wall wins.
+    // 3. On Linux/XDG prefix installs (<prefix>/bin/glyph3d-native), <prefix>/share/glyph3d wins.
     let xdg_exe = root.join("local/bin/glyph3d-native");
-    let xdg_sheet = root.join("local/share/glyph3d-wall/atlas/emoji-sheet.bin");
+    let xdg_sheet = root.join("local/share/glyph3d/atlas/emoji-sheet.bin");
     std::fs::create_dir_all(xdg_exe.parent().unwrap()).unwrap();
     std::fs::create_dir_all(xdg_sheet.parent().unwrap()).unwrap();
     std::fs::write(&xdg_sheet, b"xdg-sheet").unwrap();

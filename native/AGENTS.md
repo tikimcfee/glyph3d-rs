@@ -4,10 +4,10 @@
 how to work in a worktree, which checks to run and which one a change lands
 through, what is fenced and why, and the vocabulary (with `docs/agents/`).
 
-This file is the Rust crate: the determinism chain, the terminal wall's seams,
-and style discipline. The layout seam, the hardware profile and the debug env
-vars are in `docs/agents/` (§ Reference below); the module headers in
-`native/src` carry the module contracts.
+This file is the Rust crate: the determinism chain and style discipline. The
+layout seam, the hardware profile and the debug env vars are in `docs/agents/`
+(§ Reference below); the module headers in `native/src` carry the module
+contracts.
 
 
 ## The determinism chain (why the checks can be this strict)
@@ -47,80 +47,7 @@ agents read; open them when the work touches them:
 - `docs/agents/native-layout-seam.md`: § The layout seam.
 - `docs/agents/native-hardware.md`: § The hardware profile and § Apple Silicon
   vs. Desktop x86_64 & Discrete GPU Specifics.
-- `docs/agents/native-env-vars.md`: § Debug env vars, the terminal wall's
-  included.
-
-## The terminal wall (`native/src/wall/`, 2026-11-26)
-
-A bare `glyph3d-native` run (or `--wall`) opens the terminal wall rather than a
-3D `GlyphScene`. Four seams meet in `crates/wall-app/src/app/` (`mod.rs` holds `App`
-and dispatches winit's events to the files beside it, one job each: `pointer`,
-`keyboard`, `clipboard`, `lifecycle`, `effects`, `control`, `pump`, `frame`,
-`scripted`), and none of them imports the others' internals:
-
-- **`term_cells::{Screen, Cell, Cursor, Modes}`**: the passive screen contract
-  between `glyph-vt` and `WallRenderer`. `Cell` carries resolved final sRGB
-  RGBA8 colours (inverse, conceal, and `boldIsBright` already applied by the
-  emulator; a renderer never consults a terminal palette), `CLUSTER_BASE`
-  indices into `Screen::clusters` for multi-codepoint grapheme/emoji clusters,
-  and per-row `row_gen` stamps against `Screen::generation` so
-  `WallRenderer` uploads only rows whose generation advanced since the last
-  frame.
-- **`wall_core::wall::Wall` in, `WallEffect`s and `WallFrame` out**: `app/`
-  (`pointer.rs`, `keyboard.rs`; the effects in `effects.rs`) converts winit
-  pointer, wheel (sign-flipped to W3C delta convention), pinch, and keyboard
-  events in logical pixels into `Wall` calls, drains
-  `Wall::drain_effects` (bounded to eight rounds per event) into `Sessions`,
-  clipboard (`arboard`, or `WallUi`'s Wayland clipboard on Linux), cursor icon,
-  and redraw requests, and never copies `Screen`s into `Wall` — gestures and
-  verbs that inspect terminal text borrow screens through `ScreenLookup`.
-- **`term_session::{Sessions, News}`**: owns the `g3d-termd` protocol 1.6
-  connection and one background `Vt` worker thread per terminal (16 ms / 16 KiB
-  leading-edge coalescer, DECSET 2026 synchronized-output hold, and 16 ms
-  outbound resize coalescing). `Sessions::pump()` swaps dirty screens into
-  window-owned `front_screen` buffers without locking the emulator and yields
-  `News` (`Filled`, `Resized`, `Title`, `Modes`, `Ended`, `Disconnected`),
-  waking the event loop through `EventLoopProxy<Wake>`. `WallAgents`
-  (`crates/wall-agents`; its worker
-  thread in `worker.rs`, `feed.rs` and `slices.rs`) drives `agent-manager-core`'s `Model`
-  over the bus's `control.sock` (and `stream.sock` for open transcripts) into
-  `wall_core::bus` and `wall_core::agent_views::AgentViews` on a `Condvar`-parked
-  worker thread (no subscription, no request and no wake-up when no agent
-  terminal, Agent View, sidebar, or palette is active; `Slice::Sessions`
-  requested only while an Agent View is open; no `agent` subprocess ever)
-  using the same coalesced `Wake` gate.
-- **`wall_core::wall::WallFrame` → `describe.rs` → `chrome.rs` → `WallRenderer`
-  + `WallUi` / `mount`**: `Wall::frame()` produces a device-free description;
-  `describe::describe_frame_chrome_with_scrollback` delegates every canvas
-  chrome element (title bars, group backdrops and headers, selection outlines,
-  Shift-drag lasso, tile/pane drop preview, zoomed-out map labels and leader
-  lines, disjoint fullscreen veil cutouts, notice banner, scrollback bar) to
-  `chrome.rs`, building `PaperStyle` (`wall_paper.wgsl`), `Shape`s
-  (`wall_shapes.wgsl`), and `Label`s drawn alongside `TerminalDraw`s
-  (`wall_cells.wgsl`). Under `egui-ui`, `WallUi` (`crates/wall-ui`'s `ui`)
-  and `Panels` (its `mount` and `panels/`) then paint flat overlay chrome (`topbar`, hovered
-  `bar_buttons`, `palette`, `sidebar`, docked/floating `settings`, `status`,
-  `help`, `context_menu`, `agent_view`, and `F1` HUD) into the same encoder
-  and return verb strings executed through `Wall::run_with_screens`.
-- **World-unit scale and DPI**: `WORLD_CELL_HEIGHT = 2.4` and `PANEL_PAD = 0.3`
-  match the JS wall's world space (`y` up), with `cell_scale =
-  (WORLD_CELL_HEIGHT * (font_size / 14.0)) / base_cell_height` so world
-  coordinates, group gaps, snap steps, and imported browser `WallStore` layouts
-  stay invariant across fonts and HiDPI scale factors. `Wall` and `ChromeStyle`
-  speak logical CSS pixels (`viewport = physical / scale_factor`, `camera.zoom`
-  = logical px per world unit); `app/` multiplies by `window.scale_factor()`
-  at the `WallRenderer` boundary. In `Gfx`, `WallUi` and `wgpu::Surface` sit
-  before `Arc<Window>` in struct field order and drop in
-  `ApplicationHandler::exiting` while the Wayland display is still alive.
-- **On-demand draw loop**: `about_to_wait` parks on `ControlFlow::Wait` (zero
-  idle redraws). It wakes only on winit events, `EventLoopProxy<Wake>` from
-  `Sessions`, `wall_control::Server` (`wallctl`), live config/shader
-  `PathWatcher`s (`inotify`/`kqueue`), `ControlFlow::WaitUntil` at
-  16 ms while `Wall::tick` / `WallFrame::animating` reports an active camera
-  ease, wheel glide, or fullscreen settle (falling back to surface-free
-  `draw(false)` when occluded so `app.shot` and animations still complete), and
-  bounded `WaitUntil` deadlines for cursor blink (`next_cursor_blink`) and egui
-  `repaint_after` (such as the hold-to-close ring).
+- `docs/agents/native-env-vars.md`: § Debug env vars.
 
 ## Style discipline
 

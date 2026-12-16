@@ -164,7 +164,9 @@
 # 1780 -> 1782 (+2, 2026-12-09): a failed practice read is shown (wall-agents, wall-ui).
 # main's floor: a branch leaves this line alone (friction #149); the landing lead raises it once per
 # landed batch with `cargo glyph floor --raise` (git log has each raise).
-test_floor = 2569
+# 2569 -> 1460 on purpose (2026-12-15): the wall exit deleted the wall crates and their
+# tests; 1460 is `cargo test --workspace -- --list` less the ignored, counted not run.
+test_floor = 1460
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"

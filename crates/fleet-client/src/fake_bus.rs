@@ -109,10 +109,8 @@ struct State {
     mute_dials: bool,
     /// Act as a bus from before `events_unsubscribe` (not offered, refused).
     no_unsubscribe: bool,
-    no_practice: bool,
     /// Whether `hello` offers `roster` (off by default: most tests read agents alone).
     offers_roster: bool,
-    practice_read_error: Option<String>,
     daemon: DaemonConfig,
 }
 
@@ -398,21 +396,10 @@ impl FakeBus {
         self.inner.lock().hellos
     }
 
-    /// Refuse every `view` read that names `practice` with `error` (`None`: serve them again).
-    pub fn refuse_practice_reads(&self, error: Option<&str>) {
-        self.inner.lock().practice_read_error = error.map(str::to_string);
-    }
-
-    /// Whether `hello` offers `roster` (on: a bus that starts agents for the wall). Takes
+    /// Whether `hello` offers `roster` (on: a bus that starts agents). Takes
     /// effect at the next `hello`.
     pub fn offer_roster(&self, offer: bool) {
         self.inner.lock().offers_roster = offer;
-    }
-
-    /// Whether `hello` offers `practice` (off: a bus from before the practice view). Takes
-    /// effect at the next `hello`.
-    pub fn offer_practice(&self, offer: bool) {
-        self.inner.lock().no_practice = !offer;
     }
 
     /// Acts as a bus from before `events_unsubscribe`: `hello` doesn't offer it and the op is
@@ -818,13 +805,11 @@ fn handle_request(
                         "focus",
                         "transcript",
                         "events_unsubscribe",
-                        "practice",
                         "roster",
                     ]
                     .into_iter()
                     .filter(|c| st.offers_roster || *c != "roster")
                     .filter(|c| !(st.no_unsubscribe && *c == "events_unsubscribe"))
-                    .filter(|c| !(st.no_practice && *c == "practice"))
                     .map(str::to_string)
                     .collect(),
                 };
@@ -982,14 +967,6 @@ fn handle_request(
                 Err(msg)
             } else {
                 match rpc.as_str() {
-                    "view"
-                        if st.practice_read_error.is_some()
-                            && payload["only"]
-                                .as_array()
-                                .is_some_and(|a| a.iter().any(|s| s == "practice")) =>
-                    {
-                        Err(st.practice_read_error.clone().unwrap_or_default())
-                    }
                     "view" => {
                         if let Some(view) = view_fixture.as_ref() {
                             Ok(
@@ -1122,9 +1099,7 @@ fn filter_view(base: &ManageView, local_host: &str, payload: &serde_json::Value)
             hv.retain_slices(&host_only);
             hv.slices.clone_from(&host_only);
         } else {
-            // `practice` and `roster` are opt-in: an empty `only` (every slice) leaves them
-            // out, as the bus does.
-            hv.practice = None;
+            // `roster` is opt-in: an empty `only` (every slice) leaves it out, as the bus does.
             hv.roster = None;
         }
     }
