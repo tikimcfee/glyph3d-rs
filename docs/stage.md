@@ -5,13 +5,12 @@ Wayland apps and pixel streams as windows on a 3D scrolling strip. It holds no t
 state of its own: `g3d-termd` owns the terminals and the rmuxai bus owns the fleet; Stage
 shows them.
 
-This is the one guide to Stage. Module headers (`//!`) hold the details of each file.
+This is the one guide to Stage; each file's `//!` header holds its details.
 
 ## Run and install
 
 ```sh
-cargo run --release -p glyph-host --bin glyph3d-stage -- --help
-cargo run --release -p glyph-host --bin glyph3d-stage            # open Stage
+cargo run --release -p glyph-host --bin glyph3d-stage            # open Stage (-- --help)
 cargo run --release -p glyph-port --bin stagectl -- --socket S ping   # talk to it
 tools/stage-install.sh   # build and install glyph3d-stage, stagectl, agent-manager, g3d-stage
 tools/stage-install.sh --uninstall
@@ -100,10 +99,12 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   (`glyph-host/src/signals.rs`).
 - `fleet_client::Fleet` is the one fleet model for Stage, Agent Manager and tinytab (another
   repository). Stage reads it in `fleet_bridge.rs`.
+- Stage gives the apps it launches its control socket as `GLYPH_STAGE_SOCKET`. Enter on an
+  agent in Agent Manager sends `OpenTerminal { ns, id }` there (`agent-manager/src/stage.rs`),
+  and Stage focuses or opens that terminal. Kills and group stops name their group too.
 - Waits are on sockets, channels and file watches. Nothing polls.
 
-Not wired yet: groups on other hosts. `TerminalDirectory::set_remote_groups` and
-`app/terminals.rs` `host_groups_changed` exist, but nothing calls the latter.
+Not wired yet: groups on other hosts (`host_groups_changed` in `app/terminals.rs` has no caller).
 
 ## How a terminal reaches the screen
 
@@ -196,5 +197,3 @@ its PID, then `g3d --ns <unique> stop` with the same `G3D_TERMD_DIR`. Judge the 
 - A slow event subscriber is dropped without a closing frame (`control_server.rs`).
 - Pixels do not cross hosts. `stream.sock` carries terminals only; the remote pixel stream is
   local-only.
-- Fleet badges are hidden while the bus is disconnected; `GLYPH_NO_FLEET=1` turns the bridge
-  off.
