@@ -12,6 +12,8 @@
 //!   snapshot change, when its namespace is live; once attached it is like any other.
 //! - At boot, the first answer about the local namespace decides: live, it adopts what
 //!   [`select_boot_terminals`] picks; down, it spawns the initial shell, which starts termd.
+//!   When the saved layout reopened windows from other groups, the boot also waits for those
+//!   groups to answer, and wants no initial shell if one of the windows shows its terminal.
 //! - A local terminal Stage has not seen before (not in the last live list, nor in the one the
 //!   state file kept) opens a window, whoever made it and whatever its id. One Stage has seen
 //!   and that has no window was hidden by the user: it stays in the group list without one.
@@ -68,10 +70,11 @@ pub enum Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BootPending {
     pub saved: Option<HashSet<String>>,
-    /// The initial shell was asked for because the namespace was down; it also starts termd.
-    pub asked_daemon: bool,
-    /// The saved layout reopened windows from other groups: the initial shell waits until
-    /// Stage has no terminal window left to show.
+    /// The initial shell is decided: asked for because the namespace was down (it also starts
+    /// termd), or not wanted because windows restored from other groups show their terminals.
+    pub shell_decided: bool,
+    /// The saved layout reopened windows from other groups, not all of whose groups have
+    /// answered yet: the initial shell waits for them.
     pub saved_elsewhere: bool,
 }
 
@@ -95,29 +98,41 @@ pub fn plan(
 
     let mut opens: Vec<String> = Vec::new();
     let mut spawn_initial = false;
+    // Windows restored from other groups decide once every group shown has answered: when one
+    // of them shows its terminal, Stage has something to show and wants no initial shell.
+    if let Some(pending) = boot.as_mut().filter(|p| p.saved_elsewhere) {
+        let state = |w: &WindowView<'_>| snapshot.namespaces.get(w.target);
+        let answered =
+            |w: &WindowView<'_>| matches!(state(w), Some(NsState::Live(_) | NsState::Down(_)));
+        if windows.iter().all(answered) {
+            pending.saved_elsewhere = false;
+            pending.shell_decided |= windows.iter().any(|w| {
+                w.live
+                    || w.in_flight
+                    || matches!(state(w), Some(NsState::Live(terms)) if terms.iter().any(|t| t.id == w.id))
+            });
+        }
+    }
     // The boot decision waits for a live list: a down namespace only asks for the daemon,
-    // through the initial shell, once. The initial shell is only for a Stage with nothing to
-    // show: while windows restored from other groups remain, it waits for them all to go.
-    let nothing_to_show = windows.is_empty();
+    // through the initial shell, once.
     match (boot.as_mut(), local_state) {
         (Some(pending), Some(NsState::Live(terms))) => {
             let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
             let picked = select_boot_terminals(&ids, pending.saved.as_ref());
             opens.extend(picked.adopt_ids);
-            let wants_shell = picked.spawn_initial && !pending.asked_daemon;
-            if wants_shell && pending.saved_elsewhere && !nothing_to_show {
-                // Adopted once; later passes only watch for the restored windows to go.
+            if pending.saved_elsewhere {
+                // Adopted once; later passes wait for the other groups to answer.
                 pending.saved = Some(HashSet::new());
             } else {
-                spawn_initial = wants_shell;
+                spawn_initial = picked.spawn_initial && !pending.shell_decided;
                 *boot = None;
             }
         }
         (Some(pending), Some(NsState::Down(_)))
-            if !pending.asked_daemon && (!pending.saved_elsewhere || nothing_to_show) =>
+            if !pending.shell_decided && !pending.saved_elsewhere =>
         {
             spawn_initial = true;
-            pending.asked_daemon = true;
+            pending.shell_decided = true;
         }
         _ => {}
     }
@@ -170,6 +185,18 @@ pub fn plan(
         }
     }
     steps
+}
+
+/// Updates the local ids Stage has seen from the local group's state: a live list replaces
+/// them; a group that answered down has none, so whatever it lists later is new.
+pub fn note_known_local(known: &mut Option<HashSet<String>>, local: Option<&NsState>) {
+    match local {
+        Some(NsState::Live(terms)) => *known = Some(terms.iter().map(|t| t.id.clone()).collect()),
+        Some(NsState::Down(_)) => {
+            known.get_or_insert_default();
+        }
+        Some(NsState::Connecting) | None => {}
+    }
 }
 
 /// Records, for each group live in `next` but not in `prev`, that it went live at
@@ -356,7 +383,7 @@ mod tests {
     fn saved(ids: &[&str]) -> Option<BootPending> {
         Some(BootPending {
             saved: Some(ids.iter().map(|s| (*s).to_owned()).collect()),
-            asked_daemon: false,
+            shell_decided: false,
             saved_elsewhere: false,
         })
     }
@@ -384,7 +411,7 @@ mod tests {
             ]
         );
         assert!(
-            boot.as_ref().is_some_and(|b| b.asked_daemon),
+            boot.as_ref().is_some_and(|b| b.shell_decided),
             "the daemon is asked for once; adopting waits for a live list"
         );
         let again = plan(&s, &local, &windows, &mut boot, None);
@@ -818,26 +845,89 @@ mod tests {
         assert!(asked.is_empty());
     }
 
-    #[test]
-    fn a_layout_from_another_group_needs_no_initial_shell() {
-        let local = Target::namespace("default");
-        let mut boot = Some(BootPending {
+    fn from_elsewhere() -> Option<BootPending> {
+        Some(BootPending {
             saved: Some(HashSet::new()),
             saved_elsewhere: true,
             ..BootPending::default()
-        });
-        let s = snap(2, vec![(&local, live(&[]))]);
+        })
+    }
+
+    #[test]
+    fn a_layout_from_another_group_waits_for_it_and_needs_no_shell_when_it_shows() {
+        let local = Target::namespace("default");
         let other = Target::namespace("rs-stage");
         let restored = [waiting(1, &other, "t1", None)];
-        // A window came back from another group: no shell in the empty start group.
+        let mut boot = from_elsewhere();
+        // The other group has not answered: no shell in the empty start group yet.
+        let s = snap(2, vec![(&local, live(&[])), (&other, NsState::Connecting)]);
         assert!(plan(&s, &local, &restored, &mut boot, None).is_empty());
         assert!(boot.is_some());
-        let again = snap(3, vec![(&local, live(&[]))]);
-        assert!(plan(&again, &local, &restored, &mut boot, None).is_empty());
-        // All of them turned out to be gone: now Stage has nothing to show, so one opens.
+        // It answers with the window's terminal: the window attaches, no shell, the boot ends.
+        let s = snap(3, vec![(&local, live(&[])), (&other, live(&["t1"]))]);
         assert_eq!(
-            plan(&again, &local, &[], &mut boot, None),
+            plan(&s, &local, &restored, &mut boot, None),
+            vec![Step::Attach {
+                surface: SurfaceId(1)
+            }]
+        );
+        assert!(boot.is_none(), "nothing is left to decide");
+        // Hours later the last window closes: no shell comes out of nowhere.
+        assert!(plan(&s, &local, &[], &mut boot, None).is_empty());
+        // Nothing to wait for: one opens.
+        let mut boot = from_elsewhere();
+        let s = snap(4, vec![(&local, live(&[]))]);
+        assert_eq!(
+            plan(&s, &local, &[], &mut boot, None),
             vec![Step::SpawnInitial]
+        );
+    }
+
+    #[test]
+    fn a_layout_from_another_group_with_both_groups_down_still_gets_a_shell() {
+        let local = Target::namespace("default");
+        let other = Target::namespace("rs-stage");
+        let restored = [waiting(1, &other, "t1", None)];
+        let mut boot = from_elsewhere();
+        let s = snap(
+            2,
+            vec![
+                (&local, NsState::Down("not running".into())),
+                (&other, NsState::Down("not running".into())),
+            ],
+        );
+        let steps = plan(&s, &local, &restored, &mut boot, None);
+        assert_eq!(steps[0], Step::SpawnInitial, "{steps:?}");
+    }
+
+    #[test]
+    fn with_the_start_group_down_its_first_terminal_later_is_new() {
+        let local = Target::namespace("default");
+        let other = Target::namespace("rs-stage");
+        let restored = [WindowView {
+            live: true,
+            ..waiting(1, &other, "t1", None)
+        }];
+        let mut boot = from_elsewhere();
+        let mut known = None;
+        // The restored window shows; the start group is down: no shell.
+        let down = snap(
+            2,
+            vec![
+                (&local, NsState::Down("not running".into())),
+                (&other, live(&["t1"])),
+            ],
+        );
+        assert!(plan(&down, &local, &restored, &mut boot, known.as_ref()).is_empty());
+        note_known_local(&mut known, down.namespaces.get(&local));
+        // Something starts the group with a terminal of its own: it opens.
+        let up = snap(
+            3,
+            vec![(&local, live(&["stage-1"])), (&other, live(&["t1"]))],
+        );
+        assert_eq!(
+            opens(&plan(&up, &local, &restored, &mut boot, known.as_ref())),
+            vec!["stage-1"]
         );
         assert!(boot.is_none());
     }

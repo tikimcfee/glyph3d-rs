@@ -4,8 +4,8 @@
 use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
 use crate::terminal_plan::{
-    arm_holds, group_rows, note_live, plan, route_done, settle_asked, skip_asked, BootPending,
-    GroupRow, GroupState, Step, WindowView,
+    arm_holds, group_rows, note_known_local, note_live, plan, route_done, settle_asked, skip_asked,
+    BootPending, GroupRow, GroupState, Step, WindowView,
 };
 use term_session::{HubOptions, NsState, Target};
 
@@ -549,8 +549,9 @@ impl StageApp {
         }
 
         if moved {
-            if let Some(NsState::Live(terms)) = snapshot.namespaces.get(&self.terms.local) {
-                self.terms.known_local = Some(terms.iter().map(|t| t.id.clone()).collect());
+            let local_state = snapshot.namespaces.get(&self.terms.local);
+            note_known_local(&mut self.terms.known_local, local_state);
+            if let Some(NsState::Live(terms)) = local_state {
                 settle_asked(&mut self.terms.asked, terms);
             }
             let still_armed = self

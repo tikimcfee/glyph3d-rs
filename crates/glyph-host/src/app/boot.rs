@@ -277,7 +277,7 @@ impl StageApp {
         });
         self.terms.boot = Some(BootPending {
             saved: saved_termd_ids,
-            asked_daemon: false,
+            shell_decided: false,
             saved_elsewhere,
         });
         self.terms.dir.watch(&local);
