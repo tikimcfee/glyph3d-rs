@@ -766,7 +766,7 @@ impl StageApp {
         {
             if StageConfigPatch::from_json_str(&initial_cfg)
                 .ok()
-                .is_some_and(|p| p.dock.is_some())
+                .is_some_and(|p| p.sets("dock"))
             {
                 self.dock_config_from_explicit_config = true;
             }
@@ -3110,10 +3110,7 @@ impl StageApp {
                 ),
                 ControlCommand::PatchConfig { patch, persist } => {
                     match StageConfigPatch::from_json_value(patch).and_then(|p| {
-                        let clear_cli_wm_mod = p
-                            .keybinds
-                            .as_ref()
-                            .is_some_and(crate::keybinds::KeybindConfigPatch::overrides_wm_mod);
+                        let clear_cli_wm_mod = p.overrides_wm_mod();
                         let next = p.apply_to(&self.live_config)?;
                         self.apply_live_config_inner(next, persist, clear_cli_wm_mod)
                     }) {

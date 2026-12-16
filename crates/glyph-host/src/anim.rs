@@ -105,53 +105,6 @@ impl AnimConfig {
     }
 }
 
-/// Partial JSON patch for [`AnimConfig`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct AnimConfigPatch {
-    pub pose_ease_rate: Option<f32>,
-    pub opacity_ease_rate: Option<f32>,
-    pub geom_snap_px: Option<f32>,
-    pub spawn_z_offset: Option<f32>,
-    pub spawn_y_offset: Option<f32>,
-    pub tab_reveal_opacity: Option<f32>,
-    pub camera_lerp_rate: Option<f32>,
-    pub enabled: Option<bool>,
-}
-
-impl AnimConfigPatch {
-    /// Merge present fields onto `base` and validate the resulting [`AnimConfig`].
-    pub fn apply_to(&self, base: &AnimConfig) -> Result<AnimConfig, String> {
-        let mut next = base.clone();
-        if let Some(v) = self.pose_ease_rate {
-            next.pose_ease_rate = v;
-        }
-        if let Some(v) = self.opacity_ease_rate {
-            next.opacity_ease_rate = v;
-        }
-        if let Some(v) = self.geom_snap_px {
-            next.geom_snap_px = v;
-        }
-        if let Some(v) = self.spawn_z_offset {
-            next.spawn_z_offset = v;
-        }
-        if let Some(v) = self.spawn_y_offset {
-            next.spawn_y_offset = v;
-        }
-        if let Some(v) = self.tab_reveal_opacity {
-            next.tab_reveal_opacity = v;
-        }
-        if let Some(v) = self.camera_lerp_rate {
-            next.camera_lerp_rate = v;
-        }
-        if let Some(v) = self.enabled {
-            next.enabled = v;
-        }
-        next.validate()?;
-        Ok(next)
-    }
-}
-
 /// Animated render-time visual state for one window slab.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnimatedWindow {
@@ -788,18 +741,7 @@ mod tests {
             assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
         }
 
-        let patch: AnimConfigPatch =
-            serde_json::from_str(r#"{"pose_ease_rate": 32.0, "enabled": false}"#)
-                .expect("valid patch");
-        let merged = patch.apply_to(&base).expect("apply patch");
-        assert_eq!(merged.pose_ease_rate, 32.0);
-        assert!(!merged.enabled);
-        assert_eq!(merged.opacity_ease_rate, base.opacity_ease_rate);
-
-        // Unknown fields must be rejected by `deny_unknown_fields`.
-        assert!(serde_json::from_str::<AnimConfigPatch>(r#"{"typo": 1.0}"#).is_err());
-
-        // Invalid patch fails cleanly without mutating animator.
+        // An invalid config fails cleanly without mutating the animator.
         let mut animator = WindowAnimator::new();
         assert!(animator
             .set_config(AnimConfig {

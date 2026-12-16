@@ -1,4 +1,4 @@
-//! Live-patchable Stage configuration (`StageLiveConfig` / `StageConfigPatch`), atomic safe
+//! Live-patchable Stage configuration (`StageLiveConfig`, patched by `StageConfigPatch`), atomic safe
 //! persistence (`save_live_config`), and event-driven `PathWatcher` file watchers for
 //! `--stage-shader-dir` and `--stage-config`.
 
@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use glyph_port::StageShaderKind;
-use glyph_ui::{Color, ThemePatch, ThemeTokens};
-use glyph_wm::{WmConfig, WmConfigPatch};
+use glyph_ui::{Color, ThemeTokens};
+use glyph_wm::WmConfig;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use term_session::fs_watch::PathWatcher;
 
-use crate::anim::{AnimConfig, AnimConfigPatch};
-use crate::dock::{DockConfig, DockConfigPatch};
+use crate::anim::AnimConfig;
+use crate::dock::DockConfig;
 use crate::keybinds::{KeybindConfig, KeybindConfigPatch};
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
@@ -39,12 +40,6 @@ pub const MAX_THEME_FONT_PX: f32 = 1e3;
 
 fn deserialize_rgba<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], D::Error> {
     Color::deserialize(deserializer).map(|c| c.0)
-}
-
-fn deserialize_opt_rgba<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<[f32; 4]>, D::Error> {
-    Option::<Color>::deserialize(deserializer).map(|opt| opt.map(|c| c.0))
 }
 
 /// Live-patchable compositor presentation and camera framing settings.
@@ -128,50 +123,6 @@ impl ComposeConfig {
             ));
         }
         Ok(())
-    }
-}
-
-/// Partial JSON patch for [`ComposeConfig`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ComposeConfigPatch {
-    #[serde(default, deserialize_with = "deserialize_opt_rgba")]
-    pub clear_color: Option<[f32; 4]>,
-    pub floor_grid: Option<bool>,
-    pub perspective_yaw_deg: Option<f32>,
-    pub perspective_pitch_deg: Option<f32>,
-    pub perspective_rows: Option<f32>,
-    pub overview_zoom: Option<f32>,
-    pub fit_all_min_zoom: Option<f32>,
-}
-
-impl ComposeConfigPatch {
-    /// Merge present fields onto `base` and validate the resulting [`ComposeConfig`].
-    pub fn apply_to(&self, base: &ComposeConfig) -> Result<ComposeConfig, String> {
-        let mut next = base.clone();
-        if let Some(color) = self.clear_color {
-            next.clear_color = color;
-        }
-        if let Some(floor_grid) = self.floor_grid {
-            next.floor_grid = floor_grid;
-        }
-        if let Some(yaw) = self.perspective_yaw_deg {
-            next.perspective_yaw_deg = yaw;
-        }
-        if let Some(pitch) = self.perspective_pitch_deg {
-            next.perspective_pitch_deg = pitch;
-        }
-        if let Some(rows) = self.perspective_rows {
-            next.perspective_rows = rows;
-        }
-        if let Some(zoom) = self.overview_zoom {
-            next.overview_zoom = zoom;
-        }
-        if let Some(min_zoom) = self.fit_all_min_zoom {
-            next.fit_all_min_zoom = min_zoom;
-        }
-        next.validate()?;
-        Ok(next)
     }
 }
 
@@ -284,66 +235,139 @@ impl StageLiveConfig {
     /// Parse a full or partial JSON config document layered over defaults, rejecting unknown
     /// fields and validating the resulting [`StageLiveConfig`].
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let patch = StageConfigPatch::from_json_str(raw)?;
-        patch.apply_to(&Self::default())
+        StageConfigPatch::from_json_str(raw)?.apply_to(&Self::default())
     }
 }
 
-/// Partial JSON patch for [`StageLiveConfig`] (`ControlCommand::PatchConfig` and `--stage-config`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// A partial stage.json: any subset of [`StageLiveConfig`]'s keys, where `null` leaves a key as
+/// it is (`ControlCommand::PatchConfig`, `--stage-config`). Unknown keys are refused by name when
+/// parsing; values are checked when the patch is applied.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StageConfigPatch {
-    pub theme_preset: Option<String>,
-    pub theme: Option<ThemePatch>,
-    pub wm: Option<WmConfigPatch>,
-    pub anim: Option<AnimConfigPatch>,
-    pub compose: Option<ComposeConfigPatch>,
-    pub dock: Option<DockConfigPatch>,
-    pub keybinds: Option<KeybindConfigPatch>,
+    /// A known preset name: the theme resets to it before `fields.theme` applies.
+    theme_preset: Option<String>,
+    /// Keybindings merge rather than replace, so they keep their own patch with `reset`.
+    keybinds: Option<KeybindConfigPatch>,
+    /// Every other key, shaped like the serialized [`StageLiveConfig`].
+    fields: serde_json::Map<String, Value>,
 }
 
 impl StageConfigPatch {
-    /// Deserialize a [`StageConfigPatch`] from a `serde_json::Value`, rejecting unknown keys.
-    pub fn from_json_value(val: serde_json::Value) -> Result<Self, String> {
-        serde_json::from_value(val).map_err(|e| format!("invalid stage config patch: {e}"))
+    /// Parse a patch from a JSON object, refusing keys [`StageLiveConfig`] does not have.
+    pub fn from_json_value(val: Value) -> Result<Self, String> {
+        let Value::Object(mut fields) = val else {
+            return Err("invalid stage config patch: expected a JSON object".to_owned());
+        };
+        let theme_preset = match fields.remove("theme_preset") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => Some(name),
+            Some(other) => {
+                return Err(format!(
+                    "invalid stage config patch: theme_preset must be a string (got {other})"
+                ))
+            }
+        };
+        let keybinds = match fields.remove("keybinds") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value(v)
+                    .map_err(|e| format!("invalid stage config patch: keybinds: {e}"))?,
+            ),
+        };
+        let shape = config_tree(&StageLiveConfig::default())?;
+        check_known_keys(&fields, shape.as_object().expect("config is an object"), "")?;
+        Ok(Self {
+            theme_preset,
+            keybinds,
+            fields,
+        })
     }
 
-    /// Deserialize a [`StageConfigPatch`] from a JSON string, rejecting unknown keys.
+    /// Parse a patch from JSON text, refusing unknown keys.
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        serde_json::from_str(raw).map_err(|e| format!("invalid stage config patch JSON: {e}"))
+        let val = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid stage config patch JSON: {e}"))?;
+        Self::from_json_value(val)
     }
 
-    /// Atomically apply this patch onto `base` and validate the full resulting config.
-    ///
-    /// When `theme_preset` is set, `theme` resets to that preset before applying any `theme`
-    /// token overrides from this patch.
+    /// Whether the patch sets anything under top-level `section` (e.g. `"dock"`).
+    #[must_use]
+    pub fn sets(&self, section: &str) -> bool {
+        self.fields.get(section).is_some_and(|v| !v.is_null())
+    }
+
+    /// Whether the patch sets or resets the primary modifier (which then replaces `--stage-mod`).
+    #[must_use]
+    pub fn overrides_wm_mod(&self) -> bool {
+        self.keybinds
+            .as_ref()
+            .is_some_and(KeybindConfigPatch::overrides_wm_mod)
+    }
+
+    /// Merge this patch onto `base` and validate the whole result.
     pub fn apply_to(&self, base: &StageLiveConfig) -> Result<StageLiveConfig, String> {
-        let mut next = base.clone();
-        if let Some(ref preset) = self.theme_preset {
-            let (canon, tokens) = resolve_theme_preset(preset)?;
-            next.theme_preset = Some(canon.to_owned());
-            next.theme = tokens;
+        let mut tree = config_tree(base)?;
+        if let Some(name) = &self.theme_preset {
+            let (canon, tokens) = resolve_theme_preset(name)?;
+            tree["theme_preset"] = Value::from(canon);
+            tree["theme"] = serde_json::to_value(tokens).map_err(|e| e.to_string())?;
         }
-        if let Some(ref theme_patch) = self.theme {
-            next.theme = next.theme.apply_patch(theme_patch);
+        for (key, value) in &self.fields {
+            merge_json(&mut tree[key.as_str()], value);
         }
-        if let Some(ref wm_patch) = self.wm {
-            next.wm = wm_patch.apply_to(&next.wm)?;
-        }
-        if let Some(ref anim_patch) = self.anim {
-            next.anim = anim_patch.apply_to(&next.anim)?;
-        }
-        if let Some(ref compose_patch) = self.compose {
-            next.compose = compose_patch.apply_to(&next.compose)?;
-        }
-        if let Some(ref dock_patch) = self.dock {
-            next.dock = dock_patch.apply_to(&next.dock)?;
-        }
-        if let Some(ref keybinds_patch) = self.keybinds {
-            next.keybinds = keybinds_patch.apply_to(&next.keybinds)?;
-        }
+        let mut next: StageLiveConfig =
+            serde_json::from_value(tree).map_err(|e| format!("invalid stage config: {e}"))?;
+        next.keybinds = match &self.keybinds {
+            Some(patch) => patch.apply_to(&base.keybinds)?,
+            None => base.keybinds.clone(),
+        };
         next.validate()?;
         Ok(next)
+    }
+}
+
+/// `cfg` as JSON, without `keybinds` (which [`StageConfigPatch`] merges on its own).
+fn config_tree(cfg: &StageLiveConfig) -> Result<Value, String> {
+    let mut tree = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    if let Some(map) = tree.as_object_mut() {
+        map.remove("keybinds");
+    }
+    Ok(tree)
+}
+
+/// Refuse the first key of `patch` (at any depth) that `shape` does not have, naming its path.
+fn check_known_keys(
+    patch: &serde_json::Map<String, Value>,
+    shape: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Result<(), String> {
+    for (key, value) in patch {
+        let at = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        let Some(slot) = shape.get(key) else {
+            return Err(format!("invalid stage config patch: unknown key `{at}`"));
+        };
+        if let (Value::Object(inner), Value::Object(inner_shape)) = (value, slot) {
+            check_known_keys(inner, inner_shape, &at)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `patch` into `dst`: objects merge key by key, `null` leaves `dst` alone, and anything
+/// else replaces it.
+fn merge_json(dst: &mut Value, patch: &Value) {
+    match (dst, patch) {
+        (_, Value::Null) => {}
+        (Value::Object(dst), Value::Object(patch)) => {
+            for (key, value) in patch {
+                merge_json(dst.entry(key.as_str()).or_insert(Value::Null), value);
+            }
+        }
+        (dst, value) => *dst = value.clone(),
     }
 }
 

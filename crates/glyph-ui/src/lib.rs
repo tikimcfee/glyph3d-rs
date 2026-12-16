@@ -39,4 +39,4 @@ pub use template::{
     CompiledProbe, ProbeEval, ProbeExpr, ProbeRule, ProbeSeverity, ProbeStatus, ProbeValue,
     TemplateAnchor, TemplateNode, UiTemplate,
 };
-pub use theme::{Color, ThemePatch, ThemeTokens};
+pub use theme::{Color, ThemeTokens};
