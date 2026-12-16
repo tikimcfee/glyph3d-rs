@@ -765,6 +765,7 @@ pub(super) fn collect_hidden_terminal_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::input::is_modifier_key_code;
     use crate::app::tests::ScratchDir;
     use crate::app::wayland::format_exited_app_detail;
 
