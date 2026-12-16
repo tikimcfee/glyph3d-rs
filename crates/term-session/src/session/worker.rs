@@ -12,7 +12,7 @@ use super::{
 };
 use crate::cells::{Applied, CellsState, CellsStep};
 use crate::coalesce::{CoalescePolicy, Coalescer, PublishDecision};
-use crate::conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
+use crate::conn::{PanelConnState, PanelExitInfo};
 use crate::hub::HubInner;
 use crate::inbox::{SessionInbox, WorkerControl};
 use crate::screen_text;
@@ -1114,10 +1114,7 @@ impl SessionWorker {
         self.reclaim_sent_for_conn = false;
         self.current_owner = None;
         self.current_writer = None;
-        self.conn_state = PanelConnState::Reconnecting {
-            reason: ReconnectReason::TermdRestart,
-            host: None,
-        };
+        self.conn_state = PanelConnState::Reconnecting;
         self.clear_on_leave_live();
         self.meta_dirty = true;
         self.coalescer.mark_immediate();
@@ -1156,18 +1153,10 @@ impl SessionWorker {
             .store(false, Ordering::Release);
         self.current_owner = None;
         self.current_writer = None;
-        // Reset point (6): permanent disconnect (`Lost`/`Ended`) clears
-        // ownership recovery unless the connection is riding a bus/host
-        // link outage (`host_offline`, `not_ready`, `bus_down`).
-        let recoverable_bus_link = matches!(
-            code,
-            Some(code::HOST_OFFLINE | code::NOT_READY | code::BUS_DOWN)
-        );
-        if !recoverable_bus_link {
-            self.last_transient_lease = None;
-            self.was_durable_owner = false;
-            self.transient_own = false;
-        }
+        // Reset point (6): the connection is over, and ownership recovery with it.
+        self.last_transient_lease = None;
+        self.was_durable_owner = false;
+        self.transient_own = false;
         self.conn_state = self.after_disconnect(code, message);
         self.clear_on_leave_live();
         self.meta_dirty = true;
@@ -1175,55 +1164,18 @@ impl SessionWorker {
     }
 
     /// What the panel shows once the daemon link ended with `code`.
-    fn after_disconnect(&self, code: Option<&str>, message: String) -> PanelConnState {
-        match code {
-            Some(code::BRAIN_FAILED) => PanelConnState::Lost {
-                reason: LostReason::BrainFailed,
-                host: None,
-                detail: message,
-            },
-            Some(code::NAMESPACE_RESET) => PanelConnState::Lost {
-                reason: LostReason::NamespaceReset,
-                host: None,
-                detail: message,
-            },
-            Some(code::EXITING) => PanelConnState::Ended {
-                exit: self.exit_info.as_ref().map(|e| PanelExitInfo {
-                    code: e.code,
-                    signal: e.signal.clone(),
-                }),
-                ended_at_ms: Some(epoch_now_ms()),
-                ended_at_approx: false,
-                dismissible: false,
-            },
-            Some(code::TIMEOUT) => PanelConnState::Lost {
-                reason: LostReason::Timeout,
-                host: None,
-                detail: message,
-            },
-            Some(code::UNAVAILABLE | code::NO_HOST) => PanelConnState::Lost {
-                reason: LostReason::HostUnreachable,
-                host: None,
-                detail: message,
-            },
-            Some(code::REFUSED | code::NOT_FOUND) => PanelConnState::Lost {
-                reason: LostReason::Refused,
-                host: None,
-                detail: message,
-            },
-            Some(code::HOST_OFFLINE | code::NOT_READY) => PanelConnState::Reconnecting {
-                reason: ReconnectReason::HostOffline,
-                host: None,
-            },
-            Some(code::BUS_DOWN) => PanelConnState::Reconnecting {
-                reason: ReconnectReason::BusDropped,
-                host: None,
-            },
-            _ => PanelConnState::Lost {
-                reason: LostReason::HolderLost,
-                host: None,
-                detail: message,
-            },
+    fn after_disconnect(&self, code: Option<&str>, detail: String) -> PanelConnState {
+        if code != Some(code::EXITING) {
+            return PanelConnState::Lost { detail };
+        }
+        PanelConnState::Ended {
+            exit: self.exit_info.as_ref().map(|e| PanelExitInfo {
+                code: e.code,
+                signal: e.signal.clone(),
+            }),
+            ended_at_ms: Some(epoch_now_ms()),
+            ended_at_approx: false,
+            dismissible: false,
         }
     }
 

@@ -14,95 +14,6 @@ pub use termd_client::Role;
 /// Most recent interactive writer metadata (`g3d-wire` canonical type).
 pub use termd_client::WriterInfo;
 
-/// Why a terminal session's transport is currently reconnecting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReconnectReason {
-    TermdRestart,
-    HostOffline,
-    #[serde(rename = "bus_down", alias = "bus_dropped")]
-    BusDropped,
-    Waking,
-    NetworkChanged,
-}
-
-impl ReconnectReason {
-    /// Parses the wire `reason` string from `stream.sock` `watch_links` or reconnect notices.
-    /// Unknown reasons map to [`Self::BusDropped`] for forward compatibility.
-    #[must_use]
-    pub fn from_wire(reason: Option<&str>) -> Self {
-        match reason {
-            Some("termd_restart") => Self::TermdRestart,
-            Some("host_offline" | "not_ready") => Self::HostOffline,
-            Some("bus_down" | "bus_dropped") => Self::BusDropped,
-            Some("waking" | "wake") => Self::Waking,
-            Some("network_changed" | "network") => Self::NetworkChanged,
-            _ => Self::BusDropped,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TermdRestart => "termd_restart",
-            Self::HostOffline => "host_offline",
-            Self::BusDropped => "bus_down",
-            Self::Waking => "waking",
-            Self::NetworkChanged => "network_changed",
-        }
-    }
-}
-
-/// Why a terminal session's transport cannot recover automatically without operator or daemon
-/// intervention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LostReason {
-    BrainFailed,
-    HolderLost,
-    NamespaceReset,
-    HostUnreachable,
-    BridgeFailed,
-    BusStreamUnavailable,
-    Timeout,
-    Refused,
-    Failed,
-}
-
-impl LostReason {
-    /// Parses a wire `reason` string for a non-auto-recovering session loss.
-    /// Unknown reasons map to [`Self::Failed`] for forward compatibility.
-    #[must_use]
-    pub fn from_wire(reason: Option<&str>) -> Self {
-        match reason {
-            Some("brain_failed") => Self::BrainFailed,
-            Some("holder_lost") => Self::HolderLost,
-            Some("namespace_reset") => Self::NamespaceReset,
-            Some("host_unreachable" | "unavailable") => Self::HostUnreachable,
-            Some("bridge_failed") => Self::BridgeFailed,
-            Some("bus_stream_unavailable" | "stream_unavailable") => Self::BusStreamUnavailable,
-            Some("timeout") => Self::Timeout,
-            Some("refused") => Self::Refused,
-            _ => Self::Failed,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::BrainFailed => "brain_failed",
-            Self::HolderLost => "holder_lost",
-            Self::NamespaceReset => "namespace_reset",
-            Self::HostUnreachable => "host_unreachable",
-            Self::BridgeFailed => "bridge_failed",
-            Self::BusStreamUnavailable => "bus_stream_unavailable",
-            Self::Timeout => "timeout",
-            Self::Refused => "refused",
-            Self::Failed => "failed",
-        }
-    }
-}
-
 /// Process exit status attached to a [`PanelConnState::Ended`] terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PanelExitInfo {
@@ -135,17 +46,11 @@ pub enum PanelConnState {
         #[serde(default)]
         generation: u64,
     },
-    /// Transport interrupted or waking; cells are cleared; automatic reconnect in flight.
-    Reconnecting {
-        reason: ReconnectReason,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
-    },
-    /// Link cannot recover automatically without operator or daemon intervention.
+    /// The daemon is restarting; cells are cleared and the same connection comes back by itself.
+    Reconnecting,
+    /// The connection ended, `detail` says why. This session does not come back: whoever wants
+    /// the terminal attaches again once its group is live.
     Lost {
-        reason: LostReason,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
         #[serde(default)]
         detail: String,
     },
@@ -192,15 +97,6 @@ impl PanelConnState {
     #[must_use]
     pub const fn is_ended(&self) -> bool {
         matches!(self, Self::Ended { .. })
-    }
-
-    /// Host name attached to a remote `Reconnecting`/`Lost` state, if any.
-    #[must_use]
-    pub fn host(&self) -> Option<&str> {
-        match self {
-            Self::Reconnecting { host, .. } | Self::Lost { host, .. } => host.as_deref(),
-            Self::Live { .. } | Self::Ended { .. } => None,
-        }
     }
 }
 
@@ -294,29 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn wire_reasons_and_remote_id_helpers_round_trip() {
-        assert_eq!(
-            ReconnectReason::from_wire(Some("termd_restart")),
-            ReconnectReason::TermdRestart
-        );
-        assert_eq!(
-            ReconnectReason::from_wire(Some("not_ready")),
-            ReconnectReason::HostOffline
-        );
-        assert_eq!(
-            ReconnectReason::from_wire(Some("unknown_future")),
-            ReconnectReason::BusDropped
-        );
-        assert_eq!(
-            LostReason::from_wire(Some("brain_failed")),
-            LostReason::BrainFailed
-        );
-        assert_eq!(
-            LostReason::from_wire(Some("stream_unavailable")),
-            LostReason::BusStreamUnavailable
-        );
-        assert_eq!(LostReason::from_wire(None), LostReason::Failed);
-
+    fn remote_id_helpers_round_trip() {
         assert_eq!(
             parse_remote_terminal_id("hub/agents/agent-foo"),
             Some(("hub", "agents", "agent-foo"))

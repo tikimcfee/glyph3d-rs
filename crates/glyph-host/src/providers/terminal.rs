@@ -775,7 +775,7 @@ impl SurfaceProvider for TerminalProvider {
                     ended = true;
                 } else {
                     match session.conn_state() {
-                        PanelConnState::Live { .. } | PanelConnState::Reconnecting { .. } => {}
+                        PanelConnState::Live { .. } | PanelConnState::Reconnecting => {}
                         PanelConnState::Lost { detail, .. } if !detail.is_empty() => {
                             lost = Some(detail.clone());
                         }

@@ -23,7 +23,7 @@ pub use coalesce::{
     CoalescePolicy, DEFAULT_COALESCE_INTERVAL, DEFAULT_FEED_QUANTUM_BYTES,
     DEFAULT_GROW_REPAINT_SETTLE, DEFAULT_INBOX_MAX_BYTES, DEFAULT_SYNC_TIMEOUT,
 };
-pub use conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
+pub use conn::{PanelConnState, PanelExitInfo};
 pub use directory::{Acked, Captured, Done, NsState, Snapshot, TerminalDirectory, Ticket};
 pub use glyph_vt::Theme;
 pub use hub::{DaemonState, HubOptions, SessionHub, SpawnOptions, SubscribeMode};
