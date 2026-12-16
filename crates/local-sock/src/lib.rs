@@ -16,8 +16,8 @@ pub mod server;
 #[cfg(unix)]
 pub use creds::{current_euid, current_uid, peer_uid, verify_peer_uid};
 pub use dir::{
-    ensure_private_dir, ensure_trusted_output_parent, sweep_stale_tmp_files,
-    verify_existing_private_dir,
+    check_replaceable, ensure_private_dir, ensure_trusted_output_parent, read_bounded,
+    sweep_stale_tmp_files, verify_existing_private_dir, write_atomic,
 };
 #[cfg(unix)]
 pub use dir::{check_socket_dir, check_socket_parent, ensure_socket_dir, ensure_socket_parent};
