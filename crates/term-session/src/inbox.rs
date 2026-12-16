@@ -15,13 +15,11 @@ use termd_client::Event;
 /// stays the single writer of `TerminalView` and ownership recovery state.
 #[derive(Clone, Debug)]
 pub(crate) enum WorkerControl {
-    /// Visibility change from per-panel `wall.hide`/`wall.show` or connection-wide window
-    /// occlude/unocclude. When `awaiting_unsuspend` is true, pre-hide state is stale and must not
-    /// trigger recall, durable reclaim, or resize until a post-unsuspend `EVENT state` with
-    /// `you.suspended == false` arrives.
+    /// The panel was shown or hidden (`TerminalSession::set_visible`). When `awaiting_unsuspend` is
+    /// true, pre-hide state is stale and must not trigger recall, durable reclaim, or resize until
+    /// a post-unsuspend `EVENT state` with `you.suspended == false` arrives.
     Visibility {
         panel_visible: bool,
-        window_suspended: bool,
         awaiting_unsuspend: bool,
     },
     /// Explicit `release` initiated or answered (ok or wire error — reset point 3).
@@ -33,7 +31,7 @@ pub(crate) enum WorkerControl {
     DurableReclaimRefused,
     /// User resize queued while `awaiting_unsuspend_state == true`; dispatched once the
     /// post-unsuspend `EVENT state` settles role/owner (or rejected with `NOT_OWNER` if demoted
-    /// while hidden, so `wall-core` snaps the preview box back).
+    /// while hidden, so the host snaps the preview box back).
     DeferredResize {
         cols: u16,
         rows: u16,

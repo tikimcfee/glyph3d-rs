@@ -84,8 +84,6 @@ impl Default for ScrollbackState {
     }
 }
 
-impl ScrollbackState {}
-
 /// How a terminal's process exited (`Event::Exit`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitInfo {
@@ -302,24 +300,13 @@ pub(crate) struct SessionShared {
     cells_wire_bytes: AtomicU64,
     resize_asked: AtomicBool,
     pending_live: AtomicBool,
-    dismissible_on_close: AtomicBool,
     panel_visible: AtomicBool,
-    window_suspended: AtomicBool,
     awaiting_unsuspend_state: AtomicBool,
-    /// Set by `set_conn_state_and_clear` before closing the inbox and joining the worker so
-    /// `SessionWorker` exits without publishing a stale `Live` / ghost-text snapshot.
-    suppress_publish: AtomicBool,
     /// The caller asked for this session's transient lease itself (`take` with `transient`,
-    /// not a recall: the wall's fullscreen hold) and alone lets it go (`release`). Until it
+    /// not a recall) and alone lets it go (`release`). Until it
     /// does, the session leaves that lease alone: no release when the panel or window is
     /// hidden, and no recall after a reconnect (the caller asks again if it still wants it).
     caller_lease: AtomicBool,
-}
-
-impl SessionShared {
-    fn effective_visible(&self) -> bool {
-        self.panel_visible.load(Ordering::Acquire) && !self.window_suspended.load(Ordering::Acquire)
-    }
 }
 
 /// Non-blocking fire-and-forget commands dispatched from UI callbacks onto the hub's IO worker.
@@ -560,8 +547,6 @@ impl TerminalSession {
         rows: u16,
         initial_conn_state: PanelConnState,
         panel_visible: bool,
-        window_suspended: bool,
-        dismissible_on_close: bool,
         state_events: bool,
         cells_mode: bool,
         theme: Theme,
@@ -579,8 +564,8 @@ impl TerminalSession {
         let initial_cursor_color = initial_vt.cursor_color();
         let initial_modes = initial_screen.modes;
         let front_screen = initial_screen.clone();
-        let initial_suspended = !(panel_visible && !window_suspended)
-            && hub.termd_handle().welcome().has_feature("suspend");
+        let initial_suspended =
+            !panel_visible && hub.termd_handle().welcome().has_feature("suspend");
 
         let initial_meta = PublishedMeta {
             state_cursor: None,
@@ -626,15 +611,11 @@ impl TerminalSession {
             cells_wire_bytes: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
-            dismissible_on_close: AtomicBool::new(dismissible_on_close),
             panel_visible: AtomicBool::new(panel_visible),
-            window_suspended: AtomicBool::new(window_suspended),
             awaiting_unsuspend_state: AtomicBool::new(false),
-            suppress_publish: AtomicBool::new(false),
             caller_lease: AtomicBool::new(false),
         });
 
-        let worker_vt = Arc::new(Mutex::new(initial_vt));
         let worker_inbox = Arc::clone(&inbox);
         let worker_shared = Arc::clone(&shared);
         let worker_hub = Arc::downgrade(&hub);
@@ -656,12 +637,11 @@ impl TerminalSession {
                     created_at: initial_created_at,
                     conn_state: initial_conn_state,
                     panel_visible,
-                    window_suspended,
                     state_events_active: state_events,
                     cells_mode,
                     theme,
                     policy,
-                    vt_mutex: worker_vt,
+                    vt: initial_vt,
                     inbox: worker_inbox,
                     shared: worker_shared,
                     hub_weak: worker_hub,
@@ -759,38 +739,28 @@ impl TerminalSession {
         self.shared.awaiting_unsuspend_state.load(Ordering::Acquire)
     }
 
-    /// Effective visibility (`panel_visible && !window_suspended`).
     pub fn is_visible(&self) -> bool {
-        self.shared.effective_visible()
+        self.shared.panel_visible.load(Ordering::Acquire)
     }
 
-    /// Marks this individual panel visible (`wall.show`) or hidden (`wall.hide`).
+    /// Marks this panel visible or hidden, and sends termd the matching per-handle suspend.
     ///
-    /// Per-handle suspend (`handle_suspended`) is orthogonal to connection-wide window suspend
-    /// (`conn_suspended`), so `Op::Suspend { handle: Some(h), all: None, suspended: !visible }` is
-    /// ALWAYS sent whenever `panel_visible` changes, even while the window is suspended.
-    ///
-    /// - When effective visibility transitions `true -> false`: releases any transient lease first
-    ///   (in FIFO order), then sends per-handle suspend.
-    /// - When effective visibility transitions `false -> true`: marks `awaiting_unsuspend_state =
-    ///   true` so pre-hide `role`/`owner`/`size` never drive decisions before the post-unsuspend
-    ///   `EVENT state` lands.
+    /// - Hiding releases any transient lease first (in FIFO order), then sends the suspend.
+    /// - Showing marks `awaiting_unsuspend_state = true` so pre-hide `role`/`owner`/`size` never
+    ///   drive decisions before the post-unsuspend `EVENT state` lands.
     pub fn set_visible(&self, visible: bool) {
         let prev_panel = self.shared.panel_visible.swap(visible, Ordering::AcqRel);
         if prev_panel == visible {
             return;
         }
-        let win_susp = self.shared.window_suspended.load(Ordering::Acquire);
-        let prev_eff = prev_panel && !win_susp;
-        let next_eff = visible && !win_susp;
         let supports_suspend = self.hub.termd_handle().welcome().has_feature("suspend");
         let can_send_suspend =
             supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
-
-        if prev_eff && !next_eff {
-            self.shared
-                .awaiting_unsuspend_state
-                .store(false, Ordering::Release);
+        let awaiting = visible && can_send_suspend;
+        self.shared
+            .awaiting_unsuspend_state
+            .store(awaiting, Ordering::Release);
+        if !visible {
             let is_transient = {
                 let slot = self
                     .shared
@@ -802,31 +772,11 @@ impl TerminalSession {
             if is_transient && !self.shared.caller_lease.load(Ordering::Acquire) {
                 self.send_release(None);
             }
-            self.inbox.push_control(WorkerControl::Visibility {
-                panel_visible: visible,
-                window_suspended: win_susp,
-                awaiting_unsuspend: false,
-            });
-        } else if !prev_eff && next_eff {
-            let awaiting = can_send_suspend;
-            self.shared
-                .awaiting_unsuspend_state
-                .store(awaiting, Ordering::Release);
-            self.inbox.push_control(WorkerControl::Visibility {
-                panel_visible: visible,
-                window_suspended: win_susp,
-                awaiting_unsuspend: awaiting,
-            });
-        } else {
-            // Window is currently suspended (`prev_eff == false && next_eff == false`): still keep
-            // worker `panel_visible` and termd's orthogonal per-handle `handle_suspended` in sync
-            // so restoring the window later unfreezes shown panels and keeps hidden ones quiet.
-            self.inbox.push_control(WorkerControl::Visibility {
-                panel_visible: visible,
-                window_suspended: win_susp,
-                awaiting_unsuspend: false,
-            });
         }
+        self.inbox.push_control(WorkerControl::Visibility {
+            panel_visible: visible,
+            awaiting_unsuspend: awaiting,
+        });
 
         if can_send_suspend {
             self.hub.send_async(AsyncCmd::Suspend {
@@ -1110,7 +1060,7 @@ impl TerminalSession {
         {
             if take_first {
                 // Never blindly steal ownership before post-unsuspend `EVENT state` reveals the
-                // current owner; emit a refusal so `wall-core` snaps any preview box back.
+                // current owner; emit a refusal so the host snaps any preview box back.
                 if let Ok(mut guard) = self.shared.published.lock() {
                     guard.pending_take_refusals.push(TakeRefusal {
                         code: code::BUSY.to_owned(),
@@ -1368,11 +1318,11 @@ fn cells_screen_modes(state_modes: Option<WireModes>, sync_active: bool) -> Mode
 
 /// Non-whitespace text on the session's current grid: the local `Vt` for `raw` sessions (it runs
 /// ahead of `working_screen` until the next publish), `working_screen` for `cells` sessions.
-fn current_text_weight(cells_active: bool, working_screen: &Screen, vt_mutex: &Mutex<Vt>) -> usize {
+fn current_text_weight(cells_active: bool, working_screen: &Screen, vt: &Vt) -> usize {
     if cells_active {
         screen_text::text_weight(working_screen)
     } else {
-        vt_text_weight(&vt_mutex.lock().expect("vt mutex poisoned"))
+        vt_text_weight(vt)
     }
 }
 
@@ -1979,11 +1929,8 @@ mod tests {
             cells_wire_bytes: AtomicU64::new(0),
             resize_asked: AtomicBool::new(false),
             pending_live: AtomicBool::new(false),
-            dismissible_on_close: AtomicBool::new(false),
             panel_visible: AtomicBool::new(true),
-            window_suspended: AtomicBool::new(false),
             awaiting_unsuspend_state: AtomicBool::new(false),
-            suppress_publish: AtomicBool::new(false),
             caller_lease: AtomicBool::new(false),
         })
     }
