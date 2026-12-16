@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use term_session::{HubOptions, SessionHub, Target};
+use term_session::{HubOptions, Role, SessionHub, Target};
 use termd_client::frame::{self, ty, Frame, FrameDecoder, RepaintHead};
 use termd_client::{Key, KeyAction};
 
@@ -198,10 +198,10 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
     .expect("connect mock hub");
 
     let sess_a = hub
-        .attach_owner("term-a", Some((80, 24)))
+        .attach_with_role("term-a", Role::Own, Some((80, 24)), 0)
         .expect("attach term-a");
     let sess_b = hub
-        .attach_owner("term-b", Some((80, 24)))
+        .attach_with_role("term-b", Role::Own, Some((80, 24)), 0)
         .expect("attach term-b");
 
     // 1. Start a paste on term-a (the mock holds its reply) and queue a follow-up key on term-a.
