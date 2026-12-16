@@ -643,6 +643,9 @@ struct Shared {
     subs: Mutex<SubTable>,
     terminals_follow_tx: Mutex<Option<mpsc::Sender<TerminalsFollowEvent>>>,
     closed_by_client: AtomicBool,
+    /// A stop is out: the daemon's EOF that follows is no loss. Apart from `closed_by_client`,
+    /// which would end a reconnect the stop waits for.
+    stopping: AtomicBool,
     dialing: AtomicBool,
     redial_requested: AtomicBool,
     namespace_exiting: AtomicBool,
@@ -1130,14 +1133,14 @@ impl TermdHandle {
         fail_all_pending(&self.shared, false, None, "client closed", true);
     }
 
-    /// Kills every terminal in the connected namespace and stops the daemon.
-    /// Marked closed by this client while the stop is out (the daemon's EOF that follows is no
-    /// loss); a refused stop leaves the connection writable.
+    /// Kills every terminal in the connected namespace and stops the daemon. A reconnect under
+    /// way finishes first. While the stop is out the daemon's EOF that follows is no loss; a
+    /// refused stop leaves the connection as it was.
     pub fn stop(&self) -> Result<(), Error> {
-        self.shared.closed_by_client.store(true, Ordering::Release);
+        self.shared.stopping.store(true, Ordering::Release);
         let reply: Result<Empty, Error> = self.request(Op::Stop);
         if reply.is_err() {
-            self.shared.closed_by_client.store(false, Ordering::Release);
+            self.shared.stopping.store(false, Ordering::Release);
         }
         reply.map(|_| ())
     }
@@ -1540,6 +1543,7 @@ impl Termd {
             }),
             terminals_follow_tx: Mutex::new(None),
             closed_by_client: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             dialing: AtomicBool::new(false),
             redial_requested: AtomicBool::new(false),
             namespace_exiting: AtomicBool::new(false),
@@ -1878,7 +1882,9 @@ fn reader_loop(
         let frame = match frame_res {
             Ok(frame) => frame,
             Err(drop_err) => {
-                if shared.closed_by_client.load(Ordering::Acquire) {
+                if shared.closed_by_client.load(Ordering::Acquire)
+                    || shared.stopping.load(Ordering::Acquire)
+                {
                     fail_all_pending(&shared, false, None, "client closed", true);
                     return;
                 }
@@ -3496,6 +3502,52 @@ mod tests {
         release_tx.send(()).unwrap();
         server.join().unwrap();
         stalled.join().unwrap();
+    }
+
+    /// A stop asked for while the connection rides a reconnect waits for it, then stops the
+    /// daemon: it neither fails at once nor ends the reconnect.
+    #[test]
+    fn a_stop_during_a_reconnect_waits_for_it() {
+        let scratch = ScratchDir::new("stop-reconn");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let welcome = frame::encode_json(ty::WELCOME, 0, &mock_welcome("inst-1", 1, 16 << 20));
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s1, &mut dec).unwrap();
+            s1.write_all(&welcome).unwrap();
+            drop(s1);
+            // The reconnect's HELLO waits here, unanswered, until the stop is asked for.
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut s2, &mut dec).unwrap();
+            go_rx.recv().unwrap();
+            s2.write_all(&welcome).unwrap();
+            let stop = read_raw_frame(&mut s2, &mut dec).unwrap();
+            let stop: serde_json::Value = serde_json::from_slice(&stop.payload).unwrap();
+            assert_eq!(stop["op"], "stop");
+            s2.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &serde_json::json!({"req": stop["req"], "ok": true}),
+            ))
+            .unwrap();
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let ev = client.events().recv().unwrap();
+        assert!(matches!(ev, Event::Reconnecting { .. }), "got {ev:?}");
+        let handle = client.handle();
+        let stopper = thread::spawn(move || handle.stop());
+        go_tx.send(()).unwrap();
+        stopper
+            .join()
+            .unwrap()
+            .expect("the stop waits out the reconnect");
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]

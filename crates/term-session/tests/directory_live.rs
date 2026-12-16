@@ -93,6 +93,20 @@ fn stop_and_wait(pid: i32) {
     exit.wait();
 }
 
+/// The child processes of `pid` (a holder's brain).
+fn children(pid: i32) -> Vec<i32> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("children")).ok())
+        .flat_map(|list| {
+            list.split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect::<Vec<i32>>()
+        })
+        .collect()
+}
+
 /// A pidfd on a holder this test started, opened while it runs.
 struct Exit(Option<OwnedFd>);
 
@@ -454,9 +468,17 @@ fn dropping_the_directory_does_not_wait_for_a_stuck_dial() {
 
 /// A stand-in `stream.sock`: answers `watch_links` with a host coming up on cue, refuses the
 /// first `dial` (`host_offline`), and splices later dials to a real termd socket once it
-/// listens (`not_ready` before).
-fn fake_bus(listener: UnixListener, termd: PathBuf, links: Receiver<()>, linked: mpsc::Sender<()>) {
+/// listens (`not_ready` before). With `hold`, a spliced dial whose termd side ends stays open
+/// on the client's side until `hold` sends (or its sender drops).
+fn fake_bus(
+    listener: UnixListener,
+    termd: PathBuf,
+    links: Receiver<()>,
+    linked: mpsc::Sender<()>,
+    hold: Option<Receiver<()>>,
+) {
     let links = Arc::new(Mutex::new(links));
+    let hold = hold.map(|rx| Arc::new(Mutex::new(rx)));
     let mut dials = 0;
     for conn in listener.incoming() {
         let mut conn = conn.unwrap();
@@ -499,8 +521,12 @@ fn fake_bus(listener: UnixListener, termd: PathBuf, links: Receiver<()>, linked:
                 let _ = b.shutdown(std::net::Shutdown::Both);
             });
             let (mut c, mut d) = (upstream, conn);
+            let hold = hold.clone();
             thread::spawn(move || {
                 let _ = std::io::copy(&mut c, &mut d);
+                if let Some(hold) = hold {
+                    let _ = hold.lock().unwrap().recv();
+                }
                 let _ = d.shutdown(std::net::Shutdown::Both);
             });
         } else {
@@ -520,7 +546,7 @@ fn a_remote_namespace_comes_up_when_its_host_link_does() {
     let (links_tx, links_rx) = mpsc::channel();
     let (linked_tx, linked_rx) = mpsc::channel();
     let listener = UnixListener::bind(&bus).unwrap();
-    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx));
+    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx, None));
 
     let (dir, wakes) = directory();
     let upper = Target::bus_stream(&bus, "PeerA", "far");
@@ -561,7 +587,7 @@ fn a_request_on_a_down_remote_namespace_dials_again() {
     let (_links_tx, links_rx) = mpsc::channel();
     let (linked_tx, linked_rx) = mpsc::channel();
     let listener = UnixListener::bind(&bus).unwrap();
-    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx));
+    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx, None));
 
     let (dir, wakes) = directory();
     let t = Target::bus_stream(&bus, "peera", "redial");
@@ -585,6 +611,104 @@ fn a_request_on_a_down_remote_namespace_dials_again() {
     }
     until(&dir, &wakes, "remote live", |s| ids(s, &t).is_some());
 
+    drop(dir);
+    drop(UnixStream::connect(&bus).unwrap());
+    server.join().unwrap();
+}
+
+/// Waits until `t`, the only group behind the fake bus, is live. The bus refuses its first dial;
+/// the bus coming up nudges it once more, which the bus splices. Nothing else nudges it, so
+/// no nudge is left over for later.
+fn remote_live(dir: &TerminalDirectory, wakes: &Receiver<()>, t: &Target) {
+    until(dir, wakes, "remote live", |s| ids(s, t).is_some());
+}
+
+#[test]
+fn a_remote_group_held_down_comes_back_when_its_host_serves_it_again() {
+    // The host's link stays up throughout: only what it serves says the group is back.
+    let Some(scratch) = Scratch::new("back") else {
+        return;
+    };
+    scratch.start("back");
+    let bus = scratch.dir.join("stream.sock");
+    let termd_sock = scratch.target("back").resolve_socket().unwrap();
+    let (_links_tx, links_rx) = mpsc::channel();
+    let (linked_tx, linked_rx) = mpsc::channel();
+    let listener = UnixListener::bind(&bus).unwrap();
+    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx, None));
+
+    let (dir, wakes) = directory();
+    let t = Target::bus_stream(&bus, "peera", "back");
+    let served = ["back".to_owned()];
+    dir.watch(&t);
+    dir.set_remote_groups(&bus, "peera", &served);
+    linked_rx.recv().unwrap();
+    remote_live(&dir, &wakes, &t);
+
+    let exit = Exit::of(scratch.holder_pids()[0]);
+    scratch.client("back").stop().unwrap();
+    until(&dir, &wakes, "down after stop", |s| is_down(s, &t));
+    dir.set_remote_groups(&bus, "peera", &[]);
+    exit.wait();
+    scratch.start("back");
+    dir.set_remote_groups(&bus, "peera", &served);
+    until(&dir, &wakes, "live again", |s| ids(s, &t).is_some());
+
+    drop(dir);
+    drop(UnixStream::connect(&bus).unwrap());
+    server.join().unwrap();
+}
+
+#[test]
+fn a_remote_group_replaced_under_a_reconnect_goes_live_on_the_new_daemon() {
+    // The old daemon dies and a new one listens before the directory's connection sees it go:
+    // the reconnect reaches a different instance, and nothing else will say it is up.
+    let Some(scratch) = Scratch::new("reset") else {
+        return;
+    };
+    scratch.start("reset");
+    let bus = scratch.dir.join("stream.sock");
+    let termd_sock = scratch.target("reset").resolve_socket().unwrap();
+    let (_links_tx, links_rx) = mpsc::channel();
+    let (linked_tx, linked_rx) = mpsc::channel();
+    let (hold_tx, hold_rx) = mpsc::channel();
+    let listener = UnixListener::bind(&bus).unwrap();
+    let server = thread::spawn(move || {
+        fake_bus(listener, termd_sock, links_rx, linked_tx, Some(hold_rx));
+    });
+
+    let (dir, wakes) = directory();
+    let t = Target::bus_stream(&bus, "peera", "reset");
+    dir.set_remote_groups(&bus, "peera", &["reset".into()]);
+    linked_rx.recv().unwrap();
+    remote_live(&dir, &wakes, &t);
+    create(
+        &scratch.client("reset"),
+        "old",
+        &["/bin/sh", "-c", "exec cat"],
+    );
+    until(&dir, &wakes, "old listed", |s| {
+        ids(s, &t) == Some(vec!["old".into()])
+    });
+
+    // The holder and its brain both go at once, so neither says the namespace is leaving.
+    let holder = scratch.holder_pids()[0];
+    let pids: Vec<i32> = std::iter::once(holder).chain(children(holder)).collect();
+    let exits: Vec<Exit> = pids.iter().map(|&pid| Exit::of(pid)).collect();
+    for &pid in &pids {
+        // SAFETY: kill(2) on the holder this test started and its children.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    exits.into_iter().for_each(Exit::wait);
+    scratch.start("reset");
+    hold_tx.send(()).unwrap();
+    until(&dir, &wakes, "live on the new daemon", |s| {
+        ids(s, &t) == Some(Vec::new())
+    });
+
+    drop(hold_tx);
     drop(dir);
     drop(UnixStream::connect(&bus).unwrap());
     server.join().unwrap();

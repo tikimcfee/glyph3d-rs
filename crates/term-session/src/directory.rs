@@ -8,7 +8,8 @@
 //!   the list and later events edit it in order. Every published change raises `version` by one.
 //! - One controller thread per namespace connects, follows and reconnects; nothing else redials.
 //!   It sleeps on a [`SocketWatcher`] over the socket it dials, and a remote namespace is also
-//!   nudged when the bus reports its host (or the bus itself) up.
+//!   nudged when the bus reports its host (or the bus itself) up, or its host serves it again.
+//!   One whose reconnect finds a different daemon instance dials that one at once.
 //! - Connecting, following, attaching and spawning run on directory threads. Results come back
 //!   through the snapshot or [`TerminalDirectory::take_done`], after the app's `wake`.
 //! - [`TerminalDirectory::refresh`] asks each live namespace for a fresh follow snapshot (termd's
@@ -126,9 +127,11 @@ struct Place {
     /// has not finished.
     attempts_begun: u64,
     attempt_done: u64,
-    /// Asked for by name ([`TerminalDirectory::watch`]), so it stays when its daemon ends.
-    /// A group only found by [`TerminalDirectory::watch_local_groups`] leaves with its socket.
+    /// Asked for by name ([`TerminalDirectory::watch`]), so it stays when its daemon ends,
+    /// until [`TerminalDirectory::release`]. A group only found by discovery leaves with it.
     pinned: bool,
+    /// Discovery lists it now (its socket is in the local scan, or its host serves it).
+    found: bool,
 }
 
 /// Refreshes in flight for one namespace: calls during one cause at most one more.
@@ -197,11 +200,7 @@ impl TerminalDirectory {
 
     /// Starts following `target` (idempotent). Never starts a daemon.
     pub fn watch(&self, target: &Target) {
-        let key = target.clone();
-        watch(&self.shared, &key);
-        if let Some(place) = self.shared.lock().places.get_mut(&key) {
-            place.pinned = true;
-        }
+        watch(&self.shared, target, true);
     }
 
     /// Lists every local group (idempotent): scans the termd socket directory now, then follows
@@ -246,9 +245,9 @@ impl TerminalDirectory {
                     return;
                 };
                 for target in &found {
-                    watch(&shared, target);
+                    watch(&shared, target, false);
                 }
-                shared.forget_ended(&found, |k| {
+                shared.discovered(&found, |k| {
                     matches!(k, Target::Namespace(_) | Target::NamespaceIn { .. })
                 });
                 drop(shared);
@@ -263,21 +262,35 @@ impl TerminalDirectory {
     }
 
     /// Sets the groups `host` serves through the bus at `socket` (its `termd_namespaces`;
-    /// empty when its link is down): each is watched, and an unpinned one it no longer serves
-    /// leaves the snapshot.
+    /// empty when its link is down): each is watched, an unpinned one it no longer serves
+    /// leaves the snapshot, and a down one it serves again gets a fresh attempt.
     pub fn set_remote_groups(&self, socket: &Path, host: &str, groups: &[String]) {
         let found: BTreeSet<Target> = groups
             .iter()
             .map(|ns| Target::bus_stream(socket, host, ns))
             .collect();
         for target in &found {
-            watch(&self.shared, target);
+            watch(&self.shared, target, false);
         }
         let host = host.to_ascii_lowercase();
-        self.shared.forget_ended(&found, |k| {
+        self.shared.discovered(&found, |k| {
             matches!(k, Target::BusStream { socket_path, host: h, .. }
                 if socket_path == socket && *h == host)
         });
+    }
+
+    /// Undoes the pin of [`Self::watch`], [`Self::spawn`] and [`Self::attach`] on `target`, for
+    /// when nothing holds a terminal there any more: it stays while discovery lists it, and
+    /// leaves (now, or when discovery stops listing it) like a group only discovered.
+    pub fn release(&self, target: &Target) {
+        let mut st = self.shared.lock();
+        if st.closed {
+            return;
+        }
+        if let Some(place) = st.places.get_mut(target) {
+            place.pinned = false;
+        }
+        self.shared.prune(st, |k| k == target);
     }
 
     /// Stops the whole group `target` through termd's own `stop`: every terminal in it ends,
@@ -336,7 +349,7 @@ impl TerminalDirectory {
     /// for one fresh connection attempt. The fresh list replaces the current one in order with
     /// the namespace's other events; a refresh that fails leaves the list as it is.
     pub fn refresh(&self) {
-        let runs: Vec<(Target, SessionHub, u64)> = {
+        let runs: Vec<(Target, SessionHub, u64, u64)> = {
             let mut st = self.shared.lock();
             st.places
                 .iter_mut()
@@ -351,7 +364,7 @@ impl TerminalDirectory {
                     match place.refresh {
                         Refresh::Idle => {
                             place.refresh = Refresh::Running;
-                            Some((key.clone(), hub.clone(), place.conn))
+                            Some((key.clone(), hub.clone(), place.generation, place.conn))
                         }
                         Refresh::Running | Refresh::Again => {
                             place.refresh = Refresh::Again;
@@ -361,14 +374,14 @@ impl TerminalDirectory {
                 })
                 .collect()
         };
-        for (key, hub, conn) in runs {
+        for (key, hub, generation, conn) in runs {
             let shared = Arc::clone(&self.shared);
             let job_key = key.clone();
             let spawned = thread::Builder::new()
                 .name("term-dir-refresh".into())
-                .spawn(move || run_refresh(&shared, &job_key, &hub, conn));
+                .spawn(move || run_refresh(&shared, &job_key, &hub, generation, conn));
             if spawned.is_err() {
-                if let Some(place) = self.shared.lock().places.get_mut(&key) {
+                if let Some(place) = self.shared.lock().place(&key, generation) {
                     place.refresh = Refresh::Idle;
                 }
                 self.shared.changed.notify_all();
@@ -393,10 +406,10 @@ impl TerminalDirectory {
 
     fn request(&self, target: &Target, job: Job) -> Ticket {
         let key = target.clone();
-        match job {
-            // Whoever holds a terminal there is told when its group goes, and gets it back.
-            Job::Session(_) => self.watch(&key),
-            _ => watch(&self.shared, &key),
+        // Whoever holds a terminal there is told when its group goes, and gets it back. A
+        // capture, kill or stop only uses a live connection: it watches nothing.
+        if matches!(job, Job::Session(_)) {
+            self.watch(&key);
         }
         let ticket = {
             let mut st = self.shared.lock();
@@ -474,35 +487,54 @@ impl Shared {
         true
     }
 
-    /// Drops each unpinned group that `scope` covers and that is not in `found`: its
-    /// controller ends and it leaves the snapshot.
-    fn forget_ended(&self, found: &BTreeSet<Target>, scope: impl Fn(&Target) -> bool) {
-        let (changed, hubs) = {
-            let mut st = self.lock();
-            if st.closed {
-                return;
-            }
-            let gone: Vec<Target> = st
-                .places
-                .iter()
-                .filter(|(k, p)| scope(k) && !p.pinned && !found.contains(*k))
-                .map(|(k, _)| k.clone())
-                .collect();
-            let mut hubs = Vec::new();
-            for k in &gone {
-                if let Some(mut place) = st.places.remove(k) {
-                    hubs.extend(place.hub.take());
+    /// Discovery lists `found` among the groups `scope` covers. Each unpinned group it no
+    /// longer lists leaves the snapshot and its controller ends. A down group it lists again
+    /// gets one fresh attempt: a remote group's socket is the bus's, which does not change when
+    /// the group comes back.
+    fn discovered(&self, found: &BTreeSet<Target>, scope: impl Fn(&Target) -> bool) {
+        let mut st = self.lock();
+        if st.closed {
+            return;
+        }
+        let State {
+            places, snapshot, ..
+        } = &mut *st;
+        for (k, place) in places.iter_mut().filter(|(k, _)| scope(k)) {
+            let listed = found.contains(k);
+            let down = matches!(snapshot.namespaces.get(k), Some(NsState::Down(_)));
+            if listed && !place.found && down {
+                if let Some(nudge) = &place.nudge {
+                    nudge.trigger();
                 }
-                let snap = Arc::make_mut(&mut st.snapshot);
-                snap.namespaces.remove(k);
-                snap.version += 1;
             }
-            (!gone.is_empty(), hubs)
-        };
+            place.found = listed;
+        }
+        self.prune(st, scope);
+    }
+
+    /// Drops each group `scope` covers that is neither pinned nor listed by discovery: its
+    /// controller ends and it leaves the snapshot.
+    fn prune(&self, mut st: MutexGuard<'_, State>, scope: impl Fn(&Target) -> bool) {
+        let gone: Vec<Target> = st
+            .places
+            .iter()
+            .filter(|(k, p)| scope(k) && !p.pinned && !p.found)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut hubs = Vec::new();
+        for k in &gone {
+            if let Some(mut place) = st.places.remove(k) {
+                hubs.extend(place.hub.take());
+            }
+            let snap = Arc::make_mut(&mut st.snapshot);
+            snap.namespaces.remove(k);
+            snap.version += 1;
+        }
+        drop(st);
         for hub in &hubs {
             hub.shutdown();
         }
-        self.after_change(changed);
+        self.after_change(!gone.is_empty());
     }
 
     fn after_change(&self, changed: bool) {
@@ -708,6 +740,40 @@ impl Shared {
         }
     }
 
+    /// Hands a refresh's follow to the place `generation` made, if it is still on connection
+    /// `conn`; returns whether to run once more (`Again`). A place replaced since is not touched.
+    fn refreshed(
+        &self,
+        key: &Target,
+        generation: u64,
+        conn: u64,
+        fresh: Result<TerminalsFollow, Error>,
+    ) -> bool {
+        let mut stale = None;
+        let again = {
+            let mut st = self.lock();
+            let Some(place) = st.place(key, generation) else {
+                return false;
+            };
+            let current = place.conn == conn && place.hub.is_some();
+            match fresh {
+                Ok(follow) if current => place.handoff = Some(follow),
+                Ok(follow) => stale = Some(follow),
+                Err(err) => log::info!("term-session: refreshing {} failed: {err}", label(key)),
+            }
+            let again = current && place.refresh == Refresh::Again;
+            place.refresh = if again {
+                Refresh::Running
+            } else {
+                Refresh::Idle
+            };
+            again
+        };
+        self.changed.notify_all();
+        drop(stale);
+        again
+    }
+
     /// Nudges the down remote namespaces behind `socket` whose host (or every host, for `None`)
     /// just came up.
     fn link_up(&self, socket: &Path, host: Option<&str>) {
@@ -748,16 +814,23 @@ fn sorted(mut terms: Vec<TermInfo>) -> Vec<TermInfo> {
     terms
 }
 
-fn watch(shared: &Arc<Shared>, key: &Target) {
+/// Watches `key` unless it already is; `pin` marks it asked for by name ([`Place::pinned`]),
+/// under the same lock, so discovery cannot drop it in between.
+fn watch(shared: &Arc<Shared>, key: &Target, pin: bool) {
     let changed = {
         let mut st = shared.lock();
-        if st.closed || st.places.contains_key(key) {
+        if st.closed {
+            return;
+        }
+        if let Some(place) = st.places.get_mut(key) {
+            place.pinned |= pin;
             return;
         }
         st.next_generation += 1;
         let generation = st.next_generation;
         let mut place = Place {
             generation,
+            pinned: pin,
             ..Place::default()
         };
         let state = match key.resolve_socket() {
@@ -842,8 +915,14 @@ fn run_controller(
                 let Some(err) = follow_until_down(shared, key, generation, &hub, follow) else {
                     return;
                 };
+                // Another instance answered the reconnect: it is up now, and a remote group's
+                // socket (the bus's) will not change to say so.
+                let reset = replaced(&hub, &err);
                 if !shared.go_down(key, generation, &err, None) {
                     return;
+                }
+                if reset {
+                    continue;
                 }
             }
             Err(Failure::Error(err)) => {
@@ -868,6 +947,14 @@ fn run_controller(
             }
         }
     }
+}
+
+/// Whether the connection ended because a different daemon instance answered its reconnect.
+/// The feed can end on that before the hub's state says so, with the reason in `err`.
+fn replaced(hub: &SessionHub, err: &Error) -> bool {
+    let reset = Some(termd_client::code::NAMESPACE_RESET);
+    matches!(err, Error::Disconnected { code, .. } if code.as_deref() == reset)
+        || matches!(hub.daemon_state(), DaemonState::Gone { code, .. } if code.as_deref() == reset)
 }
 
 fn connect(
@@ -983,37 +1070,10 @@ fn ended(
     }
 }
 
-/// One refresh run for `key` on connection `conn`, repeated once per `Again`.
-fn run_refresh(shared: &Shared, key: &Target, hub: &SessionHub, conn: u64) {
-    loop {
-        let fresh = hub.client().terminals_follow();
-        let mut stale = None;
-        let again = {
-            let mut st = shared.lock();
-            let closed = st.closed;
-            let Some(place) = st.places.get_mut(key) else {
-                return;
-            };
-            let current = !closed && place.conn == conn && place.hub.is_some();
-            match fresh {
-                Ok(follow) if current => place.handoff = Some(follow),
-                Ok(follow) => stale = Some(follow),
-                Err(err) => log::info!("term-session: refreshing {} failed: {err}", label(key)),
-            }
-            let again = current && place.refresh == Refresh::Again;
-            place.refresh = if again {
-                Refresh::Running
-            } else {
-                Refresh::Idle
-            };
-            again
-        };
-        shared.changed.notify_all();
-        drop(stale);
-        if !again {
-            return;
-        }
-    }
+/// One refresh run for `key` on connection `conn` of place `generation`, repeated once per
+/// `Again`.
+fn run_refresh(shared: &Shared, key: &Target, hub: &SessionHub, generation: u64, conn: u64) {
+    while shared.refreshed(key, generation, conn, hub.client().terminals_follow()) {}
 }
 
 fn refollow(hub: &SessionHub, follow: &mut TerminalsFollow) -> Result<Edit, Error> {
@@ -1068,6 +1128,84 @@ fn run_session_job(
 }
 
 #[cfg(test)]
+mod request_tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// A capture of a group nobody watches fails at once and leaves nothing watched.
+    #[test]
+    fn a_capture_never_watches() {
+        let (tx, wakes) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let dir = TerminalDirectory::new(
+            HubOptions::default(),
+            Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            }),
+        );
+        let t = Target::Socket("/nonexistent/g3d-capture.sock".into());
+        let ticket = dir.capture(
+            &t,
+            Capture {
+                id: "c1".into(),
+                format: None,
+                history_rows: None,
+                unwrap: None,
+            },
+        );
+        let result = loop {
+            if let Some(c) = dir.take_captured().into_iter().find(|c| c.ticket == ticket) {
+                break c.result;
+            }
+            wakes.recv().expect("directory gone waiting for a capture");
+        };
+        assert!(result.is_err());
+        assert!(dir.snapshot().namespaces.is_empty());
+        assert!(dir.shared.lock().places.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    fn directory() -> TerminalDirectory {
+        TerminalDirectory::new(HubOptions::default(), Arc::new(|| {}))
+    }
+
+    /// A released group leaves at once when discovery does not list it, and only once
+    /// discovery stops listing it when it does.
+    #[test]
+    fn a_released_group_leaves_with_discovery() {
+        let dir = directory();
+        let sock = Path::new("/nonexistent/g3d-release/stream.sock");
+        let held = Target::bus_stream(sock, "box", "held");
+        let served = Target::bus_stream(sock, "box", "served");
+        let listed =
+            |dir: &TerminalDirectory, t: &Target| dir.snapshot().namespaces.contains_key(t);
+
+        dir.watch(&held);
+        dir.release(&held);
+        assert!(!listed(&dir, &held), "unlisted: leaves at once");
+
+        dir.set_remote_groups(sock, "box", &["served".into()]);
+        dir.watch(&served);
+        dir.set_remote_groups(sock, "box", &[]);
+        assert!(
+            listed(&dir, &served),
+            "pinned: stays when its host stops serving it"
+        );
+        dir.set_remote_groups(sock, "box", &["served".into()]);
+        dir.release(&served);
+        assert!(listed(&dir, &served), "released but served: stays");
+        dir.set_remote_groups(sock, "box", &[]);
+        assert!(!listed(&dir, &served), "released: leaves with its host");
+        assert!(dir.shared.lock().places.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod generation_tests {
     use super::*;
 
@@ -1100,8 +1238,8 @@ mod generation_tests {
         sh.lock().snapshot.namespaces.get(key).cloned()
     }
 
-    /// A group that ends and comes back fast gets a new place; its old controller, finishing
-    /// late, changes nothing there and is told to stop.
+    /// A group that ends and comes back fast gets a new place; its old controller (or refresh),
+    /// finishing late, changes nothing there and is told to stop.
     #[test]
     fn a_replaced_places_old_controller_changes_nothing() {
         let sh = shared();
@@ -1116,6 +1254,11 @@ mod generation_tests {
         assert!(!sh.start_pending(&key, old));
         assert!(sh.begin_attempt(&key, old).is_none());
         assert!(sh.take_handoff(&key, old).is_err());
+        // Both places are on their first connection: only the generation tells them apart.
+        sh.lock().places.get_mut(&key).unwrap().refresh = Refresh::Running;
+        let failed = Err(Error::Start("the old refresh failed".into()));
+        assert!(!sh.refreshed(&key, old, 0, failed));
+        assert!(sh.lock().places[&key].refresh == Refresh::Running);
         assert_eq!(state(&sh, &key), Some(NsState::Connecting));
         assert!(sh.go_down(&key, new, &err, None));
         assert!(matches!(state(&sh, &key), Some(NsState::Down(_))));
