@@ -518,3 +518,39 @@ fn a_request_on_a_down_remote_namespace_dials_again() {
     drop(UnixStream::connect(&bus).unwrap());
     server.join().unwrap();
 }
+
+#[test]
+fn a_killed_holder_ends_the_namespace_and_its_sessions() {
+    let Some(scratch) = Scratch::new("kill9") else {
+        return;
+    };
+    let t = scratch.target("kill9");
+    scratch.start("kill9");
+    let (dir, wakes) = directory();
+    let ticket = dir.spawn(&t, SpawnOptions::shell("k1", 80, 24));
+    let mut session = done(&dir, &wakes, ticket).expect("spawn");
+    until(&dir, &wakes, "k1 listed", |s| {
+        ids(s, &t) == Some(vec!["k1".into()])
+    });
+    let holder = scratch.holder_pids()[0];
+    // SAFETY: kill(2) on the holder this test started.
+    unsafe {
+        libc::kill(holder, libc::SIGKILL);
+    }
+    until(&dir, &wakes, "down after kill -9", |s| is_down(s, &t));
+    // The connection ended, not the terminal (termd never said `closed`): the app keeps the
+    // window and waits; the session says why.
+    loop {
+        session.pump();
+        if !session.conn_state().is_live() {
+            break;
+        }
+        wakes.recv().expect("wake");
+    }
+    assert!(!session.is_closed());
+    // termd comes back: the terminal is gone, and the new list says so.
+    scratch.start("kill9");
+    until(&dir, &wakes, "live and empty", |s| {
+        ids(s, &t) == Some(Vec::new())
+    });
+}
