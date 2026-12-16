@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -83,19 +84,37 @@ impl Drop for Scratch {
 /// Stops a holder this test started (its pid from its lock file) and waits for it to exit, so
 /// it writes no last log line into a directory removed under it.
 fn stop_and_wait(pid: i32) {
-    // SAFETY: pidfd_open(2) and kill(2) on a pid read from our scratch lock file; poll(2) on the
-    // pidfd it returned, which becomes readable when that process exits.
+    let exit = Exit::of(pid);
+    // SAFETY: kill(2) on a pid read from our scratch lock file.
     unsafe {
-        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int;
         libc::kill(pid, libc::SIGTERM);
-        if fd >= 0 {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
+    }
+    exit.wait();
+}
+
+/// A pidfd on a holder this test started, opened while it runs.
+struct Exit(Option<OwnedFd>);
+
+impl Exit {
+    fn of(pid: i32) -> Self {
+        // SAFETY: pidfd_open(2) on a pid read from our scratch lock file.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
+        // SAFETY: a non-negative return is a new fd that only this value owns.
+        Self((fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Returns once the process has exited (a pidfd becomes readable then); at once if it had
+    /// already gone when the pidfd was opened.
+    fn wait(self) {
+        let Some(fd) = self.0 else { return };
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll(2) on one valid pollfd that outlives the call.
+        unsafe {
             libc::poll(&mut pfd, 1, -1);
-            libc::close(fd);
         }
     }
 }
@@ -205,10 +224,13 @@ fn missing_then_live_empty_then_others_terminals_then_down_and_back() {
     other.kill("x1").unwrap();
     until(&dir, &wakes, "x1 gone", |s| ids(s, &t) == Some(Vec::new()));
 
-    // The daemon leaves: down. It comes back: live again, on its own.
+    // The daemon leaves: down. It comes back: live again, on its own. The next daemon starts
+    // once the old one has exited: a dial while it is still exiting is reset.
+    let exit = Exit::of(scratch.holder_pids()[0]);
     other.stop().unwrap();
     drop(other);
     until(&dir, &wakes, "down after stop", |s| is_down(s, &t));
+    exit.wait();
     scratch.start("life");
     until(&dir, &wakes, "live again", |s| ids(s, &t).is_some());
 }
@@ -533,6 +555,7 @@ fn a_killed_holder_ends_the_namespace_and_its_sessions() {
         ids(s, &t) == Some(vec!["k1".into()])
     });
     let holder = scratch.holder_pids()[0];
+    let exit = Exit::of(holder);
     // SAFETY: kill(2) on the holder this test started.
     unsafe {
         libc::kill(holder, libc::SIGKILL);
@@ -548,6 +571,7 @@ fn a_killed_holder_ends_the_namespace_and_its_sessions() {
         wakes.recv().expect("wake");
     }
     assert!(!session.is_closed());
+    exit.wait();
     // termd comes back: the terminal is gone, and the new list says so.
     scratch.start("kill9");
     until(&dir, &wakes, "live and empty", |s| {
