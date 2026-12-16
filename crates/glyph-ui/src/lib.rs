@@ -8,6 +8,8 @@ pub mod dock;
 pub mod draw;
 pub mod guide;
 pub mod layout;
+pub mod links;
+pub mod markdown;
 pub mod plugin_wire;
 pub mod settings;
 pub mod template;
@@ -26,11 +28,20 @@ pub use dock::{
 };
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
 pub use guide::{
-    build_guide, clean_inline_markdown, guide_content_width_px, guide_visible_lines,
-    layout_guide_section, parse_guide_markdown, slugify_heading, wrap_chars, GuideBlock,
-    GuideDisplayLine, GuideLineKind, GuideModel, GuideSection, GuideTabItem, GUIDE_DEFAULT_SIZE,
+    build_guide, clean_inline_markdown, guide_content_width_px, guide_content_width_px_for,
+    guide_link_at, guide_rendered_links, guide_visible_lines, layout_document,
+    layout_guide_section, layout_markdown_snippet, layout_plain_text, parse_guide_link_hit,
+    parse_guide_markdown, parse_inline_spans, slugify_heading, wrap_chars, wrap_text_with_links,
+    DocumentMode, GuideBlock, GuideDisplayLine, GuideLineKind, GuideModel, GuideSection,
+    GuideTabItem, InlineSpan, InlineStyle, RenderedGuideLink, WrappedLinkSpan, DEFAULT_CHAR_ASPECT,
+    GUIDE_DEFAULT_SIZE,
 };
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
+pub use links::{
+    classify_uri, detect_oauth_loopback, is_same_host, link_at_byte, percent_decode,
+    resolve_file_ref, scan_links, DetectedLink, FileRefTarget, LinkKind, LoopbackAuthTarget,
+    LoopbackKind, ResolvedFilePath,
+};
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,
     WindowFrameInput,

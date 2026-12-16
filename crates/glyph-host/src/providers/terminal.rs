@@ -13,12 +13,15 @@ use glyph_port::{
     CompositorMessage, ContentKind, Modifiers, MouseButton, SurfaceInput, SurfaceMessage,
     SurfaceMeta, SurfaceProvider,
 };
+use glyph_ui::links::{classify_uri, is_same_host, link_at_byte, resolve_file_ref, LinkKind};
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
-use term_cells::{rgb, Cell, MouseTracking, Screen};
+use term_cells::{rgb, Cell, LogicalCellSpan, MouseTracking, Screen};
 use term_session::{
     Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton, OptionAsAlt,
     PanelConnState, Role, SpawnOptions, Target, TerminalSession, View,
 };
+
+use crate::links::{local_machine_hostname, LinkOrigin, ResolvedTerminalLink};
 
 /// Default logical cell pitch `(width, height)` for discrete terminal sizing.
 pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 18.0);
@@ -550,22 +553,71 @@ impl TerminalProvider {
         (!self.is_remote()).then_some(self.id.as_str())
     }
 
+    /// Current working directory reported by a live terminal (via OSC 7 / shell integration),
+    /// for both local and remote sessions (used for relative file-link resolution).
+    #[must_use]
+    pub fn raw_pwd(&self) -> Option<&str> {
+        match &self.backend {
+            TerminalBackend::Live(session) => {
+                session.pwd().map(str::trim).filter(|dir| !dir.is_empty())
+            }
+            TerminalBackend::Waiting { .. } => None,
+        }
+    }
+
     /// Current working directory reported by a live local terminal (via OSC 7 / shell
     /// integration), if non-empty.
     #[must_use]
     pub fn pwd(&self) -> Option<&str> {
-        match &self.backend {
-            TerminalBackend::Live(session) if !self.is_remote() => {
-                session.pwd().map(str::trim).filter(|dir| !dir.is_empty())
-            }
-            TerminalBackend::Live(_) | TerminalBackend::Waiting { .. } => None,
-        }
+        (!self.is_remote()).then(|| self.raw_pwd()).flatten()
     }
 
     /// Whether this terminal lives on another host (through the bus's `stream.sock`).
     #[must_use]
     pub fn is_remote(&self) -> bool {
         self.target.bus_stream_target().is_some()
+    }
+
+    /// Origin tag (`Local` or `Remote { host }`) derived from `self.target()`.
+    #[must_use]
+    pub fn link_origin(&self) -> LinkOrigin {
+        match self.target.bus_stream_target() {
+            Some((_, host, _)) => LinkOrigin::Remote {
+                host: host.to_owned(),
+            },
+            None => LinkOrigin::Local,
+        }
+    }
+
+    /// Resolve any clickable `OSC 8` hyperlink or plain-text URL / file reference under
+    /// content-local pixel coordinates `(x, y)`.
+    #[must_use]
+    pub fn link_at_px(
+        &self,
+        x: f32,
+        y: f32,
+        fallback_cwd: Option<&str>,
+        local_host: Option<&str>,
+    ) -> Option<ResolvedTerminalLink> {
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let col = (x / self.cell_size.0.max(1.0)).floor() as i64;
+        let row = (y / self.cell_size.1.max(1.0)).floor() as i64;
+        let screen = self.cached_screen.as_ref();
+        if col < 0 || row < 0 || col >= i64::from(screen.cols) || row >= i64::from(screen.rows) {
+            return None;
+        }
+        let cwd = self.raw_pwd().or(fallback_cwd);
+        let eff_local = local_host.or(local_machine_hostname());
+        resolve_screen_link_at_cell(
+            screen,
+            col as u16,
+            row as u16,
+            cwd,
+            self.link_origin(),
+            eff_local,
+        )
     }
 
     /// Sends the window's size to termd, per role: an owner resizes; an attacher takes a
@@ -881,6 +933,104 @@ impl SurfaceProvider for TerminalProvider {
     fn cell_screen(&self) -> Option<Arc<Screen>> {
         Some(Arc::clone(&self.cached_screen))
     }
+}
+
+/// Pure screen-cell link lookup shared by [`TerminalProvider::link_at_px`] and unit tests.
+///
+/// Checks `OSC 8` hyperlinks (`Screen::hyperlink_range_at`) first, then falls back to scanning the
+/// soft-wrapped [`term_cells::LogicalLine`] with [`glyph_ui::links::link_at_byte`].
+/// When `origin` is [`LinkOrigin::Local`] and `resolved.host` matches `local_host` (e.g. from
+/// standard shell `OSC 7;file://$HOSTNAME$PWD` or GNU `ls --hyperlink`), `resolved.host` is
+/// normalized to `None` while genuinely foreign hosts stay preserved.
+#[must_use]
+pub fn resolve_screen_link_at_cell(
+    screen: &Screen,
+    col: u16,
+    row: u16,
+    cwd: Option<&str>,
+    origin: LinkOrigin,
+    local_host: Option<&str>,
+) -> Option<ResolvedTerminalLink> {
+    if col >= screen.cols || row >= screen.rows {
+        return None;
+    }
+
+    let enrich_file_ref = |kind: &LinkKind, origin: &LinkOrigin| match kind {
+        LinkKind::FileRef(target) => {
+            let mut resolved = resolve_file_ref(target, cwd);
+            match origin {
+                LinkOrigin::Local => {
+                    if let (Some(h), Some(local)) = (resolved.host.as_deref(), local_host) {
+                        if is_same_host(h, local) {
+                            resolved.host = None;
+                        }
+                    }
+                }
+                LinkOrigin::Remote { host } => {
+                    if resolved.host.is_none() {
+                        resolved.host = Some(host.clone());
+                    }
+                }
+            }
+            Some(resolved)
+        }
+        _ => None,
+    };
+
+    // 1. Explicit OSC 8 hyperlink takes precedence over plain-text scanning.
+    if let Some(osc8) = screen.hyperlink_range_at(col, row) {
+        if let Some(kind) = classify_uri(osc8.uri) {
+            let mut cell_spans = Vec::new();
+            for r in osc8.start_row..=osc8.end_row {
+                let cs = if r == osc8.start_row {
+                    osc8.start_col
+                } else {
+                    0
+                };
+                let ce = if r == osc8.end_row {
+                    osc8.end_col
+                } else {
+                    screen.cols
+                };
+                if ce > cs {
+                    cell_spans.push(LogicalCellSpan {
+                        row: r,
+                        col_start: cs,
+                        col_end: ce,
+                    });
+                }
+            }
+            if !cell_spans.is_empty() {
+                let resolved_file = enrich_file_ref(&kind, &origin);
+                return Some(ResolvedTerminalLink {
+                    kind,
+                    raw: osc8.uri.to_owned(),
+                    resolved_file,
+                    origin,
+                    cell_spans,
+                    from_osc8: true,
+                });
+            }
+        }
+    }
+
+    // 2. Soft-wrapped plain-text URL or file reference.
+    let logical = screen.logical_line_at(row);
+    let byte_idx = logical.byte_at_cell(row, col)?;
+    let detected = link_at_byte(&logical.text, byte_idx)?;
+    let cell_spans = logical.cell_spans_for_bytes(detected.byte_start, detected.byte_end);
+    if cell_spans.is_empty() {
+        return None;
+    }
+    let resolved_file = enrich_file_ref(&detected.kind, &origin);
+    Some(ResolvedTerminalLink {
+        kind: detected.kind,
+        raw: detected.raw,
+        resolved_file,
+        origin,
+        cell_spans,
+        from_osc8: false,
+    })
 }
 
 fn write_screen_line(screen: &mut Screen, row: u16, text: &str, fg: u32) {
@@ -1294,5 +1444,126 @@ mod tests {
         );
         assert!(remote.is_remote());
         assert_eq!(remote.termd_id(), None);
+        assert_eq!(
+            remote.link_origin(),
+            LinkOrigin::Remote {
+                host: "box".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_screen_link_prefers_osc8_and_handles_soft_wrapped_file_refs() {
+        let mut screen = Screen::new(24, 4);
+        write_screen_line(&mut screen, 0, "Click docs here", rgb(0xff, 0xff, 0xff));
+        screen
+            .hyperlinks
+            .push("https://example.org/osc8".to_owned());
+        screen.link_spans.push(term_cells::LinkSpan {
+            row: 0,
+            start_col: 6,
+            end_col: 10,
+            link_id: 0,
+        });
+        let osc8 = resolve_screen_link_at_cell(
+            &screen,
+            7,
+            0,
+            None,
+            LinkOrigin::Local,
+            Some("workstation"),
+        )
+        .expect("osc8 hit");
+        assert!(osc8.from_osc8);
+        assert_eq!(
+            osc8.kind,
+            LinkKind::WebUrl("https://example.org/osc8".to_owned())
+        );
+        assert_eq!(
+            osc8.cell_spans,
+            vec![LogicalCellSpan {
+                row: 0,
+                col_start: 6,
+                col_end: 10
+            }]
+        );
+
+        // Local terminal with standard shell OSC 7 (`file://$HOSTNAME$PWD`) normalizes host to None.
+        write_screen_line(&mut screen, 3, "src/lib.rs:9", rgb(0xff, 0xff, 0xff));
+        let local_osc7 = resolve_screen_link_at_cell(
+            &screen,
+            2,
+            3,
+            Some("file://workstation.local/home/user/repo"),
+            LinkOrigin::Local,
+            Some("workstation"),
+        )
+        .expect("local osc7 hit");
+        let lrf = local_osc7.resolved_file.expect("local resolved");
+        assert_eq!(lrf.path, "/home/user/repo/src/lib.rs");
+        assert_eq!(lrf.host, None);
+
+        // Foreign host in OSC 7 (e.g. local terminal SSH'd elsewhere) stays tagged remote.
+        let foreign_osc7 = resolve_screen_link_at_cell(
+            &screen,
+            2,
+            3,
+            Some("file://otherbox/srv/app"),
+            LinkOrigin::Local,
+            Some("workstation"),
+        )
+        .expect("foreign osc7 hit");
+        assert_eq!(
+            foreign_osc7.resolved_file.expect("foreign").host.as_deref(),
+            Some("otherbox")
+        );
+
+        // Soft-wrapped plain-text relative file ref across rows 1..=2.
+        write_screen_line(
+            &mut screen,
+            1,
+            "see ../docs/stage-guide.",
+            rgb(0xff, 0xff, 0xff),
+        );
+        screen.wrapped[1] = true;
+        write_screen_line(&mut screen, 2, "md:42:3 ok", rgb(0xff, 0xff, 0xff));
+        let wrapped = resolve_screen_link_at_cell(
+            &screen,
+            2,
+            2,
+            Some("/workspace/repo/src"),
+            LinkOrigin::Remote {
+                host: "buildbox".to_owned(),
+            },
+            Some("workstation"),
+        )
+        .expect("wrapped file hit");
+        assert!(!wrapped.from_osc8);
+        assert_eq!(
+            wrapped.origin,
+            LinkOrigin::Remote {
+                host: "buildbox".to_owned()
+            }
+        );
+        let rf = wrapped.resolved_file.expect("resolved file");
+        assert_eq!(rf.path, "/workspace/repo/docs/stage-guide.md");
+        assert_eq!(rf.line, Some(42));
+        assert_eq!(rf.col, Some(3));
+        assert_eq!(rf.host.as_deref(), Some("buildbox"));
+        assert_eq!(
+            wrapped.cell_spans,
+            vec![
+                LogicalCellSpan {
+                    row: 1,
+                    col_start: 4,
+                    col_end: 24
+                },
+                LogicalCellSpan {
+                    row: 2,
+                    col_start: 0,
+                    col_end: 7
+                },
+            ]
+        );
     }
 }

@@ -1,21 +1,35 @@
-//! Native floating two-pane Stage User Guide viewer & zero-dependency Markdown renderer.
+//! Native floating two-pane (or auto-single-pane) Stage User Guide & File/Markdown Viewer.
 //!
-//! Parses `docs/stage-guide.md` directly into top-level (`## `) sections, strips HTML comment
-//! fences (`<!-- ... -->`), wraps prose/bullets/code/tables strictly on UTF-8 character
-//! boundaries, and emits a deterministic [`UiDrawList`] matching Stage's opaque floating window
-//! aesthetic (zero `egui`, zero extra crate dependencies).
+//! Renders documents parsed by [`crate::markdown`] into a deterministic [`UiDrawList`] matching
+//! Stage's opaque floating window aesthetic (zero `egui`, zero extra crate dependencies), with
+//! optional left-pane section rail, custom header title/subtitle, `< Back` navigation, `:line`
+//! focus highlighting, and clickable `"guide:link:<idx>"` hit boxes.
 
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered,
-    UiDrawList, UiHitBox, UiRect, UiText,
+    clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList, UiHitBox,
+    UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
 
-/// Default logical window size `(width, height)` for the floating Stage User Guide window.
+pub use crate::markdown::{
+    clean_inline_markdown, layout_document, layout_guide_section, layout_markdown_snippet,
+    layout_plain_text, parse_guide_markdown, parse_inline_spans, slugify_heading, wrap_chars,
+    wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine, GuideLineKind, GuideSection,
+    InlineSpan, InlineStyle, WrappedLinkSpan,
+};
+
+/// Default logical window size `(width, height)` for the floating Stage User Guide / File Viewer.
 pub const GUIDE_DEFAULT_SIZE: (f32, f32) = (860.0, 620.0);
+/// Default monospace cell aspect ratio (`advance / font_px`) used when a host does not pass live
+/// font metrics into [`GuideModel::char_aspect`].
+pub const DEFAULT_CHAR_ASPECT: f32 = 0.6;
+
+fn default_char_aspect() -> f32 {
+    DEFAULT_CHAR_ASPECT
+}
 
 const HEADER_H: f32 = 36.0;
 const FOOTER_H: f32 = 38.0;
@@ -26,41 +40,7 @@ const SECTION_HEADER_H: f32 = 26.0;
 const LINE_H: f32 = 20.0;
 const SCROLLBAR_W: f32 = 5.0;
 const SCROLLBAR_GAP: f32 = 8.0;
-
-/// One parsed top-level (`## `) section of a Markdown guide document.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuideSection {
-    /// Stable lowercase slug derived from `title` (e.g. `"overview-groups"`).
-    pub id: String,
-    /// Human-readable heading text (without leading `## `).
-    pub title: String,
-    /// Ordered Markdown blocks inside this section.
-    pub blocks: Vec<GuideBlock>,
-}
-
-/// One parsed Markdown block element inside a [`GuideSection`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GuideBlock {
-    /// `### ` or deeper subheading.
-    Subheading(String),
-    /// Flowing prose paragraph.
-    Paragraph(String),
-    /// Unordered (`- `, `* `) or ordered (`1. `) list item.
-    Bullet {
-        marker: String,
-        indent: u8,
-        text: String,
-    },
-    /// Fenced code block (```` ```lang ... ``` ````).
-    CodeBlock { lang: String, lines: Vec<String> },
-    /// Pipe table (`| a | b |`), skipping `|---|---|` alignment separator rows.
-    Table {
-        headers: Vec<String>,
-        rows: Vec<Vec<String>>,
-    },
-    /// Horizontal rule (`---`, `***`, `___`).
-    Rule,
-}
+const SOURCE_GUTTER_W: f32 = 46.0;
 
 /// One left-pane navigation tab in [`GuideModel`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,43 +52,28 @@ pub struct GuideTabItem {
     pub match_count: Option<usize>,
 }
 
-/// Visual styling variant for a single wrapped line inside the guide content viewport.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GuideLineKind {
-    Subheading,
-    Paragraph,
-    Bullet {
-        marker: String,
-        indent: u8,
-        continuation: bool,
-    },
-    Code {
-        first: bool,
-        last: bool,
-    },
-    TableHeader,
-    TableRow {
-        alt: bool,
-        lead: bool,
-    },
-    Rule,
-    SearchSectionHeader {
-        section_id: String,
-    },
-    EmptyNotice,
-    Blank,
-}
-
-/// One pre-wrapped visual line inside the scrollable right pane of [`GuideModel`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuideDisplayLine {
-    pub kind: GuideLineKind,
-    pub text: String,
-}
-
 /// Complete view model rendered by [`build_guide`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GuideModel {
+    /// Header title; defaults to `"Stage User Guide"` when empty.
+    #[serde(default)]
+    pub window_title: String,
+    /// Optional subtle header subtitle (for example a file path or `host:/path/to/file.md`).
+    #[serde(default)]
+    pub subtitle: String,
+    /// Override whether the left section sidebar is shown (`None` = auto: `tabs.len() > 1`).
+    #[serde(default)]
+    pub show_sidebar: Option<bool>,
+    /// Show a `< Back` history navigation button (`guide:nav:back`).
+    #[serde(default)]
+    pub can_go_back: bool,
+    /// Optional 1-based source line number highlighted inside the viewport.
+    #[serde(default)]
+    pub focus_line: Option<u32>,
+    /// Live monospace character aspect ratio (`advance / font_px`, matching `StageFont::aspect`).
+    /// Defaults to [`DEFAULT_CHAR_ASPECT`] (`0.6`).
+    #[serde(default = "default_char_aspect")]
+    pub char_aspect: f32,
     pub tabs: Vec<GuideTabItem>,
     pub active_title: String,
     pub active_index: usize,
@@ -120,557 +85,81 @@ pub struct GuideModel {
     pub scroll_offset: usize,
 }
 
-/// Convert a heading title into a stable lowercase ASCII slug (`"Overview & Groups"` ->
-/// `"overview-groups"`).
-#[must_use]
-pub fn slugify_heading(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    let mut prev_dash = false;
-    for ch in title.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
+impl Default for GuideModel {
+    fn default() -> Self {
+        Self {
+            window_title: String::new(),
+            subtitle: String::new(),
+            show_sidebar: None,
+            can_go_back: false,
+            focus_line: None,
+            char_aspect: DEFAULT_CHAR_ASPECT,
+            tabs: Vec::new(),
+            active_title: String::new(),
+            active_index: 0,
+            section_count: 0,
+            search_query: String::new(),
+            search_focused: false,
+            search_match_count: 0,
+            lines: Vec::new(),
+            scroll_offset: 0,
         }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "section".to_owned()
-    } else {
-        out
     }
 }
 
-/// Strip HTML comments (`<!-- ... -->`) across non-code Markdown lines while preserving
-/// line count structure and avoiding phantom blank lines from comment-only lines.
-fn strip_html_comments_from_line(line: &str, in_comment: &mut bool) -> Option<String> {
-    if !*in_comment && !line.contains("<!--") {
-        return Some(line.to_owned());
+impl GuideModel {
+    /// Whether the left section rail is visible for this model.
+    #[must_use]
+    pub fn sidebar_visible(&self) -> bool {
+        self.show_sidebar.unwrap_or(self.tabs.len() > 1)
     }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    let mut saw_comment = false;
-    while !rest.is_empty() {
-        if *in_comment {
-            saw_comment = true;
-            if let Some(end) = rest.find("-->") {
-                *in_comment = false;
-                rest = &rest[end + 3..];
-            } else {
-                break;
-            }
-        } else if let Some(start) = rest.find("<!--") {
-            saw_comment = true;
-            out.push_str(&rest[..start]);
-            rest = &rest[start + 4..];
-            *in_comment = true;
+
+    /// Validated finite character aspect ratio in `(0.1..=2.0]`, falling back to
+    /// [`DEFAULT_CHAR_ASPECT`] (`0.6`).
+    #[must_use]
+    pub fn effective_char_aspect(&self) -> f32 {
+        if self.char_aspect.is_finite() && self.char_aspect > 0.1 && self.char_aspect <= 2.0 {
+            self.char_aspect
         } else {
-            out.push_str(rest);
-            break;
+            DEFAULT_CHAR_ASPECT
         }
-    }
-    if saw_comment && out.trim().is_empty() {
-        None
-    } else {
-        Some(out)
     }
 }
 
-/// Remove paired inline Markdown syntax (`` `code` ``, `**bold**`, `[label](url)`) safely on UTF-8
-/// character boundaries without panicking on unclosed delimiters or multi-byte characters.
-#[must_use]
-pub fn clean_inline_markdown(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    let len = chars.len();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < len {
-        // Backslash escape for punctuation (`\|`, `\*`, `` \` ``).
-        if chars[i] == '\\' && i + 1 < len && matches!(chars[i + 1], '|' | '*' | '`' | '[' | ']') {
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        // Inline code span `` `...` ``.
-        if chars[i] == '`' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
-                for &c in &chars[i + 1..i + 1 + rel_end] {
-                    out.push(c);
-                }
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        // Bold `**...**`.
-        if i + 1 < len && chars[i] == '*' && chars[i + 1] == '*' {
-            let mut j = i + 2;
-            let mut found = None;
-            while j + 1 < len {
-                if chars[j] == '*' && chars[j + 1] == '*' {
-                    found = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = found {
-                let inner: String = chars[i + 2..end].iter().collect();
-                out.push_str(&clean_inline_markdown(&inner));
-                i = end + 2;
-                continue;
-            }
-        }
-        // Markdown link `[label](url)` -> `label`.
-        if chars[i] == '[' {
-            if let Some(close_br) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let after = i + 1 + close_br + 1;
-                if after < len && chars[after] == '(' {
-                    if let Some(close_pa) = chars[after + 1..].iter().position(|&c| c == ')') {
-                        let label: String = chars[i + 1..i + 1 + close_br].iter().collect();
-                        out.push_str(&clean_inline_markdown(&label));
-                        i = after + 1 + close_pa + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-fn is_horizontal_rule(trimmed: &str) -> bool {
-    if trimmed.len() < 3 {
-        return false;
-    }
-    let first = trimmed.chars().next().unwrap_or(' ');
-    if !matches!(first, '-' | '*' | '_') {
-        return false;
-    }
-    let count = trimmed.chars().filter(|&c| c == first).count();
-    count >= 3 && trimmed.chars().all(|c| c == first || c == ' ')
-}
-
-fn parse_bullet_line(line: &str) -> Option<(String, u8, String)> {
-    let leading_spaces = line.chars().take_while(|&c| c == ' ').count();
-    let indent = (leading_spaces / 2).min(3) as u8;
-    let rest = line[leading_spaces..].trim_end();
-    if let Some(text) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
-        return Some(("•".to_owned(), indent, clean_inline_markdown(text.trim())));
-    }
-    let digits = rest.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0 && digits <= 3 {
-        let after = &rest[digits..];
-        if let Some(text) = after.strip_prefix(". ") {
-            let marker = format!("{}.", &rest[..digits]);
-            return Some((marker, indent, clean_inline_markdown(text.trim())));
-        }
-    }
-    None
-}
-
-fn is_table_line(trimmed: &str) -> bool {
-    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2
-}
-
-fn split_table_cells(trimmed: &str) -> Vec<String> {
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
-    let mut cells = Vec::new();
-    let mut cur = String::new();
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            if ch == '|' {
-                cur.push('|');
-            } else {
-                cur.push('\\');
-                cur.push(ch);
-            }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '|' {
-            cells.push(clean_inline_markdown(cur.trim()));
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    if escaped {
-        cur.push('\\');
-    }
-    cells.push(clean_inline_markdown(cur.trim()));
-    cells
-}
-
-fn is_table_separator(trimmed: &str) -> bool {
-    if !is_table_line(trimmed) {
-        return false;
-    }
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
-    let mut saw_dash = false;
-    for part in inner.split('|') {
-        let p = part.trim();
-        if p.is_empty() {
-            return false;
-        }
-        if !p.chars().all(|c| matches!(c, '-' | ':')) || !p.contains('-') {
-            return false;
-        }
-        saw_dash = true;
-    }
-    saw_dash
-}
-
-fn has_top_level_h2(markdown: &str) -> bool {
-    let mut in_code = false;
-    let mut in_comment = false;
-    for raw_line in markdown.lines() {
-        let trimmed_raw = raw_line.trim();
-        if in_code {
-            if trimmed_raw.starts_with("```") {
-                in_code = false;
-            }
-            continue;
-        }
-        let Some(cleaned) = strip_html_comments_from_line(raw_line, &mut in_comment) else {
-            continue;
-        };
-        let trimmed = cleaned.trim();
-        if trimmed.starts_with("```") {
-            in_code = true;
-            continue;
-        }
-        if trimmed.starts_with("## ") {
-            return true;
-        }
-    }
-    false
-}
-
-/// Parse a Markdown document into ordered top-level (`## `) [`GuideSection`]s.
-///
-/// HTML comments (`<!-- ... -->`) outside code blocks are stripped cleanly. If a document has no
-/// `## ` headings, any body content is collected into a single `"overview"` section.
-#[must_use]
-pub fn parse_guide_markdown(markdown: &str) -> Vec<GuideSection> {
-    let has_h2 = has_top_level_h2(markdown);
-    let mut sections: Vec<GuideSection> = Vec::new();
-    let mut current: Option<GuideSection> = None;
-    let mut paragraph_buf: Vec<String> = Vec::new();
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_lines: Vec<String> = Vec::new();
-    let mut in_html_comment = false;
-
-    let flush_paragraph = |sec: &mut Option<GuideSection>, buf: &mut Vec<String>| {
-        if buf.is_empty() {
-            return;
-        }
-        let joined = clean_inline_markdown(&buf.join(" "));
-        buf.clear();
-        if !joined.is_empty() {
-            if let Some(s) = sec.as_mut() {
-                s.blocks.push(GuideBlock::Paragraph(joined));
-            }
-        }
-    };
-
-    let ensure_section = |sec: &mut Option<GuideSection>| {
-        if sec.is_none() {
-            *sec = Some(GuideSection {
-                id: "overview".to_owned(),
-                title: "Overview".to_owned(),
-                blocks: Vec::new(),
-            });
-        }
-    };
-
-    let raw_lines: Vec<&str> = markdown.lines().collect();
-    let mut idx = 0;
-    while idx < raw_lines.len() {
-        let raw_line = raw_lines[idx];
-        let trimmed_raw = raw_line.trim();
-
-        // Fenced code blocks take precedence over all other Markdown/HTML syntax.
-        if in_code {
-            if trimmed_raw.starts_with("```") {
-                if let Some(s) = current.as_mut() {
-                    s.blocks.push(GuideBlock::CodeBlock {
-                        lang: std::mem::take(&mut code_lang),
-                        lines: std::mem::take(&mut code_lines),
-                    });
-                } else {
-                    code_lang.clear();
-                    code_lines.clear();
-                }
-                in_code = false;
-            } else {
-                code_lines.push(raw_line.trim_end().to_owned());
-            }
-            idx += 1;
-            continue;
-        }
-
-        let Some(cleaned_line) = strip_html_comments_from_line(raw_line, &mut in_html_comment)
-        else {
-            idx += 1;
-            continue;
-        };
-        let trimmed = cleaned_line.trim();
-
-        if trimmed.is_empty() {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            idx += 1;
-            continue;
-        }
-
-        // Document title (`# ...`) before sections is skipped when sections follow.
-        if trimmed.starts_with("# ") && !trimmed.starts_with("## ") {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            idx += 1;
-            continue;
-        }
-
-        // Top-level section (`## Title`).
-        if let Some(heading) = trimmed.strip_prefix("## ") {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            if let Some(prev) = current.take() {
-                sections.push(prev);
-            }
-            let title = clean_inline_markdown(heading.trim());
-            let base_slug = slugify_heading(&title);
-            let mut id = base_slug.clone();
-            let mut n = 2usize;
-            while sections.iter().any(|s| s.id == id) {
-                id = format!("{base_slug}-{n}");
-                n += 1;
-            }
-            current = Some(GuideSection {
-                id,
-                title,
-                blocks: Vec::new(),
-            });
-            idx += 1;
-            continue;
-        }
-
-        // Subheading (`### `, `#### `, ...).
-        if trimmed.starts_with("### ")
-            || trimmed.starts_with("#### ")
-            || trimmed.starts_with("##### ")
-        {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            let text = clean_inline_markdown(trimmed.trim_start_matches('#').trim());
-            if !text.is_empty() {
-                if let Some(s) = current.as_mut() {
-                    s.blocks.push(GuideBlock::Subheading(text));
-                }
-            }
-            idx += 1;
-            continue;
-        }
-
-        // Start fenced code block.
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            in_code = true;
-            code_lang = rest.trim().to_owned();
-            code_lines.clear();
-            idx += 1;
-            continue;
-        }
-
-        // Horizontal rule.
-        if is_horizontal_rule(trimmed) {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            if let Some(s) = current.as_mut() {
-                s.blocks.push(GuideBlock::Rule);
-            }
-            idx += 1;
-            continue;
-        }
-
-        // Pipe table: consume contiguous `| ... |` lines (ignoring comment lines inside).
-        if is_table_line(trimmed) {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            let headers = split_table_cells(trimmed);
-            let mut rows = Vec::new();
-            idx += 1;
-            while idx < raw_lines.len() {
-                let Some(next_clean) =
-                    strip_html_comments_from_line(raw_lines[idx], &mut in_html_comment)
-                else {
-                    idx += 1;
-                    continue;
-                };
-                let next_trimmed = next_clean.trim();
-                if !is_table_line(next_trimmed) {
-                    break;
-                }
-                if !is_table_separator(next_trimmed) {
-                    rows.push(split_table_cells(next_trimmed));
-                }
-                idx += 1;
-            }
-            if let Some(s) = current.as_mut() {
-                s.blocks.push(GuideBlock::Table { headers, rows });
-            }
-            continue;
-        }
-
-        // Bullet or numbered list item.
-        if let Some((marker, indent, text)) = parse_bullet_line(&cleaned_line) {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            if let Some(s) = current.as_mut() {
-                s.blocks.push(GuideBlock::Bullet {
-                    marker,
-                    indent,
-                    text,
-                });
-            }
-            idx += 1;
-            continue;
-        }
-
-        // Default: accumulate into a prose paragraph (collecting body prose into an implicit
-        // `"overview"` section when the document has no `## ` headings at all).
-        if current.is_none() && !has_h2 {
-            ensure_section(&mut current);
-        }
-        if current.is_some() {
-            paragraph_buf.push(trimmed.to_owned());
-        }
-        idx += 1;
-    }
-
-    // Flush any unterminated code block or paragraph cleanly.
-    if in_code && !code_lines.is_empty() {
-        if let Some(s) = current.as_mut() {
-            s.blocks.push(GuideBlock::CodeBlock {
-                lang: code_lang,
-                lines: code_lines,
-            });
-        }
-    }
-    flush_paragraph(&mut current, &mut paragraph_buf);
-    if let Some(last) = current {
-        sections.push(last);
-    }
-    sections
-}
-
-/// Wrap `text` into lines of at most `max_chars` Unicode scalar values, preferring word
-/// boundaries and breaking oversized words strictly on UTF-8 `char` boundaries.
-#[must_use]
-pub fn wrap_chars(text: &str, max_chars: usize) -> Vec<String> {
-    let limit = max_chars.max(1);
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut cur_len = 0usize;
-
-    for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        if cur_len == 0 {
-            if word_len <= limit {
-                current.push_str(word);
-                cur_len = word_len;
-            } else {
-                push_hard_wrapped(&mut lines, &mut current, &mut cur_len, word, limit);
-            }
-        } else if cur_len + 1 + word_len <= limit {
-            current.push(' ');
-            current.push_str(word);
-            cur_len += 1 + word_len;
-        } else {
-            lines.push(std::mem::take(&mut current));
-            cur_len = 0;
-            if word_len <= limit {
-                current.push_str(word);
-                cur_len = word_len;
-            } else {
-                push_hard_wrapped(&mut lines, &mut current, &mut cur_len, word, limit);
-            }
-        }
-    }
-    if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-fn push_hard_wrapped(
-    lines: &mut Vec<String>,
-    current: &mut String,
-    cur_len: &mut usize,
-    word: &str,
-    limit: usize,
-) {
-    for ch in word.chars() {
-        if *cur_len >= limit {
-            lines.push(std::mem::take(current));
-            *cur_len = 0;
-        }
-        current.push(ch);
-        *cur_len += 1;
-    }
-}
-
-/// Wrap a literal code line preserving leading indentation while never panicking on UTF-8.
-fn wrap_code_line(line: &str, max_chars: usize) -> Vec<String> {
-    let limit = max_chars.max(8);
-    if line.is_empty() {
-        return vec![String::new()];
-    }
-    let mut out = Vec::new();
-    let mut buf = String::new();
-    let mut count = 0usize;
-    for ch in line.chars() {
-        if count >= limit {
-            out.push(std::mem::take(&mut buf));
-            buf.push_str("  ");
-            count = 2;
-        }
-        buf.push(ch);
-        count += 1;
-    }
-    if !buf.is_empty() {
-        out.push(buf);
-    }
-    out
-}
-
-/// Compute the right-pane text budget in pixels for a guide window of `size`.
-#[must_use]
-pub fn guide_content_width_px(size: (f32, f32)) -> f32 {
-    let w = clean_non_neg(size.0);
-    let sidebar_w = guide_sidebar_width(w);
-    let pane_w = (w - sidebar_w).max(0.0);
-    (pane_w - CONTENT_PAD * 2.0 - SCROLLBAR_W - SCROLLBAR_GAP).max(80.0)
+/// One clickable link rendered inside the visible viewport, paired with its `"guide:link:<index>"`
+/// hit-box index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedGuideLink {
+    pub index: usize,
+    pub line_index: usize,
+    pub span: WrappedLinkSpan,
 }
 
 fn guide_sidebar_width(window_w: f32) -> f32 {
     (window_w * 0.24).clamp(160.0, 214.0).min(window_w * 0.42)
 }
 
-/// Compute how many wrapped visual lines fit inside the right-hand viewport for a given `size`.
+/// Compute the right-pane text budget in pixels for a guide/viewer window of `size` with or
+/// without the left section rail.
+#[must_use]
+pub fn guide_content_width_px_for(size: (f32, f32), show_sidebar: bool) -> f32 {
+    let w = clean_non_neg(size.0);
+    let sidebar_w = if show_sidebar {
+        guide_sidebar_width(w)
+    } else {
+        0.0
+    };
+    let pane_w = (w - sidebar_w).max(0.0);
+    (pane_w - CONTENT_PAD * 2.0 - SCROLLBAR_W - SCROLLBAR_GAP).max(80.0)
+}
+
+/// Compute the right-pane text budget in pixels for a two-pane guide window of `size`.
+#[must_use]
+pub fn guide_content_width_px(size: (f32, f32)) -> f32 {
+    guide_content_width_px_for(size, true)
+}
+
+/// Compute how many wrapped visual lines fit inside the content viewport for a given `size`.
 #[must_use]
 pub fn guide_visible_lines(size: (f32, f32)) -> usize {
     let h = clean_non_neg(size.1);
@@ -683,215 +172,86 @@ pub fn guide_visible_lines(size: (f32, f32)) -> usize {
     (view_h / LINE_H).floor() as usize
 }
 
-/// Lay out one [`GuideSection`] into wrapped [`GuideDisplayLine`]s for `content_width_px` and
-/// `font_px`.
-#[must_use]
-pub fn layout_guide_section(
-    section: &GuideSection,
-    content_width_px: f32,
-    font_px: f32,
-) -> Vec<GuideDisplayLine> {
-    let small_px = (clean_non_neg(font_px).clamp(9.0, 18.0) - 1.5).clamp(8.5, 15.0);
-    let tiny_px = (clean_non_neg(font_px).clamp(9.0, 18.0) - 2.5).clamp(8.0, 14.0);
-    let body_chars = ((content_width_px - 8.0).max(60.0) / (small_px * 0.6))
-        .floor()
-        .max(16.0) as usize;
-    let code_chars = ((content_width_px - 22.0).max(60.0) / (tiny_px * 0.6))
-        .floor()
-        .max(16.0) as usize;
+/// Compute the visible `[start, end)` line slice rendered by [`build_guide`] for `model` and `size`.
+fn visible_line_range(model: &GuideModel, size: (f32, f32)) -> (usize, usize) {
+    let visible = guide_visible_lines(size).max(1);
+    let total = model.lines.len();
+    let start = model.scroll_offset.min(total.saturating_sub(visible));
+    let end = (start + visible).min(total);
+    (start, end)
+}
 
-    let mut out: Vec<GuideDisplayLine> = Vec::new();
-    for (idx, block) in section.blocks.iter().enumerate() {
-        if idx > 0 && !matches!(out.last().map(|l| &l.kind), Some(GuideLineKind::Blank)) {
-            out.push(GuideDisplayLine {
-                kind: GuideLineKind::Blank,
-                text: String::new(),
-            });
+/// Whether [`Painter::draw_line`] emits clickable `guide:link:<idx>` hit boxes for this line kind.
+fn line_kind_supports_links(kind: &GuideLineKind) -> bool {
+    matches!(
+        kind,
+        GuideLineKind::Subheading
+            | GuideLineKind::Paragraph
+            | GuideLineKind::Bullet { .. }
+            | GuideLineKind::Code { .. }
+            | GuideLineKind::SourceLine { .. }
+            | GuideLineKind::TableRow { .. }
+    )
+}
+
+/// Exact `[start, end)` line slice that [`build_guide`] actually renders for `model` at `size`
+/// (returns `(0, 0)` when the window is too small to draw any line rows).
+fn rendered_line_range(model: &GuideModel, size: (f32, f32)) -> (usize, usize) {
+    let (w, h) = (clean_non_neg(size.0), clean_non_neg(size.1));
+    if w < 120.0 || h < 120.0 || guide_visible_lines((w, h)) == 0 {
+        return (0, 0);
+    }
+    visible_line_range(model, (w, h))
+}
+
+/// Parse a `"guide:link:<idx>"` hit-box ID into its rendered link index.
+#[must_use]
+pub fn parse_guide_link_hit(hit_id: &str) -> Option<usize> {
+    hit_id.strip_prefix("guide:link:")?.parse::<usize>().ok()
+}
+
+/// Enumerate all clickable links rendered in the visible viewport of [`build_guide`] in exact
+/// `"guide:link:<index>"` order.
+#[must_use]
+pub fn guide_rendered_links(model: &GuideModel, size: (f32, f32)) -> Vec<RenderedGuideLink> {
+    let (start, end) = rendered_line_range(model, size);
+    let mut out = Vec::new();
+    let mut next_idx = 0usize;
+    for (rel, line) in model.lines[start..end].iter().enumerate() {
+        if !line_kind_supports_links(&line.kind) {
+            continue;
         }
-        push_block_lines(block, body_chars, code_chars, &mut out);
+        for span in &line.links {
+            out.push(RenderedGuideLink {
+                index: next_idx,
+                line_index: start + rel,
+                span: span.clone(),
+            });
+            next_idx += 1;
+        }
     }
     out
 }
 
-fn push_block_lines(
-    block: &GuideBlock,
-    body_chars: usize,
-    code_chars: usize,
-    out: &mut Vec<GuideDisplayLine>,
-) {
-    match block {
-        GuideBlock::Subheading(title) => {
-            for wrapped in wrap_chars(title, body_chars.saturating_sub(2).max(12)) {
-                out.push(GuideDisplayLine {
-                    kind: GuideLineKind::Subheading,
-                    text: wrapped,
-                });
-            }
-        }
-        GuideBlock::Paragraph(text) => {
-            for wrapped in wrap_chars(text, body_chars) {
-                out.push(GuideDisplayLine {
-                    kind: GuideLineKind::Paragraph,
-                    text: wrapped,
-                });
-            }
-        }
-        GuideBlock::Bullet {
-            marker,
-            indent,
-            text,
-        } => {
-            let extra_indent = usize::from(*indent) * 3 + marker.chars().count() + 2;
-            let limit = body_chars.saturating_sub(extra_indent).max(14);
-            for (i, wrapped) in wrap_chars(text, limit).into_iter().enumerate() {
-                out.push(GuideDisplayLine {
-                    kind: GuideLineKind::Bullet {
-                        marker: marker.clone(),
-                        indent: *indent,
-                        continuation: i > 0,
-                    },
-                    text: wrapped,
-                });
-            }
-        }
-        GuideBlock::CodeBlock { lang, lines } => {
-            let mut expanded: Vec<String> = Vec::new();
-            if !lang.is_empty() && lines.is_empty() {
-                expanded.push(lang.clone());
-            }
-            for raw in lines {
-                expanded.extend(wrap_code_line(raw, code_chars));
-            }
-            let total = expanded.len();
-            for (i, text) in expanded.into_iter().enumerate() {
-                out.push(GuideDisplayLine {
-                    kind: GuideLineKind::Code {
-                        first: i == 0,
-                        last: i + 1 == total,
-                    },
-                    text,
-                });
-            }
-        }
-        GuideBlock::Table { headers, rows } => {
-            push_table_lines(headers, rows, code_chars, out);
-        }
-        GuideBlock::Rule => {
-            out.push(GuideDisplayLine {
-                kind: GuideLineKind::Rule,
-                text: String::new(),
-            });
-        }
-    }
-}
-
-fn push_table_lines(
-    headers: &[String],
-    rows: &[Vec<String>],
-    max_chars: usize,
-    out: &mut Vec<GuideDisplayLine>,
-) {
-    let limit = max_chars.max(20);
-    let header_summary = headers.join("  ·  ");
-    for wrapped in wrap_chars(&header_summary, limit) {
-        out.push(GuideDisplayLine {
-            kind: GuideLineKind::TableHeader,
-            text: wrapped,
-        });
-    }
-
-    // Compact 2-column mode when left column stays comfortably narrow.
-    let col0_max = rows
-        .iter()
-        .filter_map(|r| r.first())
-        .map(|c| c.chars().count())
-        .max()
-        .unwrap_or(0);
-    let compact_two_col = headers.len() == 2 && col0_max > 0 && col0_max + 14 <= limit;
-
-    for (row_idx, row) in rows.iter().enumerate() {
-        let alt = row_idx % 2 == 1;
-        if compact_two_col {
-            let left = row.first().map_or("", String::as_str);
-            let right = row.get(1).map_or("", String::as_str);
-            let combined = if right.is_empty() {
-                left.to_owned()
-            } else {
-                format!("{left}  —  {right}")
-            };
-            for (i, wrapped) in wrap_chars(&combined, limit).into_iter().enumerate() {
-                out.push(GuideDisplayLine {
-                    kind: GuideLineKind::TableRow { alt, lead: i == 0 },
-                    text: wrapped,
-                });
-            }
+/// Look up the [`WrappedLinkSpan`] corresponding to `"guide:link:<index>"` in [`build_guide`].
+#[must_use]
+pub fn guide_link_at(
+    model: &GuideModel,
+    size: (f32, f32),
+    index: usize,
+) -> Option<WrappedLinkSpan> {
+    let (start, end) = rendered_line_range(model, size);
+    let mut next_idx = 0usize;
+    for line in &model.lines[start..end] {
+        if !line_kind_supports_links(&line.kind) {
             continue;
         }
-
-        // Structured multi-column record layout (clean for 3–6 column reference tables).
-        let (lead, detail) = format_record_row(headers, row);
-        for wrapped in wrap_chars(&lead, limit) {
-            out.push(GuideDisplayLine {
-                kind: GuideLineKind::TableRow { alt, lead: true },
-                text: wrapped,
-            });
+        if index < next_idx + line.links.len() {
+            return Some(line.links[index - next_idx].clone());
         }
-        if !detail.is_empty() {
-            for wrapped in wrap_chars(&detail, limit.saturating_sub(2).max(16)) {
-                out.push(GuideDisplayLine {
-                    kind: GuideLineKind::TableRow { alt, lead: false },
-                    text: wrapped,
-                });
-            }
-        }
+        next_idx += line.links.len();
     }
-}
-
-fn is_placeholder_cell(cell: &str) -> bool {
-    let t = cell.trim();
-    t.is_empty() || t == "—" || t == "-"
-}
-
-fn format_record_row(headers: &[String], row: &[String]) -> (String, String) {
-    let get = |i: usize| row.get(i).map_or("", String::as_str).trim();
-    let hdr = |i: usize| headers.get(i).map_or("", String::as_str).trim();
-
-    match row.len() {
-        0 => (String::new(), String::new()),
-        1 => (get(0).to_owned(), String::new()),
-        2 => (get(0).to_owned(), get(1).to_owned()),
-        _ => {
-            // Lead line: up to first 3 informative fields; detail line: remaining fields.
-            let mut lead_parts = Vec::new();
-            let lead_count = if row.len() >= 5 { 3 } else { 2 };
-            for i in 0..lead_count {
-                let v = get(i);
-                if !is_placeholder_cell(v) {
-                    if i == 2 {
-                        lead_parts.push(format!("[{v}]"));
-                    } else {
-                        lead_parts.push(v.to_owned());
-                    }
-                }
-            }
-            let lead = lead_parts.join("  ·  ");
-
-            let mut detail_parts = Vec::new();
-            for i in lead_count..row.len() {
-                let v = get(i);
-                if is_placeholder_cell(v) {
-                    continue;
-                }
-                let h = hdr(i);
-                if h.is_empty() || h.eq_ignore_ascii_case("description") {
-                    detail_parts.push(v.to_owned());
-                } else {
-                    detail_parts.push(format!("{h}: {v}"));
-                }
-            }
-            (lead, detail_parts.join("  ·  "))
-        }
-    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -913,7 +273,7 @@ impl Look {
     }
 }
 
-/// Build the native floating two-pane Stage User Guide window surface.
+/// Build the native floating Stage User Guide / File Viewer surface.
 ///
 /// All geometry is deterministic, finite, clamped inside `(0..size.0, 0..size.1)`, and passes
 /// [`crate::validate_draw_list`].
@@ -927,6 +287,8 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
         font_px,
         small_px: (font_px - 1.5).clamp(8.5, 15.0),
         tiny_px: (font_px - 2.5).clamp(8.0, 14.0),
+        char_aspect: model.effective_char_aspect(),
+        next_link_idx: 0,
     };
     let Some(card) = p.clip([0.0, 0.0, w, h]) else {
         return p.dl;
@@ -947,14 +309,21 @@ pub fn build_guide(model: &GuideModel, size: (f32, f32), theme: &ThemeTokens) ->
 
     let header_h = HEADER_H.min(h * 0.2);
     let footer_h = FOOTER_H.min(h * 0.2);
-    let sidebar_w = guide_sidebar_width(w);
+    let show_sidebar = model.sidebar_visible();
+    let sidebar_w = if show_sidebar {
+        guide_sidebar_width(w)
+    } else {
+        0.0
+    };
     let body_h = h - (header_h + footer_h);
 
     if let Some(rect) = p.clip([0.0, 0.0, w, header_h]) {
-        p.header(rect);
+        p.header(rect, model);
     }
-    if let Some(rect) = p.clip([0.0, header_h, sidebar_w, body_h]) {
-        p.sidebar(rect, &model.tabs, model.active_index);
+    if show_sidebar {
+        if let Some(rect) = p.clip([0.0, header_h, sidebar_w, body_h]) {
+            p.sidebar(rect, &model.tabs, model.active_index);
+        }
     }
     if let Some(rect) = p.clip([sidebar_w, header_h, w - sidebar_w, body_h]) {
         p.content(rect, model);
@@ -971,9 +340,15 @@ struct Painter<'a> {
     font_px: f32,
     small_px: f32,
     tiny_px: f32,
+    char_aspect: f32,
+    next_link_idx: usize,
 }
 
 impl Painter<'_> {
+    fn text_width(&self, text: &str, font_px: f32) -> f32 {
+        text.chars().count() as f32 * font_px * self.char_aspect
+    }
+
     fn clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
         clip_to_bounds(rect, self.dl.size)
     }
@@ -1052,7 +427,7 @@ impl Painter<'_> {
         let outline = (look.border, look.border_width);
         self.outlined(rect, look.fill, outline, self.theme.radius_sm, z);
         if rect[2] > 6.0 && !label.is_empty() {
-            let pad = ((rect[2] - approx_text_width(label, font_px)).max(0.0) * 0.5)
+            let pad = ((rect[2] - self.text_width(label, font_px)).max(0.0) * 0.5)
                 .max(4.0)
                 .min(rect[2] * 0.5);
             let pos = [rect[0] + pad, text_y_centered(rect, font_px)];
@@ -1062,36 +437,81 @@ impl Painter<'_> {
         self.hit(id, rect);
     }
 
-    fn header(&mut self, bar: [f32; 4]) {
+    fn header(&mut self, bar: [f32; 4], model: &GuideModel) {
         let (t, tiny_px) = (self.theme, self.tiny_px);
         self.bar(bar, t.bg_raised, 4 | 8);
-        // Header drag hit box is emitted before close button so close wins on overlap.
+        // Header drag hit box is emitted before buttons so Back / Close win on overlap.
         self.hit("guide:header", bar);
         let accent = [bar[0] + 12.0, bar[1] + 9.0, 4.0, (bar[3] - 18.0).max(4.0)];
         if let Some(accent) = self.clip(accent) {
             self.flat(accent, t.accent, 2.0, 0.1);
         }
-        let title = "Stage User Guide";
+
+        let mut cursor_x = bar[0] + 24.0;
+        let btn_size = (bar[3] - 12.0).clamp(18.0, 24.0);
+        let close_x = bar[0] + bar[2] - btn_size - 8.0;
+
+        if model.can_go_back && bar[2] >= 260.0 {
+            let back_w = 56.0;
+            let back_rect = [
+                cursor_x,
+                bar[1] + (bar[3] - btn_size) * 0.5,
+                back_w,
+                btn_size,
+            ];
+            let look = Look::new(t.bg_panel, t.border_subtle, 1.0, t.text_primary);
+            self.button(back_rect, "< Back", "guide:nav:back", look, tiny_px, 0.14);
+            cursor_x += back_w + 10.0;
+        }
+
+        let title = if model.window_title.trim().is_empty() {
+            "Stage User Guide"
+        } else {
+            model.window_title.trim()
+        };
         let title_px = (self.font_px + 1.0).clamp(10.0, 19.0);
-        let title_pos = [bar[0] + 24.0, text_y_centered(bar, title_px)];
+        let hint_reserve = if bar[2] >= 520.0 && model.subtitle.is_empty() {
+            116.0
+        } else {
+            12.0
+        };
+        let avail_for_title = (close_x - cursor_x - hint_reserve).max(24.0);
         self.text(
-            title_pos,
+            [cursor_x, text_y_centered(bar, title_px)],
             title,
             t.text_primary,
             title_px,
-            (bar[2] - 160.0).max(40.0),
+            avail_for_title,
             0.12,
         );
 
-        let size = (bar[3] - 12.0).clamp(18.0, 24.0);
-        let close_x = bar[0] + bar[2] - size - 8.0;
-        if bar[2] >= 460.0 {
+        let title_w = self.text_width(title, title_px).min(avail_for_title);
+        if !model.subtitle.is_empty() {
+            let sub_x = cursor_x + title_w + 10.0;
+            let sub_max = (close_x - sub_x - 12.0).max(0.0);
+            if sub_max >= 40.0 {
+                self.text(
+                    [sub_x, text_y_centered(bar, tiny_px)],
+                    &model.subtitle,
+                    t.text_muted,
+                    tiny_px,
+                    sub_max,
+                    0.12,
+                );
+            }
+        } else if bar[2] >= 520.0 {
             let hint = "drag bar to move";
-            let w = approx_text_width(hint, tiny_px);
+            let w = self.text_width(hint, tiny_px);
             let pos = [close_x - w - 12.0, text_y_centered(bar, tiny_px)];
             self.text(pos, hint, t.text_muted, tiny_px, w + 4.0, 0.12);
         }
-        let close = [close_x, bar[1] + (bar[3] - size) * 0.5, size, size];
+
+        let close = [
+            close_x,
+            bar[1] + (bar[3] - btn_size) * 0.5,
+            btn_size,
+            btn_size,
+        ];
         let look = Look::new(t.bg_panel, t.border_subtle, 1.0, t.text_primary);
         self.button(close, "×", "guide:close", look, self.font_px, 0.14);
     }
@@ -1171,13 +591,13 @@ impl Painter<'_> {
 
         let badge_reserve = if let Some(count) = tab.match_count {
             let s = count.to_string();
-            let bw = approx_text_width(&s, tiny_px) + 10.0;
+            let bw = self.text_width(&s, tiny_px) + 10.0;
             let bh = 16.0_f32.min(rect[3] - 6.0);
             let bx = rect[0] + rect[2] - bw - 5.0;
             let by = rect[1] + (rect[3] - bh) * 0.5;
             if let Some(badge) = self.clip([bx, by, bw, bh]) {
                 self.flat(badge, t.bg_panel.with_alpha(0.8), t.radius_sm, 0.14);
-                let tx = badge[0] + ((badge[2] - approx_text_width(&s, tiny_px)).max(0.0) * 0.5);
+                let tx = badge[0] + ((badge[2] - self.text_width(&s, tiny_px)).max(0.0) * 0.5);
                 self.text(
                     [tx, text_y_centered(badge, tiny_px)],
                     s,
@@ -1211,10 +631,9 @@ impl Painter<'_> {
             y += SEARCH_BAR_H + CONTENT_GAP;
         }
 
+        let (start, end) = rendered_line_range(model, self.dl.size);
         let visible = guide_visible_lines(self.dl.size).max(1);
         let total = model.lines.len();
-        let start = model.scroll_offset.min(total.saturating_sub(visible));
-        let end = (start + visible).min(total);
 
         if y + SECTION_HEADER_H <= bottom && w > 20.0 {
             self.section_header([x, y, w, SECTION_HEADER_H], model, start, end, total);
@@ -1223,7 +642,7 @@ impl Painter<'_> {
 
         let text_w = (w - SCROLLBAR_W - SCROLLBAR_GAP).max(20.0);
         let view_h = (bottom - y).max(0.0);
-        if view_h < LINE_H {
+        if view_h < LINE_H || start >= end {
             return;
         }
 
@@ -1232,10 +651,9 @@ impl Painter<'_> {
             if ly + LINE_H > bottom + 0.5 {
                 break;
             }
-            self.draw_line([x, ly, text_w, LINE_H], line);
+            self.draw_line([x, ly, text_w, LINE_H], line, model.focus_line);
         }
 
-        // Proportional vertical scrollbar indicator when content overflows the viewport.
         if total > visible && view_h >= 24.0 {
             let track_x = x + text_w + SCROLLBAR_GAP;
             if let Some(track) = self.clip([track_x, y, SCROLLBAR_W, view_h]) {
@@ -1272,9 +690,9 @@ impl Painter<'_> {
                     format!("Search: {}", model.search_query)
                 }
             } else if model.search_focused {
-                "Type to filter guide across all sections...".to_owned()
+                "Type to filter...".to_owned()
             } else {
-                "Press / or click to filter guide...".to_owned()
+                "Press / or click to filter...".to_owned()
             };
             let color = if has_query {
                 t.text_primary
@@ -1343,7 +761,7 @@ impl Painter<'_> {
         let down_x = x + w - ARROW;
         let up_x = down_x - ARROW - 4.0;
         let range = format!("{}-{end} / {total}", start + 1);
-        let range_x = (up_x - approx_text_width(&range, tiny_px) - 8.0).max(x);
+        let range_x = (up_x - self.text_width(&range, tiny_px) - 8.0).max(x);
         self.text(
             [range_x, text_y_centered(rect, tiny_px)],
             range,
@@ -1373,9 +791,51 @@ impl Painter<'_> {
         }
     }
 
-    fn draw_line(&mut self, rect: [f32; 4], line: &GuideDisplayLine) {
+    fn emit_line_links(
+        &mut self,
+        text_x: f32,
+        line_y: f32,
+        line_h: f32,
+        max_w: f32,
+        font_px: f32,
+        links: &[WrappedLinkSpan],
+    ) {
+        if links.is_empty() {
+            return;
+        }
+        let adv = (font_px * self.char_aspect).max(1.0);
+        let accent = self.theme.accent.with_alpha(0.75);
+        for span in links {
+            let idx = self.next_link_idx;
+            self.next_link_idx += 1;
+            let x0 = text_x + span.char_start as f32 * adv;
+            let raw_w = (span.char_end.saturating_sub(span.char_start) as f32 * adv).max(adv);
+            let clamped_w = raw_w.min((text_x + max_w - x0).max(0.0));
+            if clamped_w <= 1.0 {
+                continue;
+            }
+            if let Some(ul) = self.clip([x0, line_y + line_h - 2.0, clamped_w, 1.0]) {
+                self.flat(ul, accent, 0.0, 0.16);
+            }
+            if let Some(hb) = self.clip([x0, line_y, clamped_w, line_h]) {
+                self.hit(format!("guide:link:{idx}"), hb);
+            }
+        }
+    }
+
+    fn draw_line(&mut self, rect: [f32; 4], line: &GuideDisplayLine, focus_line: Option<u32>) {
         let (t, small_px, tiny_px) = (self.theme, self.small_px, self.tiny_px);
         let [x, y, w, h] = rect;
+        let is_focused = focus_line.is_some() && line.source_line == focus_line;
+        if is_focused {
+            if let Some(bg) = self.clip([x, y, w, h]) {
+                self.flat(bg, t.bg_selected.with_alpha(0.55), 2.0, 0.07);
+            }
+            if let Some(bar) = self.clip([x, y, 3.0, h]) {
+                self.flat(bar, t.accent, 0.0, 0.11);
+            }
+        }
+
         match &line.kind {
             GuideLineKind::Blank => {}
             GuideLineKind::Subheading => {
@@ -1390,6 +850,7 @@ impl Painter<'_> {
                 if let Some(u) = self.clip([x, y + h - 2.0, (w * 0.35).min(180.0), 1.0]) {
                     self.flat(u, t.accent.with_alpha(0.35), 0.0, 0.1);
                 }
+                self.emit_line_links(x, y, h, w, self.font_px, &line.links);
             }
             GuideLineKind::Paragraph => {
                 self.text(
@@ -1400,6 +861,7 @@ impl Painter<'_> {
                     w,
                     0.12,
                 );
+                self.emit_line_links(x, y, h, w, small_px, &line.links);
             }
             GuideLineKind::Bullet {
                 marker,
@@ -1418,14 +880,16 @@ impl Painter<'_> {
                         0.12,
                     );
                 }
+                let text_w = (w - text_offset).max(0.0);
                 self.text(
                     [x + text_offset, text_y_centered(rect, small_px)],
                     &line.text,
                     t.text_primary,
                     small_px,
-                    (w - text_offset).max(0.0),
+                    text_w,
                     0.12,
                 );
+                self.emit_line_links(x + text_offset, y, h, text_w, small_px, &line.links);
             }
             GuideLineKind::Code { first, last } => {
                 let corners = match (*first, *last) {
@@ -1444,14 +908,54 @@ impl Painter<'_> {
                 if let Some(stripe) = self.clip([x, y, 3.0, h]) {
                     self.flat(stripe, t.accent.with_alpha(0.65), 0.0, 0.1);
                 }
+                let text_w = (w - 14.0).max(0.0);
                 self.text(
                     [x + 10.0, text_y_centered(rect, tiny_px)],
                     &line.text,
                     t.text_primary,
                     tiny_px,
-                    (w - 14.0).max(0.0),
+                    text_w,
                     0.14,
                 );
+                self.emit_line_links(x + 10.0, y, h, text_w, tiny_px, &line.links);
+            }
+            GuideLineKind::SourceLine {
+                line_no,
+                continuation,
+            } => {
+                if !is_focused {
+                    if let Some(gutter) = self.clip([x, y, SOURCE_GUTTER_W, h]) {
+                        self.flat(gutter, t.bg_bar.with_alpha(0.55), 0.0, 0.08);
+                    }
+                }
+                if let Some(div) = self.clip([x + SOURCE_GUTTER_W, y, 1.0, h]) {
+                    self.flat(div, t.border_subtle.with_alpha(0.5), 0.0, 0.1);
+                }
+                if !continuation {
+                    let num = line_no.to_string();
+                    let nw = self.text_width(&num, tiny_px);
+                    let nx = (x + SOURCE_GUTTER_W - nw - 6.0).max(x + 2.0);
+                    let color = if is_focused { t.accent } else { t.text_muted };
+                    self.text(
+                        [nx, text_y_centered(rect, tiny_px)],
+                        num,
+                        color,
+                        tiny_px,
+                        (SOURCE_GUTTER_W - 6.0).max(0.0),
+                        0.14,
+                    );
+                }
+                let code_x = x + SOURCE_GUTTER_W + 8.0;
+                let code_w = (w - SOURCE_GUTTER_W - 10.0).max(0.0);
+                self.text(
+                    [code_x, text_y_centered(rect, tiny_px)],
+                    &line.text,
+                    t.text_primary,
+                    tiny_px,
+                    code_w,
+                    0.14,
+                );
+                self.emit_line_links(code_x, y, h, code_w, tiny_px, &line.links);
             }
             GuideLineKind::TableHeader => {
                 if let Some(bg) = self.clip([x, y, w, h]) {
@@ -1476,14 +980,16 @@ impl Painter<'_> {
                 } else {
                     (16.0, t.text_muted)
                 };
+                let text_w = (w - pad_x - 6.0).max(0.0);
                 self.text(
                     [x + pad_x, text_y_centered(rect, tiny_px)],
                     &line.text,
                     color,
                     tiny_px,
-                    (w - pad_x - 6.0).max(0.0),
+                    text_w,
                     0.14,
                 );
+                self.emit_line_links(x + pad_x, y, h, text_w, tiny_px, &line.links);
             }
             GuideLineKind::Rule => {
                 if let Some(r) = self.clip([x, y + h * 0.5, w, 1.0]) {
@@ -1527,62 +1033,69 @@ impl Painter<'_> {
         let (t, tiny_px) = (self.theme, self.tiny_px);
         self.bar(bar, t.bg_bar, 1 | 2);
 
-        let btn_h = (bar[3] - 12.0).clamp(18.0, 24.0);
-        let btn_y = bar[1] + (bar[3] - btn_h) * 0.5;
-        let next_w = 72.0;
-        let prev_w = 72.0;
-        let next_x = bar[0] + bar[2] - next_w - 10.0;
-        let prev_x = next_x - prev_w - 8.0;
+        let show_section_nav = model.section_count > 1;
+        let mut right_edge = bar[0] + bar[2] - 10.0;
+        if show_section_nav {
+            let btn_h = (bar[3] - 12.0).clamp(18.0, 24.0);
+            let btn_y = bar[1] + (bar[3] - btn_h) * 0.5;
+            let next_w = 72.0;
+            let prev_w = 72.0;
+            let next_x = right_edge - next_w;
+            let prev_x = next_x - prev_w - 8.0;
 
-        let has_prev = model.active_index > 0;
-        let has_next = model.active_index + 1 < model.section_count;
-        let prev_look = Look::new(
-            t.bg_raised,
-            t.border_subtle,
-            1.0,
-            if has_prev {
-                t.text_primary
-            } else {
-                t.text_muted.with_alpha(0.45)
-            },
-        );
-        let next_look = Look::new(
-            t.bg_raised,
-            t.border_subtle,
-            1.0,
-            if has_next {
-                t.text_primary
-            } else {
-                t.text_muted.with_alpha(0.45)
-            },
-        );
-        self.button(
-            [prev_x, btn_y, prev_w, btn_h],
-            "< Prev",
-            "guide:prev_section",
-            prev_look,
-            tiny_px,
-            0.14,
-        );
-        self.button(
-            [next_x, btn_y, next_w, btn_h],
-            "Next >",
-            "guide:next_section",
-            next_look,
-            tiny_px,
-            0.14,
-        );
+            let has_prev = model.active_index > 0;
+            let has_next = model.active_index + 1 < model.section_count;
+            let prev_look = Look::new(
+                t.bg_raised,
+                t.border_subtle,
+                1.0,
+                if has_prev {
+                    t.text_primary
+                } else {
+                    t.text_muted.with_alpha(0.45)
+                },
+            );
+            let next_look = Look::new(
+                t.bg_raised,
+                t.border_subtle,
+                1.0,
+                if has_next {
+                    t.text_primary
+                } else {
+                    t.text_muted.with_alpha(0.45)
+                },
+            );
+            self.button(
+                [prev_x, btn_y, prev_w, btn_h],
+                "< Prev",
+                "guide:prev_section",
+                prev_look,
+                tiny_px,
+                0.14,
+            );
+            self.button(
+                [next_x, btn_y, next_w, btn_h],
+                "Next >",
+                "guide:next_section",
+                next_look,
+                tiny_px,
+                0.14,
+            );
+            right_edge = prev_x - 10.0;
+        }
 
-        let status = if model.section_count > 0 {
+        let status = if model.section_count > 1 {
             format!(
                 "Section {}/{}  ·  Up/Down/PgUp/PgDn scroll  ·  Esc close",
                 model.active_index + 1,
                 model.section_count
             )
+        } else if let Some(focus) = model.focus_line {
+            format!("Line {focus}  ·  Up/Down/PgUp/PgDn scroll  ·  Esc close")
         } else {
-            "Esc close".to_owned()
+            "Up/Down/PgUp/PgDn scroll  ·  Esc close".to_owned()
         };
-        let status_max = (prev_x - bar[0] - 20.0).max(0.0);
+        let status_max = (right_edge - bar[0] - 12.0).max(0.0);
         self.text(
             [bar[0] + 12.0, text_y_centered(bar, tiny_px)],
             status,
@@ -1597,6 +1110,7 @@ impl Painter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::links::LinkKind;
     use crate::validate_draw_list;
 
     #[test]
@@ -1640,6 +1154,11 @@ echo <!-- kept inside code -->
             &sections[0].blocks[0],
             GuideBlock::Paragraph(s) if s == "Hello Stage with Mod+K and docs."
         ));
+        assert_eq!(sections[0].block_links[0].len(), 1);
+        assert_eq!(
+            sections[0].block_links[0][0].target,
+            LinkKind::WebUrl("https://example.com".to_owned())
+        );
         match &sections[0].blocks[1] {
             GuideBlock::Table { headers, rows } => {
                 assert_eq!(headers, &["Flag", "Description"]);
@@ -1672,7 +1191,6 @@ echo <!-- kept inside code -->
             GuideBlock::Bullet { marker, indent: 0, text } if marker == "1." && text == "Numbered item"
         ));
 
-        // Verify zero HTML comment leaks outside code blocks.
         let joined = format!("{:?}", sections[0]);
         assert!(!joined.contains("BEGIN:stage-cli"));
         assert!(!joined.contains("multi-line"));
@@ -1719,6 +1237,146 @@ echo <!-- kept inside code -->
     }
 
     #[test]
+    fn single_pane_file_viewer_back_button_focus_line_and_clickable_links_validate() {
+        let theme = ThemeTokens::dark();
+        let src = "fn main() {\n    // See https://example.org/docs\n    println!(\"ok\");\n}\n";
+        let w = guide_content_width_px_for(GUIDE_DEFAULT_SIZE, false);
+        let (sections, lines) =
+            layout_document(DocumentMode::PlainText, "main.rs", src, w, theme.font_px);
+        let model = GuideModel {
+            window_title: "main.rs".to_owned(),
+            subtitle: "workstation:/repo/src/main.rs".to_owned(),
+            show_sidebar: None, // Auto-hidden because sections.len() == 1
+            can_go_back: true,
+            focus_line: Some(2),
+            tabs: vec![GuideTabItem {
+                id: sections[0].id.clone(),
+                title: sections[0].title.clone(),
+                active: true,
+                match_count: None,
+            }],
+            active_title: "main.rs".to_owned(),
+            active_index: 0,
+            section_count: 1,
+            lines,
+            ..GuideModel::default()
+        };
+        assert!(!model.sidebar_visible());
+        let dl = build_guide(&model, GUIDE_DEFAULT_SIZE, &theme);
+        validate_draw_list(&dl).expect("valid plain-text file viewer draw list");
+
+        assert!(dl.hit_boxes.iter().any(|h| h.id == "guide:nav:back"));
+        assert!(!dl.hit_boxes.iter().any(|h| h.id.starts_with("guide:tab:")));
+        assert!(dl.hit_boxes.iter().any(|h| h.id == "guide:link:0"));
+        assert_eq!(parse_guide_link_hit("guide:link:0"), Some(0));
+
+        let links = guide_rendered_links(&model, GUIDE_DEFAULT_SIZE);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            guide_link_at(&model, GUIDE_DEFAULT_SIZE, 0)
+                .expect("link 0")
+                .target,
+            LinkKind::WebUrl("https://example.org/docs".to_owned())
+        );
+
+        // On tiny windows where `build_guide` draws zero line rows, link enumeration stays empty.
+        assert!(guide_rendered_links(&model, (100.0, 100.0)).is_empty());
+        assert!(guide_link_at(&model, (100.0, 100.0), 0).is_none());
+        assert!(guide_rendered_links(&model, (400.0, 140.0)).is_empty());
+    }
+
+    #[test]
+    fn char_aspect_scales_link_underlines_and_hit_boxes_subpixel_exact() {
+        let theme = ThemeTokens::dark();
+        let md = "## Links\n\n\
+                  Open [Guide](docs/stage.md) and https://example.org/docs now.\n\n\
+                  - Bullet with [Rust](https://rust-lang.org) link.\n\n\
+                  ```\n\
+                  stagectl viewer open crates/glyph-ui/src/links.rs --line 240\n\
+                  ```\n";
+        let w = guide_content_width_px_for(GUIDE_DEFAULT_SIZE, false);
+        let (sections, lines) =
+            layout_document(DocumentMode::Markdown, "test.md", md, w, theme.font_px);
+
+        let build_with_aspect = |aspect: f32| {
+            let model = GuideModel {
+                window_title: "test.md".to_owned(),
+                show_sidebar: Some(false),
+                char_aspect: aspect,
+                tabs: vec![GuideTabItem {
+                    id: sections[0].id.clone(),
+                    title: sections[0].title.clone(),
+                    active: true,
+                    match_count: None,
+                }],
+                active_title: "Links".to_owned(),
+                active_index: 0,
+                section_count: 1,
+                lines: lines.clone(),
+                ..GuideModel::default()
+            };
+            let dl = build_guide(&model, GUIDE_DEFAULT_SIZE, &theme);
+            validate_draw_list(&dl).expect("valid draw list");
+            (model, dl)
+        };
+
+        let (_, dl_wide) = build_with_aspect(0.60);
+        let (model_narrow, dl_narrow) = build_with_aspect(0.48);
+
+        let hb_of = |dl: &UiDrawList, id: &str| -> [f32; 4] {
+            dl.hit_boxes
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .rect
+        };
+        let small_px = (theme.font_px - 1.5).clamp(8.5, 15.0);
+        let tiny_px = (theme.font_px - 2.5).clamp(8.0, 14.0);
+        let rendered = guide_rendered_links(&model_narrow, GUIDE_DEFAULT_SIZE);
+        assert_eq!(rendered.len(), 4);
+
+        let base_x = CONTENT_PAD;
+        let expected_specs: [(f32, f32); 4] = [
+            (base_x, small_px),        // "Guide" on paragraph
+            (base_x, small_px),        // "https://example.org/docs" (2nd link on same line)
+            (base_x + 18.0, small_px), // "Rust" on bullet (+18px)
+            (base_x + 10.0, tiny_px),  // "crates/glyph-ui/src/links.rs" in code (+10px)
+        ];
+        for (idx, &(text_x, px)) in expected_specs.iter().enumerate() {
+            let id = format!("guide:link:{idx}");
+            let span = &rendered[idx].span;
+            let chars = (span.char_end - span.char_start) as f32;
+            let hb_n = hb_of(&dl_narrow, &id);
+            let hb_w = hb_of(&dl_wide, &id);
+
+            let exp_x_n = text_x + span.char_start as f32 * (px * 0.48);
+            let exp_w_n = chars * (px * 0.48);
+            assert!(
+                (hb_n[0] - exp_x_n).abs() < 0.01 && (hb_n[2] - exp_w_n).abs() < 0.01,
+                "link {idx} narrow mismatch: got {hb_n:?}, expected x={exp_x_n}, w={exp_w_n}"
+            );
+            assert!(
+                hb_n[2] < hb_w[2] - 1.0,
+                "narrow aspect must produce narrower hit-box than wide aspect for link {idx}"
+            );
+            assert!(
+                dl_narrow.rects.iter().any(|r| {
+                    (r.rect[0] - hb_n[0]).abs() < 0.01
+                        && (r.rect[2] - hb_n[2]).abs() < 0.01
+                        && (r.rect[3] - 1.0).abs() < 0.01
+                }),
+                "missing aligned underline rect for {id}"
+            );
+        }
+
+        for bad in [0.0, -0.5, f32::NAN, f32::INFINITY, 10.0] {
+            let (m, dl) = build_with_aspect(bad);
+            assert_eq!(m.effective_char_aspect(), DEFAULT_CHAR_ASPECT);
+            assert_eq!(hb_of(&dl, "guide:link:0"), hb_of(&dl_wide, "guide:link:0"));
+        }
+    }
+
+    #[test]
     fn real_stage_guide_parses_and_validates_every_section() {
         let md = include_str!("../../../docs/stage-guide.md");
         let sections = parse_guide_markdown(md);
@@ -1757,11 +1415,8 @@ echo <!-- kept inside code -->
                 active_title: sec.title.clone(),
                 active_index: idx,
                 section_count: sections.len(),
-                search_query: String::new(),
-                search_focused: false,
-                search_match_count: 0,
                 lines,
-                scroll_offset: 0,
+                ..GuideModel::default()
             };
             for size in [
                 GUIDE_DEFAULT_SIZE,

@@ -24,6 +24,9 @@ pub(super) struct KeyView {
     /// The key's press was taken by Stage, so its release (and repeats) must not leak.
     pub(super) swallowed: bool,
     pub(super) palette_open: bool,
+    pub(super) viewer_open: bool,
+    /// File Viewer takes this key (scroll nav, back history, section switch, or search typing).
+    pub(super) viewer_key: bool,
     pub(super) guide_open: bool,
     /// Guide takes this key (scroll nav, section switch, or active search typing).
     pub(super) guide_key: bool,
@@ -56,6 +59,8 @@ pub(super) enum KeyRoute {
     CancelDockDrag,
     /// Escape cancels a window drag.
     CancelWindowDrag,
+    /// A bare Escape closes or clears search in the floating File Viewer modal.
+    ViewerEscape,
     /// A bare Escape closes or clears search in the floating Guide window.
     GuideEscape,
     /// A bare Escape closes or backs out of Settings.
@@ -67,6 +72,8 @@ pub(super) enum KeyRoute {
     /// An auto-repeat after focus moved off the window that got the press: dropped until
     /// the key is released, so a held key never carries on into the next window.
     IgnoreMovedRepeat,
+    /// The floating File Viewer modal takes the key (scroll, back, section tab, or search).
+    Viewer,
     /// The floating Guide window takes the key (scroll, section tab, or search).
     Guide,
     /// Settings' fuzzy search takes the key.
@@ -89,9 +96,11 @@ impl KeyRoute {
                 | Self::CancelKillArm
                 | Self::CancelDockDrag
                 | Self::CancelWindowDrag
+                | Self::ViewerEscape
                 | Self::GuideEscape
                 | Self::SettingsEscape
                 | Self::Keybind(_)
+                | Self::Viewer
                 | Self::Guide
                 | Self::SettingsSearch
                 | Self::Palette
@@ -139,6 +148,9 @@ pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
             return (KeyRoute::CancelWindowDrag, dismiss_notice);
         }
         let bare = !(v.mods.ctrl || v.mods.alt || v.mods.shift || v.mods.super_key);
+        if escape && !v.palette_open && v.viewer_open && bare {
+            return (KeyRoute::ViewerEscape, dismiss_notice);
+        }
         if escape && !v.palette_open && v.guide_open && bare {
             return (KeyRoute::GuideEscape, dismiss_notice);
         }
@@ -150,6 +162,9 @@ pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
                 return (KeyRoute::IgnoreCommandRepeat, dismiss_notice);
             }
             return (KeyRoute::Keybind(cmd.clone()), dismiss_notice);
+        }
+        if !v.palette_open && v.viewer_key {
+            return (KeyRoute::Viewer, dismiss_notice);
         }
         if !v.palette_open && v.guide_key {
             return (KeyRoute::Guide, dismiss_notice);
@@ -178,12 +193,18 @@ pub(super) struct ButtonView {
     pub(super) left: bool,
     pub(super) alt: bool,
     pub(super) palette_open: bool,
+    /// File Viewer is open and drawn on this output.
+    pub(super) viewer_here: bool,
     /// Guide is open and drawn on this output.
     pub(super) guide_here: bool,
     /// Settings is open and drawn on this output.
     pub(super) settings_here: bool,
     /// A template card or the PerfHud took the last left press.
     pub(super) overlay_captured: bool,
+    /// A `Ctrl`/`Cmd+Click` on a terminal link took the last left press (swallow its release).
+    pub(super) link_click_captured: bool,
+    /// `Ctrl` or `Cmd`/`Super` is held on a left press (eligible for terminal link click).
+    pub(super) link_click_candidate: bool,
     /// The dock is mid resize, move or press.
     pub(super) dock_pointer_active: bool,
     /// A template card is under the pointer.
@@ -204,14 +225,20 @@ pub(super) struct ButtonView {
 pub(super) enum ButtonStage {
     /// The command palette is modal: it takes every button event.
     Palette,
+    /// File Viewer ends its own drag or capture on release, if it has one.
+    ViewerRelease,
     /// Guide ends its own drag or capture on release, if it has one.
     GuideRelease,
     /// Settings ends its own drag or capture on release, if it has one.
     SettingsRelease,
     /// The release that ends a template or PerfHud capture.
     OverlayCaptureRelease,
+    /// The release that ends a captured terminal link click (prevents mouse-up leaking to TUIs).
+    TerminalLinkRelease,
     /// The dock ends its resize, move or press on release, if it has one.
     DockRelease,
+    /// A press inside the File Viewer modal.
+    ViewerPress,
     /// A press inside the Guide window.
     GuidePress,
     /// A press inside the Settings window.
@@ -226,6 +253,8 @@ pub(super) enum ButtonStage {
     OrbitStart,
     /// The left release that ends an orbit.
     OrbitEnd,
+    /// `Ctrl`/`Cmd+Left-Click` on a terminal link (bypasses window drags and `MouseTracking` TUIs).
+    TerminalLinkClick,
     /// A press that may start a window move or resize.
     DragPress,
     /// The release that ends a window move or resize.
@@ -241,15 +270,23 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     }
     let mut stages = Vec::new();
     if !v.pressed {
+        stages.push(S::ViewerRelease);
         stages.push(S::GuideRelease);
         stages.push(S::SettingsRelease);
         if v.left && v.overlay_captured {
             stages.push(S::OverlayCaptureRelease);
             return stages;
         }
+        if v.left && v.link_click_captured {
+            stages.push(S::TerminalLinkRelease);
+            return stages;
+        }
         if v.dock_pointer_active {
             stages.push(S::DockRelease);
         }
+    }
+    if v.pressed && v.viewer_here {
+        stages.push(S::ViewerPress);
     }
     if v.pressed && v.guide_here {
         stages.push(S::GuidePress);
@@ -279,6 +316,9 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     if !v.has_screen {
         return stages;
     }
+    if v.pressed && v.left && v.link_click_candidate && !v.over_popup {
+        stages.push(S::TerminalLinkClick);
+    }
     if v.pressed && !v.over_popup {
         stages.push(S::DragPress);
     } else if !v.pressed && v.window_dragging {
@@ -292,6 +332,10 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MotionView {
     pub(super) palette_open: bool,
+    pub(super) viewer_here: bool,
+    pub(super) viewer_open: bool,
+    /// File Viewer is dragging its window or holds the pointer.
+    pub(super) viewer_captured: bool,
     pub(super) guide_here: bool,
     pub(super) guide_open: bool,
     /// Guide is dragging its window or holds the pointer.
@@ -311,6 +355,8 @@ pub(super) struct MotionView {
 pub(super) enum MotionStage {
     /// The palette is open: the move only updates the pointer position.
     Palette,
+    /// File Viewer's own drag or capture.
+    ViewerCapture,
     /// Guide's own drag or capture.
     GuideCapture,
     /// Settings' own drag or capture.
@@ -321,6 +367,8 @@ pub(super) enum MotionStage {
     DockDrag,
     /// The window move or resize follows the pointer.
     WindowDrag,
+    /// Hovering the File Viewer modal.
+    ViewerHover,
     /// Hovering the Guide window.
     GuideHover,
     /// Hovering the Settings window.
@@ -335,6 +383,9 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
         return vec![S::Palette];
     }
     let mut stages = Vec::new();
+    if v.viewer_here && v.viewer_captured {
+        stages.push(S::ViewerCapture);
+    }
     if v.guide_here && v.guide_captured {
         stages.push(S::GuideCapture);
     }
@@ -353,6 +404,9 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
         stages.push(S::WindowDrag);
         return stages;
     }
+    if v.viewer_here && v.viewer_open {
+        stages.push(S::ViewerHover);
+    }
     if v.guide_here && v.guide_open {
         stages.push(S::GuideHover);
     }
@@ -367,6 +421,8 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct WheelView {
     pub(super) palette_open: bool,
+    /// File Viewer is open and drawn on this output.
+    pub(super) viewer_here: bool,
     /// Guide is open and drawn on this output.
     pub(super) guide_here: bool,
     /// Settings is open and drawn on this output.
@@ -378,6 +434,8 @@ pub(super) struct WheelView {
 /// A receiver offered a wheel event, in precedence order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WheelStage {
+    /// The File Viewer modal scrolls when the pointer is over it.
+    Viewer,
     /// The guide window scrolls when the pointer is over it.
     Guide,
     /// The settings window scrolls when the pointer is over it.
@@ -396,6 +454,9 @@ pub(super) fn route_wheel(v: &WheelView) -> Vec<WheelStage> {
         return Vec::new();
     }
     let mut stages = Vec::new();
+    if v.viewer_here {
+        stages.push(S::Viewer);
+    }
     if v.guide_here {
         stages.push(S::Guide);
     }

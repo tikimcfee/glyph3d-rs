@@ -732,6 +732,16 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.anim.tab_reveal_opacity = v,
         },
     },
+    Setting {
+        key: "links.remote_oauth_ssh_forward",
+        label: "Remote OAuth SSH Forward",
+        description: "Opt-in SSH loopback forwarding when clicking remote OAuth callbacks",
+        tab: Behavior,
+        kind: Kind::Bool {
+            get: |c| c.links.remote_oauth_ssh_forward,
+            set: |c, v| c.links.remote_oauth_ssh_forward = v,
+        },
+    },
 ];
 
 /// A setting value as the window and validation compare it.

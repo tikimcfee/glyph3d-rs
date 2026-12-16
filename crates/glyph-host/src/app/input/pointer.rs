@@ -39,6 +39,9 @@ impl StageApp {
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = MotionView {
             palette_open: self.palette.is_open(),
+            viewer_here: overlay_here,
+            viewer_open: self.viewer.is_open(),
+            viewer_captured: self.viewer.has_pointer_capture(),
             guide_here: overlay_here,
             guide_open: self.guide.is_open(),
             guide_captured: self.guide.has_pointer_capture(),
@@ -52,6 +55,9 @@ impl StageApp {
         for stage in route_motion(&view) {
             let consumed = match stage {
                 MotionStage::Palette => true,
+                MotionStage::ViewerCapture | MotionStage::ViewerHover => {
+                    self.viewer_motion(output_id, pt)
+                }
                 MotionStage::GuideCapture | MotionStage::GuideHover => {
                     self.guide_motion(output_id, pt)
                 }
@@ -79,6 +85,23 @@ impl StageApp {
                 return;
             }
         }
+    }
+
+    /// Offer a move to the floating File Viewer modal; `true` when it took it.
+    fn viewer_motion(&mut self, output_id: OutputId, pt: Vec2) -> bool {
+        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+            return false;
+        };
+        let (consumed, cursor, redraw) = self.viewer.handle_mouse_move(pt, viewport);
+        if !consumed {
+            return false;
+        }
+        self.leave_hover();
+        self.set_output_cursor(output_id, cursor);
+        if redraw {
+            self.screens.mark_redraw_all();
+        }
+        true
     }
 
     /// Offer a move to the floating Guide window; `true` when it took it.
@@ -229,8 +252,16 @@ impl StageApp {
         let dock_cursor = dock
             .filter(|r| !over_popup && res.owner == Some(HoverOwner::HudLayer(r.layer_id)))
             .and_then(|r| self.dock.hover_cursor(Some(r.rect), Some(&r.draw_list), pt));
+        let over_terminal_link = !over_popup
+            && matches!(res.owner, Some(HoverOwner::WindowSurface(_, _)))
+            && self.update_hovered_terminal_link(output_id, pt);
+        if !over_terminal_link {
+            self.clear_hovered_terminal_link();
+        }
         let icon = if let Some(icon) = dock_cursor {
             icon
+        } else if over_terminal_link {
+            CursorIcon::Pointer
         } else if drag_cursor != DragCursorHint::Default {
             drag_cursor.to_winit_cursor()
         } else if let Some(HoverOwner::WindowSurface(_, sid)) = res.owner {
@@ -285,8 +316,14 @@ impl StageApp {
                 // edit, which may change the title bar height and so what lies under the
                 // pointer): route the rest of the press against the state that leaves.
                 stages = route_button(&self.button_view(output_id, pt, pressed, left));
-                stages
-                    .retain(|s| !matches!(s, ButtonStage::GuidePress | ButtonStage::SettingsPress));
+                stages.retain(|s| {
+                    !matches!(
+                        s,
+                        ButtonStage::ViewerPress
+                            | ButtonStage::GuidePress
+                            | ButtonStage::SettingsPress
+                    )
+                });
                 next = 0;
             }
         }
@@ -299,9 +336,12 @@ impl StageApp {
             left,
             alt: self.modifiers.alt_key(),
             palette_open: self.palette.is_open(),
+            viewer_here: self.viewer.is_open() && overlay_here,
             guide_here: self.guide.is_open() && overlay_here,
             settings_here: self.settings.is_open() && overlay_here,
             overlay_captured: self.template_pointer_captured || self.perf_hud_pointer_captured,
+            link_click_captured: self.link_click_captured,
+            link_click_candidate: pressed && left && self.link_modifier_held(),
             dock_pointer_active: self.dock.is_pointer_active(),
             over_template: self.template_hit(output_id, pt).is_some(),
             over_perf_hud: self.perf_hud_hit(output_id, pt).is_some(),
@@ -361,6 +401,13 @@ impl StageApp {
                 self.palette_button(event_loop, output_id, pt, left_press, pressed);
                 true
             }
+            ButtonStage::ViewerRelease => {
+                let consumed = self.viewer.handle_mouse_release(btn);
+                if consumed {
+                    self.set_output_cursor(output_id, CursorIcon::Default);
+                }
+                consumed
+            }
             ButtonStage::GuideRelease => {
                 let consumed = self.guide.handle_mouse_release(btn);
                 if consumed {
@@ -380,6 +427,10 @@ impl StageApp {
                 self.perf_hud_pointer_captured = false;
                 true
             }
+            ButtonStage::TerminalLinkRelease => {
+                self.link_click_captured = false;
+                true
+            }
             ButtonStage::DockRelease => {
                 let ev = self.dock.on_mouse_release(btn);
                 if ev.consumed {
@@ -395,6 +446,7 @@ impl StageApp {
                 }
                 ev.consumed
             }
+            ButtonStage::ViewerPress => self.viewer_press(output_id, pt, btn),
             ButtonStage::GuidePress => self.guide_press(output_id, pt, btn),
             ButtonStage::SettingsPress => self.settings_press(output_id, pt, btn),
             ButtonStage::Template => {
@@ -427,6 +479,7 @@ impl StageApp {
                 self.alt_orbit_drag = None;
                 true
             }
+            ButtonStage::TerminalLinkClick => self.terminal_link_click(output_id, pt),
             ButtonStage::DragPress => self.drag_press(output_id, pt, btn),
             ButtonStage::DragRelease => self.drag_release(output_id, pt, btn),
             ButtonStage::Router => {
@@ -478,11 +531,56 @@ impl StageApp {
         self.apply_palette_outcome(event_loop, output_id, outcome);
     }
 
+    /// Offer a press to the floating File Viewer modal; `true` when it took it.
+    fn viewer_press(&mut self, output_id: OutputId, pt: Vec2, btn: MouseButton) -> bool {
+        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+            return false;
+        };
+        if let Some(aspect) = self
+            .compositor
+            .as_ref()
+            .and_then(|c| c.font())
+            .map(|f| f.aspect)
+        {
+            self.viewer.set_char_aspect(aspect);
+        }
+        let (consumed, outcome) =
+            self.viewer
+                .handle_mouse_press(pt, viewport, btn, &self.live_config.theme);
+        if consumed {
+            self.dismiss_grabbing_popups_except(None);
+            self.leave_hover();
+            if self.settings.yield_to_overlay() {
+                self.screens.mark_redraw_all();
+            }
+            if self.guide.on_blur() {
+                self.screens.mark_redraw_all();
+            }
+            if self.viewer.is_dragging() {
+                self.set_output_cursor(output_id, CursorIcon::Grabbing);
+            }
+            self.apply_viewer_outcome(outcome);
+            return true;
+        }
+        if outcome != crate::viewer::ViewerOutcome::Ignored {
+            self.apply_viewer_outcome(outcome);
+        }
+        false
+    }
+
     /// Offer a press to the floating Guide window; `true` when it took it.
     fn guide_press(&mut self, output_id: OutputId, pt: Vec2, btn: MouseButton) -> bool {
         let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
             return false;
         };
+        if let Some(aspect) = self
+            .compositor
+            .as_ref()
+            .and_then(|c| c.font())
+            .map(|f| f.aspect)
+        {
+            self.guide.set_char_aspect(aspect);
+        }
         let (consumed, outcome) =
             self.guide
                 .handle_mouse_press(pt, viewport, btn, &self.live_config.theme);
@@ -690,6 +788,7 @@ impl StageApp {
         dx: f32,
         dy: f32,
     ) {
+        self.clear_hovered_terminal_link();
         let pt = self
             .cursor_pos
             .get(&window_id)
@@ -698,6 +797,7 @@ impl StageApp {
         let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = WheelView {
             palette_open: self.palette.is_open(),
+            viewer_here: self.viewer.is_open() && overlay_here,
             guide_here: self.guide.is_open() && overlay_here,
             settings_here: self.settings.is_open() && overlay_here,
             alt: self.modifiers.alt_key(),
@@ -705,6 +805,7 @@ impl StageApp {
         };
         for stage in route_wheel(&view) {
             let consumed = match stage {
+                WheelStage::Viewer => self.viewer_wheel(output_id, pt, dy),
                 WheelStage::Guide => self.guide_wheel(output_id, pt, dy),
                 WheelStage::Settings => self.settings_wheel(output_id, pt, dy),
                 WheelStage::Dock => self.dock_wheel(output_id, pt, dy),
@@ -721,6 +822,19 @@ impl StageApp {
                 return;
             }
         }
+    }
+
+    fn viewer_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
+        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+            return false;
+        };
+        let (consumed, redraw) =
+            self.viewer
+                .handle_scroll(pt, viewport, dy, &self.live_config.theme);
+        if consumed && redraw {
+            self.screens.mark_redraw(output_id);
+        }
+        consumed
     }
 
     fn guide_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
@@ -797,6 +911,7 @@ impl StageApp {
     }
 
     fn router_wheel(&mut self, output_id: OutputId, pt: Vec2, dx: f32, dy: f32) {
+        self.clear_hovered_terminal_link();
         let Some((viewport, camera)) = self
             .screens
             .get(output_id)

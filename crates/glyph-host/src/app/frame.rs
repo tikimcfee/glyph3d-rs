@@ -12,6 +12,7 @@ impl StageApp {
         }
 
         let mut unregistered = Vec::new();
+        let mut hovered_surface_committed = false;
         for msg in messages {
             match msg {
                 SurfaceMessage::Register { .. } => {
@@ -23,6 +24,13 @@ impl StageApp {
                     committed_size,
                     ..
                 } => {
+                    if self
+                        .hovered_link
+                        .as_ref()
+                        .is_some_and(|h| h.surface_id == surface)
+                    {
+                        hovered_surface_committed = true;
+                    }
                     if self
                         .wm
                         .commit_surface(surface, ack_configure, committed_size)
@@ -84,6 +92,9 @@ impl StageApp {
             }
         }
         self.schedule_pending_gpu_releases();
+        if hovered_surface_committed {
+            self.refresh_hovered_terminal_link_from_cursor();
+        }
 
         any_changed
     }
@@ -130,6 +141,13 @@ impl StageApp {
     }
 
     fn close_surface(&mut self, window: WindowId, surface: SurfaceId) {
+        if self
+            .hovered_link
+            .as_ref()
+            .is_some_and(|h| h.window_id == window || h.surface_id == surface)
+        {
+            self.clear_hovered_terminal_link();
+        }
         let kill_target = self.surface_kill_target(window, surface);
         let _ = self.kill_arm.cancel_target(&kill_target);
         self.pointer_router.clear_window(window);

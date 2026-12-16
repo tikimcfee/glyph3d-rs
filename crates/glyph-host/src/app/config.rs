@@ -100,6 +100,9 @@ impl StageApp {
         self.keybinds
             .set_wm_mod_and_config(effective_wm_mod, next.keybinds.clone());
         self.palette.refresh_shortcuts(&self.keybinds);
+        if !next.links.remote_oauth_ssh_forward {
+            self.loopback_bridge.cleanup();
+        }
         self.live_config = next;
         self.config_gen = self.config_gen.saturating_add(1);
         if !self.live_config.anim.enabled {

@@ -206,6 +206,7 @@ fn is_subcommand_value_flag(arg: &str, subcommand: Option<&str>) -> bool {
             | "--cwd"
             | "--title"
             | "--host"
+            | "--line"
             | "--step"
     )
 }
@@ -340,6 +341,7 @@ fn parse_subcommand(
         "attach" => parse_attach_subcommand(args, literal_from),
         "palette" => parse_palette_subcommand(args, literal_from),
         "guide" => parse_guide_subcommand(args),
+        "viewer" => parse_viewer_subcommand(args, literal_from),
         "tour" => parse_tour_subcommand(args, literal_from),
         "frames" => {
             let mut reset = false;
@@ -1052,6 +1054,75 @@ fn parse_guide_subcommand(args: &[String]) -> Result<ParsedAction, String> {
     }
 }
 
+fn parse_viewer_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("usage: stagectl viewer <open <PATH> [--line N] | close>".to_owned());
+    };
+    let rest_literal_from = literal_from.saturating_sub(1);
+    match sub.as_str() {
+        "open" => {
+            let mut path: Option<String> = None;
+            let mut line: Option<u32> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                let is_lit = i >= rest_literal_from;
+                if !is_lit && arg == "--line" {
+                    let raw = rest
+                        .get(i + 1)
+                        .ok_or_else(|| "--line requires a positive line number".to_owned())?;
+                    let parsed = raw
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| format!("invalid --line '{raw}' (expected >= 1)"))?;
+                    line = Some(parsed);
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--line").is_some() {
+                    let raw = split_flag_value(arg, "--line").unwrap();
+                    let parsed = raw
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| format!("invalid --line '{raw}' (expected >= 1)"))?;
+                    line = Some(parsed);
+                    i += 1;
+                } else if !is_lit && arg.starts_with('-') {
+                    return Err(format!("unknown option '{arg}' for 'viewer open'"));
+                } else if path.is_none() {
+                    if arg.trim().is_empty() {
+                        return Err("viewer open <PATH> must not be empty".to_owned());
+                    }
+                    path = Some(arg.clone());
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "unexpected extra argument '{arg}' for 'viewer open'"
+                    ));
+                }
+            }
+            let path =
+                path.ok_or_else(|| "usage: stagectl viewer open <PATH> [--line N]".to_owned())?;
+            Ok(ParsedAction::Command(ControlCommand::SetFileViewer {
+                open: true,
+                path: Some(path),
+                line,
+            }))
+        }
+        "close" => {
+            reject_extra_args("viewer close", rest)?;
+            Ok(ParsedAction::Command(ControlCommand::SetFileViewer {
+                open: false,
+                path: None,
+                line: None,
+            }))
+        }
+        other => Err(format!(
+            "unknown viewer subcommand '{other}' (expected 'open' or 'close')"
+        )),
+    }
+}
+
 fn parse_tour_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
     let mut start_step: usize = 1;
     let mut i = 0;
@@ -1562,6 +1633,18 @@ fn materialize_command(action: ParsedAction) -> Result<ControlCommand, String> {
             let path = resolve_if_relative_non_tilde(&path)?;
             Ok(ControlCommand::SpawnRepoScene { path, title })
         }
+        ParsedAction::Command(ControlCommand::SetFileViewer {
+            open: true,
+            path: Some(path),
+            line,
+        }) => {
+            let path = resolve_if_relative_non_tilde(&path)?;
+            Ok(ControlCommand::SetFileViewer {
+                open: true,
+                path: Some(path),
+                line,
+            })
+        }
         // The path goes to the host as written (only made absolute): resolving symlinks here
         // would bypass the host's own checks on the leaf.
         ParsedAction::Command(ControlCommand::ReloadPlugin { path: Some(path) }) => {
@@ -1996,6 +2079,20 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
                 }
             } else {
                 "guide closed".to_owned()
+            }
+        }
+        ControlCommand::SetFileViewer { .. } => {
+            if result.get("open").and_then(serde_json::Value::as_bool) == Some(true) {
+                match (
+                    str_field(result, "path"),
+                    result.get("line").and_then(serde_json::Value::as_u64),
+                ) {
+                    (Some(p), Some(l)) => format!("viewer opened ({p}:{l})"),
+                    (Some(p), None) => format!("viewer opened ({p})"),
+                    _ => "viewer opened".to_owned(),
+                }
+            } else {
+                "viewer closed".to_owned()
             }
         }
         _ => pretty(),
@@ -3705,6 +3802,96 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_ok(&["viewer", "open", "docs/stage-guide.md", "--line", "42"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SetFileViewer {
+                    open: true,
+                    path: Some("docs/stage-guide.md".to_owned()),
+                    line: Some(42),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["viewer", "open", "--line=7", "src/main.rs"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SetFileViewer {
+                    open: true,
+                    path: Some("src/main.rs".to_owned()),
+                    line: Some(7),
+                }),
+            }
+        );
+        // `materialize_command` resolves relative paths against `stagectl`'s own CWD
+        // (preserving `~/...` for host tilde expansion).
+        let materialized =
+            materialize_command(ParsedAction::Command(ControlCommand::SetFileViewer {
+                open: true,
+                path: Some("docs/stage-guide.md".to_owned()),
+                line: Some(12),
+            }))
+            .expect("materialize relative viewer path");
+        match materialized {
+            ControlCommand::SetFileViewer {
+                open: true,
+                path: Some(p),
+                line: Some(12),
+            } => {
+                assert!(
+                    Path::new(&p).is_absolute(),
+                    "expected absolute path, got {p}"
+                );
+                assert!(p.ends_with("docs/stage-guide.md"), "unexpected path {p}");
+            }
+            other => panic!("unexpected materialized command: {other:?}"),
+        }
+        let tilde_mat = materialize_command(ParsedAction::Command(ControlCommand::SetFileViewer {
+            open: true,
+            path: Some("~/notes.md".to_owned()),
+            line: None,
+        }))
+        .expect("materialize tilde viewer path");
+        assert_eq!(
+            tilde_mat,
+            ControlCommand::SetFileViewer {
+                open: true,
+                path: Some("~/notes.md".to_owned()),
+                line: None,
+            }
+        );
+        // `--line` is recognized as a subcommand value flag so `--json` right after it stays a global flag.
+        assert_eq!(
+            parse_cli(
+                s(&["viewer", "open", "README.md", "--line", "9", "--json"]),
+                Some(OsString::from("/tmp/stage.sock")),
+            )
+            .expect("viewer open --line 9 --json"),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: true,
+                action: ParsedAction::Command(ControlCommand::SetFileViewer {
+                    open: true,
+                    path: Some("README.md".to_owned()),
+                    line: Some(9),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["viewer", "close"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SetFileViewer {
+                    open: false,
+                    path: None,
+                    line: None,
+                }),
+            }
+        );
+        assert_eq!(
             parse_ok(&["tour", "--step", "4"]),
             CliOutcome::Run {
                 socket: PathBuf::from("/tmp/stage.sock"),
@@ -3968,6 +4155,11 @@ mod tests {
             &["attach"],
             &["guide"],
             &["guide", "bogus"],
+            &["viewer"],
+            &["viewer", "bogus"],
+            &["viewer", "open"],
+            &["viewer", "open", "README.md", "--line", "0"],
+            &["viewer", "close", "extra"],
             &["tour", "--step", "0"],
             &["tour", "--step", "99"],
         ] {

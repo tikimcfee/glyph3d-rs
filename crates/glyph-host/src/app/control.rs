@@ -221,6 +221,9 @@ impl StageApp {
             ControlCommand::SetGuideWindow { open, section } => {
                 (self.set_guide_window_reply(id, open, section), false)
             }
+            ControlCommand::SetFileViewer { open, path, line } => {
+                (self.set_file_viewer_reply(id, open, path, line), false)
+            }
             _ => (
                 ControlResponse::err(id, "unsupported control command"),
                 false,
@@ -718,6 +721,41 @@ impl StageApp {
                     serde_json::json!({
                         "open": true,
                         "section": active_section,
+                    }),
+                )
+            }
+            Err(err) => ControlResponse::err(id, err),
+        }
+    }
+
+    fn set_file_viewer_reply(
+        &mut self,
+        id: u64,
+        open: bool,
+        path: Option<String>,
+        line: Option<u32>,
+    ) -> ControlResponse {
+        if !open {
+            self.viewer.close();
+            return ControlResponse::ok(id, serde_json::json!({ "open": false }));
+        }
+        let Some(raw_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return ControlResponse::err(id, "viewer open requires a non-empty file path");
+        };
+        if let Some(0) = line {
+            return ControlResponse::err(id, "viewer line number must be >= 1");
+        }
+        let resolved = expand_tilde_path(raw_path);
+        match self.viewer.open_local_file(&resolved, line, false) {
+            Ok(loaded) => {
+                self.prepare_viewer_open();
+                ControlResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "open": true,
+                        "path": loaded.path.display().to_string(),
+                        "mode": self.viewer.active_mode_str().unwrap_or("plain_text"),
+                        "line": self.viewer.focus_line(),
                     }),
                 )
             }

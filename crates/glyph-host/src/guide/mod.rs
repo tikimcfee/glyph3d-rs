@@ -9,9 +9,9 @@ pub mod docs;
 use glam::Vec2;
 use glyph_port::{Modifiers, MouseButton};
 use glyph_ui::{
-    build_guide, guide_content_width_px, guide_visible_lines, layout_guide_section,
-    parse_guide_markdown, slugify_heading, GuideDisplayLine, GuideLineKind, GuideModel,
-    GuideSection, GuideTabItem, ThemeTokens, UiDrawList, GUIDE_DEFAULT_SIZE,
+    build_guide, guide_content_width_px, guide_link_at, guide_visible_lines, layout_guide_section,
+    parse_guide_link_hit, parse_guide_markdown, slugify_heading, GuideDisplayLine, GuideLineKind,
+    GuideModel, GuideSection, GuideTabItem, LinkKind, ThemeTokens, UiDrawList, GUIDE_DEFAULT_SIZE,
 };
 use glyph_wm::Rect2D;
 use winit::keyboard::{Key, KeyCode, NamedKey};
@@ -24,7 +24,7 @@ const MAX_SEARCH_QUERY_CHARS: usize = 64;
 const WHEEL_SCROLL_LINES: usize = 3;
 
 /// Host action requested by [`GuideWindow`] after handling an input event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuideOutcome {
     /// Event was ignored (no redraw needed).
     Ignored,
@@ -32,6 +32,8 @@ pub enum GuideOutcome {
     Redraw,
     /// Guide window closed cleanly.
     Closed,
+    /// User clicked a hyperlink or file reference inside the Guide document.
+    OpenLink { target: LinkKind, raw: String },
 }
 
 /// Pure state machine for the native floating Stage User Guide window.
@@ -49,6 +51,7 @@ pub struct GuideWindow {
     last_draw: Option<UiDrawList>,
     last_viewport: (f32, f32),
     last_font_px: f32,
+    char_aspect: f32,
 }
 
 impl Default for GuideWindow {
@@ -80,6 +83,15 @@ impl GuideWindow {
             last_draw: None,
             last_viewport: GUIDE_DEFAULT_SIZE,
             last_font_px: ThemeTokens::dark().font_px,
+            char_aspect: glyph_ui::guide::DEFAULT_CHAR_ASPECT,
+        }
+    }
+
+    /// Update the live monospace character aspect ratio (`StageFont::aspect`) so inline link
+    /// underlines and `"guide:link:<idx>"` hit-boxes align sub-pixel-exact with rendered text.
+    pub fn set_char_aspect(&mut self, aspect: f32) {
+        if aspect.is_finite() && aspect > 0.1 && aspect <= 2.0 {
+            self.char_aspect = aspect;
         }
     }
 
@@ -560,6 +572,7 @@ impl GuideWindow {
             let visible = guide_visible_lines(win_size).max(1);
             let scroll_offset = self.scroll_offset.min(lines.len().saturating_sub(visible));
             return GuideModel {
+                char_aspect: self.char_aspect,
                 tabs,
                 active_title: active.map_or_else(|| "Guide".to_owned(), |s| s.title.clone()),
                 active_index: self.active_section,
@@ -569,6 +582,7 @@ impl GuideWindow {
                 search_match_count: 0,
                 lines,
                 scroll_offset,
+                ..GuideModel::default()
             };
         }
 
@@ -604,31 +618,29 @@ impl GuideWindow {
             });
             if count > 0 {
                 if !lines.is_empty() {
-                    lines.push(GuideDisplayLine {
-                        kind: GuideLineKind::Blank,
-                        text: String::new(),
-                    });
+                    lines.push(GuideDisplayLine::new(GuideLineKind::Blank, String::new()));
                 }
-                lines.push(GuideDisplayLine {
-                    kind: GuideLineKind::SearchSectionHeader {
+                lines.push(GuideDisplayLine::new(
+                    GuideLineKind::SearchSectionHeader {
                         section_id: sec.id.clone(),
                     },
-                    text: format!("{} ({count}) — click to open section", sec.title),
-                });
+                    format!("{} ({count}) — click to open section", sec.title),
+                ));
                 lines.extend(matched);
             }
         }
 
         if lines.is_empty() {
-            lines.push(GuideDisplayLine {
-                kind: GuideLineKind::EmptyNotice,
-                text: format!("No matches for \"{query}\". Press Esc or Ctrl+U to clear search."),
-            });
+            lines.push(GuideDisplayLine::new(
+                GuideLineKind::EmptyNotice,
+                format!("No matches for \"{query}\". Press Esc or Ctrl+U to clear search."),
+            ));
         }
 
         let visible = guide_visible_lines(win_size).max(1);
         let scroll_offset = self.scroll_offset.min(lines.len().saturating_sub(visible));
         GuideModel {
+            char_aspect: self.char_aspect,
             tabs,
             active_title: self
                 .sections
@@ -641,6 +653,7 @@ impl GuideWindow {
             search_match_count: total_matches,
             lines,
             scroll_offset,
+            ..GuideModel::default()
         }
     }
 
@@ -769,7 +782,18 @@ impl GuideWindow {
                 }
             }
             other => {
-                if let Some(sec_id) = other
+                if let Some(link_idx) = parse_guide_link_hit(other) {
+                    let win_size = self.window_size(viewport);
+                    let model = self.build_model(viewport, theme.font_px);
+                    if let Some(span) = guide_link_at(&model, win_size, link_idx) {
+                        GuideOutcome::OpenLink {
+                            target: span.target,
+                            raw: span.raw,
+                        }
+                    } else {
+                        GuideOutcome::Ignored
+                    }
+                } else if let Some(sec_id) = other
                     .strip_prefix("guide:tab:")
                     .or_else(|| other.strip_prefix("guide:jump:"))
                 {
@@ -830,11 +854,13 @@ impl GuideWindow {
             Some("guide:search:input") => CursorIcon::Text,
             Some(id)
                 if id == "guide:close"
+                    || id == "guide:nav:back"
                     || id == "guide:search:clear"
                     || id == "guide:scroll_up"
                     || id == "guide:scroll_down"
                     || id == "guide:prev_section"
                     || id == "guide:next_section"
+                    || id.starts_with("guide:link:")
                     || id.starts_with("guide:tab:")
                     || id.starts_with("guide:jump:") =>
             {
@@ -1178,5 +1204,41 @@ mod tests {
         assert!(cmds.iter().any(|c| {
             c.label == "Open User Guide" && c.command == crate::input::HostKeyCommand::ToggleGuide
         }));
+    }
+
+    #[test]
+    fn clicking_rendered_guide_link_emits_open_link_and_hover_uses_pointer_cursor() {
+        let theme = ThemeTokens::dark();
+        let mut g = GuideWindow::from_markdown(
+            "## Links\n\nSee [Architecture](docs/stage.md) and https://example.org/docs.\n",
+        );
+        g.open();
+        let (rect, dl) = g.build_draw_list(vp(), &theme);
+        let link0_pt = hit_center(rect, &dl, "guide:link:0");
+        let (consumed_mv, cursor, _) = g.handle_mouse_move(link0_pt, vp());
+        assert!(consumed_mv);
+        assert_eq!(cursor, CursorIcon::Pointer);
+
+        let (consumed, outcome) = g.handle_mouse_press(link0_pt, vp(), MouseButton::Left, &theme);
+        assert!(consumed);
+        assert!(matches!(
+            outcome,
+            GuideOutcome::OpenLink {
+                target: LinkKind::FileRef(ref f),
+                ..
+            } if f.path == "docs/stage.md"
+        ));
+        assert!(g.handle_mouse_release(MouseButton::Left));
+
+        let link1_pt = hit_center(rect, &dl, "guide:link:1");
+        let (consumed2, outcome2) = g.handle_mouse_press(link1_pt, vp(), MouseButton::Left, &theme);
+        assert!(consumed2);
+        assert_eq!(
+            outcome2,
+            GuideOutcome::OpenLink {
+                target: LinkKind::WebUrl("https://example.org/docs".to_owned()),
+                raw: "https://example.org/docs".to_owned(),
+            }
+        );
     }
 }

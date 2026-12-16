@@ -84,6 +84,7 @@ Each workspace (Workspaces `1` through `9`, switched via `Mod+1`..`9` with `Shif
 
 - **Drag title bar**: Reorder a tiled window onto another column/edge, or drag a floating window across the viewport.
 - **Drag border / corner (floating windows)**: Resize floating windows directly by dragging any edge or corner. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it. Tiled column widths adjust via `Mod+R` / `Shift+Mod+R` / `Mod+F` (or `stagectl wm width|full-width`).
+- **Clickable terminal & guide links (`Ctrl+Click` / `Cmd+Click`)**: Hold `Ctrl` or `Cmd`/`Super` over any `OSC 8` hyperlink, URL (`http(s)://`, `mailto:`), or file path (`src/main.rs:42`, `docs/stage.md#L10-L20`, `file://...`) inside a terminal to underline it and preview its target in the dock notice banner. Click to open web URLs in your default browser (or show an actionable loopback notice for remote OAuth callbacks unless `links.remote_oauth_ssh_forward` is enabled in Settings → Behavior & Dock) and open local Markdown/text files in Stage's floating File Viewer modal (or launch it directly via `stagectl viewer open <PATH> [--line N] | close`). Links inside the User Guide and File Viewer are directly clickable, with `< Back` history navigation for relative file links.
 - **Cancel active drag**: Press `Esc` while dragging to revert a dock drag or pre-drop tiled reorder; pressing `Esc` during a floating window move or resize ends the drag in place.
 
 ### Command Palette, 3D Repos & Wayland Apps
@@ -348,6 +349,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `anim.spawn_z_offset` | Window Spawn Z Offset | `-18u` | `-100000..=100000u` (UI `-200..=200u`) | Starting Z offset for newly opened window fly-in |
 | Behavior & Dock | `anim.spawn_y_offset` | Window Spawn Y Offset | `-12px` | `-100000..=100000px` (UI `-200..=200px`) | Starting Y offset for newly opened window fly-in |
 | Behavior & Dock | `anim.tab_reveal_opacity` | Tab Reveal Start Opacity | `0.55` | `0..=1` | Initial opacity (0..1) when switching to a hidden tab |
+| Behavior & Dock | `links.remote_oauth_ssh_forward` | Remote OAuth SSH Forward | `false` | `true` / `false` | Opt-in SSH loopback forwarding when clicking remote OAuth callbacks |
 <!-- END:stage-settings -->
 
 ## stagectl Reference
@@ -383,6 +385,7 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`
 | `stagectl probe <set <FILE\|-> \| set --id ID --expr EXPR --label LABEL [...] \| remove <ID> \| list>` | Manage live telemetry alert probes |
 | `stagectl settings <open [TAB] \| close>` | Open or close Stage Settings (keybindings\|colors\|geometry\|behavior) |
 | `stagectl guide <open [SECTION] \| close>` | Open or close the floating in-app Stage User Guide |
+| `stagectl viewer <open <PATH> [--line N] \| close>` | Open a local Markdown or text file in the floating viewer modal, or close it |
 | `stagectl tour [--step N]` | Run the interactive live HUD walkthrough (steps 1-6) |
 | `stagectl watch` | Stream WmEvent NDJSON lines until EOF |
 <!-- END:stagectl-verbs -->

@@ -312,6 +312,18 @@ impl StageApp {
                 "rect": [grect.x, grect.y, grect.width, grect.height],
             }));
         }
+        if self.viewer.is_open() && active_out == Some(out.id) {
+            let vrect = self.viewer.rect(out.logical_size);
+            hud_layers.push(serde_json::json!({
+                "layer_id": self.viewer_layer.0,
+                "kind": "viewer",
+                "path": self.viewer.active_path().map(|p| p.display().to_string()).unwrap_or_default(),
+                "mode": self.viewer.active_mode_str().unwrap_or(""),
+                "line": self.viewer.focus_line(),
+                "can_go_back": self.viewer.can_go_back(),
+                "rect": [vrect.x, vrect.y, vrect.width, vrect.height],
+            }));
+        }
         hud_layers
     }
 

@@ -1,0 +1,1202 @@
+//! Pure, headless-testable state machine for the native floating File / Markdown Viewer modal.
+//!
+//! Reuses `glyph_ui::guide` + `glyph_ui::markdown` directly:
+//! - Renders `.md`/`.markdown`/`.mdx` in [`DocumentMode::Markdown`] (with auto-sidebar when
+//!   multiple `##` sections exist) and other text/source files in [`DocumentMode::PlainText`]
+//!   (single pane, line-number gutter, optional `:line` highlight and initial scroll centering).
+//! - Maintains a bounded `< Back` navigation history stack (`guide:nav:back`) so clicking relative
+//!   file links inside Markdown or source files opens them in-place with one-click back navigation.
+//! - Surfaces clicked links via [`ViewerOutcome::OpenLink`] (handling both local and remote
+//!   origins cleanly without coupling to OS commands or network I/O).
+
+use std::path::{Path, PathBuf};
+
+use glam::Vec2;
+use glyph_port::{Modifiers, MouseButton};
+use glyph_ui::{
+    build_guide, guide_content_width_px_for, guide_link_at, guide_visible_lines, layout_document,
+    layout_guide_section, layout_plain_text, parse_guide_link_hit, DocumentMode, GuideDisplayLine,
+    GuideLineKind, GuideModel, GuideSection, GuideTabItem, LinkKind, ThemeTokens, UiDrawList,
+    GUIDE_DEFAULT_SIZE,
+};
+use glyph_wm::Rect2D;
+use winit::keyboard::{Key, KeyCode, NamedKey};
+use winit::window::CursorIcon;
+
+use crate::links::{load_local_viewer_file, LinkOrigin, LoadedViewerFile};
+
+const MAX_SEARCH_QUERY_CHARS: usize = 64;
+const MAX_HISTORY_DEPTH: usize = 64;
+const WHEEL_SCROLL_LINES: usize = 3;
+
+/// Host action requested by [`FileViewerWindow`] after handling an input event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewerOutcome {
+    /// Event was ignored (no redraw needed).
+    Ignored,
+    /// Visual state inside the viewer changed (redraw needed).
+    Redraw,
+    /// Viewer modal closed cleanly.
+    Closed,
+    /// User clicked a clickable link inside the currently displayed document.
+    OpenLink {
+        target: LinkKind,
+        raw: String,
+        base_dir: Option<PathBuf>,
+        origin: LinkOrigin,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ViewerDoc {
+    path: PathBuf,
+    origin: LinkOrigin,
+    mode: DocumentMode,
+    title: String,
+    subtitle: String,
+    sections: Vec<GuideSection>,
+    /// Preserved raw text for `PlainText` re-layout on window resize.
+    plain_text: Option<String>,
+    active_section: usize,
+    focus_line: Option<u32>,
+    scroll_offset: usize,
+    /// One-shot line number to center once the live viewport dimensions are known.
+    pending_center_line: Option<u32>,
+}
+
+/// Pure state machine for the native floating File / Markdown Viewer modal.
+#[derive(Clone, Debug)]
+pub struct FileViewerWindow {
+    open: bool,
+    current: Option<ViewerDoc>,
+    history: Vec<ViewerDoc>,
+    origin: Option<Vec2>,
+    drag_offset: Option<Vec2>,
+    captured_buttons: Vec<MouseButton>,
+    search_query: String,
+    search_focused: bool,
+    last_draw: Option<UiDrawList>,
+    last_viewport: (f32, f32),
+    last_font_px: f32,
+    char_aspect: f32,
+}
+
+impl Default for FileViewerWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileViewerWindow {
+    /// Create a closed File Viewer window.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            current: None,
+            history: Vec::new(),
+            origin: None,
+            drag_offset: None,
+            captured_buttons: Vec::new(),
+            search_query: String::new(),
+            search_focused: false,
+            last_draw: None,
+            last_viewport: GUIDE_DEFAULT_SIZE,
+            last_font_px: ThemeTokens::dark().font_px,
+            char_aspect: glyph_ui::guide::DEFAULT_CHAR_ASPECT,
+        }
+    }
+
+    /// Update the live monospace character aspect ratio (`StageFont::aspect`) so inline link
+    /// underlines and `"guide:link:<idx>"` hit-boxes align sub-pixel-exact with rendered text.
+    pub fn set_char_aspect(&mut self, aspect: f32) {
+        if aspect.is_finite() && aspect > 0.1 && aspect <= 2.0 {
+            self.char_aspect = aspect;
+        }
+    }
+
+    /// Whether the floating File Viewer modal is currently visible.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open && self.current.is_some()
+    }
+
+    /// Whether a floating header drag is currently active.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.is_open() && self.drag_offset.is_some()
+    }
+
+    /// Whether the viewer currently holds an active pointer button capture or header drag.
+    #[must_use]
+    pub fn has_pointer_capture(&self) -> bool {
+        !self.captured_buttons.is_empty() || self.drag_offset.is_some()
+    }
+
+    /// Whether the search input box currently has active text focus.
+    #[must_use]
+    pub const fn is_search_focused(&self) -> bool {
+        self.is_open() && self.search_focused
+    }
+
+    /// Whether `< Back` history navigation is available.
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// Path of the currently displayed file, if open.
+    #[must_use]
+    pub fn active_path(&self) -> Option<&Path> {
+        self.current.as_ref().map(|d| d.path.as_path())
+    }
+
+    /// Active document mode (`"markdown"` or `"plain_text"`), if open.
+    #[must_use]
+    pub fn active_mode_str(&self) -> Option<&'static str> {
+        self.current.as_ref().map(|d| match d.mode {
+            DocumentMode::Markdown => "markdown",
+            DocumentMode::PlainText => "plain_text",
+        })
+    }
+
+    /// Active 1-based highlighted source line, if any.
+    #[must_use]
+    pub fn focus_line(&self) -> Option<u32> {
+        self.current.as_ref().and_then(|d| d.focus_line)
+    }
+
+    /// Open a validated local file from disk, optionally pushing the previous document onto the
+    /// `< Back` history stack and centering/highlighting `line` (1-based).
+    pub fn open_local_file(
+        &mut self,
+        path: &Path,
+        line: Option<u32>,
+        push_history: bool,
+    ) -> Result<LoadedViewerFile, String> {
+        let loaded = load_local_viewer_file(path)?;
+        self.open_loaded(loaded.clone(), LinkOrigin::Local, line, push_history);
+        Ok(loaded)
+    }
+
+    /// Open already-loaded document content (local or fetched from a remote host).
+    pub fn open_loaded(
+        &mut self,
+        loaded: LoadedViewerFile,
+        origin: LinkOrigin,
+        line: Option<u32>,
+        push_history: bool,
+    ) {
+        if push_history {
+            if let Some(prev) = self.current.take() {
+                if self.history.len() >= MAX_HISTORY_DEPTH {
+                    self.history.remove(0);
+                }
+                self.history.push(prev);
+            }
+        } else {
+            self.history.clear();
+        }
+        let subtitle = match &origin {
+            LinkOrigin::Local => loaded.subtitle,
+            LinkOrigin::Remote { host } => format!("{host}:{}", loaded.subtitle),
+        };
+        let win_size = self.window_size(self.last_viewport);
+        let probe_w = guide_content_width_px_for(win_size, false);
+        let (sections, _) = layout_document(
+            loaded.mode,
+            &loaded.title,
+            &loaded.text,
+            probe_w,
+            self.last_font_px,
+        );
+        let clean_line = line.filter(|&n| n >= 1);
+        let doc = ViewerDoc {
+            path: loaded.path,
+            origin,
+            mode: loaded.mode,
+            title: loaded.title,
+            subtitle,
+            sections,
+            plain_text: (loaded.mode == DocumentMode::PlainText).then_some(loaded.text),
+            active_section: 0,
+            focus_line: clean_line,
+            scroll_offset: 0,
+            pending_center_line: clean_line,
+        };
+        self.current = Some(doc);
+        self.open = true;
+        self.search_query.clear();
+        self.search_focused = false;
+        self.last_draw = None;
+    }
+
+    /// Pop the `< Back` history stack and restore the previous document, returning `true` when
+    /// history had an entry.
+    pub fn go_back(&mut self) -> bool {
+        let Some(prev) = self.history.pop() else {
+            return false;
+        };
+        self.current = Some(prev);
+        self.search_query.clear();
+        self.search_focused = false;
+        self.last_draw = None;
+        true
+    }
+
+    /// Close the File Viewer modal and clear transient drag, capture, search, and history state.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.current = None;
+        self.history.clear();
+        self.drag_offset = None;
+        self.captured_buttons.clear();
+        self.search_query.clear();
+        self.search_focused = false;
+        self.last_draw = None;
+    }
+
+    fn close_from_pointer(&mut self) {
+        self.open = false;
+        self.current = None;
+        self.history.clear();
+        self.drag_offset = None;
+        if !self.captured_buttons.contains(&MouseButton::Left) {
+            self.captured_buttons.push(MouseButton::Left);
+        }
+        self.search_query.clear();
+        self.search_focused = false;
+        self.last_draw = None;
+    }
+
+    /// Clear transient drag, pointer capture, and search focus on OS blur or palette open.
+    pub fn on_blur(&mut self) -> bool {
+        let mut changed = false;
+        self.drag_offset = None;
+        self.captured_buttons.clear();
+        if self.search_focused {
+            self.search_focused = false;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Current floating viewer rectangle clamped inside `viewport`.
+    #[must_use]
+    pub fn rect(&self, viewport: (f32, f32)) -> Rect2D {
+        let vw = if viewport.0.is_finite() {
+            viewport.0.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if viewport.1.is_finite() {
+            viewport.1.max(1.0)
+        } else {
+            1.0
+        };
+        let w = GUIDE_DEFAULT_SIZE.0.min((vw - 40.0).max(260.0)).min(vw);
+        let h = GUIDE_DEFAULT_SIZE.1.min((vh - 56.0).max(240.0)).min(vh);
+        let max_x = (vw - w).max(0.0);
+        let max_y = (vh - h).max(0.0);
+        let (x, y) = match self.origin {
+            Some(pos) => (pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)),
+            None => (((vw - w) * 0.5).max(0.0), ((vh - h) * 0.5).max(0.0)),
+        };
+        Rect2D::new(x, y, w, h)
+    }
+
+    fn window_size(&self, viewport: (f32, f32)) -> (f32, f32) {
+        let r = self.rect(viewport);
+        (r.width, r.height)
+    }
+
+    fn apply_pending_center(&mut self, viewport: (f32, f32), font_px: f32) {
+        let Some(target_line) = self.current.as_ref().and_then(|d| d.pending_center_line) else {
+            return;
+        };
+        let win_size = self.window_size(viewport);
+        let model = self.build_model(viewport, font_px);
+        let visible = guide_visible_lines(win_size).max(1);
+        let max_s = model.lines.len().saturating_sub(visible);
+        let hit_idx = model
+            .lines
+            .iter()
+            .position(|l| l.source_line == Some(target_line))
+            .unwrap_or_else(|| {
+                // For Markdown (no 1:1 source gutter), estimate proportionally by line number.
+                (target_line.saturating_sub(1) as usize).min(max_s)
+            });
+        let centered = hit_idx.saturating_sub(visible / 3).min(max_s);
+        if let Some(doc) = self.current.as_mut() {
+            doc.scroll_offset = centered;
+            doc.pending_center_line = None;
+        }
+    }
+
+    fn build_model(&self, viewport: (f32, f32), font_px: f32) -> GuideModel {
+        let Some(doc) = self.current.as_ref() else {
+            return GuideModel::default();
+        };
+        let win_size = self.window_size(viewport);
+        let show_sidebar = doc.mode == DocumentMode::Markdown && doc.sections.len() > 1;
+        let content_w = guide_content_width_px_for(win_size, show_sidebar);
+        let query = self.search_query.trim();
+
+        let make_plain_lines = || {
+            doc.plain_text
+                .as_deref()
+                .map(|src| layout_plain_text(src, content_w, font_px))
+                .unwrap_or_default()
+        };
+
+        if query.is_empty() {
+            let lines = match doc.mode {
+                DocumentMode::PlainText => make_plain_lines(),
+                DocumentMode::Markdown => doc
+                    .sections
+                    .get(doc.active_section)
+                    .map(|s| layout_guide_section(s, content_w, font_px))
+                    .unwrap_or_default(),
+            };
+            let tabs = doc
+                .sections
+                .iter()
+                .enumerate()
+                .map(|(i, s)| GuideTabItem {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    active: i == doc.active_section,
+                    match_count: None,
+                })
+                .collect();
+            let visible = guide_visible_lines(win_size).max(1);
+            let scroll_offset = doc.scroll_offset.min(lines.len().saturating_sub(visible));
+            let active_title = match doc.mode {
+                DocumentMode::PlainText => doc.title.clone(),
+                DocumentMode::Markdown => doc
+                    .sections
+                    .get(doc.active_section)
+                    .map_or_else(|| doc.title.clone(), |s| s.title.clone()),
+            };
+            return GuideModel {
+                window_title: doc.title.clone(),
+                subtitle: doc.subtitle.clone(),
+                show_sidebar: Some(show_sidebar),
+                can_go_back: !self.history.is_empty(),
+                focus_line: doc.focus_line,
+                char_aspect: self.char_aspect,
+                tabs,
+                active_title,
+                active_index: doc.active_section,
+                section_count: doc.sections.len(),
+                search_query: self.search_query.clone(),
+                search_focused: self.search_focused,
+                search_match_count: 0,
+                lines,
+                scroll_offset,
+            };
+        }
+
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let mut lines: Vec<GuideDisplayLine> = Vec::new();
+        let mut tabs: Vec<GuideTabItem> = Vec::with_capacity(doc.sections.len());
+        let mut total_matches = 0usize;
+
+        match doc.mode {
+            DocumentMode::PlainText => {
+                let matched: Vec<GuideDisplayLine> = make_plain_lines()
+                    .into_iter()
+                    .filter(|line| {
+                        let hay = line.text.to_ascii_lowercase();
+                        tokens.iter().all(|tok| hay.contains(tok.as_str()))
+                    })
+                    .collect();
+                total_matches = matched.len();
+                lines.extend(matched);
+                if let Some(sec) = doc.sections.first() {
+                    tabs.push(GuideTabItem {
+                        id: sec.id.clone(),
+                        title: sec.title.clone(),
+                        active: true,
+                        match_count: Some(total_matches),
+                    });
+                }
+            }
+            DocumentMode::Markdown => {
+                for (idx, sec) in doc.sections.iter().enumerate() {
+                    let sec_lines = layout_guide_section(sec, content_w, font_px);
+                    let matched: Vec<GuideDisplayLine> = sec_lines
+                        .into_iter()
+                        .filter(|line| {
+                            if matches!(line.kind, GuideLineKind::Blank | GuideLineKind::Rule)
+                                || line.text.is_empty()
+                            {
+                                return false;
+                            }
+                            let hay = format!("{} {}", sec.title, line.text).to_ascii_lowercase();
+                            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+                        })
+                        .collect();
+                    let count = matched.len();
+                    total_matches += count;
+                    tabs.push(GuideTabItem {
+                        id: sec.id.clone(),
+                        title: sec.title.clone(),
+                        active: idx == doc.active_section,
+                        match_count: Some(count),
+                    });
+                    if count > 0 {
+                        if !lines.is_empty() {
+                            lines.push(GuideDisplayLine::new(GuideLineKind::Blank, ""));
+                        }
+                        if doc.sections.len() > 1 {
+                            lines.push(GuideDisplayLine::new(
+                                GuideLineKind::SearchSectionHeader {
+                                    section_id: sec.id.clone(),
+                                },
+                                format!("{} ({count}) — click to open section", sec.title),
+                            ));
+                        }
+                        lines.extend(matched);
+                    }
+                }
+            }
+        }
+
+        if lines.is_empty() {
+            lines.push(GuideDisplayLine::new(
+                GuideLineKind::EmptyNotice,
+                format!("No matches for \"{query}\". Press Esc or Ctrl+U to clear search."),
+            ));
+        }
+
+        let visible = guide_visible_lines(win_size).max(1);
+        let scroll_offset = doc.scroll_offset.min(lines.len().saturating_sub(visible));
+        GuideModel {
+            window_title: doc.title.clone(),
+            subtitle: doc.subtitle.clone(),
+            show_sidebar: Some(show_sidebar),
+            can_go_back: !self.history.is_empty(),
+            focus_line: doc.focus_line,
+            char_aspect: self.char_aspect,
+            tabs,
+            active_title: doc.title.clone(),
+            active_index: doc.active_section,
+            section_count: doc.sections.len(),
+            search_query: self.search_query.clone(),
+            search_focused: self.search_focused,
+            search_match_count: total_matches,
+            lines,
+            scroll_offset,
+        }
+    }
+
+    fn max_scroll_for(&self, viewport: (f32, f32), font_px: f32) -> usize {
+        let model = self.build_model(viewport, font_px);
+        let visible = guide_visible_lines(self.window_size(viewport)).max(1);
+        model.lines.len().saturating_sub(visible)
+    }
+
+    fn step_section(&mut self, delta: isize) {
+        let Some(doc) = self.current.as_mut() else {
+            return;
+        };
+        if doc.sections.len() <= 1 {
+            return;
+        }
+        let next = if delta < 0 {
+            doc.active_section.saturating_sub(delta.unsigned_abs())
+        } else {
+            (doc.active_section + delta as usize).min(doc.sections.len() - 1)
+        };
+        if next != doc.active_section || !self.search_query.is_empty() {
+            doc.active_section = next;
+            doc.scroll_offset = 0;
+            self.search_query.clear();
+            self.search_focused = false;
+        }
+    }
+
+    /// Whether a key press while the File Viewer is open should be routed to it.
+    #[must_use]
+    pub fn handles_key(
+        &self,
+        code: Option<KeyCode>,
+        logical: &Key,
+        text: Option<&str>,
+        mods: Modifiers,
+    ) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        if mods.ctrl && !mods.alt && !mods.super_key {
+            return matches!(code, Some(KeyCode::KeyF | KeyCode::KeyU));
+        }
+        if mods.alt && !mods.ctrl && !mods.super_key {
+            return code == Some(KeyCode::ArrowLeft)
+                || matches!(logical, Key::Named(NamedKey::ArrowLeft));
+        }
+        if mods.ctrl || mods.alt || mods.super_key {
+            return false;
+        }
+        let is_nav = matches!(
+            code,
+            Some(
+                KeyCode::ArrowUp
+                    | KeyCode::ArrowDown
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Tab
+                    | KeyCode::Escape
+            )
+        ) || matches!(
+            logical,
+            Key::Named(
+                NamedKey::ArrowUp
+                    | NamedKey::ArrowDown
+                    | NamedKey::PageUp
+                    | NamedKey::PageDown
+                    | NamedKey::Home
+                    | NamedKey::End
+                    | NamedKey::Tab
+                    | NamedKey::Escape
+            )
+        );
+        if is_nav {
+            return true;
+        }
+        if !self.search_focused
+            && self.can_go_back()
+            && (code == Some(KeyCode::Backspace)
+                || matches!(logical, Key::Named(NamedKey::Backspace)))
+        {
+            return true;
+        }
+        if let Some(t) = crate::input::typed_text(logical, text) {
+            if t == "/" || self.search_focused {
+                return true;
+            }
+        }
+        if self.search_focused
+            && (matches!(
+                code,
+                Some(KeyCode::Backspace | KeyCode::Enter | KeyCode::NumpadEnter)
+            ) || matches!(logical, Key::Named(NamedKey::Backspace | NamedKey::Enter)))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Handle one keyboard press while the File Viewer is open.
+    pub fn handle_key_event(
+        &mut self,
+        code: Option<KeyCode>,
+        logical: &Key,
+        text: Option<&str>,
+        mods: Modifiers,
+        viewport: (f32, f32),
+        theme: &ThemeTokens,
+    ) -> ViewerOutcome {
+        if !self.is_open() {
+            return ViewerOutcome::Ignored;
+        }
+        self.last_viewport = viewport;
+        self.last_font_px = theme.font_px;
+
+        // Bare Escape: clear search query first, then close viewer.
+        if (code == Some(KeyCode::Escape) || matches!(logical, Key::Named(NamedKey::Escape)))
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && !mods.super_key
+        {
+            if !self.search_query.is_empty() {
+                self.search_query.clear();
+                if let Some(doc) = self.current.as_mut() {
+                    doc.scroll_offset = 0;
+                }
+                self.search_focused = false;
+                return ViewerOutcome::Redraw;
+            }
+            self.close();
+            return ViewerOutcome::Closed;
+        }
+
+        // Alt+Left navigates back in viewer history.
+        if mods.alt && !mods.ctrl && !mods.super_key {
+            if code == Some(KeyCode::ArrowLeft)
+                || matches!(logical, Key::Named(NamedKey::ArrowLeft))
+            {
+                return if self.go_back() {
+                    ViewerOutcome::Redraw
+                } else {
+                    ViewerOutcome::Ignored
+                };
+            }
+            return ViewerOutcome::Ignored;
+        }
+
+        // Ctrl+F focuses search; Ctrl+U clears search.
+        if mods.ctrl && !mods.alt && !mods.super_key {
+            if code == Some(KeyCode::KeyF) {
+                self.search_focused = true;
+                return ViewerOutcome::Redraw;
+            }
+            if code == Some(KeyCode::KeyU) {
+                self.search_focused = true;
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    if let Some(doc) = self.current.as_mut() {
+                        doc.scroll_offset = 0;
+                    }
+                }
+                return ViewerOutcome::Redraw;
+            }
+            return ViewerOutcome::Ignored;
+        }
+        if mods.ctrl || mods.alt || mods.super_key {
+            return ViewerOutcome::Ignored;
+        }
+
+        // Backspace outside search navigates back in history.
+        if !self.search_focused
+            && (code == Some(KeyCode::Backspace)
+                || matches!(logical, Key::Named(NamedKey::Backspace)))
+        {
+            return if self.go_back() {
+                ViewerOutcome::Redraw
+            } else {
+                ViewerOutcome::Ignored
+            };
+        }
+
+        if code == Some(KeyCode::Tab) || matches!(logical, Key::Named(NamedKey::Tab)) {
+            let prev = self.current.as_ref().map(|d| d.active_section);
+            self.step_section(if mods.shift { -1 } else { 1 });
+            return if self.current.as_ref().map(|d| d.active_section) != prev {
+                ViewerOutcome::Redraw
+            } else {
+                ViewerOutcome::Ignored
+            };
+        }
+
+        // Scroll navigation.
+        let win_size = self.window_size(viewport);
+        let visible = guide_visible_lines(win_size).max(1);
+        let page = visible.saturating_sub(2).max(1);
+        let max_s = self.max_scroll_for(viewport, theme.font_px);
+        let cur_scroll = self.current.as_ref().map_or(0, |d| d.scroll_offset);
+        let mut next_scroll = cur_scroll;
+        let mut scroll_key = true;
+
+        if code == Some(KeyCode::ArrowUp) || matches!(logical, Key::Named(NamedKey::ArrowUp)) {
+            next_scroll = cur_scroll.saturating_sub(1);
+        } else if code == Some(KeyCode::ArrowDown)
+            || matches!(logical, Key::Named(NamedKey::ArrowDown))
+        {
+            next_scroll = (cur_scroll + 1).min(max_s);
+        } else if code == Some(KeyCode::PageUp) || matches!(logical, Key::Named(NamedKey::PageUp)) {
+            next_scroll = cur_scroll.saturating_sub(page);
+        } else if code == Some(KeyCode::PageDown)
+            || matches!(logical, Key::Named(NamedKey::PageDown))
+        {
+            next_scroll = (cur_scroll + page).min(max_s);
+        } else if code == Some(KeyCode::Home) || matches!(logical, Key::Named(NamedKey::Home)) {
+            next_scroll = 0;
+        } else if code == Some(KeyCode::End) || matches!(logical, Key::Named(NamedKey::End)) {
+            next_scroll = max_s;
+        } else {
+            scroll_key = false;
+        }
+        if scroll_key {
+            if let Some(doc) = self.current.as_mut() {
+                doc.scroll_offset = next_scroll;
+            }
+            return if next_scroll != cur_scroll {
+                ViewerOutcome::Redraw
+            } else {
+                ViewerOutcome::Ignored
+            };
+        }
+
+        if self.search_focused
+            && (matches!(code, Some(KeyCode::Enter | KeyCode::NumpadEnter))
+                || matches!(logical, Key::Named(NamedKey::Enter)))
+        {
+            self.search_focused = false;
+            return ViewerOutcome::Redraw;
+        }
+        if self.search_focused
+            && (code == Some(KeyCode::Backspace)
+                || matches!(logical, Key::Named(NamedKey::Backspace)))
+        {
+            if self.search_query.pop().is_some() {
+                if let Some(doc) = self.current.as_mut() {
+                    doc.scroll_offset = 0;
+                }
+                return ViewerOutcome::Redraw;
+            }
+            return ViewerOutcome::Ignored;
+        }
+
+        if let Some(t) = crate::input::typed_text(logical, text) {
+            if !self.search_focused && t == "/" {
+                self.search_focused = true;
+                return ViewerOutcome::Redraw;
+            }
+            if self.search_focused {
+                return self.handle_text(&t);
+            }
+        }
+        ViewerOutcome::Ignored
+    }
+
+    /// Append committed text / IME input into the active viewer search bar.
+    pub fn handle_text(&mut self, text: &str) -> ViewerOutcome {
+        if !self.is_search_focused() || text.is_empty() {
+            return ViewerOutcome::Ignored;
+        }
+        let mut changed = false;
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if self.search_query.chars().count() >= MAX_SEARCH_QUERY_CHARS {
+                break;
+            }
+            self.search_query.push(ch);
+            changed = true;
+        }
+        if changed {
+            if let Some(doc) = self.current.as_mut() {
+                doc.scroll_offset = 0;
+            }
+            ViewerOutcome::Redraw
+        } else {
+            ViewerOutcome::Ignored
+        }
+    }
+
+    /// Build the floating File Viewer draw list and cache it for hit-testing.
+    pub fn build_draw_list(
+        &mut self,
+        viewport: (f32, f32),
+        theme: &ThemeTokens,
+    ) -> (Rect2D, UiDrawList) {
+        self.last_viewport = viewport;
+        self.last_font_px = theme.font_px;
+        self.apply_pending_center(viewport, theme.font_px);
+        let rect = self.rect(viewport);
+        let model = self.build_model(viewport, theme.font_px);
+        if let Some(doc) = self.current.as_mut() {
+            doc.scroll_offset = model.scroll_offset;
+        }
+        let dl = build_guide(&model, (rect.width, rect.height), theme);
+        self.last_draw = Some(dl.clone());
+        (rect, dl)
+    }
+
+    /// Handle a mouse button press at output-local `pt`.
+    pub fn handle_mouse_press(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+        button: MouseButton,
+        theme: &ThemeTokens,
+    ) -> (bool, ViewerOutcome) {
+        if !self.is_open() {
+            return (false, ViewerOutcome::Ignored);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            if self.search_focused {
+                self.search_focused = false;
+                return (false, ViewerOutcome::Redraw);
+            }
+            return (false, ViewerOutcome::Ignored);
+        }
+
+        if !self.captured_buttons.contains(&button) {
+            self.captured_buttons.push(button);
+        }
+        if button != MouseButton::Left {
+            return (true, ViewerOutcome::Ignored);
+        }
+
+        if self.last_draw.is_none() {
+            let _ = self.build_draw_list(viewport, theme);
+        }
+        let hit = self
+            .last_draw
+            .as_ref()
+            .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y).map(str::to_owned));
+        let Some(hit_id) = hit else {
+            if self.search_focused {
+                self.search_focused = false;
+                return (true, ViewerOutcome::Redraw);
+            }
+            return (true, ViewerOutcome::Ignored);
+        };
+
+        let outcome = match hit_id.as_str() {
+            "guide:close" => {
+                self.close_from_pointer();
+                ViewerOutcome::Closed
+            }
+            "guide:nav:back" => {
+                if self.go_back() {
+                    ViewerOutcome::Redraw
+                } else {
+                    ViewerOutcome::Ignored
+                }
+            }
+            "guide:header" => {
+                self.drag_offset = Some(pt - Vec2::new(rect.x, rect.y));
+                self.search_focused = false;
+                ViewerOutcome::Redraw
+            }
+            "guide:search:input" => {
+                self.search_focused = true;
+                ViewerOutcome::Redraw
+            }
+            "guide:search:clear" => {
+                self.search_query.clear();
+                if let Some(doc) = self.current.as_mut() {
+                    doc.scroll_offset = 0;
+                }
+                self.search_focused = true;
+                ViewerOutcome::Redraw
+            }
+            "guide:scroll_up" => {
+                let Some(doc) = self.current.as_mut() else {
+                    return (true, ViewerOutcome::Ignored);
+                };
+                let prev = doc.scroll_offset;
+                doc.scroll_offset = doc.scroll_offset.saturating_sub(WHEEL_SCROLL_LINES);
+                if doc.scroll_offset != prev {
+                    ViewerOutcome::Redraw
+                } else {
+                    ViewerOutcome::Ignored
+                }
+            }
+            "guide:scroll_down" => {
+                let max_s = self.max_scroll_for(viewport, theme.font_px);
+                let Some(doc) = self.current.as_mut() else {
+                    return (true, ViewerOutcome::Ignored);
+                };
+                let prev = doc.scroll_offset;
+                doc.scroll_offset = (doc.scroll_offset + WHEEL_SCROLL_LINES).min(max_s);
+                if doc.scroll_offset != prev {
+                    ViewerOutcome::Redraw
+                } else {
+                    ViewerOutcome::Ignored
+                }
+            }
+            "guide:prev_section" => {
+                let prev = self.current.as_ref().map(|d| d.active_section);
+                let had_q = !self.search_query.is_empty();
+                self.step_section(-1);
+                if self.current.as_ref().map(|d| d.active_section) != prev || had_q {
+                    ViewerOutcome::Redraw
+                } else {
+                    ViewerOutcome::Ignored
+                }
+            }
+            "guide:next_section" => {
+                let prev = self.current.as_ref().map(|d| d.active_section);
+                let had_q = !self.search_query.is_empty();
+                self.step_section(1);
+                if self.current.as_ref().map(|d| d.active_section) != prev || had_q {
+                    ViewerOutcome::Redraw
+                } else {
+                    ViewerOutcome::Ignored
+                }
+            }
+            other => {
+                if let Some(link_idx) = parse_guide_link_hit(other) {
+                    let win_size = self.window_size(viewport);
+                    let model = self.build_model(viewport, theme.font_px);
+                    if let Some(span) = guide_link_at(&model, win_size, link_idx) {
+                        let base_dir = self
+                            .current
+                            .as_ref()
+                            .and_then(|d| d.path.parent().map(Path::to_path_buf));
+                        let origin = self
+                            .current
+                            .as_ref()
+                            .map_or(LinkOrigin::Local, |d| d.origin.clone());
+                        ViewerOutcome::OpenLink {
+                            target: span.target,
+                            raw: span.raw,
+                            base_dir,
+                            origin,
+                        }
+                    } else {
+                        ViewerOutcome::Ignored
+                    }
+                } else if let Some(sec_id) = other
+                    .strip_prefix("guide:tab:")
+                    .or_else(|| other.strip_prefix("guide:jump:"))
+                {
+                    if let Some(doc) = self.current.as_mut() {
+                        if let Some(idx) = doc.sections.iter().position(|s| s.id == sec_id) {
+                            doc.active_section = idx;
+                            doc.scroll_offset = 0;
+                            self.search_query.clear();
+                            self.search_focused = false;
+                            ViewerOutcome::Redraw
+                        } else {
+                            ViewerOutcome::Ignored
+                        }
+                    } else {
+                        ViewerOutcome::Ignored
+                    }
+                } else {
+                    ViewerOutcome::Ignored
+                }
+            }
+        };
+        (true, outcome)
+    }
+
+    /// Handle cursor motion while the File Viewer is open.
+    pub fn handle_mouse_move(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+    ) -> (bool, CursorIcon, bool) {
+        if !self.is_open() {
+            return (false, CursorIcon::Default, false);
+        }
+        if let Some(offset) = self.drag_offset {
+            let rect = self.rect(viewport);
+            let max_x = (viewport.0 - rect.width).max(0.0);
+            let max_y = (viewport.1 - rect.height).max(0.0);
+            let next_pos = Vec2::new(
+                (pt.x - offset.x).clamp(0.0, max_x),
+                (pt.y - offset.y).clamp(0.0, max_y),
+            );
+            let changed = self
+                .origin
+                .is_none_or(|old| (old - next_pos).length() > 0.1);
+            self.origin = Some(next_pos);
+            return (true, CursorIcon::Grabbing, changed);
+        }
+        if !self.captured_buttons.is_empty() {
+            return (true, CursorIcon::Default, false);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            return (false, CursorIcon::Default, false);
+        }
+        let hit = self
+            .last_draw
+            .as_ref()
+            .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y));
+        let cursor = match hit {
+            Some("guide:header") => CursorIcon::Grab,
+            Some("guide:search:input") => CursorIcon::Text,
+            Some(id)
+                if id == "guide:close"
+                    || id == "guide:nav:back"
+                    || id == "guide:search:clear"
+                    || id == "guide:scroll_up"
+                    || id == "guide:scroll_down"
+                    || id == "guide:prev_section"
+                    || id == "guide:next_section"
+                    || id.starts_with("guide:link:")
+                    || id.starts_with("guide:tab:")
+                    || id.starts_with("guide:jump:") =>
+            {
+                CursorIcon::Pointer
+            }
+            _ => CursorIcon::Default,
+        };
+        (true, cursor, false)
+    }
+
+    /// Handle mouse button release; returns `true` when the viewer consumed the release.
+    pub fn handle_mouse_release(&mut self, button: MouseButton) -> bool {
+        let mut consumed = false;
+        if let Some(pos) = self.captured_buttons.iter().position(|&b| b == button) {
+            self.captured_buttons.swap_remove(pos);
+            consumed = true;
+        }
+        if button == MouseButton::Left && self.drag_offset.take().is_some() {
+            consumed = true;
+        }
+        if !self.is_open() && self.captured_buttons.is_empty() {
+            self.drag_offset = None;
+        }
+        consumed
+    }
+
+    /// Handle scroll wheel inside the File Viewer window.
+    pub fn handle_scroll(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+        dy: f32,
+        theme: &ThemeTokens,
+    ) -> (bool, bool) {
+        if !self.is_open() {
+            return (false, false);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            return (false, false);
+        }
+        let max_s = self.max_scroll_for(viewport, theme.font_px);
+        let Some(doc) = self.current.as_mut() else {
+            return (true, false);
+        };
+        let prev = doc.scroll_offset;
+        if dy < 0.0 {
+            doc.scroll_offset = (doc.scroll_offset + WHEEL_SCROLL_LINES).min(max_s);
+        } else if dy > 0.0 {
+            doc.scroll_offset = doc.scroll_offset.saturating_sub(WHEEL_SCROLL_LINES);
+        }
+        (true, doc.scroll_offset != prev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glyph_ui::validate_draw_list;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "glyph-host-viewer-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn hit_center(rect: Rect2D, dl: &UiDrawList, id: &str) -> Vec2 {
+        let hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == id)
+            .unwrap_or_else(|| panic!("missing hit box {id}"));
+        Vec2::new(
+            rect.x + hb.rect[0] + hb.rect[2] * 0.5,
+            rect.y + hb.rect[1] + hb.rect[3] * 0.5,
+        )
+    }
+
+    #[test]
+    fn viewer_opens_markdown_and_plain_text_centers_line_and_navigates_links_with_back_history() {
+        let dir = unique_dir("nav");
+        let md_path = dir.join("README.md");
+        let rs_path = dir.join("lib.rs");
+        fs::write(
+            &md_path,
+            "# Notes\n\nSee [Library](lib.rs:45) and [Site](https://example.org/docs).\n",
+        )
+        .expect("write md");
+        let rs_src: String = (1..=80).map(|i| format!("let line_{i} = {i};\n")).collect();
+        fs::write(&rs_path, rs_src).expect("write rs");
+
+        let theme = ThemeTokens::dark();
+        let vp = (1600.0, 1000.0);
+        let mut viewer = FileViewerWindow::new();
+        viewer
+            .open_local_file(&md_path, None, false)
+            .expect("open md");
+        assert!(viewer.is_open());
+        assert_eq!(viewer.active_mode_str(), Some("markdown"));
+        assert!(!viewer.can_go_back());
+
+        let (rect, dl) = viewer.build_draw_list(vp, &theme);
+        validate_draw_list(&dl).expect("valid viewer markdown draw list");
+        let link0 = hit_center(rect, &dl, "guide:link:0");
+        let (consumed, outcome) = viewer.handle_mouse_press(link0, vp, MouseButton::Left, &theme);
+        assert!(consumed);
+        let ViewerOutcome::OpenLink {
+            target: LinkKind::FileRef(fref),
+            base_dir,
+            ..
+        } = outcome
+        else {
+            panic!("expected OpenLink FileRef, got {outcome:?}");
+        };
+        assert_eq!(fref.path, "lib.rs");
+        assert_eq!(fref.line, Some(45));
+        assert!(viewer.handle_mouse_release(MouseButton::Left));
+
+        // Open linked file pushing README.md onto history stack.
+        let next_path = base_dir.expect("base_dir").join(&fref.path);
+        viewer
+            .open_local_file(&next_path, fref.line, true)
+            .expect("open lib.rs");
+        assert_eq!(viewer.active_mode_str(), Some("plain_text"));
+        assert_eq!(viewer.focus_line(), Some(45));
+        assert!(viewer.can_go_back());
+
+        let (rect2, dl2) = viewer.build_draw_list(vp, &theme);
+        validate_draw_list(&dl2).expect("valid viewer plain_text draw list");
+        // Verify scroll auto-centered around line 45 (not stuck at 0).
+        let scroll = viewer.current.as_ref().expect("doc").scroll_offset;
+        assert!(
+            scroll > 10 && scroll < 45,
+            "expected centered scroll, got {scroll}"
+        );
+
+        // Click `< Back` button to return to README.md.
+        let back_pt = hit_center(rect2, &dl2, "guide:nav:back");
+        let (consumed, outcome) = viewer.handle_mouse_press(back_pt, vp, MouseButton::Left, &theme);
+        assert!(consumed);
+        assert_eq!(outcome, ViewerOutcome::Redraw);
+        assert_eq!(viewer.active_mode_str(), Some("markdown"));
+        assert!(!viewer.can_go_back());
+
+        // Pending `:line` centering must defer until `build_draw_list` runs with the live
+        // viewport & font_px (not prematurely consume using default 860x620 / 13px).
+        let mut small_viewer = FileViewerWindow::new();
+        small_viewer
+            .open_local_file(&rs_path, Some(45), false)
+            .expect("open lib.rs");
+        assert_eq!(
+            small_viewer
+                .current
+                .as_ref()
+                .and_then(|d| d.pending_center_line),
+            Some(45),
+            "pending_center_line must stay deferred until live build_draw_list"
+        );
+        let mut big_font_theme = ThemeTokens::dark();
+        big_font_theme.font_px = 16.0;
+        let small_vp = (520.0, 380.0);
+        let (_sr, sdl) = small_viewer.build_draw_list(small_vp, &big_font_theme);
+        validate_draw_list(&sdl).expect("valid small-viewport draw list");
+        assert_eq!(
+            small_viewer
+                .current
+                .as_ref()
+                .and_then(|d| d.pending_center_line),
+            None
+        );
+        let visible_small = guide_visible_lines(small_viewer.window_size(small_vp)).max(1);
+        let scroll_small = small_viewer.current.as_ref().expect("doc").scroll_offset;
+        assert!(
+            44 >= scroll_small && 44 < scroll_small + visible_small,
+            "line 45 (idx 44) must be inside visible window {scroll_small}..{}",
+            scroll_small + visible_small
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

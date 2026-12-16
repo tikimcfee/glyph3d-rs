@@ -791,6 +791,7 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::SaveState
         | ControlCommand::TogglePalette { .. }
         | ControlCommand::SetGuideWindow { .. }
+        | ControlCommand::SetFileViewer { .. }
         | ControlCommand::SubscribeEvents => None,
     }
 }

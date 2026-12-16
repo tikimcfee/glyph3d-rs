@@ -807,6 +807,81 @@ fn reset_camera_save_state_palette_and_guide_window_commands_work() {
         .as_array()
         .expect("hud_layers array");
     assert!(!layers2.iter().any(|l| l["kind"] == "guide"));
+
+    // File Viewer modal opens local Markdown & source files, reports `kind: "viewer"` in SurfaceTree,
+    // yields Settings focus, rejects missing/binary files cleanly, and closes cleanly.
+    let md_file = dir.0.join("notes.md");
+    std::fs::write(&md_file, "# Hello\n\nBody text.\n").expect("write notes.md");
+    let rs_file = dir.0.join("sample.rs");
+    std::fs::write(&rs_file, "fn a() {}\nfn b() {}\nfn c() {}\n").expect("write sample.rs");
+    let bin_file = dir.0.join("data.bin");
+    std::fs::write(&bin_file, b"hello\0world").expect("write data.bin");
+
+    let (r_view, m_view) = send(
+        &mut app,
+        ControlCommand::SetFileViewer {
+            open: true,
+            path: Some(rs_file.display().to_string()),
+            line: Some(2),
+        },
+    );
+    assert!(m_view && r_view.ok);
+    assert_eq!(ok(&r_view)["open"], true);
+    assert_eq!(ok(&r_view)["mode"], "plain_text");
+    assert_eq!(ok(&r_view)["line"], 2);
+    assert!(app.viewer.is_open());
+
+    let (r_tree_v, _) = send(&mut app, ControlCommand::SurfaceTree);
+    let layers_v = ok(&r_tree_v)["outputs"][0]["hud_layers"]
+        .as_array()
+        .expect("hud_layers array");
+    let viewer_layer = layers_v
+        .iter()
+        .find(|l| l["kind"] == "viewer")
+        .expect("viewer layer present in SurfaceTree");
+    assert_eq!(viewer_layer["mode"], "plain_text");
+    assert_eq!(viewer_layer["line"], 2);
+
+    // Binary file returns an error without closing the currently open file.
+    let (r_bin, m_bin) = send(
+        &mut app,
+        ControlCommand::SetFileViewer {
+            open: true,
+            path: Some(bin_file.display().to_string()),
+            line: None,
+        },
+    );
+    assert!(!r_bin.ok && !m_bin);
+    assert!(app.viewer.is_open());
+
+    // Markdown file switches cleanly to markdown mode.
+    let (r_md, m_md) = send(
+        &mut app,
+        ControlCommand::SetFileViewer {
+            open: true,
+            path: Some(md_file.display().to_string()),
+            line: None,
+        },
+    );
+    assert!(m_md && r_md.ok);
+    assert_eq!(ok(&r_md)["mode"], "markdown");
+
+    // Closing removes the viewer layer from SurfaceTree.
+    let (r_vclose, m_vclose) = send(
+        &mut app,
+        ControlCommand::SetFileViewer {
+            open: false,
+            path: None,
+            line: None,
+        },
+    );
+    assert!(m_vclose && ok(&r_vclose)["open"] == false);
+    assert!(!app.viewer.is_open());
+    let (r_tree_v2, _) = send(&mut app, ControlCommand::SurfaceTree);
+    let layers_v2 = ok(&r_tree_v2)["outputs"][0]["hud_layers"]
+        .as_array()
+        .expect("hud_layers array");
+    assert!(!layers_v2.iter().any(|l| l["kind"] == "viewer"));
 }
 
 #[cfg(unix)]

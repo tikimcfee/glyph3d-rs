@@ -10,6 +10,7 @@ mod frame;
 mod hud;
 mod input;
 mod inspect;
+mod links;
 mod output;
 mod plugins;
 mod remote_stream;
@@ -58,11 +59,12 @@ use crate::dock::{
 };
 use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
-use crate::guide::{GuideOutcome, GuideWindow};
+use crate::guide::GuideWindow;
 use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
 use crate::keybinds::{KeybindAction, KeybindRegistry};
 use crate::kill_arm::{ArmedBy, ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
+use crate::links::{open_url_locally, RemoteFileFetcher, RemoteLoopbackBridge, SshLoopbackBridge};
 use crate::live_config::{
     format_dock_patch_bytes, format_live_config_bytes, read_bounded_regular_file,
     write_private_config_bytes, ShaderFileChange, StageLiveConfig, StageWatchers,
@@ -87,6 +89,7 @@ use crate::state_store::{
     resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
     WindowBinding, WindowBindingKind,
 };
+use crate::viewer::FileViewerWindow;
 use crate::{StageModKey, StageOptions};
 
 use self::config::default_live_config_path;
@@ -166,6 +169,14 @@ pub struct StageApp {
     settings_layer: LayerSurfaceId,
     guide: GuideWindow,
     guide_layer: LayerSurfaceId,
+    viewer: FileViewerWindow,
+    viewer_layer: LayerSurfaceId,
+    hovered_link: Option<links::HoveredTerminalLink>,
+    hovered_link_gen: u64,
+    link_click_captured: bool,
+    remote_file_fetcher: Option<Box<dyn RemoteFileFetcher>>,
+    loopback_bridge: Box<dyn RemoteLoopbackBridge>,
+    url_opener: fn(&str) -> Result<(), String>,
     launcher: AppLauncher,
     metrics: StageMetrics,
     diagnostics: StageDiagnostics,
@@ -270,6 +281,14 @@ impl StageApp {
             settings_layer: LayerSurfaceId(u64::MAX - 2),
             guide: GuideWindow::new(),
             guide_layer: LayerSurfaceId(u64::MAX - 3),
+            viewer: FileViewerWindow::new(),
+            viewer_layer: LayerSurfaceId(u64::MAX - 4),
+            hovered_link: None,
+            hovered_link_gen: 0,
+            link_click_captured: false,
+            remote_file_fetcher: None,
+            loopback_bridge: Box::new(SshLoopbackBridge::new()),
+            url_opener: open_url_locally,
             launcher,
             metrics: StageMetrics::with_start(now),
             diagnostics,
@@ -351,6 +370,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         }
         self.watchers = StageWatchers::default();
         self.plugin_watcher = None;
+        self.loopback_bridge.cleanup();
         // Drop `FleetBridge` and `HostClipboard` (joining worker threads) and every OS window
         // BEFORE winit disconnects `wl_display`.
         self.fleet = FleetBridge::disabled();

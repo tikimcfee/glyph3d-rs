@@ -120,15 +120,6 @@ impl StageApp {
         }
     }
 
-    pub(super) fn apply_guide_outcome(&mut self, outcome: GuideOutcome) {
-        match outcome {
-            GuideOutcome::Ignored => {}
-            GuideOutcome::Redraw | GuideOutcome::Closed => {
-                self.screens.mark_redraw_all();
-            }
-        }
-    }
-
     pub(super) fn install_output_hud_layers(&mut self, output_id: OutputId) {
         let dock_surface = self.alloc_surface_id();
         let minimap_surface = self.alloc_surface_id();
@@ -297,6 +288,8 @@ impl StageApp {
         }
         self.settings.on_blur();
         self.guide.on_blur();
+        self.viewer.on_blur();
+        self.clear_hovered_terminal_link();
         self.hydrate_palette();
         match prefix {
             Some(p) => self.palette.open_prefilled(p),
@@ -531,7 +524,8 @@ impl StageApp {
     }
 
     /// Top-of-stack overlays on the active output:
-    /// PerfHud -> live UiTemplates -> floating Settings -> floating Guide -> Command Palette (topmost).
+    /// PerfHud -> live UiTemplates -> floating Settings -> floating Guide -> floating File Viewer
+    /// -> Command Palette (topmost).
     fn push_overlays(
         &mut self,
         output_id: OutputId,
@@ -585,12 +579,32 @@ impl StageApp {
             built.push((self.settings_layer, rect, dl));
         }
 
+        let font_aspect = self
+            .compositor
+            .as_ref()
+            .and_then(|c| c.font())
+            .map(|f| f.aspect);
+
         // Native floating Stage User Guide window (Command Palette: "Open User Guide").
         if self.guide.is_open() && active_output == Some(output_id) {
+            if let Some(aspect) = font_aspect {
+                self.guide.set_char_aspect(aspect);
+            }
             let (rect, dl) = self
                 .guide
                 .build_draw_list(logical_size, &self.live_config.theme);
             built.push((self.guide_layer, rect, dl));
+        }
+
+        // Native floating File / Markdown Viewer modal (`Ctrl`/`Cmd+Click` or `stagectl viewer`).
+        if self.viewer.is_open() && active_output == Some(output_id) {
+            if let Some(aspect) = font_aspect {
+                self.viewer.set_char_aspect(aspect);
+            }
+            let (rect, dl) = self
+                .viewer
+                .build_draw_list(logical_size, &self.live_config.theme);
+            built.push((self.viewer_layer, rect, dl));
         }
 
         // Command palette: topmost modal overlay, centered on the active output.
@@ -655,6 +669,12 @@ impl StageApp {
         }
         if let Some(transient) = self.diagnostics.notice() {
             return Some(transient);
+        }
+        if let Some(hovered) = self.hovered_link.as_ref() {
+            return Some((
+                hovered.link.preview_label(),
+                self.live_config.theme.accent.0,
+            ));
         }
         self.probe_notice()
     }

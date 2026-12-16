@@ -264,7 +264,14 @@ impl StageApp {
                 self.window_titlebars.insert(win.id, title_bar.clone());
                 let (screen, texture, src_rect, overlays) = match self.providers.get(&win.surface) {
                     Some(slot) => {
-                        let s = slot.as_provider().cell_screen().zip(slot.cell_size());
+                        let s = slot.as_provider().cell_screen().zip(slot.cell_size()).map(
+                            |(scr, cell_size)| {
+                                (
+                                    self.screen_with_hovered_link(win.id, win.surface, &scr),
+                                    cell_size,
+                                )
+                            },
+                        );
                         let t = slot.as_provider().external_texture();
                         let sr = slot.as_provider().texture_src_rect();
                         let o = slot.overlays();
@@ -359,12 +366,14 @@ impl StageApp {
         let perf_hud_layer = self.perf_hud_layer;
         let settings_layer = self.settings_layer;
         let guide_layer = self.guide_layer;
+        let viewer_layer = self.viewer_layer;
         let hit_regions: Vec<HudHitRegion> = built_huds
             .iter()
             .filter(|(layer_id, _, _)| {
                 *layer_id != perf_hud_layer
                     && *layer_id != settings_layer
                     && *layer_id != guide_layer
+                    && *layer_id != viewer_layer
                     && !self.templates.values().any(|(lid, _)| lid == layer_id)
             })
             .map(|(layer_id, rect, dl)| HudHitRegion {

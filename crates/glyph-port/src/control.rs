@@ -344,6 +344,14 @@ pub enum ControlCommand {
         #[serde(default)]
         section: Option<String>,
     },
+    /// Open or close the native floating File / Markdown Viewer modal.
+    SetFileViewer {
+        open: bool,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        line: Option<u32>,
+    },
     SubscribeEvents,
 }
 
@@ -612,6 +620,11 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
         summary: "Open or close the floating in-app Stage User Guide",
     },
     StagectlVerbSpec {
+        verb: "viewer",
+        syntax: "viewer <open <PATH> [--line N] | close>",
+        summary: "Open a local Markdown or text file in the floating viewer modal, or close it",
+    },
+    StagectlVerbSpec {
         verb: "tour",
         syntax: "tour [--step N]",
         summary: "Run the interactive live HUD walkthrough (steps 1-6)",
@@ -747,6 +760,14 @@ mod tests {
                 command: ControlCommand::SetGuideWindow {
                     open: true,
                     section: Some("CLI, Agents & Tour".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 107,
+                command: ControlCommand::SetFileViewer {
+                    open: true,
+                    path: Some("docs/stage-guide.md".to_owned()),
+                    line: Some(42),
                 },
             },
             ControlRequest {

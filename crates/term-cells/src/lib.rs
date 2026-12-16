@@ -221,6 +221,104 @@ pub struct ScreenLink<'a> {
     pub end_col: u16,
 }
 
+/// One `(row, col)` cell coordinate inside a [`LogicalLine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LogicalCellPos {
+    pub row: u16,
+    pub col: u16,
+}
+
+/// One contiguous half-open cell span `[col_start, col_end)` on a single screen row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LogicalCellSpan {
+    pub row: u16,
+    pub col_start: u16,
+    pub col_end: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogicalCellEntry {
+    pos: LogicalCellPos,
+    /// Cell columns occupied on `pos.row` (`1` narrow, `2` wide).
+    width: u8,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+/// One soft-wrapped logical line extracted from [`Screen`], preserving bidirectional
+/// `(row, col) <-> byte_offset` indexing across wide characters and grapheme clusters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogicalLine {
+    /// First screen row belonging to this logical line (inclusive).
+    pub start_row: u16,
+    /// Last screen row belonging to this logical line (inclusive).
+    pub end_row: u16,
+    /// Joined UTF-8 text across `start_row..=end_row` (trailing blank cells on `end_row` trimmed).
+    pub text: String,
+    entries: Vec<LogicalCellEntry>,
+}
+
+impl LogicalLine {
+    /// Return the starting UTF-8 byte offset in [`Self::text`] corresponding to `(row, col)`,
+    /// mapping both halves of a wide character to the same byte offset.
+    #[must_use]
+    pub fn byte_at_cell(&self, row: u16, col: u16) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let idx = self
+            .entries
+            .partition_point(|e| (e.pos.row, e.pos.col) <= (row, col));
+        if idx == 0 {
+            return None;
+        }
+        let e = self.entries[idx - 1];
+        (e.pos.row == row && col >= e.pos.col && col < e.pos.col.saturating_add(u16::from(e.width)))
+            .then_some(e.byte_start)
+    }
+
+    /// Return the cell position owning UTF-8 `byte_idx` inside [`Self::text`].
+    #[must_use]
+    pub fn cell_at_byte(&self, byte_idx: usize) -> Option<LogicalCellPos> {
+        let idx = self.entries.partition_point(|e| e.byte_end <= byte_idx);
+        let e = *self.entries.get(idx)?;
+        (byte_idx >= e.byte_start && byte_idx < e.byte_end).then_some(e.pos)
+    }
+
+    /// Map a half-open byte range `[start, end)` in [`Self::text`] back to merged per-row
+    /// [`LogicalCellSpan`]s, including both halves of any intersecting wide character.
+    #[must_use]
+    pub fn cell_spans_for_bytes(&self, start: usize, end: usize) -> Vec<LogicalCellSpan> {
+        if start >= end || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let first = self.entries.partition_point(|e| e.byte_end <= start);
+        let mut out: Vec<LogicalCellSpan> = Vec::new();
+        for e in &self.entries[first..] {
+            if e.byte_start >= end {
+                break;
+            }
+            if e.byte_end <= start {
+                continue;
+            }
+            let col_start = e.pos.col;
+            let col_end = e.pos.col.saturating_add(u16::from(e.width));
+            if let Some(last) = out.last_mut() {
+                if last.row == e.pos.row && last.col_end == col_start {
+                    last.col_end = col_end;
+                    continue;
+                }
+            }
+            out.push(LogicalCellSpan {
+                row: e.pos.row,
+                col_start,
+                col_end,
+            });
+        }
+        out
+    }
+}
+
 /// A terminal's visible screen.
 ///
 /// Rows are top to bottom, cells left to right, `cols * rows` of them.
@@ -421,6 +519,120 @@ impl Screen {
             end_col: last.end_col,
         })
     }
+
+    /// Join the soft-wrapped logical line containing `row` (via [`Screen::wrapped`]) into UTF-8
+    /// text with exact cell-to-byte and byte-to-cell-span mapping across wide cells and clusters.
+    #[must_use]
+    pub fn logical_line_at(&self, row: u16) -> LogicalLine {
+        if row >= self.rows || self.cols == 0 {
+            return LogicalLine {
+                start_row: row,
+                end_row: row,
+                text: String::new(),
+                entries: Vec::new(),
+            };
+        }
+
+        let mut start_row = row;
+        while start_row > 0
+            && self
+                .wrapped
+                .get(usize::from(start_row - 1))
+                .copied()
+                .unwrap_or(false)
+        {
+            start_row -= 1;
+        }
+        let mut end_row = row;
+        while usize::from(end_row) + 1 < usize::from(self.rows)
+            && self
+                .wrapped
+                .get(usize::from(end_row))
+                .copied()
+                .unwrap_or(false)
+        {
+            end_row += 1;
+        }
+
+        let row_count = usize::from(end_row - start_row) + 1;
+        let mut text = String::with_capacity(row_count * usize::from(self.cols));
+        let mut entries = Vec::with_capacity(row_count * usize::from(self.cols));
+
+        for r in start_row..=end_row {
+            let cells = self.row(r);
+            let col_limit = if r == end_row {
+                // Trim trailing blank cells (`content == 0`) on the last row of the logical line.
+                let mut last = cells.len();
+                while last > 0 && cells[last - 1].content == 0 && cells[last - 1].width != 0 {
+                    last -= 1;
+                }
+                // Preserve the trailing continuation half (`width == 0`) of a wide character.
+                last
+            } else {
+                cells.len()
+            };
+
+            let mut c = 0usize;
+            while c < col_limit {
+                let cell = cells[c];
+                // Skip the trailing half of a wide character (`width == 0, content == 0`).
+                if cell.width == 0 && cell.content == 0 {
+                    c += 1;
+                    continue;
+                }
+                // Skip a 1-cell wrap-padding blank at the end of a soft-wrapped row when the
+                // next row begins with a 2-column wide character that didn't fit at `cols - 1`.
+                if r < end_row
+                    && c + 1 == cells.len()
+                    && cell.content == 0
+                    && self.row(r + 1).first().is_some_and(|next| next.width == 2)
+                {
+                    c += 1;
+                    continue;
+                }
+
+                let remain = (cells.len() - c).min(2) as u8;
+                let width = cell.width.max(1).min(remain);
+                let byte_start = text.len();
+                if cell.content == 0 {
+                    text.push(' ');
+                } else if cell.content >= CLUSTER_BASE {
+                    if let Some(cluster) = self.clusters.get((cell.content - CLUSTER_BASE) as usize)
+                    {
+                        if cluster.is_empty() {
+                            text.push(' ');
+                        } else {
+                            text.push_str(cluster);
+                        }
+                    } else {
+                        text.push(' ');
+                    }
+                } else if let Some(ch) = char::from_u32(cell.content) {
+                    text.push(ch);
+                } else {
+                    text.push(' ');
+                }
+                let byte_end = text.len();
+                entries.push(LogicalCellEntry {
+                    pos: LogicalCellPos {
+                        row: r,
+                        col: c as u16,
+                    },
+                    width,
+                    byte_start,
+                    byte_end,
+                });
+                c += usize::from(width);
+            }
+        }
+
+        LogicalLine {
+            start_row,
+            end_row,
+            text,
+            entries,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -518,5 +730,159 @@ mod tests {
         assert_eq!(Face::from_bits(attrs::face(a)), Face::BoldItalic);
         assert_eq!(attrs::underline(a), attrs::UNDERLINE_CURLY);
         assert_eq!(rgb(1, 2, 3), 0xff03_0201);
+    }
+
+    fn write_ascii_row(s: &mut Screen, row: u16, col_start: u16, text: &str) {
+        for (i, ch) in text.chars().enumerate() {
+            let c = usize::from(col_start) + i;
+            if c < usize::from(s.cols) {
+                s.row_mut(row)[c].content = ch as u32;
+                s.row_mut(row)[c].width = 1;
+            }
+        }
+    }
+
+    #[test]
+    fn logical_line_joins_soft_wrapped_rows_and_maps_bytes_to_spans() {
+        let mut s = Screen::new(10, 4);
+        write_ascii_row(&mut s, 0, 0, "see https:");
+        write_ascii_row(&mut s, 1, 0, "//example.");
+        write_ascii_row(&mut s, 2, 0, "org/a");
+        s.wrapped[0] = true;
+        s.wrapped[1] = true;
+        // Row 3 is a separate hard line.
+        write_ascii_row(&mut s, 3, 0, "next");
+
+        let line = s.logical_line_at(1);
+        assert_eq!(line.start_row, 0);
+        assert_eq!(line.end_row, 2);
+        assert_eq!(line.text, "see https://example.org/a");
+
+        // `byte_at_cell` across wrapped rows and past trimmed end.
+        assert_eq!(line.byte_at_cell(0, 0), Some(0));
+        assert_eq!(line.byte_at_cell(0, 4), Some(4));
+        assert_eq!(line.byte_at_cell(1, 0), Some(10));
+        assert_eq!(line.byte_at_cell(2, 4), Some(24));
+        assert_eq!(line.byte_at_cell(2, 5), None);
+        assert_eq!(line.byte_at_cell(3, 0), None);
+
+        // `cell_spans_for_bytes` for the URL (`4..25`) spans rows 0, 1, and 2.
+        assert_eq!(
+            line.cell_spans_for_bytes(4, 25),
+            vec![
+                LogicalCellSpan {
+                    row: 0,
+                    col_start: 4,
+                    col_end: 10,
+                },
+                LogicalCellSpan {
+                    row: 1,
+                    col_start: 0,
+                    col_end: 10,
+                },
+                LogicalCellSpan {
+                    row: 2,
+                    col_start: 0,
+                    col_end: 5,
+                },
+            ]
+        );
+        assert_eq!(
+            line.cell_at_byte(10),
+            Some(LogicalCellPos { row: 1, col: 0 })
+        );
+        assert!(line.cell_spans_for_bytes(10, 10).is_empty());
+
+        // Separate hard line on row 3.
+        let next = s.logical_line_at(3);
+        assert_eq!(next.start_row, 3);
+        assert_eq!(next.end_row, 3);
+        assert_eq!(next.text, "next");
+
+        // Out-of-bounds row returns empty line safely.
+        let oob = s.logical_line_at(99);
+        assert!(oob.text.is_empty());
+        assert_eq!(oob.byte_at_cell(99, 0), None);
+    }
+
+    #[test]
+    fn logical_line_handles_wide_chars_clusters_and_wrap_padding() {
+        let mut s = Screen::new(5, 2);
+        // Row 0: `a`, `日` (wide cols 1..3), `b` (col 3), wrap-padding blank at col 4.
+        s.row_mut(0)[0] = Cell {
+            content: 'a' as u32,
+            width: 1,
+            ..Cell::BLANK
+        };
+        s.row_mut(0)[1] = Cell {
+            content: '日' as u32,
+            width: 2,
+            ..Cell::BLANK
+        };
+        s.row_mut(0)[2] = Cell {
+            content: 0,
+            width: 0,
+            ..Cell::BLANK
+        };
+        s.row_mut(0)[3] = Cell {
+            content: 'b' as u32,
+            width: 1,
+            ..Cell::BLANK
+        };
+        s.row_mut(0)[4] = Cell::BLANK;
+        s.wrapped[0] = true;
+
+        // Row 1 starts with a 2-col emoji cluster `"👩‍🚀"` (cols 0..2), followed by `'!'` (col 2).
+        s.clusters.push("👩‍🚀".to_owned());
+        s.row_mut(1)[0] = Cell {
+            content: CLUSTER_BASE,
+            width: 2,
+            ..Cell::BLANK
+        };
+        s.row_mut(1)[1] = Cell {
+            content: 0,
+            width: 0,
+            ..Cell::BLANK
+        };
+        s.row_mut(1)[2] = Cell {
+            content: '!' as u32,
+            width: 1,
+            ..Cell::BLANK
+        };
+
+        let line = s.logical_line_at(0);
+        assert_eq!(line.text, "a日b👩‍🚀!");
+        // Both halves of wide `'日'` map to byte 1.
+        assert_eq!(line.byte_at_cell(0, 1), Some(1));
+        assert_eq!(line.byte_at_cell(0, 2), Some(1));
+        assert_eq!(line.byte_at_cell(0, 3), Some(4));
+        // Wrap-padding cell at (0, 4) was skipped so no phantom space splits the line.
+        assert_eq!(line.byte_at_cell(0, 4), None);
+        // Both halves of wide emoji cluster map to byte 5.
+        let emoji_start = "a日b".len();
+        let emoji_end = "a日b👩‍🚀".len();
+        assert_eq!(line.byte_at_cell(1, 0), Some(emoji_start));
+        assert_eq!(line.byte_at_cell(1, 1), Some(emoji_start));
+        assert_eq!(line.byte_at_cell(1, 2), Some(emoji_end));
+        // Mid-cluster byte resolves back to `(1, 0)` and spans both columns `0..2`.
+        assert_eq!(
+            line.cell_at_byte(emoji_start + 2),
+            Some(LogicalCellPos { row: 1, col: 0 })
+        );
+        assert_eq!(
+            line.cell_spans_for_bytes(1, emoji_end),
+            vec![
+                LogicalCellSpan {
+                    row: 0,
+                    col_start: 1,
+                    col_end: 4,
+                },
+                LogicalCellSpan {
+                    row: 1,
+                    col_start: 0,
+                    col_end: 2,
+                },
+            ]
+        );
     }
 }

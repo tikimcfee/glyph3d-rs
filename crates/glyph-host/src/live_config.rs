@@ -17,6 +17,7 @@ use term_session::fs_watch::PathWatcher;
 use crate::anim::AnimConfig;
 use crate::dock::DockConfig;
 use crate::keybinds::{KeybindConfig, KeybindConfigPatch};
+use crate::links::LinksConfig;
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
 pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.05, 0.06, 0.09, 1.0];
@@ -96,6 +97,7 @@ pub struct StageLiveConfig {
     pub anim: AnimConfig,
     pub compose: ComposeConfig,
     pub dock: DockConfig,
+    pub links: LinksConfig,
     pub keybinds: KeybindConfig,
 }
 
@@ -108,6 +110,7 @@ impl Default for StageLiveConfig {
             anim: AnimConfig::default(),
             compose: ComposeConfig::default(),
             dock: DockConfig::default(),
+            links: LinksConfig::default(),
             keybinds: KeybindConfig::default(),
         }
     }

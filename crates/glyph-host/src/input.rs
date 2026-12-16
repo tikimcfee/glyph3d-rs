@@ -779,7 +779,7 @@ pub fn hit_popup_region(
     clippy::too_many_arguments,
     reason = "internal helper mirrors router arguments without extra wrapper allocation"
 )]
-fn resolve_hit(
+pub(crate) fn resolve_hit(
     output_id: OutputId,
     screen_px: Vec2,
     viewport: (f32, f32),

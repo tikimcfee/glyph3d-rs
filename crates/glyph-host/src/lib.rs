@@ -17,6 +17,7 @@ mod input;
 mod keybinds;
 mod kill_arm;
 mod launcher;
+mod links;
 mod live_config;
 mod logging;
 
@@ -34,6 +35,7 @@ mod settings;
 mod signals;
 mod state_store;
 mod terminal_plan;
+mod viewer;
 
 use std::path::PathBuf;
 

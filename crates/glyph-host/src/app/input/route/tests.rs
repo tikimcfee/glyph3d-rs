@@ -75,6 +75,7 @@ fn key_precedence_table() {
         ("Escape disarms a kill first", KeyView { kill_armed: true, dock_dragging: true, window_dragging: true, settings_open: true, ..esc.clone() }, R::CancelKillArm),
         ("then cancels a dock drag", KeyView { dock_dragging: true, window_dragging: true, ..esc.clone() }, R::CancelDockDrag),
         ("then a window drag", KeyView { window_dragging: true, settings_open: true, ..esc.clone() }, R::CancelWindowDrag),
+        ("then closes Viewer before Guide and Settings", KeyView { viewer_open: true, guide_open: true, settings_open: true, ..bind(esc.clone()) }, R::ViewerEscape),
         ("then closes Guide before Settings", KeyView { guide_open: true, settings_open: true, ..bind(esc.clone()) }, R::GuideEscape),
         ("then backs out of Settings", KeyView { settings_open: true, ..bind(esc.clone()) }, R::SettingsEscape),
         (
@@ -106,6 +107,11 @@ fn key_precedence_table() {
             "a repeat of the kill chord does nothing",
             KeyView { repeat: true, keybind: Some(HostKeyCommand::KillFocused), ..press(KeyCode::KeyQ) },
             R::IgnoreCommandRepeat,
+        ),
+        (
+            "Viewer outranks Guide and Settings search for handled keys",
+            KeyView { viewer_open: true, viewer_key: true, guide_open: true, guide_key: true, settings_search_key: true, ..press(KeyCode::ArrowDown) },
+            R::Viewer,
         ),
         (
             "Guide outranks Settings search for handled keys",
@@ -261,18 +267,57 @@ fn button_precedence_table() {
         (
             "a plain release",
             left_release(),
-            vec![S::GuideRelease, S::SettingsRelease, S::Router],
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::Router,
+            ],
         ),
         (
             "the palette is modal",
             ButtonView {
                 palette_open: true,
+                viewer_here: true,
                 guide_here: true,
                 settings_here: true,
                 over_template: true,
                 ..left_press()
             },
             vec![S::Palette],
+        ),
+        (
+            "Viewer is offered the press before Guide, Settings and overlays beneath it",
+            ButtonView {
+                viewer_here: true,
+                guide_here: true,
+                settings_here: true,
+                over_template: true,
+                over_perf_hud: true,
+                ..left_press()
+            },
+            vec![S::ViewerPress, S::GuidePress, S::SettingsPress, S::Template],
+        ),
+        (
+            "Ctrl/Cmd+Click checks terminal links before window drag and router",
+            ButtonView {
+                link_click_candidate: true,
+                ..left_press()
+            },
+            vec![S::DockPress, S::TerminalLinkClick, S::DragPress, S::Router],
+        ),
+        (
+            "captured terminal link click swallows left release cleanly",
+            ButtonView {
+                link_click_captured: true,
+                ..left_release()
+            },
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::TerminalLinkRelease,
+            ],
         ),
         (
             "Guide is offered the press before Settings and overlays beneath it",
@@ -318,7 +363,12 @@ fn button_precedence_table() {
                 over_template: true,
                 ..left_release()
             },
-            vec![S::GuideRelease, S::SettingsRelease, S::Template],
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::Template,
+            ],
         ),
         (
             "a captured card takes its release wherever the pointer is",
@@ -329,6 +379,7 @@ fn button_precedence_table() {
                 ..left_release()
             },
             vec![
+                S::ViewerRelease,
                 S::GuideRelease,
                 S::SettingsRelease,
                 S::OverlayCaptureRelease,
@@ -341,7 +392,12 @@ fn button_precedence_table() {
                 left: false,
                 ..left_release()
             },
-            vec![S::GuideRelease, S::SettingsRelease, S::Router],
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::Router,
+            ],
         ),
         (
             "the dock ends its drag on release before a window drag does",
@@ -351,6 +407,7 @@ fn button_precedence_table() {
                 ..left_release()
             },
             vec![
+                S::ViewerRelease,
                 S::GuideRelease,
                 S::SettingsRelease,
                 S::DockRelease,
@@ -372,7 +429,12 @@ fn button_precedence_table() {
                 orbiting: true,
                 ..left_release()
             },
-            vec![S::GuideRelease, S::SettingsRelease, S::OrbitEnd],
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::OrbitEnd,
+            ],
         ),
         (
             "Alt+release without an orbit falls through",
@@ -380,7 +442,12 @@ fn button_precedence_table() {
                 alt: true,
                 ..left_release()
             },
-            vec![S::GuideRelease, S::SettingsRelease, S::Router],
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::Router,
+            ],
         ),
         (
             "a press on a popup is not a window drag",
@@ -401,7 +468,12 @@ fn button_precedence_table() {
         (
             "after focus loss cleared the drags and captures, a release reaches the windows",
             left_release(),
-            vec![S::GuideRelease, S::SettingsRelease, S::Router],
+            vec![
+                S::ViewerRelease,
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::Router,
+            ],
         ),
     ];
     for (what, view, want) in cases {
@@ -423,6 +495,28 @@ fn motion_precedence_table() {
                 ..base
             },
             vec![S::Palette],
+        ),
+        (
+            "a Viewer capture outranks Guide, Settings, and every drag",
+            MotionView {
+                viewer_here: true,
+                viewer_captured: true,
+                viewer_open: true,
+                guide_here: true,
+                guide_captured: true,
+                guide_open: true,
+                settings_here: true,
+                settings_captured: true,
+                settings_open: true,
+                orbiting_here: true,
+                ..base
+            },
+            vec![
+                S::ViewerCapture,
+                S::GuideCapture,
+                S::SettingsCapture,
+                S::Orbit,
+            ],
         ),
         (
             "a Guide capture outranks Settings capture and every drag",
@@ -487,6 +581,19 @@ fn motion_precedence_table() {
             vec![S::WindowDrag],
         ),
         (
+            "hovering Viewer comes before Guide, Settings and window hover",
+            MotionView {
+                viewer_here: true,
+                viewer_open: true,
+                guide_here: true,
+                guide_open: true,
+                settings_here: true,
+                settings_open: true,
+                ..base
+            },
+            vec![S::ViewerHover, S::GuideHover, S::SettingsHover, S::Hover],
+        ),
+        (
             "hovering Guide comes before Settings and window hover",
             MotionView {
                 guide_here: true,
@@ -529,6 +636,17 @@ fn wheel_precedence_table() {
                 ..base
             },
             vec![],
+        ),
+        (
+            "Viewer scrolls before Guide, Settings and Dock",
+            WheelView {
+                viewer_here: true,
+                guide_here: true,
+                settings_here: true,
+                alt: true,
+                ..base
+            },
+            vec![S::Viewer, S::Guide, S::Settings, S::Dock, S::AltZoom],
         ),
         (
             "Guide scrolls before Settings and Dock",

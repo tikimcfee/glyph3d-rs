@@ -289,6 +289,8 @@ impl StageApp {
                 self.palette.close();
             }
             self.guide.on_blur();
+            self.viewer.on_blur();
+            self.clear_hovered_terminal_link();
         }
         self.settings.toggle();
     }
@@ -312,6 +314,8 @@ impl StageApp {
                 self.palette.close();
             }
             let _ = self.settings.yield_to_overlay();
+            self.viewer.on_blur();
+            self.clear_hovered_terminal_link();
         }
         self.guide.toggle();
     }
@@ -359,6 +363,7 @@ impl StageApp {
                 if self.settings.handle_modifiers(self.modifiers.modifiers()) {
                     self.screens.mark_redraw_all();
                 }
+                self.refresh_hovered_terminal_link_from_cursor();
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, output_id, &event),
             WindowEvent::CursorMoved { position, .. } => {
@@ -366,6 +371,7 @@ impl StageApp {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.alt_orbit_drag = None;
+                self.clear_hovered_terminal_link();
                 self.leave_hover();
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -439,6 +445,7 @@ impl StageApp {
         self.swallowed_keys.clear();
         self.key_press_window.clear();
         self.left_mouse_down = false;
+        self.link_click_captured = false;
         self.perf_hud_pointer_captured = false;
         self.template_pointer_captured = false;
         if self.pointer_output == Some(output_id) {
@@ -459,6 +466,10 @@ impl StageApp {
         if self.guide.on_blur() {
             self.screens.mark_redraw_all();
         }
+        if self.viewer.on_blur() {
+            self.screens.mark_redraw_all();
+        }
+        self.clear_hovered_terminal_link();
         self.set_output_cursor(output_id, CursorIcon::Default);
         self.wayland.release_all_keys();
         self.leave_hover();
@@ -472,6 +483,11 @@ impl StageApp {
         if self.palette.is_open() {
             let outcome = self.palette.handle_text(&text);
             self.apply_palette_outcome(event_loop, output_id, outcome);
+            return;
+        }
+        if self.viewer.is_search_focused() {
+            let outcome = self.viewer.handle_text(&text);
+            self.apply_viewer_outcome(outcome);
             return;
         }
         if self.guide.is_search_focused() {
@@ -541,6 +557,13 @@ impl StageApp {
             PhysicalKey::Code(c) => Some(c),
             PhysicalKey::Unidentified(_) => None,
         };
+        if code.is_some_and(crate::keybinds::is_modifier_keycode) {
+            self.refresh_hovered_terminal_link_from_cursor();
+        }
+        let viewer_blocked_by_other_search = !self.viewer.is_search_focused()
+            && (self.guide.is_search_focused() || self.settings.is_search_focused());
+        let guide_blocked_by_settings_search =
+            !self.guide.is_search_focused() && self.settings.is_search_focused();
         let view = KeyView {
             pressed,
             repeat: event.repeat,
@@ -548,13 +571,16 @@ impl StageApp {
             mods,
             swallowed: code.is_some_and(|c| self.swallowed_keys.contains(&c)),
             palette_open: self.palette.is_open(),
+            viewer_open: self.viewer.is_open(),
+            viewer_key: !viewer_blocked_by_other_search
+                && self
+                    .viewer
+                    .handles_key(code, &event.logical_key, event.text.as_deref(), mods),
             guide_open: self.guide.is_open(),
-            guide_key: self.guide.handles_key(
-                code,
-                &event.logical_key,
-                event.text.as_deref(),
-                mods,
-            ),
+            guide_key: !guide_blocked_by_settings_search
+                && self
+                    .guide
+                    .handles_key(code, &event.logical_key, event.text.as_deref(), mods),
             settings_open: self.settings.is_open(),
             settings_recording: self.settings.is_recording(),
             settings_editing_text: self.settings.is_editing_text(),
@@ -596,6 +622,11 @@ impl StageApp {
             KeyRoute::ReleaseSwallowed => {
                 if let Some(c) = code {
                     self.swallowed_keys.remove(&c);
+                }
+            }
+            KeyRoute::ViewerEscape | KeyRoute::Viewer => {
+                if pressed {
+                    self.viewer_key(output_id, event);
                 }
             }
             KeyRoute::GuideEscape | KeyRoute::Guide => {
@@ -667,6 +698,27 @@ impl StageApp {
         }
     }
 
+    /// Hand a key press to the floating File Viewer modal.
+    fn viewer_key(&mut self, output_id: OutputId, event: &KeyEvent) {
+        let code = match event.physical_key {
+            PhysicalKey::Code(c) => Some(c),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let viewport = self
+            .screens
+            .get(output_id)
+            .map_or((1600.0, 1000.0), |s| s.logical_size);
+        let outcome = self.viewer.handle_key_event(
+            code,
+            &event.logical_key,
+            event.text.as_deref(),
+            self.modifiers.modifiers(),
+            viewport,
+            &self.live_config.theme,
+        );
+        self.apply_viewer_outcome(outcome);
+    }
+
     /// Hand a key press to the floating Guide window.
     fn guide_key(&mut self, output_id: OutputId, event: &KeyEvent) {
         let code = match event.physical_key {
@@ -707,7 +759,8 @@ impl StageApp {
     }
 
     /// Clear hover so the window that had it gets a leave event.
-    fn leave_hover(&mut self) {
+    pub(super) fn leave_hover(&mut self) {
+        self.clear_hovered_terminal_link();
         if let Some(leave) = self.pointer_router.clear_hover() {
             self.route_surface_events(vec![leave]);
         }
