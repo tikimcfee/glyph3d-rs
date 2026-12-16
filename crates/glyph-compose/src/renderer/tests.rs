@@ -1502,54 +1502,7 @@ fn render_format(
         },
         frame,
     );
-    let padded =
-        (W * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("test readback"),
-        size: u64::from(padded) * u64::from(H),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &color,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(H),
-            },
-        },
-        size,
-    );
-    let submission = gpu.queue.submit(std::iter::once(encoder.finish()));
-    let slice = readback.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(READBACK_WAIT),
-        })
-        .expect("GPU wait");
-    rx.recv_timeout(READBACK_WAIT)
-        .expect("map callback")
-        .expect("map");
-    let data = slice.get_mapped_range().expect("mapped");
-    let mut out = Vec::with_capacity((W * H * 4) as usize);
-    for row in 0..H {
-        let start = (row * padded) as usize;
-        out.extend_from_slice(&data[start..start + (W * 4) as usize]);
-    }
-    out
+    read_pixels(gpu, &color).expect("readback")
 }
 
 fn differing_pixels(a: &[u8], b: &[u8]) -> usize {

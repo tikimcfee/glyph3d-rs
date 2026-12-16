@@ -1449,65 +1449,7 @@ impl StageCompositor {
             frame,
             preserve_state,
         );
-
-        let unpadded = width * 4;
-        let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glyph-compose readback"),
-            size: u64::from(padded) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("glyph-compose readback"),
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &color,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(height),
-                },
-            },
-            size,
-        );
-        let submission = gpu.queue.submit(std::iter::once(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(READBACK_WAIT),
-            })
-            .map_err(|e| format!("GPU wait failed: {e}"))?;
-        match rx.recv_timeout(READBACK_WAIT) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(format!("readback map failed: {e}")),
-            Err(e) => return Err(format!("readback map callback never ran: {e}")),
-        }
-        let data = slice
-            .get_mapped_range()
-            .map_err(|e| format!("readback get_mapped_range failed: {e}"))?;
-        let mut pixels = Vec::with_capacity((unpadded * height) as usize);
-        for row in 0..height {
-            let start = (row * padded) as usize;
-            pixels.extend_from_slice(&data[start..start + unpadded as usize]);
-        }
-        drop(data);
-        readback.unmap();
-        Ok(pixels)
+        read_pixels(gpu, &color)
     }
 
     // ── Planning ────────────────────────────────────────────────────────────
@@ -2253,6 +2195,72 @@ fn sync_texture(
         texels += u64::from(r.width) * u64::from(r.height);
     }
     texels
+}
+
+/// Wait for the GPU and read `color` (four bytes a texel) back, rows tightly packed.
+fn read_pixels(gpu: &GpuContext, color: &wgpu::Texture) -> Result<Vec<u8>, String> {
+    let size = color.size();
+    let (width, height) = (size.width, size.height);
+    let unpadded = width * 4;
+    let padded =
+        unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("glyph-compose readback"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("glyph-compose readback"),
+        });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: color,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        size,
+    );
+    let submission = gpu.queue.submit(std::iter::once(encoder.finish()));
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(READBACK_WAIT),
+        })
+        .map_err(|e| format!("GPU wait failed: {e}"))?;
+    match rx.recv_timeout(READBACK_WAIT) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("readback map failed: {e}")),
+        Err(e) => return Err(format!("readback map callback never ran: {e}")),
+    }
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| format!("readback get_mapped_range failed: {e}"))?;
+    let mut pixels = Vec::with_capacity((unpadded * height) as usize);
+    for row in 0..height {
+        let start = (row * padded) as usize;
+        pixels.extend_from_slice(&data[start..start + unpadded as usize]);
+    }
+    drop(data);
+    readback.unmap();
+    Ok(pixels)
 }
 
 /// The clear colour: `frame.clear_color` is sRGB; an sRGB target clears in linear.
