@@ -1,0 +1,503 @@
+//! Boot, restore and shutdown: opening outputs, loading and saving the Stage layout.
+
+use super::*;
+
+/// Split a `--stage-app` entry into argv (supports shell-style quotes and escapes).
+/// Returns an empty `Vec` and logs a warning on syntax error (never launches mangled args).
+#[must_use]
+pub fn launch_argv(spec: &str) -> Vec<String> {
+    match parse_command_line(spec) {
+        Ok(argv) => argv,
+        Err(err) => {
+            log::warn!("glyph-host: invalid --stage-app command line {spec:?}: {err}");
+            Vec::new()
+        }
+    }
+}
+
+impl StageApp {
+    pub(super) fn boot(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let gpu = pollster::block_on(glyph_gpu::gpu::init(None));
+        self.env_profile_enabled = gpu.is_profiler_enabled();
+        self.gpu = Some(gpu);
+
+        // Open primary OS output window + initialize StageCompositor on its format.
+        let initial_size = (
+            self.opts.window_size.0.max(320),
+            self.opts.window_size.1.max(240),
+        );
+        let primary_out = self.add_output_window(event_loop, initial_size)?;
+
+        let format = self
+            .screens
+            .preferred_format()
+            .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
+        let gpu_ref = self.gpu.as_ref().ok_or("GPU context missing after init")?;
+        self.compositor = Some(StageCompositor::new(gpu_ref, format));
+
+        if self.opts.initial_perspective {
+            self.wm
+                .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+            if let Some(screen) = self.screens.get_mut(primary_out) {
+                screen.camera.projection = CameraProjection::Perspective;
+                screen.target_camera.projection = CameraProjection::Perspective;
+            }
+        }
+
+        // Bind optional ControlPort Unix socket.
+        if let Some(sock_path) = self.opts.control_socket.clone() {
+            let wake = self.make_wake_fn();
+            match ControlServer::bind(&sock_path, wake) {
+                Ok(server) => self.control_server = Some(server),
+                Err(err) => {
+                    tracing::error!(
+                        target: "glyph_host::control",
+                        socket = %sock_path.display(),
+                        error = %err,
+                        "failed starting control server"
+                    );
+                    self.diagnostics.record(
+                        "error",
+                        "control",
+                        format!("control server bind failed: {err}"),
+                    );
+                }
+            }
+        }
+
+        // Bind the out-of-process SHM `FrameRing` SurfacePort.
+        match resolve_surface_socket(self.opts.surface_socket.as_deref())
+            .and_then(|surface_sock| FrameRingManager::bind(surface_sock, self.make_wake_fn()))
+        {
+            Ok(ring) => self.frame_ring = Some(ring),
+            Err(err) => {
+                tracing::warn!(
+                    target: "glyph_host::surface_port",
+                    error = %err,
+                    "SurfacePort unavailable"
+                );
+                self.diagnostics.record(
+                    "warn",
+                    "surface_port",
+                    format!("SurfacePort unavailable: {err}"),
+                );
+            }
+        }
+
+        // Start the nested Wayland compositor before terminals so they inherit its display.
+        let dmabuf_cfg = self
+            .gpu
+            .as_ref()
+            .and_then(StageCompositor::dmabuf_capabilities)
+            .map(|caps| glyph_wayland::DmabufConfig {
+                main_device: caps.main_device,
+                formats: caps.formats,
+                render_node: caps.render_node,
+            });
+        self.wayland = WaylandManager::start_with_dmabuf(
+            self.opts.wayland_display.as_deref(),
+            initial_size,
+            dmabuf_cfg,
+            self.make_wake_fn(),
+        );
+        if let Some(screen) = self.screens.get(primary_out) {
+            self.wayland
+                .set_output_scale(f64::from(screen.scale_factor));
+        }
+        let fleet_dirty = Arc::clone(&self.fleet_dirty);
+        let fleet_wake = self.make_wake_fn();
+        self.fleet = FleetBridge::start(Arc::new(move || {
+            fleet_dirty.store(true, Ordering::Release);
+            fleet_wake();
+        }));
+        self.palette =
+            CommandPalette::new_with_dmabuf(self.opts.wm_mod, self.wayland.dmabuf_enabled());
+        self.palette.refresh_shortcuts(&self.keybinds);
+        let cb = HostClipboard::new(event_loop.owned_display_handle(), self.make_wake_fn());
+        cb.request_host_sync();
+        self.clipboard = Some(cb);
+        self.palette_layer = self.alloc_layer_id();
+        self.perf_hud_layer = self.alloc_layer_id();
+        self.settings_layer = self.alloc_layer_id();
+
+        // Start optional zero-timer file watchers for `--stage-shader-dir` and live config.
+        // Always load/watch explicit `--stage-config`, and also load/watch the default config path
+        // when it already exists on disk so `PatchConfig --persist` survives restart consistently.
+        let watch_cfg_path = if self.opts.config_path.is_some() {
+            self.config_path.clone()
+        } else {
+            self.config_path.clone().filter(|p| p.is_file())
+        };
+        self.watchers = StageWatchers::start(
+            self.opts.shader_dir.clone(),
+            watch_cfg_path,
+            self.make_wake_fn(),
+        );
+        if let Some(initial_cfg) = self
+            .watchers
+            .config
+            .as_ref()
+            .and_then(|w| w.initial_contents())
+        {
+            if StageConfigPatch::from_json_bytes(&initial_cfg)
+                .ok()
+                .is_some_and(|p| p.sets("dock"))
+            {
+                self.dock_config_from_explicit_config = true;
+            }
+            self.apply_watched_config_text(&initial_cfg, true);
+        }
+        let initial_shaders = self
+            .watchers
+            .shaders
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.initial_shaders());
+        for (kind, src) in initial_shaders {
+            if let Err(err) = self.reload_shader_source(kind, ShaderSource::Inline(src)) {
+                log::warn!("glyph-host: initial shader {:?} failed: {err}", kind);
+            }
+        }
+        if self.opts.dev_plugins && self.opts.ui_plugin.is_some() {
+            match self.ui_plugins.load_from_path(None) {
+                Ok(out) => {
+                    log::info!(
+                        "glyph-host: loaded initial UI plugin '{}' (gen={}, {:.1} ms)",
+                        out.name,
+                        out.gen,
+                        out.reload_ms
+                    );
+                }
+                Err(err) => {
+                    log::warn!("glyph-host: initial UI plugin failed: {err}");
+                }
+            }
+            let wake = self.make_wake_fn();
+            self.plugin_watcher =
+                PluginFileWatcher::start(self.opts.ui_plugin.as_deref(), move || wake());
+        }
+
+        // Load any persisted Stage state BEFORE discovering terminals so hidden/detached PTYs
+        // living in `g3d-termd` stay in `HIDDEN` rather than resurrecting onto Workspace 1.
+        let preloaded_state = self.load_persisted_state_for_boot();
+        let saved_termd_ids: Option<HashSet<String>> = preloaded_state.as_ref().and_then(|saved| {
+            (saved.namespace == self.opts.termd_ns).then(|| {
+                saved
+                    .bindings
+                    .iter()
+                    .filter_map(|b| match &b.kind {
+                        WindowBindingKind::Terminal { termd_id, .. } => Some(termd_id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        });
+
+        // Connect to `g3d-termd` namespace (gracefully falls back offline if not running).
+        let wake = self.make_wake_fn();
+        let mut hub = TerminalHub::connect(self.opts.termd_ns.clone(), wake);
+        if let Some(display) = self.wayland.display() {
+            let runtime_dir = self.wayland.runtime_dir();
+            hub.set_spawn_env_overrides(nested_wayland_terminal_env(
+                display,
+                runtime_dir.as_deref(),
+            ));
+        }
+        let mut next_sid = self.next_surface_id;
+        let discovery =
+            hub.discover_or_spawn_initial_with_state(saved_termd_ids.as_ref(), &mut || {
+                let id = SurfaceId(next_sid);
+                next_sid += 1;
+                id
+            });
+        self.next_surface_id = next_sid;
+        self.cached_termd_list = discovery.listed_terminals;
+        self.terminal_hub = Some(hub);
+
+        for provider in discovery.providers {
+            self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None);
+        }
+
+        // Optionally open an initial 3D Repo window right next to the terminals.
+        if let Some(repo_dir) = self.opts.repo_dir.clone() {
+            if let Err(err) = self.spawn_repo_scene(repo_dir, None) {
+                log::warn!("glyph-host: initial 3D Repo scene unavailable: {err}");
+            }
+        }
+
+        // Restore persisted workspaces, strip columns, tabs, floating rects, and projection.
+        if let Some(saved) = preloaded_state {
+            self.apply_persisted_state(primary_out, saved);
+        }
+        self.animator.snap_all(&self.wm);
+        self.autosave.mark_saved();
+
+        self.drain_wm_effects();
+        self.sync_output_camera_target(primary_out);
+        if let Some(screen) = self.screens.get_mut(primary_out) {
+            screen.snap_camera();
+        }
+        self.screens.mark_redraw_all();
+        self.booted = true;
+
+        for spec in self.opts.launch_apps.clone() {
+            if let Err(err) = self.launch_wayland_app(&launch_argv(&spec)) {
+                log::warn!("glyph-host: --stage-app {spec:?} failed: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_persisted_state_for_boot(&mut self) -> Option<StageStateFile> {
+        match load_stage_state_detailed(&self.state_path) {
+            Ok(Some(state)) => Some(state),
+            Ok(None) => None,
+            Err(LoadStateError::Corrupt { path, detail }) => {
+                log::warn!(
+                    "glyph-host: persisted state {} is corrupt: {detail}",
+                    path.display()
+                );
+                match quarantine_corrupt_state(&self.state_path) {
+                    Ok(backup) => log::warn!(
+                        "glyph-host: quarantined corrupt state file to {}",
+                        backup.display()
+                    ),
+                    Err(qerr) => {
+                        log::warn!("glyph-host: failed quarantining corrupt state ({qerr}); disabling autosave");
+                        self.persist_disabled = true;
+                    }
+                }
+                None
+            }
+            Err(LoadStateError::UnsupportedVersion { found, path }) => {
+                log::warn!(
+                    "glyph-host: state file {} uses unsupported version {found}; disabling autosave so it is not overwritten",
+                    path.display()
+                );
+                self.persist_disabled = true;
+                None
+            }
+            Err(LoadStateError::Io { path, detail }) => {
+                log::warn!(
+                    "glyph-host: could not read state file {} ({detail}); disabling autosave so it is not overwritten",
+                    path.display()
+                );
+                self.persist_disabled = true;
+                None
+            }
+        }
+    }
+
+    pub(super) fn apply_persisted_state(&mut self, primary_out: OutputId, saved: StageStateFile) {
+        if saved.namespace != self.opts.termd_ns {
+            log::info!(
+                "glyph-host: explicit state file namespace {:?} differs from {:?}; applying its layout with matching live windows",
+                saved.namespace,
+                self.opts.termd_ns
+            );
+        }
+
+        // Re-open persisted 3D Repo directories if they exist and aren't already open (capped at 4).
+        let mut opened_repos: HashSet<PathBuf> = self
+            .providers
+            .values()
+            .filter_map(|p| match p {
+                HostProvider::Scene3D(s) => Some(s.repo_dir().to_path_buf()),
+                _ => None,
+            })
+            .collect();
+        let mut restored_repo_count = 0usize;
+        for binding in &saved.bindings {
+            if restored_repo_count >= 4 {
+                break;
+            }
+            if let WindowBindingKind::Repo3D { path, title } = &binding.kind {
+                if path.is_dir()
+                    && !opened_repos.contains(path)
+                    && self
+                        .spawn_repo_scene(path.clone(), (!title.is_empty()).then(|| title.clone()))
+                        .is_ok()
+                {
+                    opened_repos.insert(path.clone());
+                    restored_repo_count += 1;
+                }
+            }
+        }
+
+        let mut live_terminals = Vec::new();
+        let mut live_repos = Vec::new();
+        for (&win_id, win) in &self.wm.windows {
+            match self.providers.get(&win.surface) {
+                Some(HostProvider::Terminal(t)) => {
+                    if let Some(tid) = t.termd_id() {
+                        live_terminals.push((win_id, tid.to_owned()));
+                    }
+                }
+                Some(HostProvider::Scene3D(s)) => {
+                    live_repos.push((win_id, s.repo_dir().to_path_buf()));
+                }
+                _ => {}
+            }
+        }
+
+        let remap = match_restored_windows(&saved, &live_terminals, &live_repos);
+        if self.wm.restore_snapshot(&saved.wm, &remap) {
+            if self.opts.initial_perspective {
+                self.wm
+                    .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+            }
+            self.user_orbited_3d.clear();
+            self.sync_output_camera_target(primary_out);
+            if let Some(screen) = self.screens.get_mut(primary_out) {
+                screen.snap_camera();
+            }
+            log::info!(
+                "glyph-host: restored stage layout from {} ({} matched window(s), {} workspace(s))",
+                self.state_path.display(),
+                remap.len(),
+                self.wm.workspaces.len()
+            );
+        }
+        if !self.dock_config_from_explicit_config {
+            if let Some(saved_dock) = saved.dock.clone() {
+                if saved_dock.validate().is_ok() {
+                    self.dock.set_config(saved_dock);
+                    self.sync_dock_layers_all();
+                } else {
+                    log::warn!(
+                        "glyph-host: ignoring invalid persisted dock config in {}",
+                        self.state_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn build_stage_state(&self) -> StageStateFile {
+        let mut bindings = Vec::with_capacity(self.wm.windows.len());
+        for (&window_id, win) in &self.wm.windows {
+            let kind = match self.providers.get(&win.surface) {
+                Some(HostProvider::Terminal(t)) => {
+                    if let Some(termd_id) = t.termd_id() {
+                        WindowBindingKind::Terminal {
+                            termd_id: termd_id.to_owned(),
+                            title: win.title.clone(),
+                        }
+                    } else {
+                        WindowBindingKind::Ephemeral {
+                            app_id: win.app_id.clone(),
+                            title: win.title.clone(),
+                        }
+                    }
+                }
+                Some(HostProvider::Scene3D(s)) => WindowBindingKind::Repo3D {
+                    path: s.repo_dir().to_path_buf(),
+                    title: win.title.clone(),
+                },
+                _ => WindowBindingKind::Ephemeral {
+                    app_id: win.app_id.clone(),
+                    title: win.title.clone(),
+                },
+            };
+            bindings.push(WindowBinding { window_id, kind });
+        }
+        StageStateFile::new(&self.opts.termd_ns, self.wm.snapshot(), bindings)
+            .with_dock(self.dock.config().clone())
+    }
+
+    pub(super) fn save_state_now(&mut self) {
+        if self.shutting_down || self.persist_disabled || self.wm.outputs.is_empty() {
+            return;
+        }
+        self.write_stage_state();
+    }
+
+    pub(super) fn save_state_explicit(&mut self) {
+        if self.shutting_down || self.wm.outputs.is_empty() {
+            return;
+        }
+        if self.write_stage_state() {
+            self.persist_disabled = false;
+        }
+    }
+
+    pub(super) fn write_stage_state(&mut self) -> bool {
+        let state = self.build_stage_state();
+        match save_stage_state(&self.state_path, &state) {
+            Ok(()) => {
+                self.autosave.mark_saved();
+                log::debug!(
+                    "glyph-host: saved stage state to {}",
+                    self.state_path.display()
+                );
+                true
+            }
+            Err(err) => {
+                log::warn!("glyph-host: failed saving stage state: {err}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn mark_state_dirty(&mut self) {
+        if self.booted && !self.shutting_down && !self.persist_disabled {
+            self.autosave.mark_dirty(Instant::now());
+        }
+    }
+
+    pub(super) fn add_output_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        logical_size: (u32, u32),
+    ) -> Result<OutputId, String> {
+        let out_idx = self.next_output_index;
+        self.next_output_index += 1;
+        let out_name = format!("output-{out_idx}");
+        let title = format!("glyph-host stage — {out_name}");
+
+        let (out_id, _ws_id) = self.wm.add_output(
+            out_name,
+            (logical_size.0 as f32, logical_size.1 as f32),
+            1.0,
+        );
+
+        let mut initial_cam =
+            default_camera_for_viewport((logical_size.0 as f32, logical_size.1 as f32));
+        initial_cam.projection = self.wm.projection;
+
+        let gpu_ref = self.gpu.as_ref().ok_or("GPU context not initialized")?;
+        let (_win_id, actual_logical, scale_factor, _format) = match self.screens.open_output(
+            event_loop,
+            gpu_ref,
+            out_id,
+            &title,
+            logical_size,
+            initial_cam,
+        ) {
+            Ok(opened) => opened,
+            Err(err) => {
+                self.wm.dispatch(WmAction::RemoveOutput(out_id));
+                self.drain_wm_effects();
+                return Err(err);
+            }
+        };
+
+        if let Some(screen) = self.screens.get_mut(out_id) {
+            let mut cam = default_camera_for_viewport(actual_logical);
+            cam.projection = self.wm.projection;
+            screen.camera = cam;
+            screen.target_camera = cam;
+        }
+
+        self.wm.dispatch(WmAction::ResizeOutput {
+            output: out_id,
+            logical_size: actual_logical,
+            scale_factor,
+        });
+        self.install_output_hud_layers(out_id);
+        self.sync_output_camera_target(out_id);
+        if let Some(screen) = self.screens.get_mut(out_id) {
+            screen.snap_camera();
+        }
+        Ok(out_id)
+    }
+}
