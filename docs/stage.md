@@ -13,7 +13,7 @@ This is the one guide to Stage. Module headers (`//!`) hold the details of each 
 cargo run --release -p glyph-host --bin glyph3d-stage -- --help
 cargo run --release -p glyph-host --bin glyph3d-stage            # open Stage
 cargo run --release -p glyph-port --bin stagectl -- --socket S ping   # talk to it
-tools/stage-install.sh            # build and install glyph3d-stage, stagectl, g3d-stage
+tools/stage-install.sh   # build and install glyph3d-stage, stagectl, agent-manager, g3d-stage
 tools/stage-install.sh --uninstall
 ```
 
@@ -38,7 +38,7 @@ glyph-ui ─────────────────┼──> glyph-com
                           │         │             │
                           └──> glyph-host <───────┘   (binary: glyph3d-stage)
 glyph-plugin-abi, glyph-wayland ──> glyph-host
-glyph-ui, glyph-compose ──> agent-manager (binary: agent-manager)
+glyph-ui, glyph-compose, fleet-client ──> agent-manager (binary: agent-manager)
 ```
 
 An arrow means "is used by". Each line ends with what the crate must not depend on.
@@ -78,29 +78,32 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 | Terminals and their screens | `g3d-termd`, one daemon per group | `TerminalDirectory` snapshot (read-only) |
 | Groups (namespaces) | each `g3d-termd`; the bus for which hosts serve which groups | the same snapshot |
 | Windows and layout | `glyph-host` (`WmState`), saved by `state_store.rs` | the state file |
-| Dock | `glyph-host/src/dock.rs`, saved in stage.json | none |
+| Dock | `glyph-host/src/dock.rs`, saved in the state file | none |
 | Settings | `glyph-host/src/live_config.rs`, saved in stage.json | none |
 | Fleet (agents, tasks) | the rmuxai bus | `fleet_client::Fleet` snapshot (read-only) |
 
-- A group is one `g3d-termd` and its terminals. A window is named by (host or local, group,
-  terminal id) everywhere, the saved layout included. A hidden terminal is one with no window.
+- A group is one `g3d-termd` and its terminals. Stage starts in group `default` (`--stage-ns`).
+  A window is named by (host or local, group, terminal id) everywhere, the saved layout
+  included. A hidden terminal is one in the list with no window.
+- The dock lists every local group, live, with its terminals; a group's header folds it, and
+  its kill button stops the whole group (`stagectl stop-group GROUP`: the first call arms it
+  for 3 s, a second stops it). A terminal made outside Stage in Stage's group opens a window
+  without focus and carries a `new` mark until focused.
 - One Stage runs per group: a lock beside the group's state file; a second Stage exits.
 - The state file is `<state dir>/glyph-stage/state-<group>.json` (`state_store::default_state_path`).
-  stage.json is `$XDG_CONFIG_HOME/glyph3d/stage.json` by default.
-- stage.json changes when a person saves Settings, on `stagectl config patch --persist`, and
-  when the dock changes. A file that cannot be read or parsed blocks saving.
+  It holds the layout and the dock. stage.json (`$XDG_CONFIG_HOME/glyph3d/stage.json` by
+  default) changes only when a person saves Settings or on `stagectl config patch --persist`;
+  its dock is only where a Stage with no saved dock starts.
+- A stage.json key Stage does not know is skipped and named in a notice; every other setting
+  loads. A file that cannot be read or parsed blocks saving.
+- SIGTERM, SIGINT and SIGHUP end Stage through its normal exit, so the layout is saved
+  (`glyph-host/src/signals.rs`).
+- `fleet_client::Fleet` is the one fleet model for Stage, Agent Manager and tinytab (another
+  repository). Stage reads it in `fleet_bridge.rs`.
 - Waits are on sockets, channels and file watches. Nothing polls.
 
-Decided and still landing (check the code before relying on these):
-- The dock lists every group, live, with its terminals; click one to open it. A whole group
-  can be stopped from the list (`stagectl stop-group`), with the same two-step confirm as
-  killing a terminal. Groups on other hosts are listed under their host.
-- New terminals go in group `default`; Stage starts in `default` (today: `rs-stage`).
-- The dock is UI state: the state file alone holds it, and stage.json changes only when a
-  person saves Settings or on `config patch --persist`. Today the dock lives in stage.json.
-- An unknown key in stage.json is reported by name and skipped; every other setting loads.
-  Today the whole file is refused.
-- SIGTERM and SIGINT end Stage the same way closing its window does.
+Not wired yet: groups on other hosts. `TerminalDirectory::set_remote_groups` and
+`app/terminals.rs` `host_groups_changed` exist, but nothing calls the latter.
 
 ## How a terminal reaches the screen
 
@@ -136,8 +139,8 @@ through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallbac
 - **A palette entry:** `builtin_commands` in `glyph-host/src/palette.rs`.
 - **A page in Agent Manager:** a `Tab` in `crates/agent-manager/src/pages.rs` (and `Tab::ALL`),
   its rows there, its keys in `nav.rs`, its drawing in `draw.rs`. The data is
-  `agent_manager_core::Model`'s. Today the app runs on the core's fixture only (`--fixture`);
-  driving it from the bus through `fleet_client::Fleet` is landing.
+  `agent_manager_core::Model`'s, through `fleet_client::Fleet`; add its `Slice` to `SLICES` in
+  `main.rs`. `--fixture` runs on the core's fixture instead of the bus.
 
 ## Three features kept on purpose
 
