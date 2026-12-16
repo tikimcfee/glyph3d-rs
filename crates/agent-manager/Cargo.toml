@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 agent-manager-core.workspace = true
 agent-wire.workspace = true
+fleet-client = { path = "../fleet-client" }
 glyph-compose = { path = "../glyph-compose" }
 glyph-gpu = { path = "../glyph-gpu" }
 glyph-ui = { path = "../glyph-ui" }
@@ -21,6 +22,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "0.4"
 wgpu = "30"
 winit = "0.30"
+
+[dev-dependencies]
+fleet-client = { path = "../fleet-client", features = ["test-support"] }
+serde_json = "1"
 
 [lints]
 workspace = true
