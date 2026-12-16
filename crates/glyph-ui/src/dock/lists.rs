@@ -84,6 +84,20 @@ fn rows<T>(list: [f32; 4], row_h: f32, entries: &[T]) -> impl Iterator<Item = ([
     })
 }
 
+/// How many groups there are, or which of them are in view when some aren't.
+fn groups_label(entries: &[DockHiddenTerminalEntry], page: &Page) -> String {
+    let groups =
+        |rows: &[DockHiddenTerminalEntry]| rows.iter().filter(|e| e.group.is_some()).count();
+    let total = groups(entries);
+    let first = groups(&entries[..=page.start]);
+    let last = groups(&entries[..page.end]);
+    if first <= 1 && last == total {
+        total.to_string()
+    } else {
+        format!("{first}-{last}/{total}")
+    }
+}
+
 /// How much of a kill's confirm time is left, `0.0` when it isn't armed.
 fn armed_progress(progress: f32) -> f32 {
     if progress.is_finite() {
@@ -167,7 +181,7 @@ impl Painter<'_> {
         self.y += 6.0;
         self.divider();
         self.y += 7.0;
-        self.heading("GROUPS", &page.label());
+        self.heading("GROUPS", &groups_label(&model.hidden_terminals, &page));
         self.y += self.caption_h + 4.0;
         if let Some(list) = self.list_box(h, "dock:hidden_list", (0.45, 0.55)) {
             let shown = &model.hidden_terminals[page.start..page.end];
