@@ -557,7 +557,7 @@ fn confirm(pen: &mut Pen, question: &str, command: &str, (w, h): (f32, f32)) {
     let mut x = bx + bw - 28.0;
     let buttons = [
         ("yes", "Confirm  ⏎", p.accent, p.on_accent),
-        ("no", "Cancel  esc", p.rail, p.ink),
+        ("no", "Cancel  esc", p.line, p.ink),
     ];
     for (id, label, fill, ink) in buttons {
         let lw = pen.width(label, 14.0) + 32.0;
