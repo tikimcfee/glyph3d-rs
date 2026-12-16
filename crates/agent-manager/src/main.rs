@@ -99,6 +99,7 @@ impl App {
                     .unwrap_or_else(|| "no answer yet".into())
             });
         }
+        self.nav.check_prompt(&self.model.view);
         for reply in fleet.take_replies() {
             self.nav.status = match reply.result {
                 Ok(_) => "done".to_string(),
@@ -153,15 +154,18 @@ impl App {
             .and_then(|s| s.parse::<usize>().ok())
         {
             self.nav.tab_index = i.min(Tab::ALL.len() - 1);
-        } else if let Some(i) = id.strip_prefix("row:").and_then(|s| s.parse().ok()) {
-            self.nav.select_row(i);
+        } else if let Some(item) = id.strip_prefix("item:") {
+            let rows = self.rows();
+            if let Some(i) = rows.iter().position(|r| r.id() == Some(item)) {
+                self.nav.select_row(&rows, i);
+            }
         } else {
             let key = match id {
                 "host" => Key::Char('h'),
                 "search" => Key::Char('/'),
                 "approve" => Key::Char('a'),
                 "deny" => Key::Char('d'),
-                "confirm:yes" => Key::Enter,
+                "confirm:yes" => Key::Char('y'),
                 "confirm:no" => Key::Escape,
                 _ => return,
             };
@@ -280,6 +284,9 @@ impl ApplicationHandler for Windowed {
                     },
                     _ => return,
                 };
+                if event.repeat && !key.repeats() {
+                    return;
+                }
                 if self.app.key(key) {
                     event_loop.exit();
                 }

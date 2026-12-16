@@ -121,6 +121,8 @@ pub enum Row {
     Heading { text: String, note: String },
     Item {
         item: Item,
+        /// What the item is across reloads; empty for rows nothing can select by name.
+        id: String,
         cells: Vec<String>,
         tone: Tone,
         /// A usage limit's bar: the share used, 0 to 1.
@@ -129,6 +131,12 @@ pub enum Row {
 }
 
 impl Row {
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Row::Item { id, .. } if !id.is_empty() => Some(id),
+            _ => None,
+        }
+    }
     pub fn item(&self) -> Option<Item> {
         match self {
             Row::Item { item, .. } => Some(*item),
@@ -202,6 +210,10 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                                 host: *host,
                                 agent: *agent,
                             },
+                            id: format!(
+                                "agent:{}/{}",
+                                view.hosts[*host].host, view.hosts[*host].agents[*agent].name
+                            ),
                             tone: if live {
                                 status_tone(&c.status)
                             } else {
@@ -221,6 +233,7 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                     let c = tasks::cells(view, *index);
                     out.push(Row::Item {
                         item: Item::Task(*index),
+                        id: format!("task:{}", view.tasks[*index].id),
                         tone: status_tone(&c.state),
                         cells: vec![c.id, c.priority, c.state, c.owner, c.title],
                         bar: None,
@@ -243,6 +256,7 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                                 host: *host,
                                 index: *index,
                             },
+                            id: format!("friction:{}#{}", view.hosts[*host].host, f.id),
                             tone: if friction::is_open(f) {
                                 Tone::Normal
                             } else {
@@ -271,6 +285,7 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                     _ if !show => {}
                     UsageLine::Heading { title, summary } => out.push(Row::Item {
                         item: Item::Usage,
+                        id: String::new(),
                         cells: vec![title, summary],
                         tone: Tone::Muted,
                         bar: None,
@@ -284,6 +299,7 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                         resets_in,
                     } => out.push(Row::Item {
                         item: Item::Usage,
+                        id: String::new(),
                         cells: vec![
                             format!("  {label}"),
                             value,
@@ -303,12 +319,14 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                         detail,
                     } => out.push(Row::Item {
                         item: Item::Usage,
+                        id: String::new(),
                         cells: vec![format!("  {name}"), value, String::new(), detail],
                         tone: Tone::Normal,
                         bar: None,
                     }),
                     UsageLine::Note { text, bad } => out.push(Row::Item {
                         item: Item::Usage,
+                        id: String::new(),
                         cells: vec![format!("  {text}")],
                         tone: if bad { Tone::Bad } else { Tone::Muted },
                         bar: None,
@@ -325,6 +343,11 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                 let tone = status_tone(&c.state);
                 out.push(Row::Item {
                     item: Item::Session(*line),
+                    id: format!(
+                        "session:{}/{}",
+                        view.hosts[line.host].host,
+                        line.row(view).key()
+                    ),
                     cells: vec![c.when, c.agent, c.state, c.tokens, c.title],
                     tone,
                     bar: None,

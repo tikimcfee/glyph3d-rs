@@ -89,14 +89,14 @@ fn the_window_follows_the_bus_and_sends_a_confirmed_approve() {
         .iter()
         .position(|r| matches!(r.item(), Some(Item::Agent { .. })))
         .unwrap();
-    app.nav.select_row(at);
+    app.nav.select_row(&rows, at);
     app.key(Key::Char('a'));
     assert!(app.nav.confirm.is_some());
     assert!(
         bus.requests_of(rpc.op).is_empty(),
         "nothing is sent before the confirmation"
     );
-    app.key(Key::Enter);
+    app.key(Key::Char('y'));
     assert!(
         app.nav.status.starts_with("sent: agent approve builder"),
         "{}",

@@ -417,7 +417,9 @@ fn list(pen: &mut Pen, nav: &Nav, rows: &[Row], [x, y, w, h]: [f32; 4], offline:
                 if Some(i) == selected {
                     pen.rect(r, p.select, 6.0, 1.0);
                 }
-                pen.hit(format!("row:{i}"), r);
+                if let Some(id) = row.id() {
+                    pen.hit(format!("item:{id}"), r);
+                }
                 for (k, &(c, cx)) in xs.iter().enumerate() {
                     let Some(cell) = cells.get(c).filter(|s| !s.is_empty()) else {
                         continue;
@@ -473,7 +475,11 @@ fn detail(
     };
     let text = pages::detail(model, item, now);
     let mut ty = y + 18.0;
-    let mut lines = text.lines();
+    let clean: Vec<String> = text
+        .lines()
+        .map(agent_manager_core::text::clean_line)
+        .collect();
+    let mut lines = clean.iter().map(String::as_str);
     let title = match item {
         Item::Agent { host, agent } => Some(model.view.hosts[host].agents[agent].name.as_str()),
         _ => lines.next(),
@@ -556,7 +562,7 @@ fn confirm(pen: &mut Pen, question: &str, command: &str, (w, h): (f32, f32)) {
     pen.text(bx + 28.0, by + 92.0, command, p.muted, 13.0, bw - 56.0);
     let mut x = bx + bw - 28.0;
     let buttons = [
-        ("yes", "Confirm  ⏎", p.accent, p.on_accent),
+        ("yes", "Confirm  y", p.accent, p.on_accent),
         ("no", "Cancel  esc", p.line, p.ink),
     ];
     for (id, label, fill, ink) in buttons {
