@@ -67,6 +67,11 @@ pub struct StageStateFile {
     /// the dock now; it is never written.
     #[serde(default, skip_serializing)]
     pub dock: Option<DockConfig>,
+    /// The local terminal ids Stage last saw listed. At boot a listed id outside this set is new
+    /// and opens; one in it without a window was hidden by the user and stays hidden. `None` in
+    /// a file from an older Stage: unknown ids stay hidden that once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_terminals: Option<BTreeSet<String>>,
 }
 
 impl StageStateFile {
@@ -79,6 +84,7 @@ impl StageStateFile {
             wm,
             bindings,
             dock: None,
+            known_terminals: None,
         }
     }
 }

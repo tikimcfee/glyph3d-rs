@@ -185,6 +185,10 @@ impl StageApp {
             .as_ref()
             .filter(|saved| saved.namespace == self.opts.termd_ns)
         {
+            self.terms.known_local = saved
+                .known_terminals
+                .as_ref()
+                .map(|ids| ids.iter().cloned().collect());
             for binding in &saved.bindings {
                 if let WindowBindingKind::Terminal { termd_id, title } = &binding.kind {
                     let _ = self.open_terminal_window(
@@ -193,6 +197,7 @@ impl StageApp {
                         Some(title.clone()),
                         "connecting to g3d-termd",
                         SplitPlacement::Default,
+                        true,
                     );
                 }
             }
@@ -431,7 +436,13 @@ impl StageApp {
             };
             bindings.push(WindowBinding { window_id, kind });
         }
-        StageStateFile::new(&self.opts.termd_ns, self.wm.snapshot(), bindings)
+        let mut state = StageStateFile::new(&self.opts.termd_ns, self.wm.snapshot(), bindings);
+        state.known_terminals = self
+            .terms
+            .known_local
+            .as_ref()
+            .map(|ids| ids.iter().cloned().collect());
+        state
     }
 
     pub(super) fn save_state_now(&mut self) {
