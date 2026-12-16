@@ -4,6 +4,7 @@
 //! smooth camera/strip interpolation, and multi-output `StageCompositor::render`.
 
 mod plugins;
+mod remote_stream;
 mod templates;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1020,19 +1021,6 @@ impl StageApp {
         self.next_surface_id = next_sid;
         self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None)
             .ok_or_else(|| "no active workspace available to host remote tty".to_owned())
-    }
-
-    fn connect_remote_stream(
-        &mut self,
-        addr: &str,
-        title: Option<String>,
-    ) -> Result<(WindowId, SurfaceId), String> {
-        let sid = self.alloc_surface_id();
-        let tex_id = self.alloc_texture_id();
-        let provider =
-            RemoteStreamProvider::connect(sid, tex_id, addr, title, self.make_wake_fn())?;
-        self.register_provider_window(HostProvider::RemoteStream(Box::new(provider)), None)
-            .ok_or_else(|| "no active workspace available to host remote stream".to_owned())
     }
 
     fn load_persisted_state_for_boot(&mut self) -> Option<StageStateFile> {
