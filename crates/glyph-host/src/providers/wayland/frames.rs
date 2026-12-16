@@ -1,4 +1,5 @@
-//! wl_shm frames as pixel frames: format, geometry crop, and input regions.
+//! A Wayland window's frames: wl_shm buffers as pixel frames (format, geometry crop, input
+//! regions), the DMA-BUF and wl_shm commits of the toplevel and its children, and buffer release.
 
 use super::*;
 
@@ -105,4 +106,228 @@ pub(super) fn clamp_crop(
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
     })
     .unwrap_or((0.0, 0.0, w, h))
+}
+
+impl WaylandSurfaceProvider {
+    pub(super) fn buffer_done_immediate(
+        &mut self,
+        surface: SurfaceKey,
+        (buffer_id, commit_id): DmabufRef,
+    ) {
+        self.outbox.push(WaylandCommand::BufferDone {
+            surface,
+            buffer_id,
+            commit_id,
+        });
+    }
+
+    pub(super) fn retire_displayed_buffer(
+        &mut self,
+        surface: SurfaceKey,
+        (buffer_id, commit_id): DmabufRef,
+    ) {
+        self.retired_buffers.push((surface, buffer_id, commit_id));
+    }
+
+    /// Answers every held DMA-BUF (immediately for unsampled buffers, via `retired_buffers` for
+    /// displayed ones) and forgets every child (their textures go stale).
+    pub(super) fn release_all(&mut self) {
+        let key = self.key;
+        for token in [
+            self.gpu_pending.take().map(|(_, t)| t),
+            self.gpu_in_flight.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.buffer_done_immediate(key, token);
+        }
+        self.gpu_pending_meta = None;
+        self.gpu_in_flight_meta = None;
+        if let Some(displayed) = self.gpu_displayed.take() {
+            self.retire_displayed_buffer(key, displayed);
+        }
+        let kids: Vec<SurfaceKey> = self.children.keys().copied().collect();
+        for k in kids {
+            self.drop_child(k);
+        }
+        self.trees.clear();
+        self.popups.clear();
+        self.pointer_target = None;
+    }
+
+    /// Record that the last taken DMA-BUF ([`SurfaceProvider::take_gpu_surface`]) now backs the
+    /// toplevel's texture. The DMA-BUF it replaces on screen is retired to wait for GPU completion.
+    pub fn mark_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
+        self.pixels.mark_gpu_presented(width, height, premultiplied);
+        self.dmabuf_frames_presented += 1;
+        self.shown_meta = Some(self.gpu_in_flight_meta.take().unwrap_or(FrameMeta {
+            buf: (width, height),
+            logical: None,
+            src_crop: None,
+            cpu_crop: None,
+        }));
+        let shown = self.gpu_in_flight.take();
+        if shown.is_some() {
+            if let Some(old) = std::mem::replace(&mut self.gpu_displayed, shown) {
+                self.retire_displayed_buffer(self.key, old);
+            }
+        }
+    }
+
+    /// Release the toplevel's in-flight DMA-BUF immediately when GPU import fails and cancel its
+    /// pending commit so `WmState` is not told a failed frame succeeded.
+    pub fn mark_gpu_import_failed(&mut self) {
+        self.pixels.cancel_pending_commit();
+        self.gpu_in_flight_meta = None;
+        if let Some(token) = self.gpu_in_flight.take() {
+            self.buffer_done_immediate(self.key, token);
+        }
+    }
+
+    /// Record that a `wl_shm` CPU frame now backs the toplevel's texture; retires any previously
+    /// displayed DMA-BUF once the replacement SHM frame is actually uploaded.
+    pub fn mark_shm_presented(&mut self, frame: &PixelFrame) {
+        self.pixels.mark_presented(frame);
+        self.shm_frames_presented += 1;
+        self.shown_meta = Some(self.shm_in_flight_meta.take().unwrap_or(FrameMeta {
+            buf: (frame.width, frame.height),
+            logical: None,
+            src_crop: None,
+            cpu_crop: None,
+        }));
+        if let Some(old) = self.gpu_displayed.take() {
+            self.retire_displayed_buffer(self.key, old);
+        }
+    }
+
+    /// A popup or subsurface committed a `wl_shm` buffer.
+    pub(super) fn child_shm(&mut self, surface: SurfaceKey, mut frame: ShmFrame) {
+        let view = ChildView {
+            logical: frame.logical_size,
+            src_crop: frame.src_crop,
+        };
+        let input_region = frame.input_region.take();
+        match shm_to_pixel_frame(frame) {
+            Ok(pf) => self.child_frame(surface, ChildContent::Pixels(pf), None, view, input_region),
+            Err(err) => log::warn!(
+                "glyph-host: wayland child surface {surface:?} sent an unusable buffer: {err}"
+            ),
+        }
+    }
+
+    /// The toplevel committed a `wl_shm` buffer: it replaces any DMA-BUF not yet shown.
+    pub(super) fn toplevel_shm(&mut self, mut frame: ShmFrame) {
+        self.input_region = frame.input_region.take();
+        let buf = (frame.width, frame.height);
+        // At scale 1 without a crop the CPU strips the CSD margins; otherwise the whole
+        // buffer is uploaded and cropped and scaled on the GPU.
+        let plain = frame.src_crop.is_none() && frame.logical_size.is_none_or(|l| l == buf);
+        let cpu_crop = geometry_crop(buf.0, buf.1, self.window_geometry)
+            .filter(|_| plain)
+            .map(|(x, y, _, _)| (x, y));
+        let meta = FrameMeta {
+            buf,
+            logical: frame.logical_size,
+            src_crop: frame.src_crop,
+            cpu_crop,
+        };
+        let converted = if cpu_crop.is_some() {
+            shm_to_pixel_frame_cropped(frame, self.window_geometry)
+        } else {
+            shm_to_pixel_frame(frame)
+        };
+        match converted {
+            Ok(pf) => {
+                self.pixels.push_frame(pf, None);
+                self.shm_pending_meta = Some(meta);
+                self.gpu_pending_meta = None;
+                self.gpu_in_flight_meta = None;
+                // Release any unsampled DMA-BUFs immediately; keep `gpu_displayed` intact
+                // until the replacement SHM frame actually uploads (`mark_shm_presented`).
+                let key = self.key;
+                for token in [
+                    self.gpu_pending.take().map(|(_, t)| t),
+                    self.gpu_in_flight.take(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.buffer_done_immediate(key, token);
+                }
+            }
+            Err(err) => log::warn!(
+                "glyph-host: wayland surface {:?} sent an unusable buffer: {err}",
+                self.key
+            ),
+        }
+    }
+
+    /// The toplevel or a child committed a DMA-BUF.
+    #[cfg(target_os = "linux")]
+    pub(super) fn commit_dmabuf(&mut self, surface: SurfaceKey, mut frame: DmabufFrame) {
+        let input_region = frame.input_region.take();
+        let (logical, src_crop) = (frame.logical_size, frame.src_crop);
+        let (handle, token) = dmabuf_handle(frame);
+        if surface != self.key {
+            let view = ChildView { logical, src_crop };
+            self.child_frame(
+                surface,
+                ChildContent::Gpu(handle),
+                Some(token),
+                view,
+                input_region,
+            );
+            return;
+        }
+        self.input_region = input_region;
+        let (w, h) = handle.size_px();
+        if let Some((_, old)) = self.gpu_pending.replace((handle, token)) {
+            self.buffer_done_immediate(surface, old);
+        }
+        self.gpu_pending_meta = Some(FrameMeta {
+            buf: (w, h),
+            logical,
+            src_crop,
+            cpu_crop: None,
+        });
+        self.shm_pending_meta = None;
+        // Drops any older un-uploaded wl_shm frame and arms one unified monotonic commit.
+        self.pixels.push_gpu_frame(w, h, None);
+    }
+
+    /// A commit without a new buffer changed the surface's size, crop or input region.
+    pub(super) fn surface_state(
+        &mut self,
+        surface: SurfaceKey,
+        logical_size: Option<(u32, u32)>,
+        src_crop: Option<(f64, f64, f64, f64)>,
+        input_region: Option<Vec<InputRegionOp>>,
+    ) {
+        // Newer than every frame received so far: it applies to all of them.
+        if surface == self.key {
+            self.input_region = input_region;
+            for m in [
+                &mut self.shm_pending_meta,
+                &mut self.shm_in_flight_meta,
+                &mut self.gpu_pending_meta,
+                &mut self.gpu_in_flight_meta,
+                &mut self.shown_meta,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                m.update(logical_size, src_crop);
+            }
+        } else if let Some(c) = self.children.get_mut(&surface) {
+            let view = ChildView {
+                logical: logical_size,
+                src_crop,
+            };
+            c.input_region = input_region;
+            c.pending_view = view;
+            c.in_flight_view = view;
+            c.view = view;
+        }
+    }
 }
