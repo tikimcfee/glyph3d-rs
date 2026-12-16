@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::layout::clean_non_neg;
+
 /// Instanced rounded/bordered rectangle emitted by `glyph-ui`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiRect {
@@ -66,4 +68,77 @@ impl UiDrawList {
             (x >= rx && x <= rx + rw && y >= ry && y <= ry + rh).then_some(hb.id.as_str())
         })
     }
+}
+
+// Geometry helpers shared by the builders (chrome, dock, settings, templates).
+
+/// Average glyph advance as a fraction of the font size, for text width estimates.
+const TEXT_ADVANCE: f32 = 0.6;
+
+/// Estimated width of `text` at `font_px`.
+#[inline]
+pub(crate) fn approx_text_width(text: &str, font_px: f32) -> f32 {
+    text.chars().count() as f32 * clean_non_neg(font_px) * TEXT_ADVANCE
+}
+
+/// `v`, or `0.0` when it is not finite.
+#[inline]
+pub(crate) fn clean_finite(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// `c` with every channel clamped to `0..=1` (non-finite channels become `0`).
+#[inline]
+pub(crate) fn clean_color(c: [f32; 4]) -> [f32; 4] {
+    c.map(|v| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Clip `rect` to `[0..bounds.0, 0..bounds.1]`; `None` when empty or non-finite.
+pub(crate) fn clip_to_bounds(rect: [f32; 4], bounds: (f32, f32)) -> Option<[f32; 4]> {
+    let bw = clean_non_neg(bounds.0);
+    let bh = clean_non_neg(bounds.1);
+    if bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    let x0 = clean_finite(rect[0]).clamp(0.0, bw);
+    let y0 = clean_finite(rect[1]).clamp(0.0, bh);
+    let x1 = (clean_finite(rect[0]) + clean_non_neg(rect[2])).clamp(0.0, bw);
+    let y1 = (clean_finite(rect[1]) + clean_non_neg(rect[3])).clamp(0.0, bh);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
+        Some([x0, y0, w, h])
+    } else {
+        None
+    }
+}
+
+/// Top of a `font_px` line centered vertically in `rect`.
+#[inline]
+pub(crate) fn text_y_centered(rect: [f32; 4], font_px: f32) -> f32 {
+    rect[1] + ((rect[3] - clean_non_neg(font_px)).max(0.0) * 0.5)
+}
+
+/// `radius`, at most half of `rect`'s smaller side.
+#[inline]
+pub(crate) fn safe_radius(radius: f32, rect: [f32; 4]) -> f32 {
+    clean_non_neg(radius).min(rect[2] * 0.5).min(rect[3] * 0.5)
+}
+
+/// `border_width`, at most half of `rect`'s smaller side.
+#[inline]
+pub(crate) fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
+    clean_non_neg(border_width)
+        .min(rect[2] * 0.5)
+        .min(rect[3] * 0.5)
 }

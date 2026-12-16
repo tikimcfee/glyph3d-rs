@@ -1,0 +1,803 @@
+//! Keyboard, text and pointer input for the Settings window.
+
+use super::*;
+
+impl SettingsWindow {
+    /// Sync live OS modifier state while recording; returns `true` when redraw is needed.
+    pub fn handle_modifiers(&mut self, mods: Modifiers) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.recorder
+            .as_mut()
+            .is_some_and(|rec| rec.on_modifiers_changed(mods))
+    }
+
+    /// Handle one keyboard press or release while Settings is open.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure keyboard handler mirrors winit KeyEvent parts for headless unit tests"
+    )]
+    pub fn handle_key_event(
+        &mut self,
+        code: Option<KeyCode>,
+        logical: &Key,
+        text: Option<&str>,
+        pressed: bool,
+        mods: Modifiers,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> SettingsOutcome {
+        if !self.open {
+            return SettingsOutcome::Ignored;
+        }
+
+        // 1. Live keybinding recorder captures both press and release events.
+        if let Some(rec) = self.recorder.as_mut() {
+            match rec.on_key_event(code, logical, pressed) {
+                RecorderStep::Ignored => return SettingsOutcome::Ignored,
+                RecorderStep::Changed => return SettingsOutcome::Redraw,
+                RecorderStep::Cancelled => {
+                    self.recorder = None;
+                    self.set_status("Recording cancelled", SettingsStatusTone::Muted);
+                    return SettingsOutcome::Redraw;
+                }
+                RecorderStep::Committed(action, chord) => {
+                    self.recorder = None;
+                    return self.commit_recorded_chord(action, chord, cfg, keybinds);
+                }
+            }
+        }
+
+        if !pressed {
+            return SettingsOutcome::Ignored;
+        }
+
+        // 2. Active inline text editor for color hex or numeric float values.
+        if self.editing.is_some() {
+            if code == Some(KeyCode::Escape) || matches!(logical, Key::Named(NamedKey::Escape)) {
+                self.editing = None;
+                self.set_status("Edit cancelled", SettingsStatusTone::Muted);
+                return SettingsOutcome::Redraw;
+            }
+            if matches!(code, Some(KeyCode::Enter | KeyCode::NumpadEnter))
+                || matches!(logical, Key::Named(NamedKey::Enter))
+            {
+                return self.commit_text_edit(cfg);
+            }
+            if code == Some(KeyCode::Backspace)
+                || matches!(logical, Key::Named(NamedKey::Backspace))
+            {
+                if let Some(ed) = self.editing.as_mut() {
+                    ed.buffer.pop();
+                    ed.has_error = false;
+                }
+                return SettingsOutcome::Redraw;
+            }
+            if mods.ctrl && code == Some(KeyCode::KeyU) {
+                if let Some(ed) = self.editing.as_mut() {
+                    ed.buffer.clear();
+                    ed.has_error = false;
+                }
+                return SettingsOutcome::Redraw;
+            }
+            if mods.ctrl || mods.alt || mods.super_key {
+                return SettingsOutcome::Ignored;
+            }
+            if let Some(t) = crate::input::typed_text(logical, text) {
+                return self.append_edit_text(&t);
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // 3. Bare Escape cascade: clear non-empty search query first, then close Settings.
+        if (code == Some(KeyCode::Escape) || matches!(logical, Key::Named(NamedKey::Escape)))
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && !mods.super_key
+        {
+            if !self.search_query.is_empty() {
+                self.search_query.clear();
+                self.scroll_offset = 0;
+                self.search_scope_all = true;
+                self.search_focused = true;
+                return SettingsOutcome::Redraw;
+            }
+            self.close();
+            return SettingsOutcome::Closed;
+        }
+
+        // 4. Fuzzy search input controls (Ctrl+F focus, Ctrl+U clear, Backspace, `/` focus, typing).
+        if mods.ctrl && !mods.alt && !mods.super_key {
+            if code == Some(KeyCode::KeyF) {
+                self.search_focused = true;
+                return SettingsOutcome::Redraw;
+            }
+            if code == Some(KeyCode::KeyU) {
+                self.search_focused = true;
+                if !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.scroll_offset = 0;
+                    self.search_scope_all = true;
+                }
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if mods.ctrl || mods.alt || mods.super_key {
+            return SettingsOutcome::Ignored;
+        }
+        if code == Some(KeyCode::Backspace) || matches!(logical, Key::Named(NamedKey::Backspace)) {
+            let mut changed = !self.search_focused;
+            self.search_focused = true;
+            if self.search_query.pop().is_some() {
+                self.scroll_offset = 0;
+                if self.search_query.trim().is_empty() {
+                    self.search_scope_all = true;
+                }
+                changed = true;
+            }
+            return if changed {
+                SettingsOutcome::Redraw
+            } else {
+                SettingsOutcome::Ignored
+            };
+        }
+        if let Some(t) = crate::input::typed_text(logical, text) {
+            if t == "/" && !self.search_focused {
+                self.search_focused = true;
+                return SettingsOutcome::Redraw;
+            }
+            return self.append_search_text(&t);
+        }
+
+        SettingsOutcome::Ignored
+    }
+
+    /// Append committed IME text into the active property editor or fuzzy search box.
+    pub fn handle_text(&mut self, text: &str) -> SettingsOutcome {
+        if !self.open || self.is_recording() {
+            return SettingsOutcome::Ignored;
+        }
+        if self.is_editing_text() {
+            return self.append_edit_text(text);
+        }
+        self.append_search_text(text)
+    }
+
+    fn append_search_text(&mut self, text: &str) -> SettingsOutcome {
+        let mut added = false;
+        let mut char_count = self.search_query.chars().count();
+        for ch in text.chars() {
+            if ch.is_control() || char_count >= MAX_SEARCH_QUERY_CHARS {
+                continue;
+            }
+            self.search_query.push(ch);
+            char_count += 1;
+            added = true;
+        }
+        if added {
+            self.search_focused = true;
+            self.scroll_offset = 0;
+            SettingsOutcome::Redraw
+        } else {
+            SettingsOutcome::Ignored
+        }
+    }
+
+    fn append_edit_text(&mut self, text: &str) -> SettingsOutcome {
+        let Some(ed) = self.editing.as_mut() else {
+            return SettingsOutcome::Ignored;
+        };
+        let mut added = false;
+        for ch in text.chars() {
+            if ch.is_control() || ed.buffer.len() >= 32 {
+                continue;
+            }
+            let allowed = ed.prop.accepts_edit_char(ch);
+            if allowed {
+                ed.buffer.push(ch);
+                ed.has_error = false;
+                added = true;
+            }
+        }
+        if added {
+            SettingsOutcome::Redraw
+        } else {
+            SettingsOutcome::Ignored
+        }
+    }
+
+    fn commit_text_edit(&mut self, cfg: &StageLiveConfig) -> SettingsOutcome {
+        let Some(ed) = self.editing.clone() else {
+            return SettingsOutcome::Ignored;
+        };
+        let mut next = cfg.clone();
+        match ed.prop.apply_text(&mut next, &ed.buffer) {
+            Ok(()) => {
+                self.editing = None;
+                self.dirty = true;
+                self.set_status(
+                    format!("Updated {} (click Save to persist)", ed.prop.label),
+                    SettingsStatusTone::Muted,
+                );
+                SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                    clear_cli_wm_mod: false,
+                }
+            }
+            Err(err) => {
+                if let Some(cur) = self.editing.as_mut() {
+                    cur.has_error = true;
+                }
+                self.set_status(err, SettingsStatusTone::Error);
+                SettingsOutcome::Redraw
+            }
+        }
+    }
+
+    fn commit_recorded_chord(
+        &mut self,
+        action: KeybindAction,
+        chord: KeyChord,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> SettingsOutcome {
+        let mut next = cfg.clone();
+        next.keybinds.set_for(action, chord, keybinds.wm_mod());
+        let conflicts = keybinds.actions_bound_to(chord, Some(action));
+        self.dirty = true;
+        if conflicts.is_empty() {
+            self.set_status(
+                format!("Bound {} -> {}", action.label(), chord.format_display()),
+                SettingsStatusTone::Success,
+            );
+        } else {
+            let names = conflicts
+                .into_iter()
+                .map(KeybindAction::label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.set_status(
+                format!(
+                    "Bound {} -> {} (conflicts with {names})",
+                    action.label(),
+                    chord.format_display()
+                ),
+                SettingsStatusTone::Error,
+            );
+        }
+        SettingsOutcome::ApplyConfig {
+            next: Box::new(next),
+            persist: false,
+            clear_cli_wm_mod: false,
+        }
+    }
+
+    /// Handle a mouse button press at output-local `pt`.
+    /// Returns `(consumed, outcome)` where `consumed == true` prevents leaking to surfaces below.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure pointer handler builds/hit-tests settings draw list deterministically"
+    )]
+    pub fn handle_mouse_press(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+        button: MouseButton,
+        mods: Modifiers,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+        theme: &ThemeTokens,
+        config_path: Option<&Path>,
+    ) -> (bool, SettingsOutcome) {
+        if !self.open {
+            return (false, SettingsOutcome::Ignored);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            // Clicking outside Settings cancels active recording, commits active inline edit,
+            // and yields search cursor highlight without blocking clicks on windows behind.
+            let mut changed = false;
+            if self.search_focused {
+                self.search_focused = false;
+                changed = true;
+            }
+            if self.recorder.take().is_some() {
+                self.set_status("Recording cancelled", SettingsStatusTone::Muted);
+                changed = true;
+            }
+            if self.editing.is_some() {
+                let outcome = self.commit_text_edit(cfg);
+                return (false, outcome);
+            }
+            return (
+                false,
+                if changed {
+                    SettingsOutcome::Redraw
+                } else {
+                    SettingsOutcome::Ignored
+                },
+            );
+        }
+
+        if !self.captured_buttons.contains(&button) {
+            self.captured_buttons.push(button);
+        }
+        if button != MouseButton::Left {
+            return (true, SettingsOutcome::Ignored);
+        }
+
+        if self.last_draw.is_none() {
+            let _ = self.build_draw_list(viewport, cfg, keybinds, theme, config_path);
+        }
+        let hit_id = self
+            .last_draw
+            .as_ref()
+            .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y).map(str::to_owned));
+        let Some(hit) = hit_id else {
+            // Clicking empty card space commits any active text edit.
+            if self.editing.is_some() {
+                return (true, self.commit_text_edit(cfg));
+            }
+            return (true, SettingsOutcome::Ignored);
+        };
+
+        let outcome = self.handle_hit(&hit, pt, rect, viewport, mods, cfg, keybinds);
+        (true, outcome)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hit dispatcher keeps press routing flat and readable"
+    )]
+    fn handle_hit(
+        &mut self,
+        hit: &str,
+        pt: Vec2,
+        rect: Rect2D,
+        viewport: (f32, f32),
+        mods: Modifiers,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> SettingsOutcome {
+        if hit == "settings:close" {
+            self.close_from_pointer();
+            return SettingsOutcome::Closed;
+        }
+        if hit == "settings:header" {
+            self.origin = Some(Vec2::new(rect.x, rect.y));
+            self.drag_offset = Some(Vec2::new(pt.x - rect.x, pt.y - rect.y));
+            return SettingsOutcome::Redraw;
+        }
+        if hit == "settings:search:input" {
+            self.recorder = None;
+            self.search_focused = true;
+            if self.editing.is_some() {
+                return self.commit_text_edit(cfg);
+            }
+            return SettingsOutcome::Redraw;
+        }
+        if hit == "settings:search:clear" {
+            self.search_query.clear();
+            self.scroll_offset = 0;
+            self.search_scope_all = true;
+            self.search_focused = true;
+            self.recorder = None;
+            self.editing = None;
+            return SettingsOutcome::Redraw;
+        }
+        if hit == "settings:search:scope_all" {
+            self.search_scope_all = true;
+            self.scroll_offset = 0;
+            self.search_focused = true;
+            self.recorder = None;
+            self.editing = None;
+            return SettingsOutcome::Redraw;
+        }
+        if let Some(tab_id) = hit.strip_prefix("settings:tab:") {
+            if let Some(tab) = SettingsTab::parse(tab_id) {
+                if self.has_search_query() {
+                    if !self.search_scope_all && self.tab == tab {
+                        self.search_scope_all = true;
+                    } else {
+                        self.tab = tab;
+                        self.search_scope_all = false;
+                    }
+                    self.scroll_offset = 0;
+                    self.recorder = None;
+                    self.editing = None;
+                    return SettingsOutcome::Redraw;
+                }
+                if self.tab != tab {
+                    self.tab = tab;
+                    self.scroll_offset = 0;
+                    self.recorder = None;
+                    self.editing = None;
+                    return SettingsOutcome::Redraw;
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:scroll_up" {
+            if self.scroll_offset > 0 {
+                self.scroll_offset -= 1;
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:scroll_down" {
+            let max_s = self.max_scroll_for(viewport, cfg, keybinds);
+            if self.scroll_offset < max_s {
+                self.scroll_offset += 1;
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // Keybindings recording controls.
+        if hit == "settings:kb:cancel" {
+            if self.recorder.take().is_some() {
+                self.set_status("Recording cancelled", SettingsStatusTone::Muted);
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:kb:confirm" {
+            if let Some(rec) = self.recorder.take() {
+                if let Some(chord) = rec.captured() {
+                    return self.commit_recorded_chord(rec.target(), chord, cfg, keybinds);
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if hit == "settings:kb:unbind" {
+            if let Some(rec) = self.recorder.take() {
+                let action = rec.target();
+                let mut next = cfg.clone();
+                next.keybinds.unbind(action, keybinds.wm_mod());
+                self.dirty = true;
+                self.set_status(
+                    format!("Unbound {} (click Save to persist)", action.label()),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                    clear_cli_wm_mod: false,
+                };
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(action_id) = hit.strip_prefix("settings:kb:rec:") {
+            if let Some(action) = KeybindAction::from_id(action_id) {
+                self.editing = None;
+                self.recorder = Some(LiveKeyRecorder::start(action, mods));
+                self.set_status(
+                    format!(
+                        "Recording {} — hold modifiers and press a key (Esc to cancel)",
+                        action.label()
+                    ),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::Redraw;
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(action_id) = hit.strip_prefix("settings:kb:reset:") {
+            if let Some(action) = KeybindAction::from_id(action_id) {
+                self.recorder = None;
+                self.editing = None;
+                let mut next = cfg.clone();
+                next.keybinds.reset_action(action);
+                self.dirty = true;
+                self.set_status(
+                    format!("Reset {} to default", action.label()),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                    clear_cli_wm_mod: false,
+                };
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // Property row controls.
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:edit:") {
+            if let Some(prop) = Setting::find(prop_key) {
+                if self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| std::ptr::eq(e.prop, prop))
+                {
+                    return SettingsOutcome::Ignored;
+                }
+                if let Some(initial) = prop.initial_edit_text(cfg) {
+                    self.recorder = None;
+                    self.editing = Some(TextEditState {
+                        prop,
+                        buffer: initial,
+                        has_error: false,
+                    });
+                    self.set_status(
+                        format!(
+                            "Editing {} — press Enter to apply, Esc to cancel",
+                            prop.label
+                        ),
+                        SettingsStatusTone::Muted,
+                    );
+                    return SettingsOutcome::Redraw;
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:toggle:") {
+            if let Some(prop) = Setting::find(prop_key) {
+                self.recorder = None;
+                self.editing = None;
+                let mut next = cfg.clone();
+                if prop.toggle(&mut next) {
+                    self.dirty = true;
+                    self.set_status(
+                        format!("Updated {} (click Save to persist)", prop.label),
+                        SettingsStatusTone::Muted,
+                    );
+                    return SettingsOutcome::ApplyConfig {
+                        next: Box::new(next),
+                        persist: false,
+                        clear_cli_wm_mod: false,
+                    };
+                }
+            }
+            return SettingsOutcome::Ignored;
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:prev:") {
+            return self.handle_enum_click(prop_key, false, cfg, keybinds.wm_mod());
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:next:") {
+            return self.handle_enum_click(prop_key, true, cfg, keybinds.wm_mod());
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:dec:") {
+            return self.handle_step_click(prop_key, -1.0, cfg);
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:inc:") {
+            return self.handle_step_click(prop_key, 1.0, cfg);
+        }
+        if let Some(prop_key) = hit.strip_prefix("settings:prop:reset:") {
+            if let Some(prop) = Setting::find(prop_key) {
+                self.recorder = None;
+                self.editing = None;
+                let mut next = cfg.clone();
+                let defaults = StageLiveConfig::default();
+                prop.reset(&mut next, &defaults);
+                self.dirty = true;
+                self.set_status(
+                    format!("Reset {} to default", prop.label),
+                    SettingsStatusTone::Muted,
+                );
+                return SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                    clear_cli_wm_mod: prop.key == WM_MOD_KEY,
+                };
+            }
+            return SettingsOutcome::Ignored;
+        }
+
+        // Footer actions.
+        if hit == "settings:reset_tab" {
+            self.recorder = None;
+            self.editing = None;
+            let mut next = cfg.clone();
+            let defaults = StageLiveConfig::default();
+            match self.tab {
+                SettingsTab::Keybindings => next.keybinds.reset_all(),
+                tab => {
+                    for prop in Setting::for_tab(tab) {
+                        prop.reset(&mut next, &defaults);
+                    }
+                }
+            }
+            self.dirty = true;
+            self.set_status(
+                format!(
+                    "Reset {} to defaults (click Save to persist)",
+                    self.tab.title()
+                ),
+                SettingsStatusTone::Muted,
+            );
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(next),
+                persist: false,
+                clear_cli_wm_mod: self.tab == SettingsTab::Behavior,
+            };
+        }
+        if hit == "settings:reset_all" {
+            self.recorder = None;
+            self.editing = None;
+            self.dirty = true;
+            self.set_status(
+                "Reset all settings & keybindings to defaults (click Save to persist)",
+                SettingsStatusTone::Muted,
+            );
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(StageLiveConfig::default()),
+                persist: false,
+                clear_cli_wm_mod: true,
+            };
+        }
+        if hit == "settings:save" {
+            self.recorder = None;
+            let mut to_save = cfg.clone();
+            if let Some(ed) = self.editing.clone() {
+                if let Err(err) = ed.prop.apply_text(&mut to_save, &ed.buffer) {
+                    if let Some(cur) = self.editing.as_mut() {
+                        cur.has_error = true;
+                    }
+                    self.set_status(err, SettingsStatusTone::Error);
+                    return SettingsOutcome::Redraw;
+                }
+                self.editing = None;
+            }
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(to_save),
+                persist: true,
+                clear_cli_wm_mod: false,
+            };
+        }
+
+        SettingsOutcome::Ignored
+    }
+
+    fn handle_enum_click(
+        &mut self,
+        prop_key: &str,
+        forward: bool,
+        cfg: &StageLiveConfig,
+        active_wm_mod: StageModKey,
+    ) -> SettingsOutcome {
+        let Some(prop) = Setting::find(prop_key) else {
+            return SettingsOutcome::Ignored;
+        };
+        self.recorder = None;
+        self.editing = None;
+        let mut next = cfg.clone();
+        if prop.cycle(&table::view(cfg, active_wm_mod), &mut next, forward) {
+            self.dirty = true;
+            self.set_status(
+                format!("Updated {} (click Save to persist)", prop.label),
+                SettingsStatusTone::Muted,
+            );
+            return SettingsOutcome::ApplyConfig {
+                next: Box::new(next),
+                persist: false,
+                clear_cli_wm_mod: prop.key == WM_MOD_KEY,
+            };
+        }
+        SettingsOutcome::Ignored
+    }
+
+    fn handle_step_click(
+        &mut self,
+        prop_key: &str,
+        dir: f32,
+        cfg: &StageLiveConfig,
+    ) -> SettingsOutcome {
+        let Some(prop) = Setting::find(prop_key) else {
+            return SettingsOutcome::Ignored;
+        };
+        self.recorder = None;
+        self.editing = None;
+        let mut next = cfg.clone();
+        match prop.step(&mut next, dir) {
+            Ok(true) => {
+                self.dirty = true;
+                self.set_status(
+                    format!("Updated {} (click Save to persist)", prop.label),
+                    SettingsStatusTone::Muted,
+                );
+                SettingsOutcome::ApplyConfig {
+                    next: Box::new(next),
+                    persist: false,
+                    clear_cli_wm_mod: false,
+                }
+            }
+            Ok(false) => SettingsOutcome::Ignored,
+            Err(err) => {
+                self.set_status(err, SettingsStatusTone::Error);
+                SettingsOutcome::Redraw
+            }
+        }
+    }
+
+    /// Handle cursor motion while Settings is open.
+    /// Returns `(consumed, cursor_icon, needs_redraw)`.
+    pub fn handle_mouse_move(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+    ) -> (bool, CursorIcon, bool) {
+        if !self.open {
+            return (false, CursorIcon::Default, false);
+        }
+        if let Some(offset) = self.drag_offset {
+            let rect = self.rect(viewport);
+            let max_x = (viewport.0 - rect.width).max(0.0);
+            let max_y = (viewport.1 - rect.height).max(0.0);
+            let next_pos = Vec2::new(
+                (pt.x - offset.x).clamp(0.0, max_x),
+                (pt.y - offset.y).clamp(0.0, max_y),
+            );
+            let changed = self
+                .origin
+                .is_none_or(|old| (old - next_pos).length() > 0.1);
+            self.origin = Some(next_pos);
+            return (true, CursorIcon::Grabbing, changed);
+        }
+        if !self.captured_buttons.is_empty() {
+            return (true, CursorIcon::Default, false);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            return (false, CursorIcon::Default, false);
+        }
+        let hit = self
+            .last_draw
+            .as_ref()
+            .and_then(|dl| dl.hit_test(pt.x - rect.x, pt.y - rect.y));
+        let cursor = match hit {
+            Some("settings:header") => CursorIcon::Grab,
+            Some("settings:search:input") => CursorIcon::Text,
+            _ => CursorIcon::Default,
+        };
+        (true, cursor, false)
+    }
+
+    /// Handle mouse button release; returns `true` when Settings consumed the release
+    /// (including non-left presses inside Settings and the matching button-up right after clicking
+    /// `settings:close`).
+    pub fn handle_mouse_release(&mut self, button: MouseButton) -> bool {
+        let mut consumed = false;
+        if let Some(pos) = self.captured_buttons.iter().position(|&b| b == button) {
+            self.captured_buttons.swap_remove(pos);
+            consumed = true;
+        }
+        if button == MouseButton::Left && self.drag_offset.take().is_some() {
+            consumed = true;
+        }
+        if !self.open && self.captured_buttons.is_empty() {
+            self.drag_offset = None;
+        }
+        consumed
+    }
+
+    /// Handle scroll wheel inside the Settings window; returns `(consumed, needs_redraw)`.
+    pub fn handle_scroll(
+        &mut self,
+        pt: Vec2,
+        viewport: (f32, f32),
+        dy: f32,
+        cfg: &StageLiveConfig,
+        keybinds: &KeybindRegistry,
+    ) -> (bool, bool) {
+        if !self.open {
+            return (false, false);
+        }
+        let rect = self.rect(viewport);
+        if !rect.contains(pt) {
+            return (false, false);
+        }
+        let max_s = self.max_scroll_for(viewport, cfg, keybinds);
+        let prev = self.scroll_offset;
+        if dy < 0.0 {
+            self.scroll_offset = (self.scroll_offset + 1).min(max_s);
+        } else if dy > 0.0 {
+            self.scroll_offset = self.scroll_offset.saturating_sub(1);
+        }
+        (true, self.scroll_offset != prev)
+    }
+}

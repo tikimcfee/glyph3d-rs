@@ -1,0 +1,735 @@
+//! Configurable Stage keybinding catalog, full-modifier chord parser/formatter, conflict
+//! detection, and live keypress recorder (`Ctrl`, `Alt`, `Shift`, `Super`/`Meta`).
+//!
+//! Every bindable Stage action lives in [`KeybindAction::ALL`]. Defaults match the classic
+//! `--stage-mod` chord (`Super`/`Cmd` or `Ctrl+Alt`) plus optional secondary aliases (`Mod+V`,
+//! `Mod+P`, `Mod+Space`, `Mod+N`, `Mod+\`). Overrides are stored sparsely in [`KeybindConfig`] so
+//! new built-in actions keep working automatically across saved configs.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use glyph_port::Modifiers;
+use glyph_wm::{Direction, Side, WmAction};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use winit::keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey};
+
+use crate::input::{HostKeyCommand, ModifierTracker};
+use crate::StageModKey;
+
+mod chord;
+mod recorder;
+#[cfg(test)]
+mod tests;
+
+pub use chord::{
+    is_modifier_keycode, is_supported_keycode, keycode_display_name, parse_keycode_name, KeyChord,
+};
+pub use recorder::{LiveKeyRecorder, RecorderStep};
+
+/// Stable bindable Stage action identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeybindAction {
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    MoveLeft,
+    MoveRight,
+    MoveUp,
+    MoveDown,
+    ConsumeOrExpelLeft,
+    ConsumeOrExpelRight,
+    CycleWidthForward,
+    CycleWidthBackward,
+    ToggleFullWidth,
+    ToggleFloating,
+    ToggleTabbed,
+    ToggleFullscreen,
+    CloseFocused,
+    KillFocused,
+    TogglePalette,
+    ToggleSettings,
+    ToggleDock,
+    ToggleMinimap,
+    TogglePerfHud,
+    ToggleProjection,
+    ToggleOverview,
+    ToggleFitAllOverview,
+    ResetCamera,
+    AddOutputWindow,
+    SpawnTerminal,
+    SplitTerminalVertical,
+    SplitTerminalHorizontal,
+    SpawnRepoScene,
+    SaveState,
+    Workspace1,
+    Workspace2,
+    Workspace3,
+    Workspace4,
+    Workspace5,
+    Workspace6,
+    Workspace7,
+    Workspace8,
+    Workspace9,
+}
+
+impl KeybindAction {
+    /// Complete ordered list of every bindable Stage action.
+    pub const ALL: [Self; 42] = [
+        Self::FocusLeft,
+        Self::FocusRight,
+        Self::FocusUp,
+        Self::FocusDown,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::MoveUp,
+        Self::MoveDown,
+        Self::ConsumeOrExpelLeft,
+        Self::ConsumeOrExpelRight,
+        Self::CycleWidthForward,
+        Self::CycleWidthBackward,
+        Self::ToggleFullWidth,
+        Self::ToggleFloating,
+        Self::ToggleTabbed,
+        Self::ToggleFullscreen,
+        Self::CloseFocused,
+        Self::KillFocused,
+        Self::TogglePalette,
+        Self::ToggleSettings,
+        Self::ToggleDock,
+        Self::ToggleMinimap,
+        Self::TogglePerfHud,
+        Self::ToggleProjection,
+        Self::ToggleOverview,
+        Self::ToggleFitAllOverview,
+        Self::ResetCamera,
+        Self::AddOutputWindow,
+        Self::SpawnTerminal,
+        Self::SplitTerminalVertical,
+        Self::SplitTerminalHorizontal,
+        Self::SpawnRepoScene,
+        Self::SaveState,
+        Self::Workspace1,
+        Self::Workspace2,
+        Self::Workspace3,
+        Self::Workspace4,
+        Self::Workspace5,
+        Self::Workspace6,
+        Self::Workspace7,
+        Self::Workspace8,
+        Self::Workspace9,
+    ];
+
+    /// Canonical snake_case identifier matching serde representation and UI hit-box IDs.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::FocusLeft => "focus_left",
+            Self::FocusRight => "focus_right",
+            Self::FocusUp => "focus_up",
+            Self::FocusDown => "focus_down",
+            Self::MoveLeft => "move_left",
+            Self::MoveRight => "move_right",
+            Self::MoveUp => "move_up",
+            Self::MoveDown => "move_down",
+            Self::ConsumeOrExpelLeft => "consume_or_expel_left",
+            Self::ConsumeOrExpelRight => "consume_or_expel_right",
+            Self::CycleWidthForward => "cycle_width_forward",
+            Self::CycleWidthBackward => "cycle_width_backward",
+            Self::ToggleFullWidth => "toggle_full_width",
+            Self::ToggleFloating => "toggle_floating",
+            Self::ToggleTabbed => "toggle_tabbed",
+            Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::CloseFocused => "close_focused",
+            Self::KillFocused => "kill_focused",
+            Self::TogglePalette => "toggle_palette",
+            Self::ToggleSettings => "toggle_settings",
+            Self::ToggleDock => "toggle_dock",
+            Self::ToggleMinimap => "toggle_minimap",
+            Self::TogglePerfHud => "toggle_perf_hud",
+            Self::ToggleProjection => "toggle_projection",
+            Self::ToggleOverview => "toggle_overview",
+            Self::ToggleFitAllOverview => "toggle_fit_all_overview",
+            Self::ResetCamera => "reset_camera",
+            Self::AddOutputWindow => "add_output_window",
+            Self::SpawnTerminal => "spawn_terminal",
+            Self::SplitTerminalVertical => "split_terminal_vertical",
+            Self::SplitTerminalHorizontal => "split_terminal_horizontal",
+            Self::SpawnRepoScene => "spawn_repo_scene",
+            Self::SaveState => "save_state",
+            Self::Workspace1 => "workspace_1",
+            Self::Workspace2 => "workspace_2",
+            Self::Workspace3 => "workspace_3",
+            Self::Workspace4 => "workspace_4",
+            Self::Workspace5 => "workspace_5",
+            Self::Workspace6 => "workspace_6",
+            Self::Workspace7 => "workspace_7",
+            Self::Workspace8 => "workspace_8",
+            Self::Workspace9 => "workspace_9",
+        }
+    }
+
+    /// Look up an action by its canonical [`Self::id`].
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// Human-readable label shown in the Settings Keybindings pane.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FocusLeft => "Focus Left",
+            Self::FocusRight => "Focus Right",
+            Self::FocusUp => "Focus Up",
+            Self::FocusDown => "Focus Down",
+            Self::MoveLeft => "Move Window Left",
+            Self::MoveRight => "Move Window Right",
+            Self::MoveUp => "Move Window Up",
+            Self::MoveDown => "Move Window Down",
+            Self::ConsumeOrExpelLeft => "Consume / Expel Left",
+            Self::ConsumeOrExpelRight => "Consume / Expel Right",
+            Self::CycleWidthForward => "Cycle Column Width (Next)",
+            Self::CycleWidthBackward => "Cycle Column Width (Prev)",
+            Self::ToggleFullWidth => "Toggle Full Width",
+            Self::ToggleFloating => "Toggle Floating",
+            Self::ToggleTabbed => "Toggle Tabbed Column",
+            Self::ToggleFullscreen => "Toggle Fullscreen",
+            Self::CloseFocused => "Close Focused Window",
+            Self::KillFocused => "Kill Focused (Permanent)",
+            Self::TogglePalette => "Toggle Command Palette",
+            Self::ToggleSettings => "Toggle Settings Window",
+            Self::ToggleDock => "Toggle Dock Sidebar",
+            Self::ToggleMinimap => "Toggle Minimap",
+            Self::TogglePerfHud => "Toggle Perf HUD",
+            Self::ToggleProjection => "Toggle 3D Perspective",
+            Self::ToggleOverview => "Toggle Overview",
+            Self::ToggleFitAllOverview => "Fit-All Overview",
+            Self::ResetCamera => "Reset Camera",
+            Self::AddOutputWindow => "Open Second Output",
+            Self::SpawnTerminal => "New Terminal",
+            Self::SplitTerminalVertical => "Split Terminal Right (Vertical)",
+            Self::SplitTerminalHorizontal => "Split Terminal Down (Horizontal)",
+            Self::SpawnRepoScene => "Open 3D Repo",
+            Self::SaveState => "Save Layout State",
+            Self::Workspace1 => "Switch to Workspace 1",
+            Self::Workspace2 => "Switch to Workspace 2",
+            Self::Workspace3 => "Switch to Workspace 3",
+            Self::Workspace4 => "Switch to Workspace 4",
+            Self::Workspace5 => "Switch to Workspace 5",
+            Self::Workspace6 => "Switch to Workspace 6",
+            Self::Workspace7 => "Switch to Workspace 7",
+            Self::Workspace8 => "Switch to Workspace 8",
+            Self::Workspace9 => "Switch to Workspace 9",
+        }
+    }
+
+    /// Short plain-English description displayed under the action label.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::FocusLeft => "Move keyboard focus to the neighbor on the left",
+            Self::FocusRight => "Move keyboard focus to the neighbor on the right",
+            Self::FocusUp => "Move keyboard focus to the window or workspace above",
+            Self::FocusDown => "Move keyboard focus to the window or workspace below",
+            Self::MoveLeft => "Move the focused window or column left",
+            Self::MoveRight => "Move the focused window or column right",
+            Self::MoveUp => "Move the focused window up",
+            Self::MoveDown => "Move the focused window down",
+            Self::ConsumeOrExpelLeft => "Pull neighbor into column or expel window left",
+            Self::ConsumeOrExpelRight => "Pull neighbor into column or expel window right",
+            Self::CycleWidthForward => "Advance focused column to the next width preset",
+            Self::CycleWidthBackward => "Step focused column to the previous width preset",
+            Self::ToggleFullWidth => "Toggle full viewport width on the focused column",
+            Self::ToggleFloating => "Switch focused window between tiled and floating",
+            Self::ToggleTabbed => "Switch focused column between stacked and tabbed mode",
+            Self::ToggleFullscreen => "Toggle fullscreen presentation for focused window",
+            Self::CloseFocused => "Hide focused terminal (keeps PTY running) or close window",
+            Self::KillFocused => {
+                "Press twice within 3s to permanently kill focused terminal or app"
+            }
+            Self::TogglePalette => "Open or close the live command palette overlay",
+            Self::ToggleSettings => "Open or close this floating Stage Settings window",
+            Self::ToggleDock => "Collapse or expand the Stage dock sidebar",
+            Self::ToggleMinimap => "Show or hide the Stage workspace minimap overlay",
+            Self::TogglePerfHud => "Show or hide the performance & telemetry HUD card",
+            Self::ToggleProjection => "Toggle between Ortho 2D and 3D Perspective Stage",
+            Self::ToggleOverview => "Toggle zoomed-out workspace overview mode",
+            Self::ToggleFitAllOverview => {
+                "Pull camera back to fit all (or most) open windows across workspaces"
+            }
+            Self::ResetCamera => "Reset 3D camera orbit, pan, and zoom to defaults",
+            Self::AddOutputWindow => "Open an additional Stage OS output window",
+            Self::SpawnTerminal => "Spawn a new live terminal window",
+            Self::SplitTerminalVertical => {
+                "Open a new terminal side-by-side right of the focused pane (inherits CWD)"
+            }
+            Self::SplitTerminalHorizontal => {
+                "Open a new terminal stacked below the focused pane in its column (inherits CWD)"
+            }
+            Self::SpawnRepoScene => "Open a new 3D Repo scene window",
+            Self::SaveState => "Write current WM layout & session bindings to disk",
+            Self::Workspace1 => "Activate workspace 1 on the active output",
+            Self::Workspace2 => "Activate workspace 2 on the active output",
+            Self::Workspace3 => "Activate workspace 3 on the active output",
+            Self::Workspace4 => "Activate workspace 4 on the active output",
+            Self::Workspace5 => "Activate workspace 5 on the active output",
+            Self::Workspace6 => "Activate workspace 6 on the active output",
+            Self::Workspace7 => "Activate workspace 7 on the active output",
+            Self::Workspace8 => "Activate workspace 8 on the active output",
+            Self::Workspace9 => "Activate workspace 9 on the active output",
+        }
+    }
+
+    /// Logical section group shown as a subtle badge beside each action.
+    #[must_use]
+    pub const fn group(self) -> &'static str {
+        match self {
+            Self::FocusLeft | Self::FocusRight | Self::FocusUp | Self::FocusDown => "Navigation",
+            Self::MoveLeft
+            | Self::MoveRight
+            | Self::MoveUp
+            | Self::MoveDown
+            | Self::ConsumeOrExpelLeft
+            | Self::ConsumeOrExpelRight
+            | Self::CycleWidthForward
+            | Self::CycleWidthBackward
+            | Self::ToggleFullWidth
+            | Self::ToggleFloating
+            | Self::ToggleTabbed
+            | Self::ToggleFullscreen
+            | Self::CloseFocused
+            | Self::KillFocused => "Window",
+            Self::TogglePalette
+            | Self::ToggleSettings
+            | Self::ToggleDock
+            | Self::ToggleMinimap
+            | Self::TogglePerfHud
+            | Self::ToggleProjection
+            | Self::ToggleOverview
+            | Self::ToggleFitAllOverview
+            | Self::ResetCamera
+            | Self::AddOutputWindow
+            | Self::SpawnTerminal
+            | Self::SplitTerminalVertical
+            | Self::SplitTerminalHorizontal
+            | Self::SpawnRepoScene
+            | Self::SaveState => "Stage",
+            Self::Workspace1
+            | Self::Workspace2
+            | Self::Workspace3
+            | Self::Workspace4
+            | Self::Workspace5
+            | Self::Workspace6
+            | Self::Workspace7
+            | Self::Workspace8
+            | Self::Workspace9 => "Workspace",
+        }
+    }
+
+    /// Convert into the host command executed by `StageApp`.
+    #[must_use]
+    pub fn to_host_command(self) -> HostKeyCommand {
+        match self {
+            Self::FocusLeft => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Left)),
+            Self::FocusRight => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Right)),
+            Self::FocusUp => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Up)),
+            Self::FocusDown => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Down)),
+            Self::MoveLeft => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Left)),
+            Self::MoveRight => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Right)),
+            Self::MoveUp => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Up)),
+            Self::MoveDown => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Down)),
+            Self::ConsumeOrExpelLeft => HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Left)),
+            Self::ConsumeOrExpelRight => HostKeyCommand::Wm(WmAction::ConsumeOrExpel(Side::Right)),
+            Self::CycleWidthForward => {
+                HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: true })
+            }
+            Self::CycleWidthBackward => {
+                HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: false })
+            }
+            Self::ToggleFullWidth => HostKeyCommand::Wm(WmAction::ToggleFullWidth),
+            Self::ToggleFloating => HostKeyCommand::Wm(WmAction::ToggleFloating),
+            Self::ToggleTabbed => HostKeyCommand::Wm(WmAction::ToggleTabbed),
+            Self::ToggleFullscreen => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
+            Self::CloseFocused => HostKeyCommand::Wm(WmAction::CloseFocused),
+            Self::KillFocused => HostKeyCommand::KillFocused,
+            Self::TogglePalette => HostKeyCommand::TogglePalette,
+            Self::ToggleSettings => HostKeyCommand::ToggleSettings,
+            Self::ToggleDock => HostKeyCommand::ToggleDock,
+            Self::ToggleMinimap => HostKeyCommand::ToggleMinimap,
+            Self::TogglePerfHud => HostKeyCommand::TogglePerfHud,
+            Self::ToggleProjection => HostKeyCommand::Wm(WmAction::ToggleProjection),
+            Self::ToggleOverview => HostKeyCommand::Wm(WmAction::ToggleOverview),
+            Self::ToggleFitAllOverview => HostKeyCommand::Wm(WmAction::ToggleFitAllOverview),
+            Self::ResetCamera => HostKeyCommand::ResetCamera,
+            Self::AddOutputWindow => HostKeyCommand::AddOutputWindow,
+            Self::SpawnTerminal => HostKeyCommand::SpawnTerminal,
+            Self::SplitTerminalVertical => HostKeyCommand::SplitTerminalVertical,
+            Self::SplitTerminalHorizontal => HostKeyCommand::SplitTerminalHorizontal,
+            Self::SpawnRepoScene => HostKeyCommand::SpawnRepoScene,
+            Self::SaveState => HostKeyCommand::SaveState,
+            Self::Workspace1 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(0)),
+            Self::Workspace2 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(1)),
+            Self::Workspace3 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(2)),
+            Self::Workspace4 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(3)),
+            Self::Workspace5 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(4)),
+            Self::Workspace6 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(5)),
+            Self::Workspace7 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(6)),
+            Self::Workspace8 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(7)),
+            Self::Workspace9 => HostKeyCommand::Wm(WmAction::SwitchWorkspaceIndex(8)),
+        }
+    }
+
+    /// Map a [`HostKeyCommand`] back to its [`KeybindAction`] if bindable.
+    #[must_use]
+    pub fn from_host_command(cmd: &HostKeyCommand) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|action| &action.to_host_command() == cmd)
+    }
+
+    /// Primary built-in keybinding chord for `wm_mod` (`None` when unbound by default).
+    #[must_use]
+    pub const fn default_chord(self, wm_mod: StageModKey) -> Option<KeyChord> {
+        let (code, shift) = match self {
+            Self::FocusLeft => (KeyCode::ArrowLeft, false),
+            Self::FocusRight => (KeyCode::ArrowRight, false),
+            Self::FocusUp => (KeyCode::ArrowUp, false),
+            Self::FocusDown => (KeyCode::ArrowDown, false),
+            Self::MoveLeft => (KeyCode::ArrowLeft, true),
+            Self::MoveRight => (KeyCode::ArrowRight, true),
+            Self::MoveUp => (KeyCode::ArrowUp, true),
+            Self::MoveDown => (KeyCode::ArrowDown, true),
+            Self::ConsumeOrExpelLeft => (KeyCode::BracketLeft, false),
+            Self::ConsumeOrExpelRight => (KeyCode::BracketRight, false),
+            Self::CycleWidthForward => (KeyCode::KeyR, false),
+            Self::CycleWidthBackward => (KeyCode::KeyR, true),
+            Self::ToggleFullWidth => (KeyCode::KeyF, false),
+            Self::ToggleFloating => (KeyCode::KeyF, true),
+            Self::ToggleTabbed => (KeyCode::KeyE, false),
+            Self::ToggleFullscreen => (KeyCode::Enter, false),
+            Self::CloseFocused => (KeyCode::KeyW, false),
+            Self::KillFocused => (KeyCode::KeyX, false),
+            Self::TogglePalette => (KeyCode::KeyK, false),
+            Self::ToggleSettings => (KeyCode::Comma, false),
+            Self::ToggleDock => (KeyCode::KeyB, false),
+            Self::ToggleMinimap => (KeyCode::KeyM, false),
+            Self::TogglePerfHud => (KeyCode::F1, false),
+            Self::ToggleProjection => (KeyCode::Digit3, false),
+            Self::ToggleOverview => (KeyCode::KeyO, false),
+            Self::ToggleFitAllOverview => (KeyCode::KeyG, false),
+            Self::ResetCamera => (KeyCode::Digit0, false),
+            Self::AddOutputWindow => (KeyCode::KeyO, true),
+            Self::SpawnTerminal => (KeyCode::KeyT, false),
+            Self::SplitTerminalVertical => (KeyCode::KeyD, false),
+            Self::SplitTerminalHorizontal => (KeyCode::KeyD, true),
+            Self::SpawnRepoScene => (KeyCode::KeyB, true),
+            Self::SaveState => return None,
+            Self::Workspace1 => (KeyCode::Digit1, false),
+            Self::Workspace2 => (KeyCode::Digit2, false),
+            Self::Workspace3 => (KeyCode::Digit3, true),
+            Self::Workspace4 => (KeyCode::Digit4, false),
+            Self::Workspace5 => (KeyCode::Digit5, false),
+            Self::Workspace6 => (KeyCode::Digit6, false),
+            Self::Workspace7 => (KeyCode::Digit7, false),
+            Self::Workspace8 => (KeyCode::Digit8, false),
+            Self::Workspace9 => (KeyCode::Digit9, false),
+        };
+        Some(KeyChord::with_wm_mod(code, wm_mod, shift))
+    }
+
+    /// Secondary built-in alias chord active while the user has not overridden this action.
+    #[must_use]
+    pub const fn default_alias(self, wm_mod: StageModKey) -> Option<KeyChord> {
+        let code = match self {
+            Self::ToggleFloating => KeyCode::KeyV,
+            Self::ToggleProjection => KeyCode::KeyP,
+            Self::TogglePalette => KeyCode::Space,
+            Self::SpawnTerminal => KeyCode::KeyN,
+            Self::ToggleDock => KeyCode::Backslash,
+            _ => return None,
+        };
+        Some(KeyChord::with_wm_mod(code, wm_mod, false))
+    }
+}
+
+/// Sparse persisted keybinding overrides inside [`crate::live_config::StageLiveConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeybindConfig {
+    /// Optional primary WM modifier (`"super"` or `"ctrl-alt"`).
+    /// `None` uses the startup/default modifier (`Super` / `Cmd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wm_mod: Option<StageModKey>,
+    /// Per-action overrides: `Some(chord)` rebinds, `None` unbinds, absent uses built-in default.
+    pub overrides: BTreeMap<KeybindAction, Option<KeyChord>>,
+}
+
+impl KeybindConfig {
+    /// Validate every overridden chord (rejects modifier-only and unserializable trigger codes).
+    pub fn validate(&self) -> Result<(), String> {
+        for (action, chord) in &self.overrides {
+            if let Some(c) = chord {
+                KeyChord::new(c.code, c.modifiers())
+                    .map_err(|err| format!("keybinds.overrides.{}: {err}", action.id()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Set a custom chord for `action` (or clear the override when equal to the built-in default).
+    pub fn set_for(&mut self, action: KeybindAction, chord: KeyChord, wm_mod: StageModKey) {
+        if action.default_chord(wm_mod) == Some(chord) {
+            self.overrides.remove(&action);
+        } else {
+            self.overrides.insert(action, Some(chord));
+        }
+    }
+
+    /// Explicitly unbind `action` (or clear override if already unbound by default).
+    pub fn unbind(&mut self, action: KeybindAction, wm_mod: StageModKey) {
+        if action.default_chord(wm_mod).is_none() {
+            self.overrides.remove(&action);
+        } else {
+            self.overrides.insert(action, None);
+        }
+    }
+
+    /// Reset a single action back to its built-in default.
+    pub fn reset_action(&mut self, action: KeybindAction) {
+        self.overrides.remove(&action);
+    }
+
+    /// Reset all keybinding overrides back to built-in defaults.
+    pub fn reset_all(&mut self) {
+        self.overrides.clear();
+    }
+}
+
+/// Partial JSON patch for [`KeybindConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeybindConfigPatch {
+    /// Optional primary WM modifier override (`"super"` or `"ctrl-alt"`).
+    pub wm_mod: Option<StageModKey>,
+    /// Action binding overrides to merge (`Some(chord)` binds, `None` unbinds).
+    pub overrides: BTreeMap<KeybindAction, Option<KeyChord>>,
+    /// Specific actions to reset back to built-in defaults.
+    pub reset: Vec<KeybindAction>,
+    /// Reset every keybinding override before merging `overrides`.
+    pub reset_all: bool,
+}
+
+impl KeybindConfigPatch {
+    /// Whether this patch explicitly updates or resets `wm_mod` (and should therefore clear any
+    /// boot-time CLI `--stage-mod` override).
+    #[must_use]
+    pub const fn overrides_wm_mod(&self) -> bool {
+        self.wm_mod.is_some() || self.reset_all
+    }
+
+    /// Apply this patch onto `base` and validate the resulting [`KeybindConfig`].
+    pub fn apply_to(&self, base: &KeybindConfig) -> Result<KeybindConfig, String> {
+        let mut next = if self.reset_all {
+            KeybindConfig::default()
+        } else {
+            base.clone()
+        };
+        if let Some(wm_mod) = self.wm_mod {
+            next.wm_mod = Some(wm_mod);
+        }
+        for action in &self.reset {
+            next.overrides.remove(action);
+        }
+        for (&action, &chord) in &self.overrides {
+            next.overrides.insert(action, chord);
+        }
+        next.validate()?;
+        Ok(next)
+    }
+}
+
+/// Live runtime keybinding resolver backed by `wm_mod` defaults + [`KeybindConfig`] overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeybindRegistry {
+    wm_mod: StageModKey,
+    config: KeybindConfig,
+}
+
+impl KeybindRegistry {
+    /// Build a registry using only built-in defaults for `wm_mod`.
+    #[must_use]
+    pub fn default_for(wm_mod: StageModKey) -> Self {
+        Self {
+            wm_mod,
+            config: KeybindConfig::default(),
+        }
+    }
+
+    /// Build a registry combining `wm_mod` defaults with persisted `config` overrides.
+    #[must_use]
+    pub fn new(wm_mod: StageModKey, config: KeybindConfig) -> Self {
+        Self { wm_mod, config }
+    }
+
+    /// Active primary WM modifier (`--stage-mod`).
+    #[must_use]
+    pub const fn wm_mod(&self) -> StageModKey {
+        self.wm_mod
+    }
+
+    /// Current sparse override config.
+    #[must_use]
+    pub fn config(&self) -> &KeybindConfig {
+        &self.config
+    }
+
+    /// Replace the active keybinding override config.
+    pub fn set_config(&mut self, config: KeybindConfig) {
+        self.config = config;
+    }
+
+    /// Replace the active primary WM modifier live (re-evaluating all built-in defaults).
+    pub fn set_wm_mod(&mut self, wm_mod: StageModKey) {
+        self.wm_mod = wm_mod;
+    }
+
+    /// Atomically replace both the active primary WM modifier and sparse overrides.
+    pub fn set_wm_mod_and_config(&mut self, wm_mod: StageModKey, config: KeybindConfig) {
+        self.wm_mod = wm_mod;
+        self.config = config;
+    }
+
+    /// Resolve effective primary WM modifier given an optional boot-time CLI override and live
+    /// config: explicit CLI `--stage-mod` wins while active, else `config.wm_mod`, else `Super`.
+    #[must_use]
+    pub const fn resolve_wm_mod(
+        cli_override: Option<StageModKey>,
+        config_wm_mod: Option<StageModKey>,
+    ) -> StageModKey {
+        match cli_override {
+            Some(m) => m,
+            None => match config_wm_mod {
+                Some(m) => m,
+                None => StageModKey::Super,
+            },
+        }
+    }
+
+    /// Whether `action` has an explicit user override differing from built-in default.
+    #[must_use]
+    pub fn is_customized(&self, action: KeybindAction) -> bool {
+        self.config.overrides.contains_key(&action)
+    }
+
+    /// Primary active chord for `action` (`None` if unbound).
+    #[must_use]
+    pub fn primary_chord(&self, action: KeybindAction) -> Option<KeyChord> {
+        match self.config.overrides.get(&action) {
+            Some(over) => *over,
+            None => action.default_chord(self.wm_mod),
+        }
+    }
+
+    /// Active secondary default alias for `action` (only active when `action` is not overridden).
+    #[must_use]
+    pub fn alias_chord(&self, action: KeybindAction) -> Option<KeyChord> {
+        if self.config.overrides.contains_key(&action) {
+            None
+        } else {
+            action.default_alias(self.wm_mod)
+        }
+    }
+
+    /// Display string for `action`'s current binding (`"Unbound"` if none).
+    #[must_use]
+    pub fn display_for(&self, action: KeybindAction) -> String {
+        self.primary_chord(action)
+            .map_or_else(|| "Unbound".to_owned(), KeyChord::format_display)
+    }
+
+    /// Display string for a [`HostKeyCommand`]'s current primary shortcut (for palette hints).
+    #[must_use]
+    pub fn shortcut_hint_for_command(&self, cmd: &HostKeyCommand) -> Option<String> {
+        let action = KeybindAction::from_host_command(cmd)?;
+        Some(
+            self.primary_chord(action)
+                .map_or_else(String::new, KeyChord::format_display),
+        )
+    }
+
+    /// Look up the [`KeybindAction`] triggered by `(code, mods)`.
+    ///
+    /// Priority: explicit user overrides -> default primary chords -> default aliases.
+    #[must_use]
+    pub fn lookup(&self, code: KeyCode, mods: Modifiers) -> Option<KeybindAction> {
+        if is_modifier_keycode(code) {
+            return None;
+        }
+        // 1. Explicit user overrides take precedence over built-in defaults and aliases.
+        for action in KeybindAction::ALL {
+            if let Some(Some(chord)) = self.config.overrides.get(&action) {
+                if chord.matches(code, mods) {
+                    return Some(action);
+                }
+            }
+        }
+        // 2. Built-in primary defaults for non-overridden actions.
+        for action in KeybindAction::ALL {
+            if self.config.overrides.contains_key(&action) {
+                continue;
+            }
+            if let Some(chord) = action.default_chord(self.wm_mod) {
+                if chord.matches(code, mods) {
+                    return Some(action);
+                }
+            }
+        }
+        // 3. Built-in aliases for non-overridden actions.
+        for action in KeybindAction::ALL {
+            if self.config.overrides.contains_key(&action) {
+                continue;
+            }
+            if let Some(alias) = action.default_alias(self.wm_mod) {
+                if alias.matches(code, mods) {
+                    return Some(action);
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up the [`HostKeyCommand`] triggered by `(code, mods)`.
+    #[must_use]
+    pub fn lookup_command(&self, code: KeyCode, mods: Modifiers) -> Option<HostKeyCommand> {
+        self.lookup(code, mods).map(KeybindAction::to_host_command)
+    }
+
+    /// Return any OTHER actions whose active primary chord equals `action`'s active primary chord.
+    #[must_use]
+    pub fn conflicts_for(&self, action: KeybindAction) -> Vec<KeybindAction> {
+        let Some(target) = self.primary_chord(action) else {
+            return Vec::new();
+        };
+        KeybindAction::ALL
+            .into_iter()
+            .filter(|&other| other != action && self.primary_chord(other) == Some(target))
+            .collect()
+    }
+
+    /// Return all actions whose active primary chord equals `chord` (excluding `ignore`).
+    #[must_use]
+    pub fn actions_bound_to(
+        &self,
+        chord: KeyChord,
+        ignore: Option<KeybindAction>,
+    ) -> Vec<KeybindAction> {
+        KeybindAction::ALL
+            .into_iter()
+            .filter(|&a| Some(a) != ignore && self.primary_chord(a) == Some(chord))
+            .collect()
+    }
+}

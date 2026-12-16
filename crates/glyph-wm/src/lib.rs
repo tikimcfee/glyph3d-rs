@@ -28,7 +28,7 @@ pub use layout::{
 };
 pub use output::Output;
 pub use seat::{ChromePart, HitTarget, PointerHit, Seat, FAR_POINTER};
-pub use state::{WindowSpec, WmConfig, WmConfigPatch, WmState};
+pub use state::{WindowSpec, WmConfig, WmState};
 pub use store::{
     OutputSnapshot, StoreError, WindowSnapshot, WmSnapshot, WorkspaceSnapshot, STORE_VERSION,
 };

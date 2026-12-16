@@ -1,4 +1,4 @@
-//! Live-patchable Stage configuration (`StageLiveConfig` / `StageConfigPatch`), atomic safe
+//! Live-patchable Stage configuration (`StageLiveConfig`, patched by `StageConfigPatch`), atomic safe
 //! persistence (`save_live_config`), and event-driven `PathWatcher` file watchers for
 //! `--stage-shader-dir` and `--stage-config`.
 
@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use glyph_port::StageShaderKind;
-use glyph_ui::{Color, ThemePatch, ThemeTokens};
-use glyph_wm::{WmConfig, WmConfigPatch};
+use glyph_ui::{Color, ThemeTokens};
+use glyph_wm::WmConfig;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use term_session::fs_watch::PathWatcher;
 
-use crate::anim::{AnimConfig, AnimConfigPatch};
-use crate::dock::{DockConfig, DockConfigPatch};
+use crate::anim::AnimConfig;
+use crate::dock::DockConfig;
 use crate::keybinds::{KeybindConfig, KeybindConfigPatch};
 
 /// Default Stage clear color (sRGB RGBA, matching the compositor's slate canvas).
@@ -32,19 +33,9 @@ pub const DEFAULT_FIT_ALL_MIN_ZOOM: f32 = 0.18;
 
 /// Upper bound on live config or shader files read from disk (1 MiB, matching `PathWatcher`).
 pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
-/// Upper bound on theme dimensional tokens (`titlebar_height`, radii, spacing, border).
-pub const MAX_THEME_DIM_PX: f32 = 1e4;
-/// Upper bound on theme font size (`font_px`).
-pub const MAX_THEME_FONT_PX: f32 = 1e3;
 
 fn deserialize_rgba<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], D::Error> {
     Color::deserialize(deserializer).map(|c| c.0)
-}
-
-fn deserialize_opt_rgba<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<[f32; 4]>, D::Error> {
-    Option::<Color>::deserialize(deserializer).map(|opt| opt.map(|c| c.0))
 }
 
 /// Live-patchable compositor presentation and camera framing settings.
@@ -83,98 +74,6 @@ impl Default for ComposeConfig {
     }
 }
 
-impl ComposeConfig {
-    /// Reject non-finite color channels, out-of-range colors, or invalid camera framing bounds.
-    pub fn validate(&self) -> Result<(), String> {
-        for (idx, ch) in self.clear_color.iter().copied().enumerate() {
-            if !ch.is_finite() || !(0.0..=1.0).contains(&ch) {
-                return Err(format!(
-                    "compose.clear_color[{idx}] must be finite and in [0.0, 1.0] (got {ch})"
-                ));
-            }
-        }
-        if !self.perspective_yaw_deg.is_finite()
-            || !(-75.0..=75.0).contains(&self.perspective_yaw_deg)
-        {
-            return Err(format!(
-                "compose.perspective_yaw_deg must be finite and in [-75.0, 75.0] (got {})",
-                self.perspective_yaw_deg
-            ));
-        }
-        if !self.perspective_pitch_deg.is_finite()
-            || !(-75.0..=75.0).contains(&self.perspective_pitch_deg)
-        {
-            return Err(format!(
-                "compose.perspective_pitch_deg must be finite and in [-75.0, 75.0] (got {})",
-                self.perspective_pitch_deg
-            ));
-        }
-        if !self.perspective_rows.is_finite() || !(1.0..=8.0).contains(&self.perspective_rows) {
-            return Err(format!(
-                "compose.perspective_rows must be finite and in [1.0, 8.0] (got {})",
-                self.perspective_rows
-            ));
-        }
-        if !self.overview_zoom.is_finite() || !(0.15..=1.0).contains(&self.overview_zoom) {
-            return Err(format!(
-                "compose.overview_zoom must be finite and in [0.15, 1.0] (got {})",
-                self.overview_zoom
-            ));
-        }
-        if !self.fit_all_min_zoom.is_finite() || !(0.08..=0.8).contains(&self.fit_all_min_zoom) {
-            return Err(format!(
-                "compose.fit_all_min_zoom must be finite and in [0.08, 0.8] (got {})",
-                self.fit_all_min_zoom
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Partial JSON patch for [`ComposeConfig`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ComposeConfigPatch {
-    #[serde(default, deserialize_with = "deserialize_opt_rgba")]
-    pub clear_color: Option<[f32; 4]>,
-    pub floor_grid: Option<bool>,
-    pub perspective_yaw_deg: Option<f32>,
-    pub perspective_pitch_deg: Option<f32>,
-    pub perspective_rows: Option<f32>,
-    pub overview_zoom: Option<f32>,
-    pub fit_all_min_zoom: Option<f32>,
-}
-
-impl ComposeConfigPatch {
-    /// Merge present fields onto `base` and validate the resulting [`ComposeConfig`].
-    pub fn apply_to(&self, base: &ComposeConfig) -> Result<ComposeConfig, String> {
-        let mut next = base.clone();
-        if let Some(color) = self.clear_color {
-            next.clear_color = color;
-        }
-        if let Some(floor_grid) = self.floor_grid {
-            next.floor_grid = floor_grid;
-        }
-        if let Some(yaw) = self.perspective_yaw_deg {
-            next.perspective_yaw_deg = yaw;
-        }
-        if let Some(pitch) = self.perspective_pitch_deg {
-            next.perspective_pitch_deg = pitch;
-        }
-        if let Some(rows) = self.perspective_rows {
-            next.perspective_rows = rows;
-        }
-        if let Some(zoom) = self.overview_zoom {
-            next.overview_zoom = zoom;
-        }
-        if let Some(min_zoom) = self.fit_all_min_zoom {
-            next.fit_all_min_zoom = min_zoom;
-        }
-        next.validate()?;
-        Ok(next)
-    }
-}
-
 /// Resolve a named theme preset (`"dark"`, `"high_contrast"`, `"warm"`).
 pub fn resolve_theme_preset(name: &str) -> Result<(&'static str, ThemeTokens), String> {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -185,58 +84,6 @@ pub fn resolve_theme_preset(name: &str) -> Result<(&'static str, ThemeTokens), S
             "unknown theme_preset '{other}' (expected 'dark', 'high_contrast', or 'warm')"
         )),
     }
-}
-
-/// Validate all color channels and dimensional tokens in [`ThemeTokens`].
-pub fn validate_theme_tokens(theme: &ThemeTokens) -> Result<(), String> {
-    let colors = [
-        ("bg_bar", theme.bg_bar),
-        ("bg_panel", theme.bg_panel),
-        ("bg_raised", theme.bg_raised),
-        ("bg_selected", theme.bg_selected),
-        ("bg_scrim", theme.bg_scrim),
-        ("border_subtle", theme.border_subtle),
-        ("border_focused", theme.border_focused),
-        ("border_urgent", theme.border_urgent),
-        ("text_primary", theme.text_primary),
-        ("text_muted", theme.text_muted),
-        ("accent", theme.accent),
-    ];
-    for (name, color) in colors {
-        for (idx, ch) in color.0.iter().copied().enumerate() {
-            if !ch.is_finite() || !(0.0..=1.0).contains(&ch) {
-                return Err(format!(
-                    "theme.{name}[{idx}] must be finite and in [0.0, 1.0] (got {ch})"
-                ));
-            }
-        }
-    }
-    for (name, v) in [("titlebar_height", theme.titlebar_height)] {
-        if !v.is_finite() || v <= 0.0 || v > MAX_THEME_DIM_PX {
-            return Err(format!(
-                "theme.{name} must be finite and in (0, {MAX_THEME_DIM_PX}] (got {v})"
-            ));
-        }
-    }
-    if !theme.font_px.is_finite() || theme.font_px <= 0.0 || theme.font_px > MAX_THEME_FONT_PX {
-        return Err(format!(
-            "theme.font_px must be finite and in (0, {MAX_THEME_FONT_PX}] (got {})",
-            theme.font_px
-        ));
-    }
-    for (name, v) in [
-        ("radius_sm", theme.radius_sm),
-        ("radius_md", theme.radius_md),
-        ("spacing", theme.spacing),
-        ("border_width", theme.border_width),
-    ] {
-        if !v.is_finite() || v < 0.0 || v > MAX_THEME_DIM_PX {
-            return Err(format!(
-                "theme.{name} must be finite and in [0, {MAX_THEME_DIM_PX}] (got {v})"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Complete authoritative live-patchable Stage configuration.
@@ -267,83 +114,165 @@ impl Default for StageLiveConfig {
 }
 
 impl StageLiveConfig {
-    /// Validate every subsystem (`theme_preset`, `theme`, `wm`, `anim`, `compose`, `dock`, `keybinds`).
+    /// Check the preset name, every setting against its entry in
+    /// the settings table (`settings/table.rs`), and the keybinding overrides.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref preset) = self.theme_preset {
             let _ = resolve_theme_preset(preset)?;
         }
-        validate_theme_tokens(&self.theme)?;
-        self.wm.validate()?;
-        self.anim.validate()?;
-        self.compose.validate()?;
-        self.dock.validate()?;
-        self.keybinds.validate()?;
-        Ok(())
+        crate::settings::table::validate(self)?;
+        self.keybinds.validate()
     }
 
     /// Parse a full or partial JSON config document layered over defaults, rejecting unknown
     /// fields and validating the resulting [`StageLiveConfig`].
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let patch = StageConfigPatch::from_json_str(raw)?;
-        patch.apply_to(&Self::default())
+        StageConfigPatch::from_json_str(raw)?.apply_to(&Self::default())
+    }
+
+    /// [`Self::from_json_str`] for a file's bytes: bytes that are not UTF-8 are rejected like
+    /// any other bad file, never treated as missing.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
+        StageConfigPatch::from_json_bytes(raw)?.apply_to(&Self::default())
     }
 }
 
-/// Partial JSON patch for [`StageLiveConfig`] (`ControlCommand::PatchConfig` and `--stage-config`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// A partial stage.json: any subset of [`StageLiveConfig`]'s keys, where `null` leaves a key as
+/// it is (`ControlCommand::PatchConfig`, `--stage-config`). Unknown keys are refused by name when
+/// parsing; values are checked when the patch is applied.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StageConfigPatch {
-    pub theme_preset: Option<String>,
-    pub theme: Option<ThemePatch>,
-    pub wm: Option<WmConfigPatch>,
-    pub anim: Option<AnimConfigPatch>,
-    pub compose: Option<ComposeConfigPatch>,
-    pub dock: Option<DockConfigPatch>,
-    pub keybinds: Option<KeybindConfigPatch>,
+    /// A known preset name: the theme resets to it before `fields.theme` applies.
+    theme_preset: Option<String>,
+    /// Keybindings merge rather than replace, so they keep their own patch with `reset`.
+    keybinds: Option<KeybindConfigPatch>,
+    /// Every other key, shaped like the serialized [`StageLiveConfig`].
+    fields: serde_json::Map<String, Value>,
 }
 
 impl StageConfigPatch {
-    /// Deserialize a [`StageConfigPatch`] from a `serde_json::Value`, rejecting unknown keys.
-    pub fn from_json_value(val: serde_json::Value) -> Result<Self, String> {
-        serde_json::from_value(val).map_err(|e| format!("invalid stage config patch: {e}"))
+    /// Parse a patch from a JSON object, refusing keys [`StageLiveConfig`] does not have.
+    pub fn from_json_value(val: Value) -> Result<Self, String> {
+        let Value::Object(mut fields) = val else {
+            return Err("invalid stage config patch: expected a JSON object".to_owned());
+        };
+        let theme_preset = match fields.remove("theme_preset") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => Some(name),
+            Some(other) => {
+                return Err(format!(
+                    "invalid stage config patch: theme_preset must be a string (got {other})"
+                ))
+            }
+        };
+        let keybinds = match fields.remove("keybinds") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value(v)
+                    .map_err(|e| format!("invalid stage config patch: keybinds: {e}"))?,
+            ),
+        };
+        let shape = config_tree(&StageLiveConfig::default())?;
+        check_known_keys(&fields, shape.as_object().expect("config is an object"), "")?;
+        Ok(Self {
+            theme_preset,
+            keybinds,
+            fields,
+        })
     }
 
-    /// Deserialize a [`StageConfigPatch`] from a JSON string, rejecting unknown keys.
+    /// Parse a patch from JSON text, refusing unknown keys.
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        serde_json::from_str(raw).map_err(|e| format!("invalid stage config patch JSON: {e}"))
+        let val = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid stage config patch JSON: {e}"))?;
+        Self::from_json_value(val)
     }
 
-    /// Atomically apply this patch onto `base` and validate the full resulting config.
-    ///
-    /// When `theme_preset` is set, `theme` resets to that preset before applying any `theme`
-    /// token overrides from this patch.
+    /// Parse a patch from a file's bytes, refusing bytes that are not UTF-8.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|e| format!("invalid stage config patch: not UTF-8 ({e})"))?;
+        Self::from_json_str(text)
+    }
+
+    /// Whether the patch sets anything under top-level `section` (e.g. `"dock"`).
+    #[must_use]
+    pub fn sets(&self, section: &str) -> bool {
+        self.fields.get(section).is_some_and(|v| !v.is_null())
+    }
+
+    /// Whether the patch sets or resets the primary modifier (which then replaces `--stage-mod`).
+    #[must_use]
+    pub fn overrides_wm_mod(&self) -> bool {
+        self.keybinds
+            .as_ref()
+            .is_some_and(KeybindConfigPatch::overrides_wm_mod)
+    }
+
+    /// Merge this patch onto `base` and validate the whole result.
     pub fn apply_to(&self, base: &StageLiveConfig) -> Result<StageLiveConfig, String> {
-        let mut next = base.clone();
-        if let Some(ref preset) = self.theme_preset {
-            let (canon, tokens) = resolve_theme_preset(preset)?;
-            next.theme_preset = Some(canon.to_owned());
-            next.theme = tokens;
+        let mut tree = config_tree(base)?;
+        if let Some(name) = &self.theme_preset {
+            let (canon, tokens) = resolve_theme_preset(name)?;
+            tree["theme_preset"] = Value::from(canon);
+            tree["theme"] = serde_json::to_value(tokens).map_err(|e| e.to_string())?;
         }
-        if let Some(ref theme_patch) = self.theme {
-            next.theme = next.theme.apply_patch(theme_patch);
+        for (key, value) in &self.fields {
+            merge_json(&mut tree[key.as_str()], value);
         }
-        if let Some(ref wm_patch) = self.wm {
-            next.wm = wm_patch.apply_to(&next.wm)?;
-        }
-        if let Some(ref anim_patch) = self.anim {
-            next.anim = anim_patch.apply_to(&next.anim)?;
-        }
-        if let Some(ref compose_patch) = self.compose {
-            next.compose = compose_patch.apply_to(&next.compose)?;
-        }
-        if let Some(ref dock_patch) = self.dock {
-            next.dock = dock_patch.apply_to(&next.dock)?;
-        }
-        if let Some(ref keybinds_patch) = self.keybinds {
-            next.keybinds = keybinds_patch.apply_to(&next.keybinds)?;
-        }
+        let mut next: StageLiveConfig =
+            serde_json::from_value(tree).map_err(|e| format!("invalid stage config: {e}"))?;
+        next.keybinds = match &self.keybinds {
+            Some(patch) => patch.apply_to(&base.keybinds)?,
+            None => base.keybinds.clone(),
+        };
         next.validate()?;
         Ok(next)
+    }
+}
+
+/// `cfg` as JSON, without `keybinds` (which [`StageConfigPatch`] merges on its own).
+fn config_tree(cfg: &StageLiveConfig) -> Result<Value, String> {
+    let mut tree = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    if let Some(map) = tree.as_object_mut() {
+        map.remove("keybinds");
+    }
+    Ok(tree)
+}
+
+/// Refuse the first key of `patch` (at any depth) that `shape` does not have, naming its path.
+fn check_known_keys(
+    patch: &serde_json::Map<String, Value>,
+    shape: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Result<(), String> {
+    for (key, value) in patch {
+        let at = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        let Some(slot) = shape.get(key) else {
+            return Err(format!("invalid stage config patch: unknown key `{at}`"));
+        };
+        if let (Value::Object(inner), Value::Object(inner_shape)) = (value, slot) {
+            check_known_keys(inner, inner_shape, &at)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `patch` into `dst`: objects merge key by key, `null` leaves `dst` alone, and anything
+/// else replaces it.
+fn merge_json(dst: &mut Value, patch: &Value) {
+    match (dst, patch) {
+        (_, Value::Null) => {}
+        (Value::Object(dst), Value::Object(patch)) => {
+            for (key, value) in patch {
+                merge_json(dst.entry(key.as_str()).or_insert(Value::Null), value);
+            }
+        }
+        (dst, value) => *dst = value.clone(),
     }
 }
 
@@ -357,9 +286,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
 pub fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
     let bytes = read_bounded_regular_file(path)
         .map_err(|e| format!("failed reading stage config {}: {e}", path.display()))?;
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| format!("stage config {} is not valid UTF-8: {e}", path.display()))?;
-    StageLiveConfig::from_json_str(&raw)
+    StageLiveConfig::from_json_bytes(&bytes)
 }
 
 /// Refuse to replace a symlink or non-regular file at `path` ([`local_sock::check_replaceable`]).
@@ -551,12 +478,10 @@ impl ConfigFileWatcher {
         self.dirty.load(Ordering::Acquire)
     }
 
-    /// Initial UTF-8 contents captured at watcher startup, if the file already existed.
+    /// The file's bytes captured at watcher startup, if it existed.
     #[must_use]
-    pub fn initial_contents(&self) -> Option<String> {
-        self.last_bytes
-            .as_ref()
-            .and_then(|b| String::from_utf8(b.clone()).ok())
+    pub fn initial_contents(&self) -> Option<Vec<u8>> {
+        self.last_bytes.clone()
     }
 
     /// Update the baseline bytes after this process persists `self.path` itself (via
@@ -572,9 +497,9 @@ impl ConfigFileWatcher {
         }
     }
 
-    /// Drain pending changes on the main thread and return the updated JSON text if the watched
-    /// file's bytes actually changed.
-    pub fn take_changed(&mut self) -> Option<String> {
+    /// Drain pending changes on the main thread and return the file's new bytes if they actually
+    /// changed.
+    pub fn take_changed(&mut self) -> Option<Vec<u8>> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
@@ -584,16 +509,7 @@ impl ConfigFileWatcher {
                     return None;
                 }
                 self.last_bytes = Some(bytes.clone());
-                match String::from_utf8(bytes) {
-                    Ok(text) => Some(text),
-                    Err(err) => {
-                        log::warn!(
-                            "stage config watcher ignoring non-UTF-8 {}: {err}",
-                            self.path.display()
-                        );
-                        None
-                    }
-                }
+                Some(bytes)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 self.last_bytes = None;
@@ -650,12 +566,16 @@ impl StageWatchers {
     }
 
     /// Drain changed config text from the config file watcher, if active.
-    pub fn take_changed_config(&mut self) -> Option<String> {
+    pub fn take_changed_config(&mut self) -> Option<Vec<u8>> {
         self.config
             .as_mut()
             .and_then(ConfigFileWatcher::take_changed)
     }
 }
+
+#[cfg(test)]
+#[path = "live_config_pin_tests.rs"]
+mod pin_tests;
 
 #[cfg(test)]
 mod tests {
@@ -717,11 +637,11 @@ mod tests {
         assert!(bad_font.validate().is_err());
 
         let mut huge_title = base.clone();
-        huge_title.theme.titlebar_height = MAX_THEME_DIM_PX + 1.0;
+        huge_title.theme.titlebar_height = 1e4 + 1.0;
         assert!(huge_title.validate().is_err());
 
         let mut huge_font = base.clone();
-        huge_font.theme.font_px = MAX_THEME_FONT_PX + 1.0;
+        huge_font.theme.font_px = 1e3 + 1.0;
         assert!(huge_font.validate().is_err());
 
         let mut huge_gap = base.clone();
@@ -1063,7 +983,7 @@ mod tests {
         let mut watcher =
             ConfigFileWatcher::start(cfg.clone(), wake).expect("ConfigFileWatcher should start");
         assert!(!watcher.is_dirty());
-        assert_eq!(watcher.initial_contents().as_deref(), Some(v1));
+        assert_eq!(watcher.initial_contents().as_deref(), Some(v1.as_bytes()));
 
         // 1. Sibling file churn + byte-identical atomic replace must emit 0 wakes.
         fs::write(&sibling, "ignored\n").unwrap();
@@ -1084,7 +1004,7 @@ mod tests {
             "sibling + identical save + 1 atomic rename must emit exactly 1 wake"
         );
         assert!(rx.try_recv().is_err());
-        assert_eq!(watcher.take_changed().as_deref(), Some(v2));
+        assert_eq!(watcher.take_changed().as_deref(), Some(v2.as_bytes()));
         assert_eq!(watcher.take_changed(), None);
 
         // 3. In-place save also wakes immediately and delivers updated contents.
@@ -1092,12 +1012,45 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("in-place save of stage.json must wake immediately");
         while rx.try_recv().is_ok() {}
-        assert_eq!(watcher.take_changed().as_deref(), Some(v3));
+        assert_eq!(watcher.take_changed().as_deref(), Some(v3.as_bytes()));
 
         // 4. Drop joins cleanly and disconnects the wake sender.
         drop(watcher);
         while rx.try_recv().is_ok() {}
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_config_file_is_handed_over_and_rejected_not_treated_as_missing() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = ScratchDir::new("config-non-utf8");
+        let cfg = dir.0.join("stage.json");
+        let bad: &[u8] = b"{\"wm\":{\"gap\":8.0}} \xff";
+        fs::write(&cfg, bad).unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let mut watcher = ConfigFileWatcher::start(cfg.clone(), wake).expect("watcher starts");
+
+        // At boot: the bytes arrive, and loading them fails, so Stage marks the file rejected
+        // and will not save over it.
+        let initial = watcher
+            .initial_contents()
+            .expect("existing file is not missing");
+        let err = StageLiveConfig::from_json_bytes(&initial).expect_err("not UTF-8");
+        assert!(err.contains("UTF-8"), "{err}");
+        assert!(load_live_config(&cfg).is_err());
+
+        // Live: an edit that leaves the file non-UTF-8 is delivered too.
+        fs::write(&cfg, b"{} \xfe").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("in-place save wakes");
+        let changed = watcher.take_changed().expect("non-UTF-8 edit is delivered");
+        assert!(StageLiveConfig::from_json_bytes(&changed).is_err());
     }
 
     #[test]

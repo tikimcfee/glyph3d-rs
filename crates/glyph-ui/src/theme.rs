@@ -108,60 +108,6 @@ impl Default for ThemeTokens {
     }
 }
 
-/// Partial deep-merge patch over [`ThemeTokens`] (inspired by declarative `+:` overrides).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ThemePatch {
-    pub bg_bar: Option<Color>,
-    pub bg_panel: Option<Color>,
-    pub bg_raised: Option<Color>,
-    pub bg_selected: Option<Color>,
-    pub bg_scrim: Option<Color>,
-    pub border_subtle: Option<Color>,
-    pub border_focused: Option<Color>,
-    pub border_urgent: Option<Color>,
-    pub text_primary: Option<Color>,
-    pub text_muted: Option<Color>,
-    pub accent: Option<Color>,
-    pub radius_sm: Option<f32>,
-    pub radius_md: Option<f32>,
-    pub spacing: Option<f32>,
-    pub titlebar_height: Option<f32>,
-    pub border_width: Option<f32>,
-    pub font_px: Option<f32>,
-}
-
-impl ThemePatch {
-    /// Parse a JSON theme patch (accepts `#rrggbb` / `#rrggbbaa` hex strings or `[r, g, b, a]` arrays).
-    pub fn from_json(json: &str) -> Result<Self, String> {
-        serde_json::from_str(json).map_err(|e| format!("invalid theme patch JSON: {e}"))
-    }
-
-    /// Deep-merge `overlay` on top of `self` (non-`None` fields in `overlay` take precedence).
-    #[must_use]
-    pub fn merge(&self, overlay: &Self) -> Self {
-        Self {
-            bg_bar: overlay.bg_bar.or(self.bg_bar),
-            bg_panel: overlay.bg_panel.or(self.bg_panel),
-            bg_raised: overlay.bg_raised.or(self.bg_raised),
-            bg_selected: overlay.bg_selected.or(self.bg_selected),
-            bg_scrim: overlay.bg_scrim.or(self.bg_scrim),
-            border_subtle: overlay.border_subtle.or(self.border_subtle),
-            border_focused: overlay.border_focused.or(self.border_focused),
-            border_urgent: overlay.border_urgent.or(self.border_urgent),
-            text_primary: overlay.text_primary.or(self.text_primary),
-            text_muted: overlay.text_muted.or(self.text_muted),
-            accent: overlay.accent.or(self.accent),
-            radius_sm: overlay.radius_sm.or(self.radius_sm),
-            radius_md: overlay.radius_md.or(self.radius_md),
-            spacing: overlay.spacing.or(self.spacing),
-            titlebar_height: overlay.titlebar_height.or(self.titlebar_height),
-            border_width: overlay.border_width.or(self.border_width),
-            font_px: overlay.font_px.or(self.font_px),
-        }
-    }
-}
-
 impl ThemeTokens {
     /// Curated dark slate default theme.
     #[must_use]
@@ -234,83 +180,6 @@ impl ThemeTokens {
             font_px: 13.0,
         }
     }
-
-    /// Build a theme by layering a JSON [`ThemePatch`] onto [`ThemeTokens::default`].
-    pub fn from_json_patch(json: &str) -> Result<Self, String> {
-        Self::default().apply_json_patch(json)
-    }
-
-    /// Layer a JSON [`ThemePatch`] onto a copy of `self`.
-    pub fn apply_json_patch(&self, json: &str) -> Result<Self, String> {
-        let patch = ThemePatch::from_json(json)?;
-        Ok(self.apply_patch(&patch))
-    }
-
-    /// Overlay non-`None` fields from `patch` onto a copy of `self`.
-    #[must_use]
-    pub fn apply_patch(&self, patch: &ThemePatch) -> Self {
-        let mut out = self.clone();
-        if let Some(v) = patch.bg_bar {
-            out.bg_bar = v;
-        }
-        if let Some(v) = patch.bg_panel {
-            out.bg_panel = v;
-        }
-        if let Some(v) = patch.bg_raised {
-            out.bg_raised = v;
-        }
-        if let Some(v) = patch.bg_selected {
-            out.bg_selected = v;
-        }
-        if let Some(v) = patch.bg_scrim {
-            out.bg_scrim = v;
-        }
-        if let Some(v) = patch.border_subtle {
-            out.border_subtle = v;
-        }
-        if let Some(v) = patch.border_focused {
-            out.border_focused = v;
-        }
-        if let Some(v) = patch.border_urgent {
-            out.border_urgent = v;
-        }
-        if let Some(v) = patch.text_primary {
-            out.text_primary = v;
-        }
-        if let Some(v) = patch.text_muted {
-            out.text_muted = v;
-        }
-        if let Some(v) = patch.accent {
-            out.accent = v;
-        }
-        if let Some(v) = patch.radius_sm {
-            out.radius_sm = v;
-        }
-        if let Some(v) = patch.radius_md {
-            out.radius_md = v;
-        }
-        if let Some(v) = patch.spacing {
-            out.spacing = v;
-        }
-        if let Some(v) = patch.titlebar_height {
-            out.titlebar_height = v;
-        }
-        if let Some(v) = patch.border_width {
-            out.border_width = v;
-        }
-        if let Some(v) = patch.font_px {
-            out.font_px = v;
-        }
-        out
-    }
-
-    /// Apply a sequence of [`ThemePatch`] layers in order onto a copy of `self`.
-    #[must_use]
-    pub fn apply_patches(&self, patches: &[ThemePatch]) -> Self {
-        patches
-            .iter()
-            .fold(self.clone(), |acc, patch| acc.apply_patch(patch))
-    }
 }
 
 #[cfg(test)]
@@ -333,60 +202,6 @@ mod tests {
         assert!(Color::parse_hex("38bdf8").is_err());
         assert!(Color::parse_hex("#fff").is_err());
         assert!(Color::parse_hex("#zzzzzz").is_err());
-    }
-
-    #[test]
-    fn theme_patch_merge_and_apply_preserves_untouched_tokens() {
-        let base = ThemeTokens::dark();
-        let p1 = ThemePatch {
-            accent: Some(Color::parse_hex("#ff8800").unwrap()),
-            font_px: Some(14.0),
-            ..ThemePatch::default()
-        };
-        let p2 = ThemePatch {
-            font_px: Some(15.0),
-            ..ThemePatch::default()
-        };
-
-        let merged = p1.merge(&p2);
-        let themed = base.apply_patch(&merged);
-        assert_eq!(themed.accent, Color::parse_hex("#ff8800").unwrap());
-        assert_eq!(themed.font_px, 15.0);
-        assert_eq!(themed.bg_panel, base.bg_panel);
-        assert_eq!(themed.titlebar_height, base.titlebar_height);
-
-        // Applying patches sequentially matches merging then applying.
-        assert_eq!(base.apply_patches(&[p1, p2]), themed);
-    }
-
-    #[test]
-    fn from_json_patch_accepts_hex_and_float_arrays_and_rejects_bad_input() {
-        let json = r##"{
-            "accent": "#ff6600",
-            "bg_bar": [0.05, 0.06, 0.08, 0.95],
-            "font_px": 14.5,
-            "radius_md": 10.0
-        }"##;
-        let themed = ThemeTokens::from_json_patch(json).expect("valid JSON patch");
-        assert_eq!(themed.accent, Color::parse_hex("#ff6600").unwrap());
-        assert_eq!(themed.bg_bar, Color::rgba(0.05, 0.06, 0.08, 0.95));
-        assert_eq!(themed.font_px, 14.5);
-        assert_eq!(themed.radius_md, 10.0);
-        assert_eq!(themed.bg_panel, ThemeTokens::dark().bg_panel);
-
-        // Chained JSON layering on warm preset.
-        let warm_layered = ThemeTokens::warm()
-            .apply_json_patch(r##"{"border_focused": "#f59e0b"}"##)
-            .expect("warm layer");
-        assert_eq!(
-            warm_layered.border_focused,
-            Color::parse_hex("#f59e0b").unwrap()
-        );
-        assert_eq!(warm_layered.bg_bar, ThemeTokens::warm().bg_bar);
-
-        // Unknown fields and malformed hex strings fail loudly.
-        assert!(ThemeTokens::from_json_patch(r#"{"unknown_key": 1}"#).is_err());
-        assert!(ThemeTokens::from_json_patch(r##"{"accent": "#12345"}"##).is_err());
     }
 
     #[test]

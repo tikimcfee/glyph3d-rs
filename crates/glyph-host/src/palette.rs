@@ -89,21 +89,20 @@ pub const fn mod_label(wm_mod: StageModKey) -> &'static str {
     wm_mod.display_label()
 }
 
-/// The host's built-in palette commands, with shortcut hints for `wm_mod` and DMA-BUF-aware
+/// The host's built-in palette commands, with shortcut hints from the default keybindings for
+/// `wm_mod` (refreshed from the live ones by `refresh_shortcuts`) and DMA-BUF-aware
 /// `mpv` launch arguments (`--vo=gpu` when DMA-BUF is enabled, `--vo=wlshm` fallback).
 #[must_use]
 pub fn builtin_commands_with_dmabuf(
     wm_mod: StageModKey,
     dmabuf_enabled: bool,
 ) -> Vec<PaletteCommand> {
-    let m = mod_label(wm_mod);
-    let cmd = |label: &str, keys: &str, command: HostKeyCommand| PaletteCommand {
+    let keybinds = crate::keybinds::KeybindRegistry::default_for(wm_mod);
+    let cmd = |label: &str, command: HostKeyCommand| PaletteCommand {
         label: label.to_owned(),
-        shortcut: if keys.is_empty() {
-            String::new()
-        } else {
-            format!("{m}+{keys}")
-        },
+        shortcut: keybinds
+            .shortcut_hint_for_command(&command)
+            .unwrap_or_default(),
         command,
     };
     let launch = |label: &str, argv: &[&str]| PaletteCommand {
@@ -114,67 +113,46 @@ pub fn builtin_commands_with_dmabuf(
     vec![
         cmd(
             "Toggle 3D Perspective",
-            "3",
             HostKeyCommand::Wm(WmAction::ToggleProjection),
         ),
         cmd(
             "Toggle Overview",
-            "O",
             HostKeyCommand::Wm(WmAction::ToggleOverview),
         ),
         cmd(
             "Fit-All Overview",
-            "G",
             HostKeyCommand::Wm(WmAction::ToggleFitAllOverview),
         ),
-        cmd("New Terminal", "T", HostKeyCommand::SpawnTerminal),
+        cmd("New Terminal", HostKeyCommand::SpawnTerminal),
         cmd(
             "Split Terminal Right (Vertical)",
-            "D",
             HostKeyCommand::SplitTerminalVertical,
         ),
         cmd(
             "Split Terminal Down (Horizontal)",
-            "Shift+D",
             HostKeyCommand::SplitTerminalHorizontal,
         ),
-        cmd("Open 3D Repo", "Shift+B", HostKeyCommand::SpawnRepoScene),
+        cmd("Open 3D Repo", HostKeyCommand::SpawnRepoScene),
         cmd(
             "Toggle Tabbed Column",
-            "E",
             HostKeyCommand::Wm(WmAction::ToggleTabbed),
         ),
         cmd(
             "Toggle Fullscreen",
-            "Enter",
             HostKeyCommand::Wm(WmAction::ToggleFullscreen),
         ),
         cmd(
             "Toggle Floating",
-            "Shift+F",
             HostKeyCommand::Wm(WmAction::ToggleFloating),
         ),
         cmd(
             "Cycle Width Preset",
-            "R",
             HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: true }),
         ),
-        cmd(
-            "Full Width",
-            "F",
-            HostKeyCommand::Wm(WmAction::ToggleFullWidth),
-        ),
-        cmd(
-            "Close Window",
-            "W",
-            HostKeyCommand::Wm(WmAction::CloseFocused),
-        ),
-        cmd("Kill Focused (Permanent)", "X", HostKeyCommand::KillFocused),
-        cmd(
-            "Open Second Output",
-            "Shift+O",
-            HostKeyCommand::AddOutputWindow,
-        ),
+        cmd("Full Width", HostKeyCommand::Wm(WmAction::ToggleFullWidth)),
+        cmd("Close Window", HostKeyCommand::Wm(WmAction::CloseFocused)),
+        cmd("Kill Focused (Permanent)", HostKeyCommand::KillFocused),
+        cmd("Open Second Output", HostKeyCommand::AddOutputWindow),
         launch("Launch Alacritty (Wayland)", &["alacritty"]),
         launch("Launch Kate (Wayland)", &["kate"]),
         PaletteCommand {
@@ -184,18 +162,17 @@ pub fn builtin_commands_with_dmabuf(
                 dmabuf_enabled,
             )),
         },
-        cmd("Reset Camera", "0", HostKeyCommand::ResetCamera),
-        cmd("Toggle Perf HUD", "F1", HostKeyCommand::TogglePerfHud),
-        cmd("Open Settings", ",", HostKeyCommand::ToggleSettings),
-        cmd("Toggle Dock Sidebar", "B", HostKeyCommand::ToggleDock),
-        cmd("Toggle Minimap", "M", HostKeyCommand::ToggleMinimap),
+        cmd("Reset Camera", HostKeyCommand::ResetCamera),
+        cmd("Toggle Perf HUD", HostKeyCommand::TogglePerfHud),
+        cmd("Open Settings", HostKeyCommand::ToggleSettings),
+        cmd("Toggle Dock Sidebar", HostKeyCommand::ToggleDock),
+        cmd("Toggle Minimap", HostKeyCommand::ToggleMinimap),
         cmd(
             "Toggle Navigation Mode (Camera Pan / Row Slide)",
-            "",
             HostKeyCommand::ToggleNavigationMode,
         ),
-        cmd("Save Layout State", "", HostKeyCommand::SaveState),
-        cmd("Refresh App Cache", "", HostKeyCommand::RefreshAppCache),
+        cmd("Save Layout State", HostKeyCommand::SaveState),
+        cmd("Refresh App Cache", HostKeyCommand::RefreshAppCache),
     ]
 }
 
@@ -769,9 +746,9 @@ mod tests {
         );
         assert_eq!(
             by_label("Split Terminal Down (Horizontal)").shortcut,
-            format!("{sup}+Shift+D")
+            format!("Shift+{sup}+D")
         );
-        assert_eq!(by_label("Open 3D Repo").shortcut, format!("{sup}+Shift+B"));
+        assert_eq!(by_label("Open 3D Repo").shortcut, format!("Shift+{sup}+B"));
         assert_eq!(
             by_label("Toggle Tabbed Column").shortcut,
             format!("{sup}+E")
