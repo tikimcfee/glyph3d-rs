@@ -60,11 +60,6 @@ impl RevisionEngine {
         self.histories.get(file_path)
     }
 
-    /// Access the mutable revision history for a specific file.
-    pub fn history_mut(&mut self, file_path: &str) -> Option<&mut FileRevisionHistory> {
-        self.histories.get_mut(file_path)
-    }
-
     /// All recorded file revision histories.
     pub fn all_histories(&self) -> &HashMap<String, FileRevisionHistory> {
         &self.histories

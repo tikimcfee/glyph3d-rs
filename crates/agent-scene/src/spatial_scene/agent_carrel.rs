@@ -52,36 +52,6 @@ impl CarrelLayoutOptions {
     pub fn new() -> Self {
         Self::default()
     }
-
-    pub fn with_deck_limit(mut self, limit: usize) -> Self {
-        self.deck_window_limit = limit.max(1);
-        self
-    }
-
-    pub fn with_deck_scroll(mut self, scroll: usize) -> Self {
-        self.deck_scroll_offset = scroll;
-        self
-    }
-
-    pub fn with_desk_limit(mut self, limit: usize) -> Self {
-        self.desk_revision_limit = limit.max(1);
-        self
-    }
-
-    pub fn with_desk_scroll(mut self, scroll: usize) -> Self {
-        self.desk_scroll_offset = scroll;
-        self
-    }
-
-    pub fn with_max_file_stacks(mut self, max: usize) -> Self {
-        self.max_file_stacks = max.max(1);
-        self
-    }
-
-    pub fn with_active_beat(mut self, beat: Option<usize>) -> Self {
-        self.active_beat = beat;
-        self
-    }
 }
 
 /// Component marking an Agent Carrel workstation container.
@@ -257,21 +227,6 @@ impl SpatialScene {
         }
 
         carrel_entity
-    }
-
-    /// Spawn an Agent Carrel containing an AgentTurnCard Deck and a Workdesk with default options.
-    pub fn spawn_agent_carrel(
-        &mut self,
-        parent: Entity,
-        session: &AgentSession,
-        revision_engine: &RevisionEngine,
-    ) -> Entity {
-        self.spawn_agent_carrel_with_options(
-            parent,
-            session,
-            revision_engine,
-            CarrelLayoutOptions::default(),
-        )
     }
 
     /// Advance the carrel to the next atomic beat, wrapping around.
@@ -602,50 +557,6 @@ impl SpatialScene {
                 }
             }
         }
-    }
-
-    /// Advance the carrel to the next turn, wrapping around.
-    pub fn carrel_next_turn(
-        &mut self,
-        carrel_entity: Entity,
-        session: &AgentSession,
-        revision_engine: &RevisionEngine,
-    ) -> usize {
-        let (cur_turn, turn_cnt) =
-            if let Some(carrel) = self.world.get::<AgentCarrel>(carrel_entity) {
-                (carrel.active_turn, carrel.turn_count)
-            } else {
-                return 0;
-            };
-        let next_turn = if turn_cnt == 0 {
-            0
-        } else {
-            (cur_turn + 1) % turn_cnt
-        };
-        self.carrel_set_turn(carrel_entity, next_turn, session, revision_engine);
-        next_turn
-    }
-
-    /// Go back to the previous turn in the carrel, wrapping around.
-    pub fn carrel_prev_turn(
-        &mut self,
-        carrel_entity: Entity,
-        session: &AgentSession,
-        revision_engine: &RevisionEngine,
-    ) -> usize {
-        let (cur_turn, turn_cnt) =
-            if let Some(carrel) = self.world.get::<AgentCarrel>(carrel_entity) {
-                (carrel.active_turn, carrel.turn_count)
-            } else {
-                return 0;
-            };
-        let prev_turn = if turn_cnt == 0 {
-            0
-        } else {
-            (cur_turn + turn_cnt - 1) % turn_cnt
-        };
-        self.carrel_set_turn(carrel_entity, prev_turn, session, revision_engine);
-        prev_turn
     }
 
     /// Set the active turn index for the carrel and synchronize the workdesk.

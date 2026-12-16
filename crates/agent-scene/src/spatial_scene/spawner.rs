@@ -118,15 +118,6 @@ impl SpatialScene {
             .id()
     }
 
-    /// Attach an entity as a child of another entity.
-    pub fn attach_child(&mut self, parent: Entity, child: Entity) {
-        if parent == child {
-            log::warn!("spatial_scene: cannot parent entity {:?} to itself", child);
-            return;
-        }
-        self.world.entity_mut(child).insert(ChildOf(parent));
-    }
-
     /// Detach an entity from its parent.
     pub fn detach(&mut self, entity: Entity) {
         self.world.entity_mut(entity).remove::<ChildOf>();
