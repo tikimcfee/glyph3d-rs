@@ -186,8 +186,9 @@ pub(super) fn score_search_fields(query: &str, fields: &[(&str, i32, MatchMode)]
 /// Every whitespace-separated query token must match at least one field; returns `Some(score)`
 /// combining per-token best field scores (plus a whole-query match bonus when applicable) or
 /// `None` if any token fails to match.
+#[cfg(test)]
 #[must_use]
-pub fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
+pub(super) fn fuzzy_match_score(query: &str, fields: &[(&str, i32)]) -> Option<i32> {
     let weighted: Vec<(&str, i32, MatchMode)> = fields
         .iter()
         .map(|&(text, weight)| (text, weight, MatchMode::Fuzzy))

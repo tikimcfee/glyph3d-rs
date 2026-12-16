@@ -147,7 +147,6 @@ pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 
-pub use search::fuzzy_match_score;
 use search::*;
 use table::{Setting, WM_MOD_KEY};
 
