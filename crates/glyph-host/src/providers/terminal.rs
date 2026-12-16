@@ -134,6 +134,26 @@ pub fn nested_wayland_terminal_env(
     env
 }
 
+/// Environment overrides for Stage-spawned local terminals: combines the nested Wayland toolkit
+/// environment (when `wayland_display` is active) with `GLYPH_STAGE_SOCKET` set to the active
+/// `ControlPort` socket path (or explicitly unset when `control_socket` is `None`).
+#[must_use]
+pub fn stage_terminal_env(
+    wayland_display: Option<&str>,
+    runtime_dir: Option<&std::path::Path>,
+    control_socket: Option<&std::path::Path>,
+) -> BTreeMap<String, Option<String>> {
+    let mut env = match wayland_display {
+        Some(display) => nested_wayland_terminal_env(display, runtime_dir),
+        None => BTreeMap::new(),
+    };
+    env.insert(
+        "GLYPH_STAGE_SOCKET".to_owned(),
+        control_socket.map(|p| p.to_string_lossy().into_owned()),
+    );
+    env
+}
+
 /// Namespace a bare `<host>` remote destination opens: every host's standard shell namespace.
 pub const DEFAULT_REMOTE_NAMESPACE: &str = "default";
 

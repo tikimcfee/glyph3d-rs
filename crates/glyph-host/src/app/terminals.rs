@@ -244,7 +244,7 @@ impl StageApp {
     }
 
     /// Opens a window for terminal `id`, which `target` lists, and asks to attach it.
-    fn open_listed_terminal(
+    pub(super) fn open_listed_terminal(
         &mut self,
         target: &Target,
         id: &str,

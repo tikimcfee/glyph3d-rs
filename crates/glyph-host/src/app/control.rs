@@ -5,12 +5,13 @@
 use std::path::PathBuf;
 
 use glyph_port::{
-    ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags, ShaderSource,
-    StageShaderKind,
+    ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags, DebugOverlayPatch,
+    ShaderSource, SplitDir, StageShaderKind,
 };
-use glyph_wm::{OutputId, SurfaceId, WindowId};
+use glyph_wm::{OutputId, SplitPlacement, SurfaceId, WindowId};
 use serde::Serialize;
 
+use super::terminals::group_key;
 use super::StageApp;
 use crate::control_server::handle_wm_control;
 use crate::kill_arm::ArmedBy;
@@ -103,9 +104,15 @@ impl StageApp {
             return (resp, dispatched);
         }
         let (resp, redraw) = match request.command.clone() {
-            ControlCommand::SpawnTerminal { title, command } => {
-                (window_reply(id, self.spawn_terminal(title, command)), false)
-            }
+            ControlCommand::SpawnTerminal {
+                title,
+                command,
+                split,
+                cwd,
+            } => (
+                self.spawn_terminal_control_reply(id, title, command, split, cwd),
+                false,
+            ),
             ControlCommand::SpawnRepoScene { path, title } => {
                 (self.spawn_repo_scene_reply(id, &path, title), false)
             }
@@ -149,6 +156,9 @@ impl StageApp {
             }
             ControlCommand::SetDebugOverlay { flags } => {
                 (self.set_debug_overlay_reply(id, flags), false)
+            }
+            ControlCommand::PatchDebugOverlay { patch } => {
+                (self.patch_debug_overlay_reply(id, patch), false)
             }
             ControlCommand::ReloadShader { shader, source } => {
                 self.reload_shader_reply(id, shader, source)
@@ -198,6 +208,19 @@ impl StageApp {
             ControlCommand::SetSettingsWindow { open, tab } => {
                 (self.set_settings_window_reply(id, open, tab), false)
             }
+            ControlCommand::AttachTerminal {
+                group,
+                host,
+                id: term_id,
+            } => (self.attach_terminal_reply(id, group, host, &term_id), false),
+            ControlCommand::ResetCamera => (self.reset_camera_reply(id), false),
+            ControlCommand::SaveState => (self.save_state_reply(id), false),
+            ControlCommand::TogglePalette { prefix } => {
+                (self.toggle_palette_reply(id, prefix), false)
+            }
+            ControlCommand::SetGuideWindow { open, section } => {
+                (self.set_guide_window_reply(id, open, section), false)
+            }
             _ => (
                 ControlResponse::err(id, "unsupported control command"),
                 false,
@@ -205,6 +228,36 @@ impl StageApp {
         };
         let mutated = redraw || (command_mutates(&request.command) && resp.ok);
         (resp, mutated)
+    }
+
+    fn spawn_terminal_control_reply(
+        &mut self,
+        id: u64,
+        title: Option<String>,
+        command: Option<Vec<String>>,
+        split: Option<SplitDir>,
+        cwd: Option<String>,
+    ) -> ControlResponse {
+        let placement = match split {
+            None => SplitPlacement::Default,
+            Some(SplitDir::Vertical) => SplitPlacement::Vertical,
+            Some(SplitDir::Horizontal) => SplitPlacement::Horizontal,
+        };
+        let explicit_cwd = cwd.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| expand_tilde_path(trimmed).to_string_lossy().into_owned())
+        });
+        let resolved_cwd = explicit_cwd.or_else(|| {
+            if split.is_some() {
+                self.focused_terminal_cwd()
+            } else {
+                None
+            }
+        });
+        window_reply(
+            id,
+            self.spawn_terminal_with_placement(title, command, resolved_cwd, placement),
+        )
     }
 
     fn spawn_repo_scene_reply(
@@ -310,6 +363,12 @@ impl StageApp {
 
     fn set_debug_overlay_reply(&mut self, id: u64, flags: DebugOverlayFlags) -> ControlResponse {
         self.set_debug_overlay(flags);
+        ControlResponse::ok(id, serde_json::json!({ "flags": self.debug_overlay }))
+    }
+
+    fn patch_debug_overlay_reply(&mut self, id: u64, patch: DebugOverlayPatch) -> ControlResponse {
+        let next = patch.apply_to(self.debug_overlay);
+        self.set_debug_overlay(next);
         ControlResponse::ok(id, serde_json::json!({ "flags": self.debug_overlay }))
     }
 
@@ -422,6 +481,241 @@ impl StageApp {
                 ),
             ),
         }
+    }
+
+    fn attach_terminal_reply(
+        &mut self,
+        req_id: u64,
+        group: Option<String>,
+        host: Option<String>,
+        raw_id: &str,
+    ) -> ControlResponse {
+        let raw_id = raw_id.trim();
+        if raw_id.is_empty() {
+            return ControlResponse::err(req_id, "terminal id must not be empty");
+        }
+        let group = group.and_then(|g| {
+            let t = g.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+        let host = host.and_then(|h| {
+            let t = h.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+
+        let (resolved_group, term_id) = match (group, host) {
+            (Some(g), Some(h)) => {
+                let gkey = if g.contains('@') {
+                    g
+                } else {
+                    format!("{g}@{h}")
+                };
+                (gkey, raw_id.to_owned())
+            }
+            (Some(g), None) => (g, raw_id.to_owned()),
+            (None, Some(h)) => (format!("{}@{h}", self.opts.termd_ns), raw_id.to_owned()),
+            (None, None) => {
+                if let Some((g, tid)) = raw_id.split_once('/') {
+                    let g = g.trim();
+                    let tid = tid.trim();
+                    if g.is_empty() || tid.is_empty() {
+                        return ControlResponse::err(
+                            req_id,
+                            format!("invalid terminal key '{raw_id}' (expected <group>/<id>)"),
+                        );
+                    }
+                    (g.to_owned(), tid.to_owned())
+                } else {
+                    let local_target = self.terms.local.clone();
+                    let in_local = self.terminal_surface(&local_target, raw_id).is_some()
+                        || self
+                            .terms
+                            .terminals_of(&local_target)
+                            .iter()
+                            .any(|t| t.id == raw_id);
+                    if in_local {
+                        (group_key(&local_target), raw_id.to_owned())
+                    } else {
+                        let matches: Vec<String> = self
+                            .terms
+                            .snapshot()
+                            .namespaces
+                            .keys()
+                            .filter(|t| {
+                                self.terminal_surface(t, raw_id).is_some()
+                                    || self
+                                        .terms
+                                        .terminals_of(t)
+                                        .iter()
+                                        .any(|info| info.id == raw_id)
+                            })
+                            .map(group_key)
+                            .collect();
+                        match matches.as_slice() {
+                            [only] => (only.clone(), raw_id.to_owned()),
+                            [] => (group_key(&local_target), raw_id.to_owned()),
+                            many => {
+                                return ControlResponse::err(
+                                    req_id,
+                                    format!(
+                                        "terminal '{raw_id}' matches multiple groups ({}); pass --group",
+                                        many.join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let Some(target) = self.terms.group_target(&resolved_group) else {
+            return ControlResponse::err(
+                req_id,
+                format!("unknown terminal group '{resolved_group}'"),
+            );
+        };
+        let _ = self.kill_arm.cancel();
+        if let Some(sid) = self.terminal_surface(&target, &term_id) {
+            if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                self.focus_and_raise(win_id);
+                return ControlResponse::ok(
+                    req_id,
+                    serde_json::json!({
+                        "window_id": win_id.0,
+                        "surface_id": sid.0,
+                        "group": resolved_group,
+                        "id": term_id,
+                        "already_open": true,
+                    }),
+                );
+            }
+        }
+        if !self
+            .terms
+            .terminals_of(&target)
+            .iter()
+            .any(|info| info.id == term_id)
+        {
+            return ControlResponse::err(
+                req_id,
+                format!("terminal '{term_id}' not found in group '{resolved_group}'"),
+            );
+        }
+        match self.open_listed_terminal(&target, &term_id, true) {
+            Some((win_id, sid)) => {
+                self.dismiss_transient_notice_on_user_action();
+                ControlResponse::ok(
+                    req_id,
+                    serde_json::json!({
+                        "window_id": win_id.0,
+                        "surface_id": sid.0,
+                        "group": resolved_group,
+                        "id": term_id,
+                        "already_open": false,
+                    }),
+                )
+            }
+            None => ControlResponse::err(
+                req_id,
+                format!("no active workspace available to attach terminal '{term_id}'"),
+            ),
+        }
+    }
+
+    fn active_control_output(&self) -> Option<OutputId> {
+        self.wm
+            .seat
+            .active_output
+            .or_else(|| self.screens.output_ids().first().copied())
+            .or_else(|| self.wm.outputs.keys().next().copied())
+    }
+
+    fn reset_camera_reply(&mut self, id: u64) -> ControlResponse {
+        let Some(output_id) = self.active_control_output() else {
+            return ControlResponse::err(id, "no output available to reset camera");
+        };
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.user_orbited_3d = false;
+        }
+        if let Some(screen) = self.screens.get_mut(output_id) {
+            screen.reset_camera();
+        }
+        self.sync_output_camera_target(output_id);
+        self.screens.mark_redraw(output_id);
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "reset": true,
+                "output_id": output_id.0,
+            }),
+        )
+    }
+
+    fn save_state_reply(&mut self, id: u64) -> ControlResponse {
+        if self.shutting_down || self.wm.outputs.is_empty() {
+            return ControlResponse::err(id, "no active output available to save state");
+        }
+        if self.write_stage_state() {
+            self.persist_disabled = false;
+            ControlResponse::ok(
+                id,
+                serde_json::json!({
+                    "saved": true,
+                    "path": self.state_path.display().to_string(),
+                }),
+            )
+        } else {
+            ControlResponse::err(
+                id,
+                format!("failed saving stage state to {}", self.state_path.display()),
+            )
+        }
+    }
+
+    fn toggle_palette_reply(&mut self, id: u64, prefix: Option<String>) -> ControlResponse {
+        let Some(output_id) = self.active_control_output() else {
+            return ControlResponse::err(id, "no active output available for command palette");
+        };
+        match prefix {
+            Some(p) => {
+                self.settings.close();
+                self.open_palette_with_prefix(output_id, Some(&p));
+            }
+            None => {
+                if self.palette.is_open() {
+                    self.palette.close();
+                } else {
+                    self.open_palette_with_prefix(output_id, None);
+                }
+            }
+        }
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "open": self.palette.is_open(),
+                "query": self.palette.model().query,
+            }),
+        )
+    }
+
+    fn set_guide_window_reply(
+        &mut self,
+        id: u64,
+        open: bool,
+        section: Option<String>,
+    ) -> ControlResponse {
+        if open {
+            self.palette.close();
+        }
+        // Merge hook for `wt/guid`: wire directly to `self.guide.set_open(open, section.as_deref())`.
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "open": open,
+                "section": section,
+            }),
+        )
     }
 }
 

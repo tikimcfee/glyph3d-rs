@@ -4,6 +4,8 @@
 //! [`glyph_port::WmEvent`] frames over a Unix domain socket (`--socket <PATH>` or
 //! `GLYPH_STAGE_SOCKET`) while remaining 100% host- and adapter-agnostic.
 
+mod stagectl_tour;
+
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,70 +19,50 @@ use std::io::BufRead;
 #[cfg(unix)]
 use glyph_port::control::{MAX_CONTROL_LINE_BYTES, MAX_CONTROL_RESPONSE_BYTES};
 use glyph_port::{
-    decode_response, encode_line, ControlCommand, ControlRequest, ControlResponse,
-    DebugOverlayFlags, ShaderSource, StageShaderKind,
+    decode_response, default_control_socket, encode_line, ControlCommand, ControlRequest,
+    ControlResponse, DebugOverlayPatch, ShaderSource, SplitDir, StageShaderKind, STAGECTL_VERBS,
 };
-use glyph_wm::OutputId;
+use glyph_wm::{CameraProjection, Direction, OutputId, Side, WindowId, WmAction, WorkspaceId};
 
 /// Socket read/write timeout for non-watch request-response commands (exceeds the server's 10 s
 /// reply bound so slow legitimate replies finish while hung/stopped peers fail promptly).
 #[cfg(unix)]
-const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum inline WGSL file size accepted for `shader reload --inline` (leaves JSON envelope room
 /// under the 1 MiB server request cap).
 const MAX_INLINE_SHADER_BYTES: u64 = 960 * 1024;
 /// Maximum template / probe JSON document size accepted by `template set` and `probe set`.
 const MAX_JSON_PAYLOAD_BYTES: u64 = MAX_INLINE_SHADER_BYTES;
 
-const EXIT_OK: u8 = 0;
-const EXIT_ERR: u8 = 1;
+pub(crate) const EXIT_OK: u8 = 0;
+pub(crate) const EXIT_ERR: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 
-const USAGE: &str = "\
-usage: stagectl [--socket PATH] [--json] <command> [args...]
+fn usage_text() -> String {
+    let mut out = String::from(
+        "\
+usage: stagectl [--socket PATH | --group NAME] [--json] <command> [args...]
 
 Send ControlPort NDJSON commands to a running Stage compositor over its Unix control socket.
 
 Global options:
-  --socket PATH   Unix control socket path (or set GLYPH_STAGE_SOCKET)
+  --socket PATH   Unix control socket path (overrides GLYPH_STAGE_SOCKET and --group)
+  --group NAME    Target group's default socket (default: `default` when no socket/env is set)
   --json          Print raw ControlResponse JSON instead of human summaries
   -h, --help      Print this help
 
-Commands:
-  ping                                        Health check
-  inspect                                     Runtime metrics & telemetry summary
-  frames [--reset] [--raw]                    7-phase per-frame timing breakdown
-  tree                                        Output/workspace/window/HUD geometry tree
-  scene [--output ID]                         CPU render-plan & draw-slot summary
-  shot <PATH> [--output ID]                   Offscreen GPU PNG capture of one output
-  config get                                  Fetch live Stage configuration
-  config patch <JSON> [--persist]             Apply partial JSON config patch
-  shader reload <shapes|quad|cells> <FILE> [--inline]
-                                              Live-reload a Stage WGSL shader (FILE='-' reads stdin)
-  shader reset <shapes|quad|cells>            Restore built-in embedded WGSL shader
-  debug [--perf-hud on|off] [--wireframe on|off] [--clip-boxes on|off]
-        [--hit-boxes on|off] [--overdraw on|off] [--gpu-timestamps on|off] [--off]
-                                              Set compositor debug overlay flags
-  apps [--refresh]                            List cached/running apps (or refresh cache)
-  kill <PID>                                  Terminate one tracked launched child PID
-  stop-group <GROUP>                          Stop every terminal in a group (run twice within 3 s)
-  adapter <NAME>                              Query a named host adapter
-  plugin status                               Dev UI plugin state
-  plugin reload [PATH]                        Load or reload a dev UI plugin library
-  plugin reset                                Revert to the compiled-in UI
-  template set <FILE|->                       Install or update a HUD template from JSON
-  template remove <ID>                        Remove a HUD template
-  template list                               List installed HUD templates
-  probe set <FILE|->                          Install or update a telemetry probe from JSON
-  probe set --id ID --expr EXPR --label LABEL [--severity info|warn|error] [--color SPEC]
-                                              Install or update a probe from flags
-  probe remove <ID>                           Remove a telemetry probe
-  probe list                                  List telemetry probes and their status
-  settings open [TAB]                         Open native Stage Settings (keybindings|colors|geometry|behavior)
-  settings close                              Close native Stage Settings
-  watch                                       Stream WmEvent NDJSON lines until EOF
-
-Exit codes: 0 = ok, 1 = server error or I/O failure, 2 = CLI usage error.";
+Commands:\n",
+    );
+    for spec in STAGECTL_VERBS {
+        if spec.syntax.len() <= 42 {
+            out.push_str(&format!("  {:<42}  {}\n", spec.syntax, spec.summary));
+        } else {
+            out.push_str(&format!("  {}\n{:46}{}\n", spec.syntax, "", spec.summary));
+        }
+    }
+    out.push_str("\nExit codes: 0 = ok, 1 = server error or I/O failure, 2 = CLI usage error.");
+    out
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum ParsedAction {
@@ -96,6 +78,9 @@ enum ParsedAction {
         file: String,
     },
     Watch,
+    Tour {
+        start_step: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +140,9 @@ fn take_global_option(
     arg: &str,
     iter: &mut std::vec::IntoIter<String>,
     socket: &mut Option<PathBuf>,
+    group: &mut Option<String>,
     raw_json: &mut bool,
+    allow_group: bool,
 ) -> Result<bool, String> {
     if arg == "--json" {
         *raw_json = true;
@@ -176,10 +163,30 @@ fn take_global_option(
         *socket = Some(PathBuf::from(val));
         return Ok(true);
     }
+    if allow_group {
+        if arg == "--group" {
+            let val = iter
+                .next()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "--group requires a non-empty group name".to_owned())?;
+            *group = Some(val);
+            return Ok(true);
+        }
+        if let Some(val) = split_flag_value(arg, "--group") {
+            if val.trim().is_empty() {
+                return Err("--group requires a non-empty group name".to_owned());
+            }
+            *group = Some(val.to_owned());
+            return Ok(true);
+        }
+    }
     Ok(false)
 }
 
-fn is_subcommand_value_flag(arg: &str) -> bool {
+fn is_subcommand_value_flag(arg: &str, subcommand: Option<&str>) -> bool {
+    if subcommand == Some("attach") && arg == "--group" {
+        return true;
+    }
     matches!(
         arg,
         "--output"
@@ -195,20 +202,27 @@ fn is_subcommand_value_flag(arg: &str) -> bool {
             | "--hit-boxes"
             | "--overdraw"
             | "--gpu-timestamps"
+            | "--split"
+            | "--cwd"
+            | "--title"
+            | "--host"
+            | "--step"
     )
 }
 
 fn parse_cli(args: Vec<String>, env_socket: Option<OsString>) -> Result<CliOutcome, String> {
     let mut socket: Option<PathBuf> = None;
+    let mut group: Option<String> = None;
     let mut raw_json = false;
     let mut rest: Vec<String> = Vec::new();
     let mut literal_from: usize = usize::MAX;
     let mut after_double_dash = false;
     let mut expect_flag_value = false;
+    let mut spawn_app_started_argv = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        if after_double_dash {
+        if after_double_dash || spawn_app_started_argv {
             rest.push(arg);
             continue;
         }
@@ -225,13 +239,27 @@ fn parse_cli(args: Vec<String>, env_socket: Option<OsString>) -> Result<CliOutco
         if arg == "-h" || arg == "--help" {
             return Ok(CliOutcome::Help);
         }
-        if take_global_option(&arg, &mut iter, &mut socket, &mut raw_json)? {
+        let sub = rest.first().map(String::as_str);
+        let allow_group = sub != Some("attach");
+        if take_global_option(
+            &arg,
+            &mut iter,
+            &mut socket,
+            &mut group,
+            &mut raw_json,
+            allow_group,
+        )? {
             continue;
         }
-        if !rest.is_empty() && is_subcommand_value_flag(&arg) {
+        if sub.is_some() && is_subcommand_value_flag(&arg, sub) {
             expect_flag_value = true;
         }
+        let is_spawn_app_cmd_start =
+            rest.len() >= 2 && rest[0] == "spawn" && rest[1] == "app" && !arg.starts_with('-');
         rest.push(arg);
+        if is_spawn_app_cmd_start {
+            spawn_app_started_argv = true;
+        }
     }
 
     if rest.is_empty() {
@@ -244,11 +272,19 @@ fn parse_cli(args: Vec<String>, env_socket: Option<OsString>) -> Result<CliOutco
     let sub_literal_from = literal_from.saturating_sub(1);
     let action = parse_subcommand(&rest[0], &rest[1..], sub_literal_from)?;
 
-    let resolved_socket = socket
-        .or_else(|| env_socket.filter(|v| !v.is_empty()).map(PathBuf::from))
-        .ok_or_else(|| {
-            "missing control socket: pass --socket <PATH> or set GLYPH_STAGE_SOCKET".to_owned()
-        })?;
+    if socket.is_some() && group.is_some() {
+        return Err("--socket and --group cannot both be set".to_owned());
+    }
+
+    let resolved_socket = if let Some(path) = socket {
+        path
+    } else if let Some(grp) = group {
+        default_control_socket(&grp)?
+    } else if let Some(env_path) = env_socket.filter(|v| !v.is_empty()) {
+        PathBuf::from(env_path)
+    } else {
+        default_control_socket("default")?
+    };
 
     Ok(CliOutcome::Run {
         socket: resolved_socket,
@@ -274,6 +310,14 @@ fn parse_subcommand(
             reject_extra_args("ping", args)?;
             Ok(ParsedAction::Command(ControlCommand::Ping))
         }
+        "ports" => {
+            reject_extra_args("ports", args)?;
+            Ok(ParsedAction::Command(ControlCommand::ListPorts))
+        }
+        "snapshot" => {
+            reject_extra_args("snapshot", args)?;
+            Ok(ParsedAction::Command(ControlCommand::Snapshot))
+        }
         "inspect" => {
             reject_extra_args("inspect", args)?;
             Ok(ParsedAction::Command(ControlCommand::Inspect))
@@ -282,10 +326,21 @@ fn parse_subcommand(
             reject_extra_args("tree", args)?;
             Ok(ParsedAction::Command(ControlCommand::SurfaceTree))
         }
+        "save" => {
+            reject_extra_args("save", args)?;
+            Ok(ParsedAction::Command(ControlCommand::SaveState))
+        }
         "watch" => {
             reject_extra_args("watch", args)?;
             Ok(ParsedAction::Watch)
         }
+        "wm" => parse_wm_subcommand(args, literal_from),
+        "dispatch" => parse_dispatch_subcommand(args),
+        "spawn" => parse_spawn_subcommand(args, literal_from),
+        "attach" => parse_attach_subcommand(args, literal_from),
+        "palette" => parse_palette_subcommand(args, literal_from),
+        "guide" => parse_guide_subcommand(args),
+        "tour" => parse_tour_subcommand(args, literal_from),
         "frames" => {
             let mut reset = false;
             let mut include_raw = false;
@@ -424,6 +479,615 @@ fn parse_subcommand(
         "settings" => parse_settings_subcommand(args),
         other => Err(format!("unknown command '{other}' (try --help)")),
     }
+}
+
+fn parse_direction(what: &str, raw: &str) -> Result<Direction, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" | "l" => Ok(Direction::Left),
+        "right" | "r" => Ok(Direction::Right),
+        "up" | "u" => Ok(Direction::Up),
+        "down" | "d" => Ok(Direction::Down),
+        other => Err(format!(
+            "invalid {what} direction '{other}' (expected left|right|up|down)"
+        )),
+    }
+}
+
+fn parse_side(what: &str, raw: &str) -> Result<Side, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" | "l" => Ok(Side::Left),
+        "right" | "r" => Ok(Side::Right),
+        other => Err(format!(
+            "invalid {what} side '{other}' (expected left|right)"
+        )),
+    }
+}
+
+fn parse_split_dir(raw: &str) -> Result<SplitDir, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "v" | "vert" | "vertical" => Ok(SplitDir::Vertical),
+        "h" | "horiz" | "horizontal" => Ok(SplitDir::Horizontal),
+        other => Err(format!(
+            "invalid --split value '{other}' (expected v|vertical|h|horizontal)"
+        )),
+    }
+}
+
+fn parse_wm_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    const USAGE_LINE: &str = "usage: stagectl wm <focus|move|close|overview|fit-all|projection|fullscreen|float|tabbed|width|height|full-width|consume|expel|ws|reset-camera> [args...]";
+    let Some((sub, rest)) = args.split_first() else {
+        return Err(USAGE_LINE.to_owned());
+    };
+    let rest_literal = literal_from.saturating_sub(1);
+    let action = match sub.as_str() {
+        "reset-camera" => {
+            reject_extra_args("wm reset-camera", rest)?;
+            return Ok(ParsedAction::Command(ControlCommand::ResetCamera));
+        }
+        "focus" => {
+            let [target] = rest else {
+                return Err(
+                    "usage: stagectl wm focus <left|right|up|down|first|last|WINDOW_ID>".to_owned(),
+                );
+            };
+            match target.trim().to_ascii_lowercase().as_str() {
+                "first" => WmAction::FocusFirst,
+                "last" => WmAction::FocusLast,
+                "left" | "l" => WmAction::FocusDir(Direction::Left),
+                "right" | "r" => WmAction::FocusDir(Direction::Right),
+                "up" | "u" => WmAction::FocusDir(Direction::Up),
+                "down" | "d" => WmAction::FocusDir(Direction::Down),
+                _ => {
+                    let wid = target.trim().parse::<u64>().map_err(|_| {
+                        format!(
+                            "invalid focus target '{target}' (expected left|right|up|down|first|last|<WINDOW_ID>)"
+                        )
+                    })?;
+                    WmAction::FocusWindow(WindowId(wid))
+                }
+            }
+        }
+        "move" => {
+            let [dir] = rest else {
+                return Err("usage: stagectl wm move <left|right|up|down>".to_owned());
+            };
+            WmAction::MoveDir(parse_direction("move", dir)?)
+        }
+        "close" => match rest {
+            [] => WmAction::CloseFocused,
+            [wid] => WmAction::CloseWindow(WindowId(parse_u64_arg("window id", wid)?)),
+            _ => return Err("usage: stagectl wm close [WINDOW_ID]".to_owned()),
+        },
+        "overview" => {
+            reject_extra_args("wm overview", rest)?;
+            WmAction::ToggleOverview
+        }
+        "fit-all" => {
+            reject_extra_args("wm fit-all", rest)?;
+            WmAction::ToggleFitAllOverview
+        }
+        "projection" => match rest {
+            [] => WmAction::ToggleProjection,
+            [mode] => match mode.trim().to_ascii_lowercase().as_str() {
+                "toggle" => WmAction::ToggleProjection,
+                "ortho" | "2d" => WmAction::SetProjection(CameraProjection::Ortho),
+                "perspective" | "persp" | "3d" => {
+                    WmAction::SetProjection(CameraProjection::Perspective)
+                }
+                other => {
+                    return Err(format!(
+                        "invalid projection '{other}' (expected ortho|perspective|toggle)"
+                    ));
+                }
+            },
+            _ => return Err("usage: stagectl wm projection [ortho|perspective|toggle]".to_owned()),
+        },
+        "fullscreen" => {
+            reject_extra_args("wm fullscreen", rest)?;
+            WmAction::ToggleFullscreen
+        }
+        "float" => {
+            reject_extra_args("wm float", rest)?;
+            WmAction::ToggleFloating
+        }
+        "tabbed" => {
+            reject_extra_args("wm tabbed", rest)?;
+            WmAction::ToggleTabbed
+        }
+        "width" => {
+            let forward = match rest {
+                [] => true,
+                [dir] => match dir.trim().to_ascii_lowercase().as_str() {
+                    "next" | "forward" => true,
+                    "prev" | "back" | "backward" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid width direction '{other}' (expected next|prev)"
+                        ));
+                    }
+                },
+                _ => return Err("usage: stagectl wm width [next|prev]".to_owned()),
+            };
+            WmAction::CycleWidthPreset { forward }
+        }
+        "height" => {
+            let forward = match rest {
+                [] => true,
+                [dir] => match dir.trim().to_ascii_lowercase().as_str() {
+                    "next" | "forward" => true,
+                    "prev" | "back" | "backward" => false,
+                    other => {
+                        return Err(format!(
+                            "invalid height direction '{other}' (expected next|prev)"
+                        ));
+                    }
+                },
+                _ => return Err("usage: stagectl wm height [next|prev]".to_owned()),
+            };
+            WmAction::CycleHeightPreset { forward }
+        }
+        "full-width" => {
+            reject_extra_args("wm full-width", rest)?;
+            WmAction::ToggleFullWidth
+        }
+        "consume" | "expel" | "consume-or-expel" => {
+            let [side] = rest else {
+                return Err(format!("usage: stagectl wm {sub} <left|right>"));
+            };
+            WmAction::ConsumeOrExpel(parse_side(sub, side)?)
+        }
+        "ws" => match rest.split_first() {
+            None => {
+                return Err(
+                    "usage: stagectl wm ws <1-BASED-INDEX | id <WS_ID> | new <NAME> [--output ID]>"
+                        .to_owned(),
+                );
+            }
+            Some((first, tail)) if first == "id" => {
+                let [ws_id] = tail else {
+                    return Err("usage: stagectl wm ws id <WS_ID>".to_owned());
+                };
+                WmAction::SwitchWorkspace(WorkspaceId(parse_u64_arg("workspace id", ws_id)?))
+            }
+            Some((first, tail)) if first == "new" => {
+                let tail_lit = rest_literal.saturating_sub(1);
+                let mut name: Option<String> = None;
+                let mut output_id: u64 = 1;
+                let mut i = 0;
+                while i < tail.len() {
+                    let arg = &tail[i];
+                    let is_lit = i >= tail_lit;
+                    if !is_lit && arg == "--output" {
+                        let val = tail
+                            .get(i + 1)
+                            .ok_or_else(|| "--output requires an output ID".to_owned())?;
+                        output_id = parse_u64_arg("--output", val)?;
+                        i += 2;
+                    } else if !is_lit && split_flag_value(arg, "--output").is_some() {
+                        let val = split_flag_value(arg, "--output").unwrap();
+                        output_id = parse_u64_arg("--output", val)?;
+                        i += 1;
+                    } else if !is_lit && arg.starts_with('-') {
+                        return Err(format!("unknown option '{arg}' for 'wm ws new'"));
+                    } else if name.is_none() {
+                        if arg.trim().is_empty() {
+                            return Err("workspace name must not be empty".to_owned());
+                        }
+                        name = Some(arg.clone());
+                        i += 1;
+                    } else {
+                        return Err(format!("unexpected extra argument '{arg}' for 'wm ws new'"));
+                    }
+                }
+                let name = name
+                    .ok_or_else(|| "usage: stagectl wm ws new <NAME> [--output ID]".to_owned())?;
+                WmAction::CreateWorkspace {
+                    output: OutputId(output_id),
+                    name,
+                }
+            }
+            Some((idx_raw, tail)) => {
+                reject_extra_args("wm ws", tail)?;
+                let idx_1based = idx_raw.trim().parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid workspace '{idx_raw}' (expected 1-based index, 'id <WS_ID>', or 'new <NAME>')"
+                    )
+                })?;
+                if idx_1based == 0 {
+                    return Err(
+                        "workspace index is 1-based (pass 1 for the first workspace)".to_owned(),
+                    );
+                }
+                WmAction::SwitchWorkspaceIndex(idx_1based - 1)
+            }
+        },
+        other => return Err(format!("unknown wm subcommand '{other}' ({USAGE_LINE})")),
+    };
+    Ok(ParsedAction::Command(ControlCommand::Dispatch { action }))
+}
+
+fn parse_dispatch_subcommand(args: &[String]) -> Result<ParsedAction, String> {
+    let [raw_json] = args else {
+        return Err("usage: stagectl dispatch <WmAction JSON>".to_owned());
+    };
+    let action: WmAction = serde_json::from_str(raw_json)
+        .map_err(|e| format!("invalid WmAction JSON for 'dispatch': {e}"))?;
+    Ok(ParsedAction::Command(ControlCommand::Dispatch { action }))
+}
+
+fn parse_spawn_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    const USAGE_LINE: &str = "usage: stagectl spawn <term [--split v|h] [--cwd DIR] [--title T] [-- CMD...] | repo [PATH] [--title T] | app [--title T] [--] <CMD...> | remote <HOST> [--title T] [-- CMD...] | stream <ADDR> [--title T]>";
+    let Some((kind, rest)) = args.split_first() else {
+        return Err(USAGE_LINE.to_owned());
+    };
+    let rest_literal = literal_from.saturating_sub(1);
+    match kind.as_str() {
+        "term" | "terminal" => {
+            let mut split: Option<SplitDir> = None;
+            let mut cwd: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut command: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                let is_lit = i >= rest_literal || !command.is_empty();
+                if !is_lit && arg == "--split" {
+                    let val = rest
+                        .get(i + 1)
+                        .ok_or_else(|| "--split requires v|vertical|h|horizontal".to_owned())?;
+                    split = Some(parse_split_dir(val)?);
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--split").is_some() {
+                    split = Some(parse_split_dir(split_flag_value(arg, "--split").unwrap())?);
+                    i += 1;
+                } else if !is_lit && arg == "--cwd" {
+                    let val = rest
+                        .get(i + 1)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--cwd requires a non-empty directory".to_owned())?;
+                    cwd = Some(val.clone());
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--cwd").is_some() {
+                    let val = split_flag_value(arg, "--cwd").unwrap();
+                    if val.trim().is_empty() {
+                        return Err("--cwd requires a non-empty directory".to_owned());
+                    }
+                    cwd = Some(val.to_owned());
+                    i += 1;
+                } else if !is_lit && arg == "--title" {
+                    let val = rest
+                        .get(i + 1)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--title requires a non-empty value".to_owned())?;
+                    title = Some(val.clone());
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--title").is_some() {
+                    let val = split_flag_value(arg, "--title").unwrap();
+                    if val.trim().is_empty() {
+                        return Err("--title requires a non-empty value".to_owned());
+                    }
+                    title = Some(val.to_owned());
+                    i += 1;
+                } else if !is_lit && arg.starts_with('-') {
+                    return Err(format!("unknown option '{arg}' for 'spawn term'"));
+                } else {
+                    command.push(arg.clone());
+                    i += 1;
+                }
+            }
+            Ok(ParsedAction::Command(ControlCommand::SpawnTerminal {
+                title,
+                command: (!command.is_empty()).then_some(command),
+                split,
+                cwd,
+            }))
+        }
+        "repo" => {
+            let mut path = String::new();
+            let mut has_path = false;
+            let mut title: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                let is_lit = i >= rest_literal;
+                if !is_lit && arg == "--title" {
+                    let val = rest
+                        .get(i + 1)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--title requires a non-empty value".to_owned())?;
+                    title = Some(val.clone());
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--title").is_some() {
+                    let val = split_flag_value(arg, "--title").unwrap();
+                    if val.trim().is_empty() {
+                        return Err("--title requires a non-empty value".to_owned());
+                    }
+                    title = Some(val.to_owned());
+                    i += 1;
+                } else if !is_lit && arg.starts_with('-') {
+                    return Err(format!("unknown option '{arg}' for 'spawn repo'"));
+                } else if !has_path {
+                    path = arg.clone();
+                    has_path = true;
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "unexpected extra argument '{arg}' for 'spawn repo'"
+                    ));
+                }
+            }
+            Ok(ParsedAction::Command(ControlCommand::SpawnRepoScene {
+                path,
+                title,
+            }))
+        }
+        "app" => {
+            let mut title: Option<String> = None;
+            let mut argv: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                let is_lit = i >= rest_literal || !argv.is_empty();
+                if !is_lit && arg == "--title" {
+                    let val = rest
+                        .get(i + 1)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--title requires a non-empty value".to_owned())?;
+                    title = Some(val.clone());
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--title").is_some() {
+                    let val = split_flag_value(arg, "--title").unwrap();
+                    if val.trim().is_empty() {
+                        return Err("--title requires a non-empty value".to_owned());
+                    }
+                    title = Some(val.to_owned());
+                    i += 1;
+                } else if !is_lit && arg.starts_with('-') {
+                    return Err(format!("unknown option '{arg}' for 'spawn app'"));
+                } else {
+                    argv.push(arg.clone());
+                    i += 1;
+                }
+            }
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err("usage: stagectl spawn app [--title TITLE] [--] <CMD...>".to_owned());
+            }
+            Ok(ParsedAction::Command(ControlCommand::SpawnApp {
+                argv,
+                title,
+            }))
+        }
+        "remote" => {
+            let mut host: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut command: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                let is_lit = i >= rest_literal || !command.is_empty();
+                if !is_lit && arg == "--title" {
+                    let val = rest
+                        .get(i + 1)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--title requires a non-empty value".to_owned())?;
+                    title = Some(val.clone());
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--title").is_some() {
+                    let val = split_flag_value(arg, "--title").unwrap();
+                    if val.trim().is_empty() {
+                        return Err("--title requires a non-empty value".to_owned());
+                    }
+                    title = Some(val.to_owned());
+                    i += 1;
+                } else if !is_lit && host.is_none() && arg.starts_with('-') {
+                    return Err(format!("unknown option '{arg}' for 'spawn remote'"));
+                } else if host.is_none() {
+                    if arg.trim().is_empty() {
+                        return Err("spawn remote <HOST> must not be empty".to_owned());
+                    }
+                    host = Some(arg.clone());
+                    i += 1;
+                } else {
+                    command.push(arg.clone());
+                    i += 1;
+                }
+            }
+            let host = host.ok_or_else(|| {
+                "usage: stagectl spawn remote <HOST> [--title TITLE] [-- CMD...]".to_owned()
+            })?;
+            Ok(ParsedAction::Command(ControlCommand::SpawnRemoteTty {
+                host,
+                command: (!command.is_empty()).then_some(command),
+                title,
+            }))
+        }
+        "stream" => {
+            let mut addr: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                let is_lit = i >= rest_literal;
+                if !is_lit && arg == "--title" {
+                    let val = rest
+                        .get(i + 1)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--title requires a non-empty value".to_owned())?;
+                    title = Some(val.clone());
+                    i += 2;
+                } else if !is_lit && split_flag_value(arg, "--title").is_some() {
+                    let val = split_flag_value(arg, "--title").unwrap();
+                    if val.trim().is_empty() {
+                        return Err("--title requires a non-empty value".to_owned());
+                    }
+                    title = Some(val.to_owned());
+                    i += 1;
+                } else if !is_lit && arg.starts_with('-') {
+                    return Err(format!("unknown option '{arg}' for 'spawn stream'"));
+                } else if addr.is_none() {
+                    if arg.trim().is_empty() {
+                        return Err("spawn stream <ADDR> must not be empty".to_owned());
+                    }
+                    addr = Some(arg.clone());
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "unexpected extra argument '{arg}' for 'spawn stream'"
+                    ));
+                }
+            }
+            let addr = addr
+                .ok_or_else(|| "usage: stagectl spawn stream <ADDR> [--title TITLE]".to_owned())?;
+            Ok(ParsedAction::Command(ControlCommand::ConnectRemoteStream {
+                addr,
+                title,
+            }))
+        }
+        other => Err(format!("unknown spawn kind '{other}' ({USAGE_LINE})")),
+    }
+}
+
+fn parse_attach_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    let mut group: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let is_lit = i >= literal_from;
+        if !is_lit && arg == "--group" {
+            let val = args
+                .get(i + 1)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "--group requires a non-empty group name".to_owned())?;
+            group = Some(val.clone());
+            i += 2;
+        } else if !is_lit && split_flag_value(arg, "--group").is_some() {
+            let val = split_flag_value(arg, "--group").unwrap();
+            if val.trim().is_empty() {
+                return Err("--group requires a non-empty group name".to_owned());
+            }
+            group = Some(val.to_owned());
+            i += 1;
+        } else if !is_lit && arg == "--host" {
+            let val = args
+                .get(i + 1)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "--host requires a non-empty host name".to_owned())?;
+            host = Some(val.clone());
+            i += 2;
+        } else if !is_lit && split_flag_value(arg, "--host").is_some() {
+            let val = split_flag_value(arg, "--host").unwrap();
+            if val.trim().is_empty() {
+                return Err("--host requires a non-empty host name".to_owned());
+            }
+            host = Some(val.to_owned());
+            i += 1;
+        } else if !is_lit && arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}' for 'attach'"));
+        } else if id.is_none() {
+            if arg.trim().is_empty() {
+                return Err("attach <ID> must not be empty".to_owned());
+            }
+            id = Some(arg.clone());
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra argument '{arg}' for 'attach'"));
+        }
+    }
+    let id =
+        id.ok_or_else(|| "usage: stagectl attach <ID> [--group GROUP] [--host HOST]".to_owned())?;
+    Ok(ParsedAction::Command(ControlCommand::AttachTerminal {
+        group,
+        host,
+        id,
+    }))
+}
+
+fn parse_palette_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    if args.is_empty() {
+        return Ok(ParsedAction::Command(ControlCommand::TogglePalette {
+            prefix: None,
+        }));
+    }
+    if literal_from > 0 && args[0].starts_with('-') {
+        return Err(format!("unknown option '{}' for 'palette'", args[0]));
+    }
+    Ok(ParsedAction::Command(ControlCommand::TogglePalette {
+        prefix: Some(args.join(" ")),
+    }))
+}
+
+fn parse_guide_subcommand(args: &[String]) -> Result<ParsedAction, String> {
+    let Some((sub, rest)) = args.split_first() else {
+        return Err("usage: stagectl guide <open [SECTION] | close>".to_owned());
+    };
+    match sub.as_str() {
+        "open" => {
+            let section = if rest.is_empty() {
+                None
+            } else {
+                let joined = rest.join(" ");
+                let trimmed = joined.trim();
+                if trimmed.is_empty() {
+                    return Err("guide open [SECTION] must not be empty".to_owned());
+                }
+                Some(trimmed.to_owned())
+            };
+            Ok(ParsedAction::Command(ControlCommand::SetGuideWindow {
+                open: true,
+                section,
+            }))
+        }
+        "close" => {
+            reject_extra_args("guide close", rest)?;
+            Ok(ParsedAction::Command(ControlCommand::SetGuideWindow {
+                open: false,
+                section: None,
+            }))
+        }
+        other => Err(format!(
+            "unknown guide subcommand '{other}' (expected 'open' or 'close')"
+        )),
+    }
+}
+
+fn parse_tour_subcommand(args: &[String], literal_from: usize) -> Result<ParsedAction, String> {
+    let mut start_step: usize = 1;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let is_lit = i >= literal_from;
+        let raw_step = if !is_lit && arg == "--step" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "--step requires a step number (1-6)".to_owned())?;
+            i += 2;
+            val.as_str()
+        } else if !is_lit && split_flag_value(arg, "--step").is_some() {
+            let val = split_flag_value(arg, "--step").unwrap();
+            i += 1;
+            val
+        } else {
+            return Err(format!(
+                "unexpected argument '{arg}' for 'tour' (usage: stagectl tour [--step N])"
+            ));
+        };
+        let n = raw_step.trim().parse::<usize>().map_err(|_| {
+            format!(
+                "invalid --step value '{raw_step}' (expected 1-{})",
+                stagectl_tour::TOUR_STEP_COUNT
+            )
+        })?;
+        if n == 0 || n > stagectl_tour::TOUR_STEP_COUNT {
+            return Err(format!(
+                "--step must be between 1 and {} (got {n})",
+                stagectl_tour::TOUR_STEP_COUNT
+            ));
+        }
+        start_step = n;
+    }
+    Ok(ParsedAction::Tour { start_step })
 }
 
 fn parse_settings_subcommand(args: &[String]) -> Result<ParsedAction, String> {
@@ -582,7 +1246,7 @@ fn parse_debug_subcommand(args: &[String], literal_from: usize) -> Result<Parsed
                 .to_owned(),
         );
     }
-    let mut flags = DebugOverlayFlags::default();
+    let mut patch = DebugOverlayPatch::default();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -592,7 +1256,10 @@ fn parse_debug_subcommand(args: &[String], literal_from: usize) -> Result<Parsed
             ));
         }
         if arg == "--off" {
-            flags = DebugOverlayFlags::default();
+            patch = DebugOverlayPatch {
+                reset: true,
+                ..DebugOverlayPatch::default()
+            };
             i += 1;
             continue;
         }
@@ -610,7 +1277,7 @@ fn parse_debug_subcommand(args: &[String], literal_from: usize) -> Result<Parsed
         };
 
         if arg == "--perf-hud" || arg.starts_with("--perf-hud=") {
-            flags.perf_hud = take_bool("--perf-hud")?;
+            patch.perf_hud = Some(take_bool("--perf-hud")?);
         } else if arg == "--wireframe"
             || arg.starts_with("--wireframe=")
             || arg == "--wireframe-bounds"
@@ -621,21 +1288,21 @@ fn parse_debug_subcommand(args: &[String], literal_from: usize) -> Result<Parsed
             } else {
                 "--wireframe"
             };
-            flags.wireframe_bounds = take_bool(name)?;
+            patch.wireframe_bounds = Some(take_bool(name)?);
         } else if arg == "--clip-boxes" || arg.starts_with("--clip-boxes=") {
-            flags.clip_boxes = take_bool("--clip-boxes")?;
+            patch.clip_boxes = Some(take_bool("--clip-boxes")?);
         } else if arg == "--hit-boxes" || arg.starts_with("--hit-boxes=") {
-            flags.hit_boxes = take_bool("--hit-boxes")?;
+            patch.hit_boxes = Some(take_bool("--hit-boxes")?);
         } else if arg == "--overdraw" || arg.starts_with("--overdraw=") {
-            flags.overdraw = take_bool("--overdraw")?;
+            patch.overdraw = Some(take_bool("--overdraw")?);
         } else if arg == "--gpu-timestamps" || arg.starts_with("--gpu-timestamps=") {
-            flags.gpu_timestamps = take_bool("--gpu-timestamps")?;
+            patch.gpu_timestamps = Some(take_bool("--gpu-timestamps")?);
         } else {
             return Err(format!("unknown option '{arg}' for 'debug'"));
         }
     }
-    Ok(ParsedAction::Command(ControlCommand::SetDebugOverlay {
-        flags,
+    Ok(ParsedAction::Command(ControlCommand::PatchDebugOverlay {
+        patch,
     }))
 }
 
@@ -854,14 +1521,46 @@ fn read_json_payload<R: io::Read>(
     serde_json::from_str(&text).map_err(|e| format!("invalid JSON in {label}: {e}"))
 }
 
+fn resolve_if_relative_non_tilde(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" || trimmed.starts_with("~/") {
+        return Ok(raw.to_owned());
+    }
+    resolve_for_peer_cwd(trimmed)
+}
+
 fn materialize_command(action: ParsedAction) -> Result<ControlCommand, String> {
     match action {
         ParsedAction::Watch => Ok(ControlCommand::SubscribeEvents),
+        ParsedAction::Tour { .. } => {
+            Err("internal error: tour should be dispatched directly".to_owned())
+        }
         ParsedAction::Command(ControlCommand::CaptureOutput { output_id, path }) => {
             Ok(ControlCommand::CaptureOutput {
                 output_id,
                 path: resolve_for_peer_cwd(&path)?,
             })
+        }
+        ParsedAction::Command(ControlCommand::SpawnTerminal {
+            title,
+            command,
+            split,
+            cwd,
+        }) => {
+            let cwd = match cwd {
+                Some(dir) => Some(resolve_if_relative_non_tilde(&dir)?),
+                None => None,
+            };
+            Ok(ControlCommand::SpawnTerminal {
+                title,
+                command,
+                split,
+                cwd,
+            })
+        }
+        ParsedAction::Command(ControlCommand::SpawnRepoScene { path, title }) => {
+            let path = resolve_if_relative_non_tilde(&path)?;
+            Ok(ControlCommand::SpawnRepoScene { path, title })
         }
         // The path goes to the host as written (only made absolute): resolving symlinks here
         // would bypass the host's own checks on the leaf.
@@ -1239,6 +1938,66 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
         ControlCommand::RemoveProbe { id } => format_removed("probe", id, result),
         ControlCommand::ListTemplates => format_template_list(result).unwrap_or_else(pretty),
         ControlCommand::ListProbes => format_probe_list(result).unwrap_or_else(pretty),
+        ControlCommand::SpawnTerminal { .. }
+        | ControlCommand::SpawnRepoScene { .. }
+        | ControlCommand::SpawnRemoteTty { .. }
+        | ControlCommand::ConnectRemoteStream { .. } => {
+            match (
+                result.get("window_id").and_then(serde_json::Value::as_u64),
+                result.get("surface_id").and_then(serde_json::Value::as_u64),
+            ) {
+                (Some(wid), Some(sid)) => format!("opened window {wid} (surface {sid})"),
+                _ => pretty(),
+            }
+        }
+        ControlCommand::SpawnApp { .. } => {
+            match result.get("pid").and_then(serde_json::Value::as_u64) {
+                Some(pid) => format!("launched app (pid {pid})"),
+                None => pretty(),
+            }
+        }
+        ControlCommand::AttachTerminal { .. } => {
+            match (
+                result.get("window_id").and_then(serde_json::Value::as_u64),
+                result
+                    .get("already_open")
+                    .and_then(serde_json::Value::as_bool),
+            ) {
+                (Some(wid), Some(true)) => format!("focused window {wid}"),
+                (Some(wid), Some(false)) => format!("attached terminal in window {wid}"),
+                _ => pretty(),
+            }
+        }
+        ControlCommand::ResetCamera => {
+            match result.get("output_id").and_then(serde_json::Value::as_u64) {
+                Some(oid) => format!("camera reset on output {oid}"),
+                None => "camera reset".to_owned(),
+            }
+        }
+        ControlCommand::SaveState => match str_field(result, "path") {
+            Some(path) => format!("saved state to {path}"),
+            None => "state saved".to_owned(),
+        },
+        ControlCommand::TogglePalette { .. } => {
+            if result.get("open").and_then(serde_json::Value::as_bool) == Some(true) {
+                match str_field(result, "query") {
+                    Some(q) => format!("palette opened ({q})"),
+                    None => "palette opened".to_owned(),
+                }
+            } else {
+                "palette closed".to_owned()
+            }
+        }
+        ControlCommand::SetGuideWindow { .. } => {
+            if result.get("open").and_then(serde_json::Value::as_bool) == Some(true) {
+                match str_field(result, "section") {
+                    Some(sec) => format!("guide opened ({sec})"),
+                    None => "guide opened".to_owned(),
+                }
+            } else {
+                "guide closed".to_owned()
+            }
+        }
         _ => pretty(),
     }
 }
@@ -1253,7 +2012,7 @@ fn format_removed(noun: &str, id: &str, result: &serde_json::Value) -> String {
 }
 
 #[cfg(unix)]
-fn read_bounded_line<R: io::BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+pub(crate) fn read_bounded_line<R: io::BufRead>(reader: &mut R) -> Result<Option<String>, String> {
     let mut buf = Vec::new();
     let n = reader
         .by_ref()
@@ -1271,6 +2030,61 @@ fn read_bounded_line<R: io::BufRead>(reader: &mut R) -> Result<Option<String>, S
     String::from_utf8(buf)
         .map(Some)
         .map_err(|e| format!("invalid UTF-8 on control socket: {e}"))
+}
+
+/// Send one synchronous `ControlRequest` over `socket` with peer-UID verification and return its
+/// decoded `ControlResponse`.
+#[cfg(unix)]
+pub(crate) fn send_one_request(
+    socket: &Path,
+    cmd: ControlCommand,
+) -> Result<ControlResponse, String> {
+    use std::io::BufReader;
+    use std::os::unix::net::UnixStream;
+
+    let expected_uid = local_sock::current_euid();
+    local_sock::check_socket_parent(socket, expected_uid)
+        .map_err(|e| format!("refusing control socket {}: {e}", socket.display()))?;
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| format!("failed connecting to {}: {e}", socket.display()))?;
+    local_sock::verify_peer_uid(&stream, expected_uid)
+        .map_err(|e| format!("refusing control socket peer {}: {e}", socket.display()))?;
+    let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
+    let read_stream = stream
+        .try_clone()
+        .map_err(|e| format!("failed cloning control socket: {e}"))?;
+    let _ = read_stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
+    let mut reader = BufReader::new(read_stream);
+
+    let req = ControlRequest {
+        id: 1,
+        command: cmd,
+    };
+    let line = encode_line(&req).map_err(|e| format!("failed encoding control request: {e}"))?;
+    if line.len() > MAX_CONTROL_LINE_BYTES {
+        return Err(format!(
+            "encoded control request ({} bytes) exceeds {MAX_CONTROL_LINE_BYTES}-byte limit",
+            line.len()
+        ));
+    }
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending control request: {e}"))?;
+    let first_line = read_bounded_line(&mut reader)?
+        .ok_or_else(|| "control socket closed before replying".to_owned())?;
+    let resp =
+        decode_response(&first_line).map_err(|e| format!("invalid control response: {e}"))?;
+    if !resp.ok {
+        return Err(resp.error.unwrap_or_else(|| "request failed".to_owned()));
+    }
+    if resp.id != req.id {
+        return Err(format!(
+            "control response id mismatch (expected {}, got {})",
+            req.id, resp.id
+        ));
+    }
+    Ok(resp)
 }
 
 #[cfg(unix)]
@@ -1455,9 +2269,14 @@ fn run_cli<W1: Write, W2: Write>(
     };
     match outcome {
         CliOutcome::Help => {
-            let _ = writeln!(stdout, "{USAGE}");
+            let _ = writeln!(stdout, "{}", usage_text());
             ExitCode::from(EXIT_OK)
         }
+        CliOutcome::Run {
+            socket,
+            action: ParsedAction::Tour { start_step },
+            ..
+        } => stagectl_tour::run_tour(&socket, start_step, stdout, stderr),
         CliOutcome::Run {
             socket,
             raw_json,
@@ -1701,14 +2520,15 @@ mod tests {
             CliOutcome::Run {
                 socket: PathBuf::from("/tmp/stage.sock"),
                 raw_json: false,
-                action: ParsedAction::Command(ControlCommand::SetDebugOverlay {
-                    flags: DebugOverlayFlags {
-                        perf_hud: true,
-                        wireframe_bounds: true,
-                        clip_boxes: true,
-                        hit_boxes: false,
-                        overdraw: true,
-                        gpu_timestamps: true,
+                action: ParsedAction::Command(ControlCommand::PatchDebugOverlay {
+                    patch: DebugOverlayPatch {
+                        reset: false,
+                        perf_hud: Some(true),
+                        wireframe_bounds: Some(true),
+                        clip_boxes: Some(true),
+                        hit_boxes: Some(false),
+                        overdraw: Some(true),
+                        gpu_timestamps: Some(true),
                     },
                 }),
             }
@@ -1718,8 +2538,11 @@ mod tests {
             CliOutcome::Run {
                 socket: PathBuf::from("/tmp/stage.sock"),
                 raw_json: false,
-                action: ParsedAction::Command(ControlCommand::SetDebugOverlay {
-                    flags: DebugOverlayFlags::default(),
+                action: ParsedAction::Command(ControlCommand::PatchDebugOverlay {
+                    patch: DebugOverlayPatch {
+                        reset: true,
+                        ..DebugOverlayPatch::default()
+                    },
                 }),
             }
         );
@@ -1773,8 +2596,12 @@ mod tests {
     fn invalid_cli_arguments_return_usage_exit_code_2() {
         let cases: &[(&[&str], Option<&str>)] = &[
             (&[], Some("/tmp/s.sock")),
-            (&["ping"], None), // missing socket
             (&["--socket"], None),
+            (&["--group"], None),
+            (
+                &["--socket", "/tmp/a.sock", "--group", "work", "ping"],
+                None,
+            ),
             (&["unknown-cmd"], Some("/tmp/s.sock")),
             (&["ping", "extra"], Some("/tmp/s.sock")),
             (&["inspect", "--bogus"], Some("/tmp/s.sock")),
@@ -1982,10 +2809,14 @@ mod tests {
                             .write_all(encode_line(&resp).unwrap().as_bytes())
                             .unwrap();
                     }
-                    ControlCommand::SetDebugOverlay { flags } => {
-                        assert!(flags.perf_hud && flags.clip_boxes && !flags.overdraw);
+                    ControlCommand::PatchDebugOverlay { patch } => {
+                        assert_eq!(patch.perf_hud, Some(true));
+                        assert_eq!(patch.clip_boxes, Some(true));
+                        assert_eq!(patch.overdraw, None);
+                        assert!(!patch.reset);
+                        let applied = patch.apply_to(glyph_port::DebugOverlayFlags::default());
                         let resp =
-                            ControlResponse::ok(req.id, serde_json::to_value(flags).unwrap());
+                            ControlResponse::ok(req.id, serde_json::to_value(applied).unwrap());
                         stream
                             .write_all(encode_line(&resp).unwrap().as_bytes())
                             .unwrap();
@@ -2747,6 +3578,539 @@ mod tests {
         assert!(
             rendered.contains("1 buffered (latest [error/repo] repo refused)"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn socket_resolution_precedence_and_group_flag() {
+        // Without --socket or GLYPH_STAGE_SOCKET -> group `default`.
+        let def = parse_cli(s(&["ping"]), None).expect("default socket");
+        let expected_def = default_control_socket("default").expect("default socket path");
+        assert_eq!(
+            def,
+            CliOutcome::Run {
+                socket: expected_def,
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::Ping),
+            }
+        );
+
+        // --group overrides GLYPH_STAGE_SOCKET.
+        let grp = parse_cli(
+            s(&["--group", "work", "ping"]),
+            Some(OsString::from("/tmp/env.sock")),
+        )
+        .expect("--group socket");
+        assert_eq!(
+            grp,
+            CliOutcome::Run {
+                socket: default_control_socket("work").expect("work socket"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::Ping),
+            }
+        );
+
+        // --group=work works anywhere except after `attach` (where --group names the terminal group).
+        let attach_both = parse_cli(
+            s(&[
+                "--group=outer",
+                "attach",
+                "t1",
+                "--group",
+                "inner",
+                "--host",
+                "box",
+            ]),
+            None,
+        )
+        .expect("outer stage group + attach terminal group");
+        assert_eq!(
+            attach_both,
+            CliOutcome::Run {
+                socket: default_control_socket("outer").expect("outer socket"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::AttachTerminal {
+                    group: Some("inner".to_owned()),
+                    host: Some("box".to_owned()),
+                    id: "t1".to_owned(),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_all_new_driving_subcommands() {
+        assert_eq!(
+            parse_ok(&["ports"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::ListPorts),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["snapshot"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::Snapshot),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["save"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SaveState),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["palette"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::TogglePalette { prefix: None }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["palette", "repo", "/tmp"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::TogglePalette {
+                    prefix: Some("repo /tmp".to_owned()),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["guide", "open", "Camera", "&", "Views"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SetGuideWindow {
+                    open: true,
+                    section: Some("Camera & Views".to_owned()),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["guide", "close"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SetGuideWindow {
+                    open: false,
+                    section: None,
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["tour", "--step", "4"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Tour { start_step: 4 },
+            }
+        );
+
+        // wm subcommands
+        let wm_cases: &[(&[&str], ControlCommand)] = &[
+            (
+                &["wm", "focus", "right"],
+                ControlCommand::Dispatch {
+                    action: WmAction::FocusDir(Direction::Right),
+                },
+            ),
+            (
+                &["wm", "focus", "first"],
+                ControlCommand::Dispatch {
+                    action: WmAction::FocusFirst,
+                },
+            ),
+            (
+                &["wm", "focus", "last"],
+                ControlCommand::Dispatch {
+                    action: WmAction::FocusLast,
+                },
+            ),
+            (
+                &["wm", "focus", "42"],
+                ControlCommand::Dispatch {
+                    action: WmAction::FocusWindow(WindowId(42)),
+                },
+            ),
+            (
+                &["wm", "move", "left"],
+                ControlCommand::Dispatch {
+                    action: WmAction::MoveDir(Direction::Left),
+                },
+            ),
+            (
+                &["wm", "close"],
+                ControlCommand::Dispatch {
+                    action: WmAction::CloseFocused,
+                },
+            ),
+            (
+                &["wm", "close", "9"],
+                ControlCommand::Dispatch {
+                    action: WmAction::CloseWindow(WindowId(9)),
+                },
+            ),
+            (
+                &["wm", "overview"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ToggleOverview,
+                },
+            ),
+            (
+                &["wm", "fit-all"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ToggleFitAllOverview,
+                },
+            ),
+            (
+                &["wm", "projection"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ToggleProjection,
+                },
+            ),
+            (
+                &["wm", "projection", "perspective"],
+                ControlCommand::Dispatch {
+                    action: WmAction::SetProjection(CameraProjection::Perspective),
+                },
+            ),
+            (
+                &["wm", "fullscreen"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ToggleFullscreen,
+                },
+            ),
+            (
+                &["wm", "float"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ToggleFloating,
+                },
+            ),
+            (
+                &["wm", "tabbed"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ToggleTabbed,
+                },
+            ),
+            (
+                &["wm", "width", "prev"],
+                ControlCommand::Dispatch {
+                    action: WmAction::CycleWidthPreset { forward: false },
+                },
+            ),
+            (
+                &["wm", "height"],
+                ControlCommand::Dispatch {
+                    action: WmAction::CycleHeightPreset { forward: true },
+                },
+            ),
+            (
+                &["wm", "full-width"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ToggleFullWidth,
+                },
+            ),
+            (
+                &["wm", "consume", "left"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ConsumeOrExpel(Side::Left),
+                },
+            ),
+            (
+                &["wm", "expel", "right"],
+                ControlCommand::Dispatch {
+                    action: WmAction::ConsumeOrExpel(Side::Right),
+                },
+            ),
+            (
+                &["wm", "ws", "2"],
+                ControlCommand::Dispatch {
+                    action: WmAction::SwitchWorkspaceIndex(1),
+                },
+            ),
+            (
+                &["wm", "ws", "id", "7"],
+                ControlCommand::Dispatch {
+                    action: WmAction::SwitchWorkspace(WorkspaceId(7)),
+                },
+            ),
+            (
+                &["wm", "ws", "new", "code", "--output", "2"],
+                ControlCommand::Dispatch {
+                    action: WmAction::CreateWorkspace {
+                        output: OutputId(2),
+                        name: "code".to_owned(),
+                    },
+                },
+            ),
+            (&["wm", "reset-camera"], ControlCommand::ResetCamera),
+        ];
+        for (argv, expected) in wm_cases {
+            assert_eq!(
+                parse_ok(argv),
+                CliOutcome::Run {
+                    socket: PathBuf::from("/tmp/stage.sock"),
+                    raw_json: false,
+                    action: ParsedAction::Command(expected.clone()),
+                },
+                "failed for {argv:?}"
+            );
+        }
+
+        // dispatch raw JSON
+        assert_eq!(
+            parse_ok(&["dispatch", r#"{"SetProjection":"Perspective"}"#]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::Dispatch {
+                    action: WmAction::SetProjection(CameraProjection::Perspective),
+                }),
+            }
+        );
+
+        // spawn term/repo/app/remote/stream
+        assert_eq!(
+            parse_ok(&[
+                "spawn",
+                "term",
+                "--split",
+                "v",
+                "--cwd",
+                "/tmp/work",
+                "--title",
+                "dev",
+                "--",
+                "zsh",
+                "-l"
+            ]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SpawnTerminal {
+                    title: Some("dev".to_owned()),
+                    command: Some(s(&["zsh", "-l"])),
+                    split: Some(SplitDir::Vertical),
+                    cwd: Some("/tmp/work".to_owned()),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["spawn", "repo", "/tmp/r", "--title=Repo"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SpawnRepoScene {
+                    path: "/tmp/r".to_owned(),
+                    title: Some("Repo".to_owned()),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["spawn", "app", "alacritty", "--help", "--json"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SpawnApp {
+                    argv: s(&["alacritty", "--help", "--json"]),
+                    title: None,
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["spawn", "remote", "devbox/work", "--", "htop"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::SpawnRemoteTty {
+                    host: "devbox/work".to_owned(),
+                    command: Some(s(&["htop"])),
+                    title: None,
+                }),
+            }
+        );
+        assert_eq!(
+            parse_ok(&["spawn", "stream", "127.0.0.1:9900"]),
+            CliOutcome::Run {
+                socket: PathBuf::from("/tmp/stage.sock"),
+                raw_json: false,
+                action: ParsedAction::Command(ControlCommand::ConnectRemoteStream {
+                    addr: "127.0.0.1:9900".to_owned(),
+                    title: None,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_new_subcommand_arguments_return_usage_error() {
+        for bad in [
+            &["wm"][..],
+            &["wm", "bogus"],
+            &["wm", "focus", "sideways"],
+            &["wm", "ws", "0"],
+            &["wm", "ws", "new"],
+            &["dispatch"],
+            &["dispatch", "{bad"],
+            &["spawn"],
+            &["spawn", "bogus"],
+            &["spawn", "term", "--split", "diagonal"],
+            &["spawn", "app"],
+            &["spawn", "remote"],
+            &["spawn", "stream"],
+            &["attach"],
+            &["guide"],
+            &["guide", "bogus"],
+            &["tour", "--step", "0"],
+            &["tour", "--step", "99"],
+        ] {
+            assert!(
+                parse_cli(s(bad), Some(OsString::from("/tmp/s.sock"))).is_err(),
+                "expected usage error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stagectl_verbs_table_matches_usage_and_has_no_duplicates() {
+        let help = usage_text();
+        let mut seen = std::collections::HashSet::new();
+        for spec in STAGECTL_VERBS {
+            assert!(seen.insert(spec.verb), "duplicate verb {}", spec.verb);
+            assert!(
+                help.contains(spec.syntax),
+                "usage_text missing syntax for {}",
+                spec.verb
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tour_end_to_end_installs_handles_clicks_and_removes_card() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        use glyph_port::{decode_request, WmEvent, CONTROL_VERSION};
+
+        let dir = std::env::temp_dir().join(format!(
+            "stagectl-tour-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = dir.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let received = Arc::new(Mutex::new(Vec::<ControlCommand>::new()));
+        let recv_bg = Arc::clone(&received);
+
+        let server = thread::spawn(move || {
+            // 1. First connection: SubscribeEvents stream.
+            let (mut sub_stream, _) = listener.accept().unwrap();
+            let mut sub_reader = std::io::BufReader::new(sub_stream.try_clone().unwrap());
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut sub_reader, &mut line).unwrap();
+            let req = decode_request(&line).unwrap();
+            assert_eq!(req.command, ControlCommand::SubscribeEvents);
+            let ack = ControlResponse::ok(
+                req.id,
+                serde_json::json!({"subscribed": true, "version": CONTROL_VERSION}),
+            );
+            sub_stream
+                .write_all(encode_line(&ack).unwrap().as_bytes())
+                .unwrap();
+
+            // Helper to answer one synchronous ControlRequest connection.
+            let accept_one = |listener: &UnixListener, recv: &Arc<Mutex<Vec<ControlCommand>>>| {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut l = String::new();
+                std::io::BufRead::read_line(&mut r, &mut l).unwrap();
+                let req = decode_request(&l).unwrap();
+                recv.lock().unwrap().push(req.command);
+                let resp = ControlResponse::ok(req.id, serde_json::json!({ "ok": true }));
+                s.write_all(encode_line(&resp).unwrap().as_bytes()).unwrap();
+            };
+
+            // 2. Initial UpsertTemplate (step 1).
+            accept_one(&listener, &recv_bg);
+
+            // 3. Emit Try It click -> expect PatchConfig (expand dock) + refreshed UpsertTemplate.
+            let click_try = WmEvent::TemplateClicked {
+                id: stagectl_tour::TOUR_TEMPLATE_ID.to_owned(),
+                hit_id: stagectl_tour::HIT_TRY.to_owned(),
+            };
+            sub_stream
+                .write_all(encode_line(&click_try).unwrap().as_bytes())
+                .unwrap();
+            accept_one(&listener, &recv_bg);
+            accept_one(&listener, &recv_bg);
+
+            // 4. Emit Next click -> expect step 2 UpsertTemplate.
+            let click_next = WmEvent::TemplateClicked {
+                id: stagectl_tour::TOUR_TEMPLATE_ID.to_owned(),
+                hit_id: stagectl_tour::HIT_NEXT.to_owned(),
+            };
+            sub_stream
+                .write_all(encode_line(&click_next).unwrap().as_bytes())
+                .unwrap();
+            accept_one(&listener, &recv_bg);
+
+            // 5. Emit Close click -> expect RemoveTemplate and exit.
+            let click_close = WmEvent::TemplateClicked {
+                id: stagectl_tour::TOUR_TEMPLATE_ID.to_owned(),
+                hit_id: stagectl_tour::HIT_CLOSE.to_owned(),
+            };
+            sub_stream
+                .write_all(encode_line(&click_close).unwrap().as_bytes())
+                .unwrap();
+            accept_one(&listener, &recv_bg);
+        });
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli(
+            vec!["--socket".into(), sock.display().to_string(), "tour".into()],
+            None,
+            &mut out,
+            &mut err,
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            code,
+            ExitCode::from(EXIT_OK),
+            "stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+        let cmds = received.lock().unwrap();
+        assert!(matches!(cmds[0], ControlCommand::UpsertTemplate { .. }));
+        assert!(matches!(cmds[1], ControlCommand::PatchConfig { .. }));
+        assert!(matches!(cmds[2], ControlCommand::UpsertTemplate { .. }));
+        assert!(matches!(cmds[3], ControlCommand::UpsertTemplate { .. }));
+        assert_eq!(
+            cmds[4],
+            ControlCommand::RemoveTemplate {
+                id: stagectl_tour::TOUR_TEMPLATE_ID.to_owned(),
+            }
         );
     }
 }

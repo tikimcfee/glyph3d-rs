@@ -195,12 +195,19 @@ impl StageApp {
     }
 
     /// A left press on a template card captures the pointer; on its close button it also
-    /// removes the template.
+    /// removes the template, while any other named hit box broadcasts `WmEvent::TemplateClicked`.
     pub(super) fn press_template(&mut self, tpl_id: &str, hit_id: &str) {
         self.template_pointer_captured = true;
         if hit_id == format!("close_template:{tpl_id}") || hit_id == "close_template" {
             self.remove_template_by_id(tpl_id);
             self.screens.mark_redraw_all();
+        } else if !hit_id.is_empty() {
+            if let Some(srv) = self.control_server.as_ref() {
+                srv.broadcast_event(&WmEvent::TemplateClicked {
+                    id: tpl_id.to_owned(),
+                    hit_id: hit_id.to_owned(),
+                });
+            }
         }
     }
 

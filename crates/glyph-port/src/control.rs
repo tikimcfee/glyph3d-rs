@@ -106,6 +106,81 @@ impl DebugOverlayFlags {
     }
 }
 
+/// Partial update to [`DebugOverlayFlags`] (`ControlCommand::PatchDebugOverlay`).
+///
+/// When `reset` is `true`, all flags are cleared before applying any `Some(_)` overrides.
+/// Unspecified (`None`) fields preserve the host's current setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugOverlayPatch {
+    #[serde(default)]
+    pub reset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf_hud: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireframe_bounds: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_boxes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_boxes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdraw: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_timestamps: Option<bool>,
+}
+
+impl DebugOverlayPatch {
+    /// Apply this patch to `current`, preserving every field left as `None` (unless `reset`).
+    #[must_use]
+    pub const fn apply_to(self, current: DebugOverlayFlags) -> DebugOverlayFlags {
+        let base = if self.reset {
+            DebugOverlayFlags {
+                perf_hud: false,
+                wireframe_bounds: false,
+                clip_boxes: false,
+                hit_boxes: false,
+                overdraw: false,
+                gpu_timestamps: false,
+            }
+        } else {
+            current
+        };
+        DebugOverlayFlags {
+            perf_hud: match self.perf_hud {
+                Some(v) => v,
+                None => base.perf_hud,
+            },
+            wireframe_bounds: match self.wireframe_bounds {
+                Some(v) => v,
+                None => base.wireframe_bounds,
+            },
+            clip_boxes: match self.clip_boxes {
+                Some(v) => v,
+                None => base.clip_boxes,
+            },
+            hit_boxes: match self.hit_boxes {
+                Some(v) => v,
+                None => base.hit_boxes,
+            },
+            overdraw: match self.overdraw {
+                Some(v) => v,
+                None => base.overdraw,
+            },
+            gpu_timestamps: match self.gpu_timestamps {
+                Some(v) => v,
+                None => base.gpu_timestamps,
+            },
+        }
+    }
+}
+
+/// Split placement direction for [`ControlCommand::SpawnTerminal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDir {
+    Vertical,
+    Horizontal,
+}
+
 /// Request sent by an external client (CLI, script, test harness) over the ControlPort socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlRequest {
@@ -123,8 +198,14 @@ pub enum ControlCommand {
         action: WmAction,
     },
     SpawnTerminal {
+        #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
         command: Option<Vec<String>>,
+        #[serde(default)]
+        split: Option<SplitDir>,
+        #[serde(default)]
+        cwd: Option<String>,
     },
     SpawnRepoScene {
         path: String,
@@ -183,9 +264,13 @@ pub enum ControlCommand {
         output_id: Option<OutputId>,
         path: String,
     },
-    /// Toggle native compositor & HUD debug overlays live.
+    /// Replace all compositor & HUD debug overlays live.
     SetDebugOverlay {
         flags: DebugOverlayFlags,
+    },
+    /// Partially update compositor & HUD debug overlays, keeping unspecified flags unchanged.
+    PatchDebugOverlay {
+        patch: DebugOverlayPatch,
     },
     /// Live atomic reload (or reset to built-in) of one Stage WGSL shader.
     ReloadShader {
@@ -235,6 +320,29 @@ pub enum ControlCommand {
         open: bool,
         #[serde(default)]
         tab: Option<String>,
+    },
+    /// Focus an already-open terminal window or attach a hidden terminal from a live group.
+    AttachTerminal {
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
+        id: String,
+    },
+    /// Reset the active output's 3D camera orbit, zoom, and perspective offset to defaults.
+    ResetCamera,
+    /// Persist the current WM layout and window bindings to disk immediately.
+    SaveState,
+    /// Toggle the live Command Palette, or open it prefilled with `prefix`.
+    TogglePalette {
+        #[serde(default)]
+        prefix: Option<String>,
+    },
+    /// Open or close the native floating Stage User Guide window (optionally jumping to a section).
+    SetGuideWindow {
+        open: bool,
+        #[serde(default)]
+        section: Option<String>,
     },
     SubscribeEvents,
 }
@@ -333,6 +441,10 @@ pub enum WmEvent {
         id: String,
         active: bool,
     },
+    TemplateClicked {
+        id: String,
+        hit_id: String,
+    },
     ProbeTriggered {
         id: String,
         active: bool,
@@ -356,6 +468,171 @@ pub fn decode_request(line: &str) -> Result<ControlRequest, serde_json::Error> {
 /// Parse one newline-terminated [`ControlResponse`].
 pub fn decode_response(line: &str) -> Result<ControlResponse, serde_json::Error> {
     serde_json::from_str(line.trim())
+}
+
+/// Authoritative CLI verb specification for `stagectl`, shared by `stagectl --help` and
+/// automated documentation drift checks (`stage_guide_sync`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagectlVerbSpec {
+    pub verb: &'static str,
+    pub syntax: &'static str,
+    pub summary: &'static str,
+}
+
+/// Complete ordered catalog of `stagectl` subcommands.
+pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
+    StagectlVerbSpec {
+        verb: "ping",
+        syntax: "ping",
+        summary: "Health check",
+    },
+    StagectlVerbSpec {
+        verb: "ports",
+        syntax: "ports",
+        summary: "List active ControlPort, SurfacePort, Wayland, and provider counts",
+    },
+    StagectlVerbSpec {
+        verb: "snapshot",
+        syntax: "snapshot",
+        summary: "Dump raw WM state snapshot JSON",
+    },
+    StagectlVerbSpec {
+        verb: "inspect",
+        syntax: "inspect",
+        summary: "Runtime metrics & telemetry summary",
+    },
+    StagectlVerbSpec {
+        verb: "frames",
+        syntax: "frames [--reset] [--raw]",
+        summary: "7-phase per-frame timing breakdown",
+    },
+    StagectlVerbSpec {
+        verb: "tree",
+        syntax: "tree",
+        summary: "Output/workspace/window/HUD geometry & terminal group tree",
+    },
+    StagectlVerbSpec {
+        verb: "scene",
+        syntax: "scene [--output ID]",
+        summary: "CPU render-plan & draw-slot summary",
+    },
+    StagectlVerbSpec {
+        verb: "shot",
+        syntax: "shot <PATH> [--output ID]",
+        summary: "Offscreen GPU PNG capture of one output",
+    },
+    StagectlVerbSpec {
+        verb: "wm",
+        syntax: "wm <focus|move|close|overview|fit-all|projection|fullscreen|float|tabbed|width|height|full-width|consume|expel|ws|reset-camera> [args...]",
+        summary: "Drive window focus, layout, workspaces, overview, and 3D camera",
+    },
+    StagectlVerbSpec {
+        verb: "dispatch",
+        syntax: "dispatch <JSON>",
+        summary: "Send a raw WmAction JSON object directly to the WM",
+    },
+    StagectlVerbSpec {
+        verb: "spawn",
+        syntax: "spawn <term [--split v|h] [--cwd DIR] | repo [PATH] | app <CMD...> | remote <HOST> | stream <ADDR>>",
+        summary: "Open a terminal, 3D repo, Wayland app, remote TTY, or pixel stream",
+    },
+    StagectlVerbSpec {
+        verb: "attach",
+        syntax: "attach <ID> [--group GROUP] [--host HOST]",
+        summary: "Focus an open terminal or re-open a hidden terminal from a live group",
+    },
+    StagectlVerbSpec {
+        verb: "save",
+        syntax: "save",
+        summary: "Persist the current Stage layout and window bindings immediately",
+    },
+    StagectlVerbSpec {
+        verb: "palette",
+        syntax: "palette [PREFIX]",
+        summary: "Toggle the Command Palette, or open it prefilled with PREFIX",
+    },
+    StagectlVerbSpec {
+        verb: "config",
+        syntax: "config <get | patch <JSON> [--persist]>",
+        summary: "Fetch or live-patch Stage configuration (dock, theme, wm, keybinds)",
+    },
+    StagectlVerbSpec {
+        verb: "shader",
+        syntax: "shader <reload <shapes|quad|cells> <FILE|-> [--inline] | reset <shapes|quad|cells>>",
+        summary: "Live-reload or reset a Stage WGSL shader",
+    },
+    StagectlVerbSpec {
+        verb: "debug",
+        syntax: "debug [--perf-hud on|off] [--wireframe on|off] [--clip-boxes on|off] [--hit-boxes on|off] [--overdraw on|off] [--gpu-timestamps on|off] [--off]",
+        summary: "Partially update (or clear with --off) compositor debug overlays",
+    },
+    StagectlVerbSpec {
+        verb: "apps",
+        syntax: "apps [--refresh]",
+        summary: "List cached/running apps (or refresh the launcher cache)",
+    },
+    StagectlVerbSpec {
+        verb: "kill",
+        syntax: "kill <PID>",
+        summary: "Terminate one tracked launched child PID",
+    },
+    StagectlVerbSpec {
+        verb: "stop-group",
+        syntax: "stop-group <GROUP>",
+        summary: "Stop every terminal in a group (run twice within 3 s)",
+    },
+    StagectlVerbSpec {
+        verb: "adapter",
+        syntax: "adapter <NAME>",
+        summary: "Query a named host adapter (e.g. fleet)",
+    },
+    StagectlVerbSpec {
+        verb: "plugin",
+        syntax: "plugin <status | reload [PATH] | reset>",
+        summary: "Inspect, reload, or reset dev UI plugins",
+    },
+    StagectlVerbSpec {
+        verb: "template",
+        syntax: "template <set <FILE|-> | remove <ID> | list>",
+        summary: "Manage declarative Tier-3a HUD overlay cards",
+    },
+    StagectlVerbSpec {
+        verb: "probe",
+        syntax: "probe <set <FILE|-> | --id ID --expr EXPR --label LABEL [...] | remove <ID> | list>",
+        summary: "Manage live telemetry alert probes",
+    },
+    StagectlVerbSpec {
+        verb: "settings",
+        syntax: "settings <open [TAB] | close>",
+        summary: "Open or close Stage Settings (keybindings|colors|geometry|behavior)",
+    },
+    StagectlVerbSpec {
+        verb: "guide",
+        syntax: "guide <open [SECTION] | close>",
+        summary: "Open or close the floating in-app Stage User Guide",
+    },
+    StagectlVerbSpec {
+        verb: "tour",
+        syntax: "tour [--step N]",
+        summary: "Run the interactive live HUD walkthrough (steps 1-6)",
+    },
+    StagectlVerbSpec {
+        verb: "watch",
+        syntax: "watch",
+        summary: "Stream WmEvent NDJSON lines until EOF",
+    },
+];
+
+/// Render [`STAGECTL_VERBS`] as a deterministic Markdown reference table for `docs/stage-guide.md`.
+#[must_use]
+pub fn render_stagectl_verbs_markdown() -> String {
+    let mut out = String::from("| Command | Purpose |\n| --- | --- |\n");
+    for spec in STAGECTL_VERBS {
+        let syntax = spec.syntax.replace('|', "\\|");
+        let summary = spec.summary.replace('|', "\\|");
+        out.push_str(&format!("| `stagectl {syntax}` | {summary} |\n"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -419,6 +696,8 @@ mod tests {
                         "-lc".to_owned(),
                         "ls".to_owned(),
                     ]),
+                    split: Some(SplitDir::Vertical),
+                    cwd: Some("/workspace/repo".to_owned()),
                 },
             },
             ControlRequest {
@@ -426,6 +705,48 @@ mod tests {
                 command: ControlCommand::SpawnTerminal {
                     title: None,
                     command: None,
+                    split: None,
+                    cwd: None,
+                },
+            },
+            ControlRequest {
+                id: 101,
+                command: ControlCommand::PatchDebugOverlay {
+                    patch: DebugOverlayPatch {
+                        reset: false,
+                        perf_hud: Some(true),
+                        clip_boxes: Some(false),
+                        ..DebugOverlayPatch::default()
+                    },
+                },
+            },
+            ControlRequest {
+                id: 102,
+                command: ControlCommand::AttachTerminal {
+                    group: Some("work".to_owned()),
+                    host: Some("peer".to_owned()),
+                    id: "term-1".to_owned(),
+                },
+            },
+            ControlRequest {
+                id: 103,
+                command: ControlCommand::ResetCamera,
+            },
+            ControlRequest {
+                id: 104,
+                command: ControlCommand::SaveState,
+            },
+            ControlRequest {
+                id: 105,
+                command: ControlCommand::TogglePalette {
+                    prefix: Some("repo ".to_owned()),
+                },
+            },
+            ControlRequest {
+                id: 106,
+                command: ControlCommand::SetGuideWindow {
+                    open: true,
+                    section: Some("CLI, Agents & Tour".to_owned()),
                 },
             },
             ControlRequest {
@@ -762,6 +1083,13 @@ mod tests {
                 },
             ),
             (
+                "template_clicked",
+                WmEvent::TemplateClicked {
+                    id: "stage-tour".to_owned(),
+                    hit_id: "tour:next".to_owned(),
+                },
+            ),
+            (
                 "probe_triggered",
                 WmEvent::ProbeTriggered {
                     id: "p1".to_owned(),
@@ -825,5 +1153,73 @@ mod tests {
             .map(|l| decode_request(l).expect("decode stream line"))
             .collect();
         assert_eq!(decoded, vec![r1, r2]);
+    }
+
+    #[test]
+    fn legacy_spawn_terminal_json_without_split_or_cwd_still_decodes() {
+        let req = decode_request(
+            r#"{"id":42,"command":{"type":"spawn_terminal","title":"sh","command":null}}"#,
+        )
+        .expect("decode legacy SpawnTerminal");
+        assert_eq!(
+            req.command,
+            ControlCommand::SpawnTerminal {
+                title: Some("sh".to_owned()),
+                command: None,
+                split: None,
+                cwd: None,
+            }
+        );
+    }
+
+    #[test]
+    fn debug_overlay_patch_preserves_unspecified_flags_and_supports_reset() {
+        let base = DebugOverlayFlags {
+            perf_hud: true,
+            wireframe_bounds: false,
+            clip_boxes: true,
+            hit_boxes: false,
+            overdraw: false,
+            gpu_timestamps: true,
+        };
+        let patched = DebugOverlayPatch {
+            wireframe_bounds: Some(true),
+            clip_boxes: Some(false),
+            ..DebugOverlayPatch::default()
+        }
+        .apply_to(base);
+        assert!(patched.perf_hud);
+        assert!(patched.wireframe_bounds);
+        assert!(!patched.clip_boxes);
+        assert!(!patched.hit_boxes);
+        assert!(!patched.overdraw);
+        assert!(patched.gpu_timestamps);
+
+        let cleared_then_one = DebugOverlayPatch {
+            reset: true,
+            overdraw: Some(true),
+            ..DebugOverlayPatch::default()
+        }
+        .apply_to(patched);
+        assert_eq!(
+            cleared_then_one,
+            DebugOverlayFlags {
+                overdraw: true,
+                ..DebugOverlayFlags::default()
+            }
+        );
+    }
+
+    #[test]
+    fn render_stagectl_verbs_markdown_lists_every_verb_deterministically() {
+        let md = render_stagectl_verbs_markdown();
+        assert!(md.starts_with("| Command | Purpose |\n| --- | --- |\n"));
+        for spec in STAGECTL_VERBS {
+            assert!(
+                md.contains(&format!("`stagectl {}", spec.verb)),
+                "missing verb {} in rendered markdown",
+                spec.verb
+            );
+        }
     }
 }

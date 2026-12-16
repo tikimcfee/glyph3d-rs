@@ -72,8 +72,8 @@ use crate::palette::{running_app_command, CommandPalette, PaletteCommand, Palett
 use crate::plugin::{PluginConfig, PluginFileWatcher, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
 use crate::providers::terminal::{
-    nested_wayland_terminal_env, parse_remote_tty_target, resolve_bus_stream_socket,
-    TerminalProvider, TerminalSpawner,
+    parse_remote_tty_target, resolve_bus_stream_socket, stage_terminal_env, TerminalProvider,
+    TerminalSpawner,
 };
 use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
 use crate::providers::{

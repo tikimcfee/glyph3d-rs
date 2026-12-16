@@ -233,6 +233,9 @@ pub struct TrackedProcessRegistry {
     pub(super) terminating: BTreeMap<u32, TrackedChild>,
     /// Recently reaped child exit summaries waiting to be drained by [`Self::reap`].
     pending_exits: Vec<ExitedApp>,
+    /// Stage's active `ControlPort` socket path, exported to launched children as
+    /// `GLYPH_STAGE_SOCKET` (or explicitly removed when `None`).
+    control_socket: Option<PathBuf>,
     #[cfg(test)]
     pub(super) reaped_in_kill: Vec<(u32, std::process::ExitStatus)>,
 }
@@ -251,6 +254,19 @@ impl TrackedProcessRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configure the Stage `ControlPort` socket path exported as `GLYPH_STAGE_SOCKET` to launched
+    /// child apps (`None` removes any inherited `GLYPH_STAGE_SOCKET`).
+    pub fn set_control_socket(&mut self, socket: Option<PathBuf>) {
+        self.control_socket = socket;
+    }
+
+    /// Active Stage `ControlPort` socket path exported to launched apps, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn control_socket(&self) -> Option<&Path> {
+        self.control_socket.as_deref()
     }
 
     fn active_log_paths(&self) -> HashSet<PathBuf> {
@@ -460,6 +476,14 @@ impl TrackedProcessRegistry {
         let working_dir = working_dir.filter(|d| d.is_dir());
         if let Some(dir) = working_dir {
             cmd.current_dir(dir);
+        }
+        match self.control_socket.as_deref() {
+            Some(sock) => {
+                cmd.env("GLYPH_STAGE_SOCKET", sock);
+            }
+            None => {
+                cmd.env_remove("GLYPH_STAGE_SOCKET");
+            }
         }
         attach_app_stdio(&mut cmd, log_file);
         #[cfg(unix)]
