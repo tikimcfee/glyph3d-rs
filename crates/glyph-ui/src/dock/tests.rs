@@ -366,3 +366,71 @@ fn dock_hidden_section_and_armed_kill_rows_validate_and_preserve_hit_precedence(
     let (kx, ky) = center_of(kill_btn.rect);
     assert_eq!(dl.hit_test(kx, ky), Some("dock:kill_hidden:stage-99-1"));
 }
+
+/// A group called `name` and `terminals` of its terminals, as rows of the `GROUPS` list.
+fn group_rows(name: &str, terminals: usize) -> Vec<DockHiddenTerminalEntry> {
+    let header = DockHiddenTerminalEntry {
+        termd_id: name.into(),
+        title: name.into(),
+        subtitle: terminals.to_string(),
+        open: true,
+        group: Some(false),
+        ..DockHiddenTerminalEntry::default()
+    };
+    let terminal = |i| DockHiddenTerminalEntry {
+        termd_id: format!("{name}/{i}"),
+        title: format!("{name}-{i}"),
+        ..DockHiddenTerminalEntry::default()
+    };
+    std::iter::once(header)
+        .chain((0..terminals).map(terminal))
+        .collect()
+}
+
+#[test]
+fn the_groups_heading_counts_groups_not_rows() {
+    let count = |rows: Vec<DockHiddenTerminalEntry>, scroll| {
+        let mut model = sample_model(DockSide::Left);
+        model.hidden_terminals = rows;
+        model.hidden_scroll = scroll;
+        let dl = build_dock_sidebar(&model, (240.0, 900.0), &ThemeTokens::dark());
+        let at = dl.texts.iter().position(|t| t.text == "GROUPS").unwrap();
+        dl.texts[at + 1].text.clone()
+    };
+    assert_eq!(count(group_rows("one", 1), 0), "1");
+    assert_eq!(
+        count([group_rows("a", 2), group_rows("b", 0)].concat(), 0),
+        "2"
+    );
+
+    // With more rows than fit, it says which groups are in view.
+    let long = [group_rows("a", 40), group_rows("b", 40), group_rows("c", 1)].concat();
+    assert_eq!(count(long.clone(), 0), "1-1/3");
+    assert_eq!(count(long, 999), "2-3/3");
+    assert_eq!(count(group_rows("one", 40), 5), "1");
+}
+
+#[test]
+fn a_terminals_name_comes_before_its_path() {
+    // The name's width allowance and the path beside it, on a dock `width` wide.
+    let row = |width| {
+        let mut model = sample_model(DockSide::Left);
+        model.hidden_terminals = group_rows("g", 1);
+        model.hidden_terminals[1].title = "outside1".into();
+        model.hidden_terminals[1].subtitle = "~/dev/a-project/rmuxai".into();
+        let dl = build_dock_sidebar(&model, (width, 900.0), &ThemeTokens::dark());
+        let name = dl.texts.iter().find(|t| t.text == "outside1").unwrap();
+        let path = dl.texts.iter().find(|t| t.text.ends_with("/rmuxai"));
+        let allowed = name.max_width.unwrap();
+        assert!(allowed > approx_text_width("outside1", name.font_px) + 1.0);
+        assert!(path.is_none_or(|p| name.pos[0] + allowed < p.pos[0]));
+        path.map(|p| p.text.clone())
+    };
+    for width in 150..480 {
+        row(width as f32);
+    }
+    assert_eq!(row(320.0).as_deref(), Some("~/dev/a-project/rmuxai"));
+    assert_eq!(row(240.0).as_deref(), Some("…/a-project/rmuxai"));
+    assert_eq!(row(200.0).as_deref(), Some("…/rmuxai"));
+    assert_eq!(row(160.0), None);
+}
