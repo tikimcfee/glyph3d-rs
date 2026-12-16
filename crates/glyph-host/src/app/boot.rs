@@ -334,7 +334,7 @@ impl StageApp {
                 self.wm
                     .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
             }
-            self.user_orbited_3d.clear();
+            self.clear_user_orbits();
             self.sync_output_camera_target(primary_out);
             if let Some(screen) = self.screens.get_mut(primary_out) {
                 screen.snap_camera();

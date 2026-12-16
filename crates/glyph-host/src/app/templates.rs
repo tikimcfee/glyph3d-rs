@@ -2,7 +2,7 @@
 //! commands that install and list them, rendering the cards, hit-testing them for the
 //! pointer, evaluating probes, and the probe redraw gate.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use glam::Vec2;
 use glyph_port::{ControlResponse, WmEvent};
@@ -11,6 +11,7 @@ use glyph_ui::{
 };
 use glyph_wm::{LayerSurfaceId, OutputId, Rect2D};
 
+use super::output::OutputState;
 use super::StageApp;
 
 /// Maximum simultaneously installed declarative [`UiTemplate`] HUD cards.
@@ -31,18 +32,20 @@ pub(super) struct RegisteredProbe {
 /// schedule another probe-caused frame — even with 2+ outputs and parity expressions like
 /// `round(total_frames / 2) * 2 == total_frames` whose `active` state flips on every frame.
 ///
-/// When `active_transition && !was_probe_redraw`, EVERY live output in `all_outputs` is marked
-/// pending (matching `mark_redraw_all()`), so another output rendering first cannot clear this
-/// output's flag.
+/// When `active_transition && !was_probe_redraw`, EVERY output is marked pending (matching
+/// `mark_redraw_all()`), so another output rendering first cannot clear this output's flag.
 pub(super) fn consume_probe_redraw_gate(
     output_id: OutputId,
     active_transition: bool,
-    all_outputs: impl IntoIterator<Item = OutputId>,
-    probe_redraw_pending: &mut HashSet<OutputId>,
+    outputs: &mut HashMap<OutputId, OutputState>,
 ) -> bool {
-    let was_probe_redraw = probe_redraw_pending.remove(&output_id);
+    let was_probe_redraw = outputs
+        .get_mut(&output_id)
+        .is_some_and(|o| std::mem::take(&mut o.probe_redraw_pending));
     if active_transition && !was_probe_redraw {
-        probe_redraw_pending.extend(all_outputs);
+        for out in outputs.values_mut() {
+            out.probe_redraw_pending = true;
+        }
         true
     } else {
         false
@@ -98,19 +101,6 @@ impl RegisteredProbe {
     }
 }
 
-/// Remember the template `cards` drawn on `output_id` for pointer hit-testing.
-pub(super) fn keep_template_cards(
-    draws: &mut HashMap<OutputId, Vec<RenderedTemplate>>,
-    output_id: OutputId,
-    cards: Vec<RenderedTemplate>,
-) {
-    if cards.is_empty() {
-        draws.remove(&output_id);
-    } else {
-        draws.insert(output_id, cards);
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct RenderedTemplate {
     pub(super) id: String,
@@ -142,10 +132,9 @@ impl StageApp {
     pub(super) fn remove_template_by_id(&mut self, id: &str) -> bool {
         let removed = self.templates.remove(id).is_some();
         if removed {
-            for draws in self.template_draws.values_mut() {
-                draws.retain(|d| d.id != id);
+            for out in self.outputs.values_mut() {
+                out.template_cards.retain(|d| d.id != id);
             }
-            self.template_draws.retain(|_, draws| !draws.is_empty());
             if let Some(srv) = self.control_server.as_ref() {
                 srv.broadcast_event(&WmEvent::TemplateUpdated {
                     id: id.to_owned(),
@@ -188,8 +177,9 @@ impl StageApp {
     /// The topmost template card under `pt` on `output_id`: `(template id, hit id)`, where the
     /// hit id is empty over the card's background.
     pub(super) fn template_hit(&self, output_id: OutputId, pt: Vec2) -> Option<(String, String)> {
-        self.template_draws
+        self.outputs
             .get(&output_id)?
+            .template_cards
             .iter()
             .rev()
             .find_map(|rt| {
@@ -421,6 +411,7 @@ impl StageApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::hud::OutputHudIds;
 
     #[test]
     fn dynamic_probe_label_does_not_self_loop_redraws() {
@@ -515,8 +506,16 @@ mod tests {
         );
         let out_a = OutputId(1);
         let out_b = OutputId(2);
-        let all = [out_a, out_b];
-        let mut probe_redraw_pending = HashSet::new();
+        let hud = OutputHudIds {
+            dock: LayerSurfaceId(1),
+            minimap: LayerSurfaceId(2),
+        };
+        let mut outputs: HashMap<OutputId, OutputState> = [out_a, out_b]
+            .into_iter()
+            .map(|o| (o, OutputState::new(hud)))
+            .collect();
+        let pending =
+            |outputs: &HashMap<OutputId, OutputState>, o| outputs[&o].probe_redraw_pending;
 
         // One external cause produces frame 2 on output A (active false -> true): schedules 1
         // follow-up redraw on all outputs (both A and B marked pending).
@@ -526,14 +525,9 @@ mod tests {
             &theme,
         );
         assert!(flip1);
-        assert!(consume_probe_redraw_gate(
-            out_a,
-            flip1,
-            all,
-            &mut probe_redraw_pending
-        ));
-        assert!(probe_redraw_pending.contains(&out_a));
-        assert!(probe_redraw_pending.contains(&out_b));
+        assert!(consume_probe_redraw_gate(out_a, flip1, &mut outputs));
+        assert!(pending(&outputs, out_a));
+        assert!(pending(&outputs, out_b));
 
         // Output B renders its probe-caused follow-up first (frame 3, active true -> false):
         // must consume ONLY B's entry and NOT schedule another redraw or clear A's flag.
@@ -544,11 +538,11 @@ mod tests {
         );
         assert!(flip2);
         assert!(
-            !consume_probe_redraw_gate(out_b, flip2, all, &mut probe_redraw_pending),
+            !consume_probe_redraw_gate(out_b, flip2, &mut outputs),
             "output B probe-caused frame must not schedule another redraw"
         );
         assert!(
-            probe_redraw_pending.contains(&out_a),
+            pending(&outputs, out_a),
             "output B rendering must not clear output A's probe_redraw_pending flag"
         );
 
@@ -561,9 +555,9 @@ mod tests {
         );
         assert!(flip3);
         assert!(
-            !consume_probe_redraw_gate(out_a, flip3, all, &mut probe_redraw_pending),
+            !consume_probe_redraw_gate(out_a, flip3, &mut outputs),
             "output A probe-caused frame must never schedule another probe-caused frame"
         );
-        assert!(probe_redraw_pending.is_empty());
+        assert!(!pending(&outputs, out_a) && !pending(&outputs, out_b));
     }
 }

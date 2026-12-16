@@ -24,12 +24,15 @@ use crate::providers::HostProvider;
 
 impl StageApp {
     pub(super) fn set_output_cursor(&mut self, output_id: OutputId, icon: CursorIcon) {
-        if self.last_cursor.get(&output_id).copied() == Some(icon) {
+        let Some(out) = self.outputs.get_mut(&output_id) else {
+            return;
+        };
+        if out.cursor == Some(icon) {
             return;
         }
         if let Some(screen) = self.screens.get(output_id) {
             screen.window.set_cursor(icon);
-            self.last_cursor.insert(output_id, icon);
+            out.cursor = Some(icon);
         }
     }
 
@@ -85,7 +88,9 @@ impl StageApp {
             }
             HostKeyCommand::AddOutputWindow => self.add_output_window_command(event_loop),
             HostKeyCommand::ResetCamera => {
-                self.user_orbited_3d.remove(&output_id);
+                if let Some(out) = self.outputs.get_mut(&output_id) {
+                    out.user_orbited_3d = false;
+                }
                 if let Some(screen) = self.screens.get_mut(output_id) {
                     screen.reset_camera();
                 }
@@ -366,29 +371,7 @@ impl StageApp {
             self.shutting_down = true;
         }
         if let Some(closed_out) = self.screens.close_window(window_id) {
-            self.hud_hit_regions.remove(&closed_out);
-            self.perf_hud_draws.remove(&closed_out);
-            self.template_draws.remove(&closed_out);
-            self.last_scene_dumps.remove(&closed_out);
-            self.last_output_frame_at.remove(&closed_out);
-            self.output_continuous_frame.remove(&closed_out);
-            self.probe_redraw_pending.remove(&closed_out);
-            self.output_huds.remove(&closed_out);
-            self.dock_surface_bounds.remove(&closed_out);
-            self.dock_hidden_bounds.remove(&closed_out);
-            self.last_cursor.remove(&closed_out);
-            self.metrics.remove_output(closed_out);
-            if self.pointer_output == Some(closed_out) {
-                self.pointer_output = None;
-            }
-            self.drag.cancel();
-            self.dock.clear_output(closed_out);
-            self.settings.on_blur();
-            if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed_out) {
-                self.alt_orbit_drag = None;
-            }
-            self.user_orbited_3d.remove(&closed_out);
-            self.wm.dispatch(WmAction::RemoveOutput(closed_out));
+            self.forget_output(closed_out);
             if !closing_last {
                 self.mark_state_dirty();
             }

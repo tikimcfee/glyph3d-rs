@@ -1,8 +1,6 @@
 //! Pointer input: moves, buttons and the wheel, each offered to the receivers `route.rs`
 //! lists, in order, until one takes it.
 
-use std::collections::HashMap;
-
 use glam::Vec2;
 use glyph_port::MouseButton;
 use glyph_wm::{CameraProjection, OutputId, WmAction};
@@ -13,27 +11,13 @@ use super::route::{
     route_button, route_motion, route_wheel, ButtonStage, ButtonView, MotionStage, MotionView,
     WheelStage, WheelView,
 };
-use crate::app::hud::OutputHudIds;
-use crate::app::StageApp;
+use crate::app::{output, StageApp};
 use crate::camera_framing::perspective_ortho_equivalent_distance;
 use crate::drag::DragCursorHint;
-use crate::input::{apply_alt_orbit_drag, hit_popup_region, HoverOwner, HudHitRegion};
+use crate::input::{apply_alt_orbit_drag, hit_popup_region, HoverOwner};
 use crate::palette::{parse_palette_hit, PaletteOutcome};
 use crate::providers::HostProvider;
 use crate::settings::SettingsOutcome;
-
-/// The dock's hit region on `output_id`, borrowed from the HUD regions drawn last frame.
-fn dock_region<'a>(
-    output_huds: &HashMap<OutputId, OutputHudIds>,
-    hud_hit_regions: &'a HashMap<OutputId, Vec<HudHitRegion>>,
-    output_id: OutputId,
-) -> Option<&'a HudHitRegion> {
-    let ids = output_huds.get(&output_id)?;
-    hud_hit_regions
-        .get(&output_id)?
-        .iter()
-        .find(|r| r.layer_id == ids.dock)
-}
 
 impl StageApp {
     pub(super) fn on_cursor_moved(
@@ -114,7 +98,9 @@ impl StageApp {
         let delta = pt - prev_pt;
         self.alt_orbit_drag = Some((output_id, pt));
         let entering_perspective = self.wm.projection != CameraProjection::Perspective;
-        self.user_orbited_3d.insert(output_id);
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.user_orbited_3d = true;
+        }
         if let Some(scr) = self.screens.get_mut(output_id) {
             if entering_perspective && scr.camera.projection == CameraProjection::Ortho {
                 let vis_h = scr.logical_size.1 / scr.camera.zoom.max(0.08);
@@ -189,10 +175,7 @@ impl StageApp {
         };
         let titlebar_height = self.theme.titlebar_height;
         let popups = self.active_popup_hit_regions(output_id);
-        let hud: &[HudHitRegion] = self
-            .hud_hit_regions
-            .get(&output_id)
-            .map_or(&[], Vec::as_slice);
+        let hud = output::hit_regions(&self.outputs, output_id);
         let over_popup =
             hit_popup_region(pt, viewport, &camera, &self.wm, &popups, titlebar_height).is_some();
         let drag_cursor = if over_popup {
@@ -219,7 +202,7 @@ impl StageApp {
             &popups,
             titlebar_height,
         );
-        let dock = dock_region(&self.output_huds, &self.hud_hit_regions, output_id);
+        let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
         let dock_cursor = dock
             .filter(|r| !over_popup && res.owner == Some(HoverOwner::HudLayer(r.layer_id)))
             .and_then(|r| self.dock.hover_cursor(Some(r.rect), Some(&r.draw_list), pt));
@@ -326,7 +309,7 @@ impl StageApp {
         if !self.debug_overlay.perf_hud {
             return None;
         }
-        let perf_dl = self.perf_hud_draws.get(&output_id)?;
+        let perf_dl = self.outputs.get(&output_id)?.perf_hud.as_ref()?;
         let close = perf_dl.hit_test(pt.x, pt.y) == Some("close_perf_hud");
         let in_card = perf_dl.rects.first().is_some_and(|r| {
             pt.x >= r.rect[0]
@@ -434,19 +417,17 @@ impl StageApp {
             return;
         }
         let palette_layer = self.palette_layer;
-        let hit = self.hud_hit_regions.get(&output_id).and_then(|regions| {
-            regions
-                .iter()
-                .find(|r| r.layer_id == palette_layer)
-                .map(|r| {
-                    (
-                        r.rect.contains(pt),
-                        r.draw_list
-                            .hit_test(pt.x - r.rect.x, pt.y - r.rect.y)
-                            .map(str::to_owned),
-                    )
-                })
-        });
+        let hit = output::hit_regions(&self.outputs, output_id)
+            .iter()
+            .find(|r| r.layer_id == palette_layer)
+            .map(|r| {
+                (
+                    r.rect.contains(pt),
+                    r.draw_list
+                        .hit_test(pt.x - r.rect.x, pt.y - r.rect.y)
+                        .map(str::to_owned),
+                )
+            });
         let outcome = match hit {
             Some((true, Some(id))) if parse_palette_hit(&id).is_some() => {
                 self.palette.click_hit(&id)
@@ -505,7 +486,7 @@ impl StageApp {
             .screens
             .get(output_id)
             .map_or((1600.0, 1000.0), |s| s.logical_size);
-        let dock = dock_region(&self.output_huds, &self.hud_hit_regions, output_id);
+        let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
         let ev = self.dock.on_mouse_press(
             output_id,
             pt,
@@ -538,10 +519,7 @@ impl StageApp {
             return false;
         };
         let mods = self.modifiers.modifiers();
-        let hud: &[HudHitRegion] = self
-            .hud_hit_regions
-            .get(&output_id)
-            .map_or(&[], Vec::as_slice);
+        let hud = output::hit_regions(&self.outputs, output_id);
         let ev = self.drag.on_mouse_press(
             output_id,
             pt,
@@ -603,10 +581,7 @@ impl StageApp {
             return;
         };
         let popups = self.active_popup_hit_regions(output_id);
-        let hud: &[HudHitRegion] = self
-            .hud_hit_regions
-            .get(&output_id)
-            .map_or(&[], Vec::as_slice);
+        let hud = output::hit_regions(&self.outputs, output_id);
         let res = self.pointer_router.route_button_with_popups(
             output_id,
             pt,
@@ -692,17 +667,11 @@ impl StageApp {
     }
 
     fn dock_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
-        let dock = dock_region(&self.output_huds, &self.hud_hit_regions, output_id);
-        let (total_surfaces, max_visible) = self
-            .dock_surface_bounds
-            .get(&output_id)
-            .copied()
-            .unwrap_or((0, 0));
-        let (total_hidden, max_hidden_visible) = self
-            .dock_hidden_bounds
-            .get(&output_id)
-            .copied()
-            .unwrap_or((0, 0));
+        let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
+        let ((total_surfaces, max_visible), (total_hidden, max_hidden_visible)) =
+            self.outputs.get(&output_id).map_or(((0, 0), (0, 0)), |o| {
+                (o.dock_surface_bounds, o.dock_hidden_bounds)
+            });
         let consumed = self.dock.on_mouse_wheel_in_dock(
             pt,
             dock.map(|r| r.rect),
@@ -722,7 +691,9 @@ impl StageApp {
     /// Alt+wheel zooms the perspective camera's distance (and leaves a fit-all overview).
     fn alt_zoom(&mut self, output_id: OutputId, dy: f32) {
         if self.wm.projection == CameraProjection::Perspective {
-            self.user_orbited_3d.insert(output_id);
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.user_orbited_3d = true;
+            }
             if self
                 .wm
                 .outputs
@@ -751,10 +722,7 @@ impl StageApp {
             return;
         };
         let popups = self.active_popup_hit_regions(output_id);
-        let hud: &[HudHitRegion] = self
-            .hud_hit_regions
-            .get(&output_id)
-            .map_or(&[], Vec::as_slice);
+        let hud = output::hit_regions(&self.outputs, output_id);
         if let Some(ev) = self.pointer_router.route_scroll_with_popups(
             output_id,
             pt,

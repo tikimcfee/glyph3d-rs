@@ -85,7 +85,7 @@ impl StageApp {
             self.mark_state_dirty();
         }
         if compose_3d_changed {
-            self.user_orbited_3d.clear();
+            self.clear_user_orbits();
         }
         if titlebar_height_changed {
             self.wm.force_reconfigure_all();
@@ -228,7 +228,9 @@ impl StageApp {
         }
         self.debug_overlay = flags;
         if !flags.perf_hud {
-            self.perf_hud_draws.clear();
+            for out in self.outputs.values_mut() {
+                out.perf_hud = None;
+            }
             self.perf_hud_pointer_captured = false;
         }
         if let Some(comp) = self.compositor.as_mut() {

@@ -20,7 +20,7 @@ use crate::settings::SettingsTab;
 use crate::StageOptions;
 
 /// A private scratch directory (saves refuse group- or world-writable parents).
-fn private_dir(tag: &str) -> ScratchDir {
+pub(in crate::app) fn private_dir(tag: &str) -> ScratchDir {
     let dir = ScratchDir::new(tag);
     #[cfg(unix)]
     {

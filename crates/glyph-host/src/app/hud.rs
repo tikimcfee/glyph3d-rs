@@ -1,5 +1,6 @@
 //! Dock, HUD, palette and settings layers, and the notices they show.
 
+use super::output::OutputState;
 use super::*;
 
 /// Command palette card size (logical px) and its top offset as a fraction of output height.
@@ -208,13 +209,13 @@ impl StageApp {
             ids.minimap,
             self.dock.config(),
         );
-        self.output_huds.insert(output_id, ids);
+        self.outputs.insert(output_id, OutputState::new(ids));
     }
 
     pub(super) fn sync_dock_layers_all(&mut self) {
         let cfg = self.dock.config().clone();
         self.live_config.dock = cfg.clone();
-        let hud_ids: Vec<OutputHudIds> = self.output_huds.values().copied().collect();
+        let hud_ids: Vec<OutputHudIds> = self.outputs.values().map(|o| o.hud).collect();
         for ids in hud_ids {
             sync_output_dock_and_minimap_layers(&mut self.wm, ids.dock, ids.minimap, &cfg);
         }
@@ -363,7 +364,7 @@ impl StageApp {
             return Vec::new();
         };
         let (_working_area, placed_layers) = self.wm.layers_for_output(output_id);
-        let hud_ids = self.output_huds.get(&output_id).copied();
+        let hud_ids = self.outputs.get(&output_id).map(|o| o.hud);
 
         let focused_title = self
             .wm
@@ -478,9 +479,10 @@ impl StageApp {
             }
             let dl = if hud_ids.is_some_and(|ids| ids.dock == placed.id) {
                 if dock_cfg.collapsed {
-                    self.dock_surface_bounds
-                        .insert(output_id, (total_surfaces, 0));
-                    self.dock_hidden_bounds.insert(output_id, (total_hidden, 0));
+                    if let Some(out) = self.outputs.get_mut(&output_id) {
+                        out.dock_surface_bounds = (total_surfaces, 0);
+                        out.dock_hidden_bounds = (total_hidden, 0);
+                    }
                     build_dock_collapsed_tab(
                         dock_cfg.side,
                         dock_model.notice.is_some(),
@@ -493,10 +495,10 @@ impl StageApp {
                         (placed.rect.width, placed.rect.height),
                         &self.theme,
                     );
-                    self.dock_surface_bounds
-                        .insert(output_id, (total_surfaces, caps.open_surfaces));
-                    self.dock_hidden_bounds
-                        .insert(output_id, (total_hidden, caps.hidden_terminals));
+                    if let Some(out) = self.outputs.get_mut(&output_id) {
+                        out.dock_surface_bounds = (total_surfaces, caps.open_surfaces);
+                        out.dock_hidden_bounds = (total_hidden, caps.hidden_terminals);
+                    }
                     self.dock.clamp_scroll(total_surfaces, caps.open_surfaces);
                     self.dock
                         .clamp_hidden_scroll(total_hidden, caps.hidden_terminals);
@@ -526,14 +528,18 @@ impl StageApp {
             let dl = self
                 .ui_plugins
                 .build_perf_hud(&perf_model, out.logical_size, &self.theme);
-            self.perf_hud_draws.insert(output_id, dl.clone());
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.perf_hud = Some(dl.clone());
+            }
             built.push((
                 self.perf_hud_layer,
                 Rect2D::new(0.0, 0.0, out.logical_size.0, out.logical_size.1),
                 dl,
             ));
         } else {
-            self.perf_hud_draws.remove(&output_id);
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.perf_hud = None;
+            }
         }
 
         // Live declarative `UiTemplate` overlay cards (Tier 3a).
@@ -543,7 +549,9 @@ impl StageApp {
                 .iter()
                 .map(|c| (c.layer_id, c.rect, c.draw_list.clone())),
         );
-        keep_template_cards(&mut self.template_draws, output_id, cards);
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.template_cards = cards;
+        }
 
         // Native floating two-pane Stage Settings window (`Mod+,`).
         if self.settings.is_open() && active_output == Some(output_id) {

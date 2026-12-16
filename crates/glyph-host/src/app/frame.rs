@@ -201,7 +201,7 @@ impl StageApp {
                     match projection {
                         CameraProjection::Perspective => {
                             for out_id in &output_ids {
-                                if !self.user_orbited_3d.contains(out_id) {
+                                if !self.user_orbited_3d(*out_id) {
                                     if let Some(screen) = self.screens.get_mut(*out_id) {
                                         if screen.camera.projection == CameraProjection::Ortho {
                                             // Seed a straight-on perspective pose that matches
@@ -232,7 +232,7 @@ impl StageApp {
                             }
                         }
                         CameraProjection::Ortho => {
-                            self.user_orbited_3d.clear();
+                            self.clear_user_orbits();
                             for out_id in &output_ids {
                                 self.sync_output_camera_target(*out_id);
                                 if !self.live_config.anim.enabled {
@@ -281,7 +281,7 @@ impl StageApp {
         let proj = self.wm.projection;
         let wa = self.wm.working_area(out_id);
         let compose_cfg = self.live_config.compose.clone();
-        let user_orbited = self.user_orbited_3d.contains(&out_id);
+        let user_orbited = self.user_orbited_3d(out_id);
 
         let Some(screen_ref) = self.screens.get(out_id) else {
             return;
@@ -427,7 +427,9 @@ impl StageApp {
         if !self.prev_control_flow_poll {
             // We woke from an idle `Wait`/`WaitUntil` pause: mark the next frame on every output
             // as `after_idle` so the idle gap never counts as frame-pacing jank.
-            self.output_continuous_frame.clear();
+            for out in self.outputs.values_mut() {
+                out.continuous_frame = false;
+            }
         }
         let had_window_event = std::mem::take(&mut self.had_window_event);
         if self.pending_add_output {
