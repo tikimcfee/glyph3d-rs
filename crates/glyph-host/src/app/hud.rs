@@ -634,9 +634,16 @@ impl StageApp {
         if let Some(target) = self.kill_arm.armed_target(now) {
             let secs = self.kill_arm.remaining_secs_ceil(now).unwrap_or(1);
             let label = match target {
-                ArmedKillTarget::Window(_) => {
-                    let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
-                    format!("KILL: {shortcut} ({secs}s)")
+                ArmedKillTarget::Window(_) | ArmedKillTarget::Terminal(..) => {
+                    // The key confirms what the focused window arms; the dock's × the rest.
+                    let focused = self.wm.seat.keyboard_focus;
+                    let by_key = focused.is_some_and(|w| self.window_kill_target(w) == *target);
+                    let how = if by_key {
+                        self.keybinds.display_for(KeybindAction::KillFocused)
+                    } else {
+                        "×".to_owned()
+                    };
+                    format!("KILL: {how} ({secs}s)")
                 }
                 ArmedKillTarget::Group { target, .. } => {
                     let count = self.terms.terminals_of(target).len();
@@ -645,7 +652,6 @@ impl StageApp {
                         terminals::group_key(target)
                     )
                 }
-                ArmedKillTarget::Terminal(..) => format!("KILL: × ({secs}s)"),
             };
             return Some((label, [0.98, 0.42, 0.14, 1.0]));
         }

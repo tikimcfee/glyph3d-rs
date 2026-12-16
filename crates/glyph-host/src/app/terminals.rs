@@ -818,12 +818,24 @@ impl StageApp {
         }
     }
 
+    /// What a two-step kill of window `win_id` arms: its terminal when it shows one, so `Mod+X`
+    /// on the window and the terminal's dock row arm and confirm the same kill.
+    pub(super) fn window_kill_target(&self, win_id: WindowId) -> ArmedKillTarget {
+        let surface = self.wm.windows.get(&win_id).map(|w| w.surface);
+        match surface.and_then(|sid| self.providers.get(&sid)) {
+            Some(HostProvider::Terminal(t)) => {
+                ArmedKillTarget::Terminal(t.target().clone(), t.id().to_owned())
+            }
+            _ => ArmedKillTarget::Window(win_id),
+        }
+    }
+
     pub(super) fn trigger_kill_focused_window(&mut self) {
         let Some(win_id) = self.wm.seat.keyboard_focus else {
             return;
         };
         let now = Instant::now();
-        match self.kill_arm.trigger(ArmedKillTarget::Window(win_id), now) {
+        match self.kill_arm.trigger(self.window_kill_target(win_id), now) {
             KillArmOutcome::Armed(_) => {
                 let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
                 tracing::info!(
@@ -1136,6 +1148,36 @@ mod tests {
         assert!(app.wm.windows.contains_key(&win));
         let err = app.diagnostics.last_error().unwrap_or_default().to_owned();
         assert!(err.contains("nowhere/agents"), "{err}");
+    }
+
+    #[test]
+    fn mod_x_on_a_terminal_and_its_dock_row_arm_one_kill() {
+        let dir = private_dir("kill-arm-one");
+        let mut app = test_app(&dir.0);
+        let group = app.terms.local.clone();
+        let (win, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t1".into(),
+                None,
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("a window");
+        assert_eq!(app.wm.seat.keyboard_focus, Some(win));
+        app.trigger_kill_focused_window();
+        let terminal = ArmedKillTarget::Terminal(group.clone(), "t1".into());
+        let now = Instant::now();
+        assert_eq!(app.kill_arm.armed_target(now), Some(&terminal));
+        // The window's slab shows the arm, and so does the terminal's dock row.
+        assert!(app.kill_arm.progress(&app.window_kill_target(win), now) > 0.0);
+        assert!(app.kill_arm.terminal_progress(&group, "t1", now) > 0.0);
+        // The dock row's × confirms it rather than arming a second kill.
+        app.trigger_kill_hidden_terminal(&format!("{}/t1", group_key(&group)));
+        assert_eq!(app.kill_arm.armed_target(Instant::now()), None);
+        let err = app.diagnostics.last_error().unwrap_or_default();
+        assert!(err.contains("nowhere"), "a kill was asked: {err}");
     }
 
     fn terminal_id(app: &StageApp, sid: SurfaceId) -> String {
