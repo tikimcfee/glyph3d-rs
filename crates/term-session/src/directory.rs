@@ -91,6 +91,8 @@ struct State {
     done: Vec<Done>,
     captured: Vec<Captured>,
     next_ticket: u64,
+    /// The last [`Place::generation`] handed out.
+    next_generation: u64,
     /// Ends the local group discovery thread when dropped.
     groups_watch: Option<WatchWake>,
 }
@@ -98,6 +100,9 @@ struct State {
 /// The directory's side of one namespace. `hub` is `Some` exactly while the namespace is `Live`.
 #[derive(Default)]
 struct Place {
+    /// Which `watch` made this place; its controller passes it back, so a controller of an
+    /// earlier place under the same key (a group that ended and came back) changes nothing.
+    generation: u64,
     hub: Option<SessionHub>,
     /// Counts connections, so a refresh finishing late cannot touch a newer one.
     conn: u64,
@@ -506,12 +511,9 @@ impl Shared {
 
     /// Numbers the attempt about to begin and takes the start request for it; `None` once
     /// closed.
-    fn begin_attempt(&self, key: &Target) -> Option<(u64, bool)> {
+    fn begin_attempt(&self, key: &Target, generation: u64) -> Option<(u64, bool)> {
         let mut st = self.lock();
-        if st.closed {
-            return None;
-        }
-        let place = st.places.get_mut(key)?;
+        let place = st.place(key, generation)?;
         place.attempts_begun += 1;
         Some((
             place.attempts_begun,
@@ -519,19 +521,24 @@ impl Shared {
         ))
     }
 
-    /// The namespace is live on `hub`; `false` once closed (the caller drops `hub`).
-    fn go_live(&self, key: &Target, hub: &SessionHub, terms: Vec<TermInfo>, attempt: u64) -> bool {
+    /// The namespace is live on `hub`; `false` once closed or replaced (the caller drops `hub`).
+    fn go_live(
+        &self,
+        key: &Target,
+        generation: u64,
+        hub: &SessionHub,
+        terms: Vec<TermInfo>,
+        attempt: u64,
+    ) -> bool {
         let changed = {
             let mut st = self.lock();
-            if st.closed {
-                return false;
-            }
-            if st.suspended {
-                hub.send_suspend_all(true);
-            }
-            let Some(place) = st.places.get_mut(key) else {
+            let suspended = st.suspended;
+            let Some(place) = st.place(key, generation) else {
                 return false;
             };
+            if suspended {
+                hub.send_suspend_all(true);
+            }
             place.hub = Some(hub.clone());
             place.conn += 1;
             place.attempt_done = attempt;
@@ -542,14 +549,11 @@ impl Shared {
     }
 
     /// The namespace is down. A "not running" failure keeps an earlier `Down` reason, which says
-    /// more. `false` once closed.
-    fn go_down(&self, key: &Target, err: &Error, attempt: Option<u64>) -> bool {
+    /// more. `false` once closed or replaced.
+    fn go_down(&self, key: &Target, generation: u64, err: &Error, attempt: Option<u64>) -> bool {
         let changed = {
             let mut st = self.lock();
-            if st.closed {
-                return false;
-            }
-            let Some(place) = st.places.get_mut(key) else {
+            let Some(place) = st.place(key, generation) else {
                 return false;
             };
             place.hub = None;
@@ -564,11 +568,11 @@ impl Shared {
         true
     }
 
-    /// Applies one follow event to a live namespace; `false` once closed.
-    fn edit(&self, key: &Target, edit: Edit) -> bool {
+    /// Applies one follow event to a live namespace; `false` once closed or replaced.
+    fn edit(&self, key: &Target, generation: u64, edit: Edit) -> bool {
         let changed = {
             let mut st = self.lock();
-            if st.closed {
+            if st.place(key, generation).is_none() {
                 return false;
             }
             let Some(NsState::Live(terms)) = st.snapshot.namespaces.get(key) else {
@@ -591,27 +595,23 @@ impl Shared {
     }
 
     /// A started daemon has not bound yet: keep the start request for the next attempt.
-    fn start_pending(&self, key: &Target) -> bool {
+    fn start_pending(&self, key: &Target, generation: u64) -> bool {
         let mut st = self.lock();
-        if st.closed {
+        let Some(place) = st.place(key, generation) else {
             return false;
-        }
-        if let Some(place) = st.places.get_mut(key) {
-            place.start_wanted = true;
-        }
+        };
+        place.start_wanted = true;
         true
     }
 
     /// When a feed ends, a refresh may be replacing it: waits for that refresh and returns its
-    /// follow (`Ok(None)`: no refresh, the feed really ended; `Err`: the directory closed).
-    fn take_handoff(&self, key: &Target) -> Result<Option<TerminalsFollow>, ()> {
+    /// follow (`Ok(None)`: no refresh, the feed really ended; `Err`: the directory closed or the
+    /// place was replaced).
+    fn take_handoff(&self, key: &Target, generation: u64) -> Result<Option<TerminalsFollow>, ()> {
         let mut st = self.lock();
         loop {
-            if st.closed {
+            let Some(place) = st.place(key, generation) else {
                 return Err(());
-            }
-            let Some(place) = st.places.get_mut(key) else {
-                return Ok(None);
             };
             if let Some(follow) = place.handoff.take() {
                 return Ok(Some(follow));
@@ -723,6 +723,18 @@ impl Shared {
     }
 }
 
+impl State {
+    /// The place `generation` made under `key`, unless closed or replaced since.
+    fn place(&mut self, key: &Target, generation: u64) -> Option<&mut Place> {
+        if self.closed {
+            return None;
+        }
+        self.places
+            .get_mut(key)
+            .filter(|p| p.generation == generation)
+    }
+}
+
 fn sorted(mut terms: Vec<TermInfo>) -> Vec<TermInfo> {
     terms.sort_by(|a, b| a.id.cmp(&b.id));
     terms
@@ -734,7 +746,12 @@ fn watch(shared: &Arc<Shared>, key: &Target) {
         if st.closed || st.places.contains_key(key) {
             return;
         }
-        let mut place = Place::default();
+        st.next_generation += 1;
+        let generation = st.next_generation;
+        let mut place = Place {
+            generation,
+            ..Place::default()
+        };
         let state = match key.resolve_socket() {
             Err(err) => NsState::Down(err),
             Ok(socket) => match SocketWatcher::new(socket.clone(), None) {
@@ -745,7 +762,9 @@ fn watch(shared: &Arc<Shared>, key: &Target) {
                     let ctl_socket = socket.clone();
                     let spawned = thread::Builder::new()
                         .name(format!("term-dir:{}", label(key)))
-                        .spawn(move || run_controller(&ctl_shared, &ctl_key, &ctl_socket, watcher));
+                        .spawn(move || {
+                            run_controller(&ctl_shared, &ctl_key, generation, &ctl_socket, watcher);
+                        });
                     match spawned {
                         Ok(_) => {
                             place.nudge = Some(nudge);
@@ -792,34 +811,40 @@ fn link_handler(weak: Weak<Shared>, socket: PathBuf) -> Arc<dyn Fn(BusLinkEvent)
 
 /// One namespace's controller: connect (starting the daemon when asked), follow until the
 /// connection ends, then sleep until the socket changes or a nudge arrives.
-fn run_controller(shared: &Arc<Shared>, key: &Target, socket: &Path, mut watcher: SocketWatcher) {
+fn run_controller(
+    shared: &Arc<Shared>,
+    key: &Target,
+    generation: u64,
+    socket: &Path,
+    mut watcher: SocketWatcher,
+) {
     loop {
         // Armed before connecting, so a daemon binding during the attempt stays queued.
         watcher.arm();
         let sig = path_signature(socket);
-        let Some((attempt, start)) = shared.begin_attempt(key) else {
+        let Some((attempt, start)) = shared.begin_attempt(key, generation) else {
             return;
         };
         match connect(shared, key, start) {
             Ok((hub, mut follow)) => {
-                if !shared.go_live(key, &hub, follow.take_initial(), attempt) {
+                if !shared.go_live(key, generation, &hub, follow.take_initial(), attempt) {
                     hub.shutdown();
                     return;
                 }
-                let Some(err) = follow_until_down(shared, key, &hub, follow) else {
+                let Some(err) = follow_until_down(shared, key, generation, &hub, follow) else {
                     return;
                 };
-                if !shared.go_down(key, &err, None) {
+                if !shared.go_down(key, generation, &err, None) {
                     return;
                 }
             }
             Err(Failure::Error(err)) => {
-                if !shared.go_down(key, &err, Some(attempt)) {
+                if !shared.go_down(key, generation, &err, Some(attempt)) {
                     return;
                 }
             }
             Err(Failure::StartPending) => {
-                if !shared.start_pending(key) {
+                if !shared.start_pending(key, generation) {
                     return;
                 }
             }
@@ -892,6 +917,7 @@ fn connect(
 fn follow_until_down(
     shared: &Shared,
     key: &Target,
+    generation: u64,
     hub: &SessionHub,
     mut follow: TerminalsFollow,
 ) -> Option<Error> {
@@ -913,7 +939,7 @@ fn follow_until_down(
             Err(_) => {
                 // A refresh's reply replaced this feed: everything before it has been applied,
                 // its list comes next, and its feed carries what follows.
-                match shared.take_handoff(key) {
+                match shared.take_handoff(key, generation) {
                     Err(()) => return None,
                     Ok(Some(next)) => {
                         follow = next;
@@ -926,7 +952,7 @@ fn follow_until_down(
                 }
             }
         };
-        if !shared.edit(key, edit) {
+        if !shared.edit(key, generation, edit) {
             return None;
         }
     }
@@ -1021,5 +1047,60 @@ fn run_session_job(
             other => other,
         }
         .map_err(|err| format!("attach {id:?} in {}: {err}", label(key))),
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    fn shared() -> Shared {
+        Shared {
+            options: HubOptions::default(),
+            wake: Arc::new(|| {}),
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Makes a place under `key` as `watch` does; returns its generation.
+    fn place_at(sh: &Shared, key: &Target) -> u64 {
+        let mut st = sh.lock();
+        st.next_generation += 1;
+        let generation = st.next_generation;
+        st.places.insert(
+            key.clone(),
+            Place {
+                generation,
+                ..Place::default()
+            },
+        );
+        Shared::publish(&mut st, key, NsState::Connecting);
+        generation
+    }
+
+    fn state(sh: &Shared, key: &Target) -> Option<NsState> {
+        sh.lock().snapshot.namespaces.get(key).cloned()
+    }
+
+    /// A group that ends and comes back fast gets a new place; its old controller, finishing
+    /// late, changes nothing there and is told to stop.
+    #[test]
+    fn a_replaced_places_old_controller_changes_nothing() {
+        let sh = shared();
+        let key = Target::Socket("/nonexistent/g3d-gen.sock".into());
+        let old = place_at(&sh, &key);
+        assert!(sh.begin_attempt(&key, old).is_some());
+        sh.lock().places.remove(&key);
+        let new = place_at(&sh, &key);
+        let err = Error::Start("the old connection ended".into());
+        assert!(!sh.go_down(&key, old, &err, Some(1)));
+        assert!(!sh.edit(&key, old, Edit::Remove("t1".into())));
+        assert!(!sh.start_pending(&key, old));
+        assert!(sh.begin_attempt(&key, old).is_none());
+        assert!(sh.take_handoff(&key, old).is_err());
+        assert_eq!(state(&sh, &key), Some(NsState::Connecting));
+        assert!(sh.go_down(&key, new, &err, None));
+        assert!(matches!(state(&sh, &key), Some(NsState::Down(_))));
     }
 }
