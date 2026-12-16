@@ -78,7 +78,7 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 | Terminals and their screens | `g3d-termd`, one daemon per group | `TerminalDirectory` snapshot (read-only) |
 | Groups (namespaces) | each `g3d-termd`; the bus for which hosts serve which groups | the same snapshot |
 | Windows and layout | `glyph-host` (`WmState`), saved by `state_store.rs` | the state file |
-| Dock | `glyph-host/src/dock.rs`, saved in the state file | none |
+| Dock | `glyph-host/src/dock.rs`, saved in stage.json | none |
 | Settings | `glyph-host/src/live_config.rs`, saved in stage.json | none |
 | Fleet (agents, tasks) | the rmuxai bus | `fleet_client::Fleet` snapshot (read-only) |
 
@@ -87,17 +87,19 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 - One Stage runs per group: a lock beside the group's state file; a second Stage exits.
 - The state file is `<state dir>/glyph-stage/state-<group>.json` (`state_store::default_state_path`).
   stage.json is `$XDG_CONFIG_HOME/glyph3d/stage.json` by default.
-- stage.json changes only when a person saves Settings, or on `stagectl config patch --persist`.
-  An unknown key is reported by name and skipped; a file that cannot be read blocks saving.
-- Every wait is on a socket, channel or file watch. Nothing polls or sleeps.
+- stage.json changes when a person saves Settings, on `stagectl config patch --persist`, and
+  when the dock changes. A file that cannot be read or parsed blocks saving.
+- Waits are on sockets, channels and file watches. Nothing polls.
 
 Decided and still landing (check the code before relying on these):
 - The dock lists every group, live, with its terminals; click one to open it. A whole group
   can be stopped from the list (`stagectl stop-group`), with the same two-step confirm as
   killing a terminal. Groups on other hosts are listed under their host.
-- New terminals go in group `default`; Stage starts in `default`.
-- The dock is saved in the state file only, never in stage.json. Today boot still moves it
-  into stage.json (`app/boot.rs`).
+- New terminals go in group `default`; Stage starts in `default` (today: `rs-stage`).
+- The dock is UI state: the state file alone holds it, and stage.json changes only when a
+  person saves Settings or on `config patch --persist`. Today the dock lives in stage.json.
+- An unknown key in stage.json is reported by name and skipped; every other setting loads.
+  Today the whole file is refused.
 - SIGTERM and SIGINT end Stage the same way closing its window does.
 
 ## How a terminal reaches the screen
