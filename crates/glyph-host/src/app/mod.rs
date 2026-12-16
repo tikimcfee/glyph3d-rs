@@ -24,25 +24,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::Vec2;
-use glyph_compose::{
-    ComposeFrame, HudLayerDraw, SceneDump, StageCompositor, StageTarget, SurfaceOverlay,
-    WindowContent, WindowDraw,
-};
+use glyph_compose::{SceneDump, StageCompositor};
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{
     CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
     build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
-    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, ThemeTokens, TitleBarModel,
-    UiDrawList, UiTemplate,
+    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, ThemeTokens, UiDrawList,
+    UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
     OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState,
     WorkspaceId,
 };
-use term_cells::Screen;
 use term_session::{DaemonEvent, TermInfo};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -70,20 +66,18 @@ use crate::keybinds::{KeybindAction, KeybindRegistry};
 use crate::kill_arm::{ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
-    read_bounded_regular_file, reject_symlink_leaf, save_live_config, ShaderFileChange,
-    StageConfigPatch, StageLiveConfig, StageWatchers,
+    read_bounded_regular_file, save_live_config, ShaderFileChange, StageConfigPatch,
+    StageLiveConfig, StageWatchers,
 };
-use crate::metrics::{
-    FramePhases, InspectInputs, InspectTelemetry, StageDiagnostics, StageMetrics,
-};
+use crate::metrics::{StageDiagnostics, StageMetrics};
 use crate::palette::{running_app_command, CommandPalette, PaletteCommand, PaletteOutcome};
 use crate::plugin::{PluginConfig, PluginFileWatcher, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
 use crate::providers::terminal::{nested_wayland_terminal_env, resolve_bus_stream_socket};
 use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
 use crate::providers::{
-    spawn_remote_tty, ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts,
-    RemoteStreamProvider, Scene3DProvider, TerminalHub, WaylandManager, WaylandSurfaceProvider,
+    spawn_remote_tty, ExternalRingProvider, FrameRingManager, HostProvider, Scene3DProvider,
+    TerminalHub, WaylandManager, WaylandSurfaceProvider,
 };
 use crate::screens::{default_camera_for_viewport, ScreenSet};
 use crate::settings::{SettingsOutcome, SettingsWindow};
@@ -96,9 +90,7 @@ use crate::{StageModKey, StageOptions};
 
 use self::config::default_live_config_path;
 use self::hud::OutputHudIds;
-use self::templates::{
-    consume_probe_redraw_gate, keep_template_cards, RegisteredProbe, RenderedTemplate,
-};
+use self::templates::{keep_template_cards, RegisteredProbe, RenderedTemplate};
 use self::terminals::{collect_local_agent_palette_jumps, local_terminal_badge};
 
 /// User events waking the `winit` event loop from background threads (zero polling).

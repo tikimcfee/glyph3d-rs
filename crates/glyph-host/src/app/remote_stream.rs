@@ -1,6 +1,9 @@
 //! Remote pixel streams: opening a `RemoteStreamProvider` window.
 
-use super::*;
+use glyph_wm::{SurfaceId, WindowId};
+
+use super::StageApp;
+use crate::providers::{HostProvider, RemoteStreamProvider};
 
 impl StageApp {
     pub(super) fn connect_remote_stream(

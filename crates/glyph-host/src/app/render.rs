@@ -1,7 +1,25 @@
 //! Drawing a frame: provider pixel uploads, per-output window preparation, render and
 //! capture.
 
-use super::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use glyph_compose::{
+    ComposeFrame, HudLayerDraw, StageTarget, SurfaceOverlay, WindowContent, WindowDraw,
+};
+use glyph_ui::{TitleBarModel, UiDrawList};
+use glyph_wm::{CameraProjection, OutputId, WindowId, WorkspaceId};
+use term_cells::Screen;
+
+use super::templates::consume_probe_redraw_gate;
+use super::terminals::local_terminal_badge;
+use super::StageApp;
+use crate::input::HudHitRegion;
+use crate::live_config::reject_symlink_leaf;
+use crate::metrics::FramePhases;
+use crate::providers::HostProvider;
+use crate::screens::default_camera_for_viewport;
 
 pub(super) fn verify_capture_target_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
