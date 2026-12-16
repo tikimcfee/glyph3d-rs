@@ -89,6 +89,45 @@ fn tone_color(t: Tone) -> [f32; 4] {
     }
 }
 
+/// Where the rail, the list and the detail pane go in a `w`×`h` window. Narrow windows
+/// (a Stage tile) get a compact rail and the detail under the list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub rail_w: f32,
+    pub list: [f32; 4],
+    pub detail: Option<[f32; 4]>,
+}
+
+impl Layout {
+    pub fn new((w, h): (f32, f32), has_detail: bool) -> Layout {
+        let rail_w = if w < 1100.0 { 64.0 } else { RAIL_W };
+        let (x, y) = (rail_w + PAD, LIST_TOP - 32.0);
+        let (cw, ch) = (w - x - PAD, h - y - FOOTER_H - 8.0);
+        if !has_detail {
+            return Layout {
+                rail_w,
+                list: [x, y, cw, ch],
+                detail: None,
+            };
+        }
+        if cw >= 900.0 {
+            let list_w = (cw * 0.58).floor();
+            Layout {
+                rail_w,
+                list: [x, y, list_w, ch],
+                detail: Some([x + list_w + PAD, y, cw - list_w - PAD, ch]),
+            }
+        } else {
+            let list_h = (ch * 0.55).floor();
+            Layout {
+                rail_w,
+                list: [x, y, cw, list_h],
+                detail: Some([x, y + list_h + 12.0, cw, ch - list_h - 12.0]),
+            }
+        }
+    }
+}
+
 /// The first row shown, so the selected one stays in view.
 pub fn first_row(selected: usize, total: usize, visible: usize) -> usize {
     selected
@@ -110,61 +149,42 @@ pub fn screen(
         text_z: 2.0,
     };
     pen.rect([0.0, 0.0, w, h], BG, 0.0, 0.0);
-    rail(&mut pen, model, nav, h);
-
     let tab = nav.tab();
-    let x0 = RAIL_W + PAD;
-    let has_detail = tab != Tab::Usage;
-    let list_w = if has_detail {
-        ((w - x0 - PAD) * 0.58).floor()
-    } else {
-        w - x0 - PAD
-    };
+    let at = Layout::new((w, h), tab != Tab::Usage);
+    rail(&mut pen, model, nav, at.rail_w, h);
+    let x0 = at.rail_w + PAD;
 
     // Title, host chip and search field.
-    pen.text(x0, 26.0, tab.label(), INK, 26.0, list_w);
-    let host = format!(
-        "host  {}",
-        nav.filter.host.as_deref().unwrap_or("all hosts")
-    );
+    pen.text(x0, 26.0, tab.label(), INK, 26.0, at.list[2]);
+    let host = nav.filter.host.as_deref().unwrap_or("all hosts");
     let chip_w = pen.char_w(13.0) * host.chars().count() as f32 + 24.0;
     let chip = [w - PAD - chip_w, 28.0, chip_w, 28.0];
     pen.rect(chip, PANEL, 14.0, 1.0);
-    pen.text(chip[0] + 12.0, 34.0, &host, INK, 13.0, chip_w);
+    pen.text(chip[0] + 12.0, 34.0, host, INK, 13.0, chip_w);
     pen.hit("host".into(), chip);
-    let search_w = 300.0f32.min(w - x0 - chip_w - PAD * 3.0 - 160.0).max(120.0);
-    let search = [chip[0] - search_w - 12.0, 28.0, search_w, 28.0];
-    pen.rect(search, if nav.searching { PANEL } else { RAIL }, 14.0, 1.0);
-    let (search_text, search_ink) = match (nav.searching, nav.filter.text.is_empty()) {
-        (true, _) => (format!("{}▏", nav.filter.text), INK),
-        (false, true) => ("/  filter".to_string(), MUTED),
-        (false, false) => (nav.filter.text.clone(), INK),
-    };
-    pen.text(
-        search[0] + 12.0,
-        34.0,
-        &search_text,
-        search_ink,
-        13.0,
-        search_w - 24.0,
-    );
-    pen.hit("search".into(), search);
+    let title_w = pen.char_w(26.0) * tab.label().len() as f32 + PAD;
+    let search_w = 300.0f32.min(chip[0] - x0 - title_w - 12.0);
+    if search_w > 80.0 {
+        let search = [chip[0] - search_w - 12.0, 28.0, search_w, 28.0];
+        pen.rect(search, if nav.searching { PANEL } else { RAIL }, 14.0, 1.0);
+        let (search_text, search_ink) = match (nav.searching, nav.filter.text.is_empty()) {
+            (true, _) => (format!("{}▏", nav.filter.text), INK),
+            (false, true) => ("/  filter".to_string(), MUTED),
+            (false, false) => (nav.filter.text.clone(), INK),
+        };
+        pen.text(
+            search[0] + 12.0,
+            34.0,
+            &search_text,
+            search_ink,
+            13.0,
+            search_w - 24.0,
+        );
+        pen.hit("search".into(), search);
+    }
 
-    list(
-        &mut pen,
-        nav,
-        rows,
-        [x0, LIST_TOP - 32.0, list_w, h - LIST_TOP - FOOTER_H + 16.0],
-    );
-
-    if has_detail {
-        let dx = x0 + list_w + PAD;
-        let panel = [
-            dx,
-            LIST_TOP - 32.0,
-            w - dx - PAD,
-            h - LIST_TOP - FOOTER_H + 16.0,
-        ];
+    list(&mut pen, nav, rows, at.list);
+    if let Some(panel) = at.detail {
         let item = nav.selected(rows).and_then(|i| rows[i].item());
         detail(&mut pen, model, item, panel, now);
     }
@@ -176,18 +196,34 @@ pub fn screen(
     pen.dl
 }
 
-fn rail(pen: &mut Pen, model: &Model, nav: &Nav, h: f32) {
-    pen.rect([0.0, 0.0, RAIL_W, h], RAIL, 0.0, 0.5);
-    pen.text(PAD, 28.0, "Agent Manager", INK, 17.0, RAIL_W - PAD);
+fn rail(pen: &mut Pen, model: &Model, nav: &Nav, rail_w: f32, h: f32) {
+    let compact = rail_w < RAIL_W;
+    pen.rect([0.0, 0.0, rail_w, h], RAIL, 0.0, 0.5);
+    if !compact {
+        pen.text(PAD, 28.0, "Agent Manager", INK, 17.0, rail_w - PAD);
+    }
     for (i, tab) in Tab::ALL.into_iter().enumerate() {
         let y = 84.0 + i as f32 * 44.0;
-        let r = [12.0, y, RAIL_W - 24.0, 36.0];
+        let r = [8.0, y, rail_w - 16.0, 36.0];
         let on = i == nav.tab_index;
         if on {
             pen.rect(r, PANEL, 8.0, 1.0);
-            pen.rect([12.0, y + 8.0, 3.0, 20.0], ACCENT, 1.5, 1.5);
+            pen.rect([8.0, y + 8.0, 3.0, 20.0], ACCENT, 1.5, 1.5);
         }
-        pen.text(28.0, y + 9.0, &(i + 1).to_string(), MUTED, 14.0, 20.0);
+        pen.hit(format!("tab:{i}"), r);
+        if compact {
+            let label = &tab.label()[..2];
+            pen.text(
+                18.0,
+                y + 9.0,
+                label,
+                if on { INK } else { MUTED },
+                15.0,
+                30.0,
+            );
+            continue;
+        }
+        pen.text(24.0, y + 9.0, &(i + 1).to_string(), MUTED, 14.0, 20.0);
         pen.text(
             50.0,
             y + 8.0,
@@ -198,8 +234,7 @@ fn rail(pen: &mut Pen, model: &Model, nav: &Nav, h: f32) {
         );
         let n = pages::count(model, tab);
         let nw = pen.char_w(13.0) * n.chars().count() as f32;
-        pen.text(RAIL_W - 28.0 - nw, y + 10.0, &n, MUTED, 13.0, nw + 2.0);
-        pen.hit(format!("tab:{i}"), r);
+        pen.text(rail_w - 28.0 - nw, y + 10.0, &n, MUTED, 13.0, nw + 2.0);
     }
 }
 
@@ -211,14 +246,12 @@ fn list(pen: &mut Pen, nav: &Nav, rows: &[Row], [x, y, w, h]: [f32; 4]) {
     let mut at = 12.0;
     for (label, chars) in tab.columns() {
         xs.push(at);
-        pen.text(
-            x + at,
-            y + 6.0,
-            label,
-            MUTED,
-            12.0,
-            (*chars as f32).max(8.0) * cw,
-        );
+        let room = if *chars == 0 {
+            w - at
+        } else {
+            *chars as f32 * cw
+        };
+        pen.text(x + at, y + 6.0, label, MUTED, 12.0, room.min(w - 12.0 - at));
         at += *chars as f32 * cw;
     }
     pen.rect([x, y + 26.0, w, 1.0], LINE, 0.0, 1.0);
@@ -264,14 +297,21 @@ fn list(pen: &mut Pen, nav: &Nav, rows: &[Row], [x, y, w, h]: [f32; 4]) {
                 }
                 pen.hit(format!("row:{i}"), r);
                 for (c, cell) in cells.iter().enumerate() {
-                    let Some(&cx) = xs.get(c) else { break };
-                    let end = xs.get(c + 1).map_or(w - 12.0, |nx| nx - cw);
-                    let color = if c == 0 || c == 4 {
-                        INK
-                    } else {
-                        tone_color(*tone)
+                    let Some(&cx) = xs.get(c).filter(|&&cx| cx < w - 12.0 - cw) else {
+                        break;
                     };
-                    let color = if *tone == Tone::Muted { MUTED } else { color };
+                    // A cell runs on to the next column that has text.
+                    let next = (c + 1..cells.len()).find(|&n| !cells[n].is_empty());
+                    let end = next
+                        .and_then(|n| xs.get(n))
+                        .map_or(w - 12.0, |nx| nx - cw)
+                        .min(w - 12.0);
+                    let toned = c > 0 && tab.status_column().is_none_or(|s| s == c);
+                    let color = match tone {
+                        Tone::Muted => MUTED,
+                        t if toned => tone_color(*t),
+                        _ => INK,
+                    };
                     pen.text(x + cx, ry + 6.0, cell, color, TEXT_PX, end - cx);
                 }
                 if let (Some(share), Some(&bx)) = (bar, xs.get(2)) {
@@ -363,10 +403,16 @@ fn footer(pen: &mut Pen, model: &Model, nav: &Nav, (w, h): (f32, f32)) {
     } else {
         model.status_line()
     };
-    pen.text(RAIL_W + PAD, y + 8.0, &left, MUTED, 13.0, w * 0.45);
+    let x = Layout::new((w, h), false).rail_w + PAD;
     let keys = "↑↓ move   1–5 page   / filter   h host   a/d answer   q quit";
     let kw = pen.char_w(13.0) * keys.chars().count() as f32;
-    pen.text(w - PAD - kw, y + 8.0, keys, MUTED, 13.0, kw + 4.0);
+    let room = w - x - PAD - kw - PAD;
+    if room > 200.0 {
+        pen.text(w - PAD - kw, y + 8.0, keys, MUTED, 13.0, kw + 4.0);
+        pen.text(x, y + 8.0, &left, MUTED, 13.0, room);
+    } else {
+        pen.text(x, y + 8.0, &left, MUTED, 13.0, w - x - PAD);
+    }
 }
 
 fn confirm(pen: &mut Pen, question: &str, command: &str, (w, h): (f32, f32)) {

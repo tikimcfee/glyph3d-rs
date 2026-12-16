@@ -172,10 +172,18 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                             note: format!("{live} agents"),
                         });
                     }
-                    AgentLine::Note { host, text } if host_ok(*host) => out.push(Row::Heading {
-                        text: view.hosts[*host].host.clone(),
-                        note: text.clone(),
-                    }),
+                    AgentLine::Note { host, text } if host_ok(*host) => {
+                        let name = &view.hosts[*host].host;
+                        match out.last_mut() {
+                            Some(Row::Heading { text: t, note }) if t == name => {
+                                *note = text.clone()
+                            }
+                            _ => out.push(Row::Heading {
+                                text: name.clone(),
+                                note: text.clone(),
+                            }),
+                        }
+                    }
                     AgentLine::Agent { host, agent, depth } if host_ok(*host) => {
                         let c = agents::cells(view, *host, *agent, *depth);
                         let live = view.hosts[*host].agents[*agent].live;

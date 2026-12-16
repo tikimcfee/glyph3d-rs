@@ -146,37 +146,13 @@ impl Window {
     }
 }
 
-/// Draws each page (and the approve confirmation) offscreen into `dir` as PNGs.
+/// Draws each page (and the approve confirmation, a host filter and a narrow window, the
+/// size of a Stage tile) offscreen into `dir` as PNGs.
 pub fn shots(mut app: App, dir: &Path) -> Result<(), String> {
-    const W: u32 = 1600;
-    const H: u32 = 1000;
-    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let gpu = pollster::block_on(glyph_gpu::init(None));
-    let (mut comp, aspect) = compositor(&gpu, FORMAT);
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("agent-manager shot"),
-        size: wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&Default::default());
-    let depth = create_depth(&gpu.device, STAGE_DEPTH_FORMAT, W, H);
-    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("agent-manager shot readback"),
-        size: u64::from(W * H * 4),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut pages: Vec<(String, Vec<Key>)> = Tab::ALL
+    let (mut comp, aspect) = compositor(&gpu, SHOT_FORMAT);
+    let mut pages: Vec<(String, Vec<Key>, (u32, u32))> = Tab::ALL
         .iter()
         .enumerate()
         .map(|(i, t)| {
@@ -184,73 +160,110 @@ pub fn shots(mut app: App, dir: &Path) -> Result<(), String> {
             (
                 t.label().to_lowercase(),
                 vec![Key::Char(n), Key::Down, Key::Down],
+                (1600, 1000),
             )
         })
         .collect();
-    // An agent waiting for a person, with its confirmation open.
-    pages.push((
-        "approve".into(),
-        vec![
-            Key::Char('1'),
-            Key::Char('/'),
-            Key::Char('w'),
-            Key::Char('a'),
-            Key::Char('i'),
-            Key::Char('t'),
-            Key::Enter,
-            Key::Char('a'),
-        ],
-    ));
-    pages.push((
-        "filtered".into(),
-        vec![Key::Escape, Key::Escape, Key::Char('2'), Key::Char('h')],
-    ));
-    for (name, keys) in pages {
+    let type_wait: Vec<Key> = "/wait".chars().map(Key::Char).collect();
+    let approve = [
+        vec![Key::Char('1')],
+        type_wait,
+        vec![Key::Enter, Key::Char('a')],
+    ]
+    .concat();
+    pages.push(("approve".into(), approve, (1600, 1000)));
+    let filtered = vec![Key::Escape, Key::Escape, Key::Char('3'), Key::Char('h')];
+    pages.push(("filtered".into(), filtered, (1600, 1000)));
+    let narrow = vec![
+        Key::Char('h'),
+        Key::Char('h'),
+        Key::Char('h'),
+        Key::Char('1'),
+    ];
+    pages.push(("narrow".into(), narrow, (720, 960)));
+    for (name, keys, size) in pages {
         for k in keys {
             app.key(k);
         }
-        let dl = app.draw((W as f32, H as f32), aspect);
-        let target = StageTarget {
-            color_view: &view,
-            depth_view: &depth,
-            color_format: FORMAT,
-            width: W,
-            height: H,
-            scale_factor: 1.0,
-        };
-        render(&mut comp, &gpu, &dl, target, 1.0);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(W * 4),
-                    rows_per_image: Some(H),
-                },
-            },
-            wgpu::Extent3d {
-                width: W,
-                height: H,
-                depth_or_array_layers: 1,
-            },
-        );
-        gpu.queue.submit([enc.finish()]);
-        let slice = buf.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        gpu.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| format!("gpu wait: {e}"))?;
-        let pixels = slice
-            .get_mapped_range()
-            .map_err(|e| format!("map: {e:?}"))?
-            .to_vec();
-        buf.unmap();
+        let dl = app.draw((size.0 as f32, size.1 as f32), aspect);
         let path = dir.join(format!("{name}.png"));
-        image::save_buffer(&path, &pixels, W, H, image::ExtendedColorType::Rgba8)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        capture(&gpu, &mut comp, &dl, size, &path)?;
         println!("{}", path.display());
     }
     Ok(())
+}
+
+const SHOT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+fn capture(
+    gpu: &GpuContext,
+    comp: &mut StageCompositor,
+    dl: &UiDrawList,
+    (w, h): (u32, u32),
+    path: &Path,
+) -> Result<(), String> {
+    let size = wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+    };
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("agent-manager shot"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SHOT_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let depth = create_depth(&gpu.device, STAGE_DEPTH_FORMAT, w, h);
+    // Rows of a texture copy are padded to 256 bytes.
+    let row = (w * 4).div_ceil(256) * 256;
+    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("agent-manager shot readback"),
+        size: u64::from(row * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let target = StageTarget {
+        color_view: &view,
+        depth_view: &depth,
+        color_format: SHOT_FORMAT,
+        width: w,
+        height: h,
+        scale_factor: 1.0,
+    };
+    render(comp, gpu, dl, target, 1.0);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(h),
+            },
+        },
+        size,
+    );
+    gpu.queue.submit([enc.finish()]);
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("gpu wait: {e}"))?;
+    let padded = slice
+        .get_mapped_range()
+        .map_err(|e| format!("map: {e:?}"))?
+        .to_vec();
+    let pixels: Vec<u8> = padded
+        .chunks(row as usize)
+        .flat_map(|r| &r[..(w * 4) as usize])
+        .copied()
+        .collect();
+    image::save_buffer(path, &pixels, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }

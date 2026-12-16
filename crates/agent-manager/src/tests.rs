@@ -186,3 +186,21 @@ fn every_page_draws_rows_and_a_detail_and_keeps_the_selection_in_view() {
     assert_eq!(draw::first_row(99, 100, 20), 80);
     assert_eq!(draw::first_row(5, 3, 20), 0);
 }
+
+#[test]
+fn wide_windows_put_the_detail_beside_the_list_and_narrow_ones_under_it() {
+    let wide = draw::Layout::new((1600.0, 1000.0), true);
+    let [lx, ly, lw, _] = wide.list;
+    let d = wide.detail.unwrap();
+    assert!(d[0] >= lx + lw && d[1] == ly, "beside: {wide:?}");
+    assert!(d[0] + d[2] <= 1600.0);
+
+    let narrow = draw::Layout::new((720.0, 960.0), true);
+    assert!(narrow.rail_w < wide.rail_w);
+    let [_, ly, _, lh] = narrow.list;
+    let d = narrow.detail.unwrap();
+    assert!(d[1] >= ly + lh && d[1] + d[3] <= 960.0, "under: {narrow:?}");
+
+    let usage = draw::Layout::new((1600.0, 1000.0), false);
+    assert!(usage.detail.is_none() && usage.list[2] > wide.list[2]);
+}
