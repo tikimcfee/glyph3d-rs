@@ -224,8 +224,10 @@ impl StageApp {
         }
         self.terms.boot = Some(BootPending {
             saved: saved_termd_ids,
+            asked_daemon: false,
         });
         self.terms.dir.watch(&local);
+        self.terms.dir.watch_local_groups(None);
 
         // Optionally open an initial 3D Repo window right next to the terminals.
         if let Some(repo_dir) = self.opts.repo_dir.clone() {

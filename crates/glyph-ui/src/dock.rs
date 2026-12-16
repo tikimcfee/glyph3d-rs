@@ -81,7 +81,7 @@ pub struct DockSurfaceEntry {
     pub kill_armed_progress: f32,
 }
 
-/// One live detached `g3d-termd` terminal shown in the dock sidebar's `HIDDEN` section.
+/// One row of the dock sidebar's `GROUPS` list: a group's header or one of its terminals.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DockHiddenTerminalEntry {
     /// Stable `g3d-termd` session identifier (used in `dock:attach:<id>` and `dock:kill_hidden:<id>`).
@@ -97,6 +97,13 @@ pub struct DockHiddenTerminalEntry {
     /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
     #[serde(default)]
     pub kill_armed_progress: f32,
+    /// The terminal has a window.
+    #[serde(default)]
+    pub open: bool,
+    /// `Some(folded)`: this row is a group's header (`termd_id` is the group, `subtitle` its
+    /// count or why it is down), not a terminal.
+    #[serde(default)]
+    pub group: Option<bool>,
 }
 
 /// Visible row capacities reported by [`build_dock_sidebar_with_capacities`].
@@ -729,7 +736,7 @@ pub fn build_dock_sidebar_with_capacities(
             let hidden_h = if desired_open + desired_hidden <= boxes_budget {
                 desired_hidden.clamp(min_hidden_box, max_hidden)
             } else {
-                let share = (boxes_budget * 0.42).max(min_hidden_box);
+                let share = (boxes_budget * 0.62).max(min_hidden_box);
                 let spare_after_open =
                     (boxes_budget - desired_open.max(min_open_box)).max(min_hidden_box);
                 desired_hidden
@@ -1136,7 +1143,7 @@ pub fn build_dock_sidebar_with_capacities(
             let h_meta_w = approx_text_width(&hidden_meta, caption_px);
             dl.texts.push(UiText {
                 pos: [content_x, hidden_header_y],
-                text: "HIDDEN".to_owned(),
+                text: "GROUPS".to_owned(),
                 color: theme.text_muted.0,
                 font_px: caption_px,
                 max_width: Some((cw - h_meta_w - 6.0).max(0.0)),
@@ -1183,8 +1190,15 @@ pub fn build_dock_sidebar_with_capacities(
                     } else {
                         0.0
                     };
+                    let header = entry.group.is_some();
                     let (rfill, rborder, bw) = if armed_progress > 0.0 {
                         ([0.95, 0.22, 0.12, 0.30], [0.98, 0.48, 0.14, 1.0], 1.75)
+                    } else if header {
+                        (
+                            theme.bg_bar.with_alpha(0.95).0,
+                            theme.accent.with_alpha(0.45).0,
+                            1.0,
+                        )
                     } else {
                         (
                             theme.bg_panel.with_alpha(0.75).0,
@@ -1219,19 +1233,27 @@ pub fn build_dock_sidebar_with_capacities(
                     }
 
                     // Row click re-attaches live PTY; kill button pushed after so it wins hit_test.
+                    // A header folds its group; its kill button stops the whole group.
+                    let (row_hit, kill_hit) = if header {
+                        ("dock:group", "dock:stop_group")
+                    } else {
+                        ("dock:attach", "dock:kill_hidden")
+                    };
                     dl.hit_boxes.push(UiHitBox {
-                        id: format!("dock:attach:{}", entry.termd_id),
+                        id: format!("{row_hit}:{}", entry.termd_id),
                         rect: rr,
                     });
 
-                    // Subtle muted left bar (amber when armed for permanent kill).
-                    if rr[2] > 12.0 && rr[3] > 8.0 {
+                    // Left bar: accent when the terminal has a window, amber when armed.
+                    if !header && rr[2] > 12.0 && rr[3] > 8.0 {
                         let strip = [rr[0] + 2.5, rr[1] + 5.0, 2.5, (rr[3] - 10.0).max(2.0)];
                         if let Some(sr) = clip_to_bounds(strip, bounds) {
                             dl.rects.push(UiRect {
                                 rect: sr,
                                 fill: if armed_progress > 0.0 {
                                     [1.0, 0.72, 0.12, 1.0]
+                                } else if entry.open {
+                                    theme.accent.0
                                 } else {
                                     theme.text_muted.with_alpha(0.45).0
                                 },
@@ -1300,7 +1322,7 @@ pub fn build_dock_sidebar_with_capacities(
                                 z: 0.25,
                             });
                             dl.hit_boxes.push(UiHitBox {
-                                id: format!("dock:kill_hidden:{}", entry.termd_id),
+                                id: format!("{kill_hit}:{}", entry.termd_id),
                                 rect: kr,
                             });
                         }
@@ -1346,14 +1368,18 @@ pub fn build_dock_sidebar_with_capacities(
                     // Title + optional muted CWD subtitle stacked cleanly inside row.
                     let title_w = (right_cursor - left_cursor).max(0.0);
                     if title_w > 6.0 {
-                        let title_text = if entry.title.trim().is_empty() {
+                        let title_text = if let Some(folded) = entry.group {
+                            let mark = if folded { "+" } else { "-" };
+                            format!("{mark} {}  ({})", entry.title, entry.subtitle.trim())
+                        } else if entry.title.trim().is_empty() {
                             entry.termd_id.clone()
                         } else {
                             entry.title.clone()
                         };
                         let sub = entry.subtitle.trim();
-                        let two_line = !sub.is_empty() && rr[3] >= small_px + caption_px + 4.0;
-                        let title_color = if armed_progress > 0.0 {
+                        let two_line =
+                            !header && !sub.is_empty() && rr[3] >= small_px + caption_px + 4.0;
+                        let title_color = if armed_progress > 0.0 || header || entry.open {
                             theme.text_primary.0
                         } else {
                             theme.text_primary.with_alpha(0.76).0
@@ -1844,6 +1870,8 @@ mod tests {
                 subtitle: format!("~/dev/proj-{i}"),
                 status_badge: (i == 0).then(|| ("WAIT".into(), [0.95, 0.75, 0.2, 1.0])),
                 kill_armed_progress: if i == 1 { 0.55 } else { 0.0 },
+                open: i == 2,
+                group: (i == 0).then_some(false),
             })
             .collect();
 
@@ -1860,7 +1888,12 @@ mod tests {
         let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 900.0), &theme);
         assert!(caps.open_surfaces >= 3);
         assert_eq!(caps.hidden_terminals, 6);
-        assert!(dl.texts.iter().any(|t| t.text == "HIDDEN"));
+        assert!(dl.texts.iter().any(|t| t.text == "GROUPS"));
+        assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:group:stage-99-0"));
+        assert!(dl
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "dock:stop_group:stage-99-0"));
         assert!(dl.texts.iter().any(|t| t.text == "KILL"));
         assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:hidden_list"));
 

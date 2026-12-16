@@ -758,6 +758,7 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::Inspect
         | ControlCommand::ListApps
         | ControlCommand::KillApp { .. }
+        | ControlCommand::StopGroup { .. }
         | ControlCommand::RefreshAppCache
         | ControlCommand::QueryAdapter { .. }
         | ControlCommand::SampleFrames { .. }

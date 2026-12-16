@@ -398,6 +398,14 @@ fn parse_subcommand(
             }
             Ok(ParsedAction::Command(ControlCommand::KillApp { pid }))
         }
+        "stop-group" => match args {
+            [group] if !group.trim().is_empty() => {
+                Ok(ParsedAction::Command(ControlCommand::StopGroup {
+                    group: group.trim().to_owned(),
+                }))
+            }
+            _ => Err("usage: stagectl stop-group <GROUP> (twice within 3 s)".to_owned()),
+        },
         "adapter" => {
             if args.len() != 1 || args[0].trim().is_empty() {
                 return Err("usage: stagectl adapter <NAME>".to_owned());
@@ -1205,6 +1213,13 @@ fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse) -> String
         }
         ControlCommand::Inspect => format_inspect_human(result),
         ControlCommand::KillApp { pid } => format!("killed pid {pid}"),
+        ControlCommand::StopGroup { group } => {
+            if result.get("stopping").and_then(serde_json::Value::as_bool) == Some(true) {
+                format!("stopping group {group}")
+            } else {
+                format!("armed: run again within 3 s to stop group {group}")
+            }
+        }
         ControlCommand::PluginStatus => format_plugin_status(result).unwrap_or_else(pretty),
         ControlCommand::ReloadPlugin { .. } => format_plugin_reload(result).unwrap_or_else(pretty),
         ControlCommand::ResetPlugin => match result.get("gen").and_then(|v| v.as_u64()) {

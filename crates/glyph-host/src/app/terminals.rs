@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
-use crate::terminal_plan::{plan, route_done, BootPending, Step, WindowView};
+use crate::terminal_plan::{
+    group_rows, note_live, plan, route_done, BootPending, GroupRow, Step, WindowView,
+};
 use term_session::{HubOptions, NsState, Target};
 
 /// Compact dock/HUD notice pill label for a 3D Repo open error.
@@ -42,6 +44,10 @@ pub(super) struct StageTerminals {
     /// Local ids in the last live list, or kept by the state file (`None`: neither yet).
     pub(super) known_local: Option<HashSet<String>>,
     snapshot: Arc<Snapshot>,
+    /// The snapshot version at which each group last went live.
+    live_since: HashMap<Target, u64>,
+    /// Groups folded in the dock list.
+    pub(super) folded: HashSet<Target>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
 }
@@ -61,16 +67,47 @@ impl StageTerminals {
             boot: None,
             known_local: None,
             snapshot: Arc::default(),
+            live_since: HashMap::new(),
+            folded: HashSet::new(),
             instance_lock: None,
         }
     }
 
-    /// The local namespace's terminals, empty unless it is live.
-    pub(super) fn local_terminals(&self) -> &[TermInfo] {
-        match self.snapshot.namespaces.get(&self.local) {
+    /// The target behind a dock group key ([`group_key`]).
+    pub(super) fn group_target(&self, key: &str) -> Option<Target> {
+        std::iter::once(&self.local)
+            .chain(self.snapshot.namespaces.keys())
+            .find(|t| group_key(t) == key)
+            .cloned()
+    }
+
+    /// The live terminals of `target`, empty unless it is live.
+    pub(super) fn terminals_of(&self, target: &Target) -> &[TermInfo] {
+        match self.snapshot.namespaces.get(target) {
             Some(NsState::Live(terms)) => terms,
             _ => &[],
         }
+    }
+
+    /// Splits a dock terminal key `<group>/<id>` into its target and id.
+    pub(super) fn terminal_key(&self, key: &str) -> Option<(Target, String)> {
+        let (group, id) = key.split_once('/')?;
+        Some((self.group_target(group)?, id.to_owned()))
+    }
+
+    /// The local namespace's terminals, empty unless it is live.
+    pub(super) fn local_terminals(&self) -> &[TermInfo] {
+        self.terminals_of(&self.local)
+    }
+}
+
+/// A group's name in the dock and its hit ids: the namespace, `ns@host` for a remote one.
+/// Never contains `/`, which separates it from a terminal id.
+pub(super) fn group_key(target: &Target) -> String {
+    match target {
+        Target::Namespace(ns) | Target::NamespaceIn { ns, .. } => ns.clone(),
+        Target::BusStream { host, ns, .. } => format!("{ns}@{host}"),
+        Target::Socket(path) => path.display().to_string().replace('/', "|"),
     }
 }
 
@@ -108,16 +145,37 @@ impl StageApp {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| format!("{}/{}/{id}", dest.host, dest.ns));
         let why = format!("dialing {}/{}", dest.host, dest.ns);
-        let (win_id, sid) = self
-            .open_terminal_window(
+        // A new terminal's window knows how to spawn it, so a spawn that fails while the host
+        // is away runs again when it returns.
+        let opened = match &spawn {
+            Some(opts) => {
+                let sid = self.alloc_surface_id();
+                let provider = TerminalProvider::unborn(
+                    sid,
+                    target.clone(),
+                    opts.clone(),
+                    Some(title),
+                    &why,
+                    DEFAULT_CELL_SIZE,
+                );
+                self.register_provider_window_split(
+                    HostProvider::Terminal(Box::new(provider)),
+                    None,
+                    SplitPlacement::Default,
+                    true,
+                )
+            }
+            None => self.open_terminal_window(
                 target.clone(),
                 id.clone(),
                 Some(title),
                 &why,
                 SplitPlacement::Default,
                 true,
-            )
-            .ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
+            ),
+        };
+        let (win_id, sid) =
+            opened.ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
         let ticket = match spawn {
             Some(opts) => self.terms.dir.spawn(&target, opts),
             None => self.terms.dir.attach(&target, &id),
@@ -228,7 +286,7 @@ impl StageApp {
         split: SplitPlacement,
     ) -> Result<(WindowId, SurfaceId), String> {
         let id = self.terms.spawner.next_id();
-        let opts = self.terms.spawner.local(id, command, cwd.clone());
+        let opts = self.terms.spawner.local(id.clone(), command, cwd.clone());
         let local = self.terms.local.clone();
         let sid = self.alloc_surface_id();
         let provider = TerminalProvider::unborn(
@@ -252,6 +310,10 @@ impl StageApp {
         };
         let ticket = self.terms.dir.spawn(&local, opts);
         self.terms.requests.insert(ticket, sid);
+        // Asked for here: if its window closes before termd lists it, it stays closed.
+        if let Some(known) = self.terms.known_local.as_mut() {
+            known.insert(id);
+        }
         tracing::info!(
             target: "glyph_host::terminal",
             window_id = win_id.0,
@@ -362,6 +424,7 @@ impl StageApp {
     pub(super) fn sync_terminals(&mut self) -> bool {
         let snapshot = self.terms.dir.snapshot();
         let moved = snapshot.version != self.terms.snapshot.version;
+        note_live(&self.terms.snapshot, &snapshot, &mut self.terms.live_since);
         self.terms.snapshot = Arc::clone(&snapshot);
         let mut changed = moved;
 
@@ -401,6 +464,7 @@ impl StageApp {
                     in_flight: in_flight.contains(&sid),
                     tried_at: self.terms.tried.get(&sid).copied(),
                     unborn: t.spawn_options().is_some(),
+                    live_since: self.terms.live_since.get(t.target()).copied(),
                 }),
                 _ => None,
             })
@@ -425,7 +489,10 @@ impl StageApp {
             if let Some(ArmedKillTarget::HiddenTerminal(armed)) =
                 self.kill_arm.armed_target(Instant::now()).cloned()
             {
-                if !self.terms.local_terminals().iter().any(|t| t.id == armed) {
+                let still_there = self.terms.terminal_key(&armed).is_some_and(|(target, id)| {
+                    self.terms.terminals_of(&target).iter().any(|t| t.id == id)
+                });
+                if !still_there {
                     let _ = self.kill_arm.cancel();
                 }
             }
@@ -520,37 +587,49 @@ impl StageApp {
         self.terms.dir.refresh();
         false
     }
-    pub(super) fn open_local_termd_ids(&self) -> HashSet<String> {
-        self.providers
-            .values()
-            .filter_map(|p| match p {
-                HostProvider::Terminal(t) => t.termd_id().map(str::to_owned),
-                _ => None,
-            })
-            .collect()
-    }
-
+    /// The dock's group list: each group's header, then its terminals.
     pub(super) fn build_hidden_terminal_entries(
         &self,
         now: Instant,
     ) -> Vec<DockHiddenTerminalEntry> {
-        let open_ids = self.open_local_termd_ids();
+        let open: HashSet<(Target, String)> = self
+            .providers
+            .values()
+            .filter_map(|p| match p {
+                HostProvider::Terminal(t) => Some((t.target().clone(), t.id().to_owned())),
+                _ => None,
+            })
+            .collect();
+        let rows = group_rows(
+            &self.terms.snapshot,
+            &self.terms.local,
+            &open,
+            &self.terms.folded,
+        );
         let home = std::env::var("HOME").ok();
-        collect_hidden_terminal_entries(
-            self.terms.local_terminals(),
-            &open_ids,
-            &self.fleet,
-            &self.kill_arm,
-            now,
-            home.as_deref(),
-        )
+        group_entries(&rows, &self.fleet, &self.kill_arm, now, home.as_deref())
     }
 
-    pub(super) fn attach_hidden_terminal(&mut self, termd_id: &str) {
+    /// Folds or unfolds a group in the dock list.
+    pub(super) fn toggle_group_fold(&mut self, key: &str) {
+        if let Some(target) = self.terms.group_target(key) {
+            if !self.terms.folded.remove(&target) {
+                self.terms.folded.insert(target);
+            }
+            self.screens.mark_redraw_all();
+        }
+    }
+
+    /// Focuses the window of dock terminal `key` (`<group>/<id>`), or opens one for it.
+    pub(super) fn attach_hidden_terminal(&mut self, key: &str) {
         let _ = self.kill_arm.cancel();
+        let Some((target, termd_id)) = self.terms.terminal_key(key) else {
+            return;
+        };
+        let termd_id = termd_id.as_str();
         // If already open on Stage, simply focus/raise the existing window.
         let existing_win = self.providers.iter().find_map(|(&sid, p)| match p {
-            HostProvider::Terminal(t) if t.termd_id() == Some(termd_id) => {
+            HostProvider::Terminal(t) if *t.target() == target && t.id() == termd_id => {
                 self.wm.surface_window.get(&sid).copied()
             }
             _ => None,
@@ -563,10 +642,12 @@ impl StageApp {
             self.screens.mark_redraw_all();
             return;
         }
-        let local = self.terms.local.clone();
+        // A window keeps its group listed (down) if the daemon later ends.
+        self.terms.dir.watch(&target);
+        let local = target;
         let title = self
             .terms
-            .local_terminals()
+            .terminals_of(&local)
             .iter()
             .find(|t| t.id == termd_id)
             .map(|t| t.title.clone());
@@ -598,6 +679,36 @@ impl StageApp {
             ),
         }
     }
+    /// The two-step stop of a whole group: the first press arms it (the notice names the group
+    /// and its count), the second asks termd to stop it.
+    pub(super) fn trigger_stop_group(&mut self, key: &str) -> Result<bool, String> {
+        let Some(target) = self.terms.group_target(key) else {
+            let _ = self.kill_arm.cancel();
+            return Err(format!("no group {key:?}"));
+        };
+        let now = Instant::now();
+        self.screens.mark_redraw_all();
+        match self
+            .kill_arm
+            .trigger(ArmedKillTarget::HiddenTerminal(key.to_owned()), now)
+        {
+            KillArmOutcome::Armed(_) => Ok(true),
+            KillArmOutcome::Confirmed(_) => {
+                let count = self.terms.terminals_of(&target).len();
+                self.terms.dir.stop(&target).inspect_err(|err| {
+                    self.record_diagnostic_error("terminal", "STOP ERR", err.clone());
+                })?;
+                self.diagnostics.record(
+                    "info",
+                    "terminal",
+                    format!("stopping group '{key}' ({count} terminals)"),
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// The two-step kill of dock terminal `termd_id` (`<group>/<id>`).
     pub(super) fn trigger_kill_hidden_terminal(&mut self, termd_id: &str) {
         let now = Instant::now();
         match self
@@ -613,8 +724,11 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             KillArmOutcome::Confirmed(_) => {
-                let local = self.terms.local.clone();
-                match self.terms.dir.kill(&local, termd_id) {
+                let killed = match self.terms.terminal_key(termd_id) {
+                    Some((target, id)) => self.terms.dir.kill(&target, &id),
+                    None => Err("its group is gone".to_owned()),
+                };
+                match killed {
                     Ok(()) => {
                         tracing::info!(
                             target: "glyph_host::terminal",
@@ -896,35 +1010,49 @@ pub(super) fn shorten_cwd_for_dock(cwd: &str, home: Option<&str>) -> String {
     trimmed.to_owned()
 }
 
-pub(super) fn collect_hidden_terminal_entries(
-    cached: &[TermInfo],
-    open_termd_ids: &HashSet<String>,
+pub(super) fn group_entries(
+    rows: &[GroupRow],
     fleet: &FleetBridge,
     kill_arm: &ArmedKillState,
     now: Instant,
     home: Option<&str>,
 ) -> Vec<DockHiddenTerminalEntry> {
-    let mut entries: Vec<DockHiddenTerminalEntry> = cached
-        .iter()
-        .filter(|info| !open_termd_ids.contains(&info.id))
-        .map(|info| {
-            let title = if info.title.trim().is_empty() {
-                info.id.clone()
-            } else {
-                info.title.trim().to_owned()
-            };
-            let status_badge = fleet.badge_for_terminal(Some(&info.id), &title);
-            DockHiddenTerminalEntry {
-                termd_id: info.id.clone(),
-                title,
-                subtitle: shorten_cwd_for_dock(&info.cwd, home),
-                status_badge,
-                kill_armed_progress: kill_arm.hidden_progress(&info.id, now),
+    rows.iter()
+        .map(|row| match row {
+            GroupRow::Group {
+                target,
+                count,
+                down,
+                folded,
+            } => DockHiddenTerminalEntry {
+                termd_id: group_key(target),
+                title: group_key(target),
+                subtitle: match down {
+                    Some(why) => format!("down: {why}"),
+                    None => format!("{count}"),
+                },
+                group: Some(*folded),
+                ..DockHiddenTerminalEntry::default()
+            },
+            GroupRow::Terminal { target, info, open } => {
+                let key = format!("{}/{}", group_key(target), info.id);
+                let title = if info.title.trim().is_empty() {
+                    info.id.clone()
+                } else {
+                    info.title.trim().to_owned()
+                };
+                DockHiddenTerminalEntry {
+                    status_badge: fleet.badge_for_terminal(Some(&info.id), &title),
+                    kill_armed_progress: kill_arm.hidden_progress(&key, now),
+                    termd_id: key,
+                    title,
+                    subtitle: shorten_cwd_for_dock(&info.cwd, home),
+                    open: *open,
+                    group: None,
+                }
             }
         })
-        .collect();
-    entries.sort_by(|a, b| a.termd_id.cmp(&b.termd_id));
-    entries
+        .collect()
 }
 
 #[cfg(test)]
@@ -1101,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn shorten_cwd_and_collect_hidden_terminal_entries_filter_open_and_carry_kill_arm() {
+    fn group_entries_mark_open_terminals_and_carry_kill_arm() {
         assert_eq!(
             shorten_cwd_for_dock("/var/example-user", Some("/var/example-user")),
             "~"
@@ -1136,30 +1264,39 @@ mod tests {
             mk_info("t-hid-b", "", "/var/example-user/dev/repo"),
             mk_info("t-hid-a", "worker", "/var/example-user"),
         ];
-        let open: HashSet<String> = ["t-open".to_owned()].into_iter().collect();
+        let ns = Target::namespace("g");
+        let snapshot = Snapshot {
+            version: 1,
+            namespaces: [(ns.clone(), NsState::Live(cached))].into_iter().collect(),
+        };
+        let open = HashSet::from([(ns.clone(), "t-open".to_owned())]);
+        let rows = group_rows(&snapshot, &ns, &open, &HashSet::new());
         let fleet = FleetBridge::disabled();
         let mut arm = ArmedKillState::new();
         let t0 = Instant::now();
-        arm.trigger(ArmedKillTarget::HiddenTerminal("t-hid-b".to_owned()), t0);
+        arm.trigger(ArmedKillTarget::HiddenTerminal("g/t-hid-b".to_owned()), t0);
 
-        let hidden = collect_hidden_terminal_entries(
-            &cached,
-            &open,
+        let rows = group_entries(
+            &rows,
             &fleet,
             &arm,
             t0 + Duration::from_millis(750),
             Some("/var/example-user"),
         );
-        assert_eq!(hidden.len(), 2);
-        assert_eq!(hidden[0].termd_id, "t-hid-a");
-        assert_eq!(hidden[0].title, "worker");
-        assert_eq!(hidden[0].subtitle, "~");
-        assert_eq!(hidden[0].kill_armed_progress, 0.0);
+        assert_eq!(rows.len(), 4);
+        assert_eq!((rows[0].title.as_str(), rows[0].group), ("g", Some(false)));
+        assert_eq!(rows[0].subtitle, "3");
+        assert_eq!(rows[1].termd_id, "g/t-hid-a");
+        assert_eq!(rows[1].title, "worker");
+        assert_eq!(rows[1].subtitle, "~");
+        assert_eq!(rows[1].kill_armed_progress, 0.0);
 
-        assert_eq!(hidden[1].termd_id, "t-hid-b");
-        assert_eq!(hidden[1].title, "t-hid-b");
-        assert_eq!(hidden[1].subtitle, "~/dev/repo");
-        assert!((hidden[1].kill_armed_progress - 0.75).abs() < 1e-3);
+        assert_eq!(rows[2].termd_id, "g/t-hid-b");
+        assert_eq!(rows[2].title, "t-hid-b");
+        assert_eq!(rows[2].subtitle, "~/dev/repo");
+        assert!(!rows[2].open);
+        assert!((rows[2].kill_armed_progress - 0.75).abs() < 1e-3);
+        assert!(rows[3].open);
     }
 
     #[test]

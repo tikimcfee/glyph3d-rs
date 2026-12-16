@@ -663,3 +663,36 @@ fn capture_answers_through_take_captured_and_never_dials() {
         "captures never land in take_done"
     );
 }
+
+#[test]
+fn local_groups_come_and_go_with_their_daemons_and_a_pinned_one_stays_down() {
+    let Some(scratch) = Scratch::new("groups") else {
+        return;
+    };
+    let (early, late, pinned) = (
+        scratch.target("early"),
+        scratch.target("late"),
+        scratch.target("pinned"),
+    );
+    scratch.start("early");
+    scratch.start("pinned");
+    let (dir, wakes) = directory();
+    dir.watch(&pinned);
+    dir.watch_local_groups(Some(&scratch.dir));
+    until(&dir, &wakes, "early and pinned live", |s| {
+        ids(s, &early).is_some() && ids(s, &pinned).is_some()
+    });
+
+    // A daemon that starts while watched appears.
+    scratch.start("late");
+    until(&dir, &wakes, "late live", |s| ids(s, &late).is_some());
+
+    // Stopping a group through the directory ends it, and it leaves the snapshot.
+    dir.stop(&early).unwrap();
+    until(&dir, &wakes, "early gone", |s| state(s, &early).is_none());
+
+    // A group asked for by name stays, down, when its daemon ends by itself.
+    scratch.client("pinned").stop().unwrap();
+    until(&dir, &wakes, "pinned down", |s| is_down(s, &pinned));
+    assert!(ids(&dir.snapshot(), &late).is_some());
+}
