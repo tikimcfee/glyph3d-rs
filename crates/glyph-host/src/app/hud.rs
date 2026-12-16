@@ -407,6 +407,8 @@ impl StageApp {
             let badge = local_terminal_badge(&self.fleet, provider, &win.title);
             (kind, badge)
         });
+        // Terminals are listed, open or not, in their group below.
+        surfaces.retain(|e| !matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
         for entry in &mut surfaces {
             entry.kill_armed_progress = self
                 .kill_arm

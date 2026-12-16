@@ -100,6 +100,9 @@ pub struct DockHiddenTerminalEntry {
     /// The terminal has a window.
     #[serde(default)]
     pub open: bool,
+    /// Its window opened without focus and has not been focused since (an accent `new` pill).
+    #[serde(default)]
+    pub new: bool,
     /// `Some(folded)`: this row is a group's header (`termd_id` is the group, `subtitle` its
     /// count or why it is down), not a terminal.
     #[serde(default)]
@@ -713,7 +716,7 @@ pub fn build_dock_sidebar_with_capacities(
     if y + caption_h + 16.0 <= max_y && cw >= 24.0 {
         let list_pad = 4.0_f32;
         let open_row_h = 28.0_f32;
-        let hidden_row_h = 30.0_f32;
+        let hidden_row_h = 24.0_f32;
         let row_gap = 4.0_f32;
         let open_header_h = caption_h + 4.0;
         let hidden_chrome_h = 6.0 + 1.0 + 6.0 + caption_h + 4.0;
@@ -733,8 +736,9 @@ pub fn build_dock_sidebar_with_capacities(
                 + (hidden_count - 1.0).max(0.0) * row_gap
                 + list_pad * 2.0;
             let max_hidden = (boxes_budget - min_open_box).max(min_hidden_box);
+            // The groups take what the other windows leave when both fit.
             let hidden_h = if desired_open + desired_hidden <= boxes_budget {
-                desired_hidden.clamp(min_hidden_box, max_hidden)
+                (boxes_budget - desired_open.max(min_open_box)).clamp(min_hidden_box, max_hidden)
             } else {
                 let share = (boxes_budget * 0.62).max(min_hidden_box);
                 let spare_after_open =
@@ -776,7 +780,7 @@ pub fn build_dock_sidebar_with_capacities(
         let meta_w = approx_text_width(&right_meta, caption_px);
         dl.texts.push(UiText {
             pos: [content_x, list_header_y],
-            text: "OPEN SURFACES".to_owned(),
+            text: "OTHER WINDOWS".to_owned(),
             color: theme.text_muted.0,
             font_px: caption_px,
             max_width: Some((cw - meta_w - 6.0).max(0.0)),
@@ -812,7 +816,7 @@ pub fn build_dock_sidebar_with_capacities(
                 if lr[2] > 16.0 && lr[3] > small_px + 4.0 {
                     dl.texts.push(UiText {
                         pos: [lr[0] + 8.0, lr[1] + 8.0],
-                        text: "No open surfaces".to_owned(),
+                        text: "No other windows".to_owned(),
                         color: theme.text_muted.0,
                         font_px: small_px,
                         max_width: Some((lr[2] - 16.0).max(0.0)),
@@ -1271,7 +1275,7 @@ pub fn build_dock_sidebar_with_capacities(
 
                     // Right-side permanent-kill button (2-step confirm: armed renders hazard `KILL`).
                     let kill_h = (rr[3] - 10.0).clamp(12.0, 18.0);
-                    let kill_w = if armed_progress > 0.0 && rr[2] > 84.0 {
+                    let kill_w = if (armed_progress > 0.0 || header) && rr[2] > 84.0 {
                         34.0
                     } else {
                         kill_h
@@ -1288,6 +1292,15 @@ pub fn build_dock_sidebar_with_capacities(
                                         [1.0, 0.76, 0.18, 1.0],
                                         theme.text_primary.0,
                                         lbl,
+                                        caption_px.min(kr[3] * 0.72).max(8.0),
+                                    )
+                                } else if header && kr[2] >= 28.0 {
+                                    // Stopping a group is bigger than closing one terminal.
+                                    (
+                                        theme.bg_bar.with_alpha(0.85).0,
+                                        [0.98, 0.48, 0.14, 0.55],
+                                        theme.text_muted.0,
+                                        "stop",
                                         caption_px.min(kr[3] * 0.72).max(8.0),
                                     )
                                 } else {
@@ -1330,9 +1343,11 @@ pub fn build_dock_sidebar_with_capacities(
                     }
 
                     // Optional live agent/status pill right before kill button.
+                    let new_badge = entry.new.then(|| ("new".to_owned(), theme.accent.0));
                     if let Some((badge_label, badge_color)) = entry
                         .status_badge
                         .as_ref()
+                        .or(new_badge.as_ref())
                         .filter(|(l, _)| !l.trim().is_empty())
                     {
                         let bw_pill = (approx_text_width(badge_label.trim(), caption_px) + 8.0)
@@ -1376,43 +1391,38 @@ pub fn build_dock_sidebar_with_capacities(
                         } else {
                             entry.title.clone()
                         };
-                        let sub = entry.subtitle.trim();
-                        let two_line =
-                            !header && !sub.is_empty() && rr[3] >= small_px + caption_px + 4.0;
+                        // One line: the title, and the short cwd at the right when it fits.
+                        let sub = if header { "" } else { entry.subtitle.trim() };
+                        let sub_w = approx_text_width(sub, caption_px);
+                        let title_w = if !sub.is_empty() && title_w > sub_w + 48.0 {
+                            dl.texts.push(UiText {
+                                pos: [
+                                    left_cursor + title_w - sub_w,
+                                    text_y_centered(rr, caption_px),
+                                ],
+                                text: sub.to_owned(),
+                                color: theme.text_muted.with_alpha(0.85).0,
+                                font_px: caption_px,
+                                max_width: Some(sub_w + 2.0),
+                                z: 0.22,
+                            });
+                            title_w - sub_w - 8.0
+                        } else {
+                            title_w
+                        };
                         let title_color = if armed_progress > 0.0 || header || entry.open {
                             theme.text_primary.0
                         } else {
                             theme.text_primary.with_alpha(0.76).0
                         };
-                        if two_line {
-                            let top_y = rr[1] + 2.5;
-                            let sub_y = (top_y + small_px + 1.5).min(rr[1] + rr[3] - caption_px);
-                            dl.texts.push(UiText {
-                                pos: [left_cursor, top_y],
-                                text: title_text,
-                                color: title_color,
-                                font_px: small_px,
-                                max_width: Some(title_w),
-                                z: 0.22,
-                            });
-                            dl.texts.push(UiText {
-                                pos: [left_cursor, sub_y],
-                                text: sub.to_owned(),
-                                color: theme.text_muted.with_alpha(0.85).0,
-                                font_px: caption_px,
-                                max_width: Some(title_w),
-                                z: 0.22,
-                            });
-                        } else {
-                            dl.texts.push(UiText {
-                                pos: [left_cursor, text_y_centered(rr, small_px)],
-                                text: title_text,
-                                color: title_color,
-                                font_px: small_px,
-                                max_width: Some(title_w),
-                                z: 0.22,
-                            });
-                        }
+                        dl.texts.push(UiText {
+                            pos: [left_cursor, text_y_centered(rr, small_px)],
+                            text: title_text,
+                            color: title_color,
+                            font_px: small_px,
+                            max_width: Some(title_w),
+                            z: 0.22,
+                        });
                     }
 
                     ry += hidden_row_h + row_gap;
@@ -1813,7 +1823,7 @@ mod tests {
         assert!(dl.texts.iter().any(|t| t.text == "Map Off"));
         assert!(dl.texts.iter().any(|t| t.text == "Settings"));
         assert!(dl.texts.iter().any(|t| t.text == "MOVE L / R"));
-        assert!(dl.texts.iter().any(|t| t.text == "No open surfaces"));
+        assert!(dl.texts.iter().any(|t| t.text == "No other windows"));
         assert!(dl.rects.iter().any(|r| r.fill == theme.accent.0));
     }
 
@@ -1871,6 +1881,7 @@ mod tests {
                 status_badge: (i == 0).then(|| ("WAIT".into(), [0.95, 0.75, 0.2, 1.0])),
                 kill_armed_progress: if i == 1 { 0.55 } else { 0.0 },
                 open: i == 2,
+                new: i == 3,
                 group: (i == 0).then_some(false),
             })
             .collect();
@@ -1887,7 +1898,7 @@ mod tests {
 
         let (dl, caps) = build_dock_sidebar_with_capacities(&model, (240.0, 900.0), &theme);
         assert!(caps.open_surfaces >= 3);
-        assert_eq!(caps.hidden_terminals, 6);
+        assert!(caps.hidden_terminals >= 6);
         assert!(dl.texts.iter().any(|t| t.text == "GROUPS"));
         assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:group:stage-99-0"));
         assert!(dl

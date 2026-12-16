@@ -55,7 +55,8 @@ pub enum Step {
     /// Close the window: its namespace is live and its terminal is gone.
     Drop { surface: SurfaceId },
     /// Open a window for local terminal `id` and attach it.
-    Open { id: String },
+    /// `new`: made since Stage last looked, not adopted at boot.
+    Open { id: String, new: bool },
     /// Spawn the initial shell in the local namespace.
     SpawnInitial,
 }
@@ -105,6 +106,7 @@ pub fn plan(
         }
         _ => {}
     }
+    let adopted = opens.len();
     if let (Some(known), Some(NsState::Live(terms))) = (known_local, local_state) {
         for t in terms {
             if !known.contains(&t.id) && !opens.contains(&t.id) {
@@ -112,11 +114,16 @@ pub fn plan(
             }
         }
     }
-    opens.retain(|id| !has_local_window(id));
+    let mut opens: Vec<(String, bool)> = opens
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| (id, i >= adopted))
+        .collect();
+    opens.retain(|(id, _)| !has_local_window(id));
     if spawn_initial && !local_busy && opens.is_empty() {
         steps.push(Step::SpawnInitial);
     }
-    steps.extend(opens.into_iter().map(|id| Step::Open { id }));
+    steps.extend(opens.into_iter().map(|(id, new)| Step::Open { id, new }));
 
     for w in windows.iter().filter(|w| !w.live && !w.in_flight) {
         match snapshot.namespaces.get(w.target) {
@@ -344,9 +351,13 @@ mod tests {
             steps,
             vec![
                 Step::Open {
-                    id: "hidden".into()
+                    id: "hidden".into(),
+                    new: false
                 },
-                Step::Open { id: "t1".into() }
+                Step::Open {
+                    id: "t1".into(),
+                    new: false
+                }
             ]
         );
         // Live and empty with no layout: one initial shell.
@@ -445,7 +456,7 @@ mod tests {
         steps
             .iter()
             .filter_map(|s| match s {
-                Step::Open { id } => Some(id.as_str()),
+                Step::Open { id, .. } => Some(id.as_str()),
                 _ => None,
             })
             .collect()
@@ -497,7 +508,8 @@ mod tests {
             steps,
             vec![
                 Step::Open {
-                    id: "made-while-closed".into()
+                    id: "made-while-closed".into(),
+                    new: true
                 },
                 Step::Attach {
                     surface: SurfaceId(1)
@@ -518,7 +530,8 @@ mod tests {
         assert_eq!(
             steps,
             vec![Step::Open {
-                id: "made-while-closed".into()
+                id: "made-while-closed".into(),
+                new: true
             }]
         );
     }
@@ -603,7 +616,10 @@ mod tests {
         let up = snap(2, vec![(&local, live(&["old-a", "stage-1"]))]);
         assert_eq!(
             plan(&up, &local, &[shell], &mut boot, None),
-            vec![Step::Open { id: "old-a".into() }]
+            vec![Step::Open {
+                id: "old-a".into(),
+                new: false
+            }]
         );
         assert!(boot.is_none());
     }
