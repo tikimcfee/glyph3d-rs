@@ -516,9 +516,7 @@ impl SessionHub {
             cols,
             rows,
             initial_conn_state,
-            true,  // panel_visible
-            false, // window_suspended
-            false, // dismissible_on_close
+            true, // panel_visible
             state_events,
             cells,
             self.inner.current_theme(),

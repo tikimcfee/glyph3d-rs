@@ -39,7 +39,6 @@ pub(super) struct WorkerStart {
     pub(super) created_at: Option<u64>,
     pub(super) conn_state: PanelConnState,
     pub(super) panel_visible: bool,
-    pub(super) window_suspended: bool,
     pub(super) state_events_active: bool,
     pub(super) cells_mode: bool,
     pub(super) theme: Theme,
@@ -119,7 +118,6 @@ pub(super) struct SessionWorker {
     conn_state: PanelConnState,
     pending_live: Option<(String, u64)>,
     panel_visible: bool,
-    window_suspended: bool,
     current_suspended: bool,
     awaiting_unsuspend_state: bool,
     saw_unsuspended_state_while_hidden: bool,
@@ -145,7 +143,7 @@ impl SessionWorker {
         } else {
             clear_screen_cells(&mut working_screen);
         }
-        let current_suspended = !(start.panel_visible && !start.window_suspended)
+        let current_suspended = !start.panel_visible
             && start
                 .hub_weak
                 .upgrade()
@@ -199,7 +197,6 @@ impl SessionWorker {
             conn_state: start.conn_state,
             pending_live: None,
             panel_visible: start.panel_visible,
-            window_suspended: start.window_suspended,
             current_suspended,
             awaiting_unsuspend_state: false,
             saw_unsuspended_state_while_hidden: false,
@@ -272,7 +269,7 @@ impl SessionWorker {
     }
 
     fn visible(&self) -> bool {
-        self.panel_visible && !self.window_suspended
+        self.panel_visible
     }
 
     fn sync_active(&self) -> bool {
@@ -285,8 +282,7 @@ impl SessionWorker {
 
     /// The panel or the hub is going away: nothing more may be published.
     fn publish_suppressed(&self) -> bool {
-        self.shared.suppress_publish.load(Ordering::Acquire)
-            || self.hub_weak.upgrade().is_none_or(|h| h.is_closing())
+        self.hub_weak.upgrade().is_none_or(|h| h.is_closing())
     }
 
     fn daemon_proto_1_11(&self) -> bool {
@@ -340,9 +336,8 @@ impl SessionWorker {
             match ctrl {
                 WorkerControl::Visibility {
                     panel_visible,
-                    window_suspended,
                     awaiting_unsuspend,
-                } => self.on_visibility(panel_visible, window_suspended, awaiting_unsuspend),
+                } => self.on_visibility(panel_visible, awaiting_unsuspend),
                 WorkerControl::ClearOwnershipOnRelease => {
                     // Applied after draining any pre-release `Event::State` already queued in
                     // `inbox` so an in-flight pre-release state cannot re-populate a released lease.
@@ -378,15 +373,9 @@ impl SessionWorker {
         refusals
     }
 
-    fn on_visibility(
-        &mut self,
-        panel_visible: bool,
-        window_suspended: bool,
-        awaiting_unsuspend: bool,
-    ) {
+    fn on_visibility(&mut self, panel_visible: bool, awaiting_unsuspend: bool) {
         let prev_eff = self.visible();
         self.panel_visible = panel_visible;
-        self.window_suspended = window_suspended;
         let next_eff = self.visible();
         if !next_eff {
             self.awaiting_unsuspend_state = false;
@@ -1053,7 +1042,6 @@ impl SessionWorker {
                 };
                 self.clear_on_leave_live();
             } else {
-                let dismissible = self.shared.dismissible_on_close.load(Ordering::Acquire);
                 self.conn_state = PanelConnState::Ended {
                     exit: self.exit_info.as_ref().map(|e| PanelExitInfo {
                         code: e.code,
@@ -1061,11 +1049,8 @@ impl SessionWorker {
                     }),
                     ended_at_ms: Some(epoch_now_ms()),
                     ended_at_approx: false,
-                    dismissible,
+                    dismissible: false,
                 };
-                if dismissible {
-                    self.clear_on_leave_live();
-                }
             }
         }
         self.meta_dirty = true;
@@ -1629,7 +1614,6 @@ mod tests {
                 generation: 1,
             },
             panel_visible: true,
-            window_suspended: false,
             state_events_active: true,
             cells_mode: false,
             vt: Vt::new(80, 24, &theme),
