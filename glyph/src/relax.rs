@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(names, expected);
         assert!(
             names.contains(&"glyph3d-native".to_string())
-                && names.contains(&"wall-core".to_string())
+                && names.contains(&"glyph-host".to_string())
         );
         assert!(root().join("experiments/Cargo.toml").exists());
         assert!(!names

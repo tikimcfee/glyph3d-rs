@@ -869,7 +869,7 @@ fn scenario_zsh_wrapped_prompt(
     sess.wait_quiet(250, 3_000);
     // Type a 175-char command line without pressing Enter so ZLE soft-wraps across multiple rows.
     sess.send_bytes(
-        b"cargo test --release -p glyph-vt -p wall-core -- --nocapture && printf 'wrapped-line-segment-alpha-bravo-charlie-delta-echo-foxtrot-golf-hotel-india-juliet-kilo'",
+        b"cargo test --release -p glyph-vt -p term-cells -- --nocapture && printf 'wrapped-line-segment-alpha-bravo-charlie-delta-echo-foxtrot-golf-hotel-india-juliet-kilo'",
     );
     run_resize_trio(&mut sess, "zle-wrapped");
     sess.send_key("KeyC", "c", &["Control"], "c");
@@ -1348,7 +1348,7 @@ fn build_20mb_source_corpus() -> Vec<u8> {
     let seed_files = [
         "crates/glyph-vt/src/term/terminal.rs",
         "crates/glyph-vt/src/lib.rs",
-        "crates/wall-core/src/selection.rs",
+        "crates/term-session/src/session.rs",
         "crates/termd-client/src/client.rs",
     ];
     let mut unit = Vec::with_capacity(256 * 1024);

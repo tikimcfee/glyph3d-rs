@@ -2553,7 +2553,6 @@ pub extern "C" fn glyph_plugin_invoke(
             workspace_root.join("crates/glyph-ui-live"),
             workspace_root.join("crates/glyph-ui"),
             workspace_root.join("crates/glyph-plugin-abi"),
-            workspace_root.join("crates/ui-kit"),
         ];
         fn newest_source_mtime(dir: &Path) -> Option<std::time::SystemTime> {
             let mut newest: Option<std::time::SystemTime> = None;

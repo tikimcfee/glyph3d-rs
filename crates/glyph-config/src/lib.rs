@@ -39,7 +39,6 @@ pub struct Settings {
     pub quad_demo: QuadDemoSettings,
     pub library: LibrarySettings,
     pub gpu: GpuSettings,
-    pub wall: WallSettings,
 }
 
 /// The glyph field view (`--render-file`, `--load-repo`, windowed).
@@ -495,86 +494,6 @@ impl GpuSettings {
     }
 }
 
-/// The terminal wall cell renderer and user settings (`native/src/wall/`, 2026-11-26).
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WallSettings {
-    /// Primary `g3d-termd` namespace (restart required; `--wall-ns` overrides one run).
-    pub namespace: String,
-    /// Extra `g3d-termd` namespaces attached alongside `namespace` (live; `--wall-extra-ns`
-    /// overrides one run; pass `[]` or `["none"]` to disable).
-    pub extra_namespaces: Vec<String>,
-    /// Fleet hosts listed in the wall (live): `"all"`, `"h1,h2"`, or `""` (this host only).
-    pub agent_hosts: String,
-    /// Optional custom colour-emoji sheet path (restart required; `""` = built-in).
-    pub emoji_sheet: String,
-    /// Gather each agent and the agents it spawned into nested team groups (live; mirrors
-    /// `WallConfig.agentTeams`).
-    pub agent_teams: bool,
-    /// Optional `[wall.knobs]` subtable carrying any `WallConfig` knob (camelCase or snake_case;
-    /// validated against `wall_core::live_config::parse_config_knob` and live-applied).
-    #[serde(default)]
-    pub knobs: toml::Table,
-    /// The UI kit's tokens (`[wall.theme]`, live): colours, spacing, radii, type and shell
-    /// sizes, read into `ui_kit::Theme` by the wall's UI.
-    #[serde(default)]
-    pub theme: toml::Table,
-    /// Canvas background clear colour (sRGB 0..1 RGBA; live).
-    pub clear_color: [f32; 4],
-    /// Default terminal panel background opacity (0..1).
-    pub panel_opacity: f32,
-    /// Padding around the terminal cell grid inside its panel, in world units.
-    pub panel_padding: f32,
-    /// Resting panel border hairline width in screen pixels.
-    pub border_width_px: f32,
-    /// Border thickness multiplier when a terminal is focused.
-    pub border_focused_scale: f32,
-    /// Focused terminal border colour (sRGB 0..1 RGBA).
-    pub border_focused_color: [f32; 4],
-    /// Unfocused terminal border colour (sRGB 0..1 RGBA).
-    pub border_unfocused_color: [f32; 4],
-    /// Terminal cursor colour (sRGB 0..1 RGBA).
-    pub cursor_color: [f32; 4],
-    /// Solid focused block cursor fill opacity (0..1; 1.0 = solid block with background-coloured text).
-    pub cursor_fill_opacity: f32,
-    /// Hollow unfocused cursor outline width in screen pixels.
-    pub cursor_border_px: f32,
-    /// Blinking cursor half-period in milliseconds (`0` disables blinking).
-    pub cursor_blink_ms: u32,
-    /// Cell height in screen pixels below which text greeks into a bar (0 = never).
-    pub greek_px: f32,
-    /// Fallback underline centre height from cell bottom (overridden by the active font's `post` table).
-    pub underline_y: f32,
-    /// Fallback strikethrough centre height from cell bottom (overridden by the active font's `OS/2` table).
-    pub strike_y: f32,
-    /// Fallback line decoration thickness in cell heights (overridden by the active font's `post` table).
-    pub line_thickness: f32,
-    /// User thickness multiplier applied to the font's `line_thickness` (`GLYPH_LINE_DEFAULTS.lineThickness`).
-    pub line_thickness_scale: f32,
-    /// Vertical offset in cell heights added to the font's `underline_y` (`GLYPH_LINE_DEFAULTS.underlineRaise`).
-    pub underline_raise: f32,
-    /// Curly underline wave amplitude as a multiple of line thickness.
-    pub curly_amplitude: f32,
-    /// SGR 2 dim ink/line opacity multiplier (0..1).
-    pub dim_alpha: f32,
-    /// Whether the drafting-paper grid is drawn over the canvas background.
-    pub paper_show: bool,
-    /// Drafting-paper canvas background colour (sRGB 0..1 RGBA).
-    pub paper_background: [f32; 4],
-    /// Minor grid line colour (sRGB 0..1 RGBA).
-    pub paper_minor_color: [f32; 4],
-    /// Major grid line colour (sRGB 0..1 RGBA).
-    pub paper_major_color: [f32; 4],
-    /// World units between adjacent minor grid lines.
-    pub paper_minor_spacing: f32,
-    /// Every Nth minor line is promoted to a major line.
-    pub paper_major_every: u32,
-    /// Grid line width in physical screen pixels.
-    pub paper_line_px: f32,
-    /// Minimum on-screen spacing in pixels below which a grid level hard-switches off.
-    pub paper_min_px: f32,
-}
-
 impl Settings {
     /// The compiled defaults alone.
     pub fn defaults() -> Result<Self, String> {
@@ -643,9 +562,6 @@ impl Settings {
                     .into(),
             );
         }
-        if s.wall.namespace.trim().is_empty() {
-            return Err("[wall] namespace must not be empty".into());
-        }
         Ok(s)
     }
 }
@@ -658,29 +574,9 @@ impl Settings {
 const RENAMED_SETTINGS_KEYS: &[(&str, &str, &str)] = &[
     // C26 (2026-10-10): "Show glyphs" got its plain name.
     ("lod", "min_px", "show_glyphs_px"),
-    // t120: accept WallConfig camelCase aliases cleanly in `[wall]`.
-    ("wall", "agentTeams", "agent_teams"),
-];
-
-/// Settings keys retired since a launch_config.toml may have been written:
-/// (section, key). One still in a file, in the section or in its `knobs`
-/// table (`[wall.knobs]`), is dropped before the merge, so the file loads
-/// instead of being refused as an unknown field or knob.
-const RETIRED_SETTINGS_KEYS: &[(&str, &str)] = &[
-    // 2026-12-11: groups are one-level columns, nothing nests.
-    ("wall", "group_nest_depth"),
-    ("wall", "groupNestDepth"),
 ];
 
 fn rename_old_keys(overrides: &mut toml::Table) {
-    for (section, key) in RETIRED_SETTINGS_KEYS {
-        if let Some(toml::Value::Table(t)) = overrides.get_mut(*section) {
-            t.remove(*key);
-            if let Some(toml::Value::Table(knobs)) = t.get_mut("knobs") {
-                knobs.remove(*key);
-            }
-        }
-    }
     for (section, old, new) in RENAMED_SETTINGS_KEYS {
         if let Some(toml::Value::Table(t)) = overrides.get_mut(*section) {
             if let Some(v) = t.remove(*old) {
@@ -736,24 +632,6 @@ mod tests {
     #[test]
     fn defaults_parse() {
         Settings::defaults().expect("config/defaults.toml must parse into Settings");
-    }
-
-    /// A `[wall] group_nest_depth` written before columns (2026-12-11) is
-    /// dropped, not refused.
-    #[test]
-    fn a_retired_wall_key_still_loads() {
-        for key in ["group_nest_depth", "groupNestDepth"] {
-            let over: toml::Table = toml::from_str(&format!("[wall]\n{key} = 5\n")).unwrap();
-            assert!(Settings::with_overrides(over).is_ok(), "{key}");
-            let over: toml::Table =
-                toml::from_str(&format!("[wall.knobs]\n{key} = 5\nsnap = false\n")).unwrap();
-            let s = Settings::with_overrides(over).unwrap();
-            assert!(
-                !s.wall.knobs.contains_key(key),
-                "[wall.knobs] {key} dropped"
-            );
-            assert!(s.wall.knobs.contains_key("snap"), "the rest kept");
-        }
     }
 
     /// A `[lod] min_px` written before C26 (2026-10-10) still merges, into
