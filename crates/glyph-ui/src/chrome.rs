@@ -8,13 +8,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_finite, clip_to_bounds, safe_border, safe_radius, text_y_centered,
-    UiDrawList, UiHitBox, UiRect, UiText,
+    approx_text_width, clean_color, clean_finite, clip_to_bounds, safe_border, safe_radius,
+    text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::{
     clean_non_neg, find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, Walk,
 };
-use crate::theme::ThemeTokens;
+use crate::theme::{Color, ThemeTokens};
 
 /// Data model for the top/bottom status bar layer surface.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -133,6 +133,172 @@ pub fn build_status_bar(model: &StatusBarModel, width: f32, theme: &ThemeTokens)
     build_status_bar_ext(model, &[], width, theme)
 }
 
+/// One status bar pill: its look, and how its label sits inside it.
+struct BarPill {
+    /// Layout name, and hit id when `clickable`.
+    id: String,
+    label: String,
+    width: f32,
+    fill: Color,
+    border: Color,
+    border_width: f32,
+    text: Color,
+    /// Label inset, given the inset that would center it and the pill's width.
+    inset: fn(f32, f32) -> f32,
+    /// How much narrower than the pill its label stays.
+    margin: f32,
+    clickable: bool,
+}
+
+impl BarPill {
+    /// An unlit, clickable pill with a centered label.
+    fn new(id: impl Into<String>, label: &str, width: f32, theme: &ThemeTokens) -> Self {
+        Self {
+            id: id.into(),
+            label: label.to_owned(),
+            width,
+            fill: theme.bg_raised,
+            border: theme.border_subtle,
+            border_width: 1.0,
+            text: theme.text_muted,
+            inset: |centered, _| centered,
+            margin: 8.0,
+            clickable: true,
+        }
+    }
+
+    fn node(&self) -> LayoutNode {
+        LayoutNode::new(self.id.clone()).with_walk(Walk {
+            width: Size::Fixed(self.width),
+            height: Size::Fill { weight: 1.0 },
+            ..Walk::default()
+        })
+    }
+
+    fn draw(self, dl: &mut UiDrawList, rect: [f32; 4], font_px: f32, radius: f32) {
+        dl.rects.push(UiRect {
+            rect,
+            fill: self.fill.0,
+            border: self.border.0,
+            border_width: safe_border(self.border_width, rect),
+            radius: safe_radius(radius, rect),
+            corners: 0,
+            z: 0.1,
+        });
+        if rect[2] > 6.0 {
+            let centered = (rect[2] - approx_text_width(&self.label, font_px)).max(0.0) * 0.5;
+            let x = rect[0] + (self.inset)(centered, rect[2]);
+            dl.texts.push(UiText {
+                pos: [x, text_y_centered(rect, font_px)],
+                text: self.label,
+                color: self.text.0,
+                font_px,
+                max_width: Some((rect[2] - self.margin).max(0.0)),
+                z: 0.2,
+            });
+        }
+        if self.clickable {
+            dl.hit_boxes.push(UiHitBox { id: self.id, rect });
+        }
+    }
+}
+
+/// Output badge (on a wide bar), then one pill per workspace.
+fn status_bar_left(
+    model: &StatusBarModel,
+    urgent_workspaces: &[u64],
+    (w, font_px): (f32, f32),
+    theme: &ThemeTokens,
+) -> Vec<BarPill> {
+    let mut pills = Vec::new();
+    let output = &model.output_name;
+    if !output.is_empty() && w >= 360.0 {
+        let width = (approx_text_width(output, font_px) + 12.0).max(32.0);
+        pills.push(BarPill {
+            fill: theme.bg_panel,
+            inset: |_, _| 6.0,
+            margin: 12.0,
+            clickable: false,
+            ..BarPill::new("bar:output", output, width, theme)
+        });
+    }
+    for (id, name, active) in &model.workspaces {
+        let width = (approx_text_width(name, font_px) + 16.0).max(26.0);
+        let mut pill = BarPill::new(format!("ws:{id}"), name, width, theme);
+        pill.inset = |centered, _| centered.min(8.0);
+        let urgent = urgent_workspaces.contains(id);
+        if urgent || *active {
+            pill.border_width = 1.5;
+            pill.text = theme.text_primary;
+            (pill.fill, pill.border) = if urgent {
+                (theme.border_urgent.with_alpha(0.28), theme.border_urgent)
+            } else {
+                (theme.bg_selected, theme.border_focused)
+            };
+        }
+        pills.push(pill);
+    }
+    pills
+}
+
+/// Notice, projection toggle, overview toggle and window count.
+fn status_bar_right(
+    model: &StatusBarModel,
+    (w, font_px): (f32, f32),
+    theme: &ThemeTokens,
+) -> Vec<BarPill> {
+    let fitted =
+        |label: &str, pad: f32, min: f32| (approx_text_width(label, font_px) + pad).max(min);
+    let mut pills = Vec::with_capacity(4);
+    if let Some((label, color)) = &model.notice {
+        let label = label.trim();
+        if !label.is_empty() {
+            let color = Color(clean_color(*color));
+            // First in the row and capped, so it never starves the mode pills.
+            let width = fitted(label, 16.0, 32.0).min((w * 0.3).max(0.0));
+            pills.push(BarPill {
+                fill: color.with_alpha(0.28),
+                border: color.with_alpha(1.0),
+                border_width: 1.5,
+                text: theme.text_primary,
+                inset: |_, width| 8.0_f32.min(width * 0.25),
+                margin: 10.0,
+                clickable: false,
+                ..BarPill::new("bar:notice", label, width, theme)
+            });
+        }
+    }
+
+    let projection = match model.projection_label.trim() {
+        "" => "ORTHO",
+        label => label,
+    };
+    let width = fitted(projection, 16.0, 46.0);
+    let mut pill = BarPill::new("toggle_projection", projection, width, theme);
+    pill.text = theme.text_primary;
+    let lower = projection.to_ascii_lowercase();
+    if lower.contains("3d") || lower.contains("persp") {
+        (pill.fill, pill.border, pill.border_width) = (theme.bg_selected, theme.accent, 1.5);
+    }
+    pills.push(pill);
+
+    let width = fitted("OVERVIEW", 16.0, 66.0);
+    let mut pill = BarPill::new("toggle_overview", "OVERVIEW", width, theme);
+    if model.overview {
+        (pill.fill, pill.border) = (theme.bg_selected, theme.border_focused);
+        (pill.border_width, pill.text) = (1.5, theme.text_primary);
+    }
+    pills.push(pill);
+
+    let count = format!("{} win", model.window_count);
+    pills.push(BarPill {
+        fill: theme.bg_panel,
+        clickable: false,
+        ..BarPill::new("bar:win_count", &count, fitted(&count, 14.0, 42.0), theme)
+    });
+    pills
+}
+
 /// Build the status bar HUD surface with an explicit list of urgent workspace IDs.
 #[must_use]
 pub fn build_status_bar_ext(
@@ -141,20 +307,15 @@ pub fn build_status_bar_ext(
     width: f32,
     theme: &ThemeTokens,
 ) -> UiDrawList {
-    let w = clean_non_neg(width);
-    let h = STATUS_BAR_HEIGHT;
+    let (w, h) = (clean_non_neg(width), STATUS_BAR_HEIGHT);
     let mut dl = UiDrawList::new(w, h);
     let Some(bar_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
         return dl;
     };
-
     let font_px = clean_non_neg(theme.font_px).max(8.0);
-    let pill_font_px = (font_px - 1.0).max(8.0);
+    let pill_px = (font_px - 1.0).max(8.0);
     let pad_x = clean_non_neg(theme.spacing).min(w * 0.25);
-    let pad_y = 3.0_f32.min(h * 0.25);
     let gap = clean_non_neg(theme.spacing).clamp(4.0, 10.0).min(w * 0.1);
-    let pill_gap = 6.0_f32.min(w * 0.05);
-
     dl.rects.push(UiRect {
         rect: bar_rect,
         fill: theme.bg_bar.0,
@@ -165,351 +326,56 @@ pub fn build_status_bar_ext(
         z: 0.0,
     });
 
-    // Left cluster: optional output badge + workspace pills.
-    let mut left_children = Vec::new();
-    let show_output = !model.output_name.is_empty() && w >= 360.0;
-    if show_output {
-        let out_w = (approx_text_width(&model.output_name, pill_font_px) + 12.0).max(32.0);
-        left_children.push(LayoutNode::new("bar:output").with_walk(Walk {
-            width: Size::Fixed(out_w),
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        }));
-    }
-    for (id, name, _) in &model.workspaces {
-        let pill_w = (approx_text_width(name, pill_font_px) + 16.0).max(26.0);
-        left_children.push(LayoutNode::new(format!("ws:{id}")).with_walk(Walk {
-            width: Size::Fixed(pill_w),
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        }));
-    }
-    let left_node = LayoutNode::new("bar:left")
-        .with_flow(Flow::Row)
-        .with_align(Align::Center)
-        .with_gap(pill_gap)
-        .with_walk(Walk {
-            width: Size::Fit,
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        })
-        .with_children(left_children);
-
-    // Center cluster: focused window title.
-    let center_node = LayoutNode::new("bar:center")
-        .with_flow(Flow::Row)
-        .with_align(Align::Center)
-        .with_walk(Walk {
-            width: Size::Fill { weight: 1.0 },
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        });
-
-    // Right cluster: projection toggle pill, overview toggle pill, window count badge.
-    let proj_label = if model.projection_label.trim().is_empty() {
-        "ORTHO"
-    } else {
-        model.projection_label.trim()
+    let left = status_bar_left(model, urgent_workspaces, (w, pill_px), theme);
+    let right = status_bar_right(model, (w, pill_px), theme);
+    let group = |id: &str, width: Size, pills: &[BarPill]| {
+        LayoutNode::new(id)
+            .with_flow(Flow::Row)
+            .with_align(Align::Center)
+            .with_gap(6.0_f32.min(w * 0.05))
+            .with_walk(Walk {
+                width,
+                height: Size::Fill { weight: 1.0 },
+                ..Walk::default()
+            })
+            .with_children(pills.iter().map(BarPill::node).collect())
     };
-    let overview_label = "OVERVIEW";
-    let win_count_label = format!("{} win", model.window_count);
-
-    let proj_w = (approx_text_width(proj_label, pill_font_px) + 16.0).max(46.0);
-    let overview_w = (approx_text_width(overview_label, pill_font_px) + 16.0).max(66.0);
-    let count_w = (approx_text_width(&win_count_label, pill_font_px) + 14.0).max(42.0);
-
-    // Optional notice pill (e.g. a shader reload error), first in the right cluster so the
-    // flex row keeps it clear of the mode pills; its width is capped so it never starves them.
-    let notice = model
-        .notice
-        .as_ref()
-        .filter(|(label, _)| !label.trim().is_empty());
-    let mut right_children = Vec::with_capacity(4);
-    if let Some((label, _)) = notice {
-        let notice_w = (approx_text_width(label.trim(), pill_font_px) + 16.0)
-            .max(32.0)
-            .min((w * 0.3).max(0.0));
-        right_children.push(LayoutNode::new("bar:notice").with_walk(Walk {
-            width: Size::Fixed(notice_w),
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        }));
-    }
-
-    let right_node = LayoutNode::new("bar:right")
-        .with_flow(Flow::Row)
-        .with_align(Align::Center)
-        .with_gap(pill_gap)
-        .with_walk(Walk {
-            width: Size::Fit,
-            height: Size::Fill { weight: 1.0 },
-            ..Walk::default()
-        })
-        .with_children({
-            right_children.extend([
-                LayoutNode::new("toggle_projection").with_walk(Walk {
-                    width: Size::Fixed(proj_w),
-                    height: Size::Fill { weight: 1.0 },
-                    ..Walk::default()
-                }),
-                LayoutNode::new("toggle_overview").with_walk(Walk {
-                    width: Size::Fixed(overview_w),
-                    height: Size::Fill { weight: 1.0 },
-                    ..Walk::default()
-                }),
-                LayoutNode::new("bar:win_count").with_walk(Walk {
-                    width: Size::Fixed(count_w),
-                    height: Size::Fill { weight: 1.0 },
-                    ..Walk::default()
-                }),
-            ]);
-            right_children
-        });
-
     let root = LayoutNode::new("bar:root")
         .with_flow(Flow::Row)
         .with_align(Align::Center)
-        .with_padding(Edges::xy(pad_x, pad_y))
+        .with_padding(Edges::xy(pad_x, 3.0))
         .with_gap(gap)
         .with_walk(Walk::fixed(w, h))
-        .with_children(vec![left_node, center_node, right_node]);
-
+        .with_children(vec![
+            group("bar:left", Size::Fit, &left),
+            group("bar:center", Size::Fill { weight: 1.0 }, &[]),
+            group("bar:right", Size::Fit, &right),
+        ]);
     let solved = solve_layout(&root, (w, h));
+    let place = |id: &str| find_rect(&solved, id).and_then(|r| clip_to_bounds(r, (w, h)));
 
-    // Output name badge.
-    if show_output {
-        if let Some(rect) = find_rect(&solved, "bar:output").and_then(|r| clip_to_bounds(r, (w, h)))
-        {
-            dl.rects.push(UiRect {
-                rect,
-                fill: theme.bg_panel.0,
-                border: theme.border_subtle.0,
-                border_width: safe_border(1.0, rect),
-                radius: safe_radius(theme.radius_sm, rect),
-                corners: 0,
-                z: 0.1,
-            });
-            if rect[2] > 8.0 {
-                dl.texts.push(UiText {
-                    pos: [rect[0] + 6.0, text_y_centered(rect, pill_font_px)],
-                    text: model.output_name.clone(),
-                    color: theme.text_muted.0,
-                    font_px: pill_font_px,
-                    max_width: Some((rect[2] - 12.0).max(0.0)),
-                    z: 0.2,
-                });
-            }
+    for pill in left {
+        if let Some(rect) = place(&pill.id) {
+            pill.draw(&mut dl, rect, pill_px, theme.radius_sm);
         }
     }
-
-    // Workspace pills.
-    for (id, name, active) in &model.workspaces {
-        let hit_id = format!("ws:{id}");
-        if let Some(rect) = find_rect(&solved, &hit_id).and_then(|r| clip_to_bounds(r, (w, h))) {
-            let urgent = urgent_workspaces.contains(id);
-            let (fill, border, text_color) = if urgent {
-                (
-                    theme.border_urgent.with_alpha(0.28).0,
-                    theme.border_urgent.0,
-                    theme.text_primary.0,
-                )
-            } else if *active {
-                (
-                    theme.bg_selected.0,
-                    theme.border_focused.0,
-                    theme.text_primary.0,
-                )
-            } else {
-                (theme.bg_raised.0, theme.border_subtle.0, theme.text_muted.0)
-            };
-            dl.rects.push(UiRect {
-                rect,
-                fill,
-                border,
-                border_width: safe_border(if *active || urgent { 1.5 } else { 1.0 }, rect),
-                radius: safe_radius(theme.radius_sm, rect),
-                corners: 0,
-                z: 0.1,
-            });
-            if rect[2] > 6.0 {
-                let text_w = approx_text_width(name, pill_font_px);
-                let tx = rect[0] + ((rect[2] - text_w).max(0.0) * 0.5).min(8.0);
-                dl.texts.push(UiText {
-                    pos: [tx, text_y_centered(rect, pill_font_px)],
-                    text: name.clone(),
-                    color: text_color,
-                    font_px: pill_font_px,
-                    max_width: Some((rect[2] - 8.0).max(0.0)),
-                    z: 0.2,
-                });
-            }
-            dl.hit_boxes.push(UiHitBox { id: hit_id, rect });
-        }
-    }
-
-    // Center focused window title.
-    if !model.focused_title.is_empty() {
-        if let Some(rect) = find_rect(&solved, "bar:center").and_then(|r| clip_to_bounds(r, (w, h)))
-        {
-            if rect[2] > 8.0 {
-                let est_w = approx_text_width(&model.focused_title, font_px);
-                let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5);
-                dl.texts.push(UiText {
-                    pos: [tx, text_y_centered(rect, font_px)],
-                    text: model.focused_title.clone(),
-                    color: theme.text_primary.0,
-                    font_px,
-                    max_width: Some(rect[2]),
-                    z: 0.2,
-                });
-            }
-        }
-    }
-
-    // Notice pill.
-    if let Some((label, color)) = notice {
-        if let Some(rect) = find_rect(&solved, "bar:notice").and_then(|r| clip_to_bounds(r, (w, h)))
-        {
-            let c = color.map(|v| {
-                if v.is_finite() {
-                    v.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            });
-            dl.rects.push(UiRect {
-                rect,
-                fill: [c[0], c[1], c[2], 0.28],
-                border: [c[0], c[1], c[2], 1.0],
-                border_width: safe_border(1.5, rect),
-                radius: safe_radius(theme.radius_sm, rect),
-                corners: 0,
-                z: 0.1,
-            });
-            if rect[2] > 6.0 {
-                dl.texts.push(UiText {
-                    pos: [
-                        rect[0] + 8.0_f32.min(rect[2] * 0.25),
-                        text_y_centered(rect, pill_font_px),
-                    ],
-                    text: label.trim().to_owned(),
-                    color: theme.text_primary.0,
-                    font_px: pill_font_px,
-                    max_width: Some((rect[2] - 10.0).max(0.0)),
-                    z: 0.2,
-                });
-            }
-        }
-    }
-
-    // Projection toggle pill.
-    if let Some(rect) =
-        find_rect(&solved, "toggle_projection").and_then(|r| clip_to_bounds(r, (w, h)))
-    {
-        let lower = proj_label.to_ascii_lowercase();
-        let is_3d = lower.contains("3d") || lower.contains("persp");
-        let (fill, border, text_color) = if is_3d {
-            (theme.bg_selected.0, theme.accent.0, theme.text_primary.0)
-        } else {
-            (
-                theme.bg_raised.0,
-                theme.border_subtle.0,
-                theme.text_primary.0,
-            )
-        };
-        dl.rects.push(UiRect {
-            rect,
-            fill,
-            border,
-            border_width: safe_border(if is_3d { 1.5 } else { 1.0 }, rect),
-            radius: safe_radius(theme.radius_sm, rect),
-            corners: 0,
-            z: 0.1,
-        });
-        if rect[2] > 6.0 {
-            let est_w = approx_text_width(proj_label, pill_font_px);
-            let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5);
-            dl.texts.push(UiText {
-                pos: [tx, text_y_centered(rect, pill_font_px)],
-                text: proj_label.to_owned(),
-                color: text_color,
-                font_px: pill_font_px,
-                max_width: Some((rect[2] - 8.0).max(0.0)),
-                z: 0.2,
-            });
-        }
-        dl.hit_boxes.push(UiHitBox {
-            id: "toggle_projection".to_owned(),
-            rect,
+    let title = &model.focused_title;
+    if let Some(rect) = place("bar:center").filter(|r| r[2] > 8.0 && !title.is_empty()) {
+        let inset = (rect[2] - approx_text_width(title, font_px)).max(0.0) * 0.5;
+        dl.texts.push(UiText {
+            pos: [rect[0] + inset, text_y_centered(rect, font_px)],
+            text: title.clone(),
+            color: theme.text_primary.0,
+            font_px,
+            max_width: Some(rect[2]),
+            z: 0.2,
         });
     }
-
-    // Overview toggle pill.
-    if let Some(rect) =
-        find_rect(&solved, "toggle_overview").and_then(|r| clip_to_bounds(r, (w, h)))
-    {
-        let (fill, border, text_color) = if model.overview {
-            (
-                theme.bg_selected.0,
-                theme.border_focused.0,
-                theme.text_primary.0,
-            )
-        } else {
-            (theme.bg_raised.0, theme.border_subtle.0, theme.text_muted.0)
-        };
-        dl.rects.push(UiRect {
-            rect,
-            fill,
-            border,
-            border_width: safe_border(if model.overview { 1.5 } else { 1.0 }, rect),
-            radius: safe_radius(theme.radius_sm, rect),
-            corners: 0,
-            z: 0.1,
-        });
-        if rect[2] > 6.0 {
-            let est_w = approx_text_width(overview_label, pill_font_px);
-            let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5);
-            dl.texts.push(UiText {
-                pos: [tx, text_y_centered(rect, pill_font_px)],
-                text: overview_label.to_owned(),
-                color: text_color,
-                font_px: pill_font_px,
-                max_width: Some((rect[2] - 8.0).max(0.0)),
-                z: 0.2,
-            });
-        }
-        dl.hit_boxes.push(UiHitBox {
-            id: "toggle_overview".to_owned(),
-            rect,
-        });
-    }
-
-    // Window count badge.
-    if let Some(rect) = find_rect(&solved, "bar:win_count").and_then(|r| clip_to_bounds(r, (w, h)))
-    {
-        dl.rects.push(UiRect {
-            rect,
-            fill: theme.bg_panel.0,
-            border: theme.border_subtle.0,
-            border_width: safe_border(1.0, rect),
-            radius: safe_radius(theme.radius_sm, rect),
-            corners: 0,
-            z: 0.1,
-        });
-        if rect[2] > 6.0 {
-            let est_w = approx_text_width(&win_count_label, pill_font_px);
-            let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5);
-            dl.texts.push(UiText {
-                pos: [tx, text_y_centered(rect, pill_font_px)],
-                text: win_count_label,
-                color: theme.text_muted.0,
-                font_px: pill_font_px,
-                max_width: Some((rect[2] - 8.0).max(0.0)),
-                z: 0.2,
-            });
+    for pill in right {
+        if let Some(rect) = place(&pill.id) {
+            pill.draw(&mut dl, rect, pill_px, theme.radius_sm);
         }
     }
-
     dl
 }
 
