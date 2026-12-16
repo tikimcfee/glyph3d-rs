@@ -25,6 +25,7 @@ mod plugin;
 mod providers;
 mod screens;
 mod settings;
+mod signals;
 mod state_store;
 mod terminal_plan;
 

@@ -97,6 +97,8 @@ use self::terminals::{collect_local_agent_palette_jumps, local_terminal_badge};
 #[derive(Debug)]
 pub enum HostUserEvent {
     Wake,
+    /// SIGTERM, SIGINT or SIGHUP arrived: save and exit.
+    Exit,
 }
 
 /// Top-level `glyph-host` multi-output compositor application.
@@ -362,9 +364,13 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: HostUserEvent) {
-        // `winit` always invokes `about_to_wait` right after delivering `user_event`; deferring
-        // `tick_and_schedule` there avoids running two full ticks and 2x-counting `wake_hz`.
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostUserEvent) {
+        // A wake ticks in `about_to_wait`, which `winit` always invokes right after `user_event`
+        // (ticking here too would run two full ticks and 2x-count `wake_hz`). A termination
+        // signal takes the normal exit path, where `exiting` saves the layout.
+        if let HostUserEvent::Exit = event {
+            event_loop.exit();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -392,6 +398,12 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = proxy.send_event(HostUserEvent::Wake);
     });
+    let exit_proxy = event_loop.create_proxy();
+    if let Err(err) = crate::signals::exit_on_signals(move || {
+        let _ = exit_proxy.send_event(HostUserEvent::Exit);
+    }) {
+        log::warn!("glyph-host: cannot watch termination signals: {err}");
+    }
     let mut app = StageApp::new(opts, wake, AppLauncher::with_default_path());
     event_loop
         .run_app(&mut app)
