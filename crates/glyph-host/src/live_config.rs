@@ -2,10 +2,9 @@
 //! persistence (`save_live_config`), and event-driven `PathWatcher` file watchers for
 //! `--stage-shader-dir` and `--stage-config`.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use glyph_port::StageShaderKind;
@@ -37,8 +36,6 @@ pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_THEME_DIM_PX: f32 = 1e4;
 /// Upper bound on theme font size (`font_px`).
 pub const MAX_THEME_FONT_PX: f32 = 1e3;
-
-static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn deserialize_rgba<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], D::Error> {
     Color::deserialize(deserializer).map(|c| c.0)
@@ -350,49 +347,10 @@ impl StageConfigPatch {
     }
 }
 
-/// Read a bounded regular file from disk using `O_NONBLOCK` + `fstat` (`file.metadata()`) on
-/// Unix so FIFOs, sockets, device nodes, directories, and files exceeding
-/// [`MAX_WATCHED_FILE_BYTES`] are rejected immediately without blocking or path TOCTOU races.
+/// Read a watched config or shader file with [`local_sock::read_bounded`], capped at
+/// [`MAX_WATCHED_FILE_BYTES`].
 pub(crate) fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    if meta.len() > MAX_WATCHED_FILE_BYTES {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "{} exceeds maximum size of {} bytes",
-                path.display(),
-                MAX_WATCHED_FILE_BYTES
-            ),
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    let mut limited = file.take(MAX_WATCHED_FILE_BYTES + 1);
-    limited.read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_WATCHED_FILE_BYTES {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "{} exceeded maximum size of {} bytes during read",
-                path.display(),
-                MAX_WATCHED_FILE_BYTES
-            ),
-        ));
-    }
-    Ok(buf)
+    local_sock::read_bounded(path, MAX_WATCHED_FILE_BYTES)
 }
 
 /// Load and validate a live config file from `path` (accepts full or partial JSON config).
@@ -404,36 +362,9 @@ pub fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
     StageLiveConfig::from_json_str(&raw)
 }
 
-/// Validate that `parent` (and every existing ancestor component) is a private `euid`-owned
-/// directory (not group- or world-writable), creating missing subdirectories with `0o700` on
-/// Unix via [`local_sock::ensure_private_dir`].
-pub(crate) fn ensure_trusted_parent_dir(parent: &Path, label: &str) -> Result<(), String> {
-    local_sock::ensure_private_dir(parent, label)
-}
-
+/// Refuse to replace a symlink or non-regular file at `path` ([`local_sock::check_replaceable`]).
 pub(crate) fn reject_symlink_leaf(path: &Path, label: &str) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to write {label} through symlink {}",
-                    path.display()
-                ));
-            }
-            if !meta.is_file() {
-                return Err(format!(
-                    "refusing to overwrite non-regular {label} path {}",
-                    path.display()
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "failed inspecting {label} target {}: {e}",
-            path.display()
-        )),
-    }
+    local_sock::check_replaceable(path).map_err(|e| format!("{label}: {e}"))
 }
 
 fn format_live_config_bytes(cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
@@ -443,76 +374,16 @@ fn format_live_config_bytes(cfg: &StageLiveConfig) -> Result<Vec<u8>, String> {
     Ok(payload.into_bytes())
 }
 
-/// Atomically persist `cfg` to `path` via a unique sibling `.tmp.<pid>.<seq>` file created with
-/// `0o600` + `O_NOFOLLOW`, `sync_all()`, and `rename()`.
-///
-/// Validates `cfg` first and refuses symlinked leaf files or untrusted symlinked parent directories.
+/// Validate `cfg` and write it to `path` with [`local_sock::write_atomic`] (`0o600`), creating a
+/// missing parent directory `0o700` and refusing an untrusted one. A symlinked `path` (a
+/// dotfiles-managed config) is refused rather than replaced.
 pub fn save_live_config(path: &Path, cfg: &StageLiveConfig) -> Result<(), String> {
     cfg.validate()?;
-
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid stage config path {}", path.display()))?;
-
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_trusted_parent_dir(parent, "stage config")?;
+        local_sock::ensure_private_dir(parent, "stage config")?;
     }
-    reject_symlink_leaf(path, "stage config")?;
-
     let payload = format_live_config_bytes(cfg)?;
-
-    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res: io::Result<()> = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed writing temporary stage config {}: {err}",
-            tmp_path.display()
-        ));
-    }
-
-    if let Err(err) = reject_symlink_leaf(path, "stage config") {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed committing stage config {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut dir_opts = OpenOptions::new();
-        dir_opts.read(true).custom_flags(libc::O_NOFOLLOW);
-        if let Ok(dir) = dir_opts.open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-
-    Ok(())
+    local_sock::write_atomic(path, &payload).map_err(|e| format!("failed saving stage config: {e}"))
 }
 
 // ── Event-driven zero-timer file watchers ────────────────────────────────────
@@ -788,13 +659,17 @@ impl StageWatchers {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     struct ScratchDir(PathBuf);
 
     impl ScratchDir {
         fn new(tag: &str) -> Self {
-            let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            use std::sync::atomic::AtomicU64;
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
                 "glyph-stage-livecfg-{tag}-{}-{seq}",
                 std::process::id()
