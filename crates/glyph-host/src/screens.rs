@@ -227,33 +227,21 @@ impl ScreenSet {
         Ok((win_id, actual_logical, scale_factor, format))
     }
 
-    /// Resize one output's swapchain and depth buffer; ignores zero-sized minimized events.
+    /// Resize one output's swapchain and depth buffer, taking a new scale factor when it has
+    /// one (a window moved to a monitor of another DPI). A zero size (minimized) only records
+    /// the scale. Returns the output, its logical size and its scale.
     pub fn resize(
         &mut self,
         gpu: &GpuContext,
         window_id: WinitWindowId,
         new_size: PhysicalSize<u32>,
+        scale_factor: Option<f64>,
     ) -> Option<(OutputId, (f32, f32), f32)> {
-        if new_size.width == 0 || new_size.height == 0 {
-            return None;
+        let output_id = *self.by_window.get(&window_id)?;
+        let screen = self.screens.get_mut(&output_id)?;
+        if let Some(scale) = scale_factor {
+            screen.scale_factor = (scale as f32).max(0.25);
         }
-        let output_id = *self.by_window.get(&window_id)?;
-        let screen = self.screens.get_mut(&output_id)?;
-        screen.reconfigure(gpu, new_size.width, new_size.height);
-        Some((output_id, screen.logical_size, screen.scale_factor))
-    }
-
-    /// Update scale factor (e.g. moving a window across monitors with different DPI).
-    pub fn update_scale_factor(
-        &mut self,
-        gpu: &GpuContext,
-        window_id: WinitWindowId,
-        scale_factor: f64,
-        new_size: PhysicalSize<u32>,
-    ) -> Option<(OutputId, (f32, f32), f32)> {
-        let output_id = *self.by_window.get(&window_id)?;
-        let screen = self.screens.get_mut(&output_id)?;
-        screen.scale_factor = (scale_factor as f32).max(0.25);
         if new_size.width == 0 || new_size.height == 0 {
             return None;
         }
