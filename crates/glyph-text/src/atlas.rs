@@ -151,11 +151,6 @@ pub struct AsciiFastEntry {
 
 impl AsciiFastEntry {
     pub const SENTINEL: u32 = u32::MAX;
-
-    #[inline(always)]
-    pub fn is_fast(&self) -> bool {
-        self.glyph_id != Self::SENTINEL
-    }
 }
 
 fn compute_cluster_tables(sequences: &[u32], seq_max: u32) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
@@ -411,22 +406,6 @@ impl TrieTable {
             "trie sanity check failed for 'A'"
         );
         t
-    }
-
-    /// The decode KERNEL's tables, pre-converted to world units: the block
-    /// index, per-entry measures [ADVANCE, HEIGHT], per-entry identity +
-    /// bitfield [GLYPH_ID, FLAGS], and the block shift. The fu→world
-    /// conversion runs through the SAME f64-rounding function the CPU
-    /// resolve uses, precomputed once at load time — so the device's advance bits are
-    /// the CPU's advance bits, and no device-side division (with fast-math
-    /// questions attached) ever runs.
-    pub fn device_tables(&self) -> (&[u32], &[f32], &[u32], u32) {
-        (
-            &self.device_block_indices,
-            &self.device_measures,
-            &self.device_counts,
-            self.block_shift,
-        )
     }
 
     /// Codepoint → trie entry (the two dependent loads of FORMAT.md).
@@ -1240,44 +1219,6 @@ impl EmojiLevels {
             }
         }
         total
-    }
-
-    /// Visit every layer's mip chain in upload order (`layer` `0..sheet.layers`,
-    /// `level` `0..mip_levels`), borrowing the sRGB-encoded RGBA8 straight-alpha
-    /// bytes directly from the mmap or owned buffers without copying.
-    pub fn for_each_level(&self, mut f: impl FnMut(u32, u32, u32, u32, &[u8])) {
-        match &self.levels {
-            CachedLevels::Mmap {
-                mmap,
-                data_offset,
-                total_bytes,
-            } => {
-                let src = &mmap[*data_offset..*data_offset + *total_bytes];
-                let mut cursor = 0usize;
-                for layer in 0..self.sheet.layers {
-                    let (mut w, mut h) = (self.sheet.layer_w, self.sheet.layer_h);
-                    for level in 0..self.mip_levels {
-                        let len = (w * h * 4) as usize;
-                        f(layer, level, w, h, &src[cursor..cursor + len]);
-                        cursor += len;
-                        w /= 2;
-                        h /= 2;
-                    }
-                }
-                debug_assert_eq!(cursor, *total_bytes);
-            }
-            CachedLevels::Owned(layers) => {
-                for (layer, chain) in layers.iter().enumerate() {
-                    let (mut w, mut h) = (self.sheet.layer_w, self.sheet.layer_h);
-                    for (level, data) in chain.iter().enumerate() {
-                        debug_assert_eq!(data.len(), (w * h * 4) as usize);
-                        f(layer as u32, level as u32, w, h, data);
-                        w /= 2;
-                        h /= 2;
-                    }
-                }
-            }
-        }
     }
 
     /// The texels into `dst` (exactly [`Self::byte_len`] bytes): layer-major,
