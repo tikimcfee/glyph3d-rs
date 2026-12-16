@@ -4862,6 +4862,7 @@ impl StageApp {
             windows: &window_draws,
             hud_layers: &hud_draws,
             drag_hint,
+            glyph_mode: None,
         };
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return Err("GPU compositor not initialized".to_owned());
@@ -5011,6 +5012,7 @@ impl StageApp {
                     title_bar: (!pw.fullscreen).then_some(&pw.title_bar),
                     content,
                     overlays: &pw.overlays,
+                    glyph_mode: None,
                 }
             })
             .collect()
@@ -5108,6 +5110,7 @@ impl StageApp {
             windows: &window_draws,
             hud_layers: &hud_draws,
             drag_hint,
+            glyph_mode: None,
         };
 
         compositor.render(gpu, target, &compose_frame);

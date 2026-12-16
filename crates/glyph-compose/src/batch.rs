@@ -441,6 +441,76 @@ impl StageFont {
         }
     }
 
+    /// Build a single terminal row's instances in grid units (cell fills, underline/strike lines,
+    /// and Slug ink — excluding the whole-panel background and cursor fill).
+    ///
+    /// Pass `block_cursor_col = Some(col)` when a visible block cursor sits on `row` so the glyph
+    /// underneath reads inverted against `screen.default_bg`.
+    pub fn build_terminal_row(
+        &mut self,
+        screen: &Screen,
+        row: usize,
+        block_cursor_col: Option<usize>,
+        out: &mut Vec<CellInstance>,
+    ) {
+        let cols = usize::from(screen.cols);
+        let default_bg_opaque = screen.default_bg | 0xFF00_0000;
+        let cells = screen
+            .cells
+            .get(row * cols..(row + 1) * cols)
+            .unwrap_or(&[]);
+        let y = row as f32;
+        for (col, cell) in cells.iter().enumerate() {
+            let x = col as f32;
+            let span = f32::from(cell.width.max(1));
+            if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
+                out.push(CellInstance::fill([x, y, span, 1.0], cell.bg, z::TERM_FILL));
+            }
+            if cell.width == 0 {
+                continue;
+            }
+            let mut fg = cell.fg;
+            if cell.attrs & attrs::DIM != 0 {
+                let a = (fg >> 24) / 2;
+                fg = (fg & 0x00FF_FFFF) | (a << 24);
+            }
+            if block_cursor_col == Some(col) {
+                // Ink under a block cursor reads inverted.
+                fg = default_bg_opaque;
+            }
+            if attrs::underline(cell.attrs) != attrs::UNDERLINE_NONE {
+                let color = if cell.attrs & attrs::UNDERLINE_COLOR != 0 {
+                    cell.ul
+                } else {
+                    fg
+                };
+                let (top, h) = self.underline;
+                out.push(CellInstance::fill(
+                    [x, y + top, span, h],
+                    color,
+                    z::TERM_LINES,
+                ));
+            }
+            if cell.attrs & attrs::STRIKE != 0 {
+                let (top, h) = self.strike;
+                out.push(CellInstance::fill([x, y + top, span, h], fg, z::TERM_LINES));
+            }
+            if cell.attrs & attrs::CONCEAL != 0 {
+                continue;
+            }
+            let resolved = self.atlas.resolve_cell(self.family, screen, cell);
+            if resolved.slot != BLANK_SLOT {
+                let w = f32::from(resolved.span_cols.max(1));
+                out.push(CellInstance::glyph(
+                    [x, y, w, 1.0],
+                    resolved.slot,
+                    fg,
+                    z::TERM_INK,
+                ));
+            }
+        }
+    }
+
     /// Build a terminal's instances in grid units (one unit = one cell): panel, cell fills,
     /// cursor, underline/strike lines and Slug ink. Depends only on `screen` and
     /// `cursor_visible`, so a caller can cache it on `screen.generation`.
@@ -452,9 +522,10 @@ impl StageFont {
     ) {
         let cols = usize::from(screen.cols);
         let rows = usize::from(screen.rows);
+        let default_bg_opaque = screen.default_bg | 0xFF00_0000;
         out.push(CellInstance::fill(
             [0.0, 0.0, cols as f32, rows as f32],
-            screen.default_bg | 0xFF00_0000,
+            default_bg_opaque,
             z::TERM_PANEL,
         ));
 
@@ -479,63 +550,11 @@ impl StageFont {
         }
 
         for row in 0..rows {
-            let cells = screen
-                .cells
-                .get(row * cols..(row + 1) * cols)
-                .unwrap_or(&[]);
-            for (col, cell) in cells.iter().enumerate() {
-                let (x, y) = (col as f32, row as f32);
-                let span = f32::from(cell.width.max(1));
-                if cell.bg >> 24 != 0 {
-                    out.push(CellInstance::fill([x, y, span, 1.0], cell.bg, z::TERM_FILL));
-                }
-                if cell.width == 0 {
-                    continue;
-                }
-                let mut fg = cell.fg;
-                if cell.attrs & attrs::DIM != 0 {
-                    let a = (fg >> 24) / 2;
-                    fg = (fg & 0x00FF_FFFF) | (a << 24);
-                }
-                if show_cursor
-                    && cursor.shape == CursorShape::Block
-                    && usize::from(cursor.col) == col
-                    && usize::from(cursor.row) == row
-                {
-                    // Ink under a block cursor reads inverted.
-                    fg = screen.default_bg | 0xFF00_0000;
-                }
-                if attrs::underline(cell.attrs) != attrs::UNDERLINE_NONE {
-                    let color = if cell.attrs & attrs::UNDERLINE_COLOR != 0 {
-                        cell.ul
-                    } else {
-                        fg
-                    };
-                    let (top, h) = self.underline;
-                    out.push(CellInstance::fill(
-                        [x, y + top, span, h],
-                        color,
-                        z::TERM_LINES,
-                    ));
-                }
-                if cell.attrs & attrs::STRIKE != 0 {
-                    let (top, h) = self.strike;
-                    out.push(CellInstance::fill([x, y + top, span, h], fg, z::TERM_LINES));
-                }
-                if cell.attrs & attrs::CONCEAL != 0 {
-                    continue;
-                }
-                let resolved = self.atlas.resolve_cell(self.family, screen, cell);
-                if resolved.slot != BLANK_SLOT {
-                    let w = f32::from(resolved.span_cols.max(1));
-                    out.push(CellInstance::glyph(
-                        [x, y, w, 1.0],
-                        resolved.slot,
-                        fg,
-                        z::TERM_INK,
-                    ));
-                }
-            }
+            let block_cursor_col = (show_cursor
+                && cursor.shape == CursorShape::Block
+                && usize::from(cursor.row) == row)
+                .then_some(usize::from(cursor.col));
+            self.build_terminal_row(screen, row, block_cursor_col, out);
         }
     }
 }
