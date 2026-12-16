@@ -187,7 +187,6 @@ pub struct StageApp {
     booted: bool,
     shutting_down: bool,
     persist_disabled: bool,
-    pending_add_output: bool,
     boot_error: Option<String>,
 }
 
@@ -287,7 +286,6 @@ impl StageApp {
             booted: false,
             shutting_down: false,
             persist_disabled: false,
-            pending_add_output: false,
             boot_error: None,
         }
     }

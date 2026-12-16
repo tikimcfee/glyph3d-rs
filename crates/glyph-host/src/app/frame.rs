@@ -433,13 +433,6 @@ impl StageApp {
             }
         }
         let had_window_event = std::mem::take(&mut self.had_window_event);
-        if self.pending_add_output {
-            self.pending_add_output = false;
-            let size = self.opts.window_size;
-            if let Err(err) = self.add_output_window(event_loop, size) {
-                log::warn!("glyph-host: failed opening output window: {err}");
-            }
-        }
 
         let tick_t0 = Instant::now();
         let now = tick_t0;
