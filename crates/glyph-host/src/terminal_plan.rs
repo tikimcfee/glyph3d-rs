@@ -39,6 +39,8 @@ pub struct WindowView<'a> {
     pub tried_at: Option<u64>,
     /// It has never attached and knows how to spawn its terminal.
     pub unborn: bool,
+    /// The snapshot version at which its group last went live (`None`: not since Stage began).
+    pub live_since: Option<u64>,
 }
 
 /// What to do.
@@ -63,6 +65,8 @@ pub enum Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BootPending {
     pub saved: Option<HashSet<String>>,
+    /// The initial shell was asked for because the namespace was down; it also starts termd.
+    pub asked_daemon: bool,
 }
 
 /// The steps for this snapshot. `boot` is taken once the local namespace has answered.
@@ -85,17 +89,19 @@ pub fn plan(
 
     let mut opens: Vec<String> = Vec::new();
     let mut spawn_initial = false;
-    match (boot.as_ref(), local_state) {
+    // The boot decision waits for a live list: a down namespace only asks for the daemon,
+    // through the initial shell, once.
+    match (boot.as_mut(), local_state) {
         (Some(pending), Some(NsState::Live(terms))) => {
             let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
             let picked = select_boot_terminals(&ids, pending.saved.as_ref());
             opens.extend(picked.adopt_ids);
-            spawn_initial = picked.spawn_initial;
+            spawn_initial = picked.spawn_initial && !pending.asked_daemon;
             *boot = None;
         }
-        (Some(_), Some(NsState::Down(_))) => {
+        (Some(pending), Some(NsState::Down(_))) if !pending.asked_daemon => {
             spawn_initial = true;
-            *boot = None;
+            pending.asked_daemon = true;
         }
         _ => {}
     }
@@ -121,7 +127,11 @@ pub fn plan(
                         steps.push(Step::Attach { surface: w.surface });
                     }
                 } else if w.unborn {
-                    if fresh {
+                    // A spawn that failed runs again only once its group has come back.
+                    let back = w
+                        .live_since
+                        .is_some_and(|since| w.tried_at.is_none_or(|v| v < since));
+                    if w.tried_at.is_none() || back {
                         steps.push(Step::Respawn { surface: w.surface });
                     }
                 } else {
@@ -138,6 +148,17 @@ pub fn plan(
         }
     }
     steps
+}
+
+/// Records, for each group live in `next` but not in `prev`, that it went live at
+/// `next.version`.
+pub fn note_live(prev: &Snapshot, next: &Snapshot, live_since: &mut HashMap<Target, u64>) {
+    for (target, state) in &next.namespaces {
+        let was_live = matches!(prev.namespaces.get(target), Some(NsState::Live(_)));
+        if matches!(state, NsState::Live(_)) && !was_live {
+            live_since.insert(target.clone(), next.version);
+        }
+    }
 }
 
 /// Where a finished request goes: the window that asked, if it is still open. A request whose
@@ -254,12 +275,14 @@ mod tests {
             in_flight: false,
             tried_at: None,
             unborn: false,
+            live_since: None,
         }
     }
 
     fn saved(ids: &[&str]) -> Option<BootPending> {
         Some(BootPending {
             saved: Some(ids.iter().map(|s| (*s).to_owned()).collect()),
+            asked_daemon: false,
         })
     }
 
@@ -285,7 +308,10 @@ mod tests {
                 }
             ]
         );
-        assert!(boot.is_none(), "the boot decision is made once");
+        assert!(
+            boot.as_ref().is_some_and(|b| b.asked_daemon),
+            "the daemon is asked for once; adopting waits for a live list"
+        );
         let again = plan(&s, &local, &windows, &mut boot, None);
         assert!(!again.contains(&Step::SpawnInitial));
     }
@@ -312,7 +338,7 @@ mod tests {
             ]
         );
         // No saved layout: every live terminal gets a window.
-        let mut fresh = Some(BootPending { saved: None });
+        let mut fresh = Some(BootPending::default());
         let steps = plan(&s, &local, &[], &mut fresh, None);
         assert_eq!(
             steps,
@@ -324,7 +350,7 @@ mod tests {
             ]
         );
         // Live and empty with no layout: one initial shell.
-        let mut fresh = Some(BootPending { saved: None });
+        let mut fresh = Some(BootPending::default());
         let empty = snap(4, vec![(&local, live(&[]))]);
         assert_eq!(
             plan(&empty, &local, &[], &mut fresh, None),
@@ -524,6 +550,7 @@ mod tests {
         let mut first = waiting(1, &local, "stage-9-1", Some("g3d-termd not found"));
         first.unborn = true;
         first.tried_at = Some(2);
+        first.live_since = Some(1);
         let mut boot = None;
         // Still down, same snapshot: nothing.
         let down = snap(
@@ -533,15 +560,52 @@ mod tests {
         assert!(plan(&down, &local, &[first], &mut boot, None).is_empty());
         // termd appears: the window spawns again, in place, instead of being dropped.
         let up = snap(3, vec![(&local, live(&[]))]);
+        first.live_since = Some(3);
         assert_eq!(
             plan(&up, &local, &[first], &mut boot, None),
             vec![Step::Respawn {
                 surface: SurfaceId(1)
             }]
         );
-        // Asked at this version already: not again until the snapshot moves.
+        // Asked at this version already: not again, and not on later changes while it stays
+        // live (a bad command fails for good), only after the group comes back.
         first.tried_at = Some(3);
         assert!(plan(&up, &local, &[first], &mut boot, None).is_empty());
+        let moved = snap(4, vec![(&local, live(&["other"]))]);
+        assert!(plan(&moved, &local, &[first], &mut boot, None).is_empty());
+        let mut since = HashMap::from([(local.clone(), 3)]);
+        let down = snap(5, vec![(&local, NsState::Down("gone".into()))]);
+        note_live(&moved, &down, &mut since);
+        let back = snap(6, vec![(&local, live(&[]))]);
+        note_live(&down, &back, &mut since);
+        first.live_since = since.get(&local).copied();
+        assert_eq!(
+            plan(&back, &local, &[first], &mut boot, None),
+            vec![Step::Respawn {
+                surface: SurfaceId(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_first_down_asks_for_the_daemon_once_and_the_boot_waits_to_adopt() {
+        let local = Target::namespace("ns");
+        let mut boot = Some(BootPending::default());
+        let down = snap(1, vec![(&local, NsState::Down("starting".into()))]);
+        assert_eq!(
+            plan(&down, &local, &[], &mut boot, None),
+            vec![Step::SpawnInitial]
+        );
+        let mut shell = waiting(1, &local, "stage-1", None);
+        shell.in_flight = true;
+        assert!(plan(&down, &local, &[shell], &mut boot, None).is_empty());
+        // A slow daemon was there all along: its terminals are adopted, no second shell.
+        let up = snap(2, vec![(&local, live(&["old-a", "stage-1"]))]);
+        assert_eq!(
+            plan(&up, &local, &[shell], &mut boot, None),
+            vec![Step::Open { id: "old-a".into() }]
+        );
+        assert!(boot.is_none());
     }
 
     fn headers(rows: &[GroupRow]) -> Vec<(String, usize, Option<String>)> {

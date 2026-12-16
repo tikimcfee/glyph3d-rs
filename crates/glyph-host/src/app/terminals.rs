@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
-use crate::terminal_plan::{group_rows, plan, route_done, BootPending, GroupRow, Step, WindowView};
+use crate::terminal_plan::{
+    group_rows, note_live, plan, route_done, BootPending, GroupRow, Step, WindowView,
+};
 use term_session::{HubOptions, NsState, Target};
 
 /// Compact dock/HUD notice pill label for a 3D Repo open error.
@@ -42,6 +44,8 @@ pub(super) struct StageTerminals {
     /// Local ids in the last live list, or kept by the state file (`None`: neither yet).
     pub(super) known_local: Option<HashSet<String>>,
     snapshot: Arc<Snapshot>,
+    /// The snapshot version at which each group last went live.
+    live_since: HashMap<Target, u64>,
     /// Groups folded in the dock list.
     pub(super) folded: HashSet<Target>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
@@ -63,6 +67,7 @@ impl StageTerminals {
             boot: None,
             known_local: None,
             snapshot: Arc::default(),
+            live_since: HashMap::new(),
             folded: HashSet::new(),
             instance_lock: None,
         }
@@ -140,16 +145,37 @@ impl StageApp {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| format!("{}/{}/{id}", dest.host, dest.ns));
         let why = format!("dialing {}/{}", dest.host, dest.ns);
-        let (win_id, sid) = self
-            .open_terminal_window(
+        // A new terminal's window knows how to spawn it, so a spawn that fails while the host
+        // is away runs again when it returns.
+        let opened = match &spawn {
+            Some(opts) => {
+                let sid = self.alloc_surface_id();
+                let provider = TerminalProvider::unborn(
+                    sid,
+                    target.clone(),
+                    opts.clone(),
+                    Some(title),
+                    &why,
+                    DEFAULT_CELL_SIZE,
+                );
+                self.register_provider_window_split(
+                    HostProvider::Terminal(Box::new(provider)),
+                    None,
+                    SplitPlacement::Default,
+                    true,
+                )
+            }
+            None => self.open_terminal_window(
                 target.clone(),
                 id.clone(),
                 Some(title),
                 &why,
                 SplitPlacement::Default,
                 true,
-            )
-            .ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
+            ),
+        };
+        let (win_id, sid) =
+            opened.ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
         let ticket = match spawn {
             Some(opts) => self.terms.dir.spawn(&target, opts),
             None => self.terms.dir.attach(&target, &id),
@@ -260,7 +286,7 @@ impl StageApp {
         split: SplitPlacement,
     ) -> Result<(WindowId, SurfaceId), String> {
         let id = self.terms.spawner.next_id();
-        let opts = self.terms.spawner.local(id, command, cwd.clone());
+        let opts = self.terms.spawner.local(id.clone(), command, cwd.clone());
         let local = self.terms.local.clone();
         let sid = self.alloc_surface_id();
         let provider = TerminalProvider::unborn(
@@ -284,6 +310,10 @@ impl StageApp {
         };
         let ticket = self.terms.dir.spawn(&local, opts);
         self.terms.requests.insert(ticket, sid);
+        // Asked for here: if its window closes before termd lists it, it stays closed.
+        if let Some(known) = self.terms.known_local.as_mut() {
+            known.insert(id);
+        }
         tracing::info!(
             target: "glyph_host::terminal",
             window_id = win_id.0,
@@ -394,6 +424,7 @@ impl StageApp {
     pub(super) fn sync_terminals(&mut self) -> bool {
         let snapshot = self.terms.dir.snapshot();
         let moved = snapshot.version != self.terms.snapshot.version;
+        note_live(&self.terms.snapshot, &snapshot, &mut self.terms.live_since);
         self.terms.snapshot = Arc::clone(&snapshot);
         let mut changed = moved;
 
@@ -433,6 +464,7 @@ impl StageApp {
                     in_flight: in_flight.contains(&sid),
                     tried_at: self.terms.tried.get(&sid).copied(),
                     unborn: t.spawn_options().is_some(),
+                    live_since: self.terms.live_since.get(t.target()).copied(),
                 }),
                 _ => None,
             })

@@ -224,6 +224,7 @@ impl StageApp {
         }
         self.terms.boot = Some(BootPending {
             saved: saved_termd_ids,
+            asked_daemon: false,
         });
         self.terms.dir.watch(&local);
         self.terms.dir.watch_local_groups(None);
