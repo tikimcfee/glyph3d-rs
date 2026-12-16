@@ -722,10 +722,7 @@ impl StageApp {
         };
         let open = self.terminal_surface(&target, &termd_id);
         if let Some(&win_id) = open.and_then(|sid| self.wm.surface_window.get(&sid)) {
-            self.dispatch_wm_action(WmAction::FocusWindow(win_id));
-            if self.wm.is_floating_window(win_id) {
-                self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
-            }
+            self.focus_and_raise(win_id);
             self.screens.mark_redraw_all();
             return;
         }

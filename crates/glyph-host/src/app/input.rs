@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use glyph_port::{CompositorMessage, SurfaceInput};
-use glyph_wm::{NavigationMode, OutputId, SplitPlacement, SurfaceId, WmAction};
+use glyph_wm::{NavigationMode, OutputId, SplitPlacement, SurfaceId, WindowId, WmAction};
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -42,24 +42,39 @@ impl StageApp {
     /// clients that refuse close (e.g. a "Save changes?" prompt) remain visible and interactive
     /// until the client actually closes its toplevel.
     pub(super) fn dispatch_wm_action(&mut self, action: WmAction) {
-        let close_target = match action {
-            WmAction::CloseFocused => self.wm.seat.keyboard_focus,
-            WmAction::CloseWindow(w) => Some(w),
-            _ => None,
-        };
-        if let Some(win_id) = close_target {
-            if let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) {
-                if let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) {
-                    if !w.is_closed() {
-                        w.request_graceful_close();
-                        self.flush_provider_outboxes();
-                        return;
-                    }
-                }
-            }
+        if self.request_graceful_close(&action).is_some() {
+            return;
         }
         self.wm.dispatch(action);
         self.mark_state_dirty();
+    }
+
+    /// A user close of a live Wayland window asks the client to close instead of dropping the
+    /// window, so a client can still show its "Save changes?" prompt. The window asked, if any.
+    pub(super) fn request_graceful_close(&mut self, action: &WmAction) -> Option<WindowId> {
+        let win_id = match action {
+            WmAction::CloseFocused => self.wm.seat.keyboard_focus,
+            WmAction::CloseWindow(w) => Some(*w),
+            _ => None,
+        }?;
+        let sid = self.wm.windows.get(&win_id).map(|w| w.surface)?;
+        let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) else {
+            return None;
+        };
+        if w.is_closed() {
+            return None;
+        }
+        w.request_graceful_close();
+        self.flush_provider_outboxes();
+        Some(win_id)
+    }
+
+    /// Focuses window `win_id`, raising it when it floats.
+    pub(super) fn focus_and_raise(&mut self, win_id: WindowId) {
+        self.dispatch_wm_action(WmAction::FocusWindow(win_id));
+        if self.wm.is_floating_window(win_id) {
+            self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
+        }
     }
 
     pub(super) fn dispatch_host_key_command(

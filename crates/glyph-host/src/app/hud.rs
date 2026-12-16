@@ -240,7 +240,6 @@ impl StageApp {
         config_mutated: bool,
     ) {
         if config_mutated {
-            self.sync_dock_layers_all();
             self.dock_changed();
         }
         for action in actions {
@@ -262,12 +261,7 @@ impl StageApp {
                 DockAction::Wm(wm_action) => {
                     self.dispatch_wm_action(wm_action);
                 }
-                DockAction::FocusSurface(win_id) => {
-                    self.dispatch_wm_action(WmAction::FocusWindow(win_id));
-                    if self.wm.is_floating_window(win_id) {
-                        self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
-                    }
-                }
+                DockAction::FocusSurface(win_id) => self.focus_and_raise(win_id),
                 DockAction::CloseSurface(win_id) => {
                     self.dispatch_wm_action(WmAction::CloseWindow(win_id));
                 }
