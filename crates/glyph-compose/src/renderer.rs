@@ -37,17 +37,13 @@ use glyph_port::{DebugOverlayFlags, StageShaderKind};
 use glyph_ui::ThemeTokens;
 use glyph_wm::{CameraProjection, WindowId};
 use serde::{Deserialize, Serialize};
-use term_cells::{Cursor, CursorShape};
 
 use crate::batch::{
-    clamp_src_rect, floor_grid, floor_model, hazard_draw_uniform, hazard_overlay, hud_view_proj,
-    push_ui_rects, slab_model, src_rect_coverage, z, CellInstance, DrawUniform, ShapeInstance,
-    StageFont, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW, FLAG_FORCE_OPAQUE, FLAG_PREMULTIPLIED,
-    FLAG_TEXTURE_SRGB_VALUES, HAZARD_BAR_HEIGHT_PX, HAZARD_BORDER_PX, HAZARD_STRIPE_PERIOD_PX,
-    HAZARD_WASH_ALPHA, KIND_GLYPH,
+    floor_grid, floor_model, hud_view_proj, push_ui_rects, CellInstance, DrawUniform,
+    ShapeInstance, StageFont, DRAW_UNIFORM_SIZE, FLAG_DEBUG_OVERDRAW, KIND_GLYPH,
 };
 use crate::fonts::load_stage_font;
-use crate::frame::{ComposeFrame, GlyphRenderMode, SurfaceOverlay, WindowContent, WindowDraw};
+use crate::frame::{ComposeFrame, GlyphRenderMode};
 use crate::gpu_import;
 use crate::shaders::{
     STAGE_CELLS_CACHED_WGSL, STAGE_CELLS_WGSL, STAGE_QUAD_WGSL, STAGE_SHAPES_WGSL,
@@ -56,10 +52,14 @@ use crate::shaders::{
 mod debug;
 mod pipelines;
 mod reload;
+mod terminal;
+mod window;
 
 use pipelines::{
     PipeKey, PipeKind, PipeMode, PipelineFactory, Pipelines, NORMAL_SET, OVERDRAW_SET, OVERLAY_KEY,
 };
+use terminal::{CellScratch, TermCache};
+use window::PlanPass;
 
 /// Reverse-Z depth format shared by all `glyph-compose` output targets.
 pub const STAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -220,37 +220,6 @@ impl GrowBuffer {
     }
 }
 
-/// Per-row CPU instance cache for [`TermCache`] (rebuilt only when `Screen::row_gen[r]` or
-/// block-cursor placement changes).
-#[derive(Default)]
-struct CachedTermRow {
-    row_gen: u64,
-    block_cursor_col: Option<usize>,
-    instances: Vec<CellInstance>,
-    overflow: Vec<CellInstance>,
-}
-
-/// One window's cached terminal instances (rebuilt incrementally per dirty row on screen changes).
-struct TermCache {
-    generation: Option<u64>,
-    cursor_visible: bool,
-    last_cursor: Cursor,
-    cols: u16,
-    rows: u16,
-    default_bg: u32,
-    default_fg: u32,
-    cursor_color: u32,
-    glyph_mode: GlyphRenderMode,
-    cache_epoch: u64,
-    cell_scale_key: (u32, u32, u32),
-    rows_cache: Vec<CachedTermRow>,
-    buf: GrowBuffer,
-    count: u32,
-    overflow_buf: Option<GrowBuffer>,
-    overflow_count: u32,
-    last_used: u64,
-}
-
 /// Shared GPU `R8Unorm` (or `Rgba8Unorm` fallback) coverage atlas backing
 /// [`GlyphRenderMode::CachedAtlas`]. Missed glyphs are baked once via the analytic Slug shader
 /// (`stage_cells.wgsl`) in a depth-free, blend-free pass before world/HUD rendering.
@@ -277,6 +246,27 @@ impl GlyphCacheGpu {
     fn texture_bytes(&self) -> u64 {
         let bpp = u64::from(self.format.block_copy_size(None).unwrap_or(1));
         u64::from(self.atlas.width()) * u64::from(self.atlas.height()) * bpp
+    }
+}
+
+/// The coverage atlas as a plan found it: one that wraps while planning changes its epoch, and the
+/// frame is planned again.
+#[derive(Clone, Copy)]
+struct AtlasPass {
+    epoch: u64,
+    inv_size: [f32; 2],
+    /// Physical pixels per logical pixel its tiles are baked for.
+    scale: f32,
+}
+
+impl AtlasPass {
+    /// `draw`, set up to sample `atlas` when there is one.
+    fn sampled_by(atlas: Option<Self>, mut draw: DrawUniform) -> DrawUniform {
+        if let Some(atlas) = atlas {
+            [draw.aux[2], draw.aux[3]] = atlas.inv_size;
+            draw.params[3] = atlas.scale;
+        }
+        draw
     }
 }
 
@@ -385,6 +375,32 @@ impl Plan {
         })
     }
 
+    /// Record `raw` text as atlas tiles, then the glyphs too large for a tile as analytic cells.
+    fn cached_text(
+        &mut self,
+        draw: u32,
+        raw: &[CellInstance],
+        scale: f32,
+        atlas: &mut GlyphCacheAtlas,
+    ) -> [Option<Cmd>; 2] {
+        let tiles = self.cached_cells.len() as u32;
+        let large = self.cells.len() as u32;
+        partition_cached_cells(
+            raw,
+            (1.0, 1.0),
+            scale,
+            atlas,
+            &mut self.cached_cells,
+            &mut self.cells,
+        );
+        let tiles = tiles..self.cached_cells.len() as u32;
+        let large = large..self.cells.len() as u32;
+        [
+            (!tiles.is_empty()).then_some(Cmd::CellsCached { draw, range: tiles }),
+            (!large.is_empty()).then_some(Cmd::Cells { draw, range: large }),
+        ]
+    }
+
     fn cells(&mut self, draw: u32, fill: impl FnOnce(&mut Vec<CellInstance>)) -> Option<Cmd> {
         let start = self.cells.len() as u32;
         fill(&mut self.cells);
@@ -430,9 +446,7 @@ pub struct StageCompositor {
     cell_buf: GrowBuffer,
     cached_cell_buf: GrowBuffer,
     terminals: HashMap<WindowId, TermCache>,
-    term_scratch: Vec<CellInstance>,
-    term_row_scratch: Vec<CellInstance>,
-    term_overflow_scratch: Vec<CellInstance>,
+    scratch: CellScratch,
     render_index: u64,
     stats: ComposeStats,
     /// Latest resolved GPU pass timings (ms) by profiler label.
@@ -660,9 +674,7 @@ impl StageCompositor {
             cell_buf,
             cached_cell_buf,
             terminals: HashMap::new(),
-            term_scratch: Vec::new(),
-            term_row_scratch: Vec::new(),
-            term_overflow_scratch: Vec::new(),
+            scratch: CellScratch::default(),
             render_index: 0,
             stats: ComposeStats::default(),
             last_gpu_passes: BTreeMap::new(),
@@ -1500,21 +1512,6 @@ impl StageCompositor {
 
     // ── Planning ────────────────────────────────────────────────────────────
 
-    fn effective_glyph_mode(
-        &self,
-        requested: GlyphRenderMode,
-        force_analytic: bool,
-    ) -> GlyphRenderMode {
-        if !force_analytic
-            && requested == GlyphRenderMode::CachedAtlas
-            && self.glyph_cache.is_some()
-        {
-            GlyphRenderMode::CachedAtlas
-        } else {
-            GlyphRenderMode::AnalyticSlug
-        }
-    }
-
     fn plan(
         &mut self,
         gpu: &GpuContext,
@@ -1527,9 +1524,17 @@ impl StageCompositor {
         self.stats = ComposeStats::default();
         let mut plan = Plan::default();
         let view_proj = frame.camera.view_proj(viewport);
-        let epoch_before = self.glyph_cache.as_ref().map_or(0, |c| c.atlas.epoch());
-        let frame_requested_mode = frame.glyph_mode.unwrap_or(self.glyph_mode);
-        let hud_glyph_mode = self.effective_glyph_mode(frame_requested_mode, force_analytic);
+        let atlas = self.glyph_cache.as_ref().filter(|_| !force_analytic);
+        let pass = PlanPass {
+            view_proj,
+            target_srgb,
+            glyph_mode: frame.glyph_mode.unwrap_or(self.glyph_mode),
+            atlas: atlas.map(|c| AtlasPass {
+                epoch: c.atlas.epoch(),
+                inv_size: c.inv_size(),
+                scale,
+            }),
+        };
 
         if self.floor_grid && frame.camera.projection == CameraProjection::Perspective {
             let floor_y = frame
@@ -1565,18 +1570,7 @@ impl StageCompositor {
         }
 
         for w in frame.windows {
-            let win_glyph_mode = self
-                .effective_glyph_mode(w.glyph_mode.unwrap_or(frame_requested_mode), force_analytic);
-            self.plan_window(
-                gpu,
-                &mut plan,
-                view_proj,
-                w,
-                scale,
-                target_srgb,
-                win_glyph_mode,
-                epoch_before,
-            );
+            self.plan_window(gpu, &mut plan, &pass, w);
         }
         // Unclipped popups draw AFTER all window slabs (with depth-write disabled) so
         // translucent popup shadows/corners blend over neighboring windows without depth holes.
@@ -1610,630 +1604,24 @@ impl StageCompositor {
         }
 
         let hud_vp = hud_view_proj(viewport);
-        let hud_inv = if hud_glyph_mode == GlyphRenderMode::CachedAtlas {
-            self.glyph_cache
-                .as_ref()
-                .map_or([0.0, 0.0], GlyphCacheGpu::inv_size)
-        } else {
-            [0.0, 0.0]
-        };
+        let hud_atlas = pass.atlas_for(pass.glyph_mode);
         for (i, layer) in frame.hud_layers.iter().enumerate() {
+            let list = layer.draw_list;
             let model = Mat4::from_translation(Vec3::new(layer.rect.x, layer.rect.y, 0.0));
-            let mut hud_draw = DrawUniform::new(hud_vp, model, None, 1.0, i as f32, target_srgb);
-            if hud_glyph_mode == GlyphRenderMode::CachedAtlas {
-                hud_draw.aux[2] = hud_inv[0];
-                hud_draw.aux[3] = hud_inv[1];
-                hud_draw.params[3] = scale;
-            }
-            let d = plan.push_draw(hud_draw);
-            if let Some(c) =
-                plan.shapes(d, |out| push_ui_rects(layer.draw_list, 0.0, 0.0, 0.0, out))
-            {
-                plan.hud.push(c);
-            }
-            if let Some(font) = self.font.as_mut() {
-                if hud_glyph_mode == GlyphRenderMode::CachedAtlas {
-                    self.term_row_scratch.clear();
-                    font.push_ui_texts(layer.draw_list, 0.0, 0.0, 0.0, &mut self.term_row_scratch);
-                    if let Some(gc) = self.glyph_cache.as_mut() {
-                        push_partitioned_cells(
-                            d,
-                            &self.term_row_scratch,
-                            1.0,
-                            1.0,
-                            scale,
-                            &mut gc.atlas,
-                            &mut plan.cached_cells,
-                            &mut plan.cells,
-                            &mut plan.hud,
-                        );
-                    }
-                } else if let Some(c) = plan.cells(d, |out| {
-                    font.push_ui_texts(layer.draw_list, 0.0, 0.0, 0.0, out)
-                }) {
-                    plan.hud.push(c);
-                }
-            }
+            let hud = DrawUniform::new(hud_vp, model, None, 1.0, i as f32, target_srgb);
+            let d = plan.push_draw(AtlasPass::sampled_by(hud_atlas, hud));
+            let shapes = plan.shapes(d, |out| push_ui_rects(list, 0.0, 0.0, 0.0, out));
+            plan.hud.extend(shapes);
+            let text = self.plan_text(&mut plan, d, hud_atlas, |font, out| {
+                font.push_ui_texts(list, 0.0, 0.0, 0.0, out);
+            });
+            plan.hud.extend(text.into_iter().flatten());
         }
 
         self.stats.draws = plan.draws.len() as u32;
         self.stats.shape_instances = plan.shapes.len() as u32;
         self.stats.cell_instances = (plan.cells.len() + plan.cached_cells.len()) as u32;
         plan
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal per-window planner receiving frame camera, scale, explicit glyph mode, and cache epoch"
-    )]
-    fn plan_window(
-        &mut self,
-        gpu: &GpuContext,
-        plan: &mut Plan,
-        view_proj: Mat4,
-        w: &WindowDraw<'_>,
-        scale: f32,
-        target_srgb: bool,
-        win_glyph_mode: GlyphRenderMode,
-        epoch_before: u64,
-    ) {
-        let model = slab_model(w.transform);
-        let clip = w.clip.as_ref();
-        let opacity = w.opacity.clamp(0.0, 1.0);
-        let base = DrawUniform::new(view_proj, model, clip, opacity, 0.0, target_srgb);
-        let use_cached = win_glyph_mode == GlyphRenderMode::CachedAtlas;
-        let cache_inv = if use_cached {
-            self.glyph_cache
-                .as_ref()
-                .map_or([0.0, 0.0], GlyphCacheGpu::inv_size)
-        } else {
-            [0.0, 0.0]
-        };
-        let mut slab_draw = base;
-        if use_cached {
-            slab_draw.aux[2] = cache_inv[0];
-            slab_draw.aux[3] = cache_inv[1];
-            slab_draw.params[3] = scale;
-        }
-        let d = plan.push_draw(slab_draw);
-        let theme = &self.theme;
-        let (bw, bh) = (w.bounds.width, w.bounds.height);
-        let content = w.content_rect();
-        let crect = [content.x, content.y, content.width, content.height];
-
-        // Backing panel, content shapes and title-bar rects.
-        let panel_fill = match &w.content {
-            WindowContent::Terminal { screen, .. } => unpack_rgba(screen.default_bg | 0xFF00_0000),
-            _ => theme.bg_panel.0,
-        };
-        let radius = theme.radius_md;
-        // Skip the backing panel ShapeInstance when an opaque rectangular terminal slab has no
-        // title bar and its `TERM_PANEL` fill already covers `[0, 0, bw, bh]` completely.
-        let skip_backing_panel = radius <= 0.0
-            && w.title_bar.is_none()
-            && self.font.is_some()
-            && match &w.content {
-                WindowContent::Terminal {
-                    screen, cell_size, ..
-                } => {
-                    let grid_w = f32::from(screen.cols) * cell_size.0.max(0.0);
-                    let grid_h = f32::from(screen.rows) * cell_size.1.max(0.0);
-                    grid_w + 0.5 >= bw && grid_h + 0.5 >= bh
-                }
-                _ => false,
-            };
-        let shapes = plan.shapes(d, |out| {
-            if !skip_backing_panel {
-                out.push(ShapeInstance::new(
-                    [0.0, 0.0, bw, bh],
-                    panel_fill,
-                    [0.0; 4],
-                    0.0,
-                    radius,
-                    z::PANEL,
-                ));
-            }
-            match &w.content {
-                WindowContent::Ui(list) => {
-                    push_ui_rects(list, content.x, content.y, z::CONTENT, out);
-                }
-                WindowContent::Placeholder { color, .. } => {
-                    let r = content.inset(theme.spacing);
-                    out.push(ShapeInstance::new(
-                        [r.x, r.y, r.width, r.height],
-                        *color,
-                        theme.border_subtle.0,
-                        1.0,
-                        theme.radius_md,
-                        z::CONTENT,
-                    ));
-                }
-                _ => {}
-            }
-            if let Some(title) = w.title_bar {
-                push_ui_rects(title, 0.0, 0.0, z::TITLE, out);
-            }
-        });
-        plan.world.extend(shapes);
-
-        // Below-parent clipped subsurfaces (z_order < 0), sorted by z_order and distributed
-        // across the `[z::CONTENT + 0.002, z::CONTENT + 0.008]` band so >9 layers never z-fight.
-        let mut below: Vec<&SurfaceOverlay> = w
-            .overlays
-            .iter()
-            .filter(|o| o.clipped_to_parent && o.z_order < 0)
-            .collect();
-        below.sort_by_key(|o| o.z_order);
-        let below_count = below.len().max(1) as f32;
-        for (below_rank, ov) in below.into_iter().enumerate() {
-            push_overlay_quad(
-                &self.textures,
-                &mut self.stats.missing_textures,
-                plan,
-                &base,
-                content,
-                ov,
-                z::CONTENT + 0.002 + (below_rank as f32 + 1.0) / (below_count + 1.0) * 0.006,
-                false,
-            );
-        }
-
-        // Content that draws with its own uniform.
-        match &w.content {
-            WindowContent::Terminal {
-                screen,
-                cell_size,
-                cursor_visible,
-            } => {
-                if let Some(font) = self.font.as_mut() {
-                    let cell_w = cell_size.0.max(0.0);
-                    let cell_h = cell_size.1.max(0.0);
-                    let cell_scale_key = (cell_w.to_bits(), cell_h.to_bits(), scale.to_bits());
-                    let cache = self.terminals.entry(w.id).or_insert_with(|| TermCache {
-                        generation: None,
-                        cursor_visible: *cursor_visible,
-                        last_cursor: Cursor::default(),
-                        cols: 0,
-                        rows: 0,
-                        default_bg: 0,
-                        default_fg: 0,
-                        cursor_color: 0,
-                        glyph_mode: win_glyph_mode,
-                        cache_epoch: 0,
-                        cell_scale_key: (0, 0, 0),
-                        rows_cache: Vec::new(),
-                        buf: GrowBuffer::new(
-                            &gpu.device,
-                            "glyph-compose terminal cells",
-                            wgpu::BufferUsages::VERTEX,
-                            16 * 1024,
-                        ),
-                        count: 0,
-                        overflow_buf: None,
-                        overflow_count: 0,
-                        last_used: 0,
-                    });
-                    cache.last_used = self.render_index;
-
-                    let cols = usize::from(screen.cols);
-                    let rows = usize::from(screen.rows);
-                    let mode_or_layout_changed = cache.generation.is_none()
-                        || cache.cols != screen.cols
-                        || cache.rows != screen.rows
-                        || cache.default_bg != screen.default_bg
-                        || cache.glyph_mode != win_glyph_mode
-                        || (use_cached
-                            && (cache.cache_epoch != epoch_before
-                                || cache.cell_scale_key != cell_scale_key));
-                    let header_color_changed = cache.default_fg != screen.default_fg
-                        || cache.cursor_color != screen.cursor_color;
-                    let cursor_changed = cache.cursor_visible != *cursor_visible
-                        || cache.last_cursor != screen.cursor;
-                    let gen_changed = cache.generation != Some(screen.generation);
-
-                    if mode_or_layout_changed
-                        || header_color_changed
-                        || cursor_changed
-                        || gen_changed
-                    {
-                        let show_cursor = *cursor_visible
-                            && screen.cursor.visible
-                            && usize::from(screen.cursor.col) < cols
-                            && usize::from(screen.cursor.row) < rows;
-                        // Fallback for synthetic callers that mutate `screen.cells` and bump
-                        // `screen.generation` directly without calling `Screen::touch_row`.
-                        let any_row_gen_changed = !mode_or_layout_changed
-                            && cache.rows_cache.len() == rows
-                            && (0..rows).any(|r| {
-                                let rg =
-                                    screen.row_gen.get(r).copied().unwrap_or(screen.generation);
-                                rg != cache.rows_cache[r].row_gen
-                            });
-                        let force_all_rows = mode_or_layout_changed
-                            || cache.rows_cache.len() != rows
-                            || (gen_changed
-                                && !cursor_changed
-                                && !header_color_changed
-                                && !any_row_gen_changed);
-
-                        if cache.rows_cache.len() != rows {
-                            cache.rows_cache.resize_with(rows, CachedTermRow::default);
-                        }
-
-                        let mut rows_rebuilt = 0u32;
-                        for (r, cached_row) in cache.rows_cache.iter_mut().enumerate() {
-                            let row_gen =
-                                screen.row_gen.get(r).copied().unwrap_or(screen.generation);
-                            let block_cursor_col = (show_cursor
-                                && screen.cursor.shape == CursorShape::Block
-                                && usize::from(screen.cursor.row) == r)
-                                .then_some(usize::from(screen.cursor.col));
-                            let row_dirty = force_all_rows
-                                || cached_row.row_gen != row_gen
-                                || cached_row.block_cursor_col != block_cursor_col;
-                            if !row_dirty {
-                                continue;
-                            }
-                            cached_row.instances.clear();
-                            cached_row.overflow.clear();
-                            if use_cached {
-                                self.term_row_scratch.clear();
-                                font.build_terminal_row(
-                                    screen,
-                                    r,
-                                    block_cursor_col,
-                                    &mut self.term_row_scratch,
-                                );
-                                if let Some(gc) = self.glyph_cache.as_mut() {
-                                    partition_cached_cells(
-                                        &self.term_row_scratch,
-                                        cell_w,
-                                        cell_h,
-                                        scale,
-                                        &mut gc.atlas,
-                                        &mut cached_row.instances,
-                                        &mut cached_row.overflow,
-                                    );
-                                }
-                            } else {
-                                font.build_terminal_row(
-                                    screen,
-                                    r,
-                                    block_cursor_col,
-                                    &mut cached_row.instances,
-                                );
-                            }
-                            cached_row.row_gen = row_gen;
-                            cached_row.block_cursor_col = block_cursor_col;
-                            rows_rebuilt += 1;
-                        }
-
-                        let default_bg_opaque = screen.default_bg | 0xFF00_0000;
-                        self.term_scratch.clear();
-                        self.term_overflow_scratch.clear();
-                        self.term_scratch.push(CellInstance::fill(
-                            [0.0, 0.0, cols as f32, rows as f32],
-                            default_bg_opaque,
-                            z::TERM_PANEL,
-                        ));
-                        if show_cursor {
-                            let cursor_color = if screen.cursor_color >> 24 != 0 {
-                                screen.cursor_color
-                            } else {
-                                screen.default_fg | 0xFF00_0000
-                            };
-                            let (cx, cy) =
-                                (f32::from(screen.cursor.col), f32::from(screen.cursor.row));
-                            let rect = match screen.cursor.shape {
-                                CursorShape::Block => [cx, cy, 1.0, 1.0],
-                                CursorShape::Bar => [cx, cy, 0.12, 1.0],
-                                CursorShape::Underline => [cx, cy + 0.88, 1.0, 0.12],
-                            };
-                            self.term_scratch.push(CellInstance::fill(
-                                rect,
-                                cursor_color,
-                                z::TERM_CURSOR,
-                            ));
-                        }
-                        for cached_row in &cache.rows_cache {
-                            self.term_scratch.extend_from_slice(&cached_row.instances);
-                            if use_cached && !cached_row.overflow.is_empty() {
-                                self.term_overflow_scratch
-                                    .extend_from_slice(&cached_row.overflow);
-                            }
-                        }
-
-                        cache.buf.write(
-                            &gpu.device,
-                            &gpu.queue,
-                            bytemuck::cast_slice(&self.term_scratch),
-                        );
-                        cache.count = self.term_scratch.len() as u32;
-                        if use_cached && !self.term_overflow_scratch.is_empty() {
-                            let overflow_buf = cache.overflow_buf.get_or_insert_with(|| {
-                                GrowBuffer::new(
-                                    &gpu.device,
-                                    "glyph-compose terminal overflow cells",
-                                    wgpu::BufferUsages::VERTEX,
-                                    1024,
-                                )
-                            });
-                            overflow_buf.write(
-                                &gpu.device,
-                                &gpu.queue,
-                                bytemuck::cast_slice(&self.term_overflow_scratch),
-                            );
-                            cache.overflow_count = self.term_overflow_scratch.len() as u32;
-                        } else {
-                            cache.overflow_count = 0;
-                        }
-
-                        cache.generation = Some(screen.generation);
-                        cache.cursor_visible = *cursor_visible;
-                        cache.last_cursor = screen.cursor;
-                        cache.cols = screen.cols;
-                        cache.rows = screen.rows;
-                        cache.default_bg = screen.default_bg;
-                        cache.default_fg = screen.default_fg;
-                        cache.cursor_color = screen.cursor_color;
-                        cache.glyph_mode = win_glyph_mode;
-                        // Store `epoch_before` so a mid-frame wrap triggers a full rebuild on retry.
-                        cache.cache_epoch = if use_cached { epoch_before } else { 0 };
-                        cache.cell_scale_key = cell_scale_key;
-                        self.stats.terminal_uploads += 1;
-                        self.stats.terminal_rows_rebuilt += rows_rebuilt;
-                    }
-                    self.stats.terminal_instances += cache.count + cache.overflow_count;
-                    let mut t = base;
-                    t.rect = [content.x, content.y, 0.0, 0.0];
-                    t.aux = [cell_w, cell_h, cache_inv[0], cache_inv[1]];
-                    t.params[1] = z::CONTENT;
-                    if use_cached {
-                        t.params[3] = scale;
-                    }
-                    let td = plan.push_draw(t);
-                    if use_cached {
-                        plan.world.push(Cmd::TerminalCached {
-                            draw: td,
-                            window: w.id,
-                        });
-                        if cache.overflow_count > 0 {
-                            plan.world.push(Cmd::TerminalOverflow {
-                                draw: td,
-                                window: w.id,
-                            });
-                        }
-                    } else {
-                        plan.world.push(Cmd::Terminal {
-                            draw: td,
-                            window: w.id,
-                        });
-                    }
-                }
-            }
-            WindowContent::Texture {
-                texture_id,
-                size_px,
-                expect_px,
-                premultiplied,
-                src_rect,
-            } => {
-                if let Some(tex) = self.textures.get(texture_id) {
-                    let mut q = base;
-                    q.rect = crect;
-                    q.aux = [
-                        size_px.0 as f32,
-                        size_px.1 as f32,
-                        expect_px.0 as f32,
-                        expect_px.1 as f32,
-                    ];
-                    // A source crop is anchored top-left and covers `src.wh / expect_px` of the
-                    // content rect (`expect_px` counts texels at the crop's scale); when a stale
-                    // pre-resize frame is larger than `expect_px`, trim the crop to `expect_px` so
-                    // it crops 1:1 from the top-left instead of squashing into the smaller rect.
-                    if let Some(src) = src_rect.and_then(|r| clamp_src_rect(r, *size_px)) {
-                        let mut clipped = src;
-                        if expect_px.0 > 0 {
-                            clipped[2] = clipped[2].min(expect_px.0 as f32);
-                        }
-                        if expect_px.1 > 0 {
-                            clipped[3] = clipped[3].min(expect_px.1 as f32);
-                        }
-                        let cover = src_rect_coverage(clipped, *expect_px);
-                        q.rect[2] *= cover[0];
-                        q.rect[3] *= cover[1];
-                        q.set_src_rect(clipped);
-                    }
-                    q.color = theme.bg_panel.0;
-                    q.params[1] = z::CONTENT + 0.01;
-                    if tex.encoding == TextureEncoding::SrgbValues {
-                        q.add_flags(FLAG_TEXTURE_SRGB_VALUES);
-                    }
-                    if *premultiplied {
-                        q.add_flags(FLAG_PREMULTIPLIED);
-                    }
-                    if tex.force_opaque {
-                        q.add_flags(FLAG_FORCE_OPAQUE);
-                    }
-                    let qd = plan.push_draw(q);
-                    plan.world.push(Cmd::Quad {
-                        draw: qd,
-                        texture: *texture_id,
-                    });
-                } else {
-                    self.stats.missing_textures += 1;
-                    log::debug!("glyph-compose: texture {texture_id} not registered");
-                }
-            }
-            WindowContent::Ui(_) | WindowContent::Placeholder { .. } => {}
-        }
-
-        // Above-parent clipped subsurfaces (z_order >= 0), sorted by z_order.
-        let mut above: Vec<&SurfaceOverlay> = w
-            .overlays
-            .iter()
-            .filter(|o| o.clipped_to_parent && o.z_order >= 0)
-            .collect();
-        above.sort_by_key(|o| o.z_order);
-        let above_count = above.len().max(1) as f32;
-        for (above_rank, ov) in above.into_iter().enumerate() {
-            push_overlay_quad(
-                &self.textures,
-                &mut self.stats.missing_textures,
-                plan,
-                &base,
-                content,
-                ov,
-                z::CONTENT + 0.02 + (above_rank as f32 + 1.0) / (above_count + 1.0) * 0.35,
-                false,
-            );
-        }
-
-        // Text on the slab: content texts, placeholder label, title-bar texts.
-        if let Some(font) = self.font.as_mut() {
-            let text_color = theme.text_primary.0;
-            let font_px = theme.font_px;
-            if use_cached {
-                self.term_row_scratch.clear();
-                match &w.content {
-                    WindowContent::Ui(list) => {
-                        font.push_ui_texts(
-                            list,
-                            content.x,
-                            content.y,
-                            z::CONTENT,
-                            &mut self.term_row_scratch,
-                        );
-                    }
-                    WindowContent::Placeholder { label, .. } => {
-                        let c = content.center();
-                        let tw = font.measure(label, font_px).min(content.width);
-                        font.push_text(
-                            label,
-                            c.x - 0.5 * tw,
-                            c.y - 0.5 * font_px,
-                            font_px,
-                            text_color,
-                            Some(content.width),
-                            z::CONTENT + z::UI_TEXT_BIAS + 0.01,
-                            &mut self.term_row_scratch,
-                        );
-                    }
-                    _ => {}
-                }
-                if let Some(title) = w.title_bar {
-                    font.push_ui_texts(title, 0.0, 0.0, z::TITLE, &mut self.term_row_scratch);
-                }
-                if let Some(gc) = self.glyph_cache.as_mut() {
-                    push_partitioned_cells(
-                        d,
-                        &self.term_row_scratch,
-                        1.0,
-                        1.0,
-                        scale,
-                        &mut gc.atlas,
-                        &mut plan.cached_cells,
-                        &mut plan.cells,
-                        &mut plan.world,
-                    );
-                }
-            } else {
-                let texts = plan.cells(d, |out| {
-                    match &w.content {
-                        WindowContent::Ui(list) => {
-                            font.push_ui_texts(list, content.x, content.y, z::CONTENT, out);
-                        }
-                        WindowContent::Placeholder { label, .. } => {
-                            let c = content.center();
-                            let tw = font.measure(label, font_px).min(content.width);
-                            font.push_text(
-                                label,
-                                c.x - 0.5 * tw,
-                                c.y - 0.5 * font_px,
-                                font_px,
-                                text_color,
-                                Some(content.width),
-                                z::CONTENT + z::UI_TEXT_BIAS + 0.01,
-                                out,
-                            );
-                        }
-                        _ => {}
-                    }
-                    if let Some(title) = w.title_bar {
-                        font.push_ui_texts(title, 0.0, 0.0, z::TITLE, out);
-                    }
-                });
-                plan.world.extend(texts);
-            }
-        }
-
-        // Focus / urgent frame above everything on the slab (skip invisible borders so TBDR
-        // GPUs do not rasterize millions of discarded full-slab SDF fragments).
-        let (frame_color, frame_width) = if w.urgent {
-            (theme.border_urgent.0, theme.border_width.max(1.0) * 2.0)
-        } else if w.focused {
-            (theme.border_focused.0, theme.border_width.max(1.0) * 2.0)
-        } else {
-            (theme.border_subtle.0, theme.border_width.max(1.0))
-        };
-        if frame_color[3] > 0.0 && frame_width > 0.0 {
-            let frame = plan.shapes(d, |out| {
-                out.push(ShapeInstance::new(
-                    [0.0, 0.0, bw, bh],
-                    [0.0; 4],
-                    frame_color,
-                    frame_width,
-                    radius,
-                    z::FRAME,
-                ));
-            });
-            plan.world.extend(frame);
-        }
-
-        // Opt-in permanent-kill confirmation overlay (strictly skipped when unarmed / <= 0).
-        let kill_arm = if w.kill_arm_progress.is_finite() {
-            w.kill_arm_progress.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        if kill_arm > 0.0 && bw > 0.0 && bh > 0.0 {
-            let hazard_border = HAZARD_BORDER_PX.min(0.18 * bw.min(bh)).max(2.0);
-            let bar_h = HAZARD_BAR_HEIGHT_PX.min(0.10 * bh);
-            let hd = plan.push_draw(hazard_draw_uniform(
-                base,
-                kill_arm,
-                HAZARD_STRIPE_PERIOD_PX,
-                bar_h,
-                HAZARD_WASH_ALPHA,
-            ));
-            let hazard = plan.shapes(hd, |out| {
-                out.push(hazard_overlay(
-                    [0.0, 0.0, bw, bh],
-                    hazard_border,
-                    radius,
-                    z::HAZARD,
-                ));
-            });
-            plan.world.extend(hazard);
-        }
-
-        // Unclipped popups (`xdg_popup`) float above all window slabs; deferred into `plan.popups`.
-        let unclipped_base = DrawUniform::new(view_proj, model, None, opacity, 0.0, target_srgb);
-        let mut popups: Vec<&SurfaceOverlay> =
-            w.overlays.iter().filter(|o| !o.clipped_to_parent).collect();
-        popups.sort_by_key(|o| o.z_order);
-        for (popup_rank, ov) in popups.into_iter().enumerate() {
-            push_overlay_quad(
-                &self.textures,
-                &mut self.stats.missing_textures,
-                plan,
-                &unclipped_base,
-                content,
-                ov,
-                z::FRAME + 16.0 + popup_rank as f32 * 0.25,
-                true,
-            );
-        }
     }
 
     // ── GPU sync and encoding ───────────────────────────────────────────────
@@ -2294,10 +1682,10 @@ impl StageCompositor {
             return;
         };
         if !sync.bakes.is_empty() {
-            self.term_row_scratch.clear();
-            self.term_row_scratch.reserve(sync.bakes.len());
+            self.scratch.raw.clear();
+            self.scratch.raw.reserve(sync.bakes.len());
             for bake in &sync.bakes {
-                self.term_row_scratch.push(CellInstance::glyph(
+                self.scratch.raw.push(CellInstance::glyph(
                     [
                         f32::from(bake.entry.x),
                         f32::from(bake.entry.y),
@@ -2312,7 +1700,7 @@ impl StageCompositor {
             cache.bake_instances.write(
                 &gpu.device,
                 &gpu.queue,
-                bytemuck::cast_slice(&self.term_row_scratch),
+                bytemuck::cast_slice(&self.scratch.raw),
             );
         }
         let load = if sync.needs_clear {
@@ -2661,8 +2049,7 @@ fn quantize_glyph_px(
 /// and analytic-Slug overflow draws (individual oversized glyphs above the cache's tile cap).
 fn partition_cached_cells(
     raw: &[CellInstance],
-    aux_x: f32,
-    aux_y: f32,
+    cell: (f32, f32),
     scale: f32,
     atlas: &mut GlyphCacheAtlas,
     cached_out: &mut Vec<CellInstance>,
@@ -2677,7 +2064,7 @@ fn partition_cached_cells(
             continue;
         }
         if let Some((width_px, height_px)) =
-            quantize_glyph_px(inst.rect[2], inst.rect[3], aux_x, aux_y, scale)
+            quantize_glyph_px(inst.rect[2], inst.rect[3], cell.0, cell.1, scale)
         {
             let key = GlyphCacheKey {
                 slot: inst.slot,
@@ -2692,50 +2079,6 @@ fn partition_cached_cells(
             }
         }
         overflow_out.push(inst);
-    }
-}
-
-/// Partition raw UI/HUD cells and record `Cmd::CellsCached` (and `Cmd::Cells` for any oversized
-/// overflow glyphs) into `cmds`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper partitioning UI/HUD text into cached and analytic overflow draws"
-)]
-fn push_partitioned_cells(
-    draw: u32,
-    raw: &[CellInstance],
-    aux_x: f32,
-    aux_y: f32,
-    scale: f32,
-    atlas: &mut GlyphCacheAtlas,
-    cached_cells: &mut Vec<CellInstance>,
-    analytic_cells: &mut Vec<CellInstance>,
-    cmds: &mut Vec<Cmd>,
-) {
-    let cached_start = cached_cells.len() as u32;
-    let analytic_start = analytic_cells.len() as u32;
-    partition_cached_cells(
-        raw,
-        aux_x,
-        aux_y,
-        scale,
-        atlas,
-        cached_cells,
-        analytic_cells,
-    );
-    let cached_end = cached_cells.len() as u32;
-    let analytic_end = analytic_cells.len() as u32;
-    if cached_end > cached_start {
-        cmds.push(Cmd::CellsCached {
-            draw,
-            range: cached_start..cached_end,
-        });
-    }
-    if analytic_end > analytic_start {
-        cmds.push(Cmd::Cells {
-            draw,
-            range: analytic_start..analytic_end,
-        });
     }
 }
 
@@ -2936,74 +2279,6 @@ fn clear_color(c: [f32; 4], target_srgb: bool) -> wgpu::Color {
 fn unpack_rgba(c: u32) -> [f32; 4] {
     let ch = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
     [ch(0), ch(8), ch(16), ch(24)]
-}
-
-/// Record one child subsurface or popup textured quad into `plan`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper recording one overlay quad draw into plan.world or plan.popups"
-)]
-fn push_overlay_quad(
-    textures: &HashMap<u64, RegisteredTexture>,
-    missing_textures: &mut u32,
-    plan: &mut Plan,
-    base: &DrawUniform,
-    content: glyph_wm::Rect2D,
-    ov: &SurfaceOverlay,
-    z_layer: f32,
-    popup: bool,
-) {
-    if ov.size.0 <= 0.0 || ov.size.1 <= 0.0 || ov.size_px.0 == 0 || ov.size_px.1 == 0 {
-        return;
-    }
-    let Some(tex) = textures.get(&ov.texture_id) else {
-        *missing_textures += 1;
-        log::debug!(
-            "glyph-compose: overlay texture {} not registered",
-            ov.texture_id
-        );
-        return;
-    };
-    let mut q = *base;
-    q.rect = [
-        content.x + ov.offset.0,
-        content.y + ov.offset.1,
-        ov.size.0,
-        ov.size.1,
-    ];
-    q.aux = [
-        ov.size_px.0 as f32,
-        ov.size_px.1 as f32,
-        ov.size_px.0 as f32,
-        ov.size_px.1 as f32,
-    ];
-    // A source crop is stretched across the overlay's logical size (`wp_viewport` destination).
-    if let Some(src) = ov.src_rect.and_then(|r| clamp_src_rect(r, ov.size_px)) {
-        q.set_src_rect(src);
-    }
-    q.color = [0.0, 0.0, 0.0, 0.0];
-    q.params[1] = z_layer;
-    if tex.encoding == TextureEncoding::SrgbValues {
-        q.add_flags(FLAG_TEXTURE_SRGB_VALUES);
-    }
-    if ov.premultiplied {
-        q.add_flags(FLAG_PREMULTIPLIED);
-    }
-    if tex.force_opaque {
-        q.add_flags(FLAG_FORCE_OPAQUE);
-    }
-    let qd = plan.push_draw(q);
-    if popup {
-        plan.popups.push(Cmd::PopupQuad {
-            draw: qd,
-            texture: ov.texture_id,
-        });
-    } else {
-        plan.world.push(Cmd::Quad {
-            draw: qd,
-            texture: ov.texture_id,
-        });
-    }
 }
 
 #[cfg(test)]

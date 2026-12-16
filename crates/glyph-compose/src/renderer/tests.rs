@@ -6,8 +6,9 @@ use glyph_ui::{UiDrawList, UiRect, UiText};
 use glyph_wm::{Bounds3D, ClipBox, LayerSurfaceId, OutputId, Rect2D, Transform3D};
 use term_cells::{rgb, Cell, Screen};
 
+use crate::batch::slab_model;
 use crate::camera::StageCamera;
-use crate::frame::HudLayerDraw;
+use crate::frame::{HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw};
 
 const W: u32 = 640;
 const H: u32 = 400;
