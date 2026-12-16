@@ -267,7 +267,26 @@ impl StageApp {
             .get(&window_id)
             .copied()
             .unwrap_or(Vec2::ZERO);
-        let view = ButtonView {
+        let mut stages = route_button(&self.button_view(output_id, pt, pressed, left));
+        let mut next = 0;
+        while let Some(&stage) = stages.get(next) {
+            if self.apply_button_stage(event_loop, output_id, pt, pressed, btn, stage) {
+                return;
+            }
+            next += 1;
+            if stage == ButtonStage::SettingsPress {
+                // A press Settings declines can still apply its result (a click outside commits an
+                // edit, which may change the title bar height and so what lies under the
+                // pointer): route the rest of the press against the state that leaves.
+                stages = route_button(&self.button_view(output_id, pt, pressed, left));
+                stages.retain(|s| *s != ButtonStage::SettingsPress);
+                next = 0;
+            }
+        }
+    }
+
+    fn button_view(&self, output_id: OutputId, pt: Vec2, pressed: bool, left: bool) -> ButtonView {
+        ButtonView {
             pressed,
             left,
             alt: self.modifiers.alt_key(),
@@ -282,11 +301,6 @@ impl StageApp {
             window_dragging: self.drag.is_active(),
             over_popup: self.over_popup(output_id, pt),
             has_screen: self.screens.get(output_id).is_some(),
-        };
-        for stage in route_button(&view) {
-            if self.apply_button_stage(event_loop, output_id, pt, pressed, btn, stage) {
-                return;
-            }
         }
     }
 

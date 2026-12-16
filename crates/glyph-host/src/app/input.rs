@@ -533,10 +533,12 @@ impl StageApp {
         }
         match route {
             KeyRoute::SettingsRecord => {
-                if pressed {
-                    self.wayland.release_all_keys();
-                } else if let Some(c) = code {
-                    self.swallowed_keys.remove(&c);
+                match (code, pressed) {
+                    (Some(_), true) => self.wayland.release_all_keys(),
+                    (Some(c), false) => {
+                        self.swallowed_keys.remove(&c);
+                    }
+                    (None, _) => {}
                 }
                 self.settings_key(event, pressed);
             }
