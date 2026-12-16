@@ -312,8 +312,7 @@ impl<'a> Restore<'a> {
         let ws = self.wm.workspaces.get_mut(&target)?;
         self.wm.seat.active_output = Some(ws.output);
         let Some(id) = focus.filter(|_| home.is_some()) else {
-            let tiled = ws.layout.active_window();
-            return tiled.or_else(|| ws.floating.last().copied());
+            return ws.focus_target();
         };
         if !ws.floating.contains(&id) {
             ws.layout.focus_window(id);
