@@ -14,7 +14,7 @@
 use std::ffi::OsStr;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use agent_manager_core::{Slice, View};
 use fleet_client::Fleet;
@@ -313,9 +313,8 @@ fn project_agents(view: &View, local_host: Option<&str>) -> Vec<FleetAgent> {
 }
 
 /// The projection Stage reads, rebuilt when the fleet publishes a new snapshot.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Seen {
-    version: u64,
     agents: Vec<FleetAgent>,
     local_host: Option<String>,
     connected: bool,
@@ -327,10 +326,28 @@ struct Seen {
 /// unavailable or disabled via `GLYPH_NO_FLEET=1` (or `GLYPH_STAGE_NO_FLEET=1`).
 #[derive(Debug)]
 pub struct FleetBridge {
-    fleet: Option<Fleet>,
+    fleet: Option<Arc<Fleet>>,
     /// Fixed agents for tests: enabled and read as connected, with no thread.
     fixed: bool,
-    seen: Mutex<Arc<Seen>>,
+    seen: Arc<Mutex<Arc<Seen>>>,
+}
+
+/// Replaces `seen` with `snap`'s projection; returns whether it differs (only then is there
+/// anything new for Stage to draw).
+fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
+    let next = Seen {
+        agents: project_agents(&snap.model.view, snap.local_host.as_deref()),
+        local_host: snap.local_host.clone(),
+        connected: snap.connected,
+        last_error: snap.last_error.clone(),
+        stream_socket: snap.stream_socket.clone(),
+    };
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if **seen == next {
+        return false;
+    }
+    *seen = Arc::new(next);
+    true
 }
 
 impl FleetBridge {
@@ -345,13 +362,32 @@ impl FleetBridge {
     }
 
     /// Start against an explicit `control.sock` path (custom bus locations and hermetic tests).
+    /// `wake` runs only when Stage's projection changed.
     #[must_use]
     pub fn start_with_socket(socket_path: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        match Fleet::start(socket_path, CLIENT_NAME, wake, &[Slice::Agents]) {
-            Ok(fleet) => Self {
-                fleet: Some(fleet),
-                ..Self::disabled()
-            },
+        let seen: Arc<Mutex<Arc<Seen>>> = Arc::default();
+        let me: Arc<OnceLock<Weak<Fleet>>> = Arc::default();
+        let (w_seen, w_me) = (Arc::clone(&seen), Arc::clone(&me));
+        let on_publish = Arc::new(move || {
+            let Some(fleet) = w_me.get().and_then(Weak::upgrade) else {
+                return;
+            };
+            if reproject(&w_seen, &fleet.snapshot()) {
+                wake();
+            }
+        });
+        match Fleet::start(socket_path, CLIENT_NAME, on_publish, &[Slice::Agents]) {
+            Ok(fleet) => {
+                let fleet = Arc::new(fleet);
+                let _ = me.set(Arc::downgrade(&fleet));
+                // A publish before `me` was set is read here.
+                reproject(&seen, &fleet.snapshot());
+                Self {
+                    fleet: Some(fleet),
+                    fixed: false,
+                    seen,
+                }
+            }
             Err(err) => {
                 log::warn!("glyph-host: fleet bridge disabled: {err}");
                 Self::disabled()
@@ -365,7 +401,7 @@ impl FleetBridge {
         Self {
             fleet: None,
             fixed: false,
-            seen: Mutex::new(Arc::default()),
+            seen: Arc::default(),
         }
     }
 
@@ -375,23 +411,9 @@ impl FleetBridge {
         self.fleet.is_some() || self.fixed
     }
 
-    /// The projection of the fleet's latest snapshot.
+    /// Stage's projection as of the last change.
     fn seen(&self) -> Arc<Seen> {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fleet) = &self.fleet {
-            let snap = fleet.snapshot();
-            if snap.version != seen.version {
-                *seen = Arc::new(Seen {
-                    version: snap.version,
-                    agents: project_agents(&snap.model.view, snap.local_host.as_deref()),
-                    local_host: snap.local_host.clone(),
-                    connected: snap.connected,
-                    last_error: snap.last_error.clone(),
-                    stream_socket: snap.stream_socket.clone(),
-                });
-            }
-        }
-        Arc::clone(&seen)
+        Arc::clone(&self.seen.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Local host name reported by the fleet bus `hello` (or its view), if known.
@@ -489,12 +511,12 @@ mod tests {
             Self {
                 fleet: None,
                 fixed: true,
-                seen: Mutex::new(Arc::new(Seen {
+                seen: Arc::new(Mutex::new(Arc::new(Seen {
                     agents,
                     local_host,
                     connected: true,
                     ..Seen::default()
-                })),
+                }))),
             }
         }
 
@@ -811,6 +833,30 @@ mod tests {
             .into_iter()
             .find(|a| a.name == name)
             .map(|a| a.status)
+    }
+
+    /// Stage is woken (its `fleet_dirty` set) only when what it shows changed: a published
+    /// snapshot whose difference Stage doesn't project leaves it alone.
+    #[test]
+    fn only_a_changed_projection_marks_stage_dirty() {
+        let seen = Mutex::new(Arc::default());
+        let mut snap = fleet_client::Snapshot {
+            connected: true,
+            local_host: Some("node-1".to_owned()),
+            ..fleet_client::Snapshot::default()
+        };
+        snap.model.view = fake_view(vec![row("builder", "idle")]);
+        assert!(reproject(&seen, &snap), "the first view is news");
+        snap.version += 1;
+        snap.model.view.hosts[0].agents[0].session_id = "sess-other".to_owned();
+        snap.touched = vec![("node-1".to_owned(), "builder".to_owned())];
+        assert!(
+            !reproject(&seen, &snap),
+            "a change Stage doesn't show leaves fleet_dirty false"
+        );
+        snap.model.view.hosts[0].agents[0].status = "waiting".to_owned();
+        assert!(reproject(&seen, &snap));
+        assert_eq!(seen.lock().unwrap().agents[0].status, AgentStatus::Waiting);
     }
 
     #[test]
