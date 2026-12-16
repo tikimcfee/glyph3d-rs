@@ -38,6 +38,14 @@ impl Tab {
             Tab::Sessions => "Sessions",
         }
     }
+    /// The column a row's tone colors; `None` colors every column but the first.
+    pub fn status_column(self) -> Option<usize> {
+        match self {
+            Tab::Agents => Some(1),
+            Tab::Tasks | Tab::Friction | Tab::Sessions => Some(2),
+            Tab::Usage => None,
+        }
+    }
     pub fn index(self) -> usize {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }
@@ -48,7 +56,7 @@ impl Tab {
             Tab::Agents => &[
                 ("agent", 30),
                 ("status", 14),
-                ("model", 18),
+                ("model", 20),
                 ("context", 9),
                 ("tokens", 0),
             ],
@@ -135,7 +143,7 @@ pub struct Filter {
 fn status_tone(status: &str) -> Tone {
     match status.split(' ').next().unwrap_or("") {
         "waiting" | "blocked" => Tone::Warn,
-        "processing" | "running" | "claimed" | "open" => Tone::Good,
+        "processing" | "active" | "open" => Tone::Good,
         "ended" | "done" | "cancelled" | "resolved" | "gone" | "missing" => Tone::Muted,
         "error" | "failed" => Tone::Bad,
         _ => Tone::Normal,
@@ -164,6 +172,10 @@ pub fn rows(model: &Model, tab: Tab, filter: &Filter, now: DateTime<Utc>) -> Vec
                             note: format!("{live} agents"),
                         });
                     }
+                    AgentLine::Note { host, text } if host_ok(*host) => out.push(Row::Heading {
+                        text: view.hosts[*host].host.clone(),
+                        note: text.clone(),
+                    }),
                     AgentLine::Agent { host, agent, depth } if host_ok(*host) => {
                         let c = agents::cells(view, *host, *agent, *depth);
                         let live = view.hosts[*host].agents[*agent].live;
@@ -310,10 +322,13 @@ fn narrow(rows: Vec<Row>, text: &str) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     let mut heading: Option<Row> = None;
     let want = text.trim().to_lowercase();
+    if want.is_empty() {
+        return rows;
+    }
     for row in rows {
         match row {
             Row::Heading { .. } => heading = Some(row),
-            Row::Item { .. } if want.is_empty() || row.text().to_lowercase().contains(&want) => {
+            Row::Item { .. } if row.text().to_lowercase().contains(&want) => {
                 out.extend(heading.take());
                 out.push(row);
             }

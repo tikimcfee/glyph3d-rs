@@ -41,6 +41,8 @@ const FOOTER_H: f32 = 40.0;
 struct Pen {
     dl: UiDrawList,
     aspect: f32,
+    /// Text sits above every rect drawn before it; raised for the confirmation.
+    text_z: f32,
 }
 
 impl Pen {
@@ -66,7 +68,7 @@ impl Pen {
             color,
             font_px: px,
             max_width: Some(max_w),
-            z: 2.0,
+            z: self.text_z,
         });
     }
     fn hit(&mut self, id: String, rect: [f32; 4]) {
@@ -105,6 +107,7 @@ pub fn screen(
     let mut pen = Pen {
         dl: UiDrawList::new(w, h),
         aspect,
+        text_z: 2.0,
     };
     pen.rect([0.0, 0.0, w, h], BG, 0.0, 0.0);
     rail(&mut pen, model, nav, h);
@@ -316,8 +319,12 @@ fn detail(
     let text = pages::detail(model, item, now);
     let mut ty = y + 18.0;
     let mut lines = text.lines();
-    if let Some(first) = lines.next() {
-        pen.text(x + 20.0, ty, first, INK, 17.0, w - 40.0);
+    let title = match item {
+        Item::Agent { host, agent } => Some(model.view.hosts[host].agents[agent].name.as_str()),
+        _ => lines.next(),
+    };
+    if let Some(title) = title {
+        pen.text(x + 20.0, ty, title, INK, 17.0, w - 40.0);
         ty += 32.0;
     }
     let mut bottom = y + h - 16.0;
@@ -363,7 +370,8 @@ fn footer(pen: &mut Pen, model: &Model, nav: &Nav, (w, h): (f32, f32)) {
 }
 
 fn confirm(pen: &mut Pen, question: &str, command: &str, (w, h): (f32, f32)) {
-    pen.rect([0.0, 0.0, w, h], [0.1, 0.1, 0.12, 0.35], 0.0, 3.0);
+    pen.rect([0.0, 0.0, w, h], [0.1, 0.1, 0.12, 0.25], 0.0, 1.9);
+    pen.text_z = 4.0;
     let bw = 560.0f32.min(w - 40.0);
     let bh = 210.0;
     let (bx, by) = ((w - bw) / 2.0, (h - bh) / 2.0);
