@@ -134,13 +134,20 @@ through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallbac
 
 ## Where to add things
 
-- **A setting:** a field in `StageLiveConfig` (`glyph-host/src/live_config.rs`) and one entry
-  in `SETTINGS` (`glyph-host/src/settings/table.rs`). The Settings window, validation and
-  stage.json all read that table.
+- **A setting:** one entry in `SETTINGS` (`glyph-host/src/settings/table.rs`) and the field it
+  reads, in `StageLiveConfig` (`glyph-host/src/live_config.rs`) or the part of it that owns the
+  subject: `WmConfig` (`glyph-wm/src/state.rs`), `Theme` (`glyph-ui/src/theme.rs`), or
+  `glyph-host/src/dock.rs` and `anim.rs`. The Settings window, validation and stage.json all
+  read that table.
+- **What a group's row says:** `group_entries` in `glyph-host/src/app/terminals.rs`; how it is
+  drawn: `glyph-ui/src/dock/lists.rs`.
+- **What happens when a terminal ends:** an open window's terminal in
+  `glyph-host/src/providers/terminal.rs`, its window in `glyph-host/src/app/frame.rs`; a window
+  still waiting for its terminal in `glyph-host/src/terminal_plan.rs`.
 - **A control command:** a `ControlCommand` variant (`glyph-port/src/control.rs`), one method
   in `glyph-host/src/app/control.rs`, and a verb in `glyph-port/src/bin/stagectl.rs`.
-- **A key:** a `KeybindAction` (`glyph-host/src/keybinds/mod.rs`: add it to `ALL` and
-  `to_host_command`). If it needs a new `HostKeyCommand` (`glyph-host/src/input.rs`), handle
+- **A key:** a `KeybindAction` (`glyph-host/src/keybinds/mod.rs`: add it to `ALL`,
+  `to_host_command`, and its `id`, `label`, `description` and `group`). If it needs a new `HostKeyCommand` (`glyph-host/src/input.rs`), handle
   it in `dispatch_host_key_command` (`glyph-host/src/app/input.rs`).
 - **A palette entry:** `builtin_commands` in `glyph-host/src/palette.rs`.
 

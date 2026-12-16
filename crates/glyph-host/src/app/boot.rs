@@ -108,7 +108,7 @@ impl StageApp {
 
     /// The out-of-process SHM `FrameRing` SurfacePort.
     fn bind_surface_port(&mut self) {
-        match resolve_surface_socket(self.opts.surface_socket.as_deref())
+        match resolve_surface_socket(self.opts.surface_socket.as_deref(), &self.opts.termd_ns)
             .and_then(|surface_sock| FrameRingManager::bind(surface_sock, self.make_wake_fn()))
         {
             Ok(ring) => self.frame_ring = Some(ring),

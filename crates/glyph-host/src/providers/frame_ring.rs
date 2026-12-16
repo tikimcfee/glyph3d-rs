@@ -18,22 +18,24 @@ use glyph_wm::SurfaceId;
 
 use super::pixels::{validate_frame, AckMode, PixelSurface, MAX_PIXEL_DIM};
 
-/// Default per-process SurfacePort socket inside the user's private `0o700` runtime directory
-/// (`<runtime dir>/<APP_NAME>-<pid>-surface.sock`, see `glyph_port::frame_ring::private_runtime_dir`).
+/// The SurfacePort socket of the Stage running `group`, inside the user's private `0o700` runtime
+/// directory (`<runtime dir>/<APP_NAME>-<group>-surface.sock`, see
+/// `glyph_port::frame_ring::private_runtime_dir`). One Stage runs per group, so the name is
+/// reused and its lock file with it.
 ///
 /// Fails explicitly if the private runtime directory cannot be verified or created rather than
 /// falling back to a shared world-writable `/tmp` path (which `SurfacePortServer::bind` refuses).
-pub fn default_surface_socket_path() -> Result<PathBuf, String> {
-    let file = format!("{}-{}-surface.sock", crate::APP_NAME, std::process::id());
+pub fn default_surface_socket_path(group: &str) -> Result<PathBuf, String> {
+    let file = format!("{}-{group}-surface.sock", crate::APP_NAME);
     glyph_port::frame_ring::private_runtime_dir().map(|dir| dir.join(file))
 }
 
 /// The SurfacePort socket to host: the explicit `--stage-surface-socket`, else the default
-/// per-process path under the user's private `0o700` runtime directory.
-pub fn resolve_surface_socket(explicit: Option<&Path>) -> Result<PathBuf, String> {
+/// path for `group` under the user's private `0o700` runtime directory.
+pub fn resolve_surface_socket(explicit: Option<&Path>, group: &str) -> Result<PathBuf, String> {
     match explicit {
         Some(path) => Ok(path.to_path_buf()),
-        None => default_surface_socket_path(),
+        None => default_surface_socket_path(group),
     }
 }
 
@@ -400,14 +402,14 @@ mod tests {
     }
 
     #[test]
-    fn default_socket_path_is_per_process_under_private_runtime_dir() {
-        let p = default_surface_socket_path().expect("default surface socket path");
+    fn default_socket_path_is_per_group_under_private_runtime_dir() {
+        let p = default_surface_socket_path("try").expect("default surface socket path");
         assert!(p
             .to_string_lossy()
-            .ends_with(&format!("glyph-stage-{}-surface.sock", std::process::id())));
-        assert_eq!(resolve_surface_socket(None).expect("resolve default"), p);
+            .ends_with("glyph-stage-try-surface.sock"));
+        assert_eq!(resolve_surface_socket(None, "try").expect("resolve default"), p);
         assert_eq!(
-            resolve_surface_socket(Some(Path::new("/tmp/x.sock"))).expect("resolve explicit"),
+            resolve_surface_socket(Some(Path::new("/tmp/x.sock")), "try").expect("resolve explicit"),
             PathBuf::from("/tmp/x.sock")
         );
     }
