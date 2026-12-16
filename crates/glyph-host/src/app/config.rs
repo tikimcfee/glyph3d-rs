@@ -1,5 +1,5 @@
-//! Live config, shaders and file watchers, and the rule that a rejected stage.json is
-//! never saved over.
+//! Live config, shaders and file watchers, and the rule that stage.json is saved over only
+//! when it still holds what Stage last read from it.
 
 use super::*;
 
@@ -42,25 +42,26 @@ impl StageApp {
         next.validate()?;
         // Persist FIRST before mutating any in-memory subsystem so a failed `--persist` leaves
         // live WM/animator/compositor state and `GetConfig` 100% consistent. A save refused
-        // because the file on disk was rejected still applies live, then reports the refusal.
+        // because the file on disk isn't what Stage read still applies live, then reports it.
         let mut save_refused = None;
         if persist {
             let target = self.config_path.clone().ok_or_else(|| {
                 "cannot persist live config: no config path configured (pass --stage-config or set XDG_CONFIG_HOME/HOME)".to_owned()
             })?;
-            match save_config_unless_rejected(&target, &next, self.config_file_rejected.as_deref())?
-            {
-                ConfigSave::Saved => {
-                    self.config_file_rejected = None;
-                    if let Some(watch) = self.watchers.config.as_mut() {
-                        if watch.path() == target {
-                            watch.record_written_config(&next);
-                        }
+            match save_config_if_unchanged(&target, &next, self.config_read.as_deref())? {
+                ConfigSave::Saved(bytes) => {
+                    self.config_error = None;
+                    if let Some(watch) =
+                        self.watchers.config.as_mut().filter(|w| w.path() == target)
+                    {
+                        watch.record_written(bytes.clone());
                     }
+                    self.config_read = Some(bytes);
                 }
                 ConfigSave::Refused(why) => save_refused = Some(why),
             }
         }
+        let dock_changed = next.dock != *self.dock.config();
         let titlebar_height_changed =
             (next.theme.titlebar_height - self.live_config.theme.titlebar_height).abs() > 1e-3;
         let compose_3d_changed = (next.compose.perspective_yaw_deg
@@ -78,7 +79,9 @@ impl StageApp {
         self.screens
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
         self.dock.set_config(next.dock.clone());
-        self.sync_dock_layers_all();
+        if dock_changed {
+            self.dock_changed();
+        }
         if compose_3d_changed {
             self.clear_user_orbits();
         }
@@ -98,7 +101,6 @@ impl StageApp {
             .set_wm_mod_and_config(effective_wm_mod, next.keybinds.clone());
         self.palette.refresh_shortcuts(&self.keybinds);
         self.live_config = next;
-        self.config_error = self.config_file_rejected.clone();
         self.config_gen = self.config_gen.saturating_add(1);
         if !self.live_config.anim.enabled {
             self.wm.snap_views();
@@ -126,23 +128,34 @@ impl StageApp {
         }
     }
 
+    /// Load stage.json's bytes. At boot its dock is the starting dock; after that the state
+    /// file owns the dock and the file's copy is ignored.
     pub(super) fn apply_watched_config_text(&mut self, raw: &[u8], from_initial_boot: bool) {
-        match StageLiveConfig::from_json_bytes(raw).and_then(|cfg| {
+        match StageLiveConfig::from_json_bytes(raw).and_then(|(mut cfg, skipped)| {
+            if !from_initial_boot {
+                cfg.dock = self.dock.config().clone();
+            }
             let clear_cli_wm_mod =
                 !from_initial_boot && cfg.keybinds.wm_mod != self.live_config.keybinds.wm_mod;
-            self.config_file_rejected = None;
-            self.apply_live_config_inner(cfg, false, clear_cli_wm_mod)
+            let gen = self.apply_live_config_inner(cfg, false, clear_cli_wm_mod)?;
+            Ok((gen, skipped))
         }) {
-            Ok(gen) => {
-                log::info!("glyph-host: live config reloaded (gen={gen})");
+            Ok((gen, skipped)) => {
+                self.config_read = Some(raw.to_vec());
+                self.config_error = skipped_keys_notice(&skipped);
+                match &self.config_error {
+                    Some(notice) => {
+                        log::warn!("glyph-host: live config reloaded (gen={gen}); {notice}")
+                    }
+                    None => log::info!("glyph-host: live config reloaded (gen={gen})"),
+                }
             }
             Err(err) => {
                 log::warn!("glyph-host: watched config reload rejected: {err}");
-                self.config_file_rejected = Some(err.clone());
                 self.config_error = Some(err);
-                self.screens.mark_redraw_all();
             }
         }
+        self.screens.mark_redraw_all();
     }
 
     pub(super) fn reload_shader_source(
@@ -259,33 +272,45 @@ impl StageApp {
     }
 }
 
-/// Launch the `glyph-host` multi-output winit + wgpu event loop.
-/// Outcome of [`save_config_unless_rejected`].
+/// The notice for keys stage.json holds that Stage skipped, by full path.
+fn skipped_keys_notice(skipped: &[String]) -> Option<String> {
+    (!skipped.is_empty()).then(|| {
+        let keys: Vec<String> = skipped.iter().map(|k| format!("`{k}`")).collect();
+        format!("stage.json: skipped unknown key(s) {}", keys.join(", "))
+    })
+}
+
+/// Outcome of [`save_config_if_unchanged`].
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ConfigSave {
-    Saved,
-    /// Not written; the message names the file and why it was rejected.
+    /// Written; the bytes now in the file.
+    Saved(Vec<u8>),
+    /// Not written; the message names the file and why.
     Refused(String),
 }
 
-/// Write `cfg` to the config file at `path`, unless that file exists and was rejected when it was
-/// last loaded (`rejected` holds why): Stage holds only part of what such a file says, so a save
-/// would replace the user's settings with defaults. A missing file is created as usual.
-pub(super) fn save_config_unless_rejected(
+/// Write `cfg` to the config file at `path` only when the file is missing or still holds
+/// `last_read`, the bytes Stage last loaded from it or wrote. Anything else (edited since, never
+/// loaded, rejected, unreadable, too large) holds settings Stage doesn't have, which a save
+/// would replace.
+pub(super) fn save_config_if_unchanged(
     path: &Path,
     cfg: &StageLiveConfig,
-    rejected: Option<&str>,
+    last_read: Option<&[u8]>,
 ) -> Result<ConfigSave, String> {
-    if let Some(why) = rejected {
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Ok(ConfigSave::Refused(format!(
-                "applied live, not saved: {} was rejected when loaded ({why}); fix the file to save again",
-                path.display()
-            )));
-        }
+    let why = match read_bounded_regular_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(now) if last_read == Some(now.as_slice()) => None,
+        Ok(_) => Some("holds settings Stage has not loaded".to_owned()),
+        Err(e) => Some(format!("can't be read ({e})")),
+    };
+    match why {
+        Some(why) => Ok(ConfigSave::Refused(format!(
+            "applied live, not saved: {} {why}; fix or remove it to save again",
+            path.display()
+        ))),
+        None => save_live_config(path, cfg).map(ConfigSave::Saved),
     }
-    save_live_config(path, cfg)?;
-    Ok(ConfigSave::Saved)
 }
 
 #[cfg(test)]
@@ -314,56 +339,105 @@ mod tests {
 #[cfg(test)]
 mod config_save_tests {
     use super::*;
+    use crate::app::control::tests::{private_dir, test_app};
 
-    /// A stage.json Stage rejected (here: one unknown key beside a custom setting) is never
-    /// overwritten by a persisted edit; once the file loads cleanly, saving works again, and a
+    fn edit(app: &StageApp) -> StageLiveConfig {
+        let mut next = app.live_config.clone();
+        next.theme.font_px = 15.0;
+        next
+    }
+
+    /// An unknown key (a removed setting) is skipped and named by its path; the rest of the
+    /// file loads and saving works.
+    #[test]
+    fn an_unknown_key_is_skipped_by_path_and_the_rest_loads_and_saves() {
+        let dir = private_dir("cfg-unknown-key");
+        let path = dir.0.join("stage.json");
+        let raw = br#"{"theme": {"font_px": 17.0, "bar_height": 28.0}, "wm": {"gap": 7.0}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let mut app = test_app(&dir.0);
+        app.apply_watched_config_text(raw, true);
+        assert_eq!(app.live_config.theme.font_px, 17.0);
+        assert_eq!(app.live_config.wm.gap, 7.0);
+        let notice = app
+            .config_error
+            .clone()
+            .expect("the skipped key is reported");
+        assert!(notice.contains("`theme.bar_height`"), "{notice}");
+
+        let next = edit(&app);
+        app.apply_live_config_inner(next, true, false)
+            .expect("saved");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("\"font_px\": 15.0") && !saved.contains("\"bar_height\""),
+            "{saved}"
+        );
+        assert_eq!(app.config_error, None);
+    }
+
+    /// A file that is not what Stage last read is never saved over: written by hand after
+    /// Stage started (or while the watcher was down), unreadable, too large, rejected. A
     /// missing file is created.
     #[test]
-    fn a_rejected_config_file_is_never_saved_over() {
-        let dir = std::env::temp_dir().join(format!("glyph-cfgsave-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+    fn stage_json_is_saved_over_only_when_it_holds_what_stage_read() {
+        let dir = private_dir("cfg-save-guard");
+        let path = dir.0.join("stage.json");
+        let refused = |app: &mut StageApp, on_disk: &[u8]| {
+            let next = edit(app);
+            let err = app
+                .apply_live_config_inner(next, true, false)
+                .expect_err("refused");
+            assert!(err.contains("not saved"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+            assert_eq!(app.live_config.theme.font_px, 15.0, "still applied live");
+        };
+
+        let by_hand = br#"{"wm": {"gap": 9.0}}"#.to_vec();
+        std::fs::write(&path, &by_hand).unwrap();
+        refused(&mut test_app(&dir.0), &by_hand);
+
+        let mut app = test_app(&dir.0);
+        app.apply_watched_config_text(&by_hand, true);
+        let later = br#"{"wm": {"gap": 11.0}}"#.to_vec();
+        std::fs::write(&path, &later).unwrap();
+        refused(&mut app, &later);
+
+        let rejected = br#"{"wm": {"gap": "wide"}}"#.to_vec();
+        std::fs::write(&path, &rejected).unwrap();
+        app.apply_watched_config_text(&rejected, false);
+        assert!(app.config_error.is_some());
+        refused(&mut app, &rejected);
+
+        let mut large = br#"{"wm": {"gap": 9.0}}"#.to_vec();
+        large.resize(2 * 1024 * 1024, b' ');
+        std::fs::write(&path, &large).unwrap();
+        let mut app = test_app(&dir.0);
+        app.apply_watched_config_text(&large, true);
+        refused(&mut app, &large);
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod 0700");
-        }
-        let path = dir.join("stage.json");
-        let bad = r#"{"theme": {"font_px": 17.0, "no_such_token": 1.0}}"#;
-        std::fs::write(&path, bad).expect("write rejected config");
-        let rejected = StageLiveConfig::from_json_str(bad).expect_err("unknown key is rejected");
-        assert!(rejected.contains("no_such_token"), "{rejected}");
-
-        let mut edit = StageLiveConfig::default();
-        edit.theme.font_px = 15.0;
-        match save_config_unless_rejected(&path, &edit, Some(&rejected)).expect("no I/O error") {
-            ConfigSave::Refused(why) => {
-                assert!(why.contains(&path.display().to_string()), "{why}");
-                assert!(why.contains("no_such_token"), "{why}");
+            std::fs::write(&path, &by_hand).unwrap();
+            let mut app = test_app(&dir.0);
+            app.apply_watched_config_text(&by_hand, true);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&path).is_err() {
+                let next = edit(&app);
+                assert!(app.apply_live_config_inner(next, true, false).is_err());
             }
-            ConfigSave::Saved => panic!("saved over a rejected config file"),
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), by_hand);
         }
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), bad);
 
-        let fixed = r#"{"theme": {"font_px": 17.0}}"#;
-        std::fs::write(&path, fixed).expect("fix config");
-        let rejected = StageLiveConfig::from_json_str(fixed).err();
-        assert_eq!(rejected, None);
-        assert_eq!(
-            save_config_unless_rejected(&path, &edit, rejected.as_deref()),
-            Ok(ConfigSave::Saved)
-        );
-        let saved = StageLiveConfig::from_json_str(&std::fs::read_to_string(&path).expect("read"))
-            .expect("saved config loads");
-        assert_eq!(saved.theme.font_px, 15.0);
-
-        std::fs::remove_file(&path).expect("remove config");
-        assert_eq!(
-            save_config_unless_rejected(&path, &edit, Some("stale reason")),
-            Ok(ConfigSave::Saved)
-        );
-        assert!(path.is_file());
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_file(&path).unwrap();
+        let mut app = test_app(&dir.0);
+        let next = edit(&app);
+        app.apply_live_config_inner(next, true, false)
+            .expect("a missing file is created");
+        let next = edit(&app);
+        app.apply_live_config_inner(next, true, false)
+            .expect("and saved again");
     }
 }

@@ -272,18 +272,33 @@ fn null_means_leave_as_is() {
 }
 
 #[test]
-fn unknown_keys_are_rejected_by_name() {
+fn unknown_keys_are_skipped_by_a_file_and_rejected_by_a_patch_by_path() {
     let mut docs = vec![
-        (json!({ "no_such_section": {} }), "no_such_section"),
-        (json!({ "theme": { "bar_height": 28.0 } }), "bar_height"),
-        (json!({ "keybinds": { "no_such_key": 1 } }), "no_such_key"),
+        (
+            json!({ "no_such_section": {} }),
+            "no_such_section".to_owned(),
+        ),
+        (
+            json!({ "theme": { "bar_height": 28.0 } }),
+            "theme.bar_height".to_owned(),
+        ),
+        (
+            json!({ "keybinds": { "no_such_key": 1 } }),
+            "keybinds.no_such_key".to_owned(),
+        ),
     ];
     for section in ["theme", "wm", "anim", "compose", "dock"] {
-        docs.push((json!({ section: { "no_such_key": 1 } }), "no_such_key"));
+        docs.push((
+            json!({ section: { "no_such_key": 1 } }),
+            format!("{section}.no_such_key"),
+        ));
     }
-    for (doc, name) in docs {
+    for (doc, path) in docs {
         let err = load(&doc).expect_err(&doc.to_string());
-        assert!(err.contains(name), "{doc}: {err}");
+        assert!(err.contains(&format!("`{path}`")), "{doc}: {err}");
+        let raw = doc.to_string();
+        let (cfg, skipped) = StageLiveConfig::from_json_bytes(raw.as_bytes()).expect(&raw);
+        assert_eq!((cfg, skipped), (StageLiveConfig::default(), vec![path]));
     }
     for raw in ["5", "\"x\"", "{", ""] {
         assert!(StageLiveConfig::from_json_str(raw).is_err(), "{raw:?}");
