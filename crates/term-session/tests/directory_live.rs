@@ -1,0 +1,470 @@
+//! `TerminalDirectory` against a real `g3d-termd` in private scratch directories.
+//!
+//! Every wait blocks on the directory's `wake` (a channel) and re-reads the snapshot: no sleeps.
+//! Daemons started here are stopped by the pid in their lock file when the scratch drops.
+
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use term_session::{
+    HubOptions, NsState, Snapshot, SpawnOptions, Target, TerminalDirectory, Ticket,
+};
+use termd_client::{find_termd, subscribe_raw, ConnectOptions, Create, Event, Role, Termd};
+
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(tag: &str) -> Option<Self> {
+        if let Err(err) = find_termd() {
+            eprintln!("skipping: no g3d-termd ({err})");
+            return None;
+        }
+        let dir = PathBuf::from(format!("/tmp/g3d-dir-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        Some(Self { dir })
+    }
+
+    fn target(&self, ns: &str) -> Target {
+        Target::namespace_in(&self.dir, ns)
+    }
+
+    fn start(&self, ns: &str) {
+        let (_, out) = Termd::start_daemon(&self.target(ns), &ConnectOptions::default()).unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn client(&self, ns: &str) -> Termd {
+        Termd::connect(&self.target(ns), "directory-test", Box::new(|| {})).unwrap()
+    }
+
+    fn holder_pids(&self) -> Vec<i32> {
+        std::fs::read_dir(&self.dir)
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.ok()?.path();
+                path.to_str()?.ends_with(".sock.lock").then_some(path)
+            })
+            .filter_map(|lock| std::fs::read_to_string(lock).ok()?.trim().parse().ok())
+            .filter(|pid: &i32| *pid > 1)
+            .collect()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for pid in self.holder_pids() {
+            stop_and_wait(pid);
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Stops a holder this test started (its pid from its lock file) and waits for it to exit, so
+/// it writes no last log line into a directory removed under it.
+fn stop_and_wait(pid: i32) {
+    // SAFETY: pidfd_open(2) and kill(2) on a pid read from our scratch lock file; poll(2) on the
+    // pidfd it returned, which becomes readable when that process exits.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int;
+        libc::kill(pid, libc::SIGTERM);
+        if fd >= 0 {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            libc::poll(&mut pfd, 1, -1);
+            libc::close(fd);
+        }
+    }
+}
+
+/// A directory whose wakes land on a channel.
+fn directory() -> (TerminalDirectory, Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let dir = TerminalDirectory::new(
+        HubOptions {
+            client_name: "directory-test".into(),
+            ..HubOptions::default()
+        },
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    );
+    (dir, rx)
+}
+
+fn until(
+    dir: &TerminalDirectory,
+    wakes: &Receiver<()>,
+    what: &str,
+    pred: impl Fn(&Snapshot) -> bool,
+) -> Arc<Snapshot> {
+    loop {
+        let snap = dir.snapshot();
+        if pred(&snap) {
+            return snap;
+        }
+        wakes
+            .recv()
+            .unwrap_or_else(|_| panic!("directory gone waiting for {what}"));
+    }
+}
+
+fn state<'a>(snap: &'a Snapshot, target: &Target) -> Option<&'a NsState> {
+    snap.namespaces.get(target)
+}
+
+fn is_down(snap: &Snapshot, target: &Target) -> bool {
+    matches!(state(snap, target), Some(NsState::Down(_)))
+}
+
+fn ids(snap: &Snapshot, target: &Target) -> Option<Vec<String>> {
+    match state(snap, target)? {
+        NsState::Live(terms) => Some(terms.iter().map(|t| t.id.clone()).collect()),
+        _ => None,
+    }
+}
+
+fn done(
+    dir: &TerminalDirectory,
+    wakes: &Receiver<()>,
+    ticket: Ticket,
+) -> Result<term_session::TerminalSession, String> {
+    loop {
+        if let Some(d) = dir.take_done().into_iter().find(|d| d.ticket == ticket) {
+            return d.result;
+        }
+        wakes.recv().expect("directory gone waiting for a job");
+    }
+}
+
+fn create(client: &Termd, id: &str, argv: &[&str]) {
+    client
+        .create(&Create {
+            id: id.into(),
+            argv: Some(argv.iter().map(|s| (*s).to_owned()).collect()),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            env: None,
+            env_base: None,
+            if_exists: None,
+            scrollback_bytes: None,
+            colors: None,
+            cell_px: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn missing_then_live_empty_then_others_terminals_then_down_and_back() {
+    let Some(scratch) = Scratch::new("life") else {
+        return;
+    };
+    let t = scratch.target("life");
+    let (dir, wakes) = directory();
+
+    // No daemon: down, with no terminals.
+    dir.watch(&t);
+    until(&dir, &wakes, "down", |s| is_down(s, &t));
+
+    // It appears: live and empty, which is not down.
+    scratch.start("life");
+    let snap = until(&dir, &wakes, "live", |s| ids(s, &t).is_some());
+    assert_eq!(state(&snap, &t), Some(&NsState::Live(Vec::new())));
+
+    // Another client creates and kills a terminal: the list follows, no refresh asked.
+    let other = scratch.client("life");
+    create(&other, "x1", &["/bin/sh", "-c", "exec cat"]);
+    until(&dir, &wakes, "x1 listed", |s| {
+        ids(s, &t) == Some(vec!["x1".into()])
+    });
+    other.kill("x1").unwrap();
+    until(&dir, &wakes, "x1 gone", |s| ids(s, &t) == Some(Vec::new()));
+
+    // The daemon leaves: down. It comes back: live again, on its own.
+    other.stop().unwrap();
+    drop(other);
+    until(&dir, &wakes, "down after stop", |s| is_down(s, &t));
+    scratch.start("life");
+    until(&dir, &wakes, "live again", |s| ids(s, &t).is_some());
+}
+
+#[test]
+fn spawn_into_a_down_namespace_starts_it_and_attach_works() {
+    let Some(scratch) = Scratch::new("spawn") else {
+        return;
+    };
+    let t = scratch.target("spawn");
+    let (dir, wakes) = directory();
+    dir.watch(&t);
+    until(&dir, &wakes, "down", |s| is_down(s, &t));
+
+    let ticket = dir.spawn(&t, SpawnOptions::shell("s1", 80, 24));
+    let session = done(&dir, &wakes, ticket).expect("spawn starts the daemon");
+    assert_eq!(session.id(), "s1");
+    until(&dir, &wakes, "s1 listed", |s| {
+        ids(s, &t) == Some(vec!["s1".into()])
+    });
+
+    // A terminal another client made and owns: attach is let in (as attach, or as watch).
+    let other = scratch.client("spawn");
+    create(&other, "o1", &["/bin/sh", "-c", "exec cat"]);
+    other
+        .subscribe_with(&subscribe_raw("o1", Role::Own))
+        .unwrap();
+    let ticket = dir.attach(&t, "o1");
+    assert_eq!(done(&dir, &wakes, ticket).expect("attach").id(), "o1");
+    let missing = dir.attach(&t, "nope");
+    assert!(done(&dir, &wakes, missing).is_err());
+
+    dir.kill(&t, "s1").unwrap();
+    until(&dir, &wakes, "s1 killed", |s| {
+        ids(s, &t) == Some(vec!["o1".into()])
+    });
+    assert_eq!(scratch.holder_pids().len(), 1);
+}
+
+#[test]
+fn two_directories_spawning_into_one_down_namespace_share_one_daemon() {
+    let Some(scratch) = Scratch::new("race") else {
+        return;
+    };
+    let t = scratch.target("race");
+    let (a, a_wakes) = directory();
+    let (b, b_wakes) = directory();
+    let ta = a.spawn(&t, SpawnOptions::shell("a1", 80, 24));
+    let tb = b.spawn(&t, SpawnOptions::shell("b1", 80, 24));
+    done(&a, &a_wakes, ta).expect("a spawns");
+    done(&b, &b_wakes, tb).expect("b spawns");
+    let both = Some(vec!["a1".to_owned(), "b1".to_owned()]);
+    until(&a, &a_wakes, "both listed in a", |s| ids(s, &t) == both);
+    until(&b, &b_wakes, "both listed in b", |s| ids(s, &t) == both);
+    assert_eq!(scratch.holder_pids().len(), 1, "one daemon");
+}
+
+#[test]
+fn refresh_brings_a_new_title_and_a_closed_terminal_never_returns() {
+    let Some(scratch) = Scratch::new("fresh") else {
+        return;
+    };
+    let t = scratch.target("fresh");
+    scratch.start("fresh");
+    let (dir, wakes) = directory();
+    dir.watch(&t);
+    until(&dir, &wakes, "live", |s| ids(s, &t).is_some());
+
+    // A detached terminal retitles itself when the test writes a line to its fifo.
+    let fifo = scratch.dir.join("go");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(3) on a NUL-terminated path in our private scratch directory.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let other = scratch.client("fresh");
+    let script = format!(
+        "printf '\\033]2;before\\007'; read x < '{}'; printf '\\033]2;after\\007'; exec cat",
+        fifo.display()
+    );
+    create(&other, "w1", &["/bin/sh", "-c", &script]);
+    until(&dir, &wakes, "w1 listed", |s| {
+        ids(s, &t) == Some(vec!["w1".into()])
+    });
+    let watch = other
+        .subscribe_with(&subscribe_raw("w1", Role::Watch))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .unwrap()
+        .write_all(b"go\n")
+        .unwrap();
+    // termd records the title before it sends the event.
+    loop {
+        match other.events().recv().unwrap() {
+            Event::Title { handle, title } if handle == watch.handle && title == "after" => break,
+            _ => {}
+        }
+    }
+    let title = |s: &Snapshot| match state(s, &t) {
+        Some(NsState::Live(terms)) => terms.first().map(|x| x.title.clone()),
+        _ => None,
+    };
+    assert_ne!(
+        title(&dir.snapshot()).as_deref(),
+        Some("after"),
+        "follow has no titles"
+    );
+    dir.refresh();
+    until(&dir, &wakes, "refreshed title", |s| {
+        title(s).as_deref() == Some("after")
+    });
+
+    // Terminals closed while refreshes are in flight never come back: each round ends with a
+    // created marker that follows the close on the wire.
+    for round in 0..20 {
+        let gone = format!("g{round}");
+        let mark = format!("m{round}");
+        create(&other, &gone, &["/bin/sh", "-c", "exec cat"]);
+        until(&dir, &wakes, "gone listed", |s| {
+            ids(s, &t).is_some_and(|v| v.contains(&gone))
+        });
+        dir.refresh();
+        dir.refresh();
+        other.kill(&gone).unwrap();
+        dir.refresh();
+        create(&other, &mark, &["/bin/sh", "-c", "exec cat"]);
+        let snap = until(&dir, &wakes, "marker listed", |s| {
+            ids(s, &t).is_some_and(|v| v.contains(&mark))
+        });
+        assert!(!ids(&snap, &t).unwrap().contains(&gone), "round {round}");
+        other.kill(&mark).unwrap();
+    }
+    // A last refresh settles on termd's own list.
+    dir.refresh();
+    until(&dir, &wakes, "only w1", |s| {
+        ids(s, &t) == Some(vec!["w1".into()])
+    });
+}
+
+#[test]
+fn dropping_the_directory_does_not_wait_for_a_stuck_dial() {
+    let Some(scratch) = Scratch::new("stuck") else {
+        return;
+    };
+    let t = scratch.target("stuck");
+    // Accepts and never answers HELLO.
+    let listener = UnixListener::bind(t.resolve_socket().unwrap()).unwrap();
+    let (alive_tx, alive_rx) = mpsc::channel::<()>();
+    let alive_tx = Mutex::new(alive_tx);
+    let dir = TerminalDirectory::new(
+        HubOptions::default(),
+        Arc::new(move || {
+            let _ = alive_tx.lock().unwrap().send(());
+        }),
+    );
+    dir.watch(&t);
+    let (stream, _) = listener.accept().unwrap();
+    drop(dir);
+    // The dial is still waiting on us: drop did not wait for its handshake to time out.
+    stream.set_nonblocking(true).unwrap();
+    loop {
+        match (&stream).read(&mut [0u8; 64]) {
+            Ok(n) if n > 0 => {} // its HELLO
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            other => panic!("the directory's dial should still be open after drop: {other:?}"),
+        }
+    }
+    // Ending the dial ends the controller, and with it the last hold on `wake`.
+    drop(stream);
+    while alive_rx.recv().is_ok() {}
+}
+
+/// A stand-in `stream.sock`: answers `watch_links` with a host coming up on cue, refuses the
+/// first `dial` (`host_offline`), and splices later dials to a real termd socket.
+fn fake_bus(listener: UnixListener, termd: PathBuf, links: Receiver<()>, linked: mpsc::Sender<()>) {
+    let links = Arc::new(Mutex::new(links));
+    let mut dials = 0;
+    for conn in listener.incoming() {
+        let mut conn = conn.unwrap();
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while conn.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {
+            line.push(byte[0]);
+        }
+        let line = String::from_utf8_lossy(&line).into_owned();
+        if line.contains("watch_links") {
+            let links = Arc::clone(&links);
+            let linked = linked.clone();
+            thread::spawn(move || {
+                conn.write_all(b"{\"ev\":\"bus\",\"up\":true}\n").unwrap();
+                let _ = linked.send(());
+                if links.lock().unwrap().recv().is_ok() {
+                    let _ = conn
+                        .write_all(b"{\"ev\":\"link\",\"host\":\"peera\",\"up\":true,\"ver\":1}\n");
+                }
+                let _ = BufReader::new(conn).read_line(&mut String::new());
+            });
+        } else if line.contains("dial") {
+            dials += 1;
+            if dials == 1 {
+                let _ = conn.write_all(
+                    b"{\"ok\":false,\"code\":\"host_offline\",\"message\":\"peera is away\"}\n",
+                );
+                continue;
+            }
+            conn.write_all(b"{\"ok\":true}\n").unwrap();
+            let upstream = UnixStream::connect(&termd).unwrap();
+            let (mut a, mut b) = (conn.try_clone().unwrap(), upstream.try_clone().unwrap());
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut a, &mut b);
+                let _ = b.shutdown(std::net::Shutdown::Both);
+            });
+            let (mut c, mut d) = (upstream, conn);
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut c, &mut d);
+                let _ = d.shutdown(std::net::Shutdown::Both);
+            });
+        } else {
+            return; // the test's own stop connection
+        }
+    }
+}
+
+#[test]
+fn a_remote_namespace_comes_up_when_its_host_link_does() {
+    let Some(scratch) = Scratch::new("far") else {
+        return;
+    };
+    scratch.start("far");
+    let bus = scratch.dir.join("stream.sock");
+    let termd_sock = scratch.target("far").resolve_socket().unwrap();
+    let (links_tx, links_rx) = mpsc::channel();
+    let (linked_tx, linked_rx) = mpsc::channel();
+    let listener = UnixListener::bind(&bus).unwrap();
+    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx));
+
+    let (dir, wakes) = directory();
+    let upper = Target::bus_stream(&bus, "PeerA", "far");
+    let lower = Target::bus_stream(&bus, "peera", "far");
+    dir.watch(&upper);
+    dir.watch(&lower);
+    assert_eq!(
+        dir.snapshot().namespaces.len(),
+        1,
+        "host names fold to one namespace"
+    );
+    linked_rx.recv().unwrap();
+    until(&dir, &wakes, "remote down", |s| is_down(s, &lower));
+
+    links_tx.send(()).unwrap();
+    until(&dir, &wakes, "remote live", |s| ids(s, &lower).is_some());
+    let ticket = dir.spawn(&upper, SpawnOptions::shell("r1", 80, 24));
+    assert_eq!(done(&dir, &wakes, ticket).expect("remote spawn").id(), "r1");
+    until(&dir, &wakes, "r1 listed", |s| {
+        ids(s, &lower) == Some(vec!["r1".into()])
+    });
+
+    drop(dir);
+    drop(links_tx);
+    drop(UnixStream::connect(&bus).unwrap());
+    server.join().unwrap();
+}

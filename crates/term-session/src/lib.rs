@@ -5,12 +5,14 @@
 //! grids for `raw` subscriptions), the protocol 1.11 `CELLS` consumer (`cells`: a semantic
 //! cell mirror filled by `g3d-termd`, no local VT parse), and app-agnostic connection state
 //! ([`conn`]) without any window or GPU dependency. [`SubscribeMode`] picks `cells` or `raw`
-//! per hub.
+//! per hub. [`TerminalDirectory`] owns an app's termd connections and publishes what each
+//! namespace holds.
 
 pub mod bus_links;
 mod cells;
 pub mod coalesce;
 pub mod conn;
+mod directory;
 mod hub;
 mod inbox;
 mod screen_text;
@@ -23,6 +25,7 @@ pub use coalesce::{
     DEFAULT_GROW_REPAINT_SETTLE, DEFAULT_INBOX_MAX_BYTES, DEFAULT_SYNC_TIMEOUT,
 };
 pub use conn::{LostReason, PanelConnState, PanelExitInfo, ReconnectReason};
+pub use directory::{Done, NsState, Snapshot, TerminalDirectory, Ticket};
 pub use glyph_vt::Theme;
 pub use hub::{
     DaemonEvent, DaemonState, HubOptions, SessionHub, SessionSeed, SpawnOptions, SubscribeMode,
