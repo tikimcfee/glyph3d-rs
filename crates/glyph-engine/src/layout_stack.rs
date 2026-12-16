@@ -182,34 +182,6 @@ impl LayoutController {
             .insert(rel_path.into(), zone_id.into());
     }
 
-    /// Remove a file's custom zone assignment, reverting to default grouping.
-    pub fn unassign_file(&mut self, rel_path: &str) {
-        self.stack.file_to_zone.remove(rel_path);
-    }
-
-    /// Create or return a mutable reference to a layout zone.
-    pub fn get_or_create_zone(
-        &mut self,
-        id: impl Into<String>,
-        title: impl Into<String>,
-        strategy: SpatialLayoutStrategy,
-    ) -> &mut LayoutZone {
-        let id_str = id.into();
-        if let Some(pos) = self.stack.zones.iter().position(|z| z.id == id_str) {
-            return &mut self.stack.zones[pos];
-        }
-        self.stack
-            .zones
-            .push(LayoutZone::new(id_str, title, strategy));
-        self.stack.zones.last_mut().expect("just pushed")
-    }
-
-    /// Remove a zone by ID and unassign any files pointing to it.
-    pub fn remove_zone(&mut self, zone_id: &str) {
-        self.stack.zones.retain(|z| z.id != zone_id);
-        self.stack.file_to_zone.retain(|_, zid| zid != zone_id);
-    }
-
     /// Query which zone ID a file belongs to.
     pub fn zone_for_file(&self, rel_path: &str, dir: &str) -> String {
         if let Some(zid) = self.stack.file_to_zone.get(rel_path) {
@@ -362,104 +334,6 @@ impl LayoutController {
         Some(format!("deck: toggled mode to {:?}", new_mode))
     }
 
-    /// Spawn or focus an Agent Carrel with Turn Deck and Workdesk for interactive spatial experimentation.
-    pub fn spawn_agent_carrel_demo(&mut self) -> String {
-        use agent_scene::spatial_scene::{Deck, FileActionKind};
-
-        // If the agent carrel demo already exists, do not duplicate nodes!
-        // Instead, reset the deck active page to 0 in Rolodex mode.
-        if let Some(&_carrel_zone) = self.zone_entities.get("agent:carrel") {
-            if let Some(deck_e) = self.active_deck_entity() {
-                if let Some(mut deck) = self.scene.world.get_mut::<Deck>(deck_e) {
-                    deck.active_index = 0;
-                    deck.mode = agent_scene::spatial_scene::DeckMode::Deck;
-                }
-                self.scene.update_transforms();
-                return "Agent Carrel demo already exists — reset to Turn 0 (Rolodex mode). Use [ / ] or n / p to turn pages, v to splay.".to_string();
-            }
-        }
-
-        let carrel_root = self.scene.spawn_root("agent_carrel_root");
-        if let Some(mut tf) = self.scene.world.get_mut::<Transform>(carrel_root) {
-            tf.translation = glam::Vec3::new(0.0, 50.0, 10.0);
-        }
-        let carrel_zone = self.scene.spawn_zone(
-            carrel_root,
-            "agent:carrel",
-            "Agent Study Carrel",
-            Transform::IDENTITY,
-            [280.0, 160.0],
-        );
-        self.zone_entities
-            .insert("agent:carrel".to_string(), carrel_zone);
-
-        // 1. Deck with 4 2-page Turn Cards
-        let deck = self.scene.spawn_deck(
-            carrel_zone,
-            "turn_deck",
-            Deck::new()
-                .with_z_pitch(22.0)
-                .with_crest_offset(3.0, 4.0)
-                .with_splay_columns(2),
-        );
-
-        let titles = [
-            "Turn 0: Scan repository & plan spatial refactor",
-            "Turn 1: Modularize glyph_scene and spatial_scene",
-            "Turn 2: Implement SpatialAlignment and Splay grid",
-            "Turn 3: Construct Deck and 2-page Turn Cards",
-        ];
-
-        for (i, title) in titles.iter().enumerate() {
-            self.scene
-                .spawn_agent_turn_card(deck, i, i, i, [55.0, 36.0], 4.0, *title, None);
-        }
-
-        // 2. Workdesk for touched files placed adjacent along X
-        let workdesk =
-            self.scene
-                .spawn_workdesk(carrel_zone, "agent_touched_files", [40.0, 40.0], 14.0);
-        if let Some(mut tf) = self.scene.world.get_mut::<Transform>(workdesk) {
-            tf.translation.x = 135.0;
-        }
-
-        // Revisions for main.rs
-        self.scene.workdesk_push_revision(
-            workdesk,
-            "src/main.rs",
-            FileActionKind::Read,
-            [35.0, 24.0],
-            "inspect cli",
-        );
-        self.scene.workdesk_push_revision(
-            workdesk,
-            "src/main.rs",
-            FileActionKind::Edit,
-            [35.0, 24.0],
-            "add deck verbs",
-        );
-
-        // Revisions for spatial_scene.rs
-        self.scene.workdesk_push_revision(
-            workdesk,
-            "src/spatial_scene.rs",
-            FileActionKind::Read,
-            [35.0, 24.0],
-            "review ECS hierarchy",
-        );
-        self.scene.workdesk_push_revision(
-            workdesk,
-            "src/spatial_scene.rs",
-            FileActionKind::Write,
-            [35.0, 24.0],
-            "integrate Deck & TurnCard",
-        );
-
-        self.scene.update_transforms();
-
-        "spawned Agent Carrel demo with 4 Turn Cards and Workdesk (press [ / ] or n / p to turn pages, v to splay grid, c to grab/drag)".to_string()
-    }
-
     /// Spawn an Agent Carrel into the spatial scene with custom options and track it for navigation.
     pub fn spawn_agent_carrel_session_with_options(
         &mut self,
@@ -489,19 +363,6 @@ impl LayoutController {
         self.revision_engine = Some(revision_engine);
         self.scene.update_transforms();
         carrel_e
-    }
-
-    /// Spawn an Agent Carrel into the spatial scene and track it for navigation.
-    pub fn spawn_agent_carrel_session(
-        &mut self,
-        session: agent_scene::agent_transcript::AgentSession,
-        revision_engine: agent_scene::revision::RevisionEngine,
-    ) -> Entity {
-        self.spawn_agent_carrel_session_with_options(
-            session,
-            revision_engine,
-            agent_scene::spatial_scene::CarrelLayoutOptions::default(),
-        )
     }
 
     /// Advance active atomic beat (or turn) in the agent carrel.

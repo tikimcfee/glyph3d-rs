@@ -357,11 +357,6 @@ impl GlyphScene {
             None
         }
     }
-
-    /// Whether any selection highlight (glyph or segment) is currently active.
-    pub fn selection_active(&self) -> bool {
-        self.selection.is_some()
-    }
 }
 
 impl SceneLike for GlyphScene {

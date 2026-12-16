@@ -527,17 +527,6 @@ impl FontAtlas {
         FamilyId(0)
     }
 
-    /// Number of families registered in this atlas.
-    #[inline]
-    pub fn family_count(&self) -> usize {
-        self.families.len()
-    }
-
-    /// Registered family ids in order (`None` for an unnamed default chain).
-    pub fn family_ids(&self) -> Vec<Option<&str>> {
-        self.families.iter().map(|f| f.id.as_deref()).collect()
-    }
-
     /// Number of registered fonts (listed fonts plus their faces, loaded or deferred).
     #[inline]
     pub fn font_count(&self) -> usize {
@@ -722,15 +711,6 @@ impl FontAtlas {
             }
         }
         slot
-    }
-
-    /// Look up by family name string (convenience wrapper over [`Self::family_id`] + [`Self::glyph`]).
-    /// Returns [`BLANK_SLOT`] if the family name is unknown.
-    pub fn glyph_by_family_name(&mut self, family: &str, face: Face, codepoint: char) -> Slot {
-        match self.family_id(family) {
-            Some(id) => self.glyph(id, face, codepoint),
-            None => BLANK_SLOT,
-        }
     }
 
     /// Look up (and encode on first use) a grapheme cluster — a base and its combining marks

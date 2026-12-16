@@ -8,57 +8,6 @@ pub enum FileStyle {
 }
 
 impl GlyphScene {
-    /// Update slot colors in-place on the GPU. The field takes the fast
-    /// path where it has one: with direct-mapped GPU memory (e.g. Apple
-    /// Silicon Metal) it writes host-visible slots without queue uploads;
-    /// otherwise it issues queue write_buffer commands.
-    pub fn write_slot_colors(&self, slot_base: u32, colors: &[u32]) {
-        self.field.write_colors(slot_base, colors);
-    }
-
-    /// Recolors a view in-place given its source bytes and AST/LSP byte spans.
-    /// Resolves survivor glyph slots using the provided engine trie and writes colors
-    /// directly to the GPU instance buffers.
-    /// Returns the number of slots recolored.
-    pub fn apply_file_spans(
-        &self,
-        view: u32,
-        file_bytes: &[u8],
-        spans: &[glyph_layout::layout::ByteSpan],
-        trie: &glyph_text::atlas::TrieTable,
-    ) -> usize {
-        // The cluster mode the slots were laid out with decides which leaders
-        // own a slot: the file's own params in a repo scene, the staging
-        // choice in a text scene.
-        let (slot_base, slot_count, cluster_mode) = if let Some(pctx) = &self.pick {
-            if let Some(f) = pctx.files.get(view as usize) {
-                let slots = self.views.slots(view);
-                (slots.start, slots.end - slots.start, f.item.cluster_mode)
-            } else {
-                return 0;
-            }
-        } else if view == 0 {
-            let mode = match self.probe_cluster_mode {
-                Some(true) => glyph_text::fold::ClusterMode::Cluster,
-                Some(false) => glyph_text::fold::ClusterMode::Leader,
-                None => glyph_text::fold::ClusterMode::default(),
-            };
-            (0, self.field.glyph_count(), mode)
-        } else {
-            return 0;
-        };
-
-        let colors = glyph_layout::layout_hyper::resolve_spans_to_slot_colors(
-            file_bytes,
-            spans,
-            trie,
-            cluster_mode,
-        );
-        let to_write = colors.len().min(slot_count as usize);
-        self.write_slot_colors(slot_base, &colors[..to_write]);
-        to_write
-    }
-
     /// Camera eye/target for the mode at time `t` — the SINGLE source both
     /// the render frame and the pick ray derive from, so they always see the
     /// same camera.

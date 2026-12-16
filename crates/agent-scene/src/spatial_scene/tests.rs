@@ -530,7 +530,12 @@ fn test_agent_carrel_spawning_and_turn_navigation() {
 
     let mut scene = SpatialScene::new();
     let root = scene.spawn_root("canvas");
-    let carrel = scene.spawn_agent_carrel(root, &session, &rev_engine);
+    let carrel = scene.spawn_agent_carrel_with_options(
+        root,
+        &session,
+        &rev_engine,
+        CarrelLayoutOptions::default(),
+    );
 
     scene.update_transforms();
 
@@ -548,15 +553,13 @@ fn test_agent_carrel_spawning_and_turn_navigation() {
     assert_eq!(stack.active_revision, 1);
 
     // Navigate back to turn 0
-    let prev = scene.carrel_prev_turn(carrel, &session, &rev_engine);
-    assert_eq!(prev, 0);
+    scene.carrel_set_turn(carrel, 0, &session, &rev_engine);
 
     let stack_prev = scene.world.get::<FileRevisionStack>(stack_e).unwrap();
     assert_eq!(stack_prev.active_revision, 0);
 
     // Advance to turn 1
-    let next = scene.carrel_next_turn(carrel, &session, &rev_engine);
-    assert_eq!(next, 1);
+    scene.carrel_set_turn(carrel, 1, &session, &rev_engine);
 
     let stack_after = scene.world.get::<FileRevisionStack>(stack_e).unwrap();
     assert_eq!(stack_after.active_revision, 1);

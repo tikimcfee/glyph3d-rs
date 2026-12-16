@@ -167,12 +167,6 @@ impl EmojiSheetIndex {
         self.cell_count
     }
 
-    /// Number of single-codepoint bitmap mappings.
-    #[inline]
-    pub fn codepoint_count(&self) -> usize {
-        self.codepoints.len()
-    }
-
     /// Number of multi-codepoint sequence bitmap mappings.
     #[inline]
     pub fn sequence_count(&self) -> usize {

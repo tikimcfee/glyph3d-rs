@@ -78,16 +78,6 @@ pub fn apply_string_replace(
     Ok(source.replacen(old_str, new_str, 1))
 }
 
-/// Reverse-apply exact string replacement backwards ($R_k \rightarrow R_{k-1}$).
-pub fn reverse_string_replace(
-    head_source: &str,
-    old_str: &str,
-    new_str: &str,
-    replace_all: bool,
-) -> Result<String, PatchError> {
-    apply_string_replace(head_source, new_str, old_str, replace_all)
-}
-
 /// Invert unified diff hunks: `+` becomes `-`, `-` becomes `+`, positions swap.
 /// The hunks keep their file order, which `apply_hunks` walks: reversed
 /// last-first (as this was until 2026-10-26), a patch of two or more hunks

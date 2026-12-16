@@ -3,7 +3,6 @@
 use super::engine::RevisionEngine;
 use super::patch::{
     apply_hunks, apply_string_replace, compute_line_diff, reconstruct_base_from_hunks,
-    reverse_string_replace,
 };
 use crate::agent_transcript::test_stream::Stream;
 use crate::agent_transcript::types::Replacement;
@@ -37,16 +36,13 @@ fn replace(old: &str, new: &str) -> Vec<Replacement> {
 }
 
 #[test]
-fn test_forward_and_reverse_string_replace() {
+fn test_string_replace() {
     let source = "fn hello() {\n    println!(\"old\");\n}\n";
     let old_str = "println!(\"old\");";
     let new_str = "println!(\"new\");";
 
     let modified = apply_string_replace(source, old_str, new_str, false).unwrap();
     assert_eq!(modified, "fn hello() {\n    println!(\"new\");\n}\n");
-
-    let restored = reverse_string_replace(&modified, old_str, new_str, false).unwrap();
-    assert_eq!(restored, source);
 }
 
 #[test]

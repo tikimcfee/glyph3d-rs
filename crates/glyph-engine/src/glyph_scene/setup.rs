@@ -336,21 +336,6 @@ impl GlyphScene {
         self.params_generation.set(self.params_generation.get() + 1);
     }
 
-    /// Configure whether Greeking (anti-Moiré subpixel bars) is enabled.
-    pub fn set_greeking(&self, on: bool) {
-        let cur = self.params.get().greek_mode;
-        let mode = if on {
-            if cur == 1 {
-                1
-            } else {
-                2
-            }
-        } else {
-            0
-        };
-        self.set_greek_mode(mode);
-    }
-
     /// Configure the on-screen glyph height in px/em where Greeking begins (default: 10.0).
     pub fn set_greek_onset_px(&self, onset: f32) {
         let mut p = self.params.get();

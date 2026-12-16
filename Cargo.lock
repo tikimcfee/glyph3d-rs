@@ -2081,7 +2081,6 @@ version = "0.1.0"
 dependencies = [
  "glyph-plugin-abi",
  "glyph-ui",
- "serde",
  "serde_json",
 ]
 

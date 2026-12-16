@@ -629,11 +629,6 @@ impl NodeTables {
     pub fn subtree_sizes(&self) -> &[u32] {
         &self.size
     }
-    /// Whether the depth-first order is current (no structural edit since
-    /// the last [`Self::ensure_order`]).
-    pub fn order_is_current(&self) -> bool {
-        !self.order_stale
-    }
     /// Slot `i`'s parent slot ([`NONE`] for a root).
     pub fn parent_slot(&self, i: u32) -> u32 {
         self.parent[i as usize]

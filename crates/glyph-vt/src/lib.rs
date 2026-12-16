@@ -164,12 +164,6 @@ pub struct FillDelta {
 }
 
 impl FillDelta {
-    /// True when the whole screen scrolled upward (`scrolled_top > 0` and
-    /// `scroll_scope == ScrollScope::FullScreen`).
-    pub fn is_whole_screen_scroll(&self) -> bool {
-        self.scroll_scope == ScrollScope::FullScreen && self.scrolled_top > 0
-    }
-
     /// True when scrolling since the previous fill was confined to margins
     /// (`scroll_scope == ScrollScope::Margins`).
     pub fn within_margins(&self) -> bool {

@@ -651,7 +651,6 @@ fn fill_delta_reports_whole_screen_vs_margin_scroll_and_rewritten_spans() {
     assert!(!d.resized);
     assert_eq!(d.scrolled_top, 2);
     assert_eq!(d.scroll_scope, ScrollScope::FullScreen);
-    assert!(d.is_whole_screen_scroll());
     assert!(!d.within_margins());
     assert_eq!(d.row_rewritten_cols(0), (0, 0));
     assert_eq!(d.row_rewritten_cols(1), (0, 0));

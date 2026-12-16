@@ -33,7 +33,7 @@ mod pass2_device;
 use pass2_device::DerivedEmit;
 mod page;
 mod pass2_host;
-pub use pass2_host::{compute_single_item_placement, layout_pass2_host, scan_item_max_row_extent};
+pub use pass2_host::layout_pass2_host;
 
 pub struct HyperLayout {
     trie: Option<Arc<TrieTable>>,
