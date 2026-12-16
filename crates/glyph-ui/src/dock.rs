@@ -97,7 +97,7 @@ pub struct DockHiddenTerminalEntry {
     /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
     #[serde(default)]
     pub kill_armed_progress: f32,
-    /// The terminal has a window.
+    /// The terminal has a window. A group's header: the group is running.
     #[serde(default)]
     pub open: bool,
     /// Its window opened without focus and has not been focused since (an accent `new` pill).
@@ -1282,7 +1282,9 @@ pub fn build_dock_sidebar_with_capacities(
                     } else {
                         kill_h
                     };
-                    if right_cursor - kill_w > left_cursor + 24.0 {
+                    // A group that isn't running has nothing to stop.
+                    let stoppable = !header || entry.open;
+                    if stoppable && right_cursor - kill_w > left_cursor + 24.0 {
                         let kx = right_cursor - kill_w;
                         let ky = rr[1] + (rr[3] - kill_h) * 0.5;
                         if let Some(kr) = clip_to_bounds([kx, ky, kill_w, kill_h], bounds) {
@@ -1882,7 +1884,7 @@ mod tests {
                 subtitle: format!("~/dev/proj-{i}"),
                 status_badge: (i == 0).then(|| ("WAIT".into(), [0.95, 0.75, 0.2, 1.0])),
                 kill_armed_progress: if i == 1 { 0.55 } else { 0.0 },
-                open: i == 2,
+                open: i == 0 || i == 2,
                 new: i == 3,
                 group: (i == 0).then_some(false),
             })
@@ -1907,6 +1909,14 @@ mod tests {
             .hit_boxes
             .iter()
             .any(|h| h.id == "dock:stop_group:stage-99-0"));
+        // A group that isn't running has nothing to stop.
+        let mut stopped = model.clone();
+        stopped.hidden_terminals[0].open = false;
+        let (quiet, _) = build_dock_sidebar_with_capacities(&stopped, (240.0, 900.0), &theme);
+        assert!(!quiet
+            .hit_boxes
+            .iter()
+            .any(|h| h.id.starts_with("dock:stop_group:")));
         assert!(dl.texts.iter().any(|t| t.text == "KILL"));
         assert!(dl.hit_boxes.iter().any(|h| h.id == "dock:hidden_list"));
 

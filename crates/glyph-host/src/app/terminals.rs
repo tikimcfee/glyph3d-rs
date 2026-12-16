@@ -1060,10 +1060,12 @@ pub(super) fn group_entries(
             } => DockHiddenTerminalEntry {
                 termd_id: group_key(target),
                 title: group_key(target),
-                subtitle: match down {
-                    Some(why) => format!("down: {why}"),
-                    None => format!("{count}"),
+                subtitle: match (down, target) {
+                    (None, _) => format!("{count}"),
+                    (Some(why), Target::BusStream { .. }) => format!("down: {why}"),
+                    (Some(_), _) => "not running".to_owned(),
                 },
+                open: down.is_none(),
                 group: Some(*folded),
                 kill_armed_progress: kill_arm.group_progress(target, now),
                 ..DockHiddenTerminalEntry::default()
