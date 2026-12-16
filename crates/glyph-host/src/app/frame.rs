@@ -1,0 +1,583 @@
+//! The per-frame tick: poll providers, apply WM effects, animate cameras, schedule the
+//! next frame.
+
+use super::*;
+
+impl StageApp {
+    pub(super) fn poll_providers(&mut self, dt_secs: f32) -> bool {
+        let mut any_changed = false;
+        let mut messages = Vec::new();
+        for provider in self.providers.values_mut() {
+            messages.extend(provider.as_provider_mut().poll(dt_secs));
+        }
+
+        let mut unregistered = Vec::new();
+        for msg in messages {
+            match msg {
+                SurfaceMessage::Register { .. } => {
+                    any_changed = true;
+                }
+                SurfaceMessage::Commit {
+                    surface,
+                    ack_configure,
+                    committed_size,
+                    ..
+                } => {
+                    if self
+                        .wm
+                        .commit_surface(surface, ack_configure, committed_size)
+                    {
+                        any_changed = true;
+                    }
+                }
+                SurfaceMessage::UpdateMeta {
+                    surface,
+                    title,
+                    urgent,
+                    constraints,
+                } => {
+                    if let Some(&win_id) = self.wm.surface_window.get(&surface) {
+                        if let Some(win) = self.wm.windows.get_mut(&win_id) {
+                            if let Some(t) = title {
+                                win.title = t;
+                            }
+                            if let Some(u) = urgent {
+                                win.flags.urgent = u;
+                            }
+                            if let Some(c) = constraints {
+                                win.constraints = c;
+                            }
+                            any_changed = true;
+                        }
+                    }
+                }
+                SurfaceMessage::RequestFocus { surface } => {
+                    if let Some(&win_id) = self.wm.surface_window.get(&surface) {
+                        self.wm.dispatch(WmAction::FocusWindow(win_id));
+                        any_changed = true;
+                    }
+                }
+                SurfaceMessage::Unregister { surface } => {
+                    unregistered.push(surface);
+                    any_changed = true;
+                }
+            }
+        }
+
+        let mut refresh_hidden = false;
+        for sid in unregistered {
+            self.forget_port_surface(sid);
+            if let Some(mut provider) = self.providers.remove(&sid) {
+                if let HostProvider::Terminal(ref t) = provider {
+                    if let Some(tid) = t.termd_id() {
+                        self.cached_termd_list.retain(|info| info.id != tid);
+                        let _ = self.kill_arm.cancel_if_hidden(tid);
+                        refresh_hidden = true;
+                    }
+                }
+                provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
+                self.pending_gpu_releases
+                    .extend(provider.take_retired_buffers());
+                if let Some(comp) = self.compositor.as_mut() {
+                    provider.unregister_gpu(comp);
+                }
+            }
+            if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                let _ = self.kill_arm.cancel_if_window(win_id);
+                self.wm.dispatch(WmAction::CloseWindow(win_id));
+            }
+        }
+        if refresh_hidden {
+            self.refresh_hidden_terminals();
+        }
+        self.schedule_pending_gpu_releases();
+
+        any_changed
+    }
+
+    pub(super) fn drain_wm_effects(&mut self) {
+        let effects = self.wm.drain_effects();
+        for effect in effects {
+            match effect {
+                WmEffect::ConfigureWindow {
+                    surface,
+                    mut configure,
+                    ..
+                } => {
+                    if !configure.flags.fullscreen {
+                        configure.height = (configure.height - self.theme.titlebar_height).max(1.0);
+                    }
+                    if let Some(provider) = self.providers.get_mut(&surface) {
+                        provider
+                            .as_provider_mut()
+                            .handle_message(CompositorMessage::Configure { surface, configure });
+                    }
+                }
+                WmEffect::CloseSurface { window, surface } => {
+                    let _ = self.kill_arm.cancel_if_window(window);
+                    self.pointer_router.clear_window(window);
+                    self.drag.clear_window(window);
+                    self.animator.forget(window);
+                    self.window_titlebars.remove(&window);
+                    self.mark_state_dirty();
+                    self.forget_port_surface(surface);
+                    let mut hid_local_termd_id: Option<String> = None;
+                    if let Some(mut provider) = self.providers.remove(&surface) {
+                        if let HostProvider::Terminal(ref t) = provider {
+                            if let Some(tid) = t.termd_id() {
+                                if !self.pending_kill_termd_ids.remove(tid) && !self.shutting_down {
+                                    hid_local_termd_id = Some(tid.to_owned());
+                                }
+                            }
+                        }
+                        provider
+                            .as_provider_mut()
+                            .handle_message(CompositorMessage::CloseRequested { surface });
+                        // Deliver the close (and anything queued before it) before dropping.
+                        provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
+                        self.pending_gpu_releases
+                            .extend(provider.take_retired_buffers());
+                        if let Some(comp) = self.compositor.as_mut() {
+                            provider.unregister_gpu(comp);
+                            comp.forget_window(window);
+                        }
+                        self.schedule_pending_gpu_releases();
+                    } else if let Some(comp) = self.compositor.as_mut() {
+                        comp.forget_window(window);
+                    }
+                    if let Some(tid) = hid_local_termd_id {
+                        tracing::info!(
+                            target: "glyph_host::terminal",
+                            window_id = window.0,
+                            termd_id = %tid,
+                            "hid terminal (kept PTY running in g3d-termd)"
+                        );
+                        self.diagnostics.record(
+                            "info",
+                            "terminal",
+                            format!("hid terminal '{tid}' (PTY kept alive in g3d-termd)"),
+                        );
+                        self.refresh_hidden_terminals();
+                    }
+                    if let Some(ctrl) = &self.control_server {
+                        ctrl.broadcast_event(&WmEvent::WindowClosed { window });
+                    }
+                    self.screens.mark_redraw_all();
+                }
+                WmEffect::FocusChanged { previous, current } => {
+                    let _ = self.kill_arm.cancel_if_focus_changed(current);
+                    let ring = self.frame_ring.as_ref();
+                    if let Some(prev_win) = previous {
+                        if let Some(prev_sid) = self.wm.windows.get(&prev_win).map(|w| w.surface) {
+                            if let Some(p) = self.providers.get_mut(&prev_sid) {
+                                p.as_provider_mut()
+                                    .handle_message(CompositorMessage::Focus {
+                                        surface: prev_sid,
+                                        focused: false,
+                                    });
+                                // Flush leave before enter so focus handoff is strictly ordered.
+                                p.flush_outbox(&self.wayland, ring);
+                            }
+                        }
+                    }
+                    if let Some(cur_win) = current {
+                        if let Some(cur_sid) = self.wm.windows.get(&cur_win).map(|w| w.surface) {
+                            if let Some(p) = self.providers.get_mut(&cur_sid) {
+                                p.as_provider_mut()
+                                    .handle_message(CompositorMessage::Focus {
+                                        surface: cur_sid,
+                                        focused: true,
+                                    });
+                                p.flush_outbox(&self.wayland, ring);
+                            }
+                        }
+                    }
+                    if let Some(ctrl) = &self.control_server {
+                        ctrl.broadcast_event(&WmEvent::FocusChanged { window: current });
+                    }
+                    self.screens.mark_redraw_all();
+                }
+                WmEffect::WorkspaceChanged { output, workspace } => {
+                    if let Some(ctrl) = &self.control_server {
+                        ctrl.broadcast_event(&WmEvent::WorkspaceChanged { output, workspace });
+                    }
+                    self.screens.mark_redraw(output);
+                }
+                WmEffect::ProjectionChanged { output, projection } => {
+                    let output_ids = self.screens.output_ids();
+                    match projection {
+                        CameraProjection::Perspective => {
+                            for out_id in &output_ids {
+                                if !self.user_orbited_3d.contains(out_id) {
+                                    if let Some(screen) = self.screens.get_mut(*out_id) {
+                                        if screen.camera.projection == CameraProjection::Ortho {
+                                            // Seed a straight-on perspective pose that matches
+                                            // the current ortho view 1:1 so `step_camera` swoops
+                                            // smoothly into the angled 3D landing view.
+                                            let vis_h = screen.logical_size.1
+                                                / screen.camera.zoom.max(0.08);
+                                            screen.camera.projection =
+                                                CameraProjection::Perspective;
+                                            screen.camera.yaw = 0.0;
+                                            screen.camera.pitch = 0.0;
+                                            screen.camera.zoom = 1.0;
+                                            screen.camera.distance =
+                                                perspective_ortho_equivalent_distance(
+                                                    vis_h,
+                                                    screen.camera.fov_y,
+                                                );
+                                        }
+                                    }
+                                }
+                                self.sync_output_camera_target(*out_id);
+                                if !self.live_config.anim.enabled {
+                                    if let Some(screen) = self.screens.get_mut(*out_id) {
+                                        screen.snap_camera();
+                                    }
+                                }
+                                self.screens.mark_redraw(*out_id);
+                            }
+                        }
+                        CameraProjection::Ortho => {
+                            self.user_orbited_3d.clear();
+                            for out_id in &output_ids {
+                                self.sync_output_camera_target(*out_id);
+                                if !self.live_config.anim.enabled {
+                                    if let Some(screen) = self.screens.get_mut(*out_id) {
+                                        screen.snap_camera();
+                                    }
+                                }
+                                self.screens.mark_redraw(*out_id);
+                            }
+                        }
+                    }
+                    if let Some(ctrl) = &self.control_server {
+                        ctrl.broadcast_event(&WmEvent::ProjectionChanged { output, projection });
+                    }
+                }
+                WmEffect::OverviewChanged { output, overview } => {
+                    self.sync_output_camera_target(output);
+                    if !self.live_config.anim.enabled {
+                        if let Some(screen) = self.screens.get_mut(output) {
+                            screen.snap_camera();
+                        }
+                    }
+                    if let Some(ctrl) = &self.control_server {
+                        ctrl.broadcast_event(&WmEvent::OverviewChanged { output, overview });
+                    }
+                    self.screens.mark_redraw(output);
+                }
+                WmEffect::WorkingAreaChanged { output, .. } | WmEffect::Damage { output } => {
+                    self.screens.mark_redraw(output);
+                }
+            }
+        }
+    }
+
+    /// Compute and apply the framed `target_camera` for `out_id` based on current projection,
+    /// overview / Fit-All state, dock exclusive zone (`working_area`), and live `ComposeConfig`.
+    pub(super) fn sync_output_camera_target(&mut self, out_id: OutputId) {
+        let Some(out) = self.wm.outputs.get(&out_id) else {
+            return;
+        };
+        if self.wm.active_output_anchor(out_id).is_none() {
+            return;
+        }
+        let overview = out.overview;
+        let overview_fit_all = out.overview_fit_all;
+        let proj = self.wm.projection;
+        let wa = self.wm.working_area(out_id);
+        let compose_cfg = self.live_config.compose.clone();
+        let user_orbited = self.user_orbited_3d.contains(&out_id);
+
+        let Some(screen_ref) = self.screens.get(out_id) else {
+            return;
+        };
+        let logical_size = screen_ref.logical_size;
+        let fov_y = screen_ref.target_camera.fov_y;
+        let cur_yaw = screen_ref.target_camera.yaw;
+        let cur_pitch = screen_ref.target_camera.pitch;
+        let cur_distance = screen_ref.target_camera.distance;
+
+        match proj {
+            CameraProjection::Ortho => {
+                let (target, zoom) = if overview && overview_fit_all {
+                    compute_fit_all_ortho(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        compose_cfg.fit_all_min_zoom,
+                    )
+                } else {
+                    compute_ortho_camera(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        overview,
+                        compose_cfg.overview_zoom,
+                    )
+                };
+                if let Some(screen) = self.screens.get_mut(out_id) {
+                    screen.target_camera.projection = CameraProjection::Ortho;
+                    screen.target_camera.target = target;
+                    screen.target_camera.zoom = zoom;
+                }
+            }
+            CameraProjection::Perspective => {
+                if overview && overview_fit_all {
+                    let (yaw, pitch) = if user_orbited {
+                        (cur_yaw, cur_pitch)
+                    } else {
+                        (
+                            compose_cfg.perspective_yaw_deg.to_radians(),
+                            compose_cfg.perspective_pitch_deg.to_radians(),
+                        )
+                    };
+                    let (target, distance) = compute_fit_all_perspective(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        yaw,
+                        pitch,
+                        fov_y,
+                        compose_cfg.fit_all_min_zoom,
+                    );
+                    if let Some(screen) = self.screens.get_mut(out_id) {
+                        screen.target_camera.projection = CameraProjection::Perspective;
+                        screen.target_camera.zoom = 1.0;
+                        screen.target_camera.yaw = yaw;
+                        screen.target_camera.pitch = pitch;
+                        screen.target_camera.distance = distance;
+                        screen.target_camera.target = target;
+                    }
+                } else if user_orbited {
+                    let target = compute_perspective_target(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        cur_yaw,
+                        cur_pitch,
+                        cur_distance,
+                        fov_y,
+                    );
+                    if let Some(screen) = self.screens.get_mut(out_id) {
+                        screen.target_camera.projection = CameraProjection::Perspective;
+                        screen.target_camera.zoom = 1.0;
+                        screen.target_camera.target = target;
+                    }
+                } else {
+                    let landing = compute_perspective_landing(
+                        &self.wm,
+                        out_id,
+                        logical_size,
+                        wa,
+                        &compose_cfg,
+                        fov_y,
+                    );
+                    if let Some(screen) = self.screens.get_mut(out_id) {
+                        let near = screen.target_camera.near;
+                        let far = screen.target_camera.far;
+                        screen.target_camera = landing;
+                        screen.target_camera.near = near;
+                        screen.target_camera.far = far;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn step_animations(&mut self, dt_secs: f32) -> bool {
+        let anim_enabled = self.live_config.anim.enabled;
+        let dt = dt_secs.clamp(0.0, 0.1);
+        let mut animating = if anim_enabled {
+            // `WmState::tick` is the single owner of workspace `view_offset` easing and re-placement.
+            let wm_moved = self.wm.tick(dt);
+            if wm_moved {
+                self.drain_wm_effects();
+            }
+            wm_moved
+                | self
+                    .animator
+                    .sync_and_step(&self.wm, dt, self.drag.active_window())
+        } else {
+            if self.wm.snap_views() {
+                self.drain_wm_effects();
+            }
+            self.animator.snap_all(&self.wm);
+            false
+        };
+
+        // Sync each output's target camera to the active workspace's framing (Ortho 1:1, standard
+        // overview, Fit-All / Fit-Most overview, or angled 3D Perspective landing).
+        let output_ids = self.screens.output_ids();
+        for out_id in output_ids {
+            self.sync_output_camera_target(out_id);
+            if let Some(screen) = self.screens.get_mut(out_id) {
+                if anim_enabled {
+                    if screen.step_camera(dt) {
+                        animating = true;
+                    }
+                } else {
+                    screen.snap_camera();
+                }
+            }
+        }
+
+        animating
+    }
+
+    pub(super) fn tick_and_schedule(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.prev_control_flow_poll {
+            // We woke from an idle `Wait`/`WaitUntil` pause: mark the next frame on every output
+            // as `after_idle` so the idle gap never counts as frame-pacing jank.
+            self.output_continuous_frame.clear();
+        }
+        let had_window_event = std::mem::take(&mut self.had_window_event);
+        if self.pending_add_output {
+            self.pending_add_output = false;
+            let size = self.opts.window_size;
+            if let Err(err) = self.add_output_window(event_loop, size) {
+                log::warn!("glyph-host: failed opening output window: {err}");
+            }
+        }
+
+        let tick_t0 = Instant::now();
+        let now = tick_t0;
+        let dt = now
+            .duration_since(self.last_tick)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        self.last_tick = now;
+
+        self.reap_tracked_apps();
+        let fleet_dirty = self.fleet_dirty.swap(false, Ordering::AcqRel);
+        if fleet_dirty && self.palette.is_open() {
+            self.hydrate_palette_dynamic();
+        }
+        self.flush_completed_gpu_releases();
+        if let Some(text) = self
+            .clipboard
+            .as_mut()
+            .and_then(HostClipboard::take_host_update)
+        {
+            self.wayland
+                .send(glyph_wayland::WaylandCommand::SetSelection { text });
+        }
+        let watchers_dirty = self.drain_watchers();
+        // Run `drain_control_requests` BEFORE recording this turn's wake so read-only `Inspect`
+        // queries on an idle compositor honestly observe `wake_hz == 0.0` rather than counting
+        // their own probe wakeup.
+        let (ctrl_handled, ctrl_mutated) = self.drain_control_requests();
+
+        let providers_t0 = Instant::now();
+        let wayland_events = self.drain_wayland_events();
+        let ring_events = self.drain_frame_ring_events();
+        let mut wayland_frame_requested = false;
+        for provider in self.providers.values_mut() {
+            if let HostProvider::Wayland(w) = provider {
+                wayland_frame_requested |= w.take_frame_requested();
+            }
+        }
+        // Upload/import frames BEFORE `poll_providers` so failed GPU imports cancel their pending
+        // commit/ack before `WmState` observes them.
+        let pixels_uploaded = self.upload_provider_pixels();
+        let providers_dirty =
+            self.poll_providers(dt) || wayland_events || ring_events || wayland_frame_requested;
+        self.drain_wm_effects();
+        let animating = self.step_animations(dt);
+        let offscreen_rendered = self.render_offscreen_providers();
+        // Flush immediate outbox commands and any already-completed GPU buffer releases.
+        self.flush_provider_outboxes();
+        self.flush_completed_gpu_releases();
+        let any_provider_animating = self.providers.values().any(HostProvider::is_animating);
+
+        let providers_ms = providers_t0.elapsed().as_secs_f64() * 1000.0;
+        let tick_ms = (tick_t0.elapsed().as_secs_f64() * 1000.0 - providers_ms).max(0.0);
+        self.last_tick_phase_ms = tick_ms;
+        self.last_providers_phase_ms = providers_ms;
+
+        let kill_expired = self.kill_arm.expire_if_due(now);
+        let kill_arm_active = self.kill_arm.is_active(now);
+        let kill_window_animating = self.kill_arm.is_window_armed(now);
+
+        let mut daemon_dirty = false;
+        let daemon_events = self
+            .terminal_hub
+            .as_ref()
+            .map(TerminalHub::poll_daemon_events)
+            .unwrap_or_default();
+        for ev in daemon_events {
+            match ev {
+                DaemonEvent::Reconnected { .. } => {
+                    self.refresh_hidden_terminals();
+                    daemon_dirty = true;
+                }
+                DaemonEvent::Gone { .. } => {
+                    self.cached_termd_list.clear();
+                    if matches!(
+                        self.kill_arm.armed_target(now),
+                        Some(ArmedKillTarget::HiddenTerminal(_))
+                    ) {
+                        let _ = self.kill_arm.cancel();
+                    }
+                    daemon_dirty = true;
+                }
+                _ => {}
+            }
+        }
+
+        let autosave_ran = self.autosave.take_if_due(now);
+        if autosave_ran {
+            self.save_state_now();
+        }
+
+        let redraw_needed = providers_dirty
+            || animating
+            || offscreen_rendered
+            || pixels_uploaded
+            || any_provider_animating
+            || fleet_dirty
+            || watchers_dirty
+            || daemon_dirty
+            || kill_expired
+            || kill_arm_active;
+        if redraw_needed {
+            self.screens.mark_redraw_all();
+        }
+
+        let only_readonly_control =
+            ctrl_handled && !ctrl_mutated && !had_window_event && !redraw_needed && !autosave_ran;
+        if !only_readonly_control {
+            self.metrics.record_wake(now);
+        }
+
+        let will_poll = animating || any_provider_animating || kill_window_animating;
+        self.prev_control_flow_poll = will_poll;
+        let kill_arm_deadline = self
+            .kill_arm
+            .next_deadline()
+            .map(|d| (now + Duration::from_millis(33)).min(d));
+        let wait_deadline = match (self.autosave.next_deadline(), kill_arm_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if will_poll {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else if self.in_flight_gpu_callbacks.load(Ordering::Acquire) > 0 {
+            // Bounded short wakeup while a GPU submission completes so `device.poll(Poll)`
+            // delivers `on_submitted_work_done` -> `BufferDone` even when the UI goes idle.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(2)));
+        } else if let Some(deadline) = wait_deadline {
+            // Bounded wakeup for debounced autosave or active 3s kill-arm countdown (never idle polling).
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
