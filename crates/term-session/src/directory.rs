@@ -8,7 +8,8 @@
 //!   the list and later events edit it in order. Every published change raises `version` by one.
 //! - One controller thread per namespace connects, follows and reconnects; nothing else redials.
 //!   It sleeps on a [`SocketWatcher`] over the socket it dials, and a remote namespace is also
-//!   nudged when the bus reports its host (or the bus itself) up.
+//!   nudged when the bus reports its host (or the bus itself) up, or its host serves it again.
+//!   One whose reconnect finds a different daemon instance dials that one at once.
 //! - Connecting, following, attaching and spawning run on directory threads. Results come back
 //!   through the snapshot or [`TerminalDirectory::take_done`], after the app's `wake`.
 //! - [`TerminalDirectory::refresh`] asks each live namespace for a fresh follow snapshot (termd's
@@ -129,6 +130,8 @@ struct Place {
     /// Asked for by name ([`TerminalDirectory::watch`]), so it stays when its daemon ends.
     /// A group only found by [`TerminalDirectory::watch_local_groups`] leaves with its socket.
     pinned: bool,
+    /// Discovery lists it now (its socket is in the local scan, or its host serves it).
+    found: bool,
 }
 
 /// Refreshes in flight for one namespace: calls during one cause at most one more.
@@ -244,7 +247,7 @@ impl TerminalDirectory {
                 for target in &found {
                     watch(&shared, target, false);
                 }
-                shared.forget_ended(&found, |k| {
+                shared.discovered(&found, |k| {
                     matches!(k, Target::Namespace(_) | Target::NamespaceIn { .. })
                 });
                 drop(shared);
@@ -259,8 +262,8 @@ impl TerminalDirectory {
     }
 
     /// Sets the groups `host` serves through the bus at `socket` (its `termd_namespaces`;
-    /// empty when its link is down): each is watched, and an unpinned one it no longer serves
-    /// leaves the snapshot.
+    /// empty when its link is down): each is watched, an unpinned one it no longer serves
+    /// leaves the snapshot, and a down one it serves again gets a fresh attempt.
     pub fn set_remote_groups(&self, socket: &Path, host: &str, groups: &[String]) {
         let found: BTreeSet<Target> = groups
             .iter()
@@ -270,7 +273,7 @@ impl TerminalDirectory {
             watch(&self.shared, target, false);
         }
         let host = host.to_ascii_lowercase();
-        self.shared.forget_ended(&found, |k| {
+        self.shared.discovered(&found, |k| {
             matches!(k, Target::BusStream { socket_path, host: h, .. }
                 if socket_path == socket && *h == host)
         });
@@ -470,20 +473,33 @@ impl Shared {
         true
     }
 
-    /// Drops each unpinned group that `scope` covers and that is not in `found`: its
-    /// controller ends and it leaves the snapshot.
-    fn forget_ended(&self, found: &BTreeSet<Target>, scope: impl Fn(&Target) -> bool) {
+    /// Discovery lists `found` among the groups `scope` covers. Each unpinned group it no
+    /// longer lists leaves the snapshot and its controller ends. A down group it lists again
+    /// gets one fresh attempt: a remote group's socket is the bus's, which does not change when
+    /// the group comes back.
+    fn discovered(&self, found: &BTreeSet<Target>, scope: impl Fn(&Target) -> bool) {
         let (changed, hubs) = {
             let mut st = self.lock();
             if st.closed {
                 return;
             }
-            let gone: Vec<Target> = st
-                .places
-                .iter()
-                .filter(|(k, p)| scope(k) && !p.pinned && !found.contains(*k))
-                .map(|(k, _)| k.clone())
-                .collect();
+            let State {
+                places, snapshot, ..
+            } = &mut *st;
+            let mut gone: Vec<Target> = Vec::new();
+            for (k, place) in places.iter_mut().filter(|(k, _)| scope(k)) {
+                let listed = found.contains(k);
+                let down = matches!(snapshot.namespaces.get(k), Some(NsState::Down(_)));
+                if listed && !place.found && down {
+                    if let Some(nudge) = &place.nudge {
+                        nudge.trigger();
+                    }
+                }
+                place.found = listed;
+                if !listed && !place.pinned {
+                    gone.push(k.clone());
+                }
+            }
             let mut hubs = Vec::new();
             for k in &gone {
                 if let Some(mut place) = st.places.remove(k) {
@@ -879,8 +895,14 @@ fn run_controller(
                 let Some(err) = follow_until_down(shared, key, generation, &hub, follow) else {
                     return;
                 };
+                // Another instance answered the reconnect: it is up now, and a remote group's
+                // socket (the bus's) will not change to say so.
+                let reset = replaced(&hub, &err);
                 if !shared.go_down(key, generation, &err, None) {
                     return;
+                }
+                if reset {
+                    continue;
                 }
             }
             Err(Failure::Error(err)) => {
@@ -905,6 +927,14 @@ fn run_controller(
             }
         }
     }
+}
+
+/// Whether the connection ended because a different daemon instance answered its reconnect.
+/// The feed can end on that before the hub's state says so, with the reason in `err`.
+fn replaced(hub: &SessionHub, err: &Error) -> bool {
+    let reset = Some(termd_client::code::NAMESPACE_RESET);
+    matches!(err, Error::Disconnected { code, .. } if code.as_deref() == reset)
+        || matches!(hub.daemon_state(), DaemonState::Gone { code, .. } if code.as_deref() == reset)
 }
 
 fn connect(
