@@ -6,7 +6,10 @@
 //!   afresh, as on a new subscription.
 //! - At most [`MAX_RPC_IN_FLIGHT`] `rpc`s are out on the connection; the rest wait, in order.
 //!   The model's reads, its actions and callers' own `rpc`s share that one path.
-//! - After each batch of work the worker publishes an immutable [`Snapshot`] and calls `wake`.
+//! - After each batch of work that changed what readers see, the worker publishes an immutable
+//!   [`Snapshot`] and calls `wake`; a batch that changed nothing costs no wake.
+//! - Paused ([`Fleet::set_paused`]), the fleet unsubscribes, drops events where they arrive and
+//!   reads nothing; unpausing subscribes again, and the bus's `connected` reads afresh once.
 //! - The client reconnects on its own (socket watcher); every `Up` resubscribes and the bus's
 //!   `connected` event reads the wanted slices again.
 
@@ -21,8 +24,8 @@ use agent_manager_core::follow::{BusLine, Ended, HostRead, ItemRead, ViewRead};
 use agent_manager_core::state::{Effect, Job};
 use agent_manager_core::{Model, Slice, TaskReply, View};
 use agent_wire::{
-    ControlEvent, ControlHelloData, ControlOp, ControlResponse, ManageRequest, ManageViewRequest,
-    OP_VIEW,
+    ControlEvent, ControlHelloData, ControlOp, ControlResponse, KindedEvent, ManageRequest,
+    ManageViewRequest, OP_VIEW,
 };
 
 use crate::control::{ControlClient, ControlNote, ControlSink};
@@ -64,6 +67,9 @@ pub struct Snapshot {
     pub stream_socket: Option<PathBuf>,
     /// Why the bus is down, or why the last read failed.
     pub last_error: Option<String>,
+    /// `(host, agent)` named by bus events (status, agent, session, message) since the previous
+    /// snapshot, so a reader can refresh what a row doesn't show, such as a transcript.
+    pub touched: Vec<(String, String)>,
     pub model: Model,
 }
 
@@ -91,6 +97,7 @@ enum Item {
     Note(ControlNote),
     EventsDropped,
     Act(Box<dyn FnOnce(&mut Model) -> Effect + Send>),
+    Pause(bool),
     Rpc {
         ticket: u64,
         target: String,
@@ -106,14 +113,20 @@ struct Inbox {
     queued_events: usize,
     refresh: bool,
     stopped: bool,
+    /// Events are dropped where they arrive, with no wake.
+    paused: bool,
 }
 
 /// Queues a client note. Events past [`MAX_QUEUED_EVENTS`] are all stripped and replaced with a
 /// single [`Item::EventsDropped`] at the back, keeping FIFO order with everything else.
-fn queue_note(inbox: &mut Inbox, note: ControlNote) {
+/// Returns whether the worker has something new to do.
+fn queue_note(inbox: &mut Inbox, note: ControlNote) -> bool {
     if !matches!(note, ControlNote::Event(_)) {
         inbox.items.push_back(Item::Note(note));
-        return;
+        return true;
+    }
+    if inbox.paused {
+        return false;
     }
     if inbox.queued_events >= MAX_QUEUED_EVENTS {
         inbox
@@ -123,10 +136,11 @@ fn queue_note(inbox: &mut Inbox, note: ControlNote) {
         if !matches!(inbox.items.back(), Some(Item::EventsDropped)) {
             inbox.items.push_back(Item::EventsDropped);
         }
-        return;
+        return true;
     }
     inbox.queued_events += 1;
     inbox.items.push_back(Item::Note(note));
+    true
 }
 
 struct Shared {
@@ -161,6 +175,7 @@ impl Shared {
 pub(crate) trait BusPort {
     fn request(&self, op: ControlOp) -> Result<u64, String>;
     fn subscribe(&self, hosts: Vec<String>);
+    fn unsubscribe(&self);
 }
 
 impl BusPort for Arc<ControlClient> {
@@ -171,6 +186,10 @@ impl BusPort for Arc<ControlClient> {
     fn subscribe(&self, hosts: Vec<String>) {
         // `false` means already subscribed (or down: the next connection replays it).
         let _ = ControlClient::subscribe(self, hosts);
+    }
+
+    fn unsubscribe(&self) {
+        ControlClient::unsubscribe(self);
     }
 }
 
@@ -210,7 +229,11 @@ pub(crate) struct Worker<B: BusPort> {
     hello: Option<ControlHelloData>,
     down_reason: Option<String>,
     closing_reason: Option<String>,
-    version: u64,
+    paused: bool,
+    /// Agents named by events since the last publish.
+    touched: Vec<(String, String)>,
+    /// Something readers see changed outside the view (an action, an item, a reply).
+    dirty: bool,
     shared: Arc<Shared>,
 }
 
@@ -227,7 +250,9 @@ impl<B: BusPort> Worker<B> {
             hello: None,
             down_reason: None,
             closing_reason: None,
-            version: 0,
+            paused: false,
+            touched: Vec::new(),
+            dirty: false,
             shared,
         }
     }
@@ -235,6 +260,7 @@ impl<B: BusPort> Worker<B> {
     fn handle(&mut self, item: Item) {
         match item {
             Item::Note(note) => self.handle_note(note),
+            Item::EventsDropped if self.paused => {}
             Item::EventsDropped => {
                 log::warn!(
                     "fleet-client: too many bus events queued; dropped them, reading afresh"
@@ -243,8 +269,21 @@ impl<B: BusPort> Worker<B> {
                 self.dispatch(eff);
             }
             Item::Act(f) => {
+                self.dirty = true;
                 let eff = f(&mut self.model);
                 self.dispatch(eff);
+            }
+            Item::Pause(paused) if paused == self.paused => {}
+            Item::Pause(true) => {
+                self.paused = true;
+                self.model.stop_follow();
+                self.bus.unsubscribe();
+            }
+            Item::Pause(false) => {
+                self.paused = false;
+                // The bus answers the subscription with `connected`, which reads once.
+                let _ = self.model.start_follow();
+                self.bus.subscribe(self.model.follow_hosts());
             }
             Item::Rpc {
                 ticket,
@@ -274,7 +313,9 @@ impl<B: BusPort> Worker<B> {
                 self.down_reason = None;
                 self.closing_reason = None;
                 // The bus answers each subscription with a `connected` event, which reads.
-                self.bus.subscribe(self.model.follow_hosts());
+                if !self.paused {
+                    self.bus.subscribe(self.model.follow_hosts());
+                }
             }
             ControlNote::Down(reason) => {
                 let was_up = self.hello.take().is_some();
@@ -300,6 +341,10 @@ impl<B: BusPort> Worker<B> {
     }
 
     fn on_event(&mut self, ev: &ControlEvent) {
+        if self.paused {
+            return;
+        }
+        self.touched.extend(event_agents(&ev.event));
         let Some(line) = BusLine::from_kinded(&ev.event) else {
             return;
         };
@@ -309,6 +354,9 @@ impl<B: BusPort> Worker<B> {
 
     /// A caller's refresh: the wanted slices from the bus's cached view (`fresh: false`).
     fn refresh(&mut self) {
+        if self.paused {
+            return;
+        }
         let slices = self.model.wanted_slices_vec();
         self.dispatch(Effect::Refresh {
             slices,
@@ -399,6 +447,7 @@ impl<B: BusPort> Worker<B> {
             Pending::Full(read) => self.model.full_read_done(&read, parse_view(result), now),
             Pending::Host(read) => self.model.host_read_done(&read, parse_view(result), now),
             Pending::Item(read) => {
+                self.dirty = true;
                 let answer = result.and_then(|raw| {
                     let reply: TaskReply = serde_json::from_str(&raw)
                         .map_err(|e| format!("the bus's task answer didn't parse: {e}"))?;
@@ -411,6 +460,7 @@ impl<B: BusPort> Worker<B> {
                 return self.finish_job(job, result, ms);
             }
             Pending::Caller(ticket) => {
+                self.dirty = true;
                 lock(&self.shared.replies).push(Reply { ticket, result });
                 return;
             }
@@ -419,6 +469,7 @@ impl<B: BusPort> Worker<B> {
     }
 
     fn finish_job(&mut self, job: Job, result: Result<String, String>, elapsed_ms: u128) {
+        self.dirty = true;
         let (code, stdout, error) = match result {
             Ok(out) => (Some(0), out, String::new()),
             Err(e) => (None, String::new(), e),
@@ -443,25 +494,56 @@ impl<B: BusPort> Worker<B> {
             .or_else(|| Some(self.model.view.host.as_str()).filter(|h| !h.is_empty()))
     }
 
-    /// Publishes the model for readers.
-    fn publish(&mut self) {
-        self.version += 1;
+    /// Publishes the model for readers when anything they see changed; returns whether it did.
+    fn publish(&mut self) -> bool {
         let hello = self.hello.as_ref();
-        let next = Snapshot {
-            version: self.version,
-            connected: hello.is_some(),
-            local_host: self.local_host().map(str::to_owned),
-            stream_socket: hello
-                .map(|h| h.stream_socket.as_str())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-            last_error: self
-                .down_reason
-                .clone()
-                .or_else(|| self.model.load_error.clone()),
+        let connected = hello.is_some();
+        let local_host = self.local_host().map(str::to_owned);
+        let stream_socket = hello
+            .map(|h| h.stream_socket.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let last_error = self
+            .down_reason
+            .clone()
+            .or_else(|| self.model.load_error.clone());
+        let mut current = lock(&self.shared.snapshot);
+        let same = !std::mem::take(&mut self.dirty)
+            && self.touched.is_empty()
+            && current.connected == connected
+            && current.local_host == local_host
+            && current.stream_socket == stream_socket
+            && current.last_error == last_error
+            && current.model.view == self.model.view;
+        if same {
+            return false;
+        }
+        *current = Arc::new(Snapshot {
+            version: current.version + 1,
+            connected,
+            local_host,
+            stream_socket,
+            last_error,
+            touched: std::mem::take(&mut self.touched),
             model: self.model.clone(),
-        };
-        *lock(&self.shared.snapshot) = Arc::new(next);
+        });
+        true
+    }
+}
+
+/// `(host, agent)` pairs an event names.
+fn event_agents(ev: &KindedEvent) -> Vec<(String, String)> {
+    let pair = |host: &str, agent: &str| (host.to_owned(), agent.to_owned());
+    match ev {
+        KindedEvent::Status(e) => vec![pair(&e.host, &e.agent)],
+        KindedEvent::Agent(e) => vec![pair(&e.host, &e.agent)],
+        KindedEvent::Session(e) if !e.agent.is_empty() => vec![pair(&e.host, &e.agent)],
+        KindedEvent::Message(m) => [&m.to, &m.from]
+            .into_iter()
+            .filter_map(|who| who.split_once('@'))
+            .map(|(agent, host)| pair(host, agent))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -514,8 +596,9 @@ fn run_worker<B: BusPort>(mut worker: Worker<B>, wake: &Wake) {
             Work::Item(item) => worker.handle(item),
             Work::Refresh => worker.refresh(),
             Work::Idle => {
-                worker.publish();
-                wake();
+                if worker.publish() {
+                    wake();
+                }
                 block = true;
                 continue;
             }
@@ -552,7 +635,11 @@ impl Fleet {
     ) -> Result<Self, String> {
         let shared = Arc::new(Shared::new());
         let sink_shared = Arc::clone(&shared);
-        let sink: ControlSink = Arc::new(move |note| sink_shared.push(|i| queue_note(i, note)));
+        let sink: ControlSink = Arc::new(move |note| {
+            if queue_note(&mut lock(&sink_shared.inbox), note) {
+                sink_shared.ready.notify_one();
+            }
+        });
         let client = Arc::new(
             ControlClient::start_with_client_name(socket, client_name, sink)
                 .map_err(|e| format!("control.sock client failed: {e}"))?,
@@ -605,6 +692,15 @@ impl Fleet {
         ticket
     }
 
+    /// Paused, the fleet unsubscribes, drops events with no wake and reads nothing (for a screen
+    /// that is off); unpaused, it subscribes again and reads afresh once.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.push(|i| {
+            i.paused = paused;
+            i.items.push_back(Item::Pause(paused));
+        });
+    }
+
     /// Replies to [`Fleet::rpc`] that arrived since the last call, in arrival order.
     #[must_use]
     pub fn take_replies(&self) -> Vec<Reply> {
@@ -617,8 +713,11 @@ impl Drop for Fleet {
         // Close first so a blocked write fails now instead of stalling teardown.
         self.client.close();
         self.shared.push(|i| i.stopped = true);
+        // A `wake` that held the last handle drops it on the worker, which then stops itself.
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
         }
     }
 }

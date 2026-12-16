@@ -138,6 +138,7 @@ struct ScriptBus {
     subscribed: RefCell<Vec<Vec<String>>>,
     next: Cell<u64>,
     down: Cell<bool>,
+    unsubscribes: Cell<usize>,
 }
 
 impl BusPort for ScriptBus {
@@ -153,6 +154,10 @@ impl BusPort for ScriptBus {
 
     fn subscribe(&self, hosts: Vec<String>) {
         self.subscribed.borrow_mut().push(hosts);
+    }
+
+    fn unsubscribe(&self) {
+        self.unsubscribes.set(self.unsubscribes.get() + 1);
     }
 }
 
@@ -415,7 +420,7 @@ fn queued_events_are_bounded_and_preserve_fifo_behind_up_down() {
             queue_note(&mut inbox, event("i1", v + 1, connected()));
         }
         assert_eq!(inbox.queued_events, MAX_QUEUED_EVENTS);
-        queue_note(&mut inbox, event("i1", 9999, connected()));
+        assert!(queue_note(&mut inbox, event("i1", 9999, connected())));
         assert_eq!(inbox.queued_events, 0);
         assert_eq!(inbox.items.len(), 2, "Down kept ahead of EventsDropped");
     }
@@ -536,4 +541,136 @@ fn an_action_runs_as_its_rpc_and_its_answer_reaches_the_model() {
     }));
     let done = w.model.last_action.clone().expect("finished");
     assert!(done.contains("no such agent"), "{done}");
+}
+
+fn connected_with(w: &mut Worker<ScriptBus>, agents: Vec<AgentRow>) {
+    w.handle_note(hello("node-1"));
+    w.handle_note(event("i1", 1, connected()));
+    let id = w.bus.views().last().expect("a read").0;
+    w.handle_note(reply(id, &view("node-1", "i1", 1, agents)));
+}
+
+/// A batch that changes nothing readers see publishes nothing (no wake); an event that names
+/// an agent does, and lists it as touched.
+#[test]
+fn only_changes_publish_and_events_list_the_agents_they_touch() {
+    let mut w = scripted();
+    connected_with(&mut w, vec![row("builder", "idle")]);
+    assert!(w.publish());
+    let v = snap(&mut w).version;
+    w.handle_note(event(
+        "i1",
+        2,
+        KindedEvent::Waiting {
+            for_: "bus".to_owned(),
+            host: "node-1".to_owned(),
+            at: agent_wire::Time::default(),
+        },
+    ));
+    assert!(!w.publish(), "nothing a reader sees changed");
+    w.handle_note(event(
+        "i1",
+        3,
+        KindedEvent::Message(agent_manager_core::MessageLine {
+            to: "builder@node-1".to_owned(),
+            from: "person@node-1".to_owned(),
+            ..agent_manager_core::MessageLine::default()
+        }),
+    ));
+    assert!(w.publish(), "a message to an agent is news");
+    let s = snap(&mut w);
+    assert_eq!(s.version, v + 1);
+    assert!(s
+        .touched
+        .contains(&("node-1".to_owned(), "builder".to_owned())));
+    assert!(!w.publish(), "touched is taken by the publish");
+}
+
+/// Paused: unsubscribed, events and refreshes cost nothing; unpaused: one subscription, whose
+/// `connected` reads afresh once.
+#[test]
+fn pause_unsubscribes_and_reads_nothing_until_unpaused() {
+    let mut w = scripted();
+    connected_with(&mut w, vec![row("builder", "idle")]);
+    assert!(w.publish());
+    let reads = w.bus.views().len();
+    w.handle(Item::Pause(true));
+    assert_eq!(w.bus.unsubscribes.get(), 1);
+    w.handle_note(event("i1", 5, stop("node-1", "builder")));
+    w.refresh();
+    w.handle(Item::EventsDropped);
+    assert_eq!(w.bus.views().len(), reads, "no reads while paused");
+    assert!(!w.publish(), "no wake while paused");
+    w.handle(Item::Pause(true));
+    assert_eq!(w.bus.unsubscribes.get(), 1, "pausing twice is harmless");
+    w.handle(Item::Pause(false));
+    assert_eq!(w.bus.subscribed.borrow().len(), 2);
+    assert_eq!(w.bus.views().len(), reads, "the read waits for `connected`");
+    w.handle_note(event("i1", 6, connected()));
+    assert_eq!(w.bus.views().len(), reads + 1, "one fresh read");
+    // The sink drops events while paused, without waking the worker.
+    let mut inbox = Inbox {
+        paused: true,
+        ..Inbox::default()
+    };
+    assert!(!queue_note(&mut inbox, event("i1", 7, connected())));
+    assert!(inbox.items.is_empty());
+}
+
+fn wait_reply(wakes: &Wakes, fleet: &Fleet, ticket: u64) -> Vec<Reply> {
+    let mut got = Vec::new();
+    wakes.wait_for("a reply", || {
+        got.extend(fleet.take_replies());
+        got.iter().any(|r| r.ticket == ticket)
+    });
+    got
+}
+
+/// An rpc sent before any bus exists is answered (with an error) at once, never lost.
+#[test]
+fn an_rpc_before_the_first_connect_is_answered() {
+    let dir = std::env::temp_dir().join(format!("fleet-nobus-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let wakes = Arc::new(Wakes::default());
+    let fleet =
+        Fleet::start(dir.join("control.sock"), "test", wakes.callback(), &[]).expect("start");
+    let t = fleet.rpc("", "respond", serde_json::json!({}));
+    let got = wait_reply(&wakes, &fleet, t);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].result.is_err(), "{got:?}");
+    drop(fleet);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An rpc in flight when the bus goes away gets exactly one reply, an error.
+#[test]
+fn an_rpc_in_flight_when_the_bus_drops_gets_one_error_reply() {
+    let mut bus = FakeBus::start("node-1");
+    bus.set_view(fake_view(vec![row("builder", "idle")]));
+    let wakes = Arc::new(Wakes::default());
+    let fleet = Fleet::start(
+        bus.control_path(),
+        "test",
+        wakes.callback(),
+        &[Slice::Agents],
+    )
+    .expect("start");
+    wakes.wait_for("connected", || fleet.snapshot().connected);
+    bus.hold_replies(true);
+    let t = fleet.rpc("", "respond", serde_json::json!({}));
+    bus.wait_requests("the rpc", |r| r.iter().any(|x| x.rpc == "respond"));
+    bus.go_down();
+    let got = wait_reply(&wakes, &fleet, t);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].result.is_err(), "{got:?}");
+    bus.hold_replies(false);
+    bus.come_up();
+    wakes.wait_for("reconnected", || fleet.snapshot().connected);
+    bus.set_reply("respond", Ok(serde_json::json!({})));
+    let t2 = fleet.rpc("", "respond", serde_json::json!({}));
+    let got = wait_reply(&wakes, &fleet, t2);
+    assert!(
+        got.iter().all(|r| r.ticket == t2),
+        "no second reply for {t}: {got:?}"
+    );
 }

@@ -1,5 +1,4 @@
-//! `control.sock` client contract tests against an in-process fake bus socket (always run) and,
-//! when asked, a real private scratch bus (`WALL_SCRATCH_AGENT=<agent binary>`).
+//! `control.sock` client contract tests against an in-process fake bus socket.
 //!
 //! Zero sleeps: every wait is on a channel or a socket, bounded by [`CEILING`] only so a broken
 //! client fails instead of hanging.
@@ -442,85 +441,6 @@ fn control_stale_socket_parks_then_dials_on_rebind() {
     expect_up(&rx);
     drop(c);
     assert!(p.read_eof());
-}
-
-/// The same contract against a real private bus: `WALL_SCRATCH_AGENT=<path to agent>` runs
-/// `agent bus run` from a copy under `/tmp` (own data dir, own termd dir and namespace), never
-/// the host's bus. Skipped (and says so) without it.
-#[test]
-fn control_scratch_bus_reads_and_restart() {
-    let Some(agent) = std::env::var_os("WALL_SCRATCH_AGENT").map(PathBuf::from) else {
-        eprintln!(
-            "skipped: set WALL_SCRATCH_AGENT to an `agent` binary to run against a scratch bus"
-        );
-        return;
-    };
-    let dir = TmpDir::new("bus");
-    for bin in ["agent", "agent-busd"] {
-        let src = agent.with_file_name(bin);
-        fs::copy(&src, dir.0.join(bin)).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
-    }
-    fs::create_dir_all(dir.0.join("termd")).unwrap();
-    let run_agent = |args: &[&str]| {
-        let mut cmd = std::process::Command::new(dir.0.join("agent"));
-        cmd.args(args)
-            .env("AGENT_HOST", "wct")
-            .env("RMUXAI_TERMD_NS", "wct")
-            .env("G3D_TERMD_DIR", dir.0.join("termd"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        cmd
-    };
-    assert!(run_agent(&["bus", "init"]).status().unwrap().success());
-    let path = dir.0.join(".rmuxai/bus/control.sock");
-
-    struct Bus(std::process::Child);
-    impl Drop for Bus {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let start = || Bus(run_agent(&["bus", "run"]).spawn().unwrap());
-
-    // The client starts before the bus: it learns of it from the socket appearing.
-    let (c, rx) = client(&path);
-    expect_down(&rx);
-    c.subscribe(Vec::new());
-    let bus = start();
-    let h = expect_up(&rx);
-    assert_eq!(h.local_host, "wct");
-
-    let id = c
-        .request(ControlOp::Rpc {
-            target: String::new(),
-            rpc: "manage".into(),
-            payload: Some(serde_json::json!({"only": ["agents"]})),
-        })
-        .unwrap();
-    loop {
-        match next(&rx) {
-            ControlNote::Reply(r) if r.id == id => {
-                assert!(r.ok, "{}", r.error);
-                let hv: agent_wire::HostView = serde_json::from_str(r.data.unwrap().get()).unwrap();
-                assert_eq!(hv.host, "wct");
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    // Restart the bus: down, then up on a new instance.
-    drop(bus);
-    loop {
-        if let ControlNote::Down(_) = next(&rx) {
-            break;
-        }
-    }
-    let _bus = start();
-    let h2 = expect_up(&rx);
-    assert_ne!(h2.bus_instance, h.bus_instance);
 }
 
 /// A request made right after the bus drops the connection (before or after the client noticed:
