@@ -50,8 +50,13 @@ impl StageApp {
         for (target, state) in &self.terms.snapshot().namespaces {
             if let term_session::NsState::Live(terms) = state {
                 let key = terminals::group_key(target);
+                let unit = if terms.len() == 1 {
+                    "terminal"
+                } else {
+                    "terminals"
+                };
                 dynamic.push(PaletteCommand {
-                    label: format!("Stop group: {key} ({} terminals)", terms.len()),
+                    label: format!("Stop group: {key} ({} {unit})", terms.len()),
                     shortcut: "stop".to_owned(),
                     command: HostKeyCommand::StopGroup(key),
                 });
@@ -418,16 +423,29 @@ impl StageApp {
             .collect();
 
         let now = Instant::now();
-        let surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
+        let describe_window = |win: &glyph_wm::Window| {
             let provider = self.providers.get(&win.surface);
             let kind = provider_kind_badge(provider, &win.app_id);
             let badge = local_terminal_badge(&self.fleet, provider, &win.title);
             (kind, badge)
-        });
+        };
+        let surfaces = collect_dock_surfaces(&self.wm, output_id, describe_window);
         // Terminals are listed, open or not, in their group below, with their windows.
-        let (terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
+        let (mut terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
             .into_iter()
             .partition(|e| matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
+        // `GROUPS` spans all outputs, so include open terminal windows hosted on other outputs
+        // too; otherwise their row on this dock would fall back to the hidden-terminal kill `×`.
+        for &other_out in self.wm.outputs.keys() {
+            if other_out == output_id {
+                continue;
+            }
+            for entry in collect_dock_surfaces(&self.wm, other_out, describe_window) {
+                if matches!(entry.kind_badge.as_str(), "TERM" | "RMT") {
+                    terminal_windows.push(entry);
+                }
+            }
+        }
         for entry in &mut surfaces {
             entry.kill_armed_progress = self
                 .kill_arm
@@ -587,8 +605,9 @@ impl StageApp {
                 }
                 ArmedKillTarget::Group { target, .. } => {
                     let count = self.terms.terminals_of(target).len();
+                    let unit = if count == 1 { "terminal" } else { "terminals" };
                     format!(
-                        "STOP {}: {count} terminals? stop ({secs}s)",
+                        "STOP {}: {count} {unit} ({secs}s)",
                         terminals::group_key(target)
                     )
                 }
@@ -613,5 +632,93 @@ impl StageApp {
             return Some(transient);
         }
         self.probe_notice()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::control::tests::{private_dir, test_app};
+    use crate::dock::DockConfig;
+    use term_session::{NsState, Snapshot, Target, TermInfo};
+
+    fn fake_term(id: &str) -> TermInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "handle": 1,
+            "pid": 2,
+            "argv": ["sh"],
+            "cwd": "/",
+            "cols": 80,
+            "rows": 24,
+            "title": id,
+            "alt": false,
+            "seq": 0,
+            "created_at": 0,
+            "subscribers": { "own": 0, "attach": 0, "watch": 0 }
+        }))
+        .expect("term info")
+    }
+
+    #[test]
+    fn multi_output_dock_carries_open_terminal_window_across_outputs() {
+        let dir = private_dir("dock-multi-out");
+        let mut app = test_app(&dir.0);
+        let group = app.terms.local.clone();
+        let (win1, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t1".into(),
+                Some("output-one-shell".into()),
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("win1");
+        let (out2, _) = app.wm.add_output("DP-2", (1440.0, 900.0), 1.0);
+        let out2_ref = app.wm.outputs[&out2].clone();
+        let model = app.dock_sidebar_model(&out2_ref, out2, &DockConfig::default());
+        let row = model
+            .hidden_terminals
+            .iter()
+            .find(|e| e.termd_id == format!("{}/t1", terminals::group_key(&group)))
+            .expect("terminal listed on output 2 dock");
+        assert!(row.open);
+        assert_eq!(row.title, "output-one-shell");
+        let win = row
+            .window
+            .as_ref()
+            .expect("output 2 dock still gets the open window so × hides instead of kills");
+        assert_eq!(win.window_id, win1.0);
+    }
+
+    #[test]
+    fn stop_group_notice_uses_singular_and_plural_concisely() {
+        let dir = private_dir("stop-notice");
+        let mut app = test_app(&dir.0);
+        let target = Target::namespace("sidecar");
+        let arm = ArmedKillTarget::Group {
+            target: target.clone(),
+            live_since: 1,
+            by: ArmedBy::Ui,
+        };
+        app.terms.set_snapshot_for_test(Snapshot {
+            version: 1,
+            namespaces: [(target.clone(), NsState::Live(vec![fake_term("a")]))]
+                .into_iter()
+                .collect(),
+        });
+        let _ = app.kill_arm.trigger(arm.clone(), Instant::now());
+        let (one, _) = app.status_bar_notice().expect("armed notice");
+        assert!(one.starts_with("STOP sidecar: 1 terminal ("), "{one}");
+
+        app.terms.set_snapshot_for_test(Snapshot {
+            version: 2,
+            namespaces: [(target, NsState::Live(vec![fake_term("a"), fake_term("b")]))]
+                .into_iter()
+                .collect(),
+        });
+        let (two, _) = app.status_bar_notice().expect("armed notice");
+        assert!(two.starts_with("STOP sidecar: 2 terminals ("), "{two}");
     }
 }

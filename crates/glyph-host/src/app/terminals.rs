@@ -108,6 +108,11 @@ impl StageTerminals {
         &self.snapshot
     }
 
+    #[cfg(test)]
+    pub(super) fn set_snapshot_for_test(&mut self, snapshot: Snapshot) {
+        self.snapshot = Arc::new(snapshot);
+    }
+
     /// The live terminals of `target`, empty unless it is live.
     pub(super) fn terminals_of(&self, target: &Target) -> &[TermInfo] {
         match self.snapshot.namespaces.get(target) {
@@ -668,7 +673,7 @@ impl StageApp {
         self.terms.dir.refresh();
     }
     /// The dock's group list: each group's header, then its terminals. A terminal with a window
-    /// among `windows` (the dock's entries for this output) carries that entry.
+    /// among `windows` (open terminal dock entries across outputs) carries that entry.
     pub(super) fn build_hidden_terminal_entries(
         &self,
         now: Instant,
@@ -807,7 +812,7 @@ impl StageApp {
     }
 
     /// The window showing terminal `id` of `target`, if one is open.
-    fn terminal_surface(&self, target: &Target, id: &str) -> Option<SurfaceId> {
+    pub(super) fn terminal_surface(&self, target: &Target, id: &str) -> Option<SurfaceId> {
         self.providers.iter().find_map(|(&sid, p)| match p {
             HostProvider::Terminal(t) if t.target() == target && t.id() == id => Some(sid),
             _ => None,
@@ -860,15 +865,27 @@ impl StageApp {
         }
     }
 
-    /// What a two-step kill of window `win_id` arms: its terminal when it shows one, so `Mod+X`
-    /// on the window and the terminal's dock row arm and confirm the same kill.
-    pub(super) fn window_kill_target(&self, win_id: WindowId) -> ArmedKillTarget {
-        let surface = self.wm.windows.get(&win_id).map(|w| w.surface);
-        match surface.and_then(|sid| self.providers.get(&sid)) {
+    /// What a two-step kill of `(win_id, surface)` arms: its terminal when `surface` hosts one
+    /// (works even after `win_id` has been removed from `self.wm.windows` during close).
+    pub(super) fn surface_kill_target(
+        &self,
+        win_id: WindowId,
+        surface: SurfaceId,
+    ) -> ArmedKillTarget {
+        match self.providers.get(&surface) {
             Some(HostProvider::Terminal(t)) => {
                 ArmedKillTarget::Terminal(t.target().clone(), t.id().to_owned())
             }
             _ => ArmedKillTarget::Window(win_id),
+        }
+    }
+
+    /// What a two-step kill of window `win_id` arms: its terminal when it shows one, so `Mod+X`
+    /// on the window and the terminal's dock row arm and confirm the same kill.
+    pub(super) fn window_kill_target(&self, win_id: WindowId) -> ArmedKillTarget {
+        match self.wm.windows.get(&win_id).map(|w| w.surface) {
+            Some(sid) => self.surface_kill_target(win_id, sid),
+            None => ArmedKillTarget::Window(win_id),
         }
     }
 
@@ -1226,6 +1243,99 @@ mod tests {
         assert_eq!(app.kill_arm.armed_target(Instant::now()), None);
         let err = app.diagnostics.last_error().unwrap_or_default();
         assert!(err.contains("nowhere"), "a kill was asked: {err}");
+    }
+
+    #[test]
+    fn focus_change_and_hide_disarm_terminal_kill_arm_and_hidden_arm_does_not_poll() {
+        let dir = private_dir("kill-arm-disarm");
+        let mut app = test_app(&dir.0);
+        let group = app.terms.local.clone();
+        let (win1, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t1".into(),
+                None,
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("win1");
+        let (win2, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t2".into(),
+                None,
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("win2");
+        app.drain_wm_effects();
+        assert_eq!(app.wm.seat.keyboard_focus, Some(win2));
+
+        // 1. Arming focused terminal drives the slab hazard animation; moving focus disarms it.
+        app.trigger_kill_focused_window();
+        let now = Instant::now();
+        assert!(app
+            .kill_arm
+            .is_window_armed(now, |t, id| { app.terminal_surface(t, id).is_some() }));
+        app.dispatch_wm_action(WmAction::FocusWindow(win1));
+        app.drain_wm_effects();
+        assert_eq!(app.wm.seat.keyboard_focus, Some(win1));
+        assert_eq!(
+            app.kill_arm.armed_target(Instant::now()),
+            None,
+            "moving focus off an armed terminal must disarm it"
+        );
+
+        // 2. Hiding (`Mod+W` / CloseWindow) an armed terminal disarms it so its dock row is not
+        //    left armed for immediate permanent kill.
+        app.trigger_kill_focused_window();
+        assert_eq!(
+            app.kill_arm.armed_target(Instant::now()),
+            Some(&ArmedKillTarget::Terminal(group.clone(), "t1".into()))
+        );
+        app.dispatch_wm_action(WmAction::CloseWindow(win1));
+        app.drain_wm_effects();
+        assert_eq!(
+            app.kill_arm.armed_target(Instant::now()),
+            None,
+            "hiding an armed terminal window must disarm it"
+        );
+
+        // 3. Arming a hidden terminal in the dock does NOT spin ControlFlow::Poll, and switching
+        //    focus between unrelated open windows keeps the hidden dock arm intact.
+        let (win3, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t3".into(),
+                None,
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("win3");
+        app.drain_wm_effects();
+        app.trigger_kill_hidden_terminal(&format!("{}/t1", group_key(&group)));
+        let now = Instant::now();
+        assert_eq!(
+            app.kill_arm.armed_target(now),
+            Some(&ArmedKillTarget::Terminal(group.clone(), "t1".into()))
+        );
+        assert!(
+            !app.kill_arm
+                .is_window_armed(now, |t, id| { app.terminal_surface(t, id).is_some() }),
+            "a hidden terminal arm must not spin ControlFlow::Poll"
+        );
+        app.dispatch_wm_action(WmAction::FocusWindow(win2));
+        app.drain_wm_effects();
+        assert_eq!(app.wm.seat.keyboard_focus, Some(win2));
+        assert_eq!(
+            app.kill_arm.armed_target(Instant::now()),
+            Some(&ArmedKillTarget::Terminal(group, "t1".into())),
+            "focusing unrelated windows must leave a hidden terminal arm intact"
+        );
+        let _ = win3;
     }
 
     #[test]

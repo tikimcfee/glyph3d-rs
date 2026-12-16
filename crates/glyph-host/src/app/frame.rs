@@ -65,6 +65,11 @@ impl StageApp {
         }
 
         for sid in unregistered {
+            let win_id = self.wm.surface_window.get(&sid).copied();
+            if let Some(win_id) = win_id {
+                let kill_target = self.surface_kill_target(win_id, sid);
+                let _ = self.kill_arm.cancel_target(&kill_target);
+            }
             self.forget_port_surface(sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
                 provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
@@ -74,8 +79,7 @@ impl StageApp {
                     provider.unregister_gpu(comp);
                 }
             }
-            if let Some(&win_id) = self.wm.surface_window.get(&sid) {
-                let _ = self.kill_arm.cancel_if_window(win_id);
+            if let Some(win_id) = win_id {
                 self.wm.dispatch(WmAction::CloseWindow(win_id));
             }
         }
@@ -126,7 +130,8 @@ impl StageApp {
     }
 
     fn close_surface(&mut self, window: WindowId, surface: SurfaceId) {
-        let _ = self.kill_arm.cancel_if_window(window);
+        let kill_target = self.surface_kill_target(window, surface);
+        let _ = self.kill_arm.cancel_target(&kill_target);
         self.pointer_router.clear_window(window);
         self.drag.clear_window(window);
         self.animator.forget(window);
@@ -156,6 +161,12 @@ impl StageApp {
     }
 
     fn focus_changed(&mut self, previous: Option<WindowId>, current: Option<WindowId>) {
+        if previous != current {
+            if let Some(prev) = previous {
+                let prev_target = self.window_kill_target(prev);
+                let _ = self.kill_arm.cancel_target(&prev_target);
+            }
+        }
         let _ = self.kill_arm.cancel_if_focus_changed(current);
         // A window opened in the background is seen once it has focus.
         if let Some(win) = current.and_then(|w| self.wm.windows.get(&w)) {
@@ -490,7 +501,9 @@ impl StageApp {
 
         let kill_expired = self.kill_arm.expire_if_due(now);
         let kill_arm_active = self.kill_arm.is_active(now);
-        let kill_window_animating = self.kill_arm.is_window_armed(now);
+        let kill_window_animating = self.kill_arm.is_window_armed(now, |target, id| {
+            self.terminal_surface(target, id).is_some()
+        });
 
         let terminals_dirty = self.sync_terminals();
 

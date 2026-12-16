@@ -835,15 +835,13 @@ impl DockController {
         let over_hidden = dock_draw_list.is_some_and(|dl| {
             let lx = screen_px.x - rect.x;
             let ly = screen_px.y - rect.y;
-            matches!(
-                dl.hit_test(lx, ly),
-                Some(id)
-                    if id == "dock:hidden_list"
-                        || id.starts_with("dock:attach:")
-                        || id.starts_with("dock:kill_hidden:")
-                        || id.starts_with("dock:group:")
-                        || id.starts_with("dock:stop_group:")
-            )
+            dl.hit_boxes.iter().any(|hb| {
+                hb.id == "dock:hidden_list"
+                    && lx >= hb.rect[0]
+                    && lx <= hb.rect[0] + hb.rect[2]
+                    && ly >= hb.rect[1]
+                    && ly <= hb.rect[1] + hb.rect[3]
+            })
         });
         if !self.config.collapsed && dy.is_finite() && dy.abs() > 1e-4 {
             let step = dy.abs().ceil().clamp(1.0, 4.0) as usize;
@@ -1508,5 +1506,44 @@ mod tests {
 
         ctrl.clamp_hidden_scroll(2, caps.hidden_terminals);
         assert_eq!(ctrl.hidden_scroll(), 0);
+
+        // Scrolling over an open terminal's hide `×` (`dock:close:<id>`) inside `GROUPS`
+        // must still scroll `GROUPS`, never `OTHER WINDOWS`.
+        let mut mixed_model = model;
+        mixed_model.hidden_terminals[0].open = true;
+        mixed_model.hidden_terminals[0].window = Some(DockSurfaceEntry {
+            window_id: 77,
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            on_active_workspace: true,
+            title: "open-term".into(),
+            kind_badge: "TERM".into(),
+            ..DockSurfaceEntry::default()
+        });
+        let (mixed_dl, mixed_caps) =
+            build_dock_sidebar_with_capacities(&mixed_model, (240.0, 620.0), &theme);
+        let close_box = mixed_dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:close:77")
+            .expect("open terminal close button inside GROUPS");
+        let c_pt = Vec2::new(
+            close_box.rect[0] + close_box.rect[2] * 0.5,
+            close_box.rect[1] + close_box.rect[3] * 0.5,
+        );
+        assert_eq!(mixed_dl.hit_test(c_pt.x, c_pt.y), Some("dock:close:77"));
+        let mut ctrl2 = DockController::new(DockConfig::default());
+        assert!(ctrl2.on_mouse_wheel_in_dock(
+            c_pt,
+            Some(rect),
+            Some(&mixed_dl),
+            -2.0,
+            12,
+            mixed_caps.open_surfaces,
+            10,
+            mixed_caps.hidden_terminals,
+        ));
+        assert_eq!(ctrl2.hidden_scroll(), 2);
+        assert_eq!(ctrl2.surface_scroll(), 0);
     }
 }

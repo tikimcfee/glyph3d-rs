@@ -113,12 +113,9 @@ impl ArmedKillState {
         self.armed.take().is_some()
     }
 
-    /// Disarm if currently armed on open window `window_id` (e.g. when that window closes).
-    pub fn cancel_if_window(&mut self, window_id: WindowId) -> bool {
-        if matches!(
-            self.armed.as_ref().map(|e| &e.target),
-            Some(ArmedKillTarget::Window(w)) if *w == window_id
-        ) {
+    /// Disarm if currently armed on `target` (e.g. when its window closes or loses focus).
+    pub fn cancel_target(&mut self, target: &ArmedKillTarget) -> bool {
+        if self.armed.as_ref().is_some_and(|e| e.target == *target) {
             self.armed = None;
             return true;
         }
@@ -143,17 +140,22 @@ impl ArmedKillState {
         self.armed.as_ref().is_some_and(|e| now < e.expires_at)
     }
 
-    /// Whether an open window, or a terminal (whose window, when open, shows it too), is
-    /// currently armed (drives the 3D hazard-stripe shader animation).
+    /// Whether an open window is currently armed (drives the 3D hazard-stripe shader animation).
+    /// Hidden terminals and group stops stay on the 30 Hz countdown timer instead of polling.
     #[must_use]
-    pub fn is_window_armed(&self, now: Instant) -> bool {
-        self.armed.as_ref().is_some_and(|e| {
-            now < e.expires_at
-                && matches!(
-                    e.target,
-                    ArmedKillTarget::Window(_) | ArmedKillTarget::Terminal(..)
-                )
-        })
+    pub fn is_window_armed(
+        &self,
+        now: Instant,
+        has_terminal_window: impl FnOnce(&Target, &str) -> bool,
+    ) -> bool {
+        let Some(entry) = self.armed.as_ref().filter(|e| now < e.expires_at) else {
+            return false;
+        };
+        match &entry.target {
+            ArmedKillTarget::Window(_) => true,
+            ArmedKillTarget::Terminal(target, id) => has_terminal_window(target, id),
+            ArmedKillTarget::Group { .. } => false,
+        }
     }
 
     /// Currently armed target at `now`, if unexpired.
@@ -279,7 +281,7 @@ mod tests {
             KillArmOutcome::Armed(ArmedKillTarget::Window(WindowId(1)))
         );
         assert!(state.is_active(t0));
-        assert!(state.is_window_armed(t0));
+        assert!(state.is_window_armed(t0, |_, _| false));
         assert!((state.window_progress(WindowId(1), t0) - 1.0).abs() < 1e-4);
         assert_eq!(state.window_progress(WindowId(2), t0), 0.0);
         assert_eq!(state.remaining_secs_ceil(t0), Some(3));
@@ -334,8 +336,10 @@ mod tests {
             state.trigger(row.clone(), t_expired),
             KillArmOutcome::Armed(row)
         );
-        // Its window, when open, shows the arm too.
-        assert!(state.is_window_armed(t_expired));
+        // Only an open terminal window drives the 3D slab animation; a hidden terminal stays on
+        // the bounded countdown timer.
+        assert!(state.is_window_armed(t_expired, |t, id| *t == a && id == "term-1"));
+        assert!(!state.is_window_armed(t_expired, |_, _| false));
         assert!((state.terminal_progress(&a, "term-1", t_expired) - 1.0).abs() < 1e-4);
         // The same id in another group is a different terminal.
         assert_eq!(state.terminal_progress(&b, "term-1", t_expired), 0.0);
@@ -344,10 +348,11 @@ mod tests {
                 ArmedKillTarget::Terminal(b.clone(), "term-1".into()),
                 t_expired
             ),
-            KillArmOutcome::Armed(ArmedKillTarget::Terminal(b, "term-1".into()))
+            KillArmOutcome::Armed(ArmedKillTarget::Terminal(b.clone(), "term-1".into()))
         );
         assert!(!state.cancel_if_focus_changed(Some(WindowId(9))));
-        assert!(state.cancel());
+        assert!(!state.cancel_target(&ArmedKillTarget::Terminal(a, "term-1".into())));
+        assert!(state.cancel_target(&ArmedKillTarget::Terminal(b, "term-1".into())));
         assert!(!state.is_active(t_expired));
     }
 }
