@@ -62,6 +62,14 @@ pub struct Done {
     pub result: Result<TerminalSession, String>,
 }
 
+/// A finished kill or stop: `Ok` once termd accepted it (the list changes when termd reports
+/// the terminals closed), `Err` with why it refused.
+pub struct Acked {
+    pub ticket: Ticket,
+    pub target: Target,
+    pub result: Result<(), String>,
+}
+
 /// A finished capture.
 pub struct Captured {
     pub ticket: Ticket,
@@ -90,6 +98,7 @@ struct State {
     links: BTreeMap<PathBuf, BusLinkWatcher>,
     done: Vec<Done>,
     captured: Vec<Captured>,
+    acked: Vec<Acked>,
     next_ticket: u64,
     /// The last [`Place::generation`] handed out.
     next_generation: u64,
@@ -144,6 +153,8 @@ enum Failure {
 enum Job {
     Session(SessionJob),
     Capture(Box<Capture>),
+    Kill(String),
+    Stop,
 }
 
 /// A job that ends in a [`TerminalSession`].
@@ -161,6 +172,7 @@ enum SessionJob {
 enum Outcome {
     Session(Result<TerminalSession, String>),
     Capture(Result<CaptureReply, String>),
+    Ack(Result<(), String>),
 }
 
 enum Edit {
@@ -268,27 +280,12 @@ impl TerminalDirectory {
     }
 
     /// Stops the whole group `target` through termd's own `stop`: every terminal in it ends,
-    /// then the daemon. Off the caller's thread; the snapshot changes as the daemon goes.
-    /// `Err` when the group is not live.
-    pub fn stop(&self, target: &Target) -> Result<(), String> {
-        let key = target.clone();
-        let hub = {
-            let st = self.shared.lock();
-            st.places.get(&key).and_then(|p| p.hub.clone())
-        };
-        let Some(hub) = hub else {
-            return Err(format!("{} is not live; cannot stop it", label(&key)));
-        };
-        let name = label(&key);
-        thread::Builder::new()
-            .name(format!("term-dir:stop:{name}"))
-            .spawn(move || {
-                if let Err(err) = hub.stop() {
-                    log::warn!("term-session: stopping {name} failed: {err}");
-                }
-            })
-            .map(|_| ())
-            .map_err(|err| format!("cannot start the stop: {err}"))
+    /// then the daemon. Off the caller's thread; termd's answer comes through
+    /// [`Self::take_acked`] and the snapshot changes as the daemon goes. `Err` when the group
+    /// is not live.
+    pub fn stop(&self, target: &Target) -> Result<Ticket, String> {
+        self.shared.live_hub(target)?;
+        Ok(self.request(target, Job::Stop))
     }
 
     /// The current view; readers never change it.
@@ -315,17 +312,14 @@ impl TerminalDirectory {
         self.request(target, Job::Capture(Box::new(req)))
     }
 
-    /// Queues a kill of terminal `id`; the list changes when termd reports it closed.
-    pub fn kill(&self, target: &Target, id: &str) -> Result<(), String> {
-        let key = target.clone();
-        let hub = (self.shared.lock().places.get(&key)).and_then(|p| p.hub.clone());
-        match hub {
-            Some(hub) if hub.is_writable() => {
-                hub.send_kill(id);
-                Ok(())
-            }
-            _ => Err(format!("{} is not live; cannot kill {id:?}", label(&key))),
-        }
+    /// Kills terminal `id`, off the caller's thread; termd's answer comes through
+    /// [`Self::take_acked`], and the list changes when termd reports the terminal closed.
+    /// `Err` when the group is not live.
+    pub fn kill(&self, target: &Target, id: &str) -> Result<Ticket, String> {
+        self.shared
+            .live_hub(target)
+            .map_err(|err| format!("{err}; cannot kill {id:?}"))?;
+        Ok(self.request(target, Job::Kill(id.to_owned())))
     }
 
     /// Suspends (or resumes) output on every connection, now and on those made later.
@@ -386,6 +380,11 @@ impl TerminalDirectory {
         std::mem::take(&mut self.shared.lock().done)
     }
 
+    /// Drains finished kills and stops.
+    pub fn take_acked(&self) -> Vec<Acked> {
+        std::mem::take(&mut self.shared.lock().acked)
+    }
+
     /// Drains finished captures.
     pub fn take_captured(&self) -> Vec<Captured> {
         std::mem::take(&mut self.shared.lock().captured)
@@ -399,7 +398,11 @@ impl TerminalDirectory {
             st.next_ticket += 1;
             Ticket(st.next_ticket)
         };
-        let capture = matches!(job, Job::Capture(_));
+        let failed: fn(String) -> Outcome = match job {
+            Job::Capture(_) => |e| Outcome::Capture(Err(e)),
+            Job::Session(_) => |e| Outcome::Session(Err(e)),
+            Job::Kill(_) | Job::Stop => |e| Outcome::Ack(Err(e)),
+        };
         let shared = Arc::clone(&self.shared);
         let job_key = key.clone();
         let spawned = thread::Builder::new()
@@ -409,12 +412,7 @@ impl TerminalDirectory {
                 shared.finish(ticket, job_key, outcome);
             });
         if let Err(err) = spawned {
-            let err = format!("cannot start a job thread: {err}");
-            let outcome = if capture {
-                Outcome::Capture(Err(err))
-            } else {
-                Outcome::Session(Err(err))
-            };
+            let outcome = failed(format!("cannot start a job thread: {err}"));
             self.shared.finish(ticket, key, outcome);
         }
         ticket
@@ -687,6 +685,11 @@ impl Shared {
                         result,
                     }),
                     Outcome::Capture(result) => st.captured.push(Captured {
+                        ticket,
+                        target,
+                        result,
+                    }),
+                    Outcome::Ack(result) => st.acked.push(Acked {
                         ticket,
                         target,
                         result,
@@ -1019,6 +1022,15 @@ fn run_job(shared: &Shared, key: &Target, job: Job) -> Outcome {
             hub.client()
                 .capture(&req)
                 .map_err(|err| format!("capture {:?} in {}: {err}", req.id, label(key)))
+        })),
+        Job::Kill(id) => Outcome::Ack(shared.live_hub(key).and_then(|hub| {
+            hub.client()
+                .kill(&id)
+                .map_err(|err| format!("kill {id:?} in {}: {err}", label(key)))
+        })),
+        Job::Stop => Outcome::Ack(shared.live_hub(key).and_then(|hub| {
+            hub.stop()
+                .map_err(|err| format!("stop {}: {err}", label(key)))
         })),
         Job::Session(job) => {
             let start = matches!(job, SessionJob::Spawn(_)) && key.bus_stream_target().is_none();
