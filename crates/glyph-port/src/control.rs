@@ -598,7 +598,7 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
     },
     StagectlVerbSpec {
         verb: "probe",
-        syntax: "probe <set <FILE|-> | --id ID --expr EXPR --label LABEL [...] | remove <ID> | list>",
+        syntax: "probe <set <FILE|-> | set --id ID --expr EXPR --label LABEL [...] | remove <ID> | list>",
         summary: "Manage live telemetry alert probes",
     },
     StagectlVerbSpec {

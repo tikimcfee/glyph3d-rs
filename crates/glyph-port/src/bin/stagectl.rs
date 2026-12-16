@@ -46,8 +46,8 @@ usage: stagectl [--socket PATH | --group NAME] [--json] <command> [args...]
 Send ControlPort NDJSON commands to a running Stage compositor over its Unix control socket.
 
 Global options:
-  --socket PATH   Unix control socket path (overrides GLYPH_STAGE_SOCKET and --group)
-  --group NAME    Target group's default socket (default: `default` when no socket/env is set)
+  --socket PATH   Unix control socket path (mutually exclusive with --group; overrides GLYPH_STAGE_SOCKET)
+  --group NAME    Target group's default socket (mutually exclusive with --socket; defaults to `default`)
   --json          Print raw ControlResponse JSON instead of human summaries
   -h, --help      Print this help
 

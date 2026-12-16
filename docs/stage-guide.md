@@ -8,7 +8,7 @@ Stage is a pure display and window-management front end built directly on `wgpu`
 
 - **Terminals & screens** are owned by `g3d-termd` (one daemon per group). Stage subscribes to screen snapshots and forwards input; closing or restarting Stage never stops your running shells or agents.
 - **Groups (namespaces)** correspond to individual `g3d-termd` instances. Stage boots in the `default` group (override with `--stage-ns NAME`) and displays every local group plus every reachable peer-host group (`group@host`) live in the dock sidebar.
-- **One Stage per group**: Stage acquires a lock beside the active group's state file (`state-<ns>.json`), so launching a second Stage against the same group exits cleanly instead of conflicting.
+- **One Stage per group**: Stage acquires a lock beside the group's default state file (even when `--stage-state` overrides the layout path), so launching a second Stage against the same group exits with status `1` instead of conflicting.
 - **Fleet awareness**: When the `rmuxai` bus is reachable, Stage reads agent status and peer-host groups through `fleet_client` without coupling the compositor or UI crates to agent internals.
 - **Architecture & contributor internals**: See `docs/stage.md` for crate boundaries, rendering pipelines, and developer verification commands.
 
@@ -40,31 +40,33 @@ tools/stage-install.sh --uninstall
 
 ### Runtime Files & Environment
 
-Stage creates its runtime, state, and config files inside private user directories (`0700` directories, `0600` files) and never writes defaults into `/tmp`.
+Stage creates its runtime, state, and config files inside private user directories (`0700` directories, `0600` files), never in shared world-readable `/tmp` (when `XDG_RUNTIME_DIR` is unset—such as on macOS—runtime sockets fall back to a private `0700` directory at `/tmp/glyph-stage-uid-<uid>/`).
+
+Directory roots used below: `<state_dir>` is `$XDG_STATE_HOME/glyph-stage` (Linux default `~/.local/state/glyph-stage`; macOS `~/Library/Application Support/glyph-stage`), `<cache_dir>` is `$XDG_CACHE_HOME` (Linux default `~/.cache`; macOS `~/Library/Caches`), and `<runtime_dir>` is `$XDG_RUNTIME_DIR` (or private `0700` `/tmp/glyph-stage-uid-<uid>`).
 
 | Purpose | Override Flag / Env | Default Location |
 |---|---|---|
 | Live config (`stage.json`) | `--stage-config`, `GLYPH_STAGE_CONFIG` | `$XDG_CONFIG_HOME/glyph3d/stage.json` (`~/.config/glyph3d/stage.json` on Linux; `~/Library/Application Support/glyph3d/stage.json` on macOS) |
-| Layout & fold state | `--stage-state` | `$XDG_STATE_HOME/glyph-stage/state-<ns>.json` (default `~/.local/state/glyph-stage/...`) |
-| Session log | `--stage-log`, `GLYPH_STAGE_LOG` (`none` disables) | `$XDG_STATE_HOME/glyph-stage/logs/stage-<ns>-<pid>.log` |
-| `ControlPort` socket (`stagectl`) | `--stage-socket` (`none` disables), `GLYPH_STAGE_SOCKET` | `$XDG_RUNTIME_DIR/glyph-stage/control-<ns>.sock` (bound automatically and exported as `GLYPH_STAGE_SOCKET` to Stage-spawned terminals and apps) |
-| `FrameRing` surface socket | `--stage-surface-socket` | `$XDG_RUNTIME_DIR/glyph-stage/surface-<ns>.sock` |
-| App launcher cache & logs | — | `$XDG_CACHE_HOME/glyph-stage/apps.json` and `logs/<app>-<pid>.log` |
-| GPU pipeline cache | — | `$XDG_CACHE_HOME/glyph-stage/wgpu-pipeline-cache.bin` |
+| Layout & fold state | `--stage-state` | `<state_dir>/state-<ns>.json` |
+| Session log | `--stage-log`, `GLYPH_STAGE_LOG` (`none` disables) | `<state_dir>/stage-<ns>.log` (rotates `>5 MiB` to `.log.1`; crashes write `last-crash-<ns>.log`) |
+| `ControlPort` socket (`stagectl`) | `--stage-socket` (`none` disables) | `<runtime_dir>/glyph-stage/control-<ns>.sock` (bound automatically; exported as `GLYPH_STAGE_SOCKET` to Stage-spawned terminals and apps for `stagectl`) |
+| `FrameRing` surface socket | `--stage-surface-socket` | `<runtime_dir>/glyph-stage-<ns>-surface.sock` |
+| App launcher cache, logs & profiles | — | `<cache_dir>/glyph-stage/apps-v1.json`, per-app logs in `<state_dir>/apps/<app>-<stage_pid>-<seq>.log`, and isolated profiles in `<state_dir>/profiles/` |
+| GPU pipeline cache | — | `<cache_dir>/glyph3d/stage-<adapter-key>` |
 | Live WGSL shader dir | `--stage-shader-dir`, `GLYPH_STAGE_SHADER_DIR` | Built-in shaders (`stage_shapes.wgsl`, `stage_quad.wgsl`, `stage_cells.wgsl`) |
 
 Additional environment variables:
 
 - `GLYPH_NO_FLEET=1` — disable the `rmuxai` fleet bridge (useful for isolated or offline sessions).
 - `G3D_TERMD_DIR` — override the `g3d-termd` socket directory.
-- `GLYPH_ATLAS_DIR` / `GLYPH_FONT_PATH` — override the Slug glyph atlas directory or TrueType font file.
-- `GLYPH_STAGE_PROFILE=1` — turn on continuous per-frame timing collection for `stagectl frames`.
+- `GLYPH_PROFILE=1` — enable opt-in GPU pass timestamps (`wgpu-profiler`); `stagectl frames` already records 7-phase CPU frame timings without setting any environment variable.
+- `GLYPH_TRACE` / `RUST_LOG` — filter tracing verbosity written to the session log.
 
 ## Windows, Splits & Apps
 
 ### Scrolling Strip & Columns
 
-Each workspace (Workspaces `1` through `9`) is a horizontal scrolling strip of vertical columns:
+Each workspace (Workspaces `1` through `9`, switched via `Mod+1`..`9` with `Shift+Mod+3` for Workspace 3 since `Mod+3` toggles 3D Perspective) is a horizontal scrolling strip of vertical columns:
 
 - **Focus & move**: `Mod+Arrow` moves keyboard focus; `Shift+Mod+Arrow` moves the focused window or column.
 - **Columns & stacking**: `Mod+[` and `Mod+]` consume a neighboring window into the focused column or expel a window out into its own column.
@@ -81,8 +83,8 @@ Each workspace (Workspaces `1` through `9`) is a horizontal scrolling strip of v
 ### Mouse Interactions
 
 - **Drag title bar**: Reorder a tiled window onto another column/edge, or drag a floating window across the viewport.
-- **Drag border / corner**: Resize columns or floating windows directly. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it.
-- **Cancel active drag**: Press `Esc` while dragging to revert cleanly.
+- **Drag border / corner (floating windows)**: Resize floating windows directly by dragging any edge or corner. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it. Tiled column widths adjust via `Mod+R` / `Shift+Mod+R` / `Mod+F` (or `stagectl wm width|full-width`).
+- **Cancel active drag**: Press `Esc` while dragging to revert a dock drag or pre-drop tiled reorder; pressing `Esc` during a floating window move or resize ends the drag in place.
 
 ### Command Palette, 3D Repos & Wayland Apps
 
@@ -114,7 +116,7 @@ Because `g3d-termd` owns every terminal process independently of Stage, hiding a
   - Closes only the Stage window. The underlying terminal keeps running in `g3d-termd` and remains listed in the dock under its group so you can click it to reattach at any time.
   - For nested Wayland apps, `Mod+W` sends a graceful close request so applications can prompt to save unsaved work.
 - **Permanent kill (`Mod+X` twice within 3 s)**:
-  - Pressing `Mod+X` once arms permanent termination for 3 seconds and displays an orange `KILL:` countdown notice in the status bar (`Esc` cancels immediately).
+  - Pressing `Mod+X` once arms permanent termination for 3 seconds, shows hazard stripes on the armed window, and displays an orange `KILL:` countdown notice in the dock notice banner (`Esc` cancels immediately).
   - Pressing `Mod+X` a second time before the countdown expires permanently kills the focused terminal in `g3d-termd` or terminates the focused app.
 - **Stopping hidden terminals & groups**:
   - Clicking `×` on a hidden terminal in the dock or on a group header uses the same two-step 3-second confirmation (`Esc` or clicking another control disarms).
@@ -140,19 +142,19 @@ Because `g3d-termd` owns every terminal process independently of Stage, hiding a
 
 - Floating, draggable two-pane configuration window covering **Keybindings**, **Colors & Theme**, **Geometry**, and **Behavior & Dock**.
 - **Search**: Type immediately (or press `/` / `Ctrl+F`) to fuzzy-filter across all keybindings and settings; `Ctrl+U` clears the query; `Esc` clears the query first, then closes Settings.
-- **Live Keybinding Recorder**: Click any shortcut badge to start recording. Held modifiers (`Ctrl`, `Alt`, `Shift`, `Super`/`Cmd`) highlight live as you hold them; press a trigger key and confirm (`Esc` cancels). Conflicting bindings are flagged immediately.
+- **Live Keybinding Recorder**: Click any shortcut badge to start recording. Held modifiers (`Ctrl`, `Alt`, `Shift`, `Super`/`Cmd`) highlight live as you hold them; press a trigger key and release to commit automatically (`Esc` cancels). Conflicting bindings are flagged immediately.
 - **Live Property Controls & Atomic Save**: Toggles, enum cyclers, numeric steppers, and inline hex/float text fields apply live immediately. Use per-row `Rst`, `Reset Tab`, or `Reset All` to revert, and click **Save** to write `stage.json` atomically. If `stage.json` was edited externally on disk since Stage last read it, Save refuses to overwrite your external edits and reports why.
 
 ### Perf HUD & In-App User Guide
 
 - **Perf HUD** (`Mod+F1`): Floating card displaying FPS, frame timings, draw counts, and live diagnostics.
-- **In-App User Guide**: Open **Open User Guide** from the Command Palette (`Mod+K`) or run `stagectl guide open [SECTION]` to browse this document natively inside Stage with section tabs, search filtering, mouse-wheel scrolling, and keyboard navigation (`Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End`, `Tab`/`Shift+Tab`, `Esc`).
+- **In-App User Guide**: Open **Open User Guide** from the Command Palette (`Mod+K`) or run `stagectl guide open [SECTION]` to browse this document natively inside Stage with section tabs, search filtering (press `/` or `Ctrl+F`, or click the search box; `Ctrl+U` clears), mouse-wheel scrolling, and keyboard navigation (`Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End`, `Tab`/`Shift+Tab`, `Esc`).
 
 ## CLI, Agents & Tour
 
 ### Controlling Stage with `stagectl`
 
-Stage automatically binds its per-group Unix `ControlPort` socket (`control-<ns>.sock`) and exports `GLYPH_STAGE_SOCKET` into every Stage-spawned terminal and app, so `stagectl` works out of the box inside Stage terminals with zero flags. From outside Stage, target a specific instance via `--socket PATH` or `--group NAME` (resolution order: `--socket` > `--group` > `GLYPH_STAGE_SOCKET` > `default`). Add `--json` to print raw `ControlResponse` JSON for scripting:
+Stage automatically binds its per-group Unix `ControlPort` socket (`control-<ns>.sock`) and exports `GLYPH_STAGE_SOCKET` into every Stage-spawned terminal and app, so `stagectl` works out of the box inside Stage terminals with zero flags. From outside Stage, target a specific instance via `--socket PATH` or `--group NAME` (mutually exclusive; resolution order: `--socket` or `--group` > `GLYPH_STAGE_SOCKET` > `default`). Add `--json` to print raw `ControlResponse` JSON for scripting:
 
 ```sh
 # Health check, active sockets/ports, telemetry summary, and window geometry tree
@@ -193,7 +195,8 @@ stagectl watch
 
 - **Interactive Tour (`stagectl tour`)**: Run `stagectl tour` (or `stagectl tour --step N`) to display a live, non-destructive HUD walkthrough card anchored in the top-right corner (`[Try It]`, `[Back]`, `[Next]`/`[Finish]`, `[Close]`). The tour reacts live as you try actions and removes its overlay cleanly on `[Close]`, `[Finish]`, or `Ctrl+C`.
 - **Templates & probes**: Attach custom declarative JSON HUD cards with `stagectl template set <FILE|->` (clicks on custom hit boxes emit `WmEvent::TemplateClicked`) and live telemetry alert rules with `stagectl probe set ...` (evaluating expressions over `inspect` fields).
-- **Live shaders & config safety**: Both `stage.json` and WGSL shaders are validated before taking effect; an invalid edit reports an error notice in the status bar while leaving the running compositor intact.
+- **Live shaders & config safety**: Both `stage.json` and WGSL shaders are validated before taking effect; an invalid edit reports an error notice in the dock notice banner while leaving the running compositor intact.
+- **Scripting & agent notes**: Global `--group` before a subcommand selects which Stage socket to connect to, while `--group` after `attach` selects which terminal group to search (for example `stagectl --group work attach <ID> --group sidecar`). In `stagectl --json tree`, unfolded groups list every terminal while groups folded in the dock list only open terminals.
 
 ### Fleet & Multi-Host Terminals
 
@@ -291,7 +294,7 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 
 ## Settings Reference
 
-Every configurable property in `stage.json` and the native Settings window (`Mod+,`), grouped by Settings tab.
+Every configurable property in `stage.json` and the native Settings window (`Mod+,`), grouped by Settings tab. The table shows Settings UI display labels; when editing `stage.json` or calling `stagectl config patch`, use the serialized JSON enum tokens—`theme_preset` (`"dark"`, `"high_contrast"`, `"warm"`), `keybinds.wm_mod` (`"super"`, `"ctrl-alt"`), `dock.side` (`"left"`, `"right"`), `wm.navigation_mode` (`"camera_pan"`, `"row_slide"`), and PascalCase `wm.centering` (`"Never"`, `"OnOverflow"`, `"Always"`)—or inspect live JSON with `stagectl config get`.
 
 <!-- BEGIN:stage-settings -->
 | Tab | Key | Label | Default | Values / Range | Description |
@@ -349,7 +352,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 
 ## stagectl Reference
 
-Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (socket precedence: `--socket` > `--group` > `GLYPH_STAGE_SOCKET` > `default`; exit codes: `0` ok, `1` server or I/O error, `2` CLI usage error).
+Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`--socket` and `--group` are mutually exclusive; resolution order: `--socket` or `--group` > `GLYPH_STAGE_SOCKET` > `default`; exit codes: `0` ok, `1` server or I/O error, `2` CLI usage error).
 
 <!-- BEGIN:stagectl-verbs -->
 | Command | Purpose |
@@ -377,7 +380,7 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (s
 | `stagectl adapter <NAME>` | Query a named host adapter (e.g. fleet) |
 | `stagectl plugin <status \| reload [PATH] \| reset>` | Inspect, reload, or reset dev UI plugins |
 | `stagectl template <set <FILE\|-> \| remove <ID> \| list>` | Manage declarative Tier-3a HUD overlay cards |
-| `stagectl probe <set <FILE\|-> \| --id ID --expr EXPR --label LABEL [...] \| remove <ID> \| list>` | Manage live telemetry alert probes |
+| `stagectl probe <set <FILE\|-> \| set --id ID --expr EXPR --label LABEL [...] \| remove <ID> \| list>` | Manage live telemetry alert probes |
 | `stagectl settings <open [TAB] \| close>` | Open or close Stage Settings (keybindings\|colors\|geometry\|behavior) |
 | `stagectl guide <open [SECTION] \| close>` | Open or close the floating in-app Stage User Guide |
 | `stagectl tour [--step N]` | Run the interactive live HUD walkthrough (steps 1-6) |

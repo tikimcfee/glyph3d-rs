@@ -11,7 +11,7 @@ This is the contributor architecture guide to Stage; each file's `//!` header ho
 
 ```sh
 cargo run --release -p glyph-host --bin glyph3d-stage            # open Stage (-- --help)
-cargo run --release -p glyph-port --bin stagectl -- --socket S ping   # talk to it
+cargo run --release -p glyph-port --bin stagectl -- ping          # talk to it (--socket S / --group G)
 tools/stage-install.sh   # build and install glyph3d-stage, stagectl, g3d-stage
 tools/stage-install.sh --uninstall
 ```
@@ -25,7 +25,8 @@ Main flags: `--stage-ns` (the group Stage starts in), `--stage-socket` (the Cont
 for `stagectl`), `--stage-config` (stage.json), `--stage-state` (the layout file),
 `--stage-wayland NAME|none`, `--stage-mod super|ctrl-alt`, `--stage-perspective`.
 The socket's parent directory must be private (`0700`, yours). Files Stage writes live in a
-private directory, never `/tmp`.
+private `0700` user directory, never shared `/tmp` (when `XDG_RUNTIME_DIR` is unset, runtime
+sockets fall back to a private `0700` `/tmp/glyph-stage-uid-<uid>` directory).
 
 ## Crates
 
