@@ -1,9 +1,10 @@
-//! Where a person is and what a key does there: the page, each page's cursor, the host
+//! Where a person is and what a key does there: the page, each page's selection, the host
 //! filter, the search field and the approve/deny confirmation. Pure: keys in, state and
 //! an [`Outcome`] out.
 
 use agent_manager_core::commands::{Action, Command};
-use agent_manager_core::{is_local, View};
+use agent_manager_core::text::clean_line;
+use agent_manager_core::{is_local, AgentRow, View};
 use agent_wire::{RESPONSE_APPROVE, RESPONSE_DENY};
 
 use crate::pages::{Filter, Item, Row, Tab};
@@ -24,6 +25,16 @@ pub enum Key {
     Char(char),
 }
 
+impl Key {
+    /// Whether holding the key down may repeat it: movement only, never an answer.
+    pub fn repeats(&self) -> bool {
+        matches!(
+            self,
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Backspace
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Nothing changed.
@@ -35,27 +46,55 @@ pub enum Outcome {
     Quit,
 }
 
+/// The prompt an approve or deny answers, as the person saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub host: String,
+    pub agent: String,
+    pub tool: String,
+    pub detail: String,
+    pub since: String,
+}
+
+impl Prompt {
+    fn of(host: &str, a: &AgentRow) -> Prompt {
+        Prompt {
+            host: host.to_string(),
+            agent: a.name.clone(),
+            tool: a.tool.clone(),
+            detail: a.detail.clone(),
+            since: a.status_at.clone(),
+        }
+    }
+}
+
 /// An approve or deny waiting for its confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirm {
     pub question: String,
     pub command: Command,
+    pub prompt: Prompt,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Nav {
     pub tab_index: usize,
-    /// Each page's selected row, as an index into its rows.
+    /// Each page's selected row, as an index into its rows: where the selection falls back
+    /// to when its item is gone.
     pub cursor: [usize; 5],
+    /// Each page's selected item, by identity, so it stays put when rows come and go.
+    pub anchor: [Option<String>; 5],
     pub filter: Filter,
     /// The search field has the keyboard.
     pub searching: bool,
     pub confirm: Option<Confirm>,
-    /// The last thing that happened, for the footer.
+    /// What the last key did, for the footer; cleared by the next key.
     pub status: String,
 }
 
 const PAGE: usize = 10;
+
+pub const PROMPT_CHANGED: &str = "That prompt changed; nothing was sent.";
 
 impl Nav {
     pub fn tab(&self) -> Tab {
@@ -66,19 +105,26 @@ impl Nav {
         self.tab_index = tab.index();
     }
 
-    /// The selected row, moved onto the nearest selectable one when the rows changed.
+    /// The selected row: the anchored item where it is now, else the nearest selectable row
+    /// to the cursor.
     pub fn selected(&self, rows: &[Row]) -> Option<usize> {
+        if let Some(id) = &self.anchor[self.tab_index] {
+            if let Some(i) = rows.iter().position(|r| r.id() == Some(id.as_str())) {
+                return Some(i);
+            }
+        }
         let at = self.cursor[self.tab_index].min(rows.len().checked_sub(1)?);
         (at..rows.len())
             .chain((0..at).rev())
             .find(|&i| rows[i].item().is_some())
     }
 
-    pub fn select_row(&mut self, row: usize) {
+    pub fn select_row(&mut self, rows: &[Row], row: usize) {
         self.cursor[self.tab_index] = row;
+        self.anchor[self.tab_index] = rows.get(row).and_then(|r| r.id()).map(str::to_string);
     }
 
-    /// Moves the cursor `by` selectable rows, stopping at the ends.
+    /// Moves the selection `by` selectable rows, stopping at the ends.
     fn step(&mut self, rows: &[Row], by: isize) {
         let selectable: Vec<usize> = (0..rows.len())
             .filter(|&i| rows[i].item().is_some())
@@ -90,7 +136,7 @@ impl Nav {
         let next = pos
             .saturating_add_signed(by)
             .min(selectable.len().saturating_sub(1));
-        self.cursor[self.tab_index] = selectable[next];
+        self.select_row(rows, selectable[next]);
     }
 
     /// Cycles the host filter: all, then each host in turn.
@@ -103,24 +149,35 @@ impl Nav {
                 .and_then(|i| hosts.get(i + 1))
                 .cloned(),
         };
-        self.status = format!(
-            "host: {}",
-            self.filter.host.as_deref().unwrap_or("all hosts")
-        );
+    }
+
+    /// Closes the confirmation when the prompt it answers is no longer the agent's.
+    pub fn check_prompt(&mut self, view: &View) {
+        let Some(c) = &self.confirm else { return };
+        if current_prompt(view, &c.prompt.host, &c.prompt.agent).as_ref() != Some(&c.prompt) {
+            self.confirm = None;
+            self.status = PROMPT_CHANGED.into();
+        }
     }
 
     /// What `key` does, given the page's `rows` and the `view` they came from.
     pub fn key(&mut self, key: Key, rows: &[Row], view: &View) -> Outcome {
-        if let Some(c) = &self.confirm {
+        self.status.clear();
+        if self.confirm.is_some() {
+            self.check_prompt(view);
+            let Some(c) = &self.confirm else {
+                return Outcome::Redraw;
+            };
+            // Only a deliberate `y` (or a click) confirms; never the key that opened it.
             return match key {
-                Key::Enter | Key::Char('y') => {
+                Key::Char('y') => {
                     let command = c.command.clone();
                     self.confirm = None;
                     Outcome::Run(command)
                 }
                 Key::Escape | Key::Char('n') => {
                     self.confirm = None;
-                    self.status = "cancelled".into();
+                    self.status = "Cancelled; nothing was sent.".into();
                     Outcome::Redraw
                 }
                 _ => Outcome::Same,
@@ -157,7 +214,7 @@ impl Nav {
                 let hosts: Vec<String> = view.hosts.iter().map(|h| h.host.clone()).collect();
                 self.next_host(&hosts);
             }
-            Key::Enter | Key::Char('a') => return self.ask(rows, view, RESPONSE_APPROVE),
+            Key::Char('a') => return self.ask(rows, view, RESPONSE_APPROVE),
             Key::Char('d') => return self.ask(rows, view, RESPONSE_DENY),
             _ => return Outcome::Same,
         }
@@ -171,26 +228,38 @@ impl Nav {
             return Outcome::Same;
         };
         let Some(command) = respond(view, host, agent, response) else {
-            self.status = "only an agent waiting for a person can be answered".into();
+            self.status = "Only an agent waiting for a person can be answered.".into();
             return Outcome::Redraw;
         };
         let a = &view.hosts[host].agents[agent];
+        let verb = if response == RESPONSE_DENY {
+            "Deny"
+        } else {
+            "Approve"
+        };
         self.confirm = Some(Confirm {
             question: format!(
-                "{} {}@{}?\n{}",
-                if response == RESPONSE_DENY {
-                    "Deny"
-                } else {
-                    "Approve"
-                },
-                a.name,
-                view.hosts[host].host,
-                a.detail
+                "{verb} {}@{}?\n{}",
+                clean_line(&a.name),
+                clean_line(&view.hosts[host].host),
+                clean_line(&a.detail)
             ),
             command,
+            prompt: Prompt::of(&view.hosts[host].host, a),
         });
         Outcome::Redraw
     }
+}
+
+/// The prompt agent `name` on `host` waits on now, if it waits for a person.
+fn current_prompt(view: &View, host: &str, name: &str) -> Option<Prompt> {
+    let (hi, h) = view
+        .hosts
+        .iter()
+        .enumerate()
+        .find(|(_, h)| h.host == host)?;
+    let ai = h.agents.iter().position(|a| a.name == name)?;
+    is_waiting(view, hi, ai).then(|| Prompt::of(host, &h.agents[ai]))
 }
 
 /// Whether the agent waits for a person's answer.

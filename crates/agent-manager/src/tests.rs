@@ -115,7 +115,7 @@ fn approving_asks_first_and_only_for_an_agent_waiting_for_a_person() {
         Some(Item::Agent { host, agent }) => !crate::nav::is_waiting(&app.model.view, host, agent),
         _ => false,
     });
-    app.nav.select_row(idle.unwrap());
+    app.nav.select_row(&rows, idle.unwrap());
     app.key(Key::Char('a'));
     assert!(app.nav.confirm.is_none());
     assert!(app.nav.status.contains("waiting"));
@@ -125,7 +125,7 @@ fn approving_asks_first_and_only_for_an_agent_waiting_for_a_person() {
         _ => false,
     });
     app.nav
-        .select_row(waiting.expect("the fixture has a waiting agent"));
+        .select_row(&rows, waiting.expect("the fixture has a waiting agent"));
     app.key(Key::Char('d'));
     let c = app.nav.confirm.clone().expect("deny asks first");
     assert!(c.question.starts_with("Deny "));
@@ -137,12 +137,73 @@ fn approving_asks_first_and_only_for_an_agent_waiting_for_a_person() {
     // Escape cancels without running anything.
     app.key(Key::Escape);
     assert!(app.nav.confirm.is_none());
-    assert_eq!(app.nav.status, "cancelled");
-    // Enter asks to approve; Enter again runs it (in fixture mode: says what it would run).
+    assert!(app.nav.status.contains("nothing was sent"));
+    // Enter never opens or confirms an answer; `a` opens it, only `y` confirms.
     app.key(Key::Enter);
+    assert!(app.nav.confirm.is_none());
+    app.key(Key::Char('a'));
     let rows = app.rows();
-    let out = app.nav.key(Key::Enter, &rows, &app.model.view);
+    for k in [Key::Enter, Key::Char('a'), Key::Char(' ')] {
+        assert_eq!(app.nav.key(k, &rows, &app.model.view), Outcome::Same);
+    }
+    assert!(!Key::Enter.repeats() && !Key::Char('y').repeats() && Key::Down.repeats());
+    let out = app.nav.key(Key::Char('y'), &rows, &app.model.view);
     assert!(matches!(out, Outcome::Run(c) if c.line().starts_with("agent approve ")));
+}
+
+#[test]
+fn a_prompt_that_changes_under_the_dialog_closes_it_and_sends_nothing() {
+    let mut app = App::fixture();
+    let rows = app.rows();
+    let waiting = rows
+        .iter()
+        .position(|r| match r.item() {
+            Some(Item::Agent { host, agent }) => {
+                crate::nav::is_waiting(&app.model.view, host, agent)
+            }
+            _ => false,
+        })
+        .unwrap();
+    let Some(Item::Agent { host, agent }) = rows[waiting].item() else {
+        unreachable!()
+    };
+    app.nav.select_row(&rows, waiting);
+    app.key(Key::Char('a'));
+    assert!(app.nav.confirm.is_some());
+    // The agent moved on to another prompt before the person confirmed.
+    app.model.view.hosts[host].agents[agent].detail = "permission: Bash: something else".into();
+    let rows = app.rows();
+    assert_eq!(
+        app.nav.key(Key::Char('y'), &rows, &app.model.view),
+        Outcome::Redraw
+    );
+    assert!(app.nav.confirm.is_none());
+    assert_eq!(app.nav.status, crate::nav::PROMPT_CHANGED);
+    // The same check runs on every sync, before any key.
+    app.key(Key::Char('a'));
+    app.model.view.hosts[host].agents[agent].status = "processing".into();
+    app.nav.check_prompt(&app.model.view);
+    assert!(app.nav.confirm.is_none());
+}
+
+#[test]
+fn the_selection_follows_its_agent_when_one_above_it_goes() {
+    let mut app = App::fixture();
+    app.key(Key::End);
+    let before = selected_item(&app);
+    let Some(Item::Agent { host, agent }) = before else {
+        panic!("an agent")
+    };
+    let name = app.model.view.hosts[host].agents[agent].name.clone();
+    // The first agent of the first host is cleaned up.
+    let now = app.model.read_at.unwrap();
+    let mut view = app.model.view.clone();
+    view.hosts[0].agents.remove(0);
+    app.model.set_view(view, now);
+    let Some(Item::Agent { host, agent }) = selected_item(&app) else {
+        panic!("an agent")
+    };
+    assert_eq!(app.model.view.hosts[host].agents[agent].name, name);
 }
 
 #[test]
@@ -161,7 +222,7 @@ fn clicks_pick_pages_rows_and_answer_the_confirmation() {
     assert_eq!(app.nav.tab(), Tab::Friction);
     let rows = app.rows();
     let last = rows.iter().rposition(|r| r.item().is_some()).unwrap();
-    app.click(&format!("row:{last}"));
+    app.click(&format!("item:{}", rows[last].id().unwrap()));
     assert_eq!(app.nav.selected(&rows), Some(last));
     app.click("host");
     assert!(app.nav.filter.host.is_some());
@@ -178,7 +239,9 @@ fn every_page_draws_rows_and_a_detail_and_keeps_the_selection_in_view() {
         let rows = app.rows();
         let sel = app.nav.selected(&rows).unwrap();
         assert!(
-            dl.hit_boxes.iter().any(|h| h.id == format!("row:{sel}")),
+            dl.hit_boxes
+                .iter()
+                .any(|h| rows[sel].id().is_none_or(|id| h.id == format!("item:{id}"))),
             "{tab:?}: the selected row {sel} is drawn"
         );
     }
