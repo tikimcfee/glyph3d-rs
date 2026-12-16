@@ -97,7 +97,6 @@ pub struct ThemeTokens {
     pub radius_sm: f32,
     pub radius_md: f32,
     pub spacing: f32,
-    pub bar_height: f32,
     pub titlebar_height: f32,
     pub border_width: f32,
     pub font_px: f32,
@@ -127,7 +126,6 @@ pub struct ThemePatch {
     pub radius_sm: Option<f32>,
     pub radius_md: Option<f32>,
     pub spacing: Option<f32>,
-    pub bar_height: Option<f32>,
     pub titlebar_height: Option<f32>,
     pub border_width: Option<f32>,
     pub font_px: Option<f32>,
@@ -157,7 +155,6 @@ impl ThemePatch {
             radius_sm: overlay.radius_sm.or(self.radius_sm),
             radius_md: overlay.radius_md.or(self.radius_md),
             spacing: overlay.spacing.or(self.spacing),
-            bar_height: overlay.bar_height.or(self.bar_height),
             titlebar_height: overlay.titlebar_height.or(self.titlebar_height),
             border_width: overlay.border_width.or(self.border_width),
             font_px: overlay.font_px.or(self.font_px),
@@ -184,7 +181,6 @@ impl ThemeTokens {
             radius_sm: 4.0,
             radius_md: 8.0,
             spacing: 8.0,
-            bar_height: 28.0,
             titlebar_height: 24.0,
             border_width: 1.5,
             font_px: 13.0,
@@ -209,7 +205,6 @@ impl ThemeTokens {
             radius_sm: 3.0,
             radius_md: 6.0,
             spacing: 8.0,
-            bar_height: 30.0,
             titlebar_height: 26.0,
             border_width: 2.0,
             font_px: 13.5,
@@ -234,7 +229,6 @@ impl ThemeTokens {
             radius_sm: 4.0,
             radius_md: 8.0,
             spacing: 8.0,
-            bar_height: 28.0,
             titlebar_height: 24.0,
             border_width: 1.5,
             font_px: 13.0,
@@ -298,9 +292,6 @@ impl ThemeTokens {
         if let Some(v) = patch.spacing {
             out.spacing = v;
         }
-        if let Some(v) = patch.bar_height {
-            out.bar_height = v;
-        }
         if let Some(v) = patch.titlebar_height {
             out.titlebar_height = v;
         }
@@ -349,11 +340,10 @@ mod tests {
         let base = ThemeTokens::dark();
         let p1 = ThemePatch {
             accent: Some(Color::parse_hex("#ff8800").unwrap()),
-            bar_height: Some(34.0),
+            font_px: Some(14.0),
             ..ThemePatch::default()
         };
         let p2 = ThemePatch {
-            bar_height: Some(36.0),
             font_px: Some(15.0),
             ..ThemePatch::default()
         };
@@ -361,7 +351,6 @@ mod tests {
         let merged = p1.merge(&p2);
         let themed = base.apply_patch(&merged);
         assert_eq!(themed.accent, Color::parse_hex("#ff8800").unwrap());
-        assert_eq!(themed.bar_height, 36.0);
         assert_eq!(themed.font_px, 15.0);
         assert_eq!(themed.bg_panel, base.bg_panel);
         assert_eq!(themed.titlebar_height, base.titlebar_height);
@@ -411,7 +400,6 @@ mod tests {
         assert_ne!(hc, warm);
 
         for theme in [&dark, &hc, &warm] {
-            assert!(theme.bar_height > 0.0);
             assert!(theme.titlebar_height > 0.0);
             assert!(theme.font_px > 0.0);
             for c in [

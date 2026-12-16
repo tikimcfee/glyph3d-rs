@@ -432,6 +432,9 @@ pub struct StageApp {
     shader_gen: u64,
     shader_errors: BTreeMap<StageShaderKind, String>,
     config_error: Option<String>,
+    /// Why the config file on disk was rejected when last loaded; while set, persisting live
+    /// config must not replace that file (see [`save_config_unless_rejected`]).
+    config_file_rejected: Option<String>,
     watchers: StageWatchers,
     ui_plugins: UiPluginHost,
     plugin_watcher: Option<PluginFileWatcher>,
@@ -545,6 +548,7 @@ impl StageApp {
             shader_gen: 0,
             shader_errors: BTreeMap::new(),
             config_error: None,
+            config_file_rejected: None,
             watchers: StageWatchers::default(),
             ui_plugins,
             plugin_watcher: None,
@@ -4376,16 +4380,24 @@ impl StageApp {
     ) -> Result<u64, String> {
         next.validate()?;
         // Persist FIRST before mutating any in-memory subsystem so a failed `--persist` leaves
-        // live WM/animator/compositor state and `GetConfig` 100% consistent.
+        // live WM/animator/compositor state and `GetConfig` 100% consistent. A save refused
+        // because the file on disk was rejected still applies live, then reports the refusal.
+        let mut save_refused = None;
         if persist {
             let target = self.config_path.clone().ok_or_else(|| {
                 "cannot persist live config: no config path configured (pass --stage-config or set XDG_CONFIG_HOME/HOME)".to_owned()
             })?;
-            save_live_config(&target, &next)?;
-            if let Some(watch) = self.watchers.config.as_mut() {
-                if watch.path() == target {
-                    watch.record_written_config(&next);
+            match save_config_unless_rejected(&target, &next, self.config_file_rejected.as_deref())?
+            {
+                ConfigSave::Saved => {
+                    self.config_file_rejected = None;
+                    if let Some(watch) = self.watchers.config.as_mut() {
+                        if watch.path() == target {
+                            watch.record_written_config(&next);
+                        }
+                    }
                 }
+                ConfigSave::Refused(why) => save_refused = Some(why),
             }
         }
         let titlebar_height_changed =
@@ -4430,7 +4442,7 @@ impl StageApp {
             .set_wm_mod_and_config(effective_wm_mod, next.keybinds.clone());
         self.palette.refresh_shortcuts(&self.keybinds);
         self.live_config = next;
-        self.config_error = None;
+        self.config_error = self.config_file_rejected.clone();
         self.config_gen = self.config_gen.saturating_add(1);
         if !self.live_config.anim.enabled {
             self.wm.snap_views();
@@ -4452,13 +4464,17 @@ impl StageApp {
         }
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
-        Ok(self.config_gen)
+        match save_refused {
+            Some(why) => Err(why),
+            None => Ok(self.config_gen),
+        }
     }
 
     fn apply_watched_config_text(&mut self, raw: &str, from_initial_boot: bool) {
         match StageLiveConfig::from_json_str(raw).and_then(|cfg| {
             let clear_cli_wm_mod =
                 !from_initial_boot && cfg.keybinds.wm_mod != self.live_config.keybinds.wm_mod;
+            self.config_file_rejected = None;
             self.apply_live_config_inner(cfg, false, clear_cli_wm_mod)
         }) {
             Ok(gen) => {
@@ -4466,6 +4482,7 @@ impl StageApp {
             }
             Err(err) => {
                 log::warn!("glyph-host: watched config reload rejected: {err}");
+                self.config_file_rejected = Some(err.clone());
                 self.config_error = Some(err);
                 self.screens.mark_redraw_all();
             }
@@ -4862,6 +4879,7 @@ impl StageApp {
             windows: &window_draws,
             hud_layers: &hud_draws,
             drag_hint,
+            glyph_mode: None,
         };
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             return Err("GPU compositor not initialized".to_owned());
@@ -5011,6 +5029,7 @@ impl StageApp {
                     title_bar: (!pw.fullscreen).then_some(&pw.title_bar),
                     content,
                     overlays: &pw.overlays,
+                    glyph_mode: None,
                 }
             })
             .collect()
@@ -5108,6 +5127,7 @@ impl StageApp {
             windows: &window_draws,
             hud_layers: &hud_draws,
             drag_hint,
+            glyph_mode: None,
         };
 
         compositor.render(gpu, target, &compose_frame);
@@ -6517,6 +6537,34 @@ fn collect_hidden_terminal_entries(
 }
 
 /// Launch the `glyph-host` multi-output winit + wgpu event loop.
+/// Outcome of [`save_config_unless_rejected`].
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigSave {
+    Saved,
+    /// Not written; the message names the file and why it was rejected.
+    Refused(String),
+}
+
+/// Write `cfg` to the config file at `path`, unless that file exists and was rejected when it was
+/// last loaded (`rejected` holds why): Stage holds only part of what such a file says, so a save
+/// would replace the user's settings with defaults. A missing file is created as usual.
+fn save_config_unless_rejected(
+    path: &Path,
+    cfg: &StageLiveConfig,
+    rejected: Option<&str>,
+) -> Result<ConfigSave, String> {
+    if let Some(why) = rejected {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Ok(ConfigSave::Refused(format!(
+                "applied live, not saved: {} was rejected when loaded ({why}); fix the file to save again",
+                path.display()
+            )));
+        }
+    }
+    save_live_config(path, cfg)?;
+    Ok(ConfigSave::Saved)
+}
+
 pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
     let event_loop = EventLoop::<HostUserEvent>::with_user_event()
         .build()
@@ -7010,5 +7058,62 @@ mod tests {
             Some(&missing),
         );
         assert_eq!(got, None);
+    }
+}
+
+#[cfg(test)]
+mod config_save_tests {
+    use super::*;
+
+    /// A stage.json Stage rejected (here: one unknown key beside a custom setting) is never
+    /// overwritten by a persisted edit; once the file loads cleanly, saving works again, and a
+    /// missing file is created.
+    #[test]
+    fn a_rejected_config_file_is_never_saved_over() {
+        let dir = std::env::temp_dir().join(format!("glyph-cfgsave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let path = dir.join("stage.json");
+        let bad = r#"{"theme": {"font_px": 17.0, "no_such_token": 1.0}}"#;
+        std::fs::write(&path, bad).expect("write rejected config");
+        let rejected = StageLiveConfig::from_json_str(bad).expect_err("unknown key is rejected");
+        assert!(rejected.contains("no_such_token"), "{rejected}");
+
+        let mut edit = StageLiveConfig::default();
+        edit.theme.font_px = 15.0;
+        match save_config_unless_rejected(&path, &edit, Some(&rejected)).expect("no I/O error") {
+            ConfigSave::Refused(why) => {
+                assert!(why.contains(&path.display().to_string()), "{why}");
+                assert!(why.contains("no_such_token"), "{why}");
+            }
+            ConfigSave::Saved => panic!("saved over a rejected config file"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), bad);
+
+        let fixed = r#"{"theme": {"font_px": 17.0}}"#;
+        std::fs::write(&path, fixed).expect("fix config");
+        let rejected = StageLiveConfig::from_json_str(fixed).err();
+        assert_eq!(rejected, None);
+        assert_eq!(
+            save_config_unless_rejected(&path, &edit, rejected.as_deref()),
+            Ok(ConfigSave::Saved)
+        );
+        let saved = StageLiveConfig::from_json_str(&std::fs::read_to_string(&path).expect("read"))
+            .expect("saved config loads");
+        assert_eq!(saved.theme.font_px, 15.0);
+
+        std::fs::remove_file(&path).expect("remove config");
+        assert_eq!(
+            save_config_unless_rejected(&path, &edit, Some("stale reason")),
+            Ok(ConfigSave::Saved)
+        );
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

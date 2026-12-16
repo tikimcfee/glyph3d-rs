@@ -43,13 +43,13 @@ struct Args {
     /// Session log path, or `none` (`GLYPH_STAGE_LOG`)
     #[arg(long, value_name = "PATH")]
     stage_log: Option<PathBuf>,
-    /// Enable dev-only `cdylib` UI hot-reload (`GLYPH_STAGE_DEV_PLUGINS=1`)
+    /// Enable dev-only `cdylib` UI hot-reload
     #[arg(long)]
     stage_dev_plugins: bool,
-    /// Allowlisted directory for dev `cdylib` plugins (`GLYPH_STAGE_PLUGIN_DIR`)
+    /// Allowlisted directory for dev `cdylib` plugins
     #[arg(long, value_name = "DIR")]
     stage_plugin_dir: Option<PathBuf>,
-    /// Initial, watched UI chrome `cdylib` (`GLYPH_STAGE_UI_PLUGIN`)
+    /// Initial, watched UI chrome `cdylib`
     #[arg(long, value_name = "PATH")]
     stage_ui_plugin: Option<PathBuf>,
     /// Start in the 3D perspective camera instead of the orthographic one
@@ -62,12 +62,6 @@ impl Args {
     fn into_options(self, env: impl Fn(&str) -> Option<String>) -> StageOptions {
         let env = |key: &str| env(key).filter(|v| !v.is_empty());
         let path = |flag: Option<PathBuf>, key: &str| flag.or_else(|| env(key).map(PathBuf::from));
-        let env_plugins = env("GLYPH_STAGE_DEV_PLUGINS").is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
         StageOptions {
             termd_ns: self.stage_ns,
             repo_dir: self.stage_repo,
@@ -81,9 +75,9 @@ impl Args {
             shader_dir: path(self.stage_shader_dir, "GLYPH_STAGE_SHADER_DIR"),
             config_path: path(self.stage_config, "GLYPH_STAGE_CONFIG"),
             log_path: self.stage_log,
-            dev_plugins: self.stage_dev_plugins || env_plugins,
-            plugin_dir: path(self.stage_plugin_dir, "GLYPH_STAGE_PLUGIN_DIR"),
-            ui_plugin: path(self.stage_ui_plugin, "GLYPH_STAGE_UI_PLUGIN"),
+            dev_plugins: self.stage_dev_plugins,
+            plugin_dir: self.stage_plugin_dir,
+            ui_plugin: self.stage_ui_plugin,
             initial_perspective: self.stage_perspective,
             ..StageOptions::default()
         }
@@ -126,14 +120,32 @@ mod tests {
         let env = [
             ("GLYPH_STAGE_CONFIG", "/env.json"),
             ("GLYPH_STAGE_SHADER_DIR", ""),
-            ("GLYPH_STAGE_DEV_PLUGINS", "on"),
         ];
         let o = options(&[], &env);
         assert_eq!(o.config_path, Some("/env.json".into()));
         assert_eq!(o.shader_dir, None);
-        assert!(o.dev_plugins);
         let o = options(&["--stage-config", "/flag.json"], &env);
         assert_eq!(o.config_path, Some("/flag.json".into()));
+    }
+
+    /// Code loading is opt-in by flag only: apps Stage launches inherit its environment.
+    #[test]
+    fn the_environment_cannot_enable_dev_plugins() {
+        let env = [
+            ("GLYPH_STAGE_DEV_PLUGINS", "1"),
+            ("GLYPH_STAGE_PLUGIN_DIR", "/plugins"),
+            ("GLYPH_STAGE_UI_PLUGIN", "/plugins/ui.so"),
+        ];
+        let o = options(&[], &env);
+        assert!(!o.dev_plugins);
+        assert_eq!(o.plugin_dir, None);
+        assert_eq!(o.ui_plugin, None);
+        let o = options(
+            &["--stage-dev-plugins", "--stage-ui-plugin", "/flag/ui.so"],
+            &env,
+        );
+        assert!(o.dev_plugins);
+        assert_eq!(o.ui_plugin, Some("/flag/ui.so".into()));
     }
 
     #[test]

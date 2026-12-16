@@ -140,7 +140,10 @@ fn fs_quad(in: VsOut) -> @location(0) vec4<f32> {
         alpha = select(s.a, 1.0, (flags & FLAG_FORCE_OPAQUE) != 0u);
         is_premul = (flags & FLAG_PREMULTIPLIED) != 0u && (flags & FLAG_FORCE_OPAQUE) == 0u;
         if (flags & FLAG_TEXTURE_SRGB_VALUES) != 0u {
-            if is_premul && alpha > 1.0 / 1024.0 {
+            if (flags & FLAG_TARGET_SRGB) == 0u {
+                // Target is already non-sRGB (sRGB-encoded); skip redundant EOTF->OETF pow() round-trip!
+                lin = s.rgb;
+            } else if is_premul && alpha > 1.0 / 1024.0 {
                 lin = srgb_to_linear3(clamp(s.rgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0))) * alpha;
             } else {
                 lin = srgb_to_linear3(s.rgb);
@@ -161,6 +164,12 @@ fn fs_quad(in: VsOut) -> @location(0) vec4<f32> {
         return OVERDRAW_HEAT;
     }
     if (flags & FLAG_TARGET_SRGB) == 0u {
+        if covered && (flags & FLAG_TEXTURE_SRGB_VALUES) != 0u {
+            if is_premul {
+                return vec4<f32>(lin * opacity, a);
+            }
+            return vec4<f32>(lin * a, a);
+        }
         let straight = select(lin, clamp(lin / max(alpha, 1.0 / 1024.0), vec3<f32>(0.0), vec3<f32>(1.0)), is_premul);
         let srgb = linear_to_srgb3(straight);
         return vec4<f32>(srgb * a, a);

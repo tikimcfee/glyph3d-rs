@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +38,6 @@ const EARLY_EXIT_THRESHOLD_MS: u64 = 5_000;
 /// Cap on buffered `ExitedApp` records waiting for the host to drain via [`AppLauncher::reap`].
 const MAX_PENDING_EXITS: usize = 64;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static APP_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One launchable desktop application discovered from OS application directories.
@@ -215,25 +214,6 @@ pub fn default_profile_root(cache_path: &Path) -> PathBuf {
     }
 }
 
-/// Persistent state-directory profile root for interactive Stage sessions so cache cleaners do
-/// not wipe browser profiles: `$XDG_STATE_HOME/glyph-stage/profiles` (Linux) or
-/// `$HOME/Library/Application Support/glyph-stage/profiles` (macOS), falling back to
-/// [`default_profile_root`].
-///
-/// Note: profiles live under the state directory (named per binary basename, e.g. `firefox`,
-/// `librewolf`, `chromium`) rather than under `$XDG_CACHE_HOME/glyph-stage/profiles`; any
-/// earlier test profiles under the cache directory are left untouched and ignored.
-#[must_use]
-pub fn default_persistent_profile_root(cache_path: &Path) -> PathBuf {
-    crate::logging::stage_state_dir_for_platform(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        cfg!(target_os = "macos"),
-    )
-    .map(|dir| dir.join("profiles"))
-    .unwrap_or_else(|| default_profile_root(cache_path))
-}
-
 /// Default per-app stdout/stderr log directory derived from `cache_path`: `<cache_dir>/apps`.
 #[must_use]
 pub fn default_app_log_dir(cache_path: &Path) -> PathBuf {
@@ -241,21 +221,6 @@ pub fn default_app_log_dir(cache_path: &Path) -> PathBuf {
         Some(parent) => parent.join("apps"),
         None => PathBuf::from("apps"),
     }
-}
-
-/// Persistent state-directory root for per-app child stdout/stderr logs:
-/// `$XDG_STATE_HOME/glyph-stage/apps` (Linux) or
-/// `$HOME/Library/Application Support/glyph-stage/apps` (macOS), falling back to
-/// [`default_app_log_dir`].
-#[must_use]
-pub fn default_persistent_app_log_dir(cache_path: &Path) -> PathBuf {
-    crate::logging::stage_state_dir_for_platform(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        cfg!(target_os = "macos"),
-    )
-    .map(|dir| dir.join("apps"))
-    .unwrap_or_else(|| default_app_log_dir(cache_path))
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -330,9 +295,10 @@ pub fn default_scan_dirs() -> Vec<PathBuf> {
     }
 }
 
-/// Shell-like command line parser supporting single quotes (`'...'`), double quotes (`"..."`),
-/// and backslash escapes. Returns an explicit error on unclosed quotes or dangling escapes.
-pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
+/// Split `input` on unquoted whitespace, honouring `'...'`, `"..."` and `\` escapes (inside double
+/// quotes only `\"`, `\\`, `\$` and `` \` `` are escapes). Never fails: returns the tokens it
+/// could form and the first syntax problem (unclosed quote or dangling backslash), if any.
+fn split_quoted(input: &str) -> (Vec<String>, Option<&'static str>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
         Normal,
@@ -341,10 +307,11 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
     }
 
     let mut args = Vec::new();
+    let mut problem = None;
     let mut cur = String::new();
     let mut in_token = false;
     let mut mode = Mode::Normal;
-    let mut chars = input.chars().peekable();
+    let mut chars = input.chars();
 
     while let Some(ch) = chars.next() {
         match mode {
@@ -364,10 +331,13 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
                     in_token = true;
                 }
                 '\\' => {
-                    let Some(next) = chars.next() else {
-                        return Err("trailing backslash".to_owned());
-                    };
-                    cur.push(next);
+                    match chars.next() {
+                        Some(next) => cur.push(next),
+                        None => {
+                            cur.push('\\');
+                            problem.get_or_insert("trailing backslash");
+                        }
+                    }
                     in_token = true;
                 }
                 other => {
@@ -384,32 +354,42 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
             }
             Mode::Double => match ch {
                 '"' => mode = Mode::Normal,
-                '\\' => {
-                    let Some(next) = chars.next() else {
-                        return Err("unclosed double quote".to_owned());
-                    };
-                    if matches!(next, '"' | '\\' | '$' | '`') {
-                        cur.push(next);
-                    } else {
+                '\\' => match chars.next() {
+                    Some(next @ ('"' | '\\' | '$' | '`')) => cur.push(next),
+                    Some(next) => {
                         cur.push('\\');
                         cur.push(next);
                     }
-                }
+                    None => {
+                        problem.get_or_insert("unclosed double quote");
+                    }
+                },
                 other => cur.push(other),
             },
         }
     }
-
     match mode {
-        Mode::Single => return Err("unclosed single quote".to_owned()),
-        Mode::Double => return Err("unclosed double quote".to_owned()),
+        Mode::Single => {
+            problem.get_or_insert("unclosed single quote");
+        }
+        Mode::Double => {
+            problem.get_or_insert("unclosed double quote");
+        }
         Mode::Normal => {}
     }
-
     if in_token {
         args.push(cur);
     }
-    Ok(args)
+    (args, problem)
+}
+
+/// Shell-like command line parser supporting single quotes (`'...'`), double quotes (`"..."`),
+/// and backslash escapes. Returns an explicit error on unclosed quotes or dangling escapes.
+pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
+    match split_quoted(input) {
+        (args, None) => Ok(args),
+        (_, Some(problem)) => Err(problem.to_owned()),
+    }
 }
 
 /// Split a freedesktop `Exec=` line into argv, unquoting `"..."`, `'...'`, and `\` escapes,
@@ -417,85 +397,14 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
 /// `%i`, `%c`, `%k`). Tolerant of malformed lines (never panics).
 #[must_use]
 pub fn parse_desktop_exec(exec_value: &str) -> Vec<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Normal,
-        Single,
-        Double,
-    }
-
-    let mut raw_tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut mode = Mode::Normal;
-    let mut chars = exec_value.chars();
-
-    while let Some(ch) = chars.next() {
-        match mode {
-            Mode::Normal => match ch {
-                c if c.is_whitespace() => {
-                    if in_token {
-                        raw_tokens.push(std::mem::take(&mut cur));
-                        in_token = false;
-                    }
-                }
-                '"' => {
-                    mode = Mode::Double;
-                    in_token = true;
-                }
-                '\'' => {
-                    mode = Mode::Single;
-                    in_token = true;
-                }
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    } else {
-                        cur.push('\\');
-                    }
-                    in_token = true;
-                }
-                other => {
-                    cur.push(other);
-                    in_token = true;
-                }
-            },
-            Mode::Single => {
-                if ch == '\'' {
-                    mode = Mode::Normal;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Mode::Double => match ch {
-                '"' => mode = Mode::Normal,
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        if matches!(next, '"' | '\\' | '$' | '`') {
-                            cur.push(next);
-                        } else {
-                            cur.push('\\');
-                            cur.push(next);
-                        }
-                    }
-                }
-                other => cur.push(other),
-            },
-        }
-    }
-    if in_token {
-        raw_tokens.push(cur);
-    }
-
+    let (raw_tokens, _) = split_quoted(exec_value);
     let mut out = Vec::with_capacity(raw_tokens.len());
     for token in raw_tokens {
         let (expanded, stripped_field_code) = strip_desktop_field_codes(&token);
         if expanded.is_empty() && stripped_field_code {
             continue;
         }
-        if !expanded.is_empty() || !stripped_field_code {
-            out.push(expanded);
-        }
+        out.push(expanded);
     }
     // Drop a leading empty argv[0] if one somehow survived malformed input.
     if out.first().is_some_and(|s| s.trim().is_empty()) {
@@ -775,25 +684,7 @@ pub fn parse_desktop_entry(
 }
 
 fn read_small_text_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Avoid ever blocking the UI thread on a FIFO named `*.desktop` or `Info.plist`.
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(16 * 1024));
-    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > max_bytes {
-        return None;
-    }
-    String::from_utf8(buf).ok()
+    String::from_utf8(local_sock::read_bounded(path, max_bytes).ok()?).ok()
 }
 
 /// Scan `scan_dirs` for freedesktop `.desktop` application entries (earlier directory wins
@@ -969,15 +860,8 @@ fn stat_scan_dir_mtimes(scan_dirs: &[PathBuf]) -> BTreeMap<String, u64> {
     mtimes
 }
 
-#[cfg(unix)]
-fn dir_dev_ino(dir: &Path) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = fs::symlink_metadata(dir)?;
-    Ok((m.dev(), m.ino()))
-}
-
-/// Read a v1 [`LauncherCacheFile`] from `path` safely (validated private parent, `euid`-owned
-/// regular file, `O_NOFOLLOW | O_NONBLOCK`, bounded size).
+/// Read a v1 [`LauncherCacheFile`] from `path` with [`local_sock::read_bounded`], after
+/// verifying its parent is a private directory (so no other user can place or swap the file).
 pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if matches!(fs::symlink_metadata(parent), Err(ref e) if e.kind() == io::ErrorKind::NotFound)
@@ -987,69 +871,11 @@ pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, Str
         local_sock::verify_existing_private_dir(parent, "launcher cache parent")?;
     }
     local_sock::sweep_stale_tmp_files(path, STALE_TMP_AGE);
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
+    let bytes = match local_sock::read_bounded(path, MAX_CACHE_FILE_BYTES) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "failed opening launcher cache {}: {e}",
-                path.display()
-            ))
-        }
+        Err(e) => return Err(format!("failed reading launcher cache: {e}")),
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed inspecting launcher cache {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "launcher cache {} is not a regular file",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let euid = local_sock::current_euid();
-        if meta.uid() != euid {
-            return Err(format!(
-                "launcher cache {} is owned by uid {} (expected {euid})",
-                path.display(),
-                meta.uid()
-            ));
-        }
-        let mode = meta.permissions().mode();
-        if (mode & 0o022) != 0 {
-            return Err(format!(
-                "launcher cache {} is group/world-writable (mode {:04o})",
-                path.display(),
-                mode & 0o7777
-            ));
-        }
-    }
-    if meta.len() > MAX_CACHE_FILE_BYTES {
-        return Err(format!(
-            "launcher cache {} size {} exceeds {MAX_CACHE_FILE_BYTES} bytes",
-            path.display(),
-            meta.len()
-        ));
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take(MAX_CACHE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed reading launcher cache {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
-        return Err(format!(
-            "launcher cache {} exceeded {MAX_CACHE_FILE_BYTES} bytes during read",
-            path.display()
-        ));
-    }
     let text = String::from_utf8(bytes)
         .map_err(|e| format!("non-UTF-8 launcher cache {}: {e}", path.display()))?;
     let parsed: LauncherCacheFile = serde_json::from_str(&text)
@@ -1064,8 +890,8 @@ pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, Str
     Ok(Some(parsed))
 }
 
-/// Atomically write `cache` to `path` via a unique sibling `.tmp.<pid>.<seq>` file created with
-/// `0o600` (`O_CREAT | O_EXCL | O_NOFOLLOW`), `sync_all()`, and `rename()`.
+/// Write `cache` to `path` with [`local_sock::write_atomic`] (`0o600`), creating a missing
+/// parent directory `0o700` and refusing an untrusted one.
 pub fn save_launcher_cache(path: &Path, cache: &LauncherCacheFile) -> Result<(), String> {
     if cache.version != LAUNCHER_CACHE_VERSION {
         return Err(format!(
@@ -1073,88 +899,14 @@ pub fn save_launcher_cache(path: &Path, cache: &LauncherCacheFile) -> Result<(),
             cache.version
         ));
     }
-    let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent_dir {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         local_sock::ensure_private_dir(parent, "launcher cache parent")?;
     }
-    #[cfg(unix)]
-    let expected_parent_id = parent_dir.map(dir_dev_ino).transpose().map_err(|e| {
-        format!(
-            "failed inspecting launcher cache parent {}: {e}",
-            path.display()
-        )
-    })?;
-
-    let payload = serde_json::to_string_pretty(cache)
+    let mut payload = serde_json::to_vec_pretty(cache)
         .map_err(|e| format!("failed serializing launcher cache: {e}"))?;
-
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid launcher cache path {}", path.display()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res: io::Result<()> = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(payload.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed writing temporary launcher cache {}: {err}",
-            tmp_path.display()
-        ));
-    }
-
-    #[cfg(unix)]
-    if let (Some(parent), Some(expected_id)) = (parent_dir, expected_parent_id) {
-        let now_id = dir_dev_ino(parent).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!(
-                "failed re-verifying launcher cache parent {}: {e}",
-                parent.display()
-            )
-        })?;
-        if now_id != expected_id
-            || local_sock::verify_existing_private_dir(parent, "launcher cache parent").is_err()
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "launcher cache parent {} changed during write",
-                parent.display()
-            ));
-        }
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed committing launcher cache {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+    payload.push(b'\n');
+    local_sock::write_atomic(path, &payload)
+        .map_err(|e| format!("failed saving launcher cache: {e}"))
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -1691,41 +1443,25 @@ fn build_isolated_wayland_command(
     wayland_display: &str,
     runtime_dir: Option<&Path>,
     extra_env: &BTreeMap<String, Option<String>>,
-    working_dir: Option<&Path>,
-    log_file: Option<File>,
 ) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(args);
-    for (key, val) in nested_wayland_terminal_env(wayland_display, runtime_dir) {
+    let nested = nested_wayland_terminal_env(wayland_display, runtime_dir);
+    for (key, val) in nested.iter().chain(extra_env) {
         match val {
-            Some(v) => {
-                cmd.env(key, v);
-            }
-            None => {
-                cmd.env_remove(key);
-            }
-        }
-    }
-    for (key, val) in extra_env {
-        match val {
-            Some(v) => {
-                cmd.env(key, v);
-            }
-            None => {
-                cmd.env_remove(key);
-            }
-        }
-    }
-    if let Some(dir) = working_dir.filter(|d| d.is_dir()) {
-        cmd.current_dir(dir);
-    }
-    attach_app_stdio(&mut cmd, log_file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
     }
     cmd
+}
+
+fn check_argv(argv: &[String]) -> Result<(), String> {
+    match argv.first() {
+        None => Err("empty argv".to_owned()),
+        Some(program) if program.trim().is_empty() => Err("empty program name".to_owned()),
+        Some(_) => Ok(()),
+    }
 }
 
 fn display_app_name(argv: &[String], fallback_program: &str) -> String {
@@ -1899,160 +1635,68 @@ impl TrackedProcessRegistry {
             });
     }
 
-    /// Spawn `argv` isolated into `wayland_display` (with single-instance browser/editor
-    /// isolation under `profile_root`), exporting Wayland toolkit vars and explicitly unsetting
-    /// outer-session display/activation vars.
+    /// Spawn `argv` isolated into `wayland_display` (single-instance browsers and editors get a
+    /// profile under `profile_root`), exporting Wayland toolkit vars and unsetting the outer
+    /// session's display and activation vars. Output goes to a private log under `app_log_dir`
+    /// (else `/dev/null`); the child runs in `working_dir` when that is a directory.
     pub fn spawn_isolated_wayland_app(
         &mut self,
         argv: &[String],
         wayland_display: &str,
         runtime_dir: Option<&Path>,
         profile_root: &Path,
-    ) -> Result<TrackedAppInfo, String> {
-        self.spawn_isolated_wayland_app_with_opts(
-            argv,
-            wayland_display,
-            runtime_dir,
-            profile_root,
-            None,
-            None,
-        )
-    }
-
-    /// Like [`Self::spawn_isolated_wayland_app`], also capturing child stdout/stderr into a
-    /// private `0o600` log file under `app_log_dir` and optionally applying a working directory.
-    pub fn spawn_isolated_wayland_app_with_opts(
-        &mut self,
-        argv: &[String],
-        wayland_display: &str,
-        runtime_dir: Option<&Path>,
-        profile_root: &Path,
         app_log_dir: Option<&Path>,
         working_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
-        let (raw_program, _) = argv
-            .split_first()
-            .ok_or_else(|| "spawn_isolated_wayland_app: empty argv".to_owned())?;
-        if raw_program.trim().is_empty() {
-            return Err("spawn_isolated_wayland_app: empty program name".to_owned());
-        }
+        check_argv(argv)?;
         if wayland_display.trim().is_empty() {
-            return Err("spawn_isolated_wayland_app: no WAYLAND_DISPLAY".to_owned());
+            return Err("no WAYLAND_DISPLAY".to_owned());
         }
-
-        self.reap_internal();
-
         let isolated = isolate_app_launch(argv, profile_root)?;
-        let (program, args) = isolated
-            .argv
-            .split_first()
-            .ok_or_else(|| "spawn_isolated_wayland_app: empty isolated argv".to_owned())?;
-        let name = display_app_name(&isolated.argv, program);
-
-        let (log_path, log_file) = match app_log_dir {
-            Some(dir) => match create_app_log_file(dir, &name) {
-                Ok((p, f)) => {
-                    let mut keep = self.active_log_paths();
-                    keep.insert(p.clone());
-                    prune_app_logs(dir, MAX_APP_LOG_FILES.saturating_sub(keep.len()), &keep);
-                    (Some(p), Some(f))
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        app = %name,
-                        dir = %dir.display(),
-                        error = %err,
-                        "glyph-host: failed creating per-app log file; falling back to /dev/null"
-                    );
-                    (None, None)
-                }
-            },
-            None => (None, None),
-        };
-
-        let effective_cwd = working_dir.filter(|d| d.is_dir());
-        let mut cmd = build_isolated_wayland_command(
-            program,
-            args,
+        check_argv(&isolated.argv)?;
+        let cmd = build_isolated_wayland_command(
+            &isolated.argv[0],
+            &isolated.argv[1..],
             wayland_display,
             runtime_dir,
             &isolated.extra_env,
-            effective_cwd,
-            log_file,
         );
-
-        let child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                if let Some(p) = &log_path {
-                    let _ = fs::remove_file(p);
-                }
-                return Err(format!("spawn {program:?} failed: {err}"));
-            }
-        };
-        let pid = child.id();
-        let launched_at = Instant::now();
-        let launched_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
-
-        let extra_env_keys: Vec<&str> = isolated.extra_env.keys().map(String::as_str).collect();
-        tracing::info!(
-            pid,
-            app = %name,
-            orig_argv = ?argv,
-            isolated_argv = ?isolated.argv,
-            profile = ?isolated.isolated_profile,
-            working_dir = ?effective_cwd,
-            log_path = ?log_path,
-            wayland_display = %wayland_display,
-            xdg_runtime_dir = ?runtime_dir,
-            extra_env_keys = ?extra_env_keys,
-            "glyph-host: launched isolated Wayland app"
-        );
-
-        let info = TrackedAppInfo {
-            pid,
-            name,
-            argv: isolated.argv,
-            launched_at_unix_ms,
-            isolated_profile: isolated.isolated_profile,
-            log_path,
-            terminating: false,
-        };
-        self.processes.insert(
-            pid,
-            TrackedChild {
-                info: info.clone(),
-                launched_at,
-                child,
-            },
-        );
-        Ok(info)
+        self.spawn_tracked(
+            cmd,
+            isolated.argv,
+            isolated.isolated_profile,
+            app_log_dir,
+            working_dir,
+        )
     }
 
-    /// Spawn a native OS application command without requiring a nested Wayland display (used for
-    /// macOS `.app` bundle launches via `open -n -a ...`).
-    pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
-        self.spawn_native_app_with_opts(argv, None, None)
-    }
-
-    /// Like [`Self::spawn_native_app`], also capturing stdout/stderr into `app_log_dir` and
-    /// optionally applying `working_dir`.
-    pub fn spawn_native_app_with_opts(
+    /// Spawn a native OS application command without a nested Wayland display (macOS `.app`
+    /// bundles via `open -n -a ...`). Output and cwd as for [`Self::spawn_isolated_wayland_app`].
+    pub fn spawn_native_app(
         &mut self,
         argv: &[String],
         app_log_dir: Option<&Path>,
         working_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
-        let (program, args) = argv
-            .split_first()
-            .ok_or_else(|| "spawn_native_app: empty argv".to_owned())?;
-        if program.trim().is_empty() {
-            return Err("spawn_native_app: empty program name".to_owned());
-        }
+        check_argv(argv)?;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
+    }
+
+    /// Spawn `cmd` (whose argv is `argv`, already checked) in its own process group, stdin from
+    /// `/dev/null` and stdout/stderr into a fresh private log under `app_log_dir` (else
+    /// `/dev/null`), in `working_dir` when that is a directory, and track the child.
+    fn spawn_tracked(
+        &mut self,
+        mut cmd: Command,
+        argv: Vec<String>,
+        isolated_profile: Option<PathBuf>,
+        app_log_dir: Option<&Path>,
+        working_dir: Option<&Path>,
+    ) -> Result<TrackedAppInfo, String> {
         self.reap_internal();
-        let name = display_app_name(argv, program);
+        let name = display_app_name(&argv, &argv[0]);
         let (log_path, log_file) = match app_log_dir {
             Some(dir) => match create_app_log_file(dir, &name) {
                 Ok((p, f)) => {
@@ -2073,10 +1717,8 @@ impl TrackedProcessRegistry {
             },
             None => (None, None),
         };
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        let effective_cwd = working_dir.filter(|d| d.is_dir());
-        if let Some(dir) = effective_cwd {
+        let working_dir = working_dir.filter(|d| d.is_dir());
+        if let Some(dir) = working_dir {
             cmd.current_dir(dir);
         }
         attach_app_stdio(&mut cmd, log_file);
@@ -2091,7 +1733,7 @@ impl TrackedProcessRegistry {
                 if let Some(p) = &log_path {
                     let _ = fs::remove_file(p);
                 }
-                return Err(format!("spawn {program:?} failed: {err}"));
+                return Err(format!("spawn {:?} failed: {err}", argv[0]));
             }
         };
         let pid = child.id();
@@ -2103,16 +1745,17 @@ impl TrackedProcessRegistry {
             pid,
             app = %name,
             argv = ?argv,
-            working_dir = ?effective_cwd,
+            profile = ?isolated_profile,
+            working_dir = ?working_dir,
             log_path = ?log_path,
-            "glyph-host: launched native app"
+            "glyph-host: launched app"
         );
         let info = TrackedAppInfo {
             pid,
             name,
-            argv: argv.to_vec(),
+            argv,
             launched_at_unix_ms,
-            isolated_profile: None,
+            isolated_profile,
             log_path,
             terminating: false,
         };
@@ -2310,14 +1953,16 @@ impl AppLauncher {
         Self::with_dirs(cache_path, default_scan_dirs())
     }
 
-    /// Create a lazy [`AppLauncher`] at [`default_cache_path`] with persistent profile and app-log
-    /// roots and OS-default scan directories, opportunistically pruning stale per-app logs beyond
+    /// Create a lazy [`AppLauncher`] at [`default_cache_path`] with OS-default scan directories,
+    /// isolated profiles in `<stage_state_dir>/profiles` and per-app logs in
+    /// `<stage_state_dir>/apps` (out of reach of cache cleaners), pruning stale per-app logs beyond
     /// [`MAX_APP_LOG_FILES`].
     #[must_use]
     pub fn with_default_path() -> Self {
         let cache_path = default_cache_path();
-        let profile_root = default_persistent_profile_root(&cache_path);
-        let app_log_dir = default_persistent_app_log_dir(&cache_path);
+        let state_dir = crate::state_store::stage_state_dir();
+        let profile_root = state_dir.join("profiles");
+        let app_log_dir = state_dir.join("apps");
         prune_app_logs(&app_log_dir, MAX_APP_LOG_FILES, &HashSet::new());
         Self::with_dirs(cache_path, default_scan_dirs())
             .with_profile_root(profile_root)
@@ -2465,7 +2110,7 @@ impl AppLauncher {
         runtime_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
         let working_dir = self.working_dir_for_argv(argv);
-        self.registry.spawn_isolated_wayland_app_with_opts(
+        self.registry.spawn_isolated_wayland_app(
             argv,
             wayland_display,
             runtime_dir,
@@ -2479,11 +2124,8 @@ impl AppLauncher {
     /// it in the host's process registry.
     pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
         let working_dir = self.working_dir_for_argv(argv);
-        self.registry.spawn_native_app_with_opts(
-            argv,
-            Some(&self.app_log_dir),
-            working_dir.as_deref(),
-        )
+        self.registry
+            .spawn_native_app(argv, Some(&self.app_log_dir), working_dir.as_deref())
     }
 
     /// Non-blockingly reap exited tracked child processes and return their diagnostic summaries.
@@ -2536,7 +2178,8 @@ mod tests {
     use super::*;
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "glyph-host-launcher-test-{}-{tag}-{seq}",
             std::process::id()
@@ -2662,6 +2305,19 @@ mod tests {
         assert!(parse_command_line("cmd \"unclosed").is_err());
         assert!(parse_command_line("cmd 'unclosed").is_err());
         assert!(parse_command_line("cmd trailing\\").is_err());
+        // Desktop Exec lines share the tokenizer but tolerate the same mistakes.
+        assert_eq!(
+            parse_desktop_exec("app \"unclosed arg"),
+            vec!["app".to_owned(), "unclosed arg".to_owned()]
+        );
+        assert_eq!(
+            parse_desktop_exec("app trailing\\"),
+            vec!["app".to_owned(), "trailing\\".to_owned()]
+        );
+        assert_eq!(
+            parse_desktop_exec("app 'it''s' %U --x=%%"),
+            vec!["app".to_owned(), "its".to_owned(), "--x=%".to_owned()]
+        );
     }
 
     #[test]
@@ -2950,7 +2606,7 @@ NoDisplay=true
             "isolate_app_argv must reject ancestor symlink to world-writable target"
         );
 
-        // 4. Group-writable leaf directory and group-writable cache file MUST be rejected.
+        // 4. Group-writable leaf directory MUST be rejected on save and on load.
         let gw_leaf = root.join("gw-leaf");
         fs::create_dir_all(&gw_leaf).unwrap();
         fs::set_permissions(&gw_leaf, fs::Permissions::from_mode(0o720)).unwrap();
@@ -2959,12 +2615,12 @@ NoDisplay=true
             "group-writable leaf directory must be rejected"
         );
         let private_leaf = root.join("private-leaf");
-        let gw_cache = private_leaf.join("apps-v1.json");
-        save_launcher_cache(&gw_cache, &cache).expect("save in private leaf");
-        fs::set_permissions(&gw_cache, fs::Permissions::from_mode(0o620)).unwrap();
+        let private_cache = private_leaf.join("apps-v1.json");
+        save_launcher_cache(&private_cache, &cache).expect("save in private leaf");
+        fs::set_permissions(&private_leaf, fs::Permissions::from_mode(0o770)).unwrap();
         assert!(
-            load_launcher_cache(&gw_cache).is_err(),
-            "group-writable cache file must be rejected"
+            load_launcher_cache(&private_cache).is_err(),
+            "cache under a group-writable parent must be rejected"
         );
 
         // 5. Fail-closed profile isolation: a symlink or regular file at `<profile_root>/firefox`
@@ -3169,8 +2825,6 @@ NoDisplay=true
             "glyph-stage-42",
             Some(rt),
             &extra,
-            None,
-            None,
         );
         let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
         assert_eq!(
@@ -3859,7 +3513,7 @@ NoDisplay=true
         assert_eq!(reg.resolve_tracked_pid(1), None);
 
         let info = reg
-            .spawn_native_app(&["sleep".to_owned(), "30".to_owned()])
+            .spawn_native_app(&["sleep".to_owned(), "30".to_owned()], None, None)
             .expect("spawn sleep");
         assert_eq!(reg.resolve_tracked_pid(info.pid), Some(info.pid));
 

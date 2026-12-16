@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glyph_wm::{WindowId, WmSnapshot, STORE_VERSION};
@@ -57,8 +56,6 @@ impl std::fmt::Display for LoadStateError {
 
 impl std::error::Error for LoadStateError {}
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Persistent Stage WM + provider session state written to disk as v1 JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StageStateFile {
@@ -107,7 +104,9 @@ pub enum WindowBindingKind {
     Ephemeral { app_id: String, title: String },
 }
 
-/// Strictly sanitize a namespace string to `[A-Za-z0-9._-]` with no path traversal.
+/// Sanitize a namespace into a file-name component: `[A-Za-z0-9._-]`, no `..`, no leading or
+/// trailing `.`, at most 128 characters, `default` when nothing is left. Used for every
+/// per-namespace file in [`stage_state_dir`] (state, session log, crash report).
 #[must_use]
 pub fn sanitize_namespace(namespace: &str) -> String {
     let mut out: String = namespace
@@ -131,40 +130,48 @@ pub fn sanitize_namespace(namespace: &str) -> String {
     }
 }
 
-fn default_state_path_with_env(
-    namespace: &str,
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> PathBuf {
-    let sanitized = sanitize_namespace(namespace);
-    let file_name = format!("state-{sanitized}.json");
-    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("glyph-stage").join(file_name);
-    }
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("glyph-stage")
-            .join(file_name);
-    }
-    #[cfg(unix)]
-    let fallback_dir = {
-        let uid = local_sock::current_euid();
-        std::env::temp_dir().join(format!("glyph-stage-uid-{uid}"))
-    };
-    #[cfg(not(unix))]
-    let fallback_dir = std::env::temp_dir().join("glyph-stage");
-    fallback_dir.join(file_name)
+/// Stage's state directory, shared by layout state, session logs, crash reports, per-app logs
+/// and isolated browser profiles: `$XDG_STATE_HOME/glyph-stage`, else
+/// `$HOME/Library/Application Support/glyph-stage` (macOS) or `$HOME/.local/state/glyph-stage`,
+/// else `<temp_dir>/glyph-stage-uid-<euid>`.
+#[must_use]
+pub fn stage_state_dir() -> PathBuf {
+    stage_state_dir_from(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        cfg!(target_os = "macos"),
+    )
 }
 
-/// Resolve the default state file path for `namespace` under `$XDG_STATE_HOME/glyph-stage/`
-/// (falling back to `$HOME/.local/state/glyph-stage/`).
+/// [`stage_state_dir`] for explicit environment values.
+#[must_use]
+pub fn stage_state_dir_from(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    is_macos: bool,
+) -> PathBuf {
+    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("glyph-stage");
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        return if is_macos {
+            home.join("Library/Application Support/glyph-stage")
+        } else {
+            home.join(".local/state/glyph-stage")
+        };
+    }
+    #[cfg(unix)]
+    let fallback = format!("glyph-stage-uid-{}", local_sock::current_euid());
+    #[cfg(not(unix))]
+    let fallback = "glyph-stage".to_owned();
+    std::env::temp_dir().join(fallback)
+}
+
+/// The default state file for `namespace`: `<stage_state_dir>/state-<namespace>.json`.
 #[must_use]
 pub fn default_state_path(namespace: &str) -> PathBuf {
-    let xdg = std::env::var_os("XDG_STATE_HOME");
-    let home = std::env::var_os("HOME");
-    default_state_path_with_env(namespace, xdg.as_deref(), home.as_deref())
+    stage_state_dir().join(format!("state-{}.json", sanitize_namespace(namespace)))
 }
 
 /// Resolve the effective state file path, preferring an explicit `--stage-state` path when given.
@@ -176,8 +183,8 @@ pub fn resolve_state_path(explicit: Option<&Path>, namespace: &str) -> PathBuf {
     }
 }
 
-/// Atomically write `state` to `path` via a unique sibling `.tmp.<pid>` file with `0o600`
-/// permissions (and `0o700` newly created parent directories on Unix), `sync_all()`, and `rename()`.
+/// Write `state` to `path` with [`local_sock::write_atomic`] (`0o600`), creating a missing
+/// parent directory `0o700` and refusing an untrusted one.
 pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), String> {
     if state.version != STAGE_STATE_VERSION {
         return Err(format!(
@@ -188,57 +195,10 @@ pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), Strin
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         local_sock::ensure_private_dir(parent, "stage state parent")?;
     }
-
-    let payload = serde_json::to_string_pretty(state)
+    let mut payload = serde_json::to_vec_pretty(state)
         .map_err(|e| format!("failed serializing stage state: {e}"))?;
-
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid stage state path {}", path.display()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res: io::Result<()> = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(payload.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed writing temporary stage state {}: {err}",
-            tmp_path.display()
-        ));
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed committing stage state {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-    // Sync the parent directory so the rename is durable across sudden power loss.
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+    payload.push(b'\n');
+    local_sock::write_atomic(path, &payload).map_err(|e| format!("failed saving stage state: {e}"))
 }
 
 /// Rename a malformed state file aside to `<path>.corrupt.<unix_secs>` so a bad edit or crash
@@ -265,20 +225,19 @@ pub fn quarantine_corrupt_state(path: &Path) -> Result<PathBuf, String> {
 
 /// Load a v1 [`StageStateFile`] from `path` with structured error classification.
 ///
-/// Opens non-blockingly without following symlinks, refuses non-regular files and files over
-/// [`MAX_STATE_FILE_BYTES`], and opportunistically sweeps stale sibling `.tmp.*` files.
+/// Reads with [`local_sock::read_bounded`] (regular files up to [`MAX_STATE_FILE_BYTES`], never
+/// blocking on a FIFO) and opportunistically sweeps stale sibling `.tmp.*` files.
 pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, LoadStateError> {
     local_sock::sweep_stale_tmp_files(path, STALE_TMP_AGE);
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
+    let bytes = match local_sock::read_bounded(path, MAX_STATE_FILE_BYTES) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Err(LoadStateError::Corrupt {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            })
+        }
         Err(e) => {
             return Err(LoadStateError::Io {
                 path: path.to_path_buf(),
@@ -286,38 +245,6 @@ pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, 
             })
         }
     };
-    let meta = file.metadata().map_err(|e| LoadStateError::Io {
-        path: path.to_path_buf(),
-        detail: e.to_string(),
-    })?;
-    if !meta.is_file() {
-        return Err(LoadStateError::Io {
-            path: path.to_path_buf(),
-            detail: "state path is not a regular file".to_owned(),
-        });
-    }
-    if meta.len() > MAX_STATE_FILE_BYTES {
-        return Err(LoadStateError::Corrupt {
-            path: path.to_path_buf(),
-            detail: format!(
-                "state file size {} exceeds {MAX_STATE_FILE_BYTES} bytes",
-                meta.len()
-            ),
-        });
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take(MAX_STATE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| LoadStateError::Io {
-            path: path.to_path_buf(),
-            detail: e.to_string(),
-        })?;
-    if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
-        return Err(LoadStateError::Corrupt {
-            path: path.to_path_buf(),
-            detail: format!("state file exceeded {MAX_STATE_FILE_BYTES} bytes during read"),
-        });
-    }
     let text = String::from_utf8(bytes).map_err(|e| LoadStateError::Corrupt {
         path: path.to_path_buf(),
         detail: format!("non-UTF-8 state JSON: {e}"),
@@ -430,10 +357,16 @@ pub fn match_restored_windows(
 
 /// Debounced dirty tracker for periodic autosaving without thrashing disk during drags,
 /// bounded by `max_wait` so sustained activity still persists regularly.
+///
+/// State stays dirty from the first [`Self::mark_dirty`] until [`Self::mark_saved`], so a save
+/// that fails is retried by the next mutation's save or the exit flush instead of being lost.
 #[derive(Clone, Debug)]
 pub struct StateAutosave {
     debounce: Duration,
     max_wait: Duration,
+    /// Unsaved mutations exist.
+    dirty: bool,
+    /// The pending save's schedule: first and latest mutation since the last due save.
     first_dirty: Option<Instant>,
     dirty_since: Option<Instant>,
 }
@@ -458,6 +391,7 @@ impl StateAutosave {
         Self {
             debounce,
             max_wait: DEFAULT_AUTOSAVE_MAX_WAIT.max(debounce),
+            dirty: false,
             first_dirty: None,
             dirty_since: None,
         }
@@ -465,20 +399,22 @@ impl StateAutosave {
 
     /// Record a state mutation at `now`, restarting the debounce timer (keeping `first_dirty`).
     pub fn mark_dirty(&mut self, now: Instant) {
+        self.dirty = true;
         if self.first_dirty.is_none() {
             self.first_dirty = Some(now);
         }
         self.dirty_since = Some(now);
     }
 
-    /// Whether unsaved mutations are currently pending.
+    /// Whether unsaved mutations are pending, including ones whose save came due and failed.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty_since.is_some()
+        self.dirty
     }
 
-    /// Clear the dirty flag (e.g. after an explicit save or clean shutdown save).
+    /// Record a successful save: nothing is pending any more.
     pub fn mark_saved(&mut self) {
+        self.dirty = false;
         self.first_dirty = None;
         self.dirty_since = None;
     }
@@ -494,8 +430,9 @@ impl StateAutosave {
         })
     }
 
-    /// Return `true` (and clear the dirty flag) once `now` is at least `debounce` past the last
-    /// [`Self::mark_dirty`] call, or `max_wait` past the first unsaved mutation.
+    /// Return `true` once `now` is at least `debounce` past the last [`Self::mark_dirty`] call,
+    /// or `max_wait` past the first one, and clear the schedule so it fires once. The state stays
+    /// dirty until the caller's save succeeds and calls [`Self::mark_saved`].
     pub fn take_if_due(&mut self, now: Instant) -> bool {
         let Some(since) = self.dirty_since else {
             return false;
@@ -564,7 +501,9 @@ mod tests {
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "glyph-host-state-store-test-{}-{tag}-{seq}",
             std::process::id()
@@ -602,26 +541,35 @@ mod tests {
     }
 
     #[test]
-    fn default_and_resolve_state_path_follow_xdg_and_home_fallbacks() {
+    fn stage_state_dir_follows_xdg_then_platform_home_then_per_uid_temp() {
         let xdg = OsString::from("/var/xdg-state");
         let home = OsString::from("/var/example-user");
-        let p_xdg = default_state_path_with_env("my-ns", Some(&xdg), Some(&home));
+        for is_macos in [false, true] {
+            assert_eq!(
+                stage_state_dir_from(Some(&xdg), Some(&home), is_macos),
+                PathBuf::from("/var/xdg-state/glyph-stage")
+            );
+        }
+        // The Linux path is the one existing state files live at; it must not move.
         assert_eq!(
-            p_xdg,
-            PathBuf::from("/var/xdg-state/glyph-stage/state-my-ns.json")
+            stage_state_dir_from(None, Some(&home), false),
+            PathBuf::from("/var/example-user/.local/state/glyph-stage")
+        );
+        assert_eq!(
+            stage_state_dir_from(None, Some(&home), true),
+            PathBuf::from("/var/example-user/Library/Application Support/glyph-stage")
+        );
+        let fallback = stage_state_dir_from(Some(OsStr::new("")), None, false);
+        assert_eq!(fallback.parent(), Some(std::env::temp_dir().as_path()));
+        #[cfg(unix)]
+        assert_eq!(
+            fallback.file_name().unwrap().to_str().unwrap(),
+            format!("glyph-stage-uid-{}", local_sock::current_euid())
         );
 
-        let p_home = default_state_path_with_env("../evil", None, Some(&home));
-        assert_eq!(
-            p_home.parent().unwrap(),
-            Path::new("/var/example-user/.local/state/glyph-stage")
-        );
-        assert!(p_home
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("state-"));
+        let p = default_state_path("../evil");
+        assert_eq!(p.parent(), Some(stage_state_dir().as_path()));
+        assert_eq!(p.file_name().unwrap(), "state-__evil.json");
 
         let explicit = Path::new("/custom/stage.json");
         assert_eq!(resolve_state_path(Some(explicit), "ignored"), explicit);
@@ -741,6 +689,7 @@ mod tests {
         auto.mark_dirty(t0 + Duration::from_millis(700));
         assert!(!auto.take_if_due(t0 + Duration::from_millis(1200)));
         assert!(auto.take_if_due(t0 + Duration::from_millis(1700)));
+        auto.mark_saved();
         assert!(!auto.is_dirty());
         assert!(!auto.take_if_due(t0 + Duration::from_secs(5)));
 
@@ -763,6 +712,29 @@ mod tests {
             auto.take_if_due(t0 + Duration::from_secs(10)),
             "autosave must flush at max_wait even under continuous edits"
         );
+    }
+
+    #[test]
+    fn state_autosave_keeps_a_failed_save_pending_until_one_succeeds() {
+        let mut auto = StateAutosave::new();
+        let t0 = Instant::now();
+        auto.mark_dirty(t0);
+        let due = t0 + DEFAULT_AUTOSAVE_DEBOUNCE;
+        assert!(auto.take_if_due(due));
+
+        // The save failed (no mark_saved): still dirty, so the exit flush writes it, but not
+        // rescheduled, so a failing disk is not retried in a loop.
+        assert!(auto.is_dirty());
+        assert_eq!(auto.next_deadline(), None);
+        assert!(!auto.take_if_due(due + Duration::from_secs(60)));
+
+        // The next mutation schedules a fresh save that includes the lost one.
+        let t1 = due + Duration::from_secs(60);
+        auto.mark_dirty(t1);
+        assert_eq!(auto.next_deadline(), Some(t1 + DEFAULT_AUTOSAVE_DEBOUNCE));
+        assert!(auto.take_if_due(t1 + DEFAULT_AUTOSAVE_DEBOUNCE));
+        auto.mark_saved();
+        assert!(!auto.is_dirty());
     }
 
     #[test]

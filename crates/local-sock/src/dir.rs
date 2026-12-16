@@ -1,4 +1,5 @@
-//! Hardened directory verification/creation and stale-temp-file sweeping.
+//! Hardened directory verification/creation, atomic private file writes, bounded reads, and
+//! stale-temp-file sweeping.
 //!
 //! Three policies live here, all normalizing relative paths against CWD, rejecting `..`
 //! traversal components, validating every ancestor component (including canonicalizing any
@@ -20,9 +21,10 @@
 //!   with `(mode & 0o002) == 0` (allowing `0775` user-private-group dirs) or a root-owned sticky
 //!   directory (`/tmp`, including macOS root-owned symlink `/tmp -> private/tmp`).
 
-use std::fs::{self, DirBuilder};
-use std::io::{self, ErrorKind};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
@@ -32,7 +34,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(unix)]
 use crate::creds::current_euid;
@@ -629,6 +631,108 @@ pub fn ensure_trusted_output_parent(dir: &Path, label: &str) -> Result<(), Strin
     verify_output_parent_leaf(&clean, label)
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Replaces `path` with `bytes` atomically: writes a sibling `<file>.tmp.<pid>.<seq>` created
+/// `0o600` with `O_CREAT | O_EXCL`, syncs it, renames it over `path`, then syncs the parent
+/// directory. Readers see the old contents or the new, never a partial file.
+///
+/// Refuses to replace a symlink or a non-regular file at `path` (a dotfiles-managed link stays a
+/// link). The caller verifies the parent directory first; this function does not.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid file path {}", path.display()),
+            )
+        })?;
+    check_replaceable(path)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+    let written = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, path)
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            err.kind(),
+            format!("writing {}: {err}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Ok when `path` is missing or a regular file; [`ErrorKind::InvalidInput`] when it is a
+/// symlink or anything else, which [`write_atomic`] refuses to replace.
+pub fn check_replaceable(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing to replace symlink {}", path.display()),
+        )),
+        Ok(meta) if !meta.is_file() => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing to replace non-regular file {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads all of the regular file at `path`, refusing anything over `max_bytes`.
+///
+/// Opens with `O_NONBLOCK` and checks the opened descriptor, so a FIFO, socket, device or
+/// directory is refused ([`ErrorKind::InvalidInput`]) without blocking, and a file that is or
+/// grows too large is refused ([`ErrorKind::InvalidData`]) without reading past `max_bytes + 1`.
+/// Symlinks are followed. A missing file is [`ErrorKind::NotFound`].
+pub fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let too_big = || {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        )
+    };
+    if meta.len() > max_bytes {
+        return Err(too_big());
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(too_big());
+    }
+    Ok(buf)
+}
+
 /// Best-effort sweep of stale atomic-write `<file>.tmp.*` siblings older than `max_age`.
 pub fn sweep_stale_tmp_files(path: &Path, max_age: Duration) {
     let (Some(parent), Some(base_name)) = (
@@ -920,5 +1024,86 @@ mod tests {
         let link = scratch.0.join("out-link");
         symlink(&upg, &link).expect("symlink");
         assert!(ensure_trusted_output_parent(&link, "capture").is_err());
+    }
+
+    #[test]
+    fn write_atomic_replaces_private_file_and_refuses_symlink_or_dir() {
+        let scratch = Scratch::new("atomic");
+        let path = scratch.0.join("state.json");
+
+        write_atomic(&path, b"one").expect("first write");
+        write_atomic(&path, b"two").expect("second write replaces");
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let names: Vec<_> = fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("state.json")]);
+
+        // A symlinked leaf stays a link and its target is untouched.
+        let target = scratch.0.join("dotfiles-config.json");
+        fs::write(&target, b"keep").unwrap();
+        let link = scratch.0.join("config.json");
+        symlink(&target, &link).unwrap();
+        let err = write_atomic(&link, b"new").expect_err("symlink leaf refused");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+        let dir_leaf = scratch.0.join("dir-leaf");
+        fs::create_dir(&dir_leaf).unwrap();
+        assert_eq!(
+            write_atomic(&dir_leaf, b"x").expect_err("dir leaf").kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // A failed write leaves no temporary behind.
+        let missing_parent = scratch.0.join("absent").join("f.json");
+        assert!(write_atomic(&missing_parent, b"x").is_err());
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn read_bounded_reads_regular_files_and_refuses_fifo_and_oversize() {
+        let scratch = Scratch::new("bounded");
+        let file = scratch.0.join("f");
+        fs::write(&file, b"12345678").unwrap();
+        assert_eq!(read_bounded(&file, 8).unwrap(), b"12345678");
+        assert_eq!(
+            read_bounded(&file, 7).expect_err("oversize").kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_bounded(&scratch.0.join("absent"), 8)
+                .expect_err("missing")
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            read_bounded(&scratch.0, 8).expect_err("dir").kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // A FIFO with no writer would block a plain open; this must return at once.
+        let fifo = scratch.0.join("fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path for `mkfifo(3)`.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_bounded(&fifo, 8).expect_err("fifo").kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Symlinks are followed (a dotfiles-managed config is read through its link).
+        let link = scratch.0.join("link");
+        symlink(&file, &link).unwrap();
+        assert_eq!(read_bounded(&link, 8).unwrap(), b"12345678");
     }
 }

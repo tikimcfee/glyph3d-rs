@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::creds::{current_euid, verify_peer_uid};
 use crate::dir::ensure_socket_parent;
@@ -71,41 +71,6 @@ pub fn lock_file_path(socket_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Policy controlling how [`SocketLock::acquire`] opens and locks `<socket>.lock`.
-#[derive(Clone, Copy, Debug)]
-pub struct LockOptions {
-    /// Mode used when creating a new `<socket>.lock` file.
-    pub mode: u32,
-    /// Optional bounded retry window on `WouldBlock` (e.g. waiting out a forked child's `exec`).
-    pub retry_window: Duration,
-    /// When `true`, an existing lock file is opened read-only first (so `flock` still works on a
-    /// pre-existing `0644` lock file owned by another uid such as a prior `sudo` run).
-    pub allow_readonly_existing: bool,
-}
-
-impl LockOptions {
-    /// Private `0o600` lock with immediate non-blocking `flock`.
-    #[must_use]
-    pub const fn private() -> Self {
-        Self {
-            mode: 0o600,
-            retry_window: Duration::ZERO,
-            allow_readonly_existing: false,
-        }
-    }
-
-    /// Wall-compatible `0o644` lock with read-only fallback on existing lock files and a 100 ms
-    /// retry window for forked children about to `exec`.
-    #[must_use]
-    pub const fn wall_compat() -> Self {
-        Self {
-            mode: 0o644,
-            retry_window: Duration::from_millis(100),
-            allow_readonly_existing: true,
-        }
-    }
-}
-
 /// Advisory exclusive `flock(2)` guard on `<socket>.lock`.
 ///
 /// The lock file itself is never unlinked on drop so concurrent binders always contend on the
@@ -116,43 +81,25 @@ pub struct SocketLock {
 }
 
 impl SocketLock {
-    /// Acquires an exclusive non-blocking `flock(2)` on `<socket_path>.lock`.
+    /// Acquires an exclusive non-blocking `flock(2)` on `<socket_path>.lock`, creating it `0o600`.
     ///
     /// Always passes `O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` and verifies `is_file()` before
     /// locking, so symlinks, FIFOs, and directories at `<socket>.lock` are refused without
     /// blocking and child processes do not inherit the lock descriptor across `exec`.
-    pub fn acquire(socket_path: &Path, opts: LockOptions) -> Result<Self, BindError> {
+    pub fn acquire(socket_path: &Path) -> Result<Self, BindError> {
         let lock_path = lock_file_path(socket_path);
-        let open_flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        let file = if opts.allow_readonly_existing {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(open_flags)
-                .open(&lock_path)
-                .or_else(|err| match err.kind() {
-                    ErrorKind::NotFound => OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .write(true)
-                        .mode(opts.mode)
-                        .custom_flags(open_flags)
-                        .open(&lock_path),
-                    _ => Err(err),
-                })
-        } else {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(opts.mode)
-                .custom_flags(open_flags)
-                .open(&lock_path)
-        }
-        .map_err(|source| BindError::Lock {
-            path: lock_path.clone(),
-            source,
-        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&lock_path)
+            .map_err(|source| BindError::Lock {
+                path: lock_path.clone(),
+                source,
+            })?;
 
         let meta = file.metadata().map_err(|source| BindError::Lock {
             path: lock_path.clone(),
@@ -164,15 +111,8 @@ impl SocketLock {
                 source: io::Error::new(ErrorKind::InvalidInput, "lock path is not a regular file"),
             });
         }
-        if !opts.allow_readonly_existing {
-            let _ = file.set_permissions(fs::Permissions::from_mode(opts.mode));
-        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
 
-        let deadline = if opts.retry_window.is_zero() {
-            None
-        } else {
-            Some(Instant::now() + opts.retry_window)
-        };
         loop {
             // SAFETY: `file` owns an open descriptor and `LOCK_EX | LOCK_NB` is a valid `flock` op.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -180,22 +120,20 @@ impl SocketLock {
                 return Ok(Self { _file: file });
             }
             let err = io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == ErrorKind::WouldBlock {
-                if deadline.is_some_and(|d| Instant::now() < d) {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
+            match err.kind() {
+                ErrorKind::Interrupted => continue,
+                ErrorKind::WouldBlock => {
+                    return Err(BindError::AlreadyRunning {
+                        path: socket_path.to_path_buf(),
+                    })
                 }
-                return Err(BindError::AlreadyRunning {
-                    path: socket_path.to_path_buf(),
-                });
+                _ => {
+                    return Err(BindError::Lock {
+                        path: lock_path,
+                        source: err,
+                    })
+                }
             }
-            return Err(BindError::Lock {
-                path: lock_path,
-                source: err,
-            });
         }
     }
 }
@@ -205,8 +143,6 @@ impl SocketLock {
 pub struct BindOptions {
     /// UID required to own the socket's `0700` parent directory.
     pub owner_uid: u32,
-    /// Advisory lock policy for `<socket>.lock`.
-    pub lock: LockOptions,
     /// Maximum wait when probing an existing pre-lock socket for liveness.
     pub probe_timeout: Duration,
 }
@@ -215,7 +151,6 @@ impl Default for BindOptions {
     fn default() -> Self {
         Self {
             owner_uid: current_euid(),
-            lock: LockOptions::private(),
             probe_timeout: Duration::from_secs(1),
         }
     }
@@ -324,7 +259,7 @@ impl BoundSocket {
             }
         }
 
-        let lock = SocketLock::acquire(&socket_path, opts.lock)?;
+        let lock = SocketLock::acquire(&socket_path)?;
 
         match fs::symlink_metadata(&socket_path) {
             Ok(meta) => {
@@ -1011,13 +946,11 @@ mod tests {
     fn socket_lock_rejects_directory_and_fifo_without_blocking() {
         let scratch = Scratch::new("badlock");
 
-        // Directory at `<sock>.lock` must be rejected by both private and wall_compat policies.
+        // A directory at `<sock>.lock` must be rejected.
         let sock_dir = scratch.0.join("dir.sock");
         fs::create_dir(lock_file_path(&sock_dir)).expect("mkdir lock");
-        for opts in [LockOptions::private(), LockOptions::wall_compat()] {
-            let err = SocketLock::acquire(&sock_dir, opts).expect_err("dir lock must fail");
-            assert!(matches!(err, BindError::Lock { .. }), "got {err:?}");
-        }
+        let err = SocketLock::acquire(&sock_dir).expect_err("dir lock must fail");
+        assert!(matches!(err, BindError::Lock { .. }), "got {err:?}");
 
         // FIFO at `<sock>.lock` must be rejected immediately without blocking on O_RDONLY.
         let sock_fifo = scratch.0.join("fifo.sock");
@@ -1029,10 +962,8 @@ mod tests {
         // SAFETY: `c_fifo` is a valid NUL-terminated path for `mkfifo(3)`.
         let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
         assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
-        for opts in [LockOptions::private(), LockOptions::wall_compat()] {
-            let err = SocketLock::acquire(&sock_fifo, opts).expect_err("fifo lock must fail");
-            assert!(matches!(err, BindError::Lock { .. }), "got {err:?}");
-        }
+        let err = SocketLock::acquire(&sock_fifo).expect_err("fifo lock must fail");
+        assert!(matches!(err, BindError::Lock { .. }), "got {err:?}");
     }
 
     #[cfg(target_os = "linux")]

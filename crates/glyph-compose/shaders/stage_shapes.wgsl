@@ -129,8 +129,14 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     out.p = p;
     out.world = world.xyz / world.w;
     out.half_size = half;
-    out.fill = inst.fill;
-    out.border = inst.border;
+    if inst.style.w == MODE_HAZARD {
+        // Hazard mode mixes raw sRGB channels with dynamic alphas before calling `premul_out`.
+        out.fill = inst.fill;
+        out.border = inst.border;
+    } else {
+        out.fill = premul_out(inst.fill);
+        out.border = premul_out(inst.border);
+    }
     out.radii = r * vec4<f32>(
         corner_on(inst.corners, 8u),
         corner_on(inst.corners, 4u),
@@ -180,7 +186,7 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         // Fade where a grid cell shrinks toward a few pixels, and toward the plane's edge.
         let fade = clamp(1.0 - max(fwg.x, fwg.y) / (0.2 * spacing), 0.0, 1.0);
         let edge = clamp(1.0 - length(in.p / in.half_size), 0.0, 1.0);
-        let c = premul_out(in.fill) * line * fade * edge * clamp(draw.params.x, 0.0, 1.0);
+        let c = in.fill * line * fade * edge * clamp(draw.params.x, 0.0, 1.0);
         if c.a <= 1.0 / 1024.0 {
             discard;
         }
@@ -310,9 +316,7 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
     if in.border_width > 0.0 && in.border.a > 0.0 {
         border_mix = clamp(0.5 + (d + in.border_width) / aa, 0.0, 1.0);
     }
-    let fill = premul_out(in.fill);
-    let border = premul_out(in.border);
-    let c = mix(fill, border, border_mix) * outer * clamp(draw.params.x, 0.0, 1.0);
+    let c = mix(in.fill, in.border, border_mix) * outer * clamp(draw.params.x, 0.0, 1.0);
     if c.a <= 1.0 / 1024.0 {
         discard;
     }

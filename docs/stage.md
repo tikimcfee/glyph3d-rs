@@ -77,8 +77,8 @@ term-session / termd-client ────────────┘
     stage ABI check (`glyph-compose/src/renderer/reload.rs`) before it reaches the
     GPU, so a bad edit leaves the live pipelines as they were.
   - *Tier 2 (opt-in dev `cdylib`):* `plugin.rs` (`UiPluginHost`, disabled by default;
-    opt in with `--stage-dev-plugins` + `--stage-plugin-dir` / `--stage-ui-plugin` or
-    `GLYPH_STAGE_DEV_PLUGINS=1`) verifies allowlisted directory ownership (with
+    opt in with `--stage-dev-plugins` + `--stage-plugin-dir` / `--stage-ui-plugin`;
+    no environment variable turns it on, so apps Stage launches cannot inherit it) verifies allowlisted directory ownership (with
     private-group checks on `g+w` and pre-canonicalization symlink validation) and
     `O_NOFOLLOW` regular-file metadata, copies bytes from the open fd into a private
     `0700` per-PID staging dir with a post-copy `fstat` race check, bounds-checks the

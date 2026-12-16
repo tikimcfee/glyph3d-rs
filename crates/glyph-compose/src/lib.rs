@@ -4,7 +4,7 @@
 //! - [`frame`]: [`ComposeFrame`], what one output draws (window slabs, HUD layers, drag hint).
 //! - [`batch`]: plain GPU records and builders (draw uniforms, SDF shapes, Slug cells/text).
 //! - [`fonts`]: font discovery for the shared `glyph-font` atlas.
-//! - [`shaders`]: the three stage shaders, embedded.
+//! - [`shaders`]: the four stage shaders, embedded.
 //! - `renderer` (feature `wgpu`): [`StageCompositor`], the GPU backend.
 
 pub mod batch;
@@ -24,6 +24,8 @@ pub mod shaders {
     pub const STAGE_QUAD_WGSL: &str = include_str!("../shaders/stage_quad.wgsl");
     /// 3D Slug text and terminal cells from `glyph-font`'s atlas.
     pub const STAGE_CELLS_WGSL: &str = include_str!("../shaders/stage_cells.wgsl");
+    /// Fast 1-sample cached-glyph and fill shader sampling the Slug-baked `R8Unorm` coverage atlas.
+    pub const STAGE_CELLS_CACHED_WGSL: &str = include_str!("../shaders/stage_cells_cached.wgsl");
 
     #[cfg(test)]
     mod tests {
@@ -70,7 +72,16 @@ pub mod shaders {
             );
         }
 
-        /// The three shaders share one `Draw` uniform layout: a drift in one breaks the others'
+        #[test]
+        fn stage_cells_cached_wgsl_validates() {
+            validate("stage_cells_cached.wgsl", super::STAGE_CELLS_CACHED_WGSL);
+            assert_eq!(
+                entry_points(super::STAGE_CELLS_CACHED_WGSL),
+                ["vs_cell_cached", "fs_cell_cached"]
+            );
+        }
+
+        /// All four shaders share one `Draw` uniform layout: a drift in one breaks the others'
         /// dynamic-offset slot silently, so hold the field list equal.
         #[test]
         fn draw_uniform_struct_is_identical_across_shaders() {
@@ -87,6 +98,7 @@ pub mod shaders {
             assert_eq!(shapes.len(), 8, "{shapes:?}");
             assert_eq!(shapes, fields(super::STAGE_QUAD_WGSL));
             assert_eq!(shapes, fields(super::STAGE_CELLS_WGSL));
+            assert_eq!(shapes, fields(super::STAGE_CELLS_CACHED_WGSL));
             // Pin Rust-side field offsets to match WGSL struct Draw.
             use crate::batch::DrawUniform;
             assert_eq!(std::mem::offset_of!(DrawUniform, view_proj), 0);
@@ -97,12 +109,104 @@ pub mod shaders {
             assert_eq!(std::mem::offset_of!(DrawUniform, color), 224);
             assert_eq!(std::mem::offset_of!(DrawUniform, params), 240);
         }
+
+        /// `MODE_HAZARD` in `stage_shapes.wgsl` mixes raw sRGB `in.fill`/`in.border` with dynamic
+        /// alphas before calling `premul_out` in `fs_shape`. `vs_shape` must skip `premul_out` on
+        /// the hazard branch (avoiding double sRGB EOTF) while hoisting it for rect/grid modes.
+        #[test]
+        fn stage_shapes_hazard_mode_avoids_double_premul() {
+            fn count_calls(block: &naga::Block, target: naga::Handle<naga::Function>) -> usize {
+                let mut total = 0;
+                for stmt in block.iter() {
+                    match stmt {
+                        naga::Statement::Call { function, .. } if *function == target => {
+                            total += 1;
+                        }
+                        naga::Statement::Block(inner) => total += count_calls(inner, target),
+                        naga::Statement::If { accept, reject, .. } => {
+                            total += count_calls(accept, target) + count_calls(reject, target);
+                        }
+                        naga::Statement::Switch { cases, .. } => {
+                            for c in cases {
+                                total += count_calls(&c.body, target);
+                            }
+                        }
+                        naga::Statement::Loop {
+                            body, continuing, ..
+                        } => {
+                            total += count_calls(body, target) + count_calls(continuing, target);
+                        }
+                        _ => {}
+                    }
+                }
+                total
+            }
+
+            let module = naga::front::wgsl::parse_str(super::STAGE_SHAPES_WGSL).expect("parses");
+            let premul = module
+                .functions
+                .iter()
+                .find_map(|(h, f)| (f.name.as_deref() == Some("premul_out")).then_some(h))
+                .expect("premul_out helper exists");
+            let vs = module
+                .entry_points
+                .iter()
+                .find(|e| e.name == "vs_shape")
+                .expect("vs_shape entry point");
+            let fs = module
+                .entry_points
+                .iter()
+                .find(|e| e.name == "fs_shape")
+                .expect("fs_shape entry point");
+
+            let vs_top_level_calls = vs
+                .function
+                .body
+                .iter()
+                .filter(
+                    |s| matches!(s, naga::Statement::Call { function, .. } if *function == premul),
+                )
+                .count();
+            assert_eq!(
+                vs_top_level_calls, 0,
+                "vs_shape must not call premul_out unconditionally (MODE_HAZARD expects raw sRGB)"
+            );
+            let vs_has_guarded_hoist = vs.function.body.iter().any(|s| match s {
+                naga::Statement::If { accept, reject, .. } => {
+                    count_calls(accept, premul) == 0 && count_calls(reject, premul) == 2
+                }
+                _ => false,
+            });
+            assert!(
+                vs_has_guarded_hoist,
+                "vs_shape must hoist premul_out for fill/border only outside MODE_HAZARD"
+            );
+
+            let fs_top_level_calls = fs
+                .function
+                .body
+                .iter()
+                .filter(
+                    |s| matches!(s, naga::Statement::Call { function, .. } if *function == premul),
+                )
+                .count();
+            assert_eq!(
+                fs_top_level_calls, 0,
+                "fs_shape rect path must use vertex-hoisted fill/border instead of calling premul_out"
+            );
+            assert!(
+                count_calls(&fs.function.body, premul) > 0,
+                "fs_shape MODE_HAZARD branch must apply premul_out once"
+            );
+        }
     }
 }
 
 pub use batch::{CellInstance, DrawUniform, ShapeInstance, StageFont};
 pub use camera::{StageCamera, DEFAULT_Z_MAX, DEFAULT_Z_MIN};
-pub use frame::{ComposeFrame, HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw};
+pub use frame::{
+    ComposeFrame, GlyphRenderMode, HudLayerDraw, SurfaceOverlay, WindowContent, WindowDraw,
+};
 #[cfg(feature = "wgpu")]
 pub use renderer::{
     ComposeStats, GpuMemoryStats, SceneDrawSlot, SceneDump, ShaderReloadReport, StageCompositor,
