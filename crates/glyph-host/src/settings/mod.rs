@@ -1,0 +1,459 @@
+//! Pure state machine for the native floating two-pane Stage Settings window.
+//!
+//! Coordinates category tabs (`Keybindings`, `Colors & Theme`, `Geometry & Layout`,
+//! `Behavior & Dock`), floating header drag & viewport clamping, live keybinding recording via
+//! [`LiveKeyRecorder`], typed property editing (booleans, enums, floats with steppers/text input,
+//! colors with swatch/hex input), per-item/tab/global resets, and atomic Save via
+//! [`crate::live_config::StageLiveConfig`].
+
+use std::path::Path;
+
+use glam::Vec2;
+use glyph_port::{Modifiers, MouseButton};
+use glyph_ui::{
+    build_settings, settings_visible_rows, Color, DockSide, SettingsKeybindRow, SettingsModel,
+    SettingsPaneContent, SettingsPropertyRow, SettingsPropertyValue, SettingsRecorderModel,
+    SettingsSearchItem, SettingsSearchModel, SettingsStatusTone, SettingsTabItem, ThemeTokens,
+    UiDrawList, SETTINGS_DEFAULT_SIZE,
+};
+use glyph_wm::{Centering, NavigationMode, Rect2D};
+use winit::keyboard::{Key, KeyCode, NamedKey};
+use winit::window::CursorIcon;
+
+use crate::dock::{DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
+use crate::keybinds::{KeyChord, KeybindAction, KeybindRegistry, LiveKeyRecorder, RecorderStep};
+use crate::live_config::{resolve_theme_preset, StageLiveConfig};
+use crate::StageModKey;
+
+/// Category tabs shown in the left pane of the floating Settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    Keybindings,
+    Colors,
+    Geometry,
+    Behavior,
+}
+
+impl SettingsTab {
+    /// All tabs in sidebar display order.
+    pub const ALL: [Self; 4] = [
+        Self::Keybindings,
+        Self::Colors,
+        Self::Geometry,
+        Self::Behavior,
+    ];
+
+    /// Stable identifier used in hit-box IDs and `ControlCommand::SetSettingsWindow`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Keybindings => "keybindings",
+            Self::Colors => "colors",
+            Self::Geometry => "geometry",
+            Self::Behavior => "behavior",
+        }
+    }
+
+    /// Sidebar tab label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Keybindings => "Keybindings",
+            Self::Colors => "Colors & Theme",
+            Self::Geometry => "Geometry",
+            Self::Behavior => "Behavior & Dock",
+        }
+    }
+
+    /// Right-pane header title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Keybindings => "Keybindings",
+            Self::Colors => "Colors & Theme",
+            Self::Geometry => "Geometry & Layout",
+            Self::Behavior => "Behavior & Dock",
+        }
+    }
+
+    /// Right-pane subtitle explaining how to interact with this category.
+    #[must_use]
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Keybindings => {
+                "Click any shortcut badge to record with Ctrl, Alt, Shift, or Super live"
+            }
+            Self::Colors => "Theme preset, Stage canvas background, and UI token colors (#RRGGBB)",
+            Self::Geometry => "Column gaps, padding, 3D Z lifts, UI chrome sizes, and floor grid",
+            Self::Behavior => {
+                "Primary modifier, dock edge, width, collapse, minimap, centering, and easing"
+            }
+        }
+    }
+
+    /// Parse a tab name or alias (case-insensitive) for `SetSettingsWindow` or hit IDs.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keybindings" | "keybinds" | "keys" | "shortcuts" => Some(Self::Keybindings),
+            "colors" | "color" | "theme" | "appearance" => Some(Self::Colors),
+            "geometry" | "geom" | "layout" | "wm" => Some(Self::Geometry),
+            "behavior" | "behaviour" | "anim" | "animation" | "dock" | "stage" => {
+                Some(Self::Behavior)
+            }
+            _ => None,
+        }
+    }
+
+    /// Short category badge shown beside property rows inside unified search results.
+    #[must_use]
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Keybindings => "Keybind",
+            Self::Colors => "Colors",
+            Self::Geometry => "Geometry",
+            Self::Behavior => "Behavior",
+        }
+    }
+
+    /// Concise category tags matched only by prefix (length >= 3) so category queries like
+    /// `"keybind"`, `"color"`, `"theme"`, `"geom"`, or `"behavior"` work without introducing
+    /// cross-word fuzzy subsequence noise into unrelated searches such as `"dock"` or `"minimap"`.
+    #[must_use]
+    const fn category_tags(self) -> &'static [&'static str] {
+        match self {
+            Self::Keybindings => &["keybindings", "keybinds"],
+            Self::Colors => &["colors", "theme"],
+            Self::Geometry => &["geometry", "layout"],
+            Self::Behavior => &["behavior"],
+        }
+    }
+
+    fn item_count(self) -> usize {
+        match self {
+            Self::Keybindings => KeybindAction::ALL.len(),
+            Self::Colors | Self::Geometry | Self::Behavior => PropId::for_tab(self).len(),
+        }
+    }
+
+    fn total_searchable_count() -> usize {
+        Self::ALL.into_iter().map(Self::item_count).sum()
+    }
+}
+
+mod input;
+mod model;
+mod props;
+mod search;
+#[cfg(test)]
+mod tests;
+
+use props::*;
+pub use search::fuzzy_match_score;
+use search::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextEditState {
+    prop: PropId,
+    buffer: String,
+    has_error: bool,
+}
+
+/// Host action requested by [`SettingsWindow`] after handling an input event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsOutcome {
+    /// Event was ignored (no redraw needed).
+    Ignored,
+    /// Visual state inside Settings changed (redraw needed).
+    Redraw,
+    /// Settings window closed cleanly.
+    Closed,
+    /// Apply updated [`StageLiveConfig`] live (`persist: false`) or write to disk (`persist: true`).
+    ApplyConfig {
+        next: Box<StageLiveConfig>,
+        persist: bool,
+        /// Clear any boot-time CLI `--stage-mod` override (set only when the user explicitly
+        /// changed/reset `Primary Modifier`, `Reset Tab` on `Behavior`, or `Reset All`).
+        clear_cli_wm_mod: bool,
+    },
+}
+
+const MAX_SEARCH_QUERY_CHARS: usize = 64;
+
+/// Pure, headless-testable state machine for the native floating two-pane Settings window.
+#[derive(Clone, Debug)]
+pub struct SettingsWindow {
+    open: bool,
+    tab: SettingsTab,
+    origin: Option<Vec2>,
+    drag_offset: Option<Vec2>,
+    captured_buttons: Vec<MouseButton>,
+    scroll_offset: usize,
+    search_query: String,
+    search_focused: bool,
+    search_scope_all: bool,
+    recorder: Option<LiveKeyRecorder>,
+    editing: Option<TextEditState>,
+    dirty: bool,
+    status_text: String,
+    status_tone: SettingsStatusTone,
+    last_draw: Option<UiDrawList>,
+}
+
+impl Default for SettingsWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsWindow {
+    /// Create a closed Settings window with default category (`Keybindings`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            tab: SettingsTab::Keybindings,
+            origin: None,
+            drag_offset: None,
+            captured_buttons: Vec::new(),
+            scroll_offset: 0,
+            search_query: String::new(),
+            search_focused: false,
+            search_scope_all: true,
+            recorder: None,
+            editing: None,
+            dirty: false,
+            status_text: String::new(),
+            status_tone: SettingsStatusTone::Muted,
+            last_draw: None,
+        }
+    }
+
+    /// Whether the floating Settings window is currently visible.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Currently active left-pane category tab.
+    #[must_use]
+    pub const fn active_tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    /// Whether a keybinding is actively being recorded (captures all keyboard events before WM binds).
+    #[must_use]
+    pub const fn is_recording(&self) -> bool {
+        self.open && self.recorder.is_some()
+    }
+
+    /// Whether an inline numeric/hex property text editor is currently active.
+    #[must_use]
+    pub const fn is_editing_text(&self) -> bool {
+        self.open && self.editing.is_some()
+    }
+
+    /// Whether a floating window header drag is currently active.
+    #[must_use]
+    pub const fn is_dragging(&self) -> bool {
+        self.open && self.drag_offset.is_some()
+    }
+
+    /// Whether Settings currently holds an active pointer button capture or header drag.
+    #[must_use]
+    pub fn has_pointer_capture(&self) -> bool {
+        !self.captured_buttons.is_empty() || self.drag_offset.is_some()
+    }
+
+    /// Whether unsaved live edits exist since the last successful disk Save.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Current fuzzy search query text.
+    #[must_use]
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// Whether the search input box currently has active focus.
+    #[must_use]
+    pub const fn is_search_focused(&self) -> bool {
+        self.open && self.search_focused && self.recorder.is_none() && self.editing.is_none()
+    }
+
+    /// Whether a non-empty fuzzy search query is currently active.
+    #[must_use]
+    pub fn has_search_query(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    /// Whether a key press while Settings is open should be routed to Settings search
+    /// (without leaking into the terminal behind Settings).
+    #[must_use]
+    pub fn handles_search_key(
+        &self,
+        code: Option<KeyCode>,
+        logical: &Key,
+        text: Option<&str>,
+        mods: Modifiers,
+    ) -> bool {
+        if !self.open || self.is_recording() || self.is_editing_text() {
+            return false;
+        }
+        if mods.ctrl && !mods.alt && !mods.super_key {
+            return matches!(code, Some(KeyCode::KeyF | KeyCode::KeyU));
+        }
+        if mods.ctrl || mods.alt || mods.super_key {
+            return false;
+        }
+        if code == Some(KeyCode::Backspace)
+            || matches!(logical, Key::Named(NamedKey::Backspace))
+            || code == Some(KeyCode::Escape)
+            || matches!(logical, Key::Named(NamedKey::Escape))
+        {
+            return true;
+        }
+        extract_printable_text(logical, text).is_some()
+    }
+
+    /// Open the Settings window (keeping current tab & clamped position, ready to type search).
+    pub fn open(&mut self) {
+        self.open = true;
+        self.search_focused = true;
+    }
+
+    /// Open the Settings window directly on `tab` (clearing any stale query, ready to type search).
+    pub fn open_tab(&mut self, tab: SettingsTab) {
+        self.open = true;
+        self.search_focused = true;
+        let had_query = !self.search_query.is_empty();
+        self.search_query.clear();
+        self.search_scope_all = true;
+        if self.tab != tab || had_query {
+            self.tab = tab;
+            self.scroll_offset = 0;
+            self.recorder = None;
+            self.editing = None;
+        }
+    }
+
+    /// Close the Settings window and clear transient recording/editing/search/drag state.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.drag_offset = None;
+        self.captured_buttons.clear();
+        self.search_query.clear();
+        self.search_focused = false;
+        self.search_scope_all = true;
+        self.scroll_offset = 0;
+        self.recorder = None;
+        self.editing = None;
+        self.last_draw = None;
+    }
+
+    /// Close via a pointer click on the close button, keeping the left button latched until the
+    /// matching mouse release so no orphan button-up leaks to windows underneath.
+    fn close_from_pointer(&mut self) {
+        self.open = false;
+        self.drag_offset = None;
+        if !self.captured_buttons.contains(&MouseButton::Left) {
+            self.captured_buttons.push(MouseButton::Left);
+        }
+        self.search_query.clear();
+        self.search_focused = false;
+        self.search_scope_all = true;
+        self.scroll_offset = 0;
+        self.recorder = None;
+        self.editing = None;
+        self.last_draw = None;
+    }
+
+    /// Toggle visibility of the Settings window.
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    /// Clear transient drag, pointer capture, search focus, and live key recording on OS blur.
+    /// Returns `true` when visible state changed.
+    pub fn on_blur(&mut self) -> bool {
+        let mut changed = false;
+        self.drag_offset = None;
+        self.captured_buttons.clear();
+        if self.search_focused {
+            self.search_focused = false;
+            changed = true;
+        }
+        if self.recorder.take().is_some() {
+            self.set_status(
+                "Recording cancelled (window unfocused)",
+                SettingsStatusTone::Muted,
+            );
+            changed = true;
+        }
+        changed
+    }
+
+    /// Record the outcome of an explicit Save (`apply_live_config(next, true)`).
+    pub fn on_save_result(&mut self, result: Result<u64, String>, path: Option<&Path>) {
+        match result {
+            Ok(_) => {
+                self.dirty = false;
+                let dest = path
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("stage.json");
+                self.set_status(format!("Saved to {dest}"), SettingsStatusTone::Success);
+            }
+            Err(err) => {
+                self.set_status(format!("Save failed: {err}"), SettingsStatusTone::Error);
+            }
+        }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, tone: SettingsStatusTone) {
+        self.status_text = text.into();
+        self.status_tone = tone;
+    }
+
+    /// Current floating window rectangle clamped inside `viewport`.
+    #[must_use]
+    pub fn rect(&self, viewport: (f32, f32)) -> Rect2D {
+        let vw = if viewport.0.is_finite() {
+            viewport.0.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if viewport.1.is_finite() {
+            viewport.1.max(1.0)
+        } else {
+            1.0
+        };
+        let w = SETTINGS_DEFAULT_SIZE.0.min((vw - 40.0).max(240.0)).min(vw);
+        let h = SETTINGS_DEFAULT_SIZE.1.min((vh - 56.0).max(220.0)).min(vh);
+        let max_x = (vw - w).max(0.0);
+        let max_y = (vh - h).max(0.0);
+        let (x, y) = match self.origin {
+            Some(pos) => (pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)),
+            None => (((vw - w) * 0.5).max(0.0), ((vh - h) * 0.5).max(0.0)),
+        };
+        Rect2D::new(x, y, w, h)
+    }
+}
+
+fn extract_printable_text<'a>(logical: &'a Key, text: Option<&'a str>) -> Option<&'a str> {
+    text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+        .or_else(|| match logical {
+            Key::Named(NamedKey::Space) => Some(" "),
+            Key::Character(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
+                Some(s.as_str())
+            }
+            _ => None,
+        })
+}
