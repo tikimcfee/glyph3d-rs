@@ -283,10 +283,12 @@ pub fn build_dock_sidebar_with_capacities(
         return (dl, capacities);
     };
 
-    // Main sidebar panel background.
+    // Main sidebar panel background: opaque, because windows scroll under the dock. The HUD
+    // blends in linear light, so even 6% of a bright window shows through dark chrome as
+    // readable text.
     dl.rects.push(UiRect {
         rect: panel_rect,
-        fill: theme.bg_bar.0,
+        fill: theme.bg_bar.with_alpha(1.0).0,
         border: theme.border_subtle.0,
         border_width: safe_border(1.0, panel_rect),
         radius: 0.0,
