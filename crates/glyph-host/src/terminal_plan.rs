@@ -5,8 +5,9 @@
 //! The rules:
 //! - A window belongs to one terminal (`target`, `id`) for its whole life.
 //! - While its namespace is down a window waits in place, saying why. When the namespace is live
-//!   again it reattaches if termd still lists its terminal, and goes away if not. That is also
-//!   the only way a window leaves the saved layout other than the user closing it.
+//!   again it reattaches if termd still lists its terminal, and goes away if not. (A window
+//!   also leaves when the user closes it, and when its attached terminal exits:
+//!   `providers/terminal.rs` unregisters it.)
 //! - A window whose spawn could not run (termd down or missing) spawns again, once per
 //!   snapshot change, when its namespace is live; once attached it is like any other.
 //! - At boot, the first answer about the local namespace decides: live, it adopts what

@@ -174,23 +174,36 @@ impl StageApp {
             })
             .collect();
         let now = Instant::now();
-        let hidden_terminals: Vec<serde_json::Value> = self
-            .build_hidden_terminal_entries(now)
-            .into_iter()
-            .map(|h| {
-                serde_json::json!({
-                    "termd_id": h.termd_id,
-                    "title": h.title,
-                    "subtitle": h.subtitle,
-                    "kill_armed_progress": h.kill_armed_progress,
-                })
-            })
-            .collect();
+        // The dock's group list: each group with its state, and its terminals (folded groups
+        // list none), each saying whether it has a window.
+        let mut groups: Vec<serde_json::Value> = Vec::new();
+        for row in self.build_hidden_terminal_entries(now) {
+            if row.group.is_some() {
+                groups.push(serde_json::json!({
+                    "group": row.termd_id,
+                    "state": row.subtitle,
+                    "folded": row.group,
+                    "stop_armed_progress": row.kill_armed_progress,
+                    "terminals": [],
+                }));
+            } else if let Some(terms) = groups
+                .last_mut()
+                .and_then(|g| g["terminals"].as_array_mut())
+            {
+                terms.push(serde_json::json!({
+                    "key": row.termd_id,
+                    "title": row.title,
+                    "cwd": row.subtitle,
+                    "open": row.open,
+                    "kill_armed_progress": row.kill_armed_progress,
+                }));
+            }
+        }
         serde_json::json!({
             "active_output": self.wm.seat.active_output.map(|o| o.0),
             "keyboard_focus": self.wm.seat.keyboard_focus.map(|w| w.0),
             "debug_overlay": self.debug_overlay,
-            "hidden_terminals": hidden_terminals,
+            "groups": groups,
             "outputs": outputs,
         })
     }
