@@ -4,7 +4,7 @@
 //! bus would answer, push events, and wait on what the wall asked.
 //!
 //! What it serves:
-//! - `hello`, `events_subscribe` (answered, then a `connected` event), `focus_set`/`focus_clear`;
+//! - `hello`, `events_subscribe` (answered, then a `connected` event);
 //! - `rpc view` from [`FakeBus::set_view`] (hosts, `local`, `only` and `departed` applied as the
 //!   bus applies them), `rpc transcript` from [`FakeBus::set_transcript`], and any other `rpc`
 //!   from [`FakeBus::set_reply`] (default: `ok` with no data); transcripts and streams are keyed by
@@ -63,10 +63,7 @@ pub struct DaemonOptions {
     pub transcript_earlier: Option<PathBuf>,
     pub transcript_follow: Option<PathBuf>,
     pub down_flag: Option<PathBuf>,
-    pub reject_focus_flag: Option<PathBuf>,
-    pub hold_focus_flag: Option<PathBuf>,
     pub requests_log: Option<PathBuf>,
-    pub focus_log: Option<PathBuf>,
     pub rpc_errors: HashMap<String, String>,
 }
 
@@ -78,10 +75,7 @@ struct DaemonConfig {
     transcript_tail: Option<PathBuf>,
     transcript_earlier: Option<PathBuf>,
     transcript_follow: Option<PathBuf>,
-    reject_focus_flag: Option<PathBuf>,
-    hold_focus_flag: Option<PathBuf>,
     requests_log: Option<PathBuf>,
-    focus_log: Option<PathBuf>,
     rpc_errors: HashMap<String, String>,
 }
 
@@ -96,7 +90,6 @@ struct State {
     transcripts: HashMap<String, VecDeque<Result<TranscriptResponse, String>>>,
     replies: HashMap<String, VecDeque<Result<serde_json::Value, String>>>,
     requests: Vec<Recorded>,
-    focus: Vec<ControlOp>,
     subscribers: Vec<(u64, Arc<Mutex<UnixStream>>, Vec<String>)>,
     conns: Vec<UnixStream>,
     hold: bool,
@@ -381,11 +374,6 @@ impl FakeBus {
             .collect()
     }
 
-    /// Every `focus_set`/`focus_clear` the wall sent so far.
-    pub fn focus_ops(&self) -> Vec<ControlOp> {
-        self.inner.lock().focus.clone()
-    }
-
     /// How many connections subscribed to events right now.
     pub fn subscriber_count(&self) -> usize {
         self.inner.lock().subscribers.len()
@@ -537,37 +525,15 @@ fn serve_control(inner: &Arc<Inner>, conn: UnixStream) {
     };
     let writer = Arc::new(Mutex::new(conn.try_clone().expect("fake bus clone")));
     let reader = BufReader::new(conn);
-    let mut saw_hello = false;
-    let mut client_name = String::new();
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let Ok(req) = serde_json::from_str::<ControlRequest>(&line) else {
             continue;
         };
-        if let ControlOp::Hello { ref client } = req.op {
-            saw_hello = true;
-            client_name.clone_from(client);
-        }
         handle_request(inner, id, &writer, req);
         inner.notify();
     }
-    let disconnect_log = {
-        let mut st = inner.lock();
-        st.subscribers.retain(|(c, _, _)| *c != id);
-        let was_up = st.up && !inner.stopped.load(Ordering::SeqCst);
-        if saw_hello && was_up {
-            st.daemon.focus_log.clone()
-        } else {
-            None
-        }
-    };
-    if let Some(path) = disconnect_log {
-        append_jsonl(
-            inner,
-            Some(&path),
-            &serde_json::json!({ "op": "disconnect", "client": client_name }),
-        );
-    }
+    inner.lock().subscribers.retain(|(c, _, _)| *c != id);
     inner.notify();
 }
 
@@ -802,7 +768,6 @@ fn handle_request(
                     capabilities: [
                         "rpc",
                         "events",
-                        "focus",
                         "transcript",
                         "events_unsubscribe",
                         "roster",
@@ -877,51 +842,14 @@ fn handle_request(
             );
             send(writer, &line);
         }
-        op @ (ControlOp::FocusSet { .. } | ControlOp::FocusClear { .. }) => {
-            let is_focus_set = matches!(op, ControlOp::FocusSet { .. });
-            let (req_log, focus_log, reject_flag, hold_flag) = {
-                let st = inner.lock();
-                (
-                    st.daemon.requests_log.clone(),
-                    st.daemon.focus_log.clone(),
-                    st.daemon.reject_focus_flag.clone(),
-                    st.daemon.hold_focus_flag.clone(),
-                )
+        ControlOp::FocusSet { .. } | ControlOp::FocusClear { .. } => {
+            let resp = ControlResponse {
+                id,
+                ok: false,
+                error: "focus is not served".into(),
+                ..ControlResponse::default()
             };
-            let reject = is_focus_set && reject_flag.as_ref().is_some_and(|p| p.exists());
-            let hold = hold_flag.as_ref().is_some_and(|p| p.exists());
-            let mut rec = serde_json::to_value(&op).unwrap_or(serde_json::Value::Null);
-            if reject {
-                if let Some(map) = rec.as_object_mut() {
-                    map.insert("rejected".into(), serde_json::Value::Bool(true));
-                }
-            }
-            let maybe_send = {
-                let mut st = inner.lock();
-                st.focus.push(op);
-                let resp = if reject {
-                    ControlResponse {
-                        id,
-                        ok: false,
-                        error: "focus rejected (smoke)".into(),
-                        ..ControlResponse::default()
-                    }
-                } else {
-                    ok(&st, None)
-                };
-                let line = reply_line(&resp);
-                if hold {
-                    st.held.push((Arc::clone(writer), line));
-                    None
-                } else {
-                    Some(line)
-                }
-            };
-            append_jsonl(inner, req_log.as_ref(), &rec);
-            append_jsonl(inner, focus_log.as_ref(), &rec);
-            if let Some(line) = maybe_send {
-                send(writer, &line);
-            }
+            send(writer, &reply_line(&resp));
         }
         ControlOp::Rpc {
             target,
@@ -1417,17 +1345,6 @@ fn poll_events_once(inner: &Arc<Inner>, events_path: &Path, offset: &mut u64) {
     }
 }
 
-fn flush_held_focus_if_released(inner: &Arc<Inner>) {
-    let hold_flag = inner.lock().daemon.hold_focus_flag.clone();
-    if hold_flag.as_ref().is_some_and(|p| p.exists()) {
-        return;
-    }
-    let held = std::mem::take(&mut inner.lock().held);
-    for (w, line) in held {
-        send(&w, &line);
-    }
-}
-
 /// Runs the standalone fake bus daemon until `stop` becomes true (for `fake-bus` binary).
 pub fn run_daemon(opts: DaemonOptions, stop: &AtomicBool) -> Result<(), String> {
     let inner = make_daemon_inner(&opts);
@@ -1458,10 +1375,7 @@ fn make_daemon_inner(opts: &DaemonOptions) -> Arc<Inner> {
                 transcript_tail: opts.transcript_tail.clone(),
                 transcript_earlier: opts.transcript_earlier.clone(),
                 transcript_follow: opts.transcript_follow.clone(),
-                reject_focus_flag: opts.reject_focus_flag.clone(),
-                hold_focus_flag: opts.hold_focus_flag.clone(),
                 requests_log: opts.requests_log.clone(),
-                focus_log: opts.focus_log.clone(),
                 rpc_errors: opts.rpc_errors.clone(),
             },
             ..State::default()
@@ -1518,7 +1432,6 @@ fn run_daemon_with_inner(
             if let Some(ref events_path) = opts.events_path {
                 poll_events_once(&inner, events_path, &mut events_offset);
             }
-            flush_held_focus_if_released(&inner);
         }
         let st = inner.lock();
         if stop.load(Ordering::SeqCst) {
@@ -1571,7 +1484,7 @@ mod daemon_tests {
     }
 
     #[test]
-    fn daemon_serves_view_events_focus_flags_and_transcript_follow() {
+    fn daemon_serves_view_events_and_transcript_follow() {
         let dir = ScratchDir::new("e2e");
         let bus_dir = dir.0.join("bus");
         let view_path = dir.0.join("view.json");
@@ -1580,10 +1493,7 @@ mod daemon_tests {
         let earlier_path = dir.0.join("earlier.jsonl");
         let follow_path = dir.0.join("follow.jsonl");
         let down_flag = dir.0.join("down");
-        let hold_flag = dir.0.join("hold");
-        let reject_flag = dir.0.join("reject");
         let req_log = dir.0.join("requests.jsonl");
-        let focus_log = dir.0.join("focus.jsonl");
 
         std::fs::write(
             &view_path,
@@ -1626,10 +1536,7 @@ mod daemon_tests {
             transcript_earlier: Some(earlier_path),
             transcript_follow: Some(follow_path.clone()),
             down_flag: Some(down_flag.clone()),
-            reject_focus_flag: Some(reject_flag.clone()),
-            hold_focus_flag: Some(hold_flag.clone()),
             requests_log: Some(req_log.clone()),
-            focus_log: Some(focus_log.clone()),
             rpc_errors: HashMap::from([("boom".to_string(), "boom err".to_string())]),
         };
         let inner = make_daemon_inner(&opts);
@@ -1720,28 +1627,6 @@ mod daemon_tests {
         assert_eq!(boom["ok"], false);
         assert_eq!(boom["error"], "boom err");
 
-        // Reject & hold focus flags (and verify wall-smoke-focus.sh field shape).
-        std::fs::write(&reject_flag, "").unwrap();
-        send_line(
-            &mut ctrl,
-            serde_json::json!({"id": 6, "op": "focus_set", "client": "wall", "ns": "focus", "terminal": "t1", "for_bot": "voicebot"}),
-        );
-        let rej = read_json_line(&mut cr);
-        assert_eq!(rej["ok"], false);
-        std::fs::remove_file(&reject_flag).unwrap();
-
-        std::fs::write(&hold_flag, "").unwrap();
-        send_line(
-            &mut ctrl,
-            serde_json::json!({"id": 7, "op": "focus_set", "client": "wall", "ns": "focus", "terminal": "t2"}),
-        );
-        wait_inner("focus reply held", &|st| !st.held.is_empty());
-        std::fs::remove_file(&hold_flag).unwrap();
-        inner.notify();
-        let held_reply = read_json_line(&mut cr);
-        assert_eq!(held_reply["id"], 7);
-        assert_eq!(held_reply["ok"], true);
-
         // Stream dial + live follow + probe + watch_links.
         let mut probe = UnixStream::connect(bus_dir.join("stream.sock")).unwrap();
         send_line(&mut probe, serde_json::json!({"op": "probe"}));
@@ -1768,28 +1653,9 @@ mod daemon_tests {
         drop(dr);
         drop(dial);
 
-        // Disconnect while up logs disconnect to focus_log.
         drop(cr);
         drop(ctrl);
-        wait_inner("disconnect logged", &|st| {
-            st.subscribers.is_empty()
-                && std::fs::read_to_string(&focus_log)
-                    .unwrap_or_default()
-                    .contains("\"disconnect\"")
-        });
-
-        let focus_lines: Vec<serde_json::Value> = std::fs::read_to_string(&focus_log)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(focus_lines[0]["op"], "focus_set");
-        assert_eq!(focus_lines[0]["for_bot"], "voicebot");
-        assert_eq!(focus_lines[0]["rejected"], true);
-        assert_eq!(focus_lines[1]["op"], "focus_set");
-        assert_eq!(focus_lines[1]["terminal"], "t2");
-        assert_eq!(focus_lines[2]["op"], "disconnect");
-        assert_eq!(focus_lines[2]["client"], "wall");
+        wait_inner("disconnected", &|st| st.subscribers.is_empty());
 
         // Down flag removes ready and sockets; clearing restores them.
         std::fs::write(&down_flag, "").unwrap();
