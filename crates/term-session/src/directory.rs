@@ -1,0 +1,805 @@
+//! The terminal directory: the one owner of an app's `g3d-termd` connections.
+//!
+//! g3d-termd owns terminals. A [`TerminalDirectory`] holds one [`SessionHub`] per namespace
+//! ([`Target`]: local, test directory, or remote through the bus's `stream.sock`) and publishes
+//! what each namespace holds as an immutable [`Snapshot`]:
+//!
+//! - Each namespace's list comes from one `terminals_follow` subscription: its snapshot replaces
+//!   the list and later events edit it in order. Every published change raises `version` by one.
+//! - One controller thread per namespace connects, follows and reconnects; nothing else redials.
+//!   It sleeps on a [`SocketWatcher`] over the socket it dials, and a remote namespace is also
+//!   nudged when the bus reports its host (or the bus itself) up.
+//! - Connecting, following, attaching and spawning run on directory threads. Results come back
+//!   through the snapshot or [`TerminalDirectory::take_done`], after the app's `wake`.
+//! - [`TerminalDirectory::refresh`] asks each live namespace for a fresh follow snapshot (termd's
+//!   feed carries no title changes); it replaces the list through the same ordered path.
+//! - Dropping the directory closes its connections and wakes its threads; it waits on nothing
+//!   remote. A dial already under way ends on its own handshake bound and drops what it got.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread;
+
+use termd_client::{
+    namespace_left, Error, Role, Target, TermInfo, Termd, TerminalsFollow, TerminalsFollowEvent,
+    WelcomeExt,
+};
+
+use crate::bus_links::{path_signature, BusLinkEvent, BusLinkWatcher};
+use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
+use crate::hub::{DaemonState, HubOptions, SessionHub, SpawnOptions};
+use crate::session::TerminalSession;
+
+/// What one namespace holds, as far as the directory knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NsState {
+    /// Watched, and the first connection attempt has not finished.
+    Connecting,
+    /// Connected and following: the namespace's terminals, sorted by id (possibly none).
+    Live(Vec<TermInfo>),
+    /// Not connected, and why. Holds no terminals: a down namespace's are unknown.
+    Down(String),
+}
+
+/// An immutable view of every watched namespace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Rises by one with every published change.
+    pub version: u64,
+    pub namespaces: BTreeMap<Target, NsState>,
+}
+
+/// Names one [`TerminalDirectory::spawn`] or [`TerminalDirectory::attach`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(pub u64);
+
+/// A finished spawn or attach.
+pub struct Done {
+    pub ticket: Ticket,
+    pub target: Target,
+    pub result: Result<TerminalSession, String>,
+}
+
+/// The one owner of an app's termd connections (see the module docs).
+pub struct TerminalDirectory {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    options: HubOptions,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    suspended: bool,
+    snapshot: Arc<Snapshot>,
+    places: BTreeMap<Target, Place>,
+    links: BTreeMap<PathBuf, BusLinkWatcher>,
+    done: Vec<Done>,
+    next_ticket: u64,
+}
+
+/// The directory's side of one namespace. `hub` is `Some` exactly while the namespace is `Live`.
+#[derive(Default)]
+struct Place {
+    hub: Option<SessionHub>,
+    /// Counts connections, so a refresh finishing late cannot touch a newer one.
+    conn: u64,
+    refresh: Refresh,
+    /// A refresh's new follow, for the controller to take over when the old feed ends.
+    handoff: Option<TerminalsFollow>,
+    /// Wakes the namespace's controller (`None`: it has none, its target cannot be watched).
+    nudge: Option<WatchWake>,
+    start_wanted: bool,
+    /// Finished connection attempts that started a daemon.
+    starts_done: u64,
+}
+
+/// Refreshes in flight for one namespace: calls during one cause at most one more.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Refresh {
+    #[default]
+    Idle,
+    Running,
+    Again,
+}
+
+/// How a connection attempt failed.
+enum Failure {
+    Error(Error),
+    /// A daemon is starting (ours, or another starter's that holds the namespace lock) but has
+    /// not bound its socket yet: `g3d-termd --daemon` can return first. The socket's appearance
+    /// is the next attempt's cue, and that attempt keeps the start request.
+    StartPending,
+}
+
+enum Job {
+    Spawn(Box<SpawnOptions>),
+    Attach(String),
+}
+
+enum Edit {
+    Replace(Vec<TermInfo>),
+    Upsert(TermInfo),
+    Remove(String),
+}
+
+impl TerminalDirectory {
+    /// A directory whose hubs use `options`; `wake` is called after every snapshot change and
+    /// every finished request (and, through the hubs, on terminal output).
+    pub fn new(options: HubOptions, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                options,
+                wake,
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Starts following `target` (idempotent). Never starts a daemon.
+    pub fn watch(&self, target: &Target) {
+        watch(&self.shared, &key(target));
+    }
+
+    /// The current view; readers never change it.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.shared.lock().snapshot)
+    }
+
+    /// Creates a terminal in `target` (watching it first). When a local namespace is down, its
+    /// daemon is started first.
+    pub fn spawn(&self, target: &Target, opts: SpawnOptions) -> Ticket {
+        self.request(target, Job::Spawn(Box::new(opts)))
+    }
+
+    /// Subscribes to terminal `id` in `target` as `attach`, or `watch` when another client owns
+    /// it or it is read-only.
+    pub fn attach(&self, target: &Target, id: &str) -> Ticket {
+        self.request(target, Job::Attach(id.to_owned()))
+    }
+
+    /// Queues a kill of terminal `id`; the list changes when termd reports it closed.
+    pub fn kill(&self, target: &Target, id: &str) -> Result<(), String> {
+        let key = key(target);
+        let st = self.shared.lock();
+        match st.places.get(&key).and_then(|p| p.hub.as_ref()) {
+            Some(hub) if hub.is_writable() => {
+                hub.send_kill(id);
+                Ok(())
+            }
+            _ => Err(format!("{} is not live; cannot kill {id:?}", label(&key))),
+        }
+    }
+
+    /// Suspends (or resumes) output on every connection, now and on those made later.
+    pub fn suspend_all(&self, suspended: bool) {
+        let mut st = self.shared.lock();
+        st.suspended = suspended;
+        for hub in st.places.values().filter_map(|p| p.hub.as_ref()) {
+            hub.send_suspend_all(suspended);
+        }
+    }
+
+    /// Asks every live namespace for a fresh list, off the caller's thread. The fresh list
+    /// replaces the current one in order with the namespace's other events; a refresh that fails
+    /// leaves the list as it is.
+    pub fn refresh(&self) {
+        let runs: Vec<(Target, SessionHub, u64)> = {
+            let mut st = self.shared.lock();
+            st.places
+                .iter_mut()
+                .filter_map(|(key, place)| {
+                    let hub = place.hub.as_ref()?;
+                    match place.refresh {
+                        Refresh::Idle => {
+                            place.refresh = Refresh::Running;
+                            Some((key.clone(), hub.clone(), place.conn))
+                        }
+                        Refresh::Running | Refresh::Again => {
+                            place.refresh = Refresh::Again;
+                            None
+                        }
+                    }
+                })
+                .collect()
+        };
+        for (key, hub, conn) in runs {
+            let shared = Arc::clone(&self.shared);
+            let job_key = key.clone();
+            let spawned = thread::Builder::new()
+                .name("term-dir-refresh".into())
+                .spawn(move || run_refresh(&shared, &job_key, &hub, conn));
+            if spawned.is_err() {
+                if let Some(place) = self.shared.lock().places.get_mut(&key) {
+                    place.refresh = Refresh::Idle;
+                }
+                self.shared.changed.notify_all();
+            }
+        }
+    }
+
+    /// Drains finished spawns and attaches.
+    pub fn take_done(&self) -> Vec<Done> {
+        std::mem::take(&mut self.shared.lock().done)
+    }
+
+    fn request(&self, target: &Target, job: Job) -> Ticket {
+        let key = key(target);
+        watch(&self.shared, &key);
+        let ticket = {
+            let mut st = self.shared.lock();
+            st.next_ticket += 1;
+            Ticket(st.next_ticket)
+        };
+        let shared = Arc::clone(&self.shared);
+        let job_key = key.clone();
+        let spawned = thread::Builder::new()
+            .name("term-dir-job".into())
+            .spawn(move || {
+                let result = run_job(&shared, &job_key, job);
+                shared.finish(ticket, job_key, result);
+            });
+        if let Err(err) = spawned {
+            self.shared.finish(
+                ticket,
+                key,
+                Err(format!("cannot start a job thread: {err}")),
+            );
+        }
+        ticket
+    }
+}
+
+impl Drop for TerminalDirectory {
+    fn drop(&mut self) {
+        let (hubs, nudges, links) = {
+            let mut st = self.shared.lock();
+            st.closed = true;
+            let mut hubs = Vec::new();
+            let mut nudges = Vec::new();
+            for place in st.places.values_mut() {
+                hubs.extend(place.hub.take());
+                nudges.extend(place.nudge.take());
+            }
+            (hubs, nudges, std::mem::take(&mut st.links))
+        };
+        self.shared.changed.notify_all();
+        for hub in &hubs {
+            hub.shutdown();
+        }
+        // Without a wake handle each controller's watcher reports `Closed`.
+        drop(nudges);
+        drop(links);
+    }
+}
+
+/// The map key for `target`: host names are case-insensitive.
+fn key(target: &Target) -> Target {
+    match target {
+        Target::BusStream {
+            socket_path,
+            host,
+            ns,
+        } => Target::BusStream {
+            socket_path: socket_path.clone(),
+            host: host.to_ascii_lowercase(),
+            ns: ns.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn label(target: &Target) -> String {
+    match target {
+        Target::Namespace(ns) | Target::NamespaceIn { ns, .. } => ns.clone(),
+        Target::Socket(path) => path.display().to_string(),
+        Target::BusStream { host, ns, .. } => format!("{host}/{ns}"),
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("terminal directory mutex poisoned")
+    }
+
+    /// Records `next` for `key` under the lock; returns whether the snapshot changed.
+    fn publish(st: &mut State, key: &Target, next: NsState) -> bool {
+        if st.snapshot.namespaces.get(key) == Some(&next) {
+            return false;
+        }
+        let snap = Arc::make_mut(&mut st.snapshot);
+        snap.version += 1;
+        snap.namespaces.insert(key.clone(), next);
+        true
+    }
+
+    fn after_change(&self, changed: bool) {
+        self.changed.notify_all();
+        if changed {
+            (self.wake)();
+        }
+    }
+
+    /// Takes the start request for the attempt about to begin; `None` once closed.
+    fn begin_attempt(&self, key: &Target) -> Option<bool> {
+        let mut st = self.lock();
+        if st.closed {
+            return None;
+        }
+        let place = st.places.get_mut(key)?;
+        Some(std::mem::take(&mut place.start_wanted))
+    }
+
+    /// The namespace is live on `hub`; `false` once closed (the caller drops `hub`).
+    fn go_live(&self, key: &Target, hub: &SessionHub, terms: Vec<TermInfo>, started: bool) -> bool {
+        let changed = {
+            let mut st = self.lock();
+            if st.closed {
+                return false;
+            }
+            if st.suspended {
+                hub.send_suspend_all(true);
+            }
+            let Some(place) = st.places.get_mut(key) else {
+                return false;
+            };
+            place.hub = Some(hub.clone());
+            place.conn += 1;
+            place.starts_done += u64::from(started);
+            Self::publish(&mut st, key, NsState::Live(sorted(terms)))
+        };
+        self.after_change(changed);
+        true
+    }
+
+    /// The namespace is down. A "not running" failure keeps an earlier `Down` reason, which says
+    /// more. `false` once closed.
+    fn go_down(&self, key: &Target, err: &Error, started: bool) -> bool {
+        let changed = {
+            let mut st = self.lock();
+            if st.closed {
+                return false;
+            }
+            let Some(place) = st.places.get_mut(key) else {
+                return false;
+            };
+            place.hub = None;
+            place.starts_done += u64::from(started);
+            let keep = err.is_not_running()
+                && matches!(st.snapshot.namespaces.get(key), Some(NsState::Down(_)));
+            !keep && Self::publish(&mut st, key, NsState::Down(err.to_string()))
+        };
+        self.after_change(changed);
+        true
+    }
+
+    /// Applies one follow event to a live namespace; `false` once closed.
+    fn edit(&self, key: &Target, edit: Edit) -> bool {
+        let changed = {
+            let mut st = self.lock();
+            if st.closed {
+                return false;
+            }
+            let Some(NsState::Live(terms)) = st.snapshot.namespaces.get(key) else {
+                return true;
+            };
+            let mut terms = terms.clone();
+            match edit {
+                Edit::Replace(list) => terms = sorted(list),
+                Edit::Upsert(info) => {
+                    terms.retain(|t| t.id != info.id);
+                    terms.push(info);
+                    terms = sorted(terms);
+                }
+                Edit::Remove(id) => terms.retain(|t| t.id != id),
+            }
+            Self::publish(&mut st, key, NsState::Live(terms))
+        };
+        self.after_change(changed);
+        true
+    }
+
+    /// A started daemon has not bound yet: keep the start request for the next attempt.
+    fn start_pending(&self, key: &Target) -> bool {
+        let mut st = self.lock();
+        if st.closed {
+            return false;
+        }
+        if let Some(place) = st.places.get_mut(key) {
+            place.start_wanted = true;
+        }
+        true
+    }
+
+    /// When a feed ends, a refresh may be replacing it: waits for that refresh and returns its
+    /// follow (`Ok(None)`: no refresh, the feed really ended; `Err`: the directory closed).
+    fn take_handoff(&self, key: &Target) -> Result<Option<TerminalsFollow>, ()> {
+        let mut st = self.lock();
+        loop {
+            if st.closed {
+                return Err(());
+            }
+            let Some(place) = st.places.get_mut(key) else {
+                return Ok(None);
+            };
+            if let Some(follow) = place.handoff.take() {
+                return Ok(Some(follow));
+            }
+            if place.refresh == Refresh::Idle {
+                return Ok(None);
+            }
+            st = self
+                .changed
+                .wait(st)
+                .expect("terminal directory mutex poisoned");
+        }
+    }
+
+    /// Waits until `key` is live and returns its hub. A spawn into a down local namespace asks
+    /// its controller to start the daemon and waits for that attempt.
+    fn wait_for_hub(&self, key: &Target, start: bool) -> Result<SessionHub, String> {
+        let mut st = self.lock();
+        let mut asked: Option<u64> = None;
+        loop {
+            if st.closed {
+                return Err("the terminal directory closed".into());
+            }
+            let down = match st.snapshot.namespaces.get(key) {
+                Some(NsState::Down(reason)) => Some(reason.clone()),
+                _ => None,
+            };
+            let Some(place) = st.places.get_mut(key) else {
+                return Err(format!("{} is not watched", label(key)));
+            };
+            if let Some(hub) = &place.hub {
+                return Ok(hub.clone());
+            }
+            if let Some(reason) = down {
+                match (asked, &place.nudge) {
+                    (None, Some(nudge)) if start => {
+                        asked = Some(place.starts_done);
+                        place.start_wanted = true;
+                        nudge.trigger();
+                    }
+                    (Some(seen), _) if place.starts_done > seen => return Err(reason),
+                    (None, _) => return Err(reason),
+                    _ => {}
+                }
+            }
+            st = self
+                .changed
+                .wait(st)
+                .expect("terminal directory mutex poisoned");
+        }
+    }
+
+    fn finish(&self, ticket: Ticket, target: Target, result: Result<TerminalSession, String>) {
+        let done = Done {
+            ticket,
+            target,
+            result,
+        };
+        let refused = {
+            let mut st = self.lock();
+            if st.closed {
+                Some(done)
+            } else {
+                st.done.push(done);
+                None
+            }
+        };
+        if refused.is_none() {
+            (self.wake)();
+        }
+    }
+
+    /// Nudges the down remote namespaces behind `socket` whose host (or every host, for `None`)
+    /// just came up.
+    fn link_up(&self, socket: &Path, host: Option<&str>) {
+        let st = self.lock();
+        for (target, place) in &st.places {
+            let Target::BusStream {
+                socket_path,
+                host: h,
+                ..
+            } = target
+            else {
+                continue;
+            };
+            let host_matches = host.is_none_or(|up| up.eq_ignore_ascii_case(h));
+            if socket_path == socket && host_matches && place.hub.is_none() {
+                if let Some(nudge) = &place.nudge {
+                    nudge.trigger();
+                }
+            }
+        }
+    }
+}
+
+fn sorted(mut terms: Vec<TermInfo>) -> Vec<TermInfo> {
+    terms.sort_by(|a, b| a.id.cmp(&b.id));
+    terms
+}
+
+fn watch(shared: &Arc<Shared>, key: &Target) {
+    let changed = {
+        let mut st = shared.lock();
+        if st.closed || st.places.contains_key(key) {
+            return;
+        }
+        let mut place = Place::default();
+        let state = match key.resolve_socket() {
+            Err(err) => NsState::Down(err),
+            Ok(socket) => match SocketWatcher::new(socket.clone(), None) {
+                Err(err) => NsState::Down(format!("cannot watch {}: {err}", socket.display())),
+                Ok((watcher, nudge)) => {
+                    let ctl_shared = Arc::clone(shared);
+                    let ctl_key = key.clone();
+                    let ctl_socket = socket.clone();
+                    let spawned = thread::Builder::new()
+                        .name(format!("term-dir:{}", label(key)))
+                        .spawn(move || run_controller(&ctl_shared, &ctl_key, &ctl_socket, watcher));
+                    match spawned {
+                        Ok(_) => {
+                            place.nudge = Some(nudge);
+                            NsState::Connecting
+                        }
+                        Err(err) => NsState::Down(format!("cannot start a controller: {err}")),
+                    }
+                }
+            },
+        };
+        st.places.insert(key.clone(), place);
+        if let Target::BusStream { socket_path, .. } = key {
+            if !st.links.contains_key(socket_path) {
+                let weak = Arc::downgrade(shared);
+                let socket = socket_path.clone();
+                match BusLinkWatcher::start(socket_path.clone(), link_handler(weak, socket)) {
+                    Ok(links) => {
+                        st.links.insert(socket_path.clone(), links);
+                    }
+                    Err(err) => log::warn!(
+                        "term-session: cannot watch bus links on {}: {err}",
+                        socket_path.display()
+                    ),
+                }
+            }
+        }
+        Shared::publish(&mut st, key, state)
+    };
+    shared.after_change(changed);
+}
+
+fn link_handler(weak: Weak<Shared>, socket: PathBuf) -> Arc<dyn Fn(BusLinkEvent) + Send + Sync> {
+    Arc::new(move |ev| {
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        match ev {
+            BusLinkEvent::HostLink { host, up: true, .. } => shared.link_up(&socket, Some(&host)),
+            BusLinkEvent::Bus { up: true } => shared.link_up(&socket, None),
+            BusLinkEvent::HostLink { .. } | BusLinkEvent::Bus { .. } => {}
+        }
+    })
+}
+
+/// One namespace's controller: connect (starting the daemon when asked), follow until the
+/// connection ends, then sleep until the socket changes or a nudge arrives.
+fn run_controller(shared: &Arc<Shared>, key: &Target, socket: &Path, mut watcher: SocketWatcher) {
+    loop {
+        // Armed before connecting, so a daemon binding during the attempt stays queued.
+        watcher.arm();
+        let sig = path_signature(socket);
+        let Some(start) = shared.begin_attempt(key) else {
+            return;
+        };
+        match connect(shared, key, start) {
+            Ok((hub, mut follow)) => {
+                if !shared.go_live(key, &hub, follow.take_initial(), start) {
+                    hub.shutdown();
+                    return;
+                }
+                let Some(err) = follow_until_down(shared, key, &hub, follow) else {
+                    return;
+                };
+                if !shared.go_down(key, &err, false) {
+                    return;
+                }
+            }
+            Err(Failure::Error(err)) => {
+                if !shared.go_down(key, &err, start) {
+                    return;
+                }
+            }
+            Err(Failure::StartPending) => {
+                if !shared.start_pending(key) {
+                    return;
+                }
+            }
+        }
+        // `sig` is from before the attempt, so a socket replaced while we were live or
+        // connecting wakes us at once; a stale or refusing socket waits for its next change.
+        loop {
+            match watcher.wait() {
+                WatchEvent::Closed => return,
+                WatchEvent::Woken => break,
+                WatchEvent::Changed if path_signature(socket) != sig => break,
+                WatchEvent::Changed => watcher.arm(),
+            }
+        }
+    }
+}
+
+fn connect(
+    shared: &Shared,
+    key: &Target,
+    start: bool,
+) -> Result<(SessionHub, TerminalsFollow), Failure> {
+    let dial = || SessionHub::connect_with(key, shared.options.clone(), Arc::clone(&shared.wake));
+    let hub = match dial() {
+        Err(err) if start && err.is_not_running() => {
+            let (bin, out) =
+                Termd::start_daemon(key, &shared.options.connect).map_err(Failure::Error)?;
+            match dial() {
+                Ok(hub) => hub,
+                Err(err) if err.is_not_running() => return Err(Failure::StartPending),
+                Err(err) => {
+                    return Err(Failure::Error(Error::Start(format!(
+                        "{} --daemon exited {}{}; then: {err}",
+                        bin.display(),
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                            .lines()
+                            .next()
+                            .map(|l| format!(" ({l})"))
+                            .unwrap_or_default(),
+                    ))))
+                }
+            }
+        }
+        other => other.map_err(Failure::Error)?,
+    };
+    let welcome = hub.welcome();
+    if !welcome.has_feature("terminals_follow") {
+        hub.shutdown();
+        return Err(Failure::Error(Error::Start(format!(
+            "g3d-termd {}.{} at {} does not offer terminals_follow",
+            welcome.proto[0],
+            welcome.proto[1],
+            label(key)
+        ))));
+    }
+    match hub.client().terminals_follow() {
+        Ok(follow) => Ok((hub, follow)),
+        Err(err) => {
+            hub.shutdown();
+            Err(Failure::Error(err))
+        }
+    }
+}
+
+/// Mirrors the follow feed into the snapshot until the connection ends; returns why, or `None`
+/// once the directory closed.
+fn follow_until_down(
+    shared: &Shared,
+    key: &Target,
+    hub: &SessionHub,
+    mut follow: TerminalsFollow,
+) -> Option<Error> {
+    let mut leaving: Option<String> = None;
+    loop {
+        let edit = match follow.recv() {
+            Ok(TerminalsFollowEvent::Snapshot(list)) => Edit::Replace(list),
+            Ok(TerminalsFollowEvent::Created(info)) => Edit::Upsert(*info),
+            Ok(TerminalsFollowEvent::Closed { id, .. }) => Edit::Remove(id),
+            Ok(TerminalsFollowEvent::Exited { .. }) => continue,
+            Ok(TerminalsFollowEvent::NamespaceExiting { exit_reason }) => {
+                leaving = Some(namespace_left(exit_reason.as_deref()));
+                continue;
+            }
+            Ok(TerminalsFollowEvent::Lagged) => match refollow(hub, &mut follow) {
+                Ok(edit) => edit,
+                Err(err) => return Some(err),
+            },
+            Err(_) => {
+                // A refresh's reply replaced this feed: everything before it has been applied,
+                // its list comes next, and its feed carries what follows.
+                match shared.take_handoff(key) {
+                    Err(()) => return None,
+                    Ok(Some(next)) => {
+                        follow = next;
+                        Edit::Replace(follow.take_initial())
+                    }
+                    Ok(None) => match ended(hub, leaving.take(), &mut follow) {
+                        Ok(edit) => edit,
+                        Err(err) => return Some(err),
+                    },
+                }
+            }
+        };
+        if !shared.edit(key, edit) {
+            return None;
+        }
+    }
+}
+
+/// The feed ended with no refresh behind it: the namespace left, the connection is gone, or the
+/// connection lives on without its feed (a reconnect that could not resume following), in which
+/// case it follows again.
+fn ended(
+    hub: &SessionHub,
+    leaving: Option<String>,
+    follow: &mut TerminalsFollow,
+) -> Result<Edit, Error> {
+    if let Some(why) = leaving {
+        return Err(Error::Start(why));
+    }
+    match hub.daemon_state() {
+        DaemonState::Gone { message, .. } => Err(Error::Start(message)),
+        DaemonState::Connected { .. } | DaemonState::Reconnecting { .. } => refollow(hub, follow),
+    }
+}
+
+/// One refresh run for `key` on connection `conn`, repeated once per `Again`.
+fn run_refresh(shared: &Shared, key: &Target, hub: &SessionHub, conn: u64) {
+    loop {
+        let fresh = hub.client().terminals_follow();
+        let mut stale = None;
+        let again = {
+            let mut st = shared.lock();
+            let closed = st.closed;
+            let Some(place) = st.places.get_mut(key) else {
+                return;
+            };
+            let current = !closed && place.conn == conn && place.hub.is_some();
+            match fresh {
+                Ok(follow) if current => place.handoff = Some(follow),
+                Ok(follow) => stale = Some(follow),
+                Err(err) => log::info!("term-session: refreshing {} failed: {err}", label(key)),
+            }
+            let again = current && place.refresh == Refresh::Again;
+            place.refresh = if again {
+                Refresh::Running
+            } else {
+                Refresh::Idle
+            };
+            again
+        };
+        shared.changed.notify_all();
+        drop(stale);
+        if !again {
+            return;
+        }
+    }
+}
+
+fn refollow(hub: &SessionHub, follow: &mut TerminalsFollow) -> Result<Edit, Error> {
+    *follow = hub.client().terminals_follow()?;
+    Ok(Edit::Replace(follow.take_initial()))
+}
+
+fn run_job(shared: &Shared, key: &Target, job: Job) -> Result<TerminalSession, String> {
+    let start = matches!(job, Job::Spawn(_)) && key.bus_stream_target().is_none();
+    let hub = shared.wait_for_hub(key, start)?;
+    match job {
+        Job::Spawn(opts) => hub
+            .spawn(&opts)
+            .map_err(|err| format!("spawn {:?} in {}: {err}", opts.id, label(key))),
+        Job::Attach(id) => match hub.attach_with_role(&id, Role::Attach, None, 0) {
+            Err(Error::Wire(we)) if matches!(we.code.as_str(), "owned" | "read_only") => {
+                hub.attach_with_role(&id, Role::Watch, None, 0)
+            }
+            other => other,
+        }
+        .map_err(|err| format!("attach {id:?} in {}: {err}", label(key))),
+    }
+}

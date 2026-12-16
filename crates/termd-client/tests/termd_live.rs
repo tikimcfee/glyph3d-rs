@@ -1154,8 +1154,7 @@ fn stop_ends_a_subscribed_client_at_once_with_the_daemons_message() {
 
 #[test]
 fn stop_ends_a_status_follower_at_once_too() {
-    // The wall's shape: `term_session::Sessions` follows the status document on the
-    // connection it subscribes on. A follower gets no `ERROR exiting`: its notice is a last
+    // A status follower on the connection it subscribes on. A follower gets no `ERROR exiting`: its notice is a last
     // document with `daemon.exiting: true`, and then the close.
     let Some(out) = stop_while_subscribed("exitf", true) else {
         return;
