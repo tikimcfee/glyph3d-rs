@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Atomically install Glyph3D Stage (`glyph3d-stage`, `stagectl`, `g3d-stage`, and runtime assets).
+# Atomically install Stage and Agent Manager.
 #
 # Usage:
 #   tools/stage-install.sh [--no-build] [--uninstall]
 #
 # What it installs (default prefix: ~/.local):
-#   $G3D_PREFIX/bin/glyph3d-stage   Stage binary
-#   $G3D_PREFIX/bin/stagectl         Zero-GUI control CLI for a running Stage
-#   $G3D_PREFIX/bin/g3d-stage        Convenience wrapper (--installed, --fg, or detached launch)
-#   $G3D_PREFIX/share/glyph3d/       Runtime atlas bins, bundled fonts, and BUILD stamp
-#   Linux: $G3D_PREFIX/share/applications/glyph3d-stage.desktop
+#   $G3D_PREFIX/bin/glyph3d-stage   Stage
+#   $G3D_PREFIX/bin/stagectl        Control a running Stage from a shell
+#   $G3D_PREFIX/bin/agent-manager   Agent Manager
+#   $G3D_PREFIX/bin/g3d-stage       Start Stage detached (--fg, --installed)
+#   $G3D_PREFIX/share/glyph3d/      Glyph atlas, fonts and BUILD stamp
+#   Linux: a desktop entry for each app
 #
 # Every file is written beside its destination and atomically renamed into place so any
 # currently running Stage instance keeps using the binary it started with untouched.
@@ -18,6 +19,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DO_BUILD=1
+BINS=(glyph3d-stage stagectl agent-manager)
+DESKTOP_APPS=(glyph3d-stage agent-manager)
 UNINSTALL=0
 
 while [[ $# -gt 0 ]]; do
@@ -41,7 +44,7 @@ case "$OS" in
         PREFIX="${G3D_PREFIX:-$HOME/.local}"
         BIN_DIR="${G3D_BIN_DIR:-$PREFIX/bin}"
         SHARE_DIR="$PREFIX/share/glyph3d"
-        DESKTOP_FILE="$PREFIX/share/applications/glyph3d-stage.desktop"
+        DESKTOP_DIR="$PREFIX/share/applications"
         ;;
     *)
         echo "error: tools/stage-install.sh supports macOS and Linux, not $OS" >&2
@@ -50,10 +53,10 @@ case "$OS" in
 esac
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    rm -f "$BIN_DIR/g3d-stage" "$BIN_DIR/stagectl" "$BIN_DIR/glyph3d-stage"
+    rm -f "$BIN_DIR/g3d-stage" "${BINS[@]/#/$BIN_DIR/}"
     rm -rf "$SHARE_DIR"
     if [[ "$OS" == Linux ]]; then
-        rm -f "$DESKTOP_FILE"
+        for app in "${DESKTOP_APPS[@]}"; do rm -f "$DESKTOP_DIR/$app.desktop"; done
     fi
     echo "==> Uninstalled Stage binaries and $SHARE_DIR. Saved state and running daemons left untouched."
     exit 0
@@ -80,11 +83,11 @@ write_over() {
 }
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
-    echo "==> Building release binaries (glyph3d-stage, stagectl)..."
-    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph-host --bin glyph3d-stage -p glyph-port --bin stagectl)
+    echo "==> Building release binaries (${BINS[*]})..."
+    (cd "$REPO_ROOT" && unset CARGO_TARGET_DIR && cargo build --release -p glyph-host -p glyph-port -p agent-manager "${BINS[@]/#/--bin=}")
 fi
 
-for req in glyph3d-stage stagectl; do
+for req in "${BINS[@]}"; do
     if [[ ! -x "$REPO_ROOT/target/release/$req" ]]; then
         echo "error: missing target/release/$req (run without --no-build first)" >&2
         exit 1
@@ -93,8 +96,9 @@ done
 
 echo "==> Installing Stage into $PREFIX..."
 mkdir -p "$BIN_DIR"
-install_over 0755 "$REPO_ROOT/target/release/glyph3d-stage" "$BIN_DIR/glyph3d-stage"
-install_over 0755 "$REPO_ROOT/target/release/stagectl" "$BIN_DIR/stagectl"
+for bin in "${BINS[@]}"; do
+    install_over 0755 "$REPO_ROOT/target/release/$bin" "$BIN_DIR/$bin"
+done
 
 for atlas_file in emoji-sheet.bin curves.bin glyphmap.bin glyphs.bin codepoints.bin; do
     if [[ -f "$REPO_ROOT/assets/atlas/$atlas_file" ]]; then
@@ -108,13 +112,13 @@ done
 
 printf '%s\n' "$BUILD_TEXT" | write_over 0644 "$SHARE_DIR/BUILD"
 
-if [[ "$OS" == Linux && -f "$REPO_ROOT/tools/linux/glyph3d-stage.desktop" ]]; then
-    sed "s|^Exec=glyph3d-stage$|Exec=$BIN_DIR/glyph3d-stage|" \
-        "$REPO_ROOT/tools/linux/glyph3d-stage.desktop" \
-        | sed "s|^TryExec=glyph3d-stage$|TryExec=$BIN_DIR/glyph3d-stage|" \
-        | write_over 0644 "$DESKTOP_FILE"
+if [[ "$OS" == Linux ]]; then
+    for app in "${DESKTOP_APPS[@]}"; do
+        sed -E "s#^((Try)?Exec)=$app\$#\\1=$BIN_DIR/$app#" "$REPO_ROOT/tools/linux/$app.desktop" \
+            | write_over 0644 "$DESKTOP_DIR/$app.desktop"
+    done
     command -v update-desktop-database >/dev/null 2>&1 \
-        && update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
+        && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 fi
 
 write_over 0755 "$BIN_DIR/g3d-stage" <<EOF
@@ -126,17 +130,16 @@ case "\${1:-}" in
     --fg) shift; exec "\$BIN" "\$@" ;;
     -h|--help) exec "\$BIN" --help ;;
 esac
-LOG="\${XDG_STATE_HOME:-\$HOME/.local/state}/glyph-stage/launcher.log"
-mkdir -p "\$(dirname "\$LOG")"
+# Stage writes its own log (stagectl inspect names it).
 if command -v setsid >/dev/null 2>&1; then
-    setsid -f "\$BIN" "\$@" >>"\$LOG" 2>&1 </dev/null
+    setsid -f "\$BIN" "\$@" >/dev/null 2>&1 </dev/null
 else
-    nohup "\$BIN" "\$@" >>"\$LOG" 2>&1 </dev/null &
+    nohup "\$BIN" "\$@" >/dev/null 2>&1 </dev/null &
 fi
 EOF
 
 echo "==> Installed Stage: $STAMP"
-echo "    binaries: $BIN_DIR/glyph3d-stage, $BIN_DIR/stagectl, $BIN_DIR/g3d-stage"
+echo "    programs: ${BINS[*]} g3d-stage (in $BIN_DIR)"
 echo "    assets:   $SHARE_DIR"
 
 case ":$PATH:" in
