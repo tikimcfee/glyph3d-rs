@@ -296,6 +296,7 @@ impl<'a> Restore<'a> {
             self.wm.update_view_target(id);
             if let Some(ws) = self.wm.workspaces.get_mut(&id) {
                 ws.view_offset = ws.target_view_offset;
+                ws.saved_view_offset = ws.saved_view_offset.map(|_| ws.view_offset);
             }
         }
         self.wm.relayout_all();

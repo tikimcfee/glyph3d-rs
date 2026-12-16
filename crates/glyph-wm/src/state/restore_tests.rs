@@ -321,3 +321,23 @@ fn workspaces_saved_under_one_id_all_keep_their_layout() {
     let used: BTreeSet<&WorkspaceId> = remap.values().map(|w| &s.window_workspace[w]).collect();
     assert_eq!(used.len(), tiles.iter().filter(|t| !t.is_empty()).count());
 }
+
+#[test]
+fn leaving_a_restored_fullscreen_shows_the_strip() {
+    let (mut snap, ids) = saved();
+    for ws in &mut snap.workspaces {
+        ws.view_offset = 40_000.0;
+    }
+    let (mut s, remap) = live(&["main"], &ids);
+    assert!(s.restore_snapshot(&snap, &remap));
+    let window = remap[&ids[4]];
+    s.dispatch(WmAction::FocusWindow(window));
+    s.set_window_fullscreen(window, false);
+    s.snap_views();
+    let ws = &s.workspaces[&s.window_workspace[&window]];
+    let left = s.windows[&window].local_rect.x - ws.view_offset;
+    assert!(
+        (-1.0..SIZE.0).contains(&left),
+        "the window is at {left} in the view"
+    );
+}
