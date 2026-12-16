@@ -487,12 +487,7 @@ impl WmState {
     /// empty workspace. It is not switched to.
     pub fn create_workspace(&mut self, output: OutputId, name: &str) -> Option<WorkspaceId> {
         let list = self.outputs.get(&output)?.workspaces.clone();
-        let label = if name.is_empty() {
-            (list.len() + 1).to_string()
-        } else {
-            name.to_owned()
-        };
-        let id = self.new_workspace(output, label, !name.is_empty());
+        let id = self.new_workspace(output, name.to_owned(), !name.is_empty());
         let at = match list.last() {
             Some(last)
                 if self
@@ -507,7 +502,20 @@ impl WmState {
         if let Some(out) = self.outputs.get_mut(&output) {
             out.workspaces.insert(at, id);
         }
+        self.number_workspaces(output);
         Some(id)
+    }
+
+    /// Unnamed workspaces are labelled by their position on `output`, so no two share a number.
+    fn number_workspaces(&mut self, output: OutputId) {
+        let Some(out) = self.outputs.get(&output) else {
+            return;
+        };
+        for (i, id) in out.workspaces.iter().enumerate() {
+            if let Some(ws) = self.workspaces.get_mut(id).filter(|ws| !ws.named) {
+                ws.name = (i + 1).to_string();
+            }
+        }
     }
 
     /// Keep `output`'s workspaces dynamic: unnamed, empty, inactive workspaces that are not last
@@ -535,12 +543,12 @@ impl WmState {
             .and_then(|id| self.workspaces.get(id))
             .is_none_or(|ws| ws.named || !ws.is_empty());
         if needs_trailing {
-            let label = (keep.len() + 1).to_string();
-            keep.push(self.new_workspace(output, label, false));
+            keep.push(self.new_workspace(output, String::new(), false));
         }
         if let Some(out) = self.outputs.get_mut(&output) {
             out.workspaces = keep;
         }
+        self.number_workspaces(output);
     }
 
     /// Make `ws` its output's active workspace and the seat's output, focusing what it last

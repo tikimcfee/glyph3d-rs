@@ -114,6 +114,26 @@ fn commits_acknowledge_pending_configures() {
 }
 
 #[test]
+fn unnamed_workspaces_are_numbered_by_position() {
+    let (mut s, o, w1) = wm();
+    let first = open(&mut s, 10);
+    s.dispatch(WmAction::SwitchWorkspaceIndex(1));
+    open(&mut s, 11);
+    s.dispatch(WmAction::SwitchWorkspaceIndex(2));
+    open(&mut s, 12);
+    // The first workspace empties and goes: the others move up, and none shares a number.
+    s.dispatch(WmAction::CloseWindow(first));
+    let names = |s: &WmState| -> Vec<String> {
+        workspaces(s, o)
+            .iter()
+            .map(|id| s.workspaces[id].name.clone())
+            .collect()
+    };
+    assert!(!workspaces(&s, o).contains(&w1));
+    assert_eq!(names(&s), ["1", "2", "3"]);
+}
+
+#[test]
 fn empty_unnamed_workspaces_vanish_once_left_and_named_ones_stay() {
     let (mut s, o, w1) = wm();
     open(&mut s, 10);
