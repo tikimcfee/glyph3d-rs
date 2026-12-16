@@ -516,7 +516,6 @@ pub struct TerminalSession {
     hub: Arc<HubInner>,
     id: String,
     handle: u32,
-    vt: Arc<Mutex<Vt>>,
     inbox: Arc<SessionInbox>,
     shared: Arc<SessionShared>,
     front_screen: Screen,
@@ -637,8 +636,7 @@ impl TerminalSession {
             caller_lease: AtomicBool::new(false),
         });
 
-        let vt = Arc::new(Mutex::new(initial_vt));
-        let worker_vt = Arc::clone(&vt);
+        let worker_vt = Arc::new(Mutex::new(initial_vt));
         let worker_inbox = Arc::clone(&inbox);
         let worker_shared = Arc::clone(&shared);
         let worker_hub = Arc::downgrade(&hub);
@@ -679,7 +677,6 @@ impl TerminalSession {
             display_title: id.clone(),
             id,
             handle,
-            vt,
             inbox,
             shared,
             front_screen,
@@ -735,13 +732,6 @@ impl TerminalSession {
 
     pub fn scrollback(&self) -> ScrollbackState {
         self.meta.scrollback
-    }
-
-    pub(crate) fn note_status_scrollback(&mut self, scrollback_rows: u64) {
-        let next_max = scrollback_rows.max(self.meta.scrollback.offset);
-        self.meta.scrollback.max = next_max;
-        self.inbox
-            .push_control(WorkerControl::StatusScrollback { max: next_max });
     }
 
     pub fn bell_count(&self) -> u64 {
@@ -887,63 +877,6 @@ impl TerminalSession {
         }
     }
 
-    /// Updates window-wide suspension state locally on this session without emitting a per-handle
-    /// `Op::Suspend` (because `Sessions::set_window_suspended` sends ONE connection-wide
-    /// `Op::Suspend { all: Some(true), suspended }` frame per connected hub).
-    pub(crate) fn note_window_suspended(&self, window_suspended: bool) {
-        let prev_win = self
-            .shared
-            .window_suspended
-            .swap(window_suspended, Ordering::AcqRel);
-        if prev_win == window_suspended {
-            return;
-        }
-        let panel_vis = self.shared.panel_visible.load(Ordering::Acquire);
-        let prev_eff = panel_vis && !prev_win;
-        let next_eff = panel_vis && !window_suspended;
-        let supports_suspend = self.hub.termd_handle().welcome().has_feature("suspend");
-        if prev_eff && !next_eff {
-            self.shared
-                .awaiting_unsuspend_state
-                .store(false, Ordering::Release);
-            let is_transient = {
-                let slot = self
-                    .shared
-                    .published
-                    .lock()
-                    .expect("published mutex poisoned");
-                slot.meta.role == Role::Own && slot.meta.transient_own
-            };
-            if is_transient && !self.shared.caller_lease.load(Ordering::Acquire) {
-                self.send_release(None);
-            }
-            self.inbox.push_control(WorkerControl::Visibility {
-                panel_visible: panel_vis,
-                window_suspended,
-                awaiting_unsuspend: false,
-            });
-        } else if !prev_eff && next_eff {
-            let awaiting =
-                supports_suspend && !self.meta.closed && !self.meta.conn_state.is_ended();
-            self.shared
-                .awaiting_unsuspend_state
-                .store(awaiting, Ordering::Release);
-            self.inbox.push_control(WorkerControl::Visibility {
-                panel_visible: panel_vis,
-                window_suspended,
-                awaiting_unsuspend: awaiting,
-            });
-        } else {
-            // Individually hidden panel while window visibility toggles: keep worker's
-            // `window_suspended` accurate without marking `awaiting_unsuspend_state`.
-            self.inbox.push_control(WorkerControl::Visibility {
-                panel_visible: panel_vis,
-                window_suspended,
-                awaiting_unsuspend: false,
-            });
-        }
-    }
-
     pub fn conn_state(&self) -> &PanelConnState {
         &self.meta.conn_state
     }
@@ -960,83 +893,6 @@ impl TerminalSession {
 
     pub fn is_pending_live(&self) -> bool {
         self.shared.pending_live.load(Ordering::Acquire)
-    }
-
-    /// Updates transport `conn_state` on the window thread (e.g. `HostLink(down)` or
-    /// `DaemonEvent::Gone`), blanking `front_screen`, `slot.screen`, and `Vt` whenever leaving
-    /// `Live`.
-    ///
-    /// Preserves the single-writer invariant: whenever `leaving_live` is true, this suppresses any
-    /// final worker publish, closes the inbox, unregisters the handle, and joins `self.worker`
-    /// BEFORE touching `self.vt` or `self.shared.published`, so a queued `Event::Disconnected` or
-    /// coalesced output burst can never race in after teardown and clobber `next` or paint ghost
-    /// text.
-    pub(crate) fn set_conn_state_and_clear(&mut self, next: PanelConnState) -> bool {
-        let mut changed = false;
-        let leaving_live = !next.is_live();
-        let drop_ownership = next.is_ended() || next.is_lost();
-        if leaving_live {
-            self.shared.suppress_publish.store(true, Ordering::Release);
-            self.inbox.close();
-            self.hub.unregister_session(self.handle);
-            if let Some(join) = self.worker.take() {
-                let _ = join.join();
-            }
-        }
-        if self.meta.conn_state != next {
-            self.meta.conn_state = next.clone();
-            changed = true;
-        }
-        if leaving_live {
-            if self.meta.owner.take().is_some() {
-                changed = true;
-            }
-            if self.meta.last_writer.take().is_some() {
-                changed = true;
-            }
-            if drop_ownership {
-                if self.meta.cached_lease.take().is_some() {
-                    changed = true;
-                }
-                self.meta.transient_own = false;
-                self.meta.was_durable_owner = false;
-            }
-            let needs_clear = self.front_screen.cursor.visible
-                || self.front_screen.cells.iter().any(|c| *c != Cell::BLANK)
-                || !self.front_screen.clusters.is_empty()
-                || !self.front_screen.link_spans.is_empty();
-            if needs_clear {
-                let theme = self.hub.current_theme();
-                let (cols, rows) = (self.front_screen.cols.max(1), self.front_screen.rows.max(1));
-                {
-                    let mut vt = self.vt.lock().expect("vt mutex poisoned");
-                    *vt = Vt::new(cols, rows, &theme);
-                }
-                clear_screen_cells(&mut self.front_screen);
-                changed = true;
-            }
-        }
-        if changed {
-            let mut slot = self
-                .shared
-                .published
-                .lock()
-                .expect("published mutex poisoned");
-            slot.meta.conn_state = next;
-            if leaving_live {
-                slot.meta.owner = None;
-                slot.meta.last_writer = None;
-                if drop_ownership {
-                    slot.meta.cached_lease = None;
-                    slot.meta.transient_own = false;
-                    slot.meta.was_durable_owner = false;
-                }
-                clear_screen_cells(&mut slot.screen);
-            }
-            slot.meta.meta_gen += 1;
-            self.seen_meta_gen = slot.meta.meta_gen;
-        }
-        changed
     }
 
     pub fn exit_status(&self) -> Option<&ExitInfo> {
@@ -1790,14 +1646,6 @@ fn session_worker_loop(
                     }
                     meta_dirty = true;
                     coalescer.mark_immediate();
-                }
-                WorkerControl::StatusScrollback { max } => {
-                    let next_max = max.max(scrollback_offset);
-                    if scrollback_max != next_max {
-                        scrollback_max = next_max;
-                        meta_dirty = true;
-                        coalescer.mark_dirty();
-                    }
                 }
                 WorkerControl::RepaintFailed => {
                     cells_state.on_repaint_failed();
@@ -2560,7 +2408,7 @@ fn session_worker_loop(
                         current_owner = None;
                         current_writer = None;
                         // Reset point (6): permanent disconnect (`Lost`/`Ended`) clears
-                        // ownership recovery unless the parent `Sessions` is riding a bus/host
+                        // ownership recovery unless the connection is riding a bus/host
                         // link outage (`host_offline`, `not_ready`, `bus_down`).
                         let recoverable_bus_link = matches!(
                             code.as_deref(),

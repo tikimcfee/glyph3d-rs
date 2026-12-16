@@ -10,7 +10,6 @@
 //!   zero polling, zero idle wake-ups.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -22,145 +21,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use termd_client::paths::{check_socket_parent, current_uid, verify_peer_uid};
-use termd_client::{code, EndedInfo, Error};
 
 use crate::fs_watch::{SocketWatcher, WatchEvent, WatchWake};
-
-/// Timeout for one-shot `probe` calls on `stream.sock`.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Structured failure when attaching to a remote terminal through `rmuxai`'s `stream.sock`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RemoteAttachError {
-    /// Local `stream.sock` is absent, refusing connections, or not serving (A2 fail loud).
-    BusStreamUnavailable(String),
-    /// Target host is not linked on the local bus (`code: "no_host"`).
-    NoHost(String),
-    /// Target host is linked but currently offline or not serving streams
-    /// (`host_offline`, `not_ready`).
-    HostOffline(String),
-    /// Local `rmuxai` bus router is temporarily down (`code: "bus_down"`).
-    BusDown(String),
-    /// Transient transport interruption during an active connection or batch write (`restart`,
-    /// `NotConnected`, `BrokenPipe`, `UnexpectedEof`, `ConnectionReset`).
-    TransientTransport(String),
-    /// Target host refused the stream (`code: "refused"` or `"not_found"`).
-    Refused(String),
-    /// Remote terminal does not exist (`code: "no_terminal"`), optionally carrying exact 1.10
-    /// `EndedInfo` when `last_created_at` matched `g3d-termd`'s close ring.
-    NoTerminal {
-        message: String,
-        ended: Option<EndedInfo>,
-    },
-    /// Per-host or per-caller stream limit exceeded (`code: "too_many"`).
-    TooMany(String),
-    /// Stream dial timed out (`code: "timeout"`, 10 s cap — manual Retry only, NO auto-redial).
-    Timeout(String),
-    /// Malformed request or invalid remote terminal id (`code: "bad_request"` or `"local"`).
-    BadRequest(String),
-    /// Any other transport or protocol failure.
-    Other(String),
-}
-
-impl RemoteAttachError {
-    /// Returns `true` only when the target host is unlinked (`no_host`), allowing legacy
-    /// unlinked-host SSH fallback until Stage 3 removes SSH fallback.
-    ///
-    /// `BusStreamUnavailable` deliberately returns `false` so linked hosts fail loud when
-    /// `stream.sock` is absent/refusing (m2 A2) instead of silently spawning duplicate SSH shells.
-    pub fn allows_unlinked_fallback(&self) -> bool {
-        matches!(self, Self::NoHost(_))
-    }
-
-    /// Maps a [`termd_client::Error`] from `Target::BusStream` dial or `subscribe` onto a
-    /// structured [`RemoteAttachError`].
-    pub fn from_termd_error(err: Error) -> Self {
-        match err {
-            Error::BusDial(d) => match d.code.as_str() {
-                code::NO_HOST => Self::NoHost(d.message),
-                code::HOST_OFFLINE | code::NOT_READY => Self::HostOffline(d.message),
-                code::BUS_DOWN => Self::BusDown(d.message),
-                code::REFUSED | code::NOT_FOUND => Self::Refused(d.message),
-                code::TOO_MANY => Self::TooMany(d.message),
-                code::TIMEOUT => Self::Timeout(d.message),
-                code::BAD_REQUEST | "local" => Self::BadRequest(d.message),
-                _ => Self::Other(d.to_string()),
-            },
-            Error::Wire(w) => match w.code.as_str() {
-                code::NO_TERMINAL => Self::NoTerminal {
-                    message: w.message,
-                    ended: w.ended.map(|e| *e),
-                },
-                code::NO_HOST => Self::NoHost(w.message),
-                code::HOST_OFFLINE | code::NOT_READY => Self::HostOffline(w.message),
-                code::BUS_DOWN => Self::BusDown(w.message),
-                code::REFUSED | code::NOT_FOUND => Self::Refused(w.message),
-                code::TOO_MANY => Self::TooMany(w.message),
-                code::TIMEOUT => Self::Timeout(w.message),
-                code::BAD_REQUEST => Self::BadRequest(w.message),
-                code::RESTART => Self::TransientTransport(w.message),
-                _ => Self::Other(w.to_string()),
-            },
-            Error::Io(io_err) => match io_err.kind() {
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-                    Self::BusStreamUnavailable(io_err.to_string())
-                }
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-                    Self::Timeout(io_err.to_string())
-                }
-                std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::ConnectionReset => {
-                    Self::TransientTransport(io_err.to_string())
-                }
-                _ => Self::Other(io_err.to_string()),
-            },
-            Error::Timeout { .. } => Self::Timeout(err.to_string()),
-            Error::Disconnected {
-                code: Some(ref c),
-                ref message,
-                ..
-            } => match c.as_str() {
-                code::NO_HOST => Self::NoHost(message.clone()),
-                code::HOST_OFFLINE | code::NOT_READY => Self::HostOffline(message.clone()),
-                code::BUS_DOWN => Self::BusDown(message.clone()),
-                code::REFUSED | code::NOT_FOUND => Self::Refused(message.clone()),
-                code::TOO_MANY => Self::TooMany(message.clone()),
-                code::TIMEOUT => Self::Timeout(message.clone()),
-                code::BAD_REQUEST | "local" => Self::BadRequest(message.clone()),
-                code::RESTART => Self::TransientTransport(message.clone()),
-                _ => Self::Other(message.clone()),
-            },
-            Error::Disconnected {
-                code: None,
-                ref message,
-                ..
-            } => Self::TransientTransport(message.clone()),
-            other => Self::Other(other.to_string()),
-        }
-    }
-}
-
-impl fmt::Display for RemoteAttachError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BusStreamUnavailable(m) => write!(f, "bus stream unavailable: {m}"),
-            Self::NoHost(m) => write!(f, "host not linked on bus: {m}"),
-            Self::HostOffline(m) => write!(f, "host offline: {m}"),
-            Self::BusDown(m) => write!(f, "local bus down: {m}"),
-            Self::TransientTransport(m) => write!(f, "remote stream interrupted: {m}"),
-            Self::Refused(m) => write!(f, "remote host refused stream: {m}"),
-            Self::NoTerminal { message, .. } => write!(f, "remote terminal not found: {message}"),
-            Self::TooMany(m) => write!(f, "too many remote streams: {m}"),
-            Self::Timeout(m) => write!(f, "remote stream dial timed out: {m}"),
-            Self::BadRequest(m) => write!(f, "invalid remote terminal request: {m}"),
-            Self::Other(m) => write!(f, "{m}"),
-        }
-    }
-}
-
-impl std::error::Error for RemoteAttachError {}
 
 /// Conventional `<rmuxai data dir>/bus/stream.sock` path without spawning any subprocess.
 pub fn default_stream_socket_path(agent_program: Option<&Path>) -> Option<PathBuf> {
@@ -171,30 +33,6 @@ pub fn default_stream_socket_path(agent_program: Option<&Path>) -> Option<PathBu
     }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".local/bin/.rmuxai/bus/stream.sock"))
-}
-
-/// Sends one short-lived `{"op":"probe","reason":reason}\n` command to `stream.sock`.
-pub fn probe_bus_stream(socket_path: &Path, reason: &str) -> Result<(), String> {
-    let uid = current_uid();
-    check_socket_parent(socket_path, uid).map_err(|e| e.to_string())?;
-    let mut sock = UnixStream::connect(socket_path).map_err(|e| e.to_string())?;
-    if let Err(err) = verify_peer_uid(&sock, uid) {
-        let _ = sock.shutdown(Shutdown::Both);
-        return Err(err.to_string());
-    }
-    let _ = sock.set_read_timeout(Some(PROBE_TIMEOUT));
-    let _ = sock.set_write_timeout(Some(PROBE_TIMEOUT));
-    let wire_reason = match reason {
-        "wake" | "network" | "manual" => reason,
-        "retry" | "alive" => "manual",
-        _ => "manual",
-    };
-    let line = format!("{{\"op\":\"probe\",\"reason\":\"{wire_reason}\"}}\n");
-    sock.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(sock);
-    let mut reply = String::new();
-    reader.read_line(&mut reply).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Events produced by `BusLinkWatcher` onto the window-facing `Sessions::pump` loop.
@@ -884,73 +722,6 @@ mod tests {
         drop(watcher);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn from_termd_error_distinguishes_bus_down_transient_and_non_link_errors() {
-        use termd_client::{BusDialError, WireError};
-
-        assert!(matches!(
-            RemoteAttachError::from_termd_error(Error::Disconnected {
-                restart: true,
-                code: Some(code::RESTART.into()),
-                message: "restarting".into(),
-            }),
-            RemoteAttachError::TransientTransport(_)
-        ));
-        assert!(matches!(
-            RemoteAttachError::from_termd_error(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "socket reconnecting"
-            ))),
-            RemoteAttachError::TransientTransport(_)
-        ));
-        assert!(matches!(
-            RemoteAttachError::from_termd_error(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "handshake timed out"
-            ))),
-            RemoteAttachError::Timeout(_)
-        ));
-        assert!(matches!(
-            RemoteAttachError::from_termd_error(Error::BusDial(BusDialError {
-                code: code::BUS_DOWN.into(),
-                message: "bus down".into(),
-            })),
-            RemoteAttachError::BusDown(_)
-        ));
-        for non_stream_code in [
-            code::BRAIN_FAILED,
-            code::NAMESPACE_RESET,
-            code::EXITING,
-            code::HOLDER_LOST,
-        ] {
-            assert!(
-                matches!(
-                    RemoteAttachError::from_termd_error(Error::Disconnected {
-                        restart: false,
-                        code: Some(non_stream_code.into()),
-                        message: "failed".into(),
-                    }),
-                    RemoteAttachError::Other(_)
-                ),
-                "{non_stream_code} must NOT be mislabelled as BusStreamUnavailable"
-            );
-        }
-        assert!(matches!(
-            RemoteAttachError::from_termd_error(Error::Wire(WireError::new(
-                code::TOO_MANY,
-                "cap reached"
-            ))),
-            RemoteAttachError::TooMany(_)
-        ));
-        assert!(matches!(
-            RemoteAttachError::from_termd_error(Error::Wire(WireError::new(
-                code::RESTART,
-                "daemon restarting"
-            ))),
-            RemoteAttachError::TransientTransport(_)
-        ));
     }
 
     #[test]

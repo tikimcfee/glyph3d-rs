@@ -547,12 +547,6 @@ impl SessionHub {
         self.inner.termd_handle()
     }
 
-    pub(crate) fn clone_handle(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-
     /// Closes the underlying `termd` connection immediately.
     pub(crate) fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::Release);
@@ -618,102 +612,19 @@ impl SessionHub {
         size: Option<(u16, u16)>,
         history_rows: u32,
     ) -> Result<TerminalSession, Error> {
-        self.attach_with_options(&Subscribe {
+        let opts = Subscribe {
             history_rows: (history_rows > 0).then_some(history_rows),
             cols: size.map(|pair| pair.0),
             rows: size.map(|pair| pair.1),
             ..subscribe_raw(id, role)
-        })
-    }
-
-    /// Subscribes to existing terminal `opts.id` with explicit [`Subscribe`] options.
-    pub fn attach_with_options(&self, opts: &Subscribe) -> Result<TerminalSession, Error> {
-        self.attach_with_seed(opts, SessionSeed::default())
-    }
-
-    /// Subscribes with explicit [`Subscribe`] options and a [`SessionSeed`] (initial visibility,
-    /// carried lease/durable-owner recovery state, and dismissible-on-close policy).
-    pub fn attach_with_seed(
-        &self,
-        opts: &Subscribe,
-        seed: SessionSeed,
-    ) -> Result<TerminalSession, Error> {
-        let effective = self.prepare_subscribe(opts, &seed);
+        };
+        let seed = SessionSeed::default();
+        let effective = self.prepare_subscribe(&opts, &seed);
         let pending = self.inner.begin_subscribe_n(1);
         let sub = self.inner.termd_handle().subscribe_with(&effective)?;
         let state_events = effective.state_events.unwrap_or(false);
         let cells = effective.mode == Mode::Cells;
         self.start_subscribed_session(&effective.id, sub, seed, state_events, cells, pending)
-    }
-
-    /// Pipelines `N` subscriptions in ONE socket write burst (`1 RTT` total), returning each
-    /// session or individual subscribe error in input order.
-    pub fn attach_batch(
-        &self,
-        items: &[(String, Subscribe, SessionSeed)],
-    ) -> Result<Vec<Result<TerminalSession, Error>>, Error> {
-        self.attach_batch_with_conn_suspend(items, false)
-    }
-
-    /// Same as [`Self::attach_batch`], optionally prepending `Op::Suspend { all: Some(true),
-    /// suspended: true }` as the first frame in the 1-RTT burst so fresh connections opened while
-    /// the window is suspended inherit `conn_suspended` without polluting per-handle suspend flags.
-    pub fn attach_batch_with_conn_suspend(
-        &self,
-        items: &[(String, Subscribe, SessionSeed)],
-        conn_suspended: bool,
-    ) -> Result<Vec<Result<TerminalSession, Error>>, Error> {
-        if items.is_empty() && !conn_suspended {
-            return Ok(Vec::new());
-        }
-        let effective_reqs: Vec<Subscribe> = items
-            .iter()
-            .map(|(_, opts, seed)| self.prepare_subscribe(opts, seed))
-            .collect();
-        let mut pending = self.inner.begin_subscribe_n(items.len());
-        let replies = self
-            .inner
-            .termd_handle()
-            .subscribe_batch_with_conn_suspend(&effective_reqs, conn_suspended)?;
-
-        let mut out = Vec::with_capacity(replies.len());
-        for (((wall_id, _, seed), req), reply) in
-            items.iter().zip(effective_reqs.iter()).zip(replies)
-        {
-            match reply {
-                Ok(sub) => {
-                    let inbox = Arc::new(SessionInbox::new(
-                        self.inner.options.coalesce.inbox_max_bytes,
-                    ));
-                    pending.finish_one(sub.handle, Arc::clone(&inbox));
-                    let state_events = req.state_events.unwrap_or(false);
-                    out.push(self.spawn_session_with_inbox(
-                        wall_id,
-                        sub,
-                        seed.clone(),
-                        state_events,
-                        req.mode == Mode::Cells,
-                        inbox,
-                    ));
-                }
-                Err(err) => out.push(Err(err)),
-            }
-        }
-        Ok(out)
-    }
-
-    /// Synchronously sets the connection-wide suspend flag (`Op::Suspend { all: Some(true) }`)
-    /// when the daemon advertises `suspend`. Used before adopting handles on a freshly-reconnected
-    /// extra hub while the window is already suspended.
-    pub(crate) fn suspend_all_sync(&self, suspended: bool) -> Result<(), Error> {
-        if !self.inner.termd_handle().welcome().has_feature("suspend") {
-            return Ok(());
-        }
-        self.inner.termd_handle().suspend(&Suspend {
-            handle: None,
-            all: Some(true),
-            suspended,
-        })
     }
 
     fn prepare_subscribe(&self, opts: &Subscribe, seed: &SessionSeed) -> Subscribe {
@@ -850,29 +761,6 @@ impl SessionHub {
         )
     }
 
-    /// Lists all live terminals in the namespace (sorted by `id`) and attaches to each as its
-    /// size owner; if the namespace holds none, spawns shell `"t1"` at `(default_cols, default_rows)`.
-    pub fn adopt_or_spawn_initial(
-        &self,
-        default_cols: u16,
-        default_rows: u16,
-    ) -> Result<Vec<TerminalSession>, Error> {
-        let mut ids: Vec<String> = self.list()?.into_iter().map(|info| info.id).collect();
-        if ids.is_empty() {
-            return Ok(vec![self.spawn(&SpawnOptions::shell(
-                "t1",
-                default_cols,
-                default_rows,
-            ))?]);
-        }
-        ids.sort();
-        let mut sessions = Vec::with_capacity(ids.len());
-        for id in ids {
-            sessions.push(self.attach_owner(&id, None)?);
-        }
-        Ok(sessions)
-    }
-
     /// Queues a single connection-wide `Op::Suspend { handle: None, all: Some(true), suspended }`
     /// frame on this hub's async IO worker (1 frame for all handles on the connection).
     pub fn send_suspend_all(&self, suspended: bool) {
@@ -883,20 +771,6 @@ impl SessionHub {
             req: Suspend {
                 handle: None,
                 all: Some(true),
-                suspended,
-            },
-        });
-    }
-
-    /// Queues a per-handle `Op::Suspend { handle: Some(handle), all: None, suspended }` frame.
-    pub fn send_suspend_handle(&self, handle: u32, suspended: bool) {
-        if !self.inner.termd_handle().welcome().has_feature("suspend") {
-            return;
-        }
-        self.inner.send_async(AsyncCmd::Suspend {
-            req: Suspend {
-                handle: Some(handle),
-                all: None,
                 suspended,
             },
         });

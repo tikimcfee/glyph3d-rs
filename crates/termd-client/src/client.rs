@@ -2225,9 +2225,8 @@ fn reader_loop(
                 if let Ok(mut ctl_guard) = shared.reader_ctl.lock() {
                     *ctl_guard = None;
                 }
-                // On `Target::BusStream`, when zero handles or status followers are registered
-                // yet (e.g. a mid-initial-`subscribe_batch` drop), let `Sessions` own the single
-                // bounded retry rather than racing a redundant 0-sub reconnect inside `reader_loop`.
+                // On `Target::BusStream`, with nothing registered to restore, end the connection:
+                // the caller (term-session's `TerminalDirectory`) owns redialing.
                 let bus_stream_nothing_to_restore = target.bus_stream_target().is_some() && {
                     let table = shared.subs.lock().expect("subs mutex poisoned");
                     table.by_handle.is_empty()
