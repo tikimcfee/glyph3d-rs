@@ -295,9 +295,10 @@ pub fn default_scan_dirs() -> Vec<PathBuf> {
     }
 }
 
-/// Shell-like command line parser supporting single quotes (`'...'`), double quotes (`"..."`),
-/// and backslash escapes. Returns an explicit error on unclosed quotes or dangling escapes.
-pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
+/// Split `input` on unquoted whitespace, honouring `'...'`, `"..."` and `\` escapes (inside double
+/// quotes only `\"`, `\\`, `\$` and `` \` `` are escapes). Never fails: returns the tokens it
+/// could form and the first syntax problem (unclosed quote or dangling backslash), if any.
+fn split_quoted(input: &str) -> (Vec<String>, Option<&'static str>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
         Normal,
@@ -306,10 +307,11 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
     }
 
     let mut args = Vec::new();
+    let mut problem = None;
     let mut cur = String::new();
     let mut in_token = false;
     let mut mode = Mode::Normal;
-    let mut chars = input.chars().peekable();
+    let mut chars = input.chars();
 
     while let Some(ch) = chars.next() {
         match mode {
@@ -329,10 +331,13 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
                     in_token = true;
                 }
                 '\\' => {
-                    let Some(next) = chars.next() else {
-                        return Err("trailing backslash".to_owned());
-                    };
-                    cur.push(next);
+                    match chars.next() {
+                        Some(next) => cur.push(next),
+                        None => {
+                            cur.push('\\');
+                            problem.get_or_insert("trailing backslash");
+                        }
+                    }
                     in_token = true;
                 }
                 other => {
@@ -349,32 +354,42 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
             }
             Mode::Double => match ch {
                 '"' => mode = Mode::Normal,
-                '\\' => {
-                    let Some(next) = chars.next() else {
-                        return Err("unclosed double quote".to_owned());
-                    };
-                    if matches!(next, '"' | '\\' | '$' | '`') {
-                        cur.push(next);
-                    } else {
+                '\\' => match chars.next() {
+                    Some(next @ ('"' | '\\' | '$' | '`')) => cur.push(next),
+                    Some(next) => {
                         cur.push('\\');
                         cur.push(next);
                     }
-                }
+                    None => {
+                        problem.get_or_insert("unclosed double quote");
+                    }
+                },
                 other => cur.push(other),
             },
         }
     }
-
     match mode {
-        Mode::Single => return Err("unclosed single quote".to_owned()),
-        Mode::Double => return Err("unclosed double quote".to_owned()),
+        Mode::Single => {
+            problem.get_or_insert("unclosed single quote");
+        }
+        Mode::Double => {
+            problem.get_or_insert("unclosed double quote");
+        }
         Mode::Normal => {}
     }
-
     if in_token {
         args.push(cur);
     }
-    Ok(args)
+    (args, problem)
+}
+
+/// Shell-like command line parser supporting single quotes (`'...'`), double quotes (`"..."`),
+/// and backslash escapes. Returns an explicit error on unclosed quotes or dangling escapes.
+pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
+    match split_quoted(input) {
+        (args, None) => Ok(args),
+        (_, Some(problem)) => Err(problem.to_owned()),
+    }
 }
 
 /// Split a freedesktop `Exec=` line into argv, unquoting `"..."`, `'...'`, and `\` escapes,
@@ -382,85 +397,14 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
 /// `%i`, `%c`, `%k`). Tolerant of malformed lines (never panics).
 #[must_use]
 pub fn parse_desktop_exec(exec_value: &str) -> Vec<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Normal,
-        Single,
-        Double,
-    }
-
-    let mut raw_tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut mode = Mode::Normal;
-    let mut chars = exec_value.chars();
-
-    while let Some(ch) = chars.next() {
-        match mode {
-            Mode::Normal => match ch {
-                c if c.is_whitespace() => {
-                    if in_token {
-                        raw_tokens.push(std::mem::take(&mut cur));
-                        in_token = false;
-                    }
-                }
-                '"' => {
-                    mode = Mode::Double;
-                    in_token = true;
-                }
-                '\'' => {
-                    mode = Mode::Single;
-                    in_token = true;
-                }
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    } else {
-                        cur.push('\\');
-                    }
-                    in_token = true;
-                }
-                other => {
-                    cur.push(other);
-                    in_token = true;
-                }
-            },
-            Mode::Single => {
-                if ch == '\'' {
-                    mode = Mode::Normal;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Mode::Double => match ch {
-                '"' => mode = Mode::Normal,
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        if matches!(next, '"' | '\\' | '$' | '`') {
-                            cur.push(next);
-                        } else {
-                            cur.push('\\');
-                            cur.push(next);
-                        }
-                    }
-                }
-                other => cur.push(other),
-            },
-        }
-    }
-    if in_token {
-        raw_tokens.push(cur);
-    }
-
+    let (raw_tokens, _) = split_quoted(exec_value);
     let mut out = Vec::with_capacity(raw_tokens.len());
     for token in raw_tokens {
         let (expanded, stripped_field_code) = strip_desktop_field_codes(&token);
         if expanded.is_empty() && stripped_field_code {
             continue;
         }
-        if !expanded.is_empty() || !stripped_field_code {
-            out.push(expanded);
-        }
+        out.push(expanded);
     }
     // Drop a leading empty argv[0] if one somehow survived malformed input.
     if out.first().is_some_and(|s| s.trim().is_empty()) {
@@ -1499,41 +1443,25 @@ fn build_isolated_wayland_command(
     wayland_display: &str,
     runtime_dir: Option<&Path>,
     extra_env: &BTreeMap<String, Option<String>>,
-    working_dir: Option<&Path>,
-    log_file: Option<File>,
 ) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(args);
-    for (key, val) in nested_wayland_terminal_env(wayland_display, runtime_dir) {
+    let nested = nested_wayland_terminal_env(wayland_display, runtime_dir);
+    for (key, val) in nested.iter().chain(extra_env) {
         match val {
-            Some(v) => {
-                cmd.env(key, v);
-            }
-            None => {
-                cmd.env_remove(key);
-            }
-        }
-    }
-    for (key, val) in extra_env {
-        match val {
-            Some(v) => {
-                cmd.env(key, v);
-            }
-            None => {
-                cmd.env_remove(key);
-            }
-        }
-    }
-    if let Some(dir) = working_dir.filter(|d| d.is_dir()) {
-        cmd.current_dir(dir);
-    }
-    attach_app_stdio(&mut cmd, log_file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
     }
     cmd
+}
+
+fn check_argv(argv: &[String]) -> Result<(), String> {
+    match argv.first() {
+        None => Err("empty argv".to_owned()),
+        Some(program) if program.trim().is_empty() => Err("empty program name".to_owned()),
+        Some(_) => Ok(()),
+    }
 }
 
 fn display_app_name(argv: &[String], fallback_program: &str) -> String {
@@ -1707,160 +1635,68 @@ impl TrackedProcessRegistry {
             });
     }
 
-    /// Spawn `argv` isolated into `wayland_display` (with single-instance browser/editor
-    /// isolation under `profile_root`), exporting Wayland toolkit vars and explicitly unsetting
-    /// outer-session display/activation vars.
+    /// Spawn `argv` isolated into `wayland_display` (single-instance browsers and editors get a
+    /// profile under `profile_root`), exporting Wayland toolkit vars and unsetting the outer
+    /// session's display and activation vars. Output goes to a private log under `app_log_dir`
+    /// (else `/dev/null`); the child runs in `working_dir` when that is a directory.
     pub fn spawn_isolated_wayland_app(
         &mut self,
         argv: &[String],
         wayland_display: &str,
         runtime_dir: Option<&Path>,
         profile_root: &Path,
-    ) -> Result<TrackedAppInfo, String> {
-        self.spawn_isolated_wayland_app_with_opts(
-            argv,
-            wayland_display,
-            runtime_dir,
-            profile_root,
-            None,
-            None,
-        )
-    }
-
-    /// Like [`Self::spawn_isolated_wayland_app`], also capturing child stdout/stderr into a
-    /// private `0o600` log file under `app_log_dir` and optionally applying a working directory.
-    pub fn spawn_isolated_wayland_app_with_opts(
-        &mut self,
-        argv: &[String],
-        wayland_display: &str,
-        runtime_dir: Option<&Path>,
-        profile_root: &Path,
         app_log_dir: Option<&Path>,
         working_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
-        let (raw_program, _) = argv
-            .split_first()
-            .ok_or_else(|| "spawn_isolated_wayland_app: empty argv".to_owned())?;
-        if raw_program.trim().is_empty() {
-            return Err("spawn_isolated_wayland_app: empty program name".to_owned());
-        }
+        check_argv(argv)?;
         if wayland_display.trim().is_empty() {
-            return Err("spawn_isolated_wayland_app: no WAYLAND_DISPLAY".to_owned());
+            return Err("no WAYLAND_DISPLAY".to_owned());
         }
-
-        self.reap_internal();
-
         let isolated = isolate_app_launch(argv, profile_root)?;
-        let (program, args) = isolated
-            .argv
-            .split_first()
-            .ok_or_else(|| "spawn_isolated_wayland_app: empty isolated argv".to_owned())?;
-        let name = display_app_name(&isolated.argv, program);
-
-        let (log_path, log_file) = match app_log_dir {
-            Some(dir) => match create_app_log_file(dir, &name) {
-                Ok((p, f)) => {
-                    let mut keep = self.active_log_paths();
-                    keep.insert(p.clone());
-                    prune_app_logs(dir, MAX_APP_LOG_FILES.saturating_sub(keep.len()), &keep);
-                    (Some(p), Some(f))
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        app = %name,
-                        dir = %dir.display(),
-                        error = %err,
-                        "glyph-host: failed creating per-app log file; falling back to /dev/null"
-                    );
-                    (None, None)
-                }
-            },
-            None => (None, None),
-        };
-
-        let effective_cwd = working_dir.filter(|d| d.is_dir());
-        let mut cmd = build_isolated_wayland_command(
-            program,
-            args,
+        check_argv(&isolated.argv)?;
+        let cmd = build_isolated_wayland_command(
+            &isolated.argv[0],
+            &isolated.argv[1..],
             wayland_display,
             runtime_dir,
             &isolated.extra_env,
-            effective_cwd,
-            log_file,
         );
-
-        let child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                if let Some(p) = &log_path {
-                    let _ = fs::remove_file(p);
-                }
-                return Err(format!("spawn {program:?} failed: {err}"));
-            }
-        };
-        let pid = child.id();
-        let launched_at = Instant::now();
-        let launched_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
-
-        let extra_env_keys: Vec<&str> = isolated.extra_env.keys().map(String::as_str).collect();
-        tracing::info!(
-            pid,
-            app = %name,
-            orig_argv = ?argv,
-            isolated_argv = ?isolated.argv,
-            profile = ?isolated.isolated_profile,
-            working_dir = ?effective_cwd,
-            log_path = ?log_path,
-            wayland_display = %wayland_display,
-            xdg_runtime_dir = ?runtime_dir,
-            extra_env_keys = ?extra_env_keys,
-            "glyph-host: launched isolated Wayland app"
-        );
-
-        let info = TrackedAppInfo {
-            pid,
-            name,
-            argv: isolated.argv,
-            launched_at_unix_ms,
-            isolated_profile: isolated.isolated_profile,
-            log_path,
-            terminating: false,
-        };
-        self.processes.insert(
-            pid,
-            TrackedChild {
-                info: info.clone(),
-                launched_at,
-                child,
-            },
-        );
-        Ok(info)
+        self.spawn_tracked(
+            cmd,
+            isolated.argv,
+            isolated.isolated_profile,
+            app_log_dir,
+            working_dir,
+        )
     }
 
-    /// Spawn a native OS application command without requiring a nested Wayland display (used for
-    /// macOS `.app` bundle launches via `open -n -a ...`).
-    pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
-        self.spawn_native_app_with_opts(argv, None, None)
-    }
-
-    /// Like [`Self::spawn_native_app`], also capturing stdout/stderr into `app_log_dir` and
-    /// optionally applying `working_dir`.
-    pub fn spawn_native_app_with_opts(
+    /// Spawn a native OS application command without a nested Wayland display (macOS `.app`
+    /// bundles via `open -n -a ...`). Output and cwd as for [`Self::spawn_isolated_wayland_app`].
+    pub fn spawn_native_app(
         &mut self,
         argv: &[String],
         app_log_dir: Option<&Path>,
         working_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
-        let (program, args) = argv
-            .split_first()
-            .ok_or_else(|| "spawn_native_app: empty argv".to_owned())?;
-        if program.trim().is_empty() {
-            return Err("spawn_native_app: empty program name".to_owned());
-        }
+        check_argv(argv)?;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
+        self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
+    }
+
+    /// Spawn `cmd` (whose argv is `argv`, already checked) in its own process group, stdin from
+    /// `/dev/null` and stdout/stderr into a fresh private log under `app_log_dir` (else
+    /// `/dev/null`), in `working_dir` when that is a directory, and track the child.
+    fn spawn_tracked(
+        &mut self,
+        mut cmd: Command,
+        argv: Vec<String>,
+        isolated_profile: Option<PathBuf>,
+        app_log_dir: Option<&Path>,
+        working_dir: Option<&Path>,
+    ) -> Result<TrackedAppInfo, String> {
         self.reap_internal();
-        let name = display_app_name(argv, program);
+        let name = display_app_name(&argv, &argv[0]);
         let (log_path, log_file) = match app_log_dir {
             Some(dir) => match create_app_log_file(dir, &name) {
                 Ok((p, f)) => {
@@ -1881,10 +1717,8 @@ impl TrackedProcessRegistry {
             },
             None => (None, None),
         };
-        let mut cmd = Command::new(program);
-        cmd.args(args);
-        let effective_cwd = working_dir.filter(|d| d.is_dir());
-        if let Some(dir) = effective_cwd {
+        let working_dir = working_dir.filter(|d| d.is_dir());
+        if let Some(dir) = working_dir {
             cmd.current_dir(dir);
         }
         attach_app_stdio(&mut cmd, log_file);
@@ -1899,7 +1733,7 @@ impl TrackedProcessRegistry {
                 if let Some(p) = &log_path {
                     let _ = fs::remove_file(p);
                 }
-                return Err(format!("spawn {program:?} failed: {err}"));
+                return Err(format!("spawn {:?} failed: {err}", argv[0]));
             }
         };
         let pid = child.id();
@@ -1911,16 +1745,17 @@ impl TrackedProcessRegistry {
             pid,
             app = %name,
             argv = ?argv,
-            working_dir = ?effective_cwd,
+            profile = ?isolated_profile,
+            working_dir = ?working_dir,
             log_path = ?log_path,
-            "glyph-host: launched native app"
+            "glyph-host: launched app"
         );
         let info = TrackedAppInfo {
             pid,
             name,
-            argv: argv.to_vec(),
+            argv,
             launched_at_unix_ms,
-            isolated_profile: None,
+            isolated_profile,
             log_path,
             terminating: false,
         };
@@ -2275,7 +2110,7 @@ impl AppLauncher {
         runtime_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
         let working_dir = self.working_dir_for_argv(argv);
-        self.registry.spawn_isolated_wayland_app_with_opts(
+        self.registry.spawn_isolated_wayland_app(
             argv,
             wayland_display,
             runtime_dir,
@@ -2289,11 +2124,8 @@ impl AppLauncher {
     /// it in the host's process registry.
     pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
         let working_dir = self.working_dir_for_argv(argv);
-        self.registry.spawn_native_app_with_opts(
-            argv,
-            Some(&self.app_log_dir),
-            working_dir.as_deref(),
-        )
+        self.registry
+            .spawn_native_app(argv, Some(&self.app_log_dir), working_dir.as_deref())
     }
 
     /// Non-blockingly reap exited tracked child processes and return their diagnostic summaries.
@@ -2473,6 +2305,19 @@ mod tests {
         assert!(parse_command_line("cmd \"unclosed").is_err());
         assert!(parse_command_line("cmd 'unclosed").is_err());
         assert!(parse_command_line("cmd trailing\\").is_err());
+        // Desktop Exec lines share the tokenizer but tolerate the same mistakes.
+        assert_eq!(
+            parse_desktop_exec("app \"unclosed arg"),
+            vec!["app".to_owned(), "unclosed arg".to_owned()]
+        );
+        assert_eq!(
+            parse_desktop_exec("app trailing\\"),
+            vec!["app".to_owned(), "trailing\\".to_owned()]
+        );
+        assert_eq!(
+            parse_desktop_exec("app 'it''s' %U --x=%%"),
+            vec!["app".to_owned(), "its".to_owned(), "--x=%".to_owned()]
+        );
     }
 
     #[test]
@@ -2980,8 +2825,6 @@ NoDisplay=true
             "glyph-stage-42",
             Some(rt),
             &extra,
-            None,
-            None,
         );
         let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
         assert_eq!(
@@ -3670,7 +3513,7 @@ NoDisplay=true
         assert_eq!(reg.resolve_tracked_pid(1), None);
 
         let info = reg
-            .spawn_native_app(&["sleep".to_owned(), "30".to_owned()])
+            .spawn_native_app(&["sleep".to_owned(), "30".to_owned()], None, None)
             .expect("spawn sleep");
         assert_eq!(reg.resolve_tracked_pid(info.pid), Some(info.pid));
 
