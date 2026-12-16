@@ -480,20 +480,22 @@ impl StageApp {
             .collect();
 
         let now = Instant::now();
-        let mut surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
+        let surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
             let provider = self.providers.get(&win.surface);
             let kind = provider_kind_badge(provider, &win.app_id);
             let badge = local_terminal_badge(&self.fleet, provider, &win.title);
             (kind, badge)
         });
-        // Terminals are listed, open or not, in their group below.
-        surfaces.retain(|e| !matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
+        // Terminals are listed, open or not, in their group below, with their windows.
+        let (terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
+            .into_iter()
+            .partition(|e| matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
         for entry in &mut surfaces {
             entry.kill_armed_progress = self
                 .kill_arm
                 .window_progress(WindowId(entry.window_id), now);
         }
-        let hidden_terminals = self.build_hidden_terminal_entries(now);
+        let hidden_terminals = self.build_hidden_terminal_entries(now, &terminal_windows);
 
         DockSidebarModel {
             side: dock_cfg.side,

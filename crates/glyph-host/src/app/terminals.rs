@@ -637,20 +637,17 @@ impl StageApp {
         self.terms.dir.refresh();
         false
     }
-    /// The dock's group list: each group's header, then its terminals.
+    /// The dock's group list: each group's header, then its terminals. A terminal with a window
+    /// among `windows` (the dock's entries for this output) carries that entry.
     pub(super) fn build_hidden_terminal_entries(
         &self,
         now: Instant,
+        windows: &[glyph_ui::DockSurfaceEntry],
     ) -> Vec<DockHiddenTerminalEntry> {
-        let mut open: HashSet<(Target, String)> = HashSet::new();
-        let mut unseen: HashSet<(Target, String)> = HashSet::new();
-        for (sid, p) in &self.providers {
+        let mut open: HashMap<(Target, String), SurfaceId> = HashMap::new();
+        for (&sid, p) in &self.providers {
             if let HostProvider::Terminal(t) = p {
-                let key = (t.target().clone(), t.id().to_owned());
-                if self.terms.unseen.contains(sid) {
-                    unseen.insert(key.clone());
-                }
-                open.insert(key);
+                open.insert((t.target().clone(), t.id().to_owned()), sid);
             }
         }
         let folded: HashSet<Target> = self
@@ -659,15 +656,33 @@ impl StageApp {
             .namespaces
             .keys()
             .chain(std::iter::once(&self.terms.local))
+            .chain(open.keys().map(|(t, _)| t))
             .filter(|t| self.terms.is_folded(t))
             .cloned()
             .collect();
-        let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open, &folded);
+        let open_keys: HashSet<(Target, String)> = open.keys().cloned().collect();
+        let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open_keys, &folded);
         let home = std::env::var("HOME").ok();
         let mut entries = group_entries(&rows, &self.fleet, &self.kill_arm, now, home.as_deref());
         for (row, entry) in rows.iter().zip(&mut entries) {
-            if let GroupRow::Terminal { target, info, .. } = row {
-                entry.new = unseen.contains(&(target.clone(), info.id.clone()));
+            let GroupRow::Terminal {
+                target, id, info, ..
+            } = row
+            else {
+                continue;
+            };
+            let Some(&sid) = open.get(&(target.clone(), id.clone())) else {
+                continue;
+            };
+            entry.new = self.terms.unseen.contains(&sid);
+            let win = self.wm.surface_window.get(&sid);
+            entry.window = windows
+                .iter()
+                .find(|w| win.is_some_and(|win| win.0 == w.window_id))
+                .cloned();
+            // Not listed (yet): the window knows its title.
+            if let Some(w) = entry.window.as_ref().filter(|_| info.is_none()) {
+                entry.title.clone_from(&w.title);
             }
         }
         entries
@@ -1085,12 +1100,16 @@ pub(super) fn group_entries(
                 kill_armed_progress: kill_arm.group_progress(target, now),
                 ..DockHiddenTerminalEntry::default()
             },
-            GroupRow::Terminal { target, info, open } => {
-                let key = format!("{}/{}", group_key(target), info.id);
-                let title = if info.title.trim().is_empty() {
-                    info.id.clone()
-                } else {
-                    info.title.trim().to_owned()
+            GroupRow::Terminal {
+                target,
+                id,
+                info,
+                open,
+            } => {
+                let key = format!("{}/{id}", group_key(target));
+                let title = match info.as_ref().map(|i| i.title.trim()) {
+                    Some(title) if !title.is_empty() => title.to_owned(),
+                    _ => id.clone(),
                 };
                 DockHiddenTerminalEntry {
                     // Local agents only: a remote terminal with the same id is another one.
@@ -1098,15 +1117,17 @@ pub(super) fn group_entries(
                         target,
                         Target::Namespace(_) | Target::NamespaceIn { .. }
                     )
-                    .then(|| fleet.badge_for_terminal(Some(&info.id), &title))
+                    .then(|| fleet.badge_for_terminal(Some(id), &title))
                     .flatten(),
-                    kill_armed_progress: kill_arm.terminal_progress(target, &info.id, now),
+                    kill_armed_progress: kill_arm.terminal_progress(target, id, now),
                     termd_id: key,
                     title,
-                    subtitle: shorten_cwd_for_dock(&info.cwd, home),
+                    subtitle: info
+                        .as_ref()
+                        .map(|i| shorten_cwd_for_dock(&i.cwd, home))
+                        .unwrap_or_default(),
                     open: *open,
-                    new: false,
-                    group: None,
+                    ..DockHiddenTerminalEntry::default()
                 }
             }
         })
@@ -1178,6 +1199,36 @@ mod tests {
         assert_eq!(app.kill_arm.armed_target(Instant::now()), None);
         let err = app.diagnostics.last_error().unwrap_or_default();
         assert!(err.contains("nowhere"), "a kill was asked: {err}");
+    }
+
+    #[test]
+    fn a_waiting_window_is_in_the_dock_with_its_focus() {
+        let dir = private_dir("dock-waiting");
+        let mut app = test_app(&dir.0);
+        let group = app.terms.local.clone();
+        let (win, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t1".into(),
+                Some("saved shell".into()),
+                "connecting to g3d-termd",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("a window");
+        let output = app.wm.seat.active_output.expect("an output");
+        let windows =
+            crate::dock::collect_dock_surfaces(&app.wm, output, |_| ("TERM".to_owned(), None));
+        let entries = app.build_hidden_terminal_entries(Instant::now(), &windows);
+        let row = entries
+            .iter()
+            .find(|e| e.termd_id == format!("{}/t1", group_key(&group)))
+            .expect("its group lists it while it waits");
+        assert!(row.open);
+        assert_eq!(row.title, "saved shell");
+        let window = row.window.as_ref().expect("with its window");
+        assert_eq!(window.window_id, win.0);
+        assert!(window.focused);
     }
 
     fn terminal_id(app: &StageApp, sid: SurfaceId) -> String {

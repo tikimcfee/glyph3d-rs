@@ -315,6 +315,7 @@ fn dock_hidden_section_and_armed_kill_rows_validate_and_preserve_hit_precedence(
             open: i == 0 || i == 2,
             new: i == 3,
             group: (i == 0).then_some(false),
+            window: None,
         })
         .collect();
 
@@ -433,4 +434,42 @@ fn a_terminals_name_comes_before_its_path() {
     assert_eq!(row(240.0).as_deref(), Some("…/a-project/rmuxai"));
     assert_eq!(row(200.0).as_deref(), Some("…/rmuxai"));
     assert_eq!(row(160.0), None);
+}
+
+#[test]
+fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.hidden_terminals = group_rows("g", 2);
+    model.hidden_terminals[1].open = true;
+    model.hidden_terminals[1].window = Some(DockSurfaceEntry {
+        window_id: 77,
+        focused: true,
+        status_badge: None,
+        ..model.surfaces[0].clone()
+    });
+    let ids =
+        |dl: &UiDrawList| -> Vec<String> { dl.hit_boxes.iter().map(|h| h.id.clone()).collect() };
+    let dl = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+    let shown = ids(&dl);
+    assert!(shown.contains(&"dock:close:77".to_owned()), "{shown:?}");
+    assert!(!shown.contains(&"dock:kill_hidden:g/0".to_owned()));
+    assert!(shown.contains(&"dock:kill_hidden:g/1".to_owned()));
+    // Focused, it looks like the focused window in OTHER WINDOWS.
+    let row = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:attach:g/0")
+        .unwrap();
+    let boxed = dl
+        .rects
+        .iter()
+        .find(|r| r.rect == row.rect)
+        .expect("its box");
+    assert_eq!(boxed.border, theme.border_focused.0);
+    // Armed from its window (Mod+X), the row offers the KILL that confirms it.
+    model.hidden_terminals[1].kill_armed_progress = 0.5;
+    let shown = ids(&build_dock_sidebar(&model, (240.0, 900.0), &theme));
+    assert!(shown.contains(&"dock:kill_hidden:g/0".to_owned()));
+    assert!(!shown.contains(&"dock:close:77".to_owned()));
 }

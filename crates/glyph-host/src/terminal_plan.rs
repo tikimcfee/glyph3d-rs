@@ -20,7 +20,7 @@
 //! - The dock lists groups: the one Stage started in first, then every other group whose daemon
 //!   is running, each with its terminals. A group whose daemon ended leaves the list.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glyph_wm::SurfaceId;
 use term_session::{NsState, Snapshot, Target, TermInfo, Ticket};
@@ -276,16 +276,20 @@ pub enum GroupRow {
         state: GroupState,
         folded: bool,
     },
-    /// One terminal of the group above; `open` when it has a window.
+    /// One terminal of the group above, by `id`; `info` when its group lists it, `open` when it
+    /// has a window.
     Terminal {
         target: Target,
-        info: TermInfo,
+        id: String,
+        info: Option<TermInfo>,
         open: bool,
     },
 }
 
-/// The dock's group list: `start` first, then every other group in the snapshot, each header
-/// followed by its terminals by id unless folded. A group not yet answered says connecting;
+/// The dock's group list: `start` first, then every other group in the snapshot or with a
+/// window open, each header followed by its terminals by id: the ones its group lists and the
+/// ones with a window (listed or not: its group may be down, connecting, or not list it yet).
+/// A folded group shows only those with a window. A group not yet answered says connecting;
 /// one down says why in its header, and is left out unless it is `start` or a window is open
 /// in it (a group that ended leaves the list).
 #[must_use]
@@ -297,7 +301,11 @@ pub fn group_rows(
 ) -> Vec<GroupRow> {
     let mut rows = Vec::new();
     let mut seen: HashSet<&Target> = HashSet::new();
-    for target in std::iter::once(start).chain(snapshot.namespaces.keys()) {
+    let open_groups: BTreeSet<&Target> = open.iter().map(|(t, _)| t).collect();
+    let groups = std::iter::once(start)
+        .chain(snapshot.namespaces.keys())
+        .chain(open_groups);
+    for target in groups {
         if !seen.insert(target) {
             continue;
         }
@@ -318,16 +326,22 @@ pub fn group_rows(
             state,
             folded: is_folded,
         });
-        if is_folded {
-            continue;
+        let mut ids: BTreeMap<&str, Option<&TermInfo>> =
+            terms.iter().map(|t| (t.id.as_str(), Some(t))).collect();
+        for (_, id) in open.iter().filter(|(t, _)| t == target) {
+            ids.entry(id.as_str()).or_insert(None);
         }
-        let mut sorted: Vec<&TermInfo> = terms.iter().collect();
-        sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        rows.extend(sorted.into_iter().map(|info| GroupRow::Terminal {
-            target: target.clone(),
-            open: open.contains(&(target.clone(), info.id.clone())),
-            info: info.clone(),
-        }));
+        for (id, info) in ids {
+            let is_open = open.contains(&(target.clone(), id.to_owned()));
+            if is_open || !is_folded {
+                rows.push(GroupRow::Terminal {
+                    target: target.clone(),
+                    id: id.to_owned(),
+                    info: info.cloned(),
+                    open: is_open,
+                });
+            }
+        }
     }
     rows
 }
@@ -761,11 +775,54 @@ mod tests {
         let terms: Vec<(&str, bool)> = rows
             .iter()
             .filter_map(|r| match r {
-                GroupRow::Terminal { info, open, .. } => Some((info.id.as_str(), *open)),
+                GroupRow::Terminal { id, open, .. } => Some((id.as_str(), *open)),
                 _ => None,
             })
             .collect();
-        assert_eq!(terms, vec![("s1", false), ("s2", true), ("x", false)]);
+        assert_eq!(
+            terms,
+            vec![("s1", false), ("s2", true), ("x", false), ("w", true)]
+        );
+    }
+
+    #[test]
+    fn every_open_window_is_listed_under_its_group_whatever_its_state() {
+        let start = Target::namespace("default");
+        let down = Target::namespace("down");
+        let unseen = Target::bus_stream("/run/bus/stream.sock", "box", "agents");
+        let s = snap(
+            2,
+            vec![
+                (&start, live(&["s1"])),
+                (&down, NsState::Down("not running".into())),
+            ],
+        );
+        let open = HashSet::from([
+            (start.clone(), "starting".to_owned()),
+            (down.clone(), "d1".to_owned()),
+            (unseen.clone(), "r1".to_owned()),
+        ]);
+        // Folded or not, a group shows its open terminals.
+        let folded = HashSet::from([down.clone(), unseen.clone()]);
+        let rows = group_rows(&s, &start, &open, &folded);
+        let terms: Vec<(&str, bool, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                GroupRow::Terminal { id, info, open, .. } => {
+                    Some((id.as_str(), info.is_some(), *open))
+                }
+                GroupRow::Group { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            terms,
+            vec![
+                ("s1", true, false),
+                ("starting", false, true),
+                ("d1", false, true),
+                ("r1", false, true)
+            ]
+        );
     }
 
     #[test]
