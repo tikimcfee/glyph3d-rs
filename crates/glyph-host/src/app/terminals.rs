@@ -30,6 +30,9 @@ pub(super) fn repo_error_notice_label(err: &str) -> &'static str {
     }
 }
 
+/// The notice a failed terminal spawn or attach shows; the local group coming back clears it.
+const TERM_ERR: &str = "TERM ERR";
+
 /// Stage's side of its terminals: the directory that owns every termd connection, the local
 /// namespace, ids and spawn options, and the requests in flight.
 pub(super) struct StageTerminals {
@@ -356,7 +359,7 @@ impl StageApp {
         ) else {
             let err = "no active workspace available to host terminal window".to_owned();
             tracing::error!(target: "glyph_host::terminal", error = %err, "spawn terminal failed");
-            self.record_diagnostic_error("terminal", "TERM ERR", &err);
+            self.record_diagnostic_error("terminal", TERM_ERR, &err);
             return Err(err);
         };
         let ticket = self.terms.dir.spawn(&local, opts);
@@ -473,6 +476,18 @@ impl StageApp {
     pub(super) fn sync_terminals(&mut self) -> bool {
         let snapshot = self.terms.dir.snapshot();
         let moved = snapshot.version != self.terms.snapshot.version;
+        let live =
+            |s: &Snapshot| matches!(s.namespaces.get(&self.terms.local), Some(NsState::Live(_)));
+        if live(&snapshot)
+            && !live(&self.terms.snapshot)
+            && self
+                .diagnostics
+                .notice()
+                .is_some_and(|(label, _)| label == TERM_ERR)
+        {
+            // What failed while the local group was away is retried now; the notice is stale.
+            self.diagnostics.clear_notice();
+        }
         note_live(&self.terms.snapshot, &snapshot, &mut self.terms.live_since);
         self.terms.snapshot = Arc::clone(&snapshot);
         let mut changed = moved;
@@ -510,7 +525,7 @@ impl StageApp {
                     term.wait(&err);
                     self.terms.tried.insert(sid, snapshot.version);
                     tracing::warn!(target: "glyph_host::terminal", error = %err, "terminal request failed");
-                    self.record_diagnostic_error("terminal", "TERM ERR", err);
+                    self.record_diagnostic_error("terminal", TERM_ERR, err);
                 }
             }
         }
@@ -1229,6 +1244,34 @@ mod tests {
         let window = row.window.as_ref().expect("with its window");
         assert_eq!(window.window_id, win.0);
         assert!(window.focused);
+    }
+
+    #[test]
+    fn a_terminal_error_notice_clears_when_the_local_group_comes_back() {
+        let dir = private_dir("term-err-clears");
+        let (_refuse, refused) = mpsc::channel();
+        let group = Target::Socket(dir.0.join("termd.sock"));
+        let (wake, woken) = mpsc::channel();
+        let mut app = test_app_waking(&dir.0, Arc::new(move || _ = wake.send(())));
+        app.terms.local = group.clone();
+        // A spawn failed while the group was away.
+        app.record_diagnostic_error("terminal", TERM_ERR, "g3d-termd not found");
+        termd_that_refuses_kills(&dir.0.join("termd.sock"), refused);
+        app.terms.dir.watch(&group);
+        while !matches!(
+            app.terms.snapshot().namespaces.get(&group),
+            Some(NsState::Live(_))
+        ) {
+            woken
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the group comes up");
+            app.sync_terminals();
+        }
+        assert_eq!(app.diagnostics.notice(), None);
+        // Other notices stay.
+        app.record_diagnostic_error("terminal", "KILL ERR", "refused");
+        app.sync_terminals();
+        assert!(app.diagnostics.notice().is_some());
     }
 
     fn terminal_id(app: &StageApp, sid: SurfaceId) -> String {
