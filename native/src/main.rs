@@ -46,15 +46,13 @@ use glyph_text::atlas;
 /// - `glyph_config` (A3) and `glyph_gpu` (A4): config, and the adapter and profile lines;
 /// - `glyph_scene_data` (F2), `glyph_layout` (F3): records, `HyperLayout` and repo walks;
 /// - `glyph_library` (F4), `agent_scene` (F5), `glyph_engine` (F6): the library, the
-///   Agent Carrel, and the scene, repo loads (`focus:`) and offscreen driver;
-/// - `wall_render` (C2): the wall's offscreen renders.
+///   Agent Carrel, and the scene, repo loads (`focus:`) and offscreen driver.
 ///
 /// Crates that never lived in `glyph3d-native` (`term_session` and the like) keep the
 /// default they always had: not named, so off.
 const DEFAULT_LOG_FILTER: &str = "glyph3d_native=info,\
 glyph_text=info,glyph_config=info,glyph_gpu=info,\
 glyph_scene_data=info,glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,\
-wall_render=info,\
 wgpu=info,naga=warn";
 
 fn init_default_logging() {
@@ -72,8 +70,6 @@ fn init_default_logging() {
 /// Parse the CLI and dispatch one run mode: a render (windowed or offscreen),
 /// a repo scan, or one of the exit-driver instruments (fixture, GPU info).
 fn main() {
-    wall_render::startup::init_process_start();
-
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
@@ -126,12 +122,7 @@ fn main() {
             clap_complete::generate(shell, &mut cmd, "glyph3d-native", &mut std::io::stdout());
         }
         #[cfg(not(feature = "wgpu"))]
-        CliCommand::GpuInfo(_)
-        | CliCommand::Render(_)
-        | CliCommand::WallTestPattern { .. }
-        | CliCommand::WallChromePattern { .. }
-        | CliCommand::WallGolden { .. }
-        | CliCommand::WallReplay { .. } => {
+        CliCommand::GpuInfo(_) | CliCommand::Render(_) => {
             eprintln!("error: this build has no renderer (the `wgpu` feature is off); it lays out and checks, it does not draw");
             std::process::exit(1);
         }
@@ -158,82 +149,6 @@ fn main() {
         } => {
             let load = glyph_engine::repo::load_repo(&dir, &params, strategy);
             load.print_stats();
-        }
-        #[cfg(feature = "wgpu")]
-        CliCommand::WallTestPattern {
-            emoji_sheet,
-            screenshot,
-            frames,
-            zoom,
-        } => {
-            let Some(path) = screenshot else {
-                eprintln!("error: --wall-test-pattern requires --screenshot PATH");
-                std::process::exit(1);
-            };
-            let ctx = pollster::block_on(gpu::init(None));
-            wall_render::render_test_pattern_offscreen(&ctx, &emoji_sheet, &path, frames, zoom);
-        }
-        #[cfg(feature = "wgpu")]
-        CliCommand::WallChromePattern {
-            emoji_sheet,
-            screenshot,
-            frames,
-            zoom,
-        } => {
-            let Some(path) = screenshot else {
-                eprintln!("error: --wall-chrome-pattern requires --screenshot PATH");
-                std::process::exit(1);
-            };
-            let ctx = pollster::block_on(gpu::init(None));
-            wall_render::render_chrome_pattern_offscreen(&ctx, &emoji_sheet, &path, frames, zoom);
-        }
-        #[cfg(feature = "wgpu")]
-        CliCommand::WallGolden {
-            scene,
-            emoji_sheet,
-            screenshot,
-            frames,
-        } => {
-            let Some(path) = screenshot else {
-                eprintln!("error: --wall-golden requires --screenshot PATH");
-                std::process::exit(1);
-            };
-            let scene = wall_render::WallGoldenScene::parse(&scene).unwrap_or_else(|e| {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            });
-            let ctx = pollster::block_on(gpu::init(None));
-            wall_render::render_wall_golden_offscreen(&ctx, scene, &emoji_sheet, &path, frames);
-        }
-        #[cfg(feature = "wgpu")]
-        CliCommand::WallReplay {
-            file,
-            cols,
-            rows,
-            emoji_sheet,
-            screenshot,
-            frames,
-            zoom,
-        } => {
-            let Some(path) = screenshot else {
-                eprintln!("error: --wall-replay requires --screenshot PATH");
-                std::process::exit(1);
-            };
-            let bytes = std::fs::read(&file).unwrap_or_else(|e| {
-                eprintln!("error: --wall-replay '{}': {e}", file.display());
-                std::process::exit(1);
-            });
-            let ctx = pollster::block_on(gpu::init(None));
-            wall_render::render_replay_offscreen(
-                &ctx,
-                &bytes,
-                cols,
-                rows,
-                &emoji_sheet,
-                &path,
-                frames,
-                zoom,
-            );
         }
         #[cfg(feature = "wgpu")]
         CliCommand::Render(plan) => {

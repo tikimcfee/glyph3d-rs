@@ -8,7 +8,7 @@
 //! A [`Slot`] is a plain `u32` (slot 0 = blank). Cell sprites route before any font into
 //! glyph-map mode `3` (`GLYPH_MODE_SPRITE`). Colour emoji routed through an attached
 //! [`EmojiSource`] write `[0, 0, GLYPH_MODE_BITMAP (1), emoji_cell]` — the exact format
-//! `assets/atlas/glyphmap.bin` and `wall_cells.wgsl` expect.
+//! `assets/atlas/glyphmap.bin` and `glyph-compose`'s `stage_cells.wgsl` expect.
 
 use std::collections::HashMap;
 use std::fmt;

@@ -185,21 +185,6 @@ pub struct Cli {
     /// Frames to render before exiting (offscreen and windowed)
     #[arg(long, value_name = "N", help_heading = HEADING_DEV_SWITCHES)]
     pub frames: Option<u32>,
-    /// Render the terminal wall test pattern (with --screenshot PATH)
-    #[arg(long, help_heading = HEADING_DEV_SWITCHES)]
-    pub wall_test_pattern: bool,
-    /// Render the terminal wall chrome showcase pattern (with --screenshot PATH)
-    #[arg(long, help_heading = HEADING_DEV_SWITCHES)]
-    pub wall_chrome_pattern: bool,
-    /// Render a deterministic terminal wall golden layout scene (`split`, `tile`, `fullscreen`, `mixed`; with --screenshot PATH)
-    #[arg(long, value_name = "SCENE", help_heading = HEADING_DEV_SWITCHES)]
-    pub wall_golden: Option<String>,
-    /// Replay a recorded terminal byte stream through crates/glyph-vt (with --screenshot PATH)
-    #[arg(long, value_name = "PATH", help_heading = HEADING_DEV_SWITCHES)]
-    pub wall_replay: Option<PathBuf>,
-    /// Terminal grid dimensions for --wall-replay as COLSxROWS (default 80x24)
-    #[arg(long, value_name = "COLSxROWS", value_parser = parse_wall_size, help_heading = HEADING_DEV_SWITCHES)]
-    pub wall_size: Option<(u16, u16)>,
     /// Sliding window time scroll offset backward for Agent Carrel deck (default 0)
     #[arg(long, value_name = "N", default_value_t = 0, help_heading = HEADING_DEV_SWITCHES)]
     pub deck_scroll_offset: usize,
@@ -502,17 +487,9 @@ fn merge_launch_config(
             .unwrap_or(loaded.settings.agent_cards.max_file_stacks);
     }
 
-    let scene_typed = [
-        "demo",
-        "wall_test_pattern",
-        "wall_chrome_pattern",
-        "wall_replay",
-        "agent_session",
-        "load_repo",
-        "render_file",
-    ]
-    .into_iter()
-    .any(typed);
+    let scene_typed = ["demo", "agent_session", "load_repo", "render_file"]
+        .into_iter()
+        .any(typed);
     if !scene_typed {
         under!(demo);
         under!(Some agent_session);

@@ -3,7 +3,7 @@
 //! `glyph-font` stays independent of `native`'s GPU/PNG decoding code: a host hands [`crate::FontAtlas`]
 //! any [`EmojiSource`] (trait object or closure) answering which bitmap-sheet cell index draws a
 //! codepoint or sequence, and [`crate::FontAtlas`] writes `[0, 0, GLYPH_MODE_BITMAP (1), cell]` into its
-//! glyph-map texture — the exact layout `assets/atlas/glyphmap.bin` and `wall_cells.wgsl` expect.
+//! glyph-map texture — the exact layout `assets/atlas/glyphmap.bin` and `glyph-compose`'s `stage_cells.wgsl` expect.
 //!
 //! [`EmojiSheetIndex`] parses only the cell, codepoint, and sequence lookup tables from a `G3ES`
 //! file (`assets/atlas/FORMAT.md`) without decoding any PNGs, so either a host or a test can wire

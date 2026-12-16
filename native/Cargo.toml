@@ -39,8 +39,6 @@ glyph-field-derived = { path = "../crates/glyph-field-derived", default-features
 # the CPU into the group table, whose changed rows are uploaded
 # (glyph_scene/nodes.rs; a GPU compute pass until 2026-10-26).
 glyph-scene-graph = { path = "../crates/glyph-scene-graph" }
-# The wall's CPU geometry/chrome/labels/replay and wgpu cell/paper/shape renderer.
-wall-render = { path = "../crates/wall-render", default-features = false }
 # The window (`windowed/`), behind the `windowed` feature (2026-10-26): a
 # host that brings its own window links the library without it.
 winit = { version = "0.30", optional = true }
@@ -111,7 +109,7 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 # removed on 2026-12-04); the binary then
 # refuses to render. `--no-default-features` is that build, with no wgpu,
 # winit or egui in its tree.
-wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "wall-render/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
+wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
 # The window: `windowed/` and winit (2026-10-26). Off, there is no window
 # (the binary refuses a windowed run).
 windowed = ["wgpu", "dep:winit"]

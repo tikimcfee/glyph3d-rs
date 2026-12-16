@@ -27,37 +27,6 @@ pub enum CliCommand {
     Render(RenderPlan),
     /// No scene, offscreen render, or check was named: print `--help` and fail.
     Usage,
-    /// Render the wall cell renderer test pattern offscreen.
-    WallTestPattern {
-        emoji_sheet: PathBuf,
-        screenshot: Option<PathBuf>,
-        frames: u32,
-        zoom: f32,
-    },
-    /// Render the wall chrome showcase pattern offscreen.
-    WallChromePattern {
-        emoji_sheet: PathBuf,
-        screenshot: Option<PathBuf>,
-        frames: u32,
-        zoom: f32,
-    },
-    /// Render a deterministic wall golden layout scene offscreen.
-    WallGolden {
-        scene: String,
-        emoji_sheet: PathBuf,
-        screenshot: Option<PathBuf>,
-        frames: u32,
-    },
-    /// Replay a recorded terminal byte stream on the wall renderer offscreen.
-    WallReplay {
-        file: PathBuf,
-        cols: u16,
-        rows: u16,
-        emoji_sheet: PathBuf,
-        screenshot: Option<PathBuf>,
-        frames: u32,
-        zoom: f32,
-    },
 }
 
 /// Mode for GPU information inspection.
@@ -176,42 +145,6 @@ impl Cli {
         }
 
         let emoji_sheet = resolve_emoji_sheet(self.emoji_sheet.as_deref());
-        if self.wall_test_pattern {
-            return CliCommand::WallTestPattern {
-                emoji_sheet,
-                screenshot: self.screenshot.clone(),
-                frames: self.frames.unwrap_or(1),
-                zoom: self.zoom,
-            };
-        }
-        if self.wall_chrome_pattern {
-            return CliCommand::WallChromePattern {
-                emoji_sheet,
-                screenshot: self.screenshot.clone(),
-                frames: self.frames.unwrap_or(1),
-                zoom: self.zoom,
-            };
-        }
-        if let Some(scene) = &self.wall_golden {
-            return CliCommand::WallGolden {
-                scene: scene.clone(),
-                emoji_sheet,
-                screenshot: self.screenshot.clone(),
-                frames: self.frames.unwrap_or(2),
-            };
-        }
-        if let Some(file) = &self.wall_replay {
-            let (cols, rows) = self.wall_size.unwrap_or((80, 24));
-            return CliCommand::WallReplay {
-                file: file.clone(),
-                cols,
-                rows,
-                emoji_sheet,
-                screenshot: self.screenshot.clone(),
-                frames: self.frames.unwrap_or(1),
-                zoom: self.zoom,
-            };
-        }
         // With no scene, offscreen render, or pick/verb script named, there is nothing to show.
         let has_glyph_scene = self.demo
             || self.agent_session.is_some()

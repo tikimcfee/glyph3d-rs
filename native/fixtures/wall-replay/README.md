@@ -53,11 +53,8 @@ cargo run --release -p termd-client --example termd_record -- \
 # - `man-page.vt`: `/usr/bin/man ls | /usr/bin/ul -t xterm-256color` with genuine ANSI bold and underline
 ```
 
-## How to render offscreen
+## Who reads them
 
-```sh
-./target/release/glyph3d-native \
-  --wall-replay native/fixtures/wall-replay/term-test-pattern.vt \
-  --wall-size 80x24 \
-  --screenshot /tmp/term-test-pattern.png
-```
+`crates/term-session/tests/cells_parity.rs` replays all ten through the
+emulator and holds the cells to `g3d-termd`'s own capture;
+`crates/termd-client/examples/vt_diff.rs` reads `claude-tui.vt`.
