@@ -180,6 +180,11 @@ impl ExternalRingProvider {
         mut meta: SurfaceMeta,
     ) -> Self {
         meta.kind = ContentKind::ExternalTexture;
+        // JSON `1e39` parses to infinity, which the layout state file would save as `null` and
+        // then refuse to load.
+        if !meta.initial_depth.is_finite() {
+            meta.initial_depth = 0.0;
+        }
         if meta.title.trim().is_empty() {
             meta.title = format!("surface-port-{}", port_surface.0);
         }
@@ -386,6 +391,16 @@ mod tests {
                 ..SurfaceMeta::default()
             },
         )
+    }
+
+    #[test]
+    fn an_overflowing_initial_depth_does_not_reach_the_layout_state() {
+        let mut json = serde_json::to_value(SurfaceMeta::default()).unwrap();
+        json["initial_depth"] = serde_json::json!(1e39);
+        let meta: SurfaceMeta = serde_json::from_value(json).unwrap();
+        assert!(meta.initial_depth.is_infinite());
+        let p = ExternalRingProvider::new(SurfaceId(50), SurfaceId(1), 77, meta);
+        assert_eq!(p.meta().initial_depth, 0.0);
     }
 
     #[test]
