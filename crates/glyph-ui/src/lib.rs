@@ -6,6 +6,7 @@
 pub mod chrome;
 pub mod dock;
 pub mod draw;
+pub mod guide;
 pub mod layout;
 pub mod plugin_wire;
 pub mod settings;
@@ -24,6 +25,11 @@ pub use dock::{
     DOCK_RESIZE_EDGE_PX,
 };
 pub use draw::{UiDrawList, UiHitBox, UiRect, UiText};
+pub use guide::{
+    build_guide, clean_inline_markdown, guide_content_width_px, guide_visible_lines,
+    layout_guide_section, parse_guide_markdown, slugify_heading, wrap_chars, GuideBlock,
+    GuideDisplayLine, GuideLineKind, GuideModel, GuideSection, GuideTabItem, GUIDE_DEFAULT_SIZE,
+};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, PaletteInput, PerfHudInput, StatusBarInput, TitleBarInput,

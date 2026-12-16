@@ -58,6 +58,8 @@ pub enum HostKeyCommand {
     TogglePerfHud,
     /// Open or close the native floating Stage Settings window (`Mod+,`).
     ToggleSettings,
+    /// Open or close the native floating Stage User Guide window.
+    ToggleGuide,
     /// Collapse or expand the Stage dock sidebar (`Mod+B` or `Mod+\`).
     ToggleDock,
     /// Show or hide the Stage minimap overlay (`Mod+M`).

@@ -300,6 +300,15 @@ impl StageApp {
                 "rect": [srect.x, srect.y, srect.width, srect.height],
             }));
         }
+        if self.guide.is_open() && active_out == Some(out.id) {
+            let grect = self.guide.rect(out.logical_size);
+            hud_layers.push(serde_json::json!({
+                "layer_id": self.guide_layer.0,
+                "kind": "guide",
+                "section": self.guide.active_section_id().unwrap_or(""),
+                "rect": [grect.x, grect.y, grect.width, grect.height],
+            }));
+        }
         hud_layers
     }
 

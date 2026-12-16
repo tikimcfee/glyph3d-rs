@@ -58,6 +58,7 @@ use crate::dock::{
 };
 use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
+use crate::guide::{GuideOutcome, GuideWindow};
 use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
 use crate::keybinds::{KeybindAction, KeybindRegistry};
 use crate::kill_arm::{ArmedBy, ArmedKillState, ArmedKillTarget, KillArmOutcome};
@@ -163,6 +164,8 @@ pub struct StageApp {
     keybinds: KeybindRegistry,
     settings: SettingsWindow,
     settings_layer: LayerSurfaceId,
+    guide: GuideWindow,
+    guide_layer: LayerSurfaceId,
     launcher: AppLauncher,
     metrics: StageMetrics,
     diagnostics: StageDiagnostics,
@@ -265,6 +268,8 @@ impl StageApp {
             keybinds,
             settings: SettingsWindow::new(),
             settings_layer: LayerSurfaceId(u64::MAX - 2),
+            guide: GuideWindow::new(),
+            guide_layer: LayerSurfaceId(u64::MAX - 3),
             launcher,
             metrics: StageMetrics::with_start(now),
             diagnostics,

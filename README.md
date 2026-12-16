@@ -27,7 +27,7 @@ With no arguments `glyph3d-native` prints its help and exits 2.
 
 Terminals live in Stage, a separate app: terminals, repo scenes and Wayland
 apps as windows on a 3D strip, drawn with the same Slug text.
-`tools/stage-install.sh` installs it; `docs/stage.md` is its guide.
+`tools/stage-install.sh` installs it; see `docs/stage-guide.md` for the user guide & reference and `docs/stage.md` for architecture internals.
 
 The launcher (`--launcher`) is a terminal menu: pick a scene (repo, file,
 agent session, demo) and its options, press Enter, and the window opens;

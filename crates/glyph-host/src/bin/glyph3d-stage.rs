@@ -158,4 +158,71 @@ mod tests {
         assert_eq!(o.wm_mod, StageModKey::CtrlAlt);
         assert!(Args::try_parse_from(["glyph3d-stage", "--stage-mod", "hyper"]).is_err());
     }
+
+    fn render_stage_cli_table() -> String {
+        use std::fmt::Write as _;
+
+        use clap::{ArgAction, CommandFactory};
+        use glyph_host::escape_md_cell;
+
+        let cmd = Args::command();
+        let mut out = String::new();
+        out.push_str("| Flag | Value | Default | Description |\n");
+        out.push_str("|---|---|---|---|\n");
+        for arg in cmd.get_arguments() {
+            let id = arg.get_id().as_str();
+            if id == "help" || id == "version" {
+                continue;
+            }
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            let flag = format!("`--{long}`");
+            let takes_values = arg.get_action().takes_values();
+            let value = if takes_values {
+                let name = arg
+                    .get_value_names()
+                    .and_then(|names| names.first())
+                    .map_or("VALUE", |s| s.as_str());
+                if matches!(arg.get_action(), ArgAction::Append) {
+                    format!("`{}` (repeatable)", escape_md_cell(name))
+                } else {
+                    format!("`{}`", escape_md_cell(name))
+                }
+            } else {
+                "—".to_owned()
+            };
+            let default = if !takes_values {
+                "`false`".to_owned()
+            } else {
+                let defs: Vec<String> = arg
+                    .get_default_values()
+                    .iter()
+                    .map(|v| format!("`{}`", escape_md_cell(&v.to_string_lossy())))
+                    .collect();
+                if defs.is_empty() {
+                    "—".to_owned()
+                } else {
+                    defs.join(", ")
+                }
+            };
+            let desc = arg
+                .get_help()
+                .map(|h| escape_md_cell(&h.to_string()))
+                .unwrap_or_default();
+            let _ = writeln!(out, "| {flag} | {value} | {default} | {desc} |");
+        }
+        out
+    }
+
+    #[test]
+    fn stage_guide_cli_block_stays_in_sync() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("stage-guide.md");
+        glyph_host::sync_guide_block(&path, "stage-cli", &render_stage_cli_table())
+            .expect("docs/stage-guide.md stage-cli block drifted");
+    }
 }

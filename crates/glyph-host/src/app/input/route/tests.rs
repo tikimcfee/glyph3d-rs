@@ -75,6 +75,7 @@ fn key_precedence_table() {
         ("Escape disarms a kill first", KeyView { kill_armed: true, dock_dragging: true, window_dragging: true, settings_open: true, ..esc.clone() }, R::CancelKillArm),
         ("then cancels a dock drag", KeyView { dock_dragging: true, window_dragging: true, ..esc.clone() }, R::CancelDockDrag),
         ("then a window drag", KeyView { window_dragging: true, settings_open: true, ..esc.clone() }, R::CancelWindowDrag),
+        ("then closes Guide before Settings", KeyView { guide_open: true, settings_open: true, ..bind(esc.clone()) }, R::GuideEscape),
         ("then backs out of Settings", KeyView { settings_open: true, ..bind(esc.clone()) }, R::SettingsEscape),
         (
             "Ctrl+Escape in Settings is a chord, not a back-out",
@@ -83,12 +84,17 @@ fn key_precedence_table() {
         ),
         (
             "Escape with the palette open goes to the palette",
-            KeyView { settings_open: true, palette_open: true, ..esc.clone() },
+            KeyView { guide_open: true, settings_open: true, palette_open: true, ..esc.clone() },
             R::Palette,
         ),
         (
             "a keybind outranks the palette",
             KeyView { palette_open: true, ..bind(press(KeyCode::KeyH)) },
+            R::Keybind(HostKeyCommand::Wm(WmAction::FocusFirst)),
+        ),
+        (
+            "a keybind outranks Guide navigation",
+            KeyView { guide_open: true, guide_key: true, ..bind(press(KeyCode::KeyH)) },
             R::Keybind(HostKeyCommand::Wm(WmAction::FocusFirst)),
         ),
         (
@@ -100,6 +106,16 @@ fn key_precedence_table() {
             "a repeat of the kill chord does nothing",
             KeyView { repeat: true, keybind: Some(HostKeyCommand::KillFocused), ..press(KeyCode::KeyQ) },
             R::IgnoreCommandRepeat,
+        ),
+        (
+            "Guide outranks Settings search for handled keys",
+            KeyView { guide_open: true, guide_key: true, settings_search_key: true, ..press(KeyCode::ArrowDown) },
+            R::Guide,
+        ),
+        (
+            "the palette takes keys over Guide",
+            KeyView { guide_open: true, guide_key: true, palette_open: true, ..press(KeyCode::ArrowDown) },
+            R::Palette,
         ),
         (
             "Settings search takes unbound typing",
@@ -245,17 +261,29 @@ fn button_precedence_table() {
         (
             "a plain release",
             left_release(),
-            vec![S::SettingsRelease, S::Router],
+            vec![S::GuideRelease, S::SettingsRelease, S::Router],
         ),
         (
             "the palette is modal",
             ButtonView {
                 palette_open: true,
+                guide_here: true,
                 settings_here: true,
                 over_template: true,
                 ..left_press()
             },
             vec![S::Palette],
+        ),
+        (
+            "Guide is offered the press before Settings and overlays beneath it",
+            ButtonView {
+                guide_here: true,
+                settings_here: true,
+                over_template: true,
+                over_perf_hud: true,
+                ..left_press()
+            },
+            vec![S::GuidePress, S::SettingsPress, S::Template],
         ),
         (
             "Settings is offered the press before the overlays beneath it",
@@ -290,7 +318,7 @@ fn button_precedence_table() {
                 over_template: true,
                 ..left_release()
             },
-            vec![S::SettingsRelease, S::Template],
+            vec![S::GuideRelease, S::SettingsRelease, S::Template],
         ),
         (
             "a captured card takes its release wherever the pointer is",
@@ -300,7 +328,11 @@ fn button_precedence_table() {
                 window_dragging: true,
                 ..left_release()
             },
-            vec![S::SettingsRelease, S::OverlayCaptureRelease],
+            vec![
+                S::GuideRelease,
+                S::SettingsRelease,
+                S::OverlayCaptureRelease,
+            ],
         ),
         (
             "a right release does not end a card capture",
@@ -309,7 +341,7 @@ fn button_precedence_table() {
                 left: false,
                 ..left_release()
             },
-            vec![S::SettingsRelease, S::Router],
+            vec![S::GuideRelease, S::SettingsRelease, S::Router],
         ),
         (
             "the dock ends its drag on release before a window drag does",
@@ -319,6 +351,7 @@ fn button_precedence_table() {
                 ..left_release()
             },
             vec![
+                S::GuideRelease,
                 S::SettingsRelease,
                 S::DockRelease,
                 S::DragRelease,
@@ -339,7 +372,7 @@ fn button_precedence_table() {
                 orbiting: true,
                 ..left_release()
             },
-            vec![S::SettingsRelease, S::OrbitEnd],
+            vec![S::GuideRelease, S::SettingsRelease, S::OrbitEnd],
         ),
         (
             "Alt+release without an orbit falls through",
@@ -347,7 +380,7 @@ fn button_precedence_table() {
                 alt: true,
                 ..left_release()
             },
-            vec![S::SettingsRelease, S::Router],
+            vec![S::GuideRelease, S::SettingsRelease, S::Router],
         ),
         (
             "a press on a popup is not a window drag",
@@ -368,7 +401,7 @@ fn button_precedence_table() {
         (
             "after focus loss cleared the drags and captures, a release reaches the windows",
             left_release(),
-            vec![S::SettingsRelease, S::Router],
+            vec![S::GuideRelease, S::SettingsRelease, S::Router],
         ),
     ];
     for (what, view, want) in cases {
@@ -390,6 +423,20 @@ fn motion_precedence_table() {
                 ..base
             },
             vec![S::Palette],
+        ),
+        (
+            "a Guide capture outranks Settings capture and every drag",
+            MotionView {
+                guide_here: true,
+                guide_captured: true,
+                guide_open: true,
+                settings_here: true,
+                settings_captured: true,
+                settings_open: true,
+                orbiting_here: true,
+                ..base
+            },
+            vec![S::GuideCapture, S::SettingsCapture, S::Orbit],
         ),
         (
             "a Settings capture is offered the move before every drag",
@@ -440,6 +487,17 @@ fn motion_precedence_table() {
             vec![S::WindowDrag],
         ),
         (
+            "hovering Guide comes before Settings and window hover",
+            MotionView {
+                guide_here: true,
+                guide_open: true,
+                settings_here: true,
+                settings_open: true,
+                ..base
+            },
+            vec![S::GuideHover, S::SettingsHover, S::Hover],
+        ),
+        (
             "hovering Settings comes before window hover",
             MotionView {
                 settings_here: true,
@@ -471,6 +529,16 @@ fn wheel_precedence_table() {
                 ..base
             },
             vec![],
+        ),
+        (
+            "Guide scrolls before Settings and Dock",
+            WheelView {
+                guide_here: true,
+                settings_here: true,
+                alt: true,
+                ..base
+            },
+            vec![S::Guide, S::Settings, S::Dock, S::AltZoom],
         ),
         (
             "Settings scrolls first",

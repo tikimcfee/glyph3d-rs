@@ -105,6 +105,7 @@ impl StageApp {
         }
         self.drag.cancel();
         self.settings.on_blur();
+        self.guide.on_blur();
         self.wm.dispatch(WmAction::RemoveOutput(closed));
     }
 }

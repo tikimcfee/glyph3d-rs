@@ -120,6 +120,15 @@ impl StageApp {
         }
     }
 
+    pub(super) fn apply_guide_outcome(&mut self, outcome: GuideOutcome) {
+        match outcome {
+            GuideOutcome::Ignored => {}
+            GuideOutcome::Redraw | GuideOutcome::Closed => {
+                self.screens.mark_redraw_all();
+            }
+        }
+    }
+
     pub(super) fn install_output_hud_layers(&mut self, output_id: OutputId) {
         let dock_surface = self.alloc_surface_id();
         let minimap_surface = self.alloc_surface_id();
@@ -287,6 +296,7 @@ impl StageApp {
             self.commit_dock_config();
         }
         self.settings.on_blur();
+        self.guide.on_blur();
         self.hydrate_palette();
         match prefix {
             Some(p) => self.palette.open_prefilled(p),
@@ -521,7 +531,7 @@ impl StageApp {
     }
 
     /// Top-of-stack overlays on the active output:
-    /// PerfHud -> live UiTemplates -> floating Settings window -> Command Palette (topmost).
+    /// PerfHud -> live UiTemplates -> floating Settings -> floating Guide -> Command Palette (topmost).
     fn push_overlays(
         &mut self,
         output_id: OutputId,
@@ -573,6 +583,14 @@ impl StageApp {
                 self.config_path.as_deref(),
             );
             built.push((self.settings_layer, rect, dl));
+        }
+
+        // Native floating Stage User Guide window (Command Palette: "Open User Guide").
+        if self.guide.is_open() && active_output == Some(output_id) {
+            let (rect, dl) = self
+                .guide
+                .build_draw_list(logical_size, &self.live_config.theme);
+            built.push((self.guide_layer, rect, dl));
         }
 
         // Command palette: topmost modal overlay, centered on the active output.

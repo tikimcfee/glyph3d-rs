@@ -154,6 +154,7 @@ impl StageApp {
             }
             HostKeyCommand::ToggleNavigationMode => self.toggle_navigation_mode(),
             HostKeyCommand::ToggleSettings => self.toggle_settings(output_id),
+            HostKeyCommand::ToggleGuide => self.toggle_guide(output_id),
         }
         self.drain_wm_effects();
         self.screens.mark_redraw_all();
@@ -287,8 +288,32 @@ impl StageApp {
             if self.palette.is_open() {
                 self.palette.close();
             }
+            self.guide.on_blur();
         }
         self.settings.toggle();
+    }
+
+    /// Opening the User Guide ends a kill arm, drags, palette, and active Settings recording first.
+    fn toggle_guide(&mut self, output_id: OutputId) {
+        if !self.guide.is_open() {
+            let _ = self.kill_arm.cancel();
+            if self.drag.is_active() {
+                self.drag.cancel();
+                self.set_output_cursor(output_id, CursorIcon::Default);
+            }
+            if self.dock.is_dragging() {
+                let (_, dock_committed) = self.dock.clear_interaction();
+                if dock_committed {
+                    self.commit_dock_config();
+                }
+                self.set_output_cursor(output_id, CursorIcon::Default);
+            }
+            if self.palette.is_open() {
+                self.palette.close();
+            }
+            self.settings.on_blur();
+        }
+        self.guide.toggle();
     }
 
     pub(super) fn route_surface_events(&mut self, events: Vec<(SurfaceId, SurfaceInput)>) {
@@ -431,6 +456,9 @@ impl StageApp {
         if self.settings.on_blur() {
             self.screens.mark_redraw_all();
         }
+        if self.guide.on_blur() {
+            self.screens.mark_redraw_all();
+        }
         self.set_output_cursor(output_id, CursorIcon::Default);
         self.wayland.release_all_keys();
         self.leave_hover();
@@ -444,6 +472,11 @@ impl StageApp {
         if self.palette.is_open() {
             let outcome = self.palette.handle_text(&text);
             self.apply_palette_outcome(event_loop, output_id, outcome);
+            return;
+        }
+        if self.guide.is_search_focused() {
+            let outcome = self.guide.handle_text(&text);
+            self.apply_guide_outcome(outcome);
             return;
         }
         if self.settings.is_recording() {
@@ -515,6 +548,13 @@ impl StageApp {
             mods,
             swallowed: code.is_some_and(|c| self.swallowed_keys.contains(&c)),
             palette_open: self.palette.is_open(),
+            guide_open: self.guide.is_open(),
+            guide_key: self.guide.handles_key(
+                code,
+                &event.logical_key,
+                event.text.as_deref(),
+                mods,
+            ),
             settings_open: self.settings.is_open(),
             settings_recording: self.settings.is_recording(),
             settings_editing_text: self.settings.is_editing_text(),
@@ -556,6 +596,11 @@ impl StageApp {
             KeyRoute::ReleaseSwallowed => {
                 if let Some(c) = code {
                     self.swallowed_keys.remove(&c);
+                }
+            }
+            KeyRoute::GuideEscape | KeyRoute::Guide => {
+                if pressed {
+                    self.guide_key(output_id, event);
                 }
             }
             KeyRoute::SettingsEdit | KeyRoute::SettingsEscape | KeyRoute::SettingsSearch => {
@@ -620,6 +665,27 @@ impl StageApp {
                 }
             }
         }
+    }
+
+    /// Hand a key press to the floating Guide window.
+    fn guide_key(&mut self, output_id: OutputId, event: &KeyEvent) {
+        let code = match event.physical_key {
+            PhysicalKey::Code(c) => Some(c),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let viewport = self
+            .screens
+            .get(output_id)
+            .map_or((1600.0, 1000.0), |s| s.logical_size);
+        let outcome = self.guide.handle_key_event(
+            code,
+            &event.logical_key,
+            event.text.as_deref(),
+            self.modifiers.modifiers(),
+            viewport,
+            &self.live_config.theme,
+        );
+        self.apply_guide_outcome(outcome);
     }
 
     /// Hand a key to the Settings window as a press (`pressed`) or release.

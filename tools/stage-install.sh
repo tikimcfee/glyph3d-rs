@@ -8,7 +8,7 @@
 #   $G3D_PREFIX/bin/glyph3d-stage   Stage
 #   $G3D_PREFIX/bin/stagectl        Control a running Stage from a shell
 #   $G3D_PREFIX/bin/g3d-stage       Start Stage detached (--fg, --installed)
-#   $G3D_PREFIX/share/glyph3d/      Glyph atlas, fonts and BUILD stamp
+#   $G3D_PREFIX/share/glyph3d/      Glyph atlas, fonts, user guide, and BUILD stamp
 #   Linux: a desktop entry
 #
 # Every file is written beside its destination and atomically renamed into place so any
@@ -108,6 +108,10 @@ done
 for f in "$REPO_ROOT"/assets/fonts/*.ttf "$REPO_ROOT"/assets/fonts/*-LICENSE.txt; do
     [[ -f "$f" ]] && install_over 0644 "$f" "$SHARE_DIR/fonts/$(basename "$f")"
 done
+
+if [[ -f "$REPO_ROOT/docs/stage-guide.md" ]]; then
+    install_over 0644 "$REPO_ROOT/docs/stage-guide.md" "$SHARE_DIR/stage-guide.md"
+fi
 
 printf '%s\n' "$BUILD_TEXT" | write_over 0644 "$SHARE_DIR/BUILD"
 

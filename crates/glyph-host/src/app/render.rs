@@ -358,11 +358,13 @@ impl StageApp {
         // in `MouseInput`.
         let perf_hud_layer = self.perf_hud_layer;
         let settings_layer = self.settings_layer;
+        let guide_layer = self.guide_layer;
         let hit_regions: Vec<HudHitRegion> = built_huds
             .iter()
             .filter(|(layer_id, _, _)| {
                 *layer_id != perf_hud_layer
                     && *layer_id != settings_layer
+                    && *layer_id != guide_layer
                     && !self.templates.values().any(|(lid, _)| lid == layer_id)
             })
             .map(|(layer_id, rect, dl)| HudHitRegion {

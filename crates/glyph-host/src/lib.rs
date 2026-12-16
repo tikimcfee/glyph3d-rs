@@ -12,6 +12,7 @@ mod control_server;
 mod dock;
 mod drag;
 mod fleet_bridge;
+mod guide;
 mod input;
 mod keybinds;
 mod kill_arm;
@@ -19,6 +20,10 @@ mod launcher;
 mod live_config;
 mod logging;
 
+#[doc(hidden)]
+pub use guide::docs::{
+    escape_md_cell, render_stage_keybinds_table, render_stage_settings_table, sync_guide_block,
+};
 pub use logging::init_stage_logging;
 mod metrics;
 mod palette;

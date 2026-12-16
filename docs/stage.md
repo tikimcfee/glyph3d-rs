@@ -5,7 +5,7 @@ Wayland apps and pixel streams as windows on a 3D scrolling strip. It holds no t
 state of its own: `g3d-termd` owns the terminals and the rmuxai bus owns the fleet; Stage
 shows them.
 
-This is the one guide to Stage; each file's `//!` header holds its details.
+This is the contributor architecture guide to Stage; each file's `//!` header holds its details. For the user guide and CLI/keybindings/settings reference, see `docs/stage-guide.md`.
 
 ## Run and install
 

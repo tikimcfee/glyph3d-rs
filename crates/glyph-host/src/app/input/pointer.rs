@@ -36,9 +36,13 @@ impl StageApp {
         self.cursor_pos.insert(window_id, pt);
         self.pointer_output = Some(output_id);
 
+        let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = MotionView {
             palette_open: self.palette.is_open(),
-            settings_here: self.active_overlay_output() == Some(output_id),
+            guide_here: overlay_here,
+            guide_open: self.guide.is_open(),
+            guide_captured: self.guide.has_pointer_capture(),
+            settings_here: overlay_here,
             settings_open: self.settings.is_open(),
             settings_captured: self.settings.has_pointer_capture(),
             orbiting_here: self.alt_orbit_drag.is_some_and(|(o, _)| o == output_id),
@@ -48,6 +52,9 @@ impl StageApp {
         for stage in route_motion(&view) {
             let consumed = match stage {
                 MotionStage::Palette => true,
+                MotionStage::GuideCapture | MotionStage::GuideHover => {
+                    self.guide_motion(output_id, pt)
+                }
                 MotionStage::SettingsCapture | MotionStage::SettingsHover => {
                     self.settings_motion(output_id, pt)
                 }
@@ -72,6 +79,23 @@ impl StageApp {
                 return;
             }
         }
+    }
+
+    /// Offer a move to the floating Guide window; `true` when it took it.
+    fn guide_motion(&mut self, output_id: OutputId, pt: Vec2) -> bool {
+        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+            return false;
+        };
+        let (consumed, cursor, redraw) = self.guide.handle_mouse_move(pt, viewport);
+        if !consumed {
+            return false;
+        }
+        self.leave_hover();
+        self.set_output_cursor(output_id, cursor);
+        if redraw {
+            self.screens.mark_redraw_all();
+        }
+        true
     }
 
     /// Offer a move to the Settings window; `true` when it took it.
@@ -261,20 +285,22 @@ impl StageApp {
                 // edit, which may change the title bar height and so what lies under the
                 // pointer): route the rest of the press against the state that leaves.
                 stages = route_button(&self.button_view(output_id, pt, pressed, left));
-                stages.retain(|s| *s != ButtonStage::SettingsPress);
+                stages
+                    .retain(|s| !matches!(s, ButtonStage::GuidePress | ButtonStage::SettingsPress));
                 next = 0;
             }
         }
     }
 
     fn button_view(&self, output_id: OutputId, pt: Vec2, pressed: bool, left: bool) -> ButtonView {
+        let overlay_here = self.active_overlay_output() == Some(output_id);
         ButtonView {
             pressed,
             left,
             alt: self.modifiers.alt_key(),
             palette_open: self.palette.is_open(),
-            settings_here: self.settings.is_open()
-                && self.active_overlay_output() == Some(output_id),
+            guide_here: self.guide.is_open() && overlay_here,
+            settings_here: self.settings.is_open() && overlay_here,
             overlay_captured: self.template_pointer_captured || self.perf_hud_pointer_captured,
             dock_pointer_active: self.dock.is_pointer_active(),
             over_template: self.template_hit(output_id, pt).is_some(),
@@ -335,6 +361,13 @@ impl StageApp {
                 self.palette_button(event_loop, output_id, pt, left_press, pressed);
                 true
             }
+            ButtonStage::GuideRelease => {
+                let consumed = self.guide.handle_mouse_release(btn);
+                if consumed {
+                    self.set_output_cursor(output_id, CursorIcon::Default);
+                }
+                consumed
+            }
             ButtonStage::SettingsRelease => {
                 let consumed = self.settings.handle_mouse_release(btn);
                 if consumed {
@@ -362,6 +395,7 @@ impl StageApp {
                 }
                 ev.consumed
             }
+            ButtonStage::GuidePress => self.guide_press(output_id, pt, btn),
             ButtonStage::SettingsPress => self.settings_press(output_id, pt, btn),
             ButtonStage::Template => {
                 if let Some((tpl_id, hit_id)) = self.template_hit(output_id, pt) {
@@ -442,6 +476,29 @@ impl StageApp {
             }
         };
         self.apply_palette_outcome(event_loop, output_id, outcome);
+    }
+
+    /// Offer a press to the floating Guide window; `true` when it took it.
+    fn guide_press(&mut self, output_id: OutputId, pt: Vec2, btn: MouseButton) -> bool {
+        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+            return false;
+        };
+        let (consumed, outcome) =
+            self.guide
+                .handle_mouse_press(pt, viewport, btn, &self.live_config.theme);
+        if consumed {
+            self.dismiss_grabbing_popups_except(None);
+            self.leave_hover();
+            if self.guide.is_dragging() {
+                self.set_output_cursor(output_id, CursorIcon::Grabbing);
+            }
+            self.apply_guide_outcome(outcome);
+            return true;
+        }
+        if outcome != crate::guide::GuideOutcome::Ignored {
+            self.apply_guide_outcome(outcome);
+        }
+        false
     }
 
     /// Offer a press to the Settings window; `true` when it took it. An outcome it reports
@@ -635,15 +692,17 @@ impl StageApp {
             .get(&window_id)
             .copied()
             .unwrap_or(Vec2::ZERO);
+        let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = WheelView {
             palette_open: self.palette.is_open(),
-            settings_here: self.settings.is_open()
-                && self.active_overlay_output() == Some(output_id),
+            guide_here: self.guide.is_open() && overlay_here,
+            settings_here: self.settings.is_open() && overlay_here,
             alt: self.modifiers.alt_key(),
             has_screen: self.screens.get(output_id).is_some(),
         };
         for stage in route_wheel(&view) {
             let consumed = match stage {
+                WheelStage::Guide => self.guide_wheel(output_id, pt, dy),
                 WheelStage::Settings => self.settings_wheel(output_id, pt, dy),
                 WheelStage::Dock => self.dock_wheel(output_id, pt, dy),
                 WheelStage::AltZoom => {
@@ -659,6 +718,19 @@ impl StageApp {
                 return;
             }
         }
+    }
+
+    fn guide_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {
+        let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
+            return false;
+        };
+        let (consumed, redraw) =
+            self.guide
+                .handle_scroll(pt, viewport, dy, &self.live_config.theme);
+        if consumed && redraw {
+            self.screens.mark_redraw(output_id);
+        }
+        consumed
     }
 
     fn settings_wheel(&mut self, output_id: OutputId, pt: Vec2, dy: f32) -> bool {

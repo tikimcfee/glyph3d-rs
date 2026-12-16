@@ -152,6 +152,7 @@ pub fn builtin_commands_with_dmabuf(
         cmd("Reset Camera", HostKeyCommand::ResetCamera),
         cmd("Toggle Perf HUD", HostKeyCommand::TogglePerfHud),
         cmd("Open Settings", HostKeyCommand::ToggleSettings),
+        cmd("Open User Guide", HostKeyCommand::ToggleGuide),
         cmd("Toggle Dock Sidebar", HostKeyCommand::ToggleDock),
         cmd("Toggle Minimap", HostKeyCommand::ToggleMinimap),
         cmd(

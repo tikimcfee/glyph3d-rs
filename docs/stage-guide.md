@@ -1,0 +1,368 @@
+# Stage User Guide & Reference
+
+Stage (`glyph3d-stage`) is a native GPU window host that arranges live terminals, 3D repository scenes, nested Wayland apps, and local pixel streams along a 3D scrolling strip.
+
+## Overview & Groups
+
+Stage is a pure display and window-management front end built directly on `wgpu` and Slug analytic text rendering:
+
+- **Terminals & screens** are owned by `g3d-termd` (one daemon per group). Stage subscribes to screen snapshots and forwards input; closing or restarting Stage never stops your running shells or agents.
+- **Groups (namespaces)** correspond to individual `g3d-termd` instances. Stage boots in the `default` group (override with `--stage-ns NAME`) and displays every local group plus every reachable peer-host group (`group@host`) live in the dock sidebar.
+- **One Stage per group**: Stage acquires a lock beside the active group's state file (`state-<ns>.json`), so launching a second Stage against the same group exits cleanly instead of conflicting.
+- **Fleet awareness**: When the `rmuxai` bus is reachable, Stage reads agent status and peer-host groups through `fleet_client` without coupling the compositor or UI crates to agent internals.
+- **Architecture & contributor internals**: See `docs/stage.md` for crate boundaries, rendering pipelines, and developer verification commands.
+
+## Getting Started & Files
+
+### Running and Installing
+
+```sh
+# Build and atomically install glyph3d-stage, stagectl, g3d-stage, assets, and this guide
+tools/stage-install.sh
+
+# Launch the installed Stage (detached by default)
+g3d-stage
+
+# Run in the foreground or inspect what is installed
+g3d-stage --fg
+g3d-stage --installed
+
+# Run directly from a source checkout
+cargo run --release -p glyph-host --bin glyph3d-stage
+
+# Uninstall installed binaries and shared assets (leaves saved state and daemons untouched)
+tools/stage-install.sh --uninstall
+```
+
+- `tools/stage-install.sh` installs under `$G3D_PREFIX` (default `~/.local`): binaries in `bin/` and atlas, fonts, `BUILD`, and `stage-guide.md` in `share/glyph3d/`.
+- Stage terminals require `g3d-termd` on `PATH` (or pointed to by `G3D_TERMD_BIN`).
+- **Primary modifier (`Mod`)**: Defaults to `Super` on Linux and `Cmd` on macOS. Pass `--stage-mod ctrl-alt` (or switch **Primary Modifier** in Settings) on desktop environments that intercept `Super` shortcuts.
+
+### Runtime Files & Environment
+
+Stage creates its runtime, state, and config files inside private user directories (`0700` directories, `0600` files) and never writes defaults into `/tmp`.
+
+| Purpose | Override Flag / Env | Default Location |
+|---|---|---|
+| Live config (`stage.json`) | `--stage-config`, `GLYPH_STAGE_CONFIG` | `$XDG_CONFIG_HOME/glyph3d/stage.json` (`~/.config/glyph3d/stage.json` on Linux; `~/Library/Application Support/glyph3d/stage.json` on macOS) |
+| Layout & fold state | `--stage-state` | `$XDG_STATE_HOME/glyph-stage/state-<ns>.json` (default `~/.local/state/glyph-stage/...`) |
+| Session log | `--stage-log`, `GLYPH_STAGE_LOG` (`none` disables) | `$XDG_STATE_HOME/glyph-stage/logs/stage-<ns>-<pid>.log` |
+| `ControlPort` socket (`stagectl`) | `--stage-socket`, `GLYPH_STAGE_SOCKET` | `$XDG_RUNTIME_DIR/glyph-stage/control-<ns>.sock` (fallback `$XDG_STATE_HOME/glyph-stage/...`) |
+| `FrameRing` surface socket | `--stage-surface-socket` | `$XDG_RUNTIME_DIR/glyph-stage/surface-<ns>.sock` |
+| App launcher cache & logs | — | `$XDG_CACHE_HOME/glyph-stage/apps.json` and `logs/<app>-<pid>.log` |
+| GPU pipeline cache | — | `$XDG_CACHE_HOME/glyph-stage/wgpu-pipeline-cache.bin` |
+| Live WGSL shader dir | `--stage-shader-dir`, `GLYPH_STAGE_SHADER_DIR` | Built-in shaders (`stage_shapes.wgsl`, `stage_quad.wgsl`, `stage_cells.wgsl`) |
+
+Additional environment variables:
+
+- `GLYPH_NO_FLEET=1` — disable the `rmuxai` fleet bridge (useful for isolated or offline sessions).
+- `G3D_TERMD_DIR` — override the `g3d-termd` socket directory.
+- `GLYPH_ATLAS_DIR` / `GLYPH_FONT_PATH` — override the Slug glyph atlas directory or TrueType font file.
+- `GLYPH_STAGE_PROFILE=1` — turn on continuous per-frame timing collection for `stagectl frames`.
+
+## Windows, Splits & Apps
+
+### Scrolling Strip & Columns
+
+Each workspace (Workspaces `1` through `9`) is a horizontal scrolling strip of vertical columns:
+
+- **Focus & move**: `Mod+Arrow` moves keyboard focus; `Shift+Mod+Arrow` moves the focused window or column.
+- **Columns & stacking**: `Mod+[` and `Mod+]` consume a neighboring window into the focused column or expel a window out into its own column.
+- **Sizing**: `Mod+R` / `Shift+Mod+R` cycles column width presets; `Mod+F` toggles full viewport width.
+- **Presentation**: `Mod+E` switches a stacked column to tabbed mode; `Shift+Mod+F` (or `Mod+V`) toggles floating; `Mod+Enter` toggles fullscreen.
+
+### Terminals & Splits
+
+- `Mod+T` (or `Mod+N`) spawns a new terminal in Stage's active group.
+- `Mod+D` splits right (vertical split, side-by-side) and inherits the focused terminal's working directory.
+- `Shift+Mod+D` splits down (horizontal split, stacked in the same column) and inherits the focused terminal's working directory.
+- Terminals created outside Stage inside Stage's active group open automatically without stealing focus and display a `new` badge until focused.
+
+### Mouse Interactions
+
+- **Drag title bar**: Reorder a tiled window onto another column/edge, or drag a floating window across the viewport.
+- **Drag border / corner**: Resize columns or floating windows directly. `Mod+Left-drag` moves a floating window and `Mod+Right-drag` resizes it.
+- **Cancel active drag**: Press `Esc` while dragging to revert cleanly.
+
+### Command Palette, 3D Repos & Wayland Apps
+
+- **Command Palette** (`Mod+K` or `Mod+Space`): Fuzzy-search built-in Stage actions, cached desktop apps (`App: ...`), running child processes (`Kill: ...`), local fleet agents, and group stops (`Stop group: ...`).
+- **Freeform palette commands**:
+  - `run <command>` or `> <command>` launches an arbitrary command.
+  - `repo <path>` opens a live 3D repository scene at `<path>` (`~` expands to `$HOME`).
+- **3D Repo scene**: `Shift+Mod+B` opens the repository detected from `--stage-repo` or the current working directory (if none is found, Stage opens the palette prefilled with `repo `).
+- **Nested Wayland apps (Linux)**: Stage hosts an embedded Wayland display (`--stage-wayland NAME`, or `--stage-wayland none` to disable) and launches desktop apps directly as native strip windows. Use `Refresh App Cache` in the palette or `stagectl apps --refresh` after installing new desktop applications.
+
+## Camera & Views
+
+- **2D Orthographic vs 3D Perspective**: Stage starts in crisp 2D orthographic mode by default (`--stage-perspective` starts directly in 3D). Press `Mod+3` (or `Mod+P`) to toggle between orthographic and 3D perspective views.
+- **Orbit & zoom in 3D**:
+  - `Alt+Left-drag` orbits camera yaw and pitch around the strip (automatically switching into 3D perspective when dragged from ortho).
+  - `Alt+Wheel` zooms perspective camera distance smoothly.
+  - `Mod+0` resets camera orbit, pan, and zoom back to the default framing.
+- **Overview modes**:
+  - `Mod+O` toggles workspace overview for the active workspace.
+  - `Mod+G` toggles Fit-All overview, pulling the camera back to frame all open windows across workspaces.
+- **Navigation mode**: Switch between **Camera Pan** (default, camera glides across fixed columns) and **Row Slide** (active workspace row slides horizontally) via Settings (`wm.navigation_mode`) or `Toggle Navigation Mode` in the Command Palette.
+- **Multiple outputs**: Press `Shift+Mod+O` to open an additional OS window sharing the same Stage session, workspaces, and dock.
+
+## Hide vs Permanent Kill
+
+Because `g3d-termd` owns every terminal process independently of Stage, hiding a window and permanently killing a terminal are distinct actions:
+
+- **Hide window (`Mod+W` or open-window `×`)**:
+  - Closes only the Stage window. The underlying terminal keeps running in `g3d-termd` and remains listed in the dock under its group so you can click it to reattach at any time.
+  - For nested Wayland apps, `Mod+W` sends a graceful close request so applications can prompt to save unsaved work.
+- **Permanent kill (`Mod+X` twice within 3 s)**:
+  - Pressing `Mod+X` once arms permanent termination for 3 seconds and displays an orange `KILL:` countdown notice in the status bar (`Esc` cancels immediately).
+  - Pressing `Mod+X` a second time before the countdown expires permanently kills the focused terminal in `g3d-termd` or terminates the focused app.
+- **Stopping hidden terminals & groups**:
+  - Clicking `×` on a hidden terminal in the dock or on a group header uses the same two-step 3-second confirmation (`Esc` or clicking another control disarms).
+  - From the shell, `stagectl stop-group <GROUP>` also requires two invocations within 3 seconds.
+- **Closing state**: While `g3d-termd` completes a kill, the window preserves its last frame with a `Closing.` indicator until confirmed closed; if `g3d-termd` refuses, the window stays intact and reports why.
+
+## Dock, Minimap & Settings
+
+### Dock Sidebar (`Mod+B` or `Mod+\`)
+
+- Lists all live groups (local and `group@host`), open windows, and hidden terminals.
+- Click a group header to fold or unfold it (fold states save to `state-<ns>.json`).
+- Click an open surface to focus and raise it; click a hidden terminal to reattach it as a window.
+- Drag the dock's inner border to resize its width, or drag the dock header to snap it between the Left and Right edges.
+- Collapsing the dock (`Mod+B`) shrinks it to a compact edge pull-tab. Dock edge, width, collapsed state, and minimap visibility persist in `stage.json` and reload live when edited externally.
+
+### Workspace Minimap (`Mod+M`)
+
+- Floating overview card displaying workspaces, active viewport bounds, and window rectangles with focus and urgency highlights.
+- Click any workspace or column in the minimap to jump directly there.
+
+### Native Settings Window (`Mod+,`)
+
+- Floating, draggable two-pane configuration window covering **Keybindings**, **Colors & Theme**, **Geometry**, and **Behavior & Dock**.
+- **Search**: Type immediately (or press `/` / `Ctrl+F`) to fuzzy-filter across all keybindings and settings; `Ctrl+U` clears the query; `Esc` clears the query first, then closes Settings.
+- **Live Keybinding Recorder**: Click any shortcut badge to start recording. Held modifiers (`Ctrl`, `Alt`, `Shift`, `Super`/`Cmd`) highlight live as you hold them; press a trigger key and confirm (`Esc` cancels). Conflicting bindings are flagged immediately.
+- **Live Property Controls & Atomic Save**: Toggles, enum cyclers, numeric steppers, and inline hex/float text fields apply live immediately. Use per-row `Rst`, `Reset Tab`, or `Reset All` to revert, and click **Save** to write `stage.json` atomically. If `stage.json` was edited externally on disk since Stage last read it, Save refuses to overwrite your external edits and reports why.
+
+### Perf HUD & In-App User Guide
+
+- **Perf HUD** (`Mod+F1`): Floating card displaying FPS, frame timings, draw counts, and live diagnostics.
+- **In-App User Guide**: Open **Open User Guide** from the Command Palette (`Mod+K`) to browse this document natively inside Stage with section tabs, search filtering, mouse-wheel scrolling, and keyboard navigation (`Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End`, `Esc`).
+
+## CLI, Agents & Tour
+
+### Controlling Stage with `stagectl`
+
+`stagectl` speaks newline-delimited JSON over Stage's Unix `ControlPort` socket (`--socket PATH` or `GLYPH_STAGE_SOCKET`). Add `--json` to print raw `ControlResponse` JSON for scripting:
+
+```sh
+# Health check, telemetry summary, and window geometry tree
+stagectl ping
+stagectl --json inspect
+stagectl --json tree
+
+# Capture an offscreen GPU PNG screenshot of the active output
+stagectl shot ./stage-frame.png
+
+# Apply a live configuration patch (add --persist to write stage.json)
+stagectl config patch '{"wm":{"gap":16}}'
+stagectl config patch '{"theme_preset":"high_contrast"}' --persist
+
+# Live-reload a custom WGSL shader and revert to built-in
+stagectl shader reload shapes ./stage_shapes.wgsl
+stagectl shader reset shapes
+
+# Watch live WmEvent NDJSON events
+stagectl watch
+```
+
+- **Templates & probes**: Attach custom declarative JSON HUD cards with `stagectl template set <FILE|->` and live telemetry alert rules with `stagectl probe set ...` (evaluating expressions over `inspect` fields).
+- **Live shaders & config safety**: Both `stage.json` and WGSL shaders are validated before taking effect; an invalid edit reports an error notice in the status bar while leaving the running compositor intact.
+
+### Fleet & Multi-Host Terminals
+
+- When connected to the `rmuxai` bus, Stage shows live status badges on terminals matched to local agents and adds local agent jump targets to the Command Palette.
+- Peer-host groups appear in the dock as `group@host` and stream terminal screens through the bus's `stream.sock` (no separate SSH setup required).
+- If a peer host leaves the fleet while a remote terminal window is open, Stage keeps the window's last rendered screen with a `not reachable` notice and automatically reattaches when the host returns.
+
+### Automated Verification & Benchmarking
+
+- Run `tools/stage-perf.sh` to boot an isolated Stage instance and collect frame-timing metrics through `stagectl`.
+- For headless visual verification on Linux, run Stage inside a virtual Wayland session (`kwin_wayland --virtual ...`) with private `0700` `HOME`, `XDG_*`, `G3D_TERMD_DIR`, and `GLYPH_NO_FLEET=1`, then drive checks with `stagectl shot`, `stagectl --json tree`, and `stagectl --json inspect`.
+
+## Companion: TinyTab
+
+TinyTab is a lightweight companion terminal-tab and fleet client maintained in its own repository. Stage and TinyTab share the exact same underlying infrastructure:
+
+- **Shared terminal daemons**: Both attach to the same `g3d-termd` groups. Terminals opened in TinyTab or via the `g3d` CLI appear live in Stage's dock, and terminals opened in Stage appear in TinyTab.
+- **Shared fleet model**: Both read the same `rmuxai` bus state via `fleet_client::Fleet`, keeping agent statuses and peer-host groups consistent across both interfaces.
+- **Independent lifecycle**: Because neither client owns PTY processes, you can switch freely between Stage and TinyTab—or run both side by side—without interrupting active shells or agent tasks.
+
+## CLI Flags Reference
+
+`glyph3d-stage` accepts the following command-line flags (`g3d-stage` forwards all of these flags, plus `--fg` and `--installed`). When both a CLI flag and its corresponding environment variable are set, the CLI flag wins.
+
+<!-- BEGIN:stage-cli -->
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--stage-ns` | `NAME` | `default` | `g3d-termd` namespace for Stage's terminals |
+| `--stage-repo` | `DIR` | — | Repository directory to open as a live 3D Repo window |
+| `--stage-socket` | `PATH` | — | Unix socket path for the ControlPort JSON server (`stagectl`) |
+| `--stage-surface-socket` | `PATH` | — | Unix socket path for the out-of-process SurfacePort (`FrameRing`) server |
+| `--stage-wayland` | `NAME` | — | Nested Linux Wayland display socket name (`none` disables) |
+| `--stage-app` | `CMD` (repeatable) | — | Wayland app command to launch at start (repeatable) |
+| `--stage-mod` | `MOD` | — | Primary WM modifier key: `super` (default) or `ctrl-alt` (KDE-safe) |
+| `--stage-state` | `PATH` | — | JSON file that saves and restores workspaces and terminal bindings |
+| `--stage-shader-dir` | `DIR` | — | Directory of live-reloaded Stage WGSL shaders (`GLYPH_STAGE_SHADER_DIR`) |
+| `--stage-config` | `PATH` | — | JSON live-configuration file to watch (`GLYPH_STAGE_CONFIG`) |
+| `--stage-log` | `PATH` | — | Session log path, or `none` (`GLYPH_STAGE_LOG`) |
+| `--stage-dev-plugins` | — | `false` | Enable dev-only `cdylib` UI hot-reload |
+| `--stage-plugin-dir` | `DIR` | — | Allowlisted directory for dev `cdylib` plugins |
+| `--stage-ui-plugin` | `PATH` | — | Initial, watched UI chrome `cdylib` |
+| `--stage-perspective` | — | `false` | Start in the 3D perspective camera instead of the orthographic one |
+<!-- END:stage-cli -->
+
+## Keybindings Reference
+
+Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mod ctrl-alt` or `keybinds.wm_mod: "ctrl-alt"` is active). Overrides are stored sparsely under `keybinds.overrides` in `stage.json` keyed by **ID**, and can be recorded live in Settings (`Mod+,`).
+
+<!-- BEGIN:stage-keybinds -->
+| Group | Action | Default | Alias | ID | Description |
+|---|---|---|---|---|---|
+| Navigation | Focus Left | `Super+Left` | — | `focus_left` | Move keyboard focus to the neighbor on the left |
+| Navigation | Focus Right | `Super+Right` | — | `focus_right` | Move keyboard focus to the neighbor on the right |
+| Navigation | Focus Up | `Super+Up` | — | `focus_up` | Move keyboard focus to the window or workspace above |
+| Navigation | Focus Down | `Super+Down` | — | `focus_down` | Move keyboard focus to the window or workspace below |
+| Window | Move Window Left | `Shift+Super+Left` | — | `move_left` | Move the focused window or column left |
+| Window | Move Window Right | `Shift+Super+Right` | — | `move_right` | Move the focused window or column right |
+| Window | Move Window Up | `Shift+Super+Up` | — | `move_up` | Move the focused window up |
+| Window | Move Window Down | `Shift+Super+Down` | — | `move_down` | Move the focused window down |
+| Window | Consume / Expel Left | `Super+[` | — | `consume_or_expel_left` | Pull neighbor into column or expel window left |
+| Window | Consume / Expel Right | `Super+]` | — | `consume_or_expel_right` | Pull neighbor into column or expel window right |
+| Window | Cycle Column Width (Next) | `Super+R` | — | `cycle_width_forward` | Advance focused column to the next width preset |
+| Window | Cycle Column Width (Prev) | `Shift+Super+R` | — | `cycle_width_backward` | Step focused column to the previous width preset |
+| Window | Toggle Full Width | `Super+F` | — | `toggle_full_width` | Toggle full viewport width on the focused column |
+| Window | Toggle Floating | `Shift+Super+F` | `Super+V` | `toggle_floating` | Switch focused window between tiled and floating |
+| Window | Toggle Tabbed Column | `Super+E` | — | `toggle_tabbed` | Switch focused column between stacked and tabbed mode |
+| Window | Toggle Fullscreen | `Super+Enter` | — | `toggle_fullscreen` | Toggle fullscreen presentation for focused window |
+| Window | Close Focused Window | `Super+W` | — | `close_focused` | Hide focused terminal (keeps PTY running) or close window |
+| Window | Kill Focused (Permanent) | `Super+X` | — | `kill_focused` | Press twice within 3s to permanently kill focused terminal or app |
+| Stage | Toggle Command Palette | `Super+K` | `Super+Space` | `toggle_palette` | Open or close the live command palette overlay |
+| Stage | Toggle Settings Window | `Super+,` | — | `toggle_settings` | Open or close this floating Stage Settings window |
+| Stage | Toggle Dock Sidebar | `Super+B` | `Super+\` | `toggle_dock` | Collapse or expand the Stage dock sidebar |
+| Stage | Toggle Minimap | `Super+M` | — | `toggle_minimap` | Show or hide the Stage workspace minimap overlay |
+| Stage | Toggle Perf HUD | `Super+F1` | — | `toggle_perf_hud` | Show or hide the performance & telemetry HUD card |
+| Stage | Toggle 3D Perspective | `Super+3` | `Super+P` | `toggle_projection` | Toggle between Ortho 2D and 3D Perspective Stage |
+| Stage | Toggle Overview | `Super+O` | — | `toggle_overview` | Toggle zoomed-out workspace overview mode |
+| Stage | Fit-All Overview | `Super+G` | — | `toggle_fit_all_overview` | Pull camera back to fit all (or most) open windows across workspaces |
+| Stage | Reset Camera | `Super+0` | — | `reset_camera` | Reset 3D camera orbit, pan, and zoom to defaults |
+| Stage | Open Second Output | `Shift+Super+O` | — | `add_output_window` | Open an additional Stage OS output window |
+| Stage | New Terminal | `Super+T` | `Super+N` | `spawn_terminal` | Spawn a new live terminal window |
+| Stage | Split Terminal Right (Vertical) | `Super+D` | — | `split_terminal_vertical` | Open a new terminal side-by-side right of the focused pane (inherits CWD) |
+| Stage | Split Terminal Down (Horizontal) | `Shift+Super+D` | — | `split_terminal_horizontal` | Open a new terminal stacked below the focused pane in its column (inherits CWD) |
+| Stage | Open 3D Repo | `Shift+Super+B` | — | `spawn_repo_scene` | Open a new 3D Repo scene window |
+| Stage | Save Layout State | — | — | `save_state` | Write current WM layout & session bindings to disk |
+| Workspace | Switch to Workspace 1 | `Super+1` | — | `workspace_1` | Activate workspace 1 on the active output |
+| Workspace | Switch to Workspace 2 | `Super+2` | — | `workspace_2` | Activate workspace 2 on the active output |
+| Workspace | Switch to Workspace 3 | `Shift+Super+3` | — | `workspace_3` | Activate workspace 3 on the active output |
+| Workspace | Switch to Workspace 4 | `Super+4` | — | `workspace_4` | Activate workspace 4 on the active output |
+| Workspace | Switch to Workspace 5 | `Super+5` | — | `workspace_5` | Activate workspace 5 on the active output |
+| Workspace | Switch to Workspace 6 | `Super+6` | — | `workspace_6` | Activate workspace 6 on the active output |
+| Workspace | Switch to Workspace 7 | `Super+7` | — | `workspace_7` | Activate workspace 7 on the active output |
+| Workspace | Switch to Workspace 8 | `Super+8` | — | `workspace_8` | Activate workspace 8 on the active output |
+| Workspace | Switch to Workspace 9 | `Super+9` | — | `workspace_9` | Activate workspace 9 on the active output |
+<!-- END:stage-keybinds -->
+
+## Settings Reference
+
+Every configurable property in `stage.json` and the native Settings window (`Mod+,`), grouped by Settings tab.
+
+<!-- BEGIN:stage-settings -->
+| Tab | Key | Label | Default | Values / Range | Description |
+|---|---|---|---|---|---|
+| Colors & Theme | `theme_preset` | Theme Preset | `Dark` | `Dark` / `High Contrast` / `Warm` | Built-in base color palette and sizing preset |
+| Colors & Theme | `compose.clear_color` | Canvas Clear Color | `#0d0f17` | `#RRGGBB` / `#RRGGBBAA` | Background color cleared behind the 3D Stage |
+| Colors & Theme | `theme.accent` | Accent Color | `#6bbdff` | `#RRGGBB` / `#RRGGBBAA` | Primary accent highlight for active UI elements |
+| Colors & Theme | `theme.bg_bar` | Bar Background | `#14171ff0` | `#RRGGBB` / `#RRGGBBAA` | Background fill for sidebar, rail, and footer chrome |
+| Colors & Theme | `theme.bg_panel` | Panel Background | `#1c1f29f5` | `#RRGGBB` / `#RRGGBBAA` | Base fill for floating cards, menus, and window panels |
+| Colors & Theme | `theme.bg_raised` | Raised Control Fill | `#292e3dfa` | `#RRGGBB` / `#RRGGBBAA` | Surface fill for buttons, pills, and input boxes |
+| Colors & Theme | `theme.bg_selected` | Selected Fill | `#384d73fa` | `#RRGGBB` / `#RRGGBBAA` | Highlight fill for active tabs, rows, and toggles |
+| Colors & Theme | `theme.bg_scrim` | Modal Scrim Tint | `#05080d9e` | `#RRGGBB` / `#RRGGBBAA` | Translucent dimming layer behind modal overlays |
+| Colors & Theme | `theme.border_subtle` | Subtle Border | `#3d4557d9` | `#RRGGBB` / `#RRGGBBAA` | Default hairline border and panel divider color |
+| Colors & Theme | `theme.border_focused` | Focused Border | `#61adff` | `#RRGGBB` / `#RRGGBBAA` | Outline color highlighting the focused window or box |
+| Colors & Theme | `theme.border_urgent` | Urgent Border | `#ff6b47` | `#RRGGBB` / `#RRGGBBAA` | Alert border for urgent badges, warnings, and errors |
+| Colors & Theme | `theme.text_primary` | Primary Text | `#ebf0fa` | `#RRGGBB` / `#RRGGBBAA` | Main foreground color for labels and titles |
+| Colors & Theme | `theme.text_muted` | Muted Text | `#99a6bd` | `#RRGGBB` / `#RRGGBBAA` | Secondary foreground color for hints and descriptions |
+| Geometry | `wm.gap` | Column & Pane Gap | `8px` | `0..=100000px` (UI `0..=200px`) | Spacing between neighboring columns and stacked panes |
+| Geometry | `wm.pad` | Workspace Outer Padding | `8px` | `0..=100000px` (UI `0..=200px`) | Outer margin around the workspace tiled strip |
+| Geometry | `wm.workspace_y_spacing` | Workspace Y Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Vertical gap between stacked workspaces in 3D/overview |
+| Geometry | `wm.workspace_z_spacing` | Workspace Z Depth Step | `0u` | `0..=100000u` (UI `0..=2000u`) | Depth offset stepping back each workspace row in 3D |
+| Geometry | `wm.fullscreen_z_lift` | Fullscreen Z Lift | `4u` | `0..=100000u` (UI `0..=500u`) | Forward Z lift applied to presented fullscreen slabs |
+| Geometry | `wm.floating_z_lift` | Floating Base Z Lift | `8u` | `0..=100000u` (UI `0..=500u`) | Base forward Z lift for floating windows over the strip |
+| Geometry | `wm.floating_z_step` | Floating Stack Z Step | `1u` | `0..=100000u` (UI `0..=100u`) | Z separation between each stacked floating window |
+| Geometry | `theme.font_px` | UI Font Size | `13px` | `>0..=1000px` (UI `8..=36px`) | Base font size for HUD bars, titlebars, and panels |
+| Geometry | `theme.titlebar_height` | Titlebar Height | `24px` | `>0..=10000px` (UI `16..=56px`) | Height of each window's native Stage titlebar |
+| Geometry | `theme.spacing` | UI Spacing | `8px` | `0..=10000px` (UI `0..=32px`) | Standard interior spacing between native UI elements |
+| Geometry | `theme.radius_sm` | Small Corner Radius | `4px` | `0..=10000px` (UI `0..=24px`) | Corner rounding radius for pills, badges, and buttons |
+| Geometry | `theme.radius_md` | Medium Corner Radius | `8px` | `0..=10000px` (UI `0..=32px`) | Corner rounding radius for floating panels and cards |
+| Geometry | `theme.border_width` | Chrome Border Width | `1.5px` | `0..=10000px` (UI `0..=8px`) | Stroke thickness for window and panel borders |
+| Geometry | `compose.floor_grid` | 3D Floor Grid | `true` | `true` / `false` | Render the procedural reference floor grid in 3D mode |
+| Geometry | `compose.perspective_yaw_deg` | 3D Landing Yaw | `16deg` | `-75..=75deg` | Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left |
+| Geometry | `compose.perspective_pitch_deg` | 3D Landing Pitch | `-19.5deg` | `-75..=75deg` | Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down |
+| Geometry | `compose.perspective_rows` | 3D Landing Rows | `3.2rows` | `1..=8rows` | Workspace rows framed by default when jumping to 3D Perspective |
+| Geometry | `compose.overview_zoom` | 2D Overview Zoom | `0.55x` | `0.15..=1x` | Zoom level for standard 2D Overview (Mod+O) |
+| Geometry | `compose.fit_all_min_zoom` | Fit-All Min Zoom | `0.18x` | `0.08..=0.8x` | Minimum readability zoom floor for Fit-All / Fit-Most Overview (Mod+G) |
+| Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
+| Behavior & Dock | `dock.side` | Dock Sidebar Edge | `Left` | `Left` / `Right` | Screen edge where the Stage dock sidebar attaches |
+| Behavior & Dock | `dock.width` | Dock Sidebar Width | `240px` | `180..=480px` | Expanded width of the Stage dock sidebar in logical pixels |
+| Behavior & Dock | `dock.collapsed` | Collapse Dock Sidebar | `false` | `true` / `false` | Collapse the dock sidebar to its compact edge pull-tab |
+| Behavior & Dock | `dock.minimap_visible` | Show Workspace Minimap | `true` | `true` / `false` | Show or hide the Stage workspace minimap overlay |
+| Behavior & Dock | `wm.navigation_mode` | Navigation Mode | `Camera Pan` | `Camera Pan` / `Row Slide` | Pan camera across fixed columns, or slide each row |
+| Behavior & Dock | `wm.centering` | Strip Centering Mode | `On Overflow` | `Never` / `On Overflow` / `Always` | When the horizontal strip scrolls to center focus |
+| Behavior & Dock | `anim.enabled` | Smooth Animations | `true` | `true` / `false` | Enable smooth easing for moves, fades, and camera motion |
+| Behavior & Dock | `wm.view_ease_rate` | Strip Scroll Ease Rate | `14/s` | `>0..=10000/s` (UI `1..=100/s`) | Exponential rate (1/s) for workspace strip scrolling |
+| Behavior & Dock | `wm.view_snap` | Strip Scroll Snap Threshold | `0.5px` | `>0..=10000px` (UI `0.05..=20px`) | Distance (px) at which strip scroll snaps to target |
+| Behavior & Dock | `anim.pose_ease_rate` | Window Move Ease Rate | `18/s` | `>0..=10000/s` (UI `1..=100/s`) | Exponential rate (1/s) for window pose/size transitions |
+| Behavior & Dock | `anim.opacity_ease_rate` | Window Fade Ease Rate | `16/s` | `>0..=10000/s` (UI `1..=100/s`) | Exponential rate (1/s) for window opacity fades |
+| Behavior & Dock | `anim.camera_lerp_rate` | Camera Smooth Rate | `14/s` | `>0..=10000/s` (UI `1..=100/s`) | Exponential rate (1/s) for 3D camera smoothing |
+| Behavior & Dock | `anim.geom_snap_px` | Window Snap Threshold | `0.5px` | `>0..=100000px` (UI `0.05..=20px`) | Snap distance (px) ending window pose animations |
+| Behavior & Dock | `anim.spawn_z_offset` | Window Spawn Z Offset | `-18u` | `-100000..=100000u` (UI `-200..=200u`) | Starting Z offset for newly opened window fly-in |
+| Behavior & Dock | `anim.spawn_y_offset` | Window Spawn Y Offset | `-12px` | `-100000..=100000px` (UI `-200..=200px`) | Starting Y offset for newly opened window fly-in |
+| Behavior & Dock | `anim.tab_reveal_opacity` | Tab Reveal Start Opacity | `0.55` | `0..=1` | Initial opacity (0..1) when switching to a hidden tab |
+<!-- END:stage-settings -->
+
+## stagectl Reference
+
+Usage: `stagectl [--socket PATH] [--json] <command> [args...]` (exit codes: `0` ok, `1` server or I/O error, `2` CLI usage error).
+
+<!-- BEGIN:stagectl-verbs -->
+| Command | Description |
+|---|---|
+| `ping` | Health check |
+| `inspect` | Runtime metrics & telemetry summary |
+| `frames [--reset] [--raw]` | 7-phase per-frame timing breakdown |
+| `tree` | Output/workspace/window/HUD geometry tree |
+| `scene [--output ID]` | CPU render-plan & draw-slot summary |
+| `shot <PATH> [--output ID]` | Offscreen GPU PNG capture of one output |
+| `config get` | Fetch live Stage configuration |
+| `config patch <JSON> [--persist]` | Apply partial JSON config patch |
+| `shader reload <shapes\|quad\|cells> <FILE> [--inline]` | Live-reload a Stage WGSL shader (`FILE='-'` reads stdin) |
+| `shader reset <shapes\|quad\|cells>` | Restore built-in embedded WGSL shader |
+| `debug [--perf-hud on\|off] [--wireframe on\|off] [--clip-boxes on\|off] [--hit-boxes on\|off] [--overdraw on\|off] [--gpu-timestamps on\|off] [--off]` | Set compositor debug overlay flags |
+| `apps [--refresh]` | List cached/running apps (or refresh cache) |
+| `kill <PID>` | Terminate one tracked launched child PID |
+| `stop-group <GROUP>` | Stop every terminal in a group (run twice within 3 s) |
+| `adapter <NAME>` | Query a named host adapter |
+| `plugin status` | Dev UI plugin state |
+| `plugin reload [PATH]` | Load or reload a dev UI plugin library |
+| `plugin reset` | Revert to the compiled-in UI |
+| `template set <FILE\|->` | Install or update a HUD template from JSON |
+| `template remove <ID>` | Remove a HUD template |
+| `template list` | List installed HUD templates |
+| `probe set <FILE\|->` | Install or update a telemetry probe from JSON |
+| `probe set --id ID --expr EXPR --label LABEL [--severity info\|warn\|error] [--color SPEC]` | Install or update a probe from flags |
+| `probe remove <ID>` | Remove a telemetry probe |
+| `probe list` | List telemetry probes and their status |
+| `settings open [TAB]` | Open native Stage Settings (`keybindings\|colors\|geometry\|behavior`) |
+| `settings close` | Close native Stage Settings |
+| `watch` | Stream `WmEvent` NDJSON lines until EOF |
+<!-- END:stagectl-verbs -->
