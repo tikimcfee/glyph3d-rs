@@ -13,7 +13,6 @@ use serde::Serialize;
 
 use super::StageApp;
 use crate::control_server::handle_wm_control;
-use crate::keybinds::KeybindConfigPatch;
 use crate::live_config::StageConfigPatch;
 use crate::palette::expand_tilde_path;
 use crate::providers::repo_scene::resolve_default_repo_dir;
@@ -359,10 +358,7 @@ impl StageApp {
         persist: bool,
     ) -> ControlResponse {
         let applied = StageConfigPatch::from_json_value(patch).and_then(|p| {
-            let clear_cli_wm_mod = p
-                .keybinds
-                .as_ref()
-                .is_some_and(KeybindConfigPatch::overrides_wm_mod);
+            let clear_cli_wm_mod = p.overrides_wm_mod();
             let next = p.apply_to(&self.live_config)?;
             self.apply_live_config_inner(next, persist, clear_cli_wm_mod)
         });

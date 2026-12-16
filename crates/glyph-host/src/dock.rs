@@ -55,46 +55,12 @@ impl Default for DockConfig {
 }
 
 impl DockConfig {
-    /// Validate that `width` is finite and within [`DOCK_MIN_WIDTH`]..=[`DOCK_MAX_WIDTH`].
+    /// Check this dock config against its entries in the settings table (`settings/table.rs`).
     pub fn validate(&self) -> Result<(), String> {
-        if !self.width.is_finite() || self.width < DOCK_MIN_WIDTH || self.width > DOCK_MAX_WIDTH {
-            return Err(format!(
-                "dock.width must be finite and in [{DOCK_MIN_WIDTH}, {DOCK_MAX_WIDTH}] (got {})",
-                self.width
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Partial JSON patch for [`DockConfig`] (`StageConfigPatch::dock`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DockConfigPatch {
-    pub side: Option<DockSide>,
-    pub width: Option<f32>,
-    pub collapsed: Option<bool>,
-    pub minimap_visible: Option<bool>,
-}
-
-impl DockConfigPatch {
-    /// Merge present fields onto `base` and validate the resulting [`DockConfig`].
-    pub fn apply_to(&self, base: &DockConfig) -> Result<DockConfig, String> {
-        let mut next = base.clone();
-        if let Some(side) = self.side {
-            next.side = side;
-        }
-        if let Some(width) = self.width {
-            next.width = width;
-        }
-        if let Some(collapsed) = self.collapsed {
-            next.collapsed = collapsed;
-        }
-        if let Some(minimap_visible) = self.minimap_visible {
-            next.minimap_visible = minimap_visible;
-        }
-        next.validate()?;
-        Ok(next)
+        crate::settings::table::validate(&crate::live_config::StageLiveConfig {
+            dock: self.clone(),
+            ..Default::default()
+        })
     }
 }
 
@@ -987,19 +953,6 @@ mod tests {
         let mut bad_nan = base.clone();
         bad_nan.width = f32::NAN;
         assert!(bad_nan.validate().is_err());
-
-        let patch: DockConfigPatch = serde_json::from_str(
-            r#"{"side": "right", "width": 320.0, "collapsed": true, "minimap_visible": false}"#,
-        )
-        .expect("valid patch");
-        let next = patch.apply_to(&base).expect("apply patch");
-        assert_eq!(next.side, DockSide::Right);
-        assert_eq!(next.width, 320.0);
-        assert!(next.collapsed);
-        assert!(!next.minimap_visible);
-
-        // Unknown field must be rejected (`deny_unknown_fields`).
-        assert!(serde_json::from_str::<DockConfigPatch>(r#"{"bogus": 1}"#).is_err());
     }
 
     #[test]

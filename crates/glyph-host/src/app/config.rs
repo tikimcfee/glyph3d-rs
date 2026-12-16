@@ -74,8 +74,8 @@ impl StageApp {
                 > 1e-4
             || (next.compose.perspective_rows - self.live_config.compose.perspective_rows).abs()
                 > 1e-4;
-        self.wm.apply_config(next.wm.clone())?;
-        self.animator.set_config(next.anim.clone())?;
+        self.wm.apply_config(next.wm.clone());
+        self.animator.set_config(next.anim.clone());
         self.screens
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
         self.theme = next.theme.clone();
@@ -131,8 +131,8 @@ impl StageApp {
         }
     }
 
-    pub(super) fn apply_watched_config_text(&mut self, raw: &str, from_initial_boot: bool) {
-        match StageLiveConfig::from_json_str(raw).and_then(|cfg| {
+    pub(super) fn apply_watched_config_text(&mut self, raw: &[u8], from_initial_boot: bool) {
+        match StageLiveConfig::from_json_bytes(raw).and_then(|cfg| {
             let clear_cli_wm_mod =
                 !from_initial_boot && cfg.keybinds.wm_mod != self.live_config.keybinds.wm_mod;
             self.config_file_rejected = None;

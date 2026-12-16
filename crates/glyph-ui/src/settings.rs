@@ -7,7 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::draw::{UiDrawList, UiHitBox, UiRect, UiText};
+use crate::draw::{
+    approx_text_width, clean_color, clip_to_bounds, safe_border, safe_radius, text_y_centered,
+    UiDrawList, UiHitBox, UiRect, UiText,
+};
 use crate::layout::{clean_non_neg, find_rect, solve_layout, Align, Flow, LayoutNode, Size, Walk};
 use crate::theme::ThemeTokens;
 
@@ -158,67 +161,6 @@ pub struct SettingsModel {
     pub status_tone: SettingsStatusTone,
 }
 
-#[inline]
-fn approx_text_width(text: &str, font_px: f32) -> f32 {
-    text.chars().count() as f32 * clean_non_neg(font_px) * 0.6
-}
-
-#[inline]
-fn clean_finite(v: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn clean_rgba(c: [f32; 4]) -> [f32; 4] {
-    c.map(|v| {
-        if v.is_finite() {
-            v.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    })
-}
-
-fn clip_to_bounds(rect: [f32; 4], bounds: (f32, f32)) -> Option<[f32; 4]> {
-    let bw = clean_non_neg(bounds.0);
-    let bh = clean_non_neg(bounds.1);
-    if bw <= 0.0 || bh <= 0.0 {
-        return None;
-    }
-    let x0 = clean_finite(rect[0]).clamp(0.0, bw);
-    let y0 = clean_finite(rect[1]).clamp(0.0, bh);
-    let x1 = (clean_finite(rect[0]) + clean_non_neg(rect[2])).clamp(0.0, bw);
-    let y1 = (clean_finite(rect[1]) + clean_non_neg(rect[3])).clamp(0.0, bh);
-    let w = x1 - x0;
-    let h = y1 - y0;
-    if w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() {
-        Some([x0, y0, w, h])
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn text_y_centered(rect: [f32; 4], font_px: f32) -> f32 {
-    rect[1] + ((rect[3] - clean_non_neg(font_px)).max(0.0) * 0.5)
-}
-
-#[inline]
-fn safe_radius(radius: f32, rect: [f32; 4]) -> f32 {
-    clean_non_neg(radius).min(rect[2] * 0.5).min(rect[3] * 0.5)
-}
-
-#[inline]
-fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
-    clean_non_neg(border_width)
-        .min(rect[2] * 0.5)
-        .min(rect[3] * 0.5)
-}
-
 /// Compute how many rows fit inside the right-hand scrollable list pane for a given window `size`.
 #[must_use]
 pub fn settings_visible_rows(size: (f32, f32), is_keybinds: bool, recording: bool) -> usize {
@@ -265,8 +207,8 @@ struct ButtonStyle {
 fn push_button(dl: &mut UiDrawList, rect: [f32; 4], label: &str, hit_id: &str, style: ButtonStyle) {
     dl.rects.push(UiRect {
         rect,
-        fill: clean_rgba(style.fill),
-        border: clean_rgba(style.border),
+        fill: clean_color(style.fill),
+        border: clean_color(style.border),
         border_width: safe_border(style.border_width, rect),
         radius: safe_radius(style.radius, rect),
         corners: 0,
@@ -280,7 +222,7 @@ fn push_button(dl: &mut UiDrawList, rect: [f32; 4], label: &str, hit_id: &str, s
         dl.texts.push(UiText {
             pos: [rect[0] + pad_x, text_y_centered(rect, style.font_px)],
             text: label.to_owned(),
-            color: clean_rgba(style.text),
+            color: clean_color(style.text),
             font_px: style.font_px,
             max_width: Some((rect[2] - 8.0).max(0.0)),
             z: style.z + 0.04,
@@ -1887,7 +1829,7 @@ fn draw_property_row(
             if let Some(sr) = clip_to_bounds([ctrl_x, ctrl_y, swatch_w, ctrl_h], bounds) {
                 dl.rects.push(UiRect {
                     rect: sr,
-                    fill: clean_rgba(*rgba),
+                    fill: clean_color(*rgba),
                     border: theme.border_subtle.0,
                     border_width: safe_border(1.25, sr),
                     radius: safe_radius(theme.radius_sm, sr),
