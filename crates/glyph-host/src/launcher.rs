@@ -214,25 +214,6 @@ pub fn default_profile_root(cache_path: &Path) -> PathBuf {
     }
 }
 
-/// Persistent state-directory profile root for interactive Stage sessions so cache cleaners do
-/// not wipe browser profiles: `$XDG_STATE_HOME/glyph-stage/profiles` (Linux) or
-/// `$HOME/Library/Application Support/glyph-stage/profiles` (macOS), falling back to
-/// [`default_profile_root`].
-///
-/// Note: profiles live under the state directory (named per binary basename, e.g. `firefox`,
-/// `librewolf`, `chromium`) rather than under `$XDG_CACHE_HOME/glyph-stage/profiles`; any
-/// earlier test profiles under the cache directory are left untouched and ignored.
-#[must_use]
-pub fn default_persistent_profile_root(cache_path: &Path) -> PathBuf {
-    crate::logging::stage_state_dir_for_platform(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        cfg!(target_os = "macos"),
-    )
-    .map(|dir| dir.join("profiles"))
-    .unwrap_or_else(|| default_profile_root(cache_path))
-}
-
 /// Default per-app stdout/stderr log directory derived from `cache_path`: `<cache_dir>/apps`.
 #[must_use]
 pub fn default_app_log_dir(cache_path: &Path) -> PathBuf {
@@ -240,21 +221,6 @@ pub fn default_app_log_dir(cache_path: &Path) -> PathBuf {
         Some(parent) => parent.join("apps"),
         None => PathBuf::from("apps"),
     }
-}
-
-/// Persistent state-directory root for per-app child stdout/stderr logs:
-/// `$XDG_STATE_HOME/glyph-stage/apps` (Linux) or
-/// `$HOME/Library/Application Support/glyph-stage/apps` (macOS), falling back to
-/// [`default_app_log_dir`].
-#[must_use]
-pub fn default_persistent_app_log_dir(cache_path: &Path) -> PathBuf {
-    crate::logging::stage_state_dir_for_platform(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        cfg!(target_os = "macos"),
-    )
-    .map(|dir| dir.join("apps"))
-    .unwrap_or_else(|| default_app_log_dir(cache_path))
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -2152,14 +2118,16 @@ impl AppLauncher {
         Self::with_dirs(cache_path, default_scan_dirs())
     }
 
-    /// Create a lazy [`AppLauncher`] at [`default_cache_path`] with persistent profile and app-log
-    /// roots and OS-default scan directories, opportunistically pruning stale per-app logs beyond
+    /// Create a lazy [`AppLauncher`] at [`default_cache_path`] with OS-default scan directories,
+    /// isolated profiles in `<stage_state_dir>/profiles` and per-app logs in
+    /// `<stage_state_dir>/apps` (out of reach of cache cleaners), pruning stale per-app logs beyond
     /// [`MAX_APP_LOG_FILES`].
     #[must_use]
     pub fn with_default_path() -> Self {
         let cache_path = default_cache_path();
-        let profile_root = default_persistent_profile_root(&cache_path);
-        let app_log_dir = default_persistent_app_log_dir(&cache_path);
+        let state_dir = crate::state_store::stage_state_dir();
+        let profile_root = state_dir.join("profiles");
+        let app_log_dir = state_dir.join("apps");
         prune_app_logs(&app_log_dir, MAX_APP_LOG_FILES, &HashSet::new());
         Self::with_dirs(cache_path, default_scan_dirs())
             .with_profile_root(profile_root)

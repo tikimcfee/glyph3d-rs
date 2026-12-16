@@ -1,4 +1,5 @@
-//! Persistent Stage session logging, panic crash-report hook, and private XDG state directory.
+//! Persistent Stage session logging and panic crash-report hook, both kept in
+//! [`stage_state_dir`].
 //!
 //! Zero background threads, zero polling timers:
 //! - Tees `tracing_subscriber` output to `stderr` (preserving terminal formatting) and a plain
@@ -23,6 +24,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
+use crate::state_store::{sanitize_namespace, stage_state_dir};
+
 /// The log filter when neither `GLYPH_TRACE` nor `RUST_LOG` is set. A record's target is its
 /// crate's module path, so a crate not named here is off.
 const DEFAULT_LOG_FILTER: &str = "glyph_host=info,glyph_wm=info,glyph_port=info,glyph_ui=info,\
@@ -39,114 +42,6 @@ pub struct StageLogSession {
     pub log_path: Option<PathBuf>,
     /// Atomic last-crash report path (`<state_dir>/last-crash-<ns>.log`).
     pub crash_path: PathBuf,
-}
-
-/// Resolve the platform-aware Stage persistent state directory (`$XDG_STATE_HOME/glyph-stage`,
-/// else `$HOME/Library/Application Support/glyph-stage` on macOS or
-/// `$HOME/.local/state/glyph-stage` on Unix), returning `None` when neither env var is set.
-#[must_use]
-pub fn stage_state_dir_for_platform(
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-    is_macos: bool,
-) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("glyph-stage"));
-    }
-    if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(home_dir);
-        if is_macos {
-            return Some(
-                base.join("Library")
-                    .join("Application Support")
-                    .join("glyph-stage"),
-            );
-        }
-        return Some(base.join(".local").join("state").join("glyph-stage"));
-    }
-    None
-}
-
-/// Resolve the shared Stage XDG state directory (`$XDG_STATE_HOME/glyph-stage`, falling back to
-/// `$HOME/.local/state/glyph-stage` on Linux or `$HOME/Library/Application Support/glyph-stage`
-/// on macOS, then `<temp_dir>/glyph-stage`).
-///
-/// Shared by Stage session logs, crash reports, per-app launcher stderr logs, and browser profiles.
-#[must_use]
-pub fn stage_state_dir() -> PathBuf {
-    stage_state_dir_from(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-}
-
-/// Parameterized counterpart to [`stage_state_dir`] for deterministic tests.
-#[must_use]
-pub fn stage_state_dir_from(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
-    stage_state_dir_for_platform(xdg_state_home, home, cfg!(target_os = "macos"))
-        .unwrap_or_else(|| std::env::temp_dir().join("glyph-stage"))
-}
-
-/// Ensure `dir` exists as a private non-symlink directory (`0o700` on Unix).
-pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing symlink state directory: {}", dir.display()),
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("state path is not a directory: {}", dir.display()),
-            ));
-        }
-    } else {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(dir)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-/// Ensure [`stage_state_dir`] exists with `0o700` permissions and return its path.
-pub fn ensure_stage_state_dir() -> io::Result<PathBuf> {
-    let dir = stage_state_dir();
-    ensure_private_dir(&dir)?;
-    Ok(dir)
-}
-
-/// Sanitize a Stage namespace string into a safe ASCII filename component.
-#[must_use]
-pub fn sanitize_namespace(ns: &str) -> String {
-    let mut out = String::with_capacity(ns.len().min(64));
-    for ch in ns.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-        if out.len() >= 64 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "rs-stage".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
 }
 
 fn is_disabled_log_token(raw: &str) -> bool {
@@ -247,39 +142,18 @@ pub fn rotate_log_if_oversized(path: &Path, max_bytes: u64) -> io::Result<bool> 
     Ok(false)
 }
 
+/// Create or verify a log file's parent: a private directory inside `private_state_dir`, else a
+/// trusted output directory (owned by us and not world-writable, or a root sticky one).
 fn ensure_parent_dir_for_log(path: &Path, private_state_dir: Option<&Path>) -> io::Result<()> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
-    if private_state_dir.is_some_and(|sd| parent == sd || parent.starts_with(sd)) {
-        return ensure_private_dir(parent);
+    if private_state_dir.is_some_and(|sd| parent.starts_with(sd)) {
+        local_sock::ensure_private_dir(parent, "stage state directory")
+    } else {
+        local_sock::ensure_trusted_output_parent(parent, "stage log directory")
     }
-    if let Ok(meta) = std::fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing symlink log parent directory: {}",
-                    parent.display()
-                ),
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("log parent path is not a directory: {}", parent.display()),
-            ));
-        }
-        return Ok(());
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(parent)
+    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
 }
 
 /// Open (and rotate if `> max_bytes`) a private `0o600` non-symlink append-only log file.
@@ -540,32 +414,25 @@ mod tests {
 
     #[test]
     fn state_dir_and_log_path_precedence() {
-        let xdg = stage_state_dir_from(
-            Some(OsStr::new("/tmp/xdg-state")),
-            Some(OsStr::new("/tmp/test-user")),
-        );
-        assert_eq!(xdg, PathBuf::from("/tmp/xdg-state/glyph-stage"));
-
-        let fallback_linux =
-            stage_state_dir_for_platform(None, Some(OsStr::new("/tmp/test-user")), false);
+        // Session log, crash report and layout state share one directory and one namespace
+        // sanitizer.
+        let dir = stage_state_dir();
+        let state_file = crate::state_store::default_state_path("my.ns");
+        assert_eq!(state_file, dir.join("state-my.ns.json"));
         assert_eq!(
-            fallback_linux,
-            Some(PathBuf::from("/tmp/test-user/.local/state/glyph-stage"))
+            resolve_stage_log_path_from("my.ns", None, None, &dir),
+            Some(dir.join("stage-my.ns.log"))
         );
-        let fallback_macos =
-            stage_state_dir_for_platform(None, Some(OsStr::new("/tmp/test-user")), true);
         assert_eq!(
-            fallback_macos,
-            Some(PathBuf::from(
-                "/tmp/test-user/Library/Application Support/glyph-stage"
-            ))
+            crash_log_path_in(&dir, "my.ns"),
+            dir.join("last-crash-my.ns.log")
         );
 
         let state = PathBuf::from("/tmp/state/glyph-stage");
         // Default path sanitizes namespace.
         assert_eq!(
             resolve_stage_log_path_from("my/weird ns!", None, None, &state),
-            Some(state.join("stage-my_weird_ns.log"))
+            Some(state.join("stage-my_weird_ns_.log"))
         );
         // Env opt-out disables logging.
         assert_eq!(
@@ -647,7 +514,7 @@ mod tests {
     fn open_private_log_rejects_symlink_leaf() {
         let tmp = TempDir::new("symlink");
         let state_dir = tmp.path.join("glyph-stage");
-        ensure_private_dir(&state_dir).expect("create state dir");
+        local_sock::ensure_private_dir(&state_dir, "test").expect("create state dir");
         let real = tmp.path.join("target.log");
         std::fs::write(&real, "keep").expect("write target");
         let link = state_dir.join("stage-link.log");

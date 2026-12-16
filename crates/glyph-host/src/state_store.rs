@@ -104,7 +104,9 @@ pub enum WindowBindingKind {
     Ephemeral { app_id: String, title: String },
 }
 
-/// Strictly sanitize a namespace string to `[A-Za-z0-9._-]` with no path traversal.
+/// Sanitize a namespace into a file-name component: `[A-Za-z0-9._-]`, no `..`, no leading or
+/// trailing `.`, at most 128 characters, `default` when nothing is left. Used for every
+/// per-namespace file in [`stage_state_dir`] (state, session log, crash report).
 #[must_use]
 pub fn sanitize_namespace(namespace: &str) -> String {
     let mut out: String = namespace
@@ -128,40 +130,48 @@ pub fn sanitize_namespace(namespace: &str) -> String {
     }
 }
 
-fn default_state_path_with_env(
-    namespace: &str,
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> PathBuf {
-    let sanitized = sanitize_namespace(namespace);
-    let file_name = format!("state-{sanitized}.json");
-    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("glyph-stage").join(file_name);
-    }
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("glyph-stage")
-            .join(file_name);
-    }
-    #[cfg(unix)]
-    let fallback_dir = {
-        let uid = local_sock::current_euid();
-        std::env::temp_dir().join(format!("glyph-stage-uid-{uid}"))
-    };
-    #[cfg(not(unix))]
-    let fallback_dir = std::env::temp_dir().join("glyph-stage");
-    fallback_dir.join(file_name)
+/// Stage's state directory, shared by layout state, session logs, crash reports, per-app logs
+/// and isolated browser profiles: `$XDG_STATE_HOME/glyph-stage`, else
+/// `$HOME/Library/Application Support/glyph-stage` (macOS) or `$HOME/.local/state/glyph-stage`,
+/// else `<temp_dir>/glyph-stage-uid-<euid>`.
+#[must_use]
+pub fn stage_state_dir() -> PathBuf {
+    stage_state_dir_from(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        cfg!(target_os = "macos"),
+    )
 }
 
-/// Resolve the default state file path for `namespace` under `$XDG_STATE_HOME/glyph-stage/`
-/// (falling back to `$HOME/.local/state/glyph-stage/`).
+/// [`stage_state_dir`] for explicit environment values.
+#[must_use]
+pub fn stage_state_dir_from(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    is_macos: bool,
+) -> PathBuf {
+    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("glyph-stage");
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        return if is_macos {
+            home.join("Library/Application Support/glyph-stage")
+        } else {
+            home.join(".local/state/glyph-stage")
+        };
+    }
+    #[cfg(unix)]
+    let fallback = format!("glyph-stage-uid-{}", local_sock::current_euid());
+    #[cfg(not(unix))]
+    let fallback = "glyph-stage".to_owned();
+    std::env::temp_dir().join(fallback)
+}
+
+/// The default state file for `namespace`: `<stage_state_dir>/state-<namespace>.json`.
 #[must_use]
 pub fn default_state_path(namespace: &str) -> PathBuf {
-    let xdg = std::env::var_os("XDG_STATE_HOME");
-    let home = std::env::var_os("HOME");
-    default_state_path_with_env(namespace, xdg.as_deref(), home.as_deref())
+    stage_state_dir().join(format!("state-{}.json", sanitize_namespace(namespace)))
 }
 
 /// Resolve the effective state file path, preferring an explicit `--stage-state` path when given.
@@ -521,26 +531,35 @@ mod tests {
     }
 
     #[test]
-    fn default_and_resolve_state_path_follow_xdg_and_home_fallbacks() {
+    fn stage_state_dir_follows_xdg_then_platform_home_then_per_uid_temp() {
         let xdg = OsString::from("/var/xdg-state");
         let home = OsString::from("/var/example-user");
-        let p_xdg = default_state_path_with_env("my-ns", Some(&xdg), Some(&home));
+        for is_macos in [false, true] {
+            assert_eq!(
+                stage_state_dir_from(Some(&xdg), Some(&home), is_macos),
+                PathBuf::from("/var/xdg-state/glyph-stage")
+            );
+        }
+        // The Linux path is the one existing state files live at; it must not move.
         assert_eq!(
-            p_xdg,
-            PathBuf::from("/var/xdg-state/glyph-stage/state-my-ns.json")
+            stage_state_dir_from(None, Some(&home), false),
+            PathBuf::from("/var/example-user/.local/state/glyph-stage")
+        );
+        assert_eq!(
+            stage_state_dir_from(None, Some(&home), true),
+            PathBuf::from("/var/example-user/Library/Application Support/glyph-stage")
+        );
+        let fallback = stage_state_dir_from(Some(OsStr::new("")), None, false);
+        assert_eq!(fallback.parent(), Some(std::env::temp_dir().as_path()));
+        #[cfg(unix)]
+        assert_eq!(
+            fallback.file_name().unwrap().to_str().unwrap(),
+            format!("glyph-stage-uid-{}", local_sock::current_euid())
         );
 
-        let p_home = default_state_path_with_env("../evil", None, Some(&home));
-        assert_eq!(
-            p_home.parent().unwrap(),
-            Path::new("/var/example-user/.local/state/glyph-stage")
-        );
-        assert!(p_home
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("state-"));
+        let p = default_state_path("../evil");
+        assert_eq!(p.parent(), Some(stage_state_dir().as_path()));
+        assert_eq!(p.file_name().unwrap(), "state-__evil.json");
 
         let explicit = Path::new("/custom/stage.json");
         assert_eq!(resolve_state_path(Some(explicit), "ignored"), explicit);
