@@ -52,6 +52,8 @@ pub enum HostKeyCommand {
     RefreshAppCache,
     /// Terminate a tracked child process launched by this host (by exact PID).
     KillApp(u32),
+    /// Two-step stop of a whole terminal group, by its dock key (`ns`, `ns@host`).
+    StopGroup(String),
     /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
     TogglePerfHud,
     /// Open or close the native floating Stage Settings window (`Mod+,`).

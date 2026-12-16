@@ -46,6 +46,17 @@ impl StageApp {
         for info in self.launcher.list_running() {
             dynamic.push(running_app_command(&info));
         }
+        // Stopping a group is two-step: choose it twice within 3 s.
+        for (target, state) in &self.terms.snapshot().namespaces {
+            if let term_session::NsState::Live(terms) = state {
+                let key = terminals::group_key(target);
+                dynamic.push(PaletteCommand {
+                    label: format!("Stop group: {key} ({} terminals)", terms.len()),
+                    shortcut: "stop".to_owned(),
+                    command: HostKeyCommand::StopGroup(key),
+                });
+            }
+        }
         self.palette.set_dynamic_commands(dynamic);
     }
 
