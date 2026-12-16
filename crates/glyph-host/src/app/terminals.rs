@@ -2,6 +2,9 @@
 //! and the hidden-terminal list.
 
 use super::*;
+use crate::providers::terminal::DEFAULT_CELL_SIZE;
+use crate::terminal_plan::{plan, route_done, BootPending, Step, WindowView};
+use term_session::{HubOptions, NsState, Target};
 
 /// Compact dock/HUD notice pill label for a 3D Repo open error.
 pub(super) fn repo_error_notice_label(err: &str) -> &'static str {
@@ -24,40 +27,122 @@ pub(super) fn repo_error_notice_label(err: &str) -> &'static str {
     }
 }
 
+/// Stage's side of its terminals: the directory that owns every termd connection, the local
+/// namespace, ids and spawn options, and the requests in flight.
+pub(super) struct StageTerminals {
+    pub(super) dir: TerminalDirectory,
+    pub(super) local: Target,
+    pub(super) spawner: TerminalSpawner,
+    /// Spawns and attaches in flight, by the window that asked.
+    pub(super) requests: HashMap<Ticket, SurfaceId>,
+    /// The snapshot version each waiting window last asked to attach at.
+    tried: HashMap<SurfaceId, u64>,
+    /// The boot decision, until the local namespace first answers.
+    pub(super) boot: Option<BootPending>,
+    /// Local ids in the last live list (`None` before the first).
+    known_local: Option<HashSet<String>>,
+    snapshot: Arc<Snapshot>,
+    /// One Stage per namespace: held for the process's life, released by the kernel on exit.
+    pub(super) instance_lock: Option<local_sock::SocketLock>,
+}
+
+impl StageTerminals {
+    pub(super) fn new(namespace: &str, proxy: &EventLoopProxy<HostUserEvent>) -> Self {
+        let proxy = proxy.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = proxy.send_event(HostUserEvent::Wake);
+        });
+        let options = HubOptions {
+            client_name: "glyph-host-stage".to_owned(),
+            ..HubOptions::default()
+        };
+        Self {
+            dir: TerminalDirectory::new(options, wake),
+            local: Target::namespace(namespace),
+            spawner: TerminalSpawner::default(),
+            requests: HashMap::new(),
+            tried: HashMap::new(),
+            boot: None,
+            known_local: None,
+            snapshot: Arc::default(),
+            instance_lock: None,
+        }
+    }
+
+    /// The local namespace's terminals, empty unless it is live.
+    pub(super) fn local_terminals(&self) -> &[TermInfo] {
+        match self.snapshot.namespaces.get(&self.local) {
+            Some(NsState::Live(terms)) => terms,
+            _ => &[],
+        }
+    }
+}
+
 impl StageApp {
-    /// `dest` is `<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`, dialed through the
-    /// local bus's `stream.sock`.
+    /// `dest` is `<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>`, reached through the
+    /// local bus's `stream.sock`. The window opens at once and waits until the terminal is
+    /// attached or spawned there.
     pub(super) fn spawn_remote_tty_window(
         &mut self,
         dest: &str,
         command: Option<Vec<String>>,
         title: Option<String>,
     ) -> Result<(WindowId, SurfaceId), String> {
-        let stream_sock = resolve_bus_stream_socket(self.fleet.stream_socket());
-        let mut next_sid = self.next_surface_id;
-        let provider = {
-            let hub = self
-                .terminal_hub
-                .as_mut()
-                .ok_or_else(|| "terminal hub not initialized".to_owned())?;
-            spawn_remote_tty(
-                hub,
-                &mut || {
-                    let id = SurfaceId(next_sid);
-                    next_sid += 1;
-                    id
-                },
-                dest,
-                command,
-                title,
-                stream_sock,
-            )?
+        let dest = parse_remote_tty_target(dest)?;
+        if dest.term_id.is_some() && command.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Err(format!(
+                "remote tty: {} names an existing terminal; it takes no command",
+                dest.label()
+            ));
+        }
+        let sock = resolve_bus_stream_socket(self.fleet.stream_socket()).ok_or_else(|| {
+            "remote tty: no local bus stream.sock found (is `agent bus run` up? \
+             GLYPH_BUS_STREAM_SOCK names one)"
+                .to_owned()
+        })?;
+        let target = term_session::Target::bus_stream(sock, &dest.host, &dest.ns);
+        let (id, spawn) = match &dest.term_id {
+            Some(id) => (id.clone(), None),
+            None => {
+                let id = self.terms.spawner.next_id();
+                (id.clone(), Some(TerminalSpawner::remote(id, command)))
+            }
         };
-        self.next_surface_id = next_sid;
-        self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None)
-            .ok_or_else(|| "no active workspace available to host remote tty".to_owned())
+        let title = title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| format!("{}/{}/{id}", dest.host, dest.ns));
+        let why = format!("dialing {}/{}", dest.host, dest.ns);
+        let (win_id, sid) = self
+            .open_terminal_window(
+                target.clone(),
+                id.clone(),
+                Some(title),
+                &why,
+                SplitPlacement::Default,
+            )
+            .ok_or_else(|| "no active workspace available to host remote tty".to_owned())?;
+        let ticket = match spawn {
+            Some(opts) => self.terms.dir.spawn(&target, opts),
+            None => self.terms.dir.attach(&target, &id),
+        };
+        self.terms.requests.insert(ticket, sid);
+        Ok((win_id, sid))
     }
 
+    /// Opens a window for terminal `id` in `target` that waits, saying `why`, until a request
+    /// attaches it.
+    pub(super) fn open_terminal_window(
+        &mut self,
+        target: term_session::Target,
+        id: String,
+        title: Option<String>,
+        why: &str,
+        split: SplitPlacement,
+    ) -> Option<(WindowId, SurfaceId)> {
+        let sid = self.alloc_surface_id();
+        let provider = TerminalProvider::waiting(sid, target, id, title, why, DEFAULT_CELL_SIZE);
+        self.register_provider_window_split(HostProvider::Terminal(Box::new(provider)), None, split)
+    }
     pub(super) fn register_provider_window(
         &mut self,
         provider: HostProvider,
@@ -102,7 +187,8 @@ impl StageApp {
             HostProvider::Terminal(term) => {
                 let live_pwd = term.pwd();
                 let cached_cwd = term.termd_id().and_then(|id| {
-                    self.cached_termd_list
+                    self.terms
+                        .local_terminals()
                         .iter()
                         .find(|info| info.id == id)
                         .map(|info| info.cwd.as_str())
@@ -126,6 +212,8 @@ impl StageApp {
         self.spawn_terminal_with_placement(title, command, None, SplitPlacement::Default)
     }
 
+    /// Opens a window for a new local terminal and asks the directory to spawn it there; the
+    /// window waits until the spawn finishes (starting termd first when it is down).
     pub(super) fn spawn_terminal_with_placement(
         &mut self,
         title: Option<String>,
@@ -133,72 +221,46 @@ impl StageApp {
         cwd: Option<String>,
         split: SplitPlacement,
     ) -> Result<(WindowId, SurfaceId), String> {
-        let mut next_sid = self.next_surface_id;
-        let provider = {
-            let hub = self
-                .terminal_hub
-                .as_mut()
-                .ok_or_else(|| "terminal hub not initialized".to_owned())?;
-            hub.spawn_terminal_with_cwd(
-                &mut || {
-                    let id = SurfaceId(next_sid);
-                    next_sid += 1;
-                    id
-                },
-                title.clone(),
-                command.clone(),
-                cwd.clone(),
-            )
-        };
-        let provider = match provider {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::error!(
-                    target: "glyph_host::terminal",
-                    error = %err,
-                    "spawn terminal failed"
-                );
-                self.record_diagnostic_error(
-                    "terminal",
-                    "TERM ERR",
-                    format!("spawn terminal failed: {err}"),
-                );
-                return Err(err);
-            }
-        };
-        self.next_surface_id = next_sid;
-        match self.register_provider_window_split(
+        let id = self.terms.spawner.next_id();
+        let opts = self.terms.spawner.local(id, command, cwd.clone());
+        let local = self.terms.local.clone();
+        let sid = self.alloc_surface_id();
+        let provider = TerminalProvider::unborn(
+            sid,
+            local.clone(),
+            opts.clone(),
+            title,
+            "starting",
+            DEFAULT_CELL_SIZE,
+        );
+        let Some((win_id, sid)) = self.register_provider_window_split(
             HostProvider::Terminal(Box::new(provider)),
             None,
             split,
-        ) {
-            Some((win_id, sid)) => {
-                tracing::info!(
-                    target: "glyph_host::terminal",
-                    window_id = win_id.0,
-                    surface_id = sid.0,
-                    ?split,
-                    cwd = ?cwd,
-                    "spawned terminal window"
-                );
-                self.diagnostics.record(
-                    "info",
-                    "terminal",
-                    format!("spawned terminal window {} (surface {})", win_id.0, sid.0),
-                );
-                self.dismiss_transient_notice_on_user_action();
-                self.refresh_hidden_terminals();
-                Ok((win_id, sid))
-            }
-            None => {
-                let err = "no active workspace available to host terminal window".to_owned();
-                tracing::error!(target: "glyph_host::terminal", error = %err, "spawn terminal failed");
-                self.record_diagnostic_error("terminal", "TERM ERR", &err);
-                Err(err)
-            }
-        }
+        ) else {
+            let err = "no active workspace available to host terminal window".to_owned();
+            tracing::error!(target: "glyph_host::terminal", error = %err, "spawn terminal failed");
+            self.record_diagnostic_error("terminal", "TERM ERR", &err);
+            return Err(err);
+        };
+        let ticket = self.terms.dir.spawn(&local, opts);
+        self.terms.requests.insert(ticket, sid);
+        tracing::info!(
+            target: "glyph_host::terminal",
+            window_id = win_id.0,
+            surface_id = sid.0,
+            ?split,
+            cwd = ?cwd,
+            "spawning terminal window"
+        );
+        self.diagnostics.record(
+            "info",
+            "terminal",
+            format!("spawning terminal window {} (surface {})", win_id.0, sid.0),
+        );
+        self.dismiss_transient_notice_on_user_action();
+        Ok((win_id, sid))
     }
-
     pub(super) fn spawn_repo_scene(
         &mut self,
         dir: PathBuf,
@@ -288,32 +350,162 @@ impl StageApp {
         }
     }
 
-    /// Event-driven refresh of live terminals from `g3d-termd` (zero polling timers).
-    /// Returns `true` when the cached list's visible metadata changed.
-    pub(super) fn refresh_hidden_terminals(&mut self) -> bool {
-        let Some(hub) = self.terminal_hub.as_ref() else {
-            return false;
-        };
-        if !hub.is_connected() {
-            return false;
-        }
-        let next = hub.list_terminals();
-        let changed = next.len() != self.cached_termd_list.len()
-            || next
-                .iter()
-                .zip(&self.cached_termd_list)
-                .any(|(a, b)| a.id != b.id || a.title != b.title || a.cwd != b.cwd);
-        self.cached_termd_list = next;
-        if let Some(ArmedKillTarget::HiddenTerminal(armed_id)) =
-            self.kill_arm.armed_target(Instant::now()).cloned()
-        {
-            if !self.cached_termd_list.iter().any(|t| t.id == armed_id) {
-                let _ = self.kill_arm.cancel();
+    /// Brings terminal windows in line with the directory: finished requests attach or say why,
+    /// then [`terminal_plan::plan`]'s steps run. Returns whether anything changed.
+    pub(super) fn sync_terminals(&mut self) -> bool {
+        let snapshot = self.terms.dir.snapshot();
+        let moved = snapshot.version != self.terms.snapshot.version;
+        self.terms.snapshot = Arc::clone(&snapshot);
+        let mut changed = moved;
+
+        for done in self.terms.dir.take_done() {
+            changed = true;
+            let providers = &self.providers;
+            let Some(sid) = route_done(&mut self.terms.requests, done.ticket, |sid| {
+                providers.contains_key(&sid)
+            }) else {
+                continue; // its window was closed meanwhile; the session drops here
+            };
+            let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&sid) else {
+                continue;
+            };
+            match done.result {
+                Ok(session) => term.attach(session),
+                Err(err) => {
+                    term.wait(&err);
+                    self.terms.tried.insert(sid, snapshot.version);
+                    tracing::warn!(target: "glyph_host::terminal", error = %err, "terminal request failed");
+                    self.record_diagnostic_error("terminal", "TERM ERR", err);
+                }
             }
+        }
+
+        let in_flight: HashSet<SurfaceId> = self.terms.requests.values().copied().collect();
+        let views: Vec<WindowView<'_>> = self
+            .providers
+            .iter()
+            .filter_map(|(&sid, p)| match p {
+                HostProvider::Terminal(t) => Some(WindowView {
+                    surface: sid,
+                    target: t.target(),
+                    id: t.id(),
+                    live: t.is_live(),
+                    waiting_why: t.waiting_why(),
+                    in_flight: in_flight.contains(&sid),
+                    tried_at: self.terms.tried.get(&sid).copied(),
+                    unborn: t.spawn_options().is_some(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let steps = plan(
+            &snapshot,
+            &self.terms.local,
+            &views,
+            &mut self.terms.boot,
+            self.terms.known_local.as_ref(),
+        );
+        drop(views);
+        for step in steps {
+            changed = true;
+            self.apply_terminal_step(step, snapshot.version);
+        }
+
+        if moved {
+            if let Some(NsState::Live(terms)) = snapshot.namespaces.get(&self.terms.local) {
+                self.terms.known_local = Some(terms.iter().map(|t| t.id.clone()).collect());
+            }
+            if let Some(ArmedKillTarget::HiddenTerminal(armed)) =
+                self.kill_arm.armed_target(Instant::now()).cloned()
+            {
+                if !self.terms.local_terminals().iter().any(|t| t.id == armed) {
+                    let _ = self.kill_arm.cancel();
+                }
+            }
+            let providers = &self.providers;
+            self.terms
+                .tried
+                .retain(|sid, _| providers.contains_key(sid));
         }
         changed
     }
 
+    fn apply_terminal_step(&mut self, step: Step, version: u64) {
+        match step {
+            Step::Attach { surface } => {
+                let Some(HostProvider::Terminal(t)) = self.providers.get(&surface) else {
+                    return;
+                };
+                let ticket = self.terms.dir.attach(t.target(), t.id());
+                self.terms.requests.insert(ticket, surface);
+                self.terms.tried.insert(surface, version);
+            }
+            Step::Respawn { surface } => {
+                let Some(HostProvider::Terminal(t)) = self.providers.get(&surface) else {
+                    return;
+                };
+                let Some(opts) = t.spawn_options().cloned() else {
+                    return;
+                };
+                let ticket = self.terms.dir.spawn(t.target(), opts);
+                self.terms.requests.insert(ticket, surface);
+                self.terms.tried.insert(surface, version);
+            }
+            Step::Wait { surface, why } => {
+                if let Some(HostProvider::Terminal(t)) = self.providers.get_mut(&surface) {
+                    t.wait(&why);
+                }
+            }
+            Step::Drop { surface } => {
+                if let Some(HostProvider::Terminal(t)) = self.providers.get(&surface) {
+                    tracing::info!(
+                        target: "glyph_host::terminal",
+                        termd_id = %t.id(),
+                        "terminal gone from its live namespace; closing its window"
+                    );
+                    if let Some(id) = t.termd_id() {
+                        // Not a hide: nothing is left to show under HIDDEN.
+                        self.pending_kill_termd_ids.insert(id.to_owned());
+                    }
+                }
+                if let Some(&win_id) = self.wm.surface_window.get(&surface) {
+                    self.wm.dispatch(WmAction::CloseWindow(win_id));
+                    self.drain_wm_effects();
+                }
+            }
+            Step::Open { id } => {
+                let local = self.terms.local.clone();
+                let title = self
+                    .terms
+                    .local_terminals()
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.title.clone());
+                if let Some((_, sid)) = self.open_terminal_window(
+                    local.clone(),
+                    id.clone(),
+                    title,
+                    "attaching",
+                    SplitPlacement::Default,
+                ) {
+                    let ticket = self.terms.dir.attach(&local, &id);
+                    self.terms.requests.insert(ticket, sid);
+                    self.terms.tried.insert(sid, version);
+                }
+            }
+            Step::SpawnInitial => {
+                let _ = self.spawn_terminal(None, None);
+            }
+        }
+    }
+
+    /// Asks the directory for fresh lists (titles change without a follow event) and for one
+    /// connection attempt where a namespace is down. Results arrive through the snapshot, so
+    /// this returns `false`: nothing changed yet.
+    pub(super) fn refresh_hidden_terminals(&mut self) -> bool {
+        self.terms.dir.refresh();
+        false
+    }
     pub(super) fn open_local_termd_ids(&self) -> HashSet<String> {
         self.providers
             .values()
@@ -331,7 +523,7 @@ impl StageApp {
         let open_ids = self.open_local_termd_ids();
         let home = std::env::var("HOME").ok();
         collect_hidden_terminal_entries(
-            &self.cached_termd_list,
+            self.terms.local_terminals(),
             &open_ids,
             &self.fleet,
             &self.kill_arm,
@@ -357,74 +549,40 @@ impl StageApp {
             self.screens.mark_redraw_all();
             return;
         }
-
-        let mut next_sid = self.next_surface_id;
-        let attached = {
-            let Some(hub) = self.terminal_hub.as_mut() else {
-                self.record_diagnostic_error(
-                    "terminal",
-                    "ATTACH ERR",
-                    format!("cannot attach hidden terminal '{termd_id}': terminal hub offline"),
-                );
-                return;
-            };
-            hub.attach_existing(termd_id, &mut || {
-                let id = SurfaceId(next_sid);
-                next_sid += 1;
-                id
-            })
-        };
-        match attached {
-            Ok(provider) => {
-                self.next_surface_id = next_sid;
-                if let Some((win_id, sid)) =
-                    self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None)
-                {
-                    tracing::info!(
-                        target: "glyph_host::terminal",
-                        termd_id = %termd_id,
-                        window_id = win_id.0,
-                        surface_id = sid.0,
-                        "re-attached hidden terminal"
-                    );
-                    self.diagnostics.record(
-                        "info",
-                        "terminal",
-                        format!(
-                            "re-attached hidden terminal '{termd_id}' as window {}",
-                            win_id.0
-                        ),
-                    );
-                    self.refresh_hidden_terminals();
-                    self.dismiss_transient_notice_on_user_action();
-                    self.screens.mark_redraw_all();
-                } else {
-                    self.record_diagnostic_error(
-                        "terminal",
-                        "ATTACH ERR",
-                        format!(
-                            "no active workspace available to attach hidden terminal '{termd_id}'"
-                        ),
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
+        let local = self.terms.local.clone();
+        let title = self
+            .terms
+            .local_terminals()
+            .iter()
+            .find(|t| t.id == termd_id)
+            .map(|t| t.title.clone());
+        match self.open_terminal_window(
+            local.clone(),
+            termd_id.to_owned(),
+            title,
+            "attaching",
+            SplitPlacement::Default,
+        ) {
+            Some((win_id, sid)) => {
+                let ticket = self.terms.dir.attach(&local, termd_id);
+                self.terms.requests.insert(ticket, sid);
+                tracing::info!(
                     target: "glyph_host::terminal",
                     termd_id = %termd_id,
-                    error = %err,
-                    "failed re-attaching hidden terminal"
+                    window_id = win_id.0,
+                    surface_id = sid.0,
+                    "re-attaching hidden terminal"
                 );
-                self.refresh_hidden_terminals();
-                self.record_diagnostic_error(
-                    "terminal",
-                    "ATTACH ERR",
-                    format!("attach hidden terminal '{termd_id}': {err}"),
-                );
+                self.dismiss_transient_notice_on_user_action();
+                self.screens.mark_redraw_all();
             }
+            None => self.record_diagnostic_error(
+                "terminal",
+                "ATTACH ERR",
+                format!("no active workspace available to attach hidden terminal '{termd_id}'"),
+            ),
         }
     }
-
     pub(super) fn trigger_kill_hidden_terminal(&mut self, termd_id: &str) {
         let now = Instant::now();
         match self
@@ -440,13 +598,9 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             KillArmOutcome::Confirmed(_) => {
-                let res = match self.terminal_hub.as_ref() {
-                    Some(hub) => hub.kill_terminal(termd_id),
-                    None => Err("terminal hub not initialized".to_owned()),
-                };
-                match res {
+                let local = self.terms.local.clone();
+                match self.terms.dir.kill(&local, termd_id) {
                     Ok(()) => {
-                        self.cached_termd_list.retain(|t| t.id != termd_id);
                         tracing::info!(
                             target: "glyph_host::terminal",
                             termd_id = %termd_id,
@@ -511,7 +665,7 @@ impl StageApp {
         let target = match self.providers.get(&sid) {
             Some(HostProvider::Terminal(t)) => match t.termd_id() {
                 Some(tid) => KillTarget::LocalTerminal(tid.to_owned()),
-                None => KillTarget::SurfaceOnly("remote/offline terminal"),
+                None => KillTarget::SurfaceOnly("remote terminal"),
             },
             Some(HostProvider::Wayland(w)) => KillTarget::WaylandClient(w.client_id()),
             Some(HostProvider::Scene3D(_)) => KillTarget::SurfaceOnly("3D repo scene"),
@@ -522,13 +676,9 @@ impl StageApp {
 
         match target {
             KillTarget::LocalTerminal(termd_id) => {
-                let kill_res = match self.terminal_hub.as_ref() {
-                    Some(hub) => hub.kill_terminal(&termd_id),
-                    None => Err("terminal hub not initialized".to_owned()),
-                };
-                match kill_res {
+                let local = self.terms.local.clone();
+                match self.terms.dir.kill(&local, &termd_id) {
                     Ok(()) => {
-                        self.cached_termd_list.retain(|t| t.id != termd_id);
                         self.pending_kill_termd_ids.insert(termd_id.clone());
                         tracing::info!(
                             target: "glyph_host::terminal",
@@ -642,7 +792,7 @@ impl StageApp {
     }
 }
 
-/// Resolve a local agent badge for a window provider; remote terminals (`term.remote().is_some()`)
+/// Resolve a local agent badge for a window provider; remote terminals (`term.is_remote()`)
 /// are never matched against local fleet agents by title.
 pub(super) fn local_terminal_badge(
     fleet: &FleetBridge,
@@ -650,7 +800,7 @@ pub(super) fn local_terminal_badge(
     title: &str,
 ) -> Option<(String, [f32; 4])> {
     match provider {
-        Some(HostProvider::Terminal(t)) if t.remote().is_none() => {
+        Some(HostProvider::Terminal(t)) if !t.is_remote() => {
             fleet.badge_for_terminal(t.termd_id(), title)
         }
         _ => None,
@@ -670,7 +820,7 @@ pub(super) fn collect_local_agent_palette_jumps(
         let Some(HostProvider::Terminal(term)) = providers.get(&win.surface) else {
             continue;
         };
-        if term.remote().is_some() {
+        if term.is_remote() {
             continue;
         }
         if let Some(agent) = match_terminal_to_agent(agents, term.termd_id(), &win.title) {
@@ -772,7 +922,8 @@ mod tests {
     #[test]
     fn remote_terminal_with_matching_title_receives_no_local_agent_badge_or_palette_jump() {
         use crate::fleet_bridge::{AgentStatus, FleetAgent};
-        use crate::providers::terminal::{parse_remote_tty_target, TerminalProvider};
+        use crate::providers::terminal::TerminalProvider;
+        use term_session::Target;
 
         let local_agent = FleetAgent {
             name: "lead".to_owned(),
@@ -784,16 +935,26 @@ mod tests {
         let fleet = FleetBridge::from_static(vec![local_agent.clone()]);
 
         let remote_surface = SurfaceId(900);
-        let remote_target = parse_remote_tty_target("peer-box/agents/agent-lead").unwrap();
-        let remote_term =
-            TerminalProvider::offline_demo(remote_surface, "lead", "agents", 80, 24, (9.0, 18.0))
-                .with_remote(remote_target);
-        assert!(remote_term.remote().is_some());
+        let remote_term = TerminalProvider::waiting(
+            remote_surface,
+            Target::bus_stream("/run/bus/stream.sock", "peer-box", "agents"),
+            "agent-lead".into(),
+            Some("lead".into()),
+            "dialing",
+            (9.0, 18.0),
+        );
+        assert!(remote_term.is_remote());
         assert_eq!(remote_term.termd_id(), None);
 
         let local_surface = SurfaceId(901);
-        let local_term =
-            TerminalProvider::offline_demo(local_surface, "lead", "agents", 80, 24, (9.0, 18.0));
+        let local_term = TerminalProvider::waiting(
+            local_surface,
+            Target::namespace("agents"),
+            "agent-lead".into(),
+            Some("lead".into()),
+            "attaching",
+            (9.0, 18.0),
+        );
 
         let mut providers = HashMap::new();
         providers.insert(

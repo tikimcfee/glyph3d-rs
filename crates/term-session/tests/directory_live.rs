@@ -42,13 +42,16 @@ impl Scratch {
         Target::namespace_in(&self.dir, ns)
     }
 
+    /// Starts the namespace's daemon and returns once it listens (`--daemon` alone can return
+    /// before the socket is bound).
     fn start(&self, ns: &str) {
-        let (_, out) = Termd::start_daemon(&self.target(ns), &ConnectOptions::default()).unwrap();
-        assert!(
-            out.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        Termd::connect_or_start_with(
+            &self.target(ns),
+            "directory-test",
+            ConnectOptions::default(),
+            Box::new(|| {}),
+        )
+        .unwrap();
     }
 
     fn client(&self, ns: &str) -> Termd {
@@ -379,7 +382,8 @@ fn dropping_the_directory_does_not_wait_for_a_stuck_dial() {
 }
 
 /// A stand-in `stream.sock`: answers `watch_links` with a host coming up on cue, refuses the
-/// first `dial` (`host_offline`), and splices later dials to a real termd socket.
+/// first `dial` (`host_offline`), and splices later dials to a real termd socket once it
+/// listens (`not_ready` before).
 fn fake_bus(listener: UnixListener, termd: PathBuf, links: Receiver<()>, linked: mpsc::Sender<()>) {
     let links = Arc::new(Mutex::new(links));
     let mut dials = 0;
@@ -411,8 +415,13 @@ fn fake_bus(listener: UnixListener, termd: PathBuf, links: Receiver<()>, linked:
                 );
                 continue;
             }
+            let Ok(upstream) = UnixStream::connect(&termd) else {
+                let _ = conn.write_all(
+                    b"{\"ok\":false,\"code\":\"not_ready\",\"message\":\"no termd yet\"}\n",
+                );
+                continue;
+            };
             conn.write_all(b"{\"ok\":true}\n").unwrap();
-            let upstream = UnixStream::connect(&termd).unwrap();
             let (mut a, mut b) = (conn.try_clone().unwrap(), upstream.try_clone().unwrap());
             thread::spawn(move || {
                 let _ = std::io::copy(&mut a, &mut b);
@@ -467,4 +476,81 @@ fn a_remote_namespace_comes_up_when_its_host_link_does() {
     drop(links_tx);
     drop(UnixStream::connect(&bus).unwrap());
     server.join().unwrap();
+}
+
+#[test]
+fn a_request_on_a_down_remote_namespace_dials_again() {
+    // The host is linked but its termd is not up at the first dial; it starts later and no link
+    // event says so. An attach then dials once more and finds it.
+    let Some(scratch) = Scratch::new("redial") else {
+        return;
+    };
+    let bus = scratch.dir.join("stream.sock");
+    let termd_sock = scratch.target("redial").resolve_socket().unwrap();
+    let (_links_tx, links_rx) = mpsc::channel();
+    let (linked_tx, linked_rx) = mpsc::channel();
+    let listener = UnixListener::bind(&bus).unwrap();
+    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx));
+
+    let (dir, wakes) = directory();
+    let t = Target::bus_stream(&bus, "peera", "redial");
+    dir.watch(&t);
+    linked_rx.recv().unwrap();
+    until(&dir, &wakes, "remote down", |s| is_down(s, &t));
+    let early = dir.attach(&t, "r0");
+    // With the first dial's error still standing this would fail at once.
+    scratch.start("redial");
+    let other = scratch.client("redial");
+    create(&other, "r0", &["/bin/sh", "-c", "exec cat"]);
+    let late = dir.attach(&t, "r0");
+    let first = done(&dir, &wakes, early);
+    assert_eq!(
+        done(&dir, &wakes, late).expect("redialed attach").id(),
+        "r0"
+    );
+    // The early request either shared that attempt or had its own before termd came up.
+    if let Ok(session) = first {
+        assert_eq!(session.id(), "r0");
+    }
+    until(&dir, &wakes, "remote live", |s| ids(s, &t).is_some());
+
+    drop(dir);
+    drop(UnixStream::connect(&bus).unwrap());
+    server.join().unwrap();
+}
+
+#[test]
+fn a_killed_holder_ends_the_namespace_and_its_sessions() {
+    let Some(scratch) = Scratch::new("kill9") else {
+        return;
+    };
+    let t = scratch.target("kill9");
+    scratch.start("kill9");
+    let (dir, wakes) = directory();
+    let ticket = dir.spawn(&t, SpawnOptions::shell("k1", 80, 24));
+    let mut session = done(&dir, &wakes, ticket).expect("spawn");
+    until(&dir, &wakes, "k1 listed", |s| {
+        ids(s, &t) == Some(vec!["k1".into()])
+    });
+    let holder = scratch.holder_pids()[0];
+    // SAFETY: kill(2) on the holder this test started.
+    unsafe {
+        libc::kill(holder, libc::SIGKILL);
+    }
+    until(&dir, &wakes, "down after kill -9", |s| is_down(s, &t));
+    // The connection ended, not the terminal (termd never said `closed`): the app keeps the
+    // window and waits; the session says why.
+    loop {
+        session.pump();
+        if !session.conn_state().is_live() {
+            break;
+        }
+        wakes.recv().expect("wake");
+    }
+    assert!(!session.is_closed());
+    // termd comes back: the terminal is gone, and the new list says so.
+    scratch.start("kill9");
+    until(&dir, &wakes, "live and empty", |s| {
+        ids(s, &t) == Some(Vec::new())
+    });
 }

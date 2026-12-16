@@ -24,6 +24,7 @@ pub mod providers;
 pub mod screens;
 pub mod settings;
 pub mod state_store;
+pub mod terminal_plan;
 
 use std::path::PathBuf;
 

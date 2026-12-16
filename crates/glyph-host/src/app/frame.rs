@@ -64,15 +64,12 @@ impl StageApp {
             }
         }
 
-        let mut refresh_hidden = false;
         for sid in unregistered {
             self.forget_port_surface(sid);
             if let Some(mut provider) = self.providers.remove(&sid) {
                 if let HostProvider::Terminal(ref t) = provider {
                     if let Some(tid) = t.termd_id() {
-                        self.cached_termd_list.retain(|info| info.id != tid);
                         let _ = self.kill_arm.cancel_if_hidden(tid);
-                        refresh_hidden = true;
                     }
                 }
                 provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
@@ -86,9 +83,6 @@ impl StageApp {
                 let _ = self.kill_arm.cancel_if_window(win_id);
                 self.wm.dispatch(WmAction::CloseWindow(win_id));
             }
-        }
-        if refresh_hidden {
-            self.refresh_hidden_terminals();
         }
         self.schedule_pending_gpu_releases();
 
@@ -157,7 +151,6 @@ impl StageApp {
                             "terminal",
                             format!("hid terminal '{tid}' (PTY kept alive in g3d-termd)"),
                         );
-                        self.refresh_hidden_terminals();
                     }
                     if let Some(ctrl) = &self.control_server {
                         ctrl.broadcast_event(&WmEvent::WindowClosed { window });
@@ -504,31 +497,7 @@ impl StageApp {
         let kill_arm_active = self.kill_arm.is_active(now);
         let kill_window_animating = self.kill_arm.is_window_armed(now);
 
-        let mut daemon_dirty = false;
-        let daemon_events = self
-            .terminal_hub
-            .as_ref()
-            .map(TerminalHub::poll_daemon_events)
-            .unwrap_or_default();
-        for ev in daemon_events {
-            match ev {
-                DaemonEvent::Reconnected { .. } => {
-                    self.refresh_hidden_terminals();
-                    daemon_dirty = true;
-                }
-                DaemonEvent::Gone { .. } => {
-                    self.cached_termd_list.clear();
-                    if matches!(
-                        self.kill_arm.armed_target(now),
-                        Some(ArmedKillTarget::HiddenTerminal(_))
-                    ) {
-                        let _ = self.kill_arm.cancel();
-                    }
-                    daemon_dirty = true;
-                }
-                _ => {}
-            }
-        }
+        let terminals_dirty = self.sync_terminals();
 
         let autosave_ran = self.autosave.take_if_due(now);
         if autosave_ran {
@@ -542,7 +511,7 @@ impl StageApp {
             || any_provider_animating
             || fleet_dirty
             || watchers_dirty
-            || daemon_dirty
+            || terminals_dirty
             || kill_expired
             || kill_arm_active;
         if redraw_needed {

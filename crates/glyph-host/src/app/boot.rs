@@ -1,6 +1,7 @@
 //! Boot, restore and shutdown: opening outputs, loading and saving the Stage layout.
 
 use super::*;
+use crate::terminal_plan::BootPending;
 
 /// Split a `--stage-app` entry into argv (supports shell-style quotes and escapes).
 /// Returns an empty `Vec` and logs a warning on syntax error (never launches mangled args).
@@ -17,6 +18,7 @@ pub fn launch_argv(spec: &str) -> Vec<String> {
 
 impl StageApp {
     pub(super) fn boot(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        self.terms.instance_lock = Some(take_instance_lock(&self.opts.termd_ns)?);
         let gpu = pollster::block_on(glyph_gpu::gpu::init(None));
         self.env_profile_enabled = gpu.is_profiler_enabled();
         self.gpu = Some(gpu);
@@ -176,8 +178,7 @@ impl StageApp {
                 PluginFileWatcher::start(self.opts.ui_plugin.as_deref(), move || wake());
         }
 
-        // Load any persisted Stage state BEFORE discovering terminals so hidden/detached PTYs
-        // living in `g3d-termd` stay in `HIDDEN` rather than resurrecting onto Workspace 1.
+        // Persisted state decides which terminals reopen; detached ones stay under HIDDEN.
         let preloaded_state = self.load_persisted_state_for_boot();
         let saved_termd_ids: Option<HashSet<String>> = preloaded_state.as_ref().and_then(|saved| {
             (saved.namespace == self.opts.termd_ns).then(|| {
@@ -192,30 +193,35 @@ impl StageApp {
             })
         });
 
-        // Connect to `g3d-termd` namespace (gracefully falls back offline if not running).
-        let wake = self.make_wake_fn();
-        let mut hub = TerminalHub::connect(self.opts.termd_ns.clone(), wake);
+        // Terminals: saved local terminals reopen as waiting windows (so the layout below finds
+        // them); the local namespace's first answer decides the rest (`terminal_plan`).
         if let Some(display) = self.wayland.display() {
             let runtime_dir = self.wayland.runtime_dir();
-            hub.set_spawn_env_overrides(nested_wayland_terminal_env(
-                display,
-                runtime_dir.as_deref(),
-            ));
+            self.terms
+                .spawner
+                .set_env(nested_wayland_terminal_env(display, runtime_dir.as_deref()));
         }
-        let mut next_sid = self.next_surface_id;
-        let discovery =
-            hub.discover_or_spawn_initial_with_state(saved_termd_ids.as_ref(), &mut || {
-                let id = SurfaceId(next_sid);
-                next_sid += 1;
-                id
-            });
-        self.next_surface_id = next_sid;
-        self.cached_termd_list = discovery.listed_terminals;
-        self.terminal_hub = Some(hub);
-
-        for provider in discovery.providers {
-            self.register_provider_window(HostProvider::Terminal(Box::new(provider)), None);
+        let local = self.terms.local.clone();
+        if let Some(saved) = preloaded_state
+            .as_ref()
+            .filter(|saved| saved.namespace == self.opts.termd_ns)
+        {
+            for binding in &saved.bindings {
+                if let WindowBindingKind::Terminal { termd_id, title } = &binding.kind {
+                    let _ = self.open_terminal_window(
+                        local.clone(),
+                        termd_id.clone(),
+                        Some(title.clone()),
+                        "connecting to g3d-termd",
+                        SplitPlacement::Default,
+                    );
+                }
+            }
         }
+        self.terms.boot = Some(BootPending {
+            saved: saved_termd_ids,
+        });
+        self.terms.dir.watch(&local);
 
         // Optionally open an initial 3D Repo window right next to the terminals.
         if let Some(repo_dir) = self.opts.repo_dir.clone() {
@@ -433,6 +439,10 @@ impl StageApp {
             }
             Err(err) => {
                 log::warn!("glyph-host: failed saving stage state: {err}");
+                // Still dirty: the next autosave tries again.
+                if !self.shutting_down {
+                    self.autosave.mark_dirty(Instant::now());
+                }
                 false
             }
         }
@@ -500,4 +510,20 @@ impl StageApp {
         }
         Ok(out_id)
     }
+}
+
+/// One Stage per namespace: an exclusive lock beside the namespace's default state file. The
+/// kernel drops it when the process ends, crash included.
+pub(super) fn take_instance_lock(namespace: &str) -> Result<local_sock::SocketLock, String> {
+    let at = resolve_state_path(None, namespace);
+    if let Some(parent) = at.parent().filter(|p| !p.as_os_str().is_empty()) {
+        local_sock::ensure_private_dir(parent, "stage state parent")?;
+    }
+    local_sock::SocketLock::acquire(&at).map_err(|err| match err {
+        local_sock::BindError::AlreadyRunning { .. } => format!(
+            "another Stage is already running on termd namespace {namespace:?}; \
+             start this one on its own namespace with --stage-ns <name>"
+        ),
+        other => format!("cannot take the Stage lock for namespace {namespace:?}: {other}"),
+    })
 }

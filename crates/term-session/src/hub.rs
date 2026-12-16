@@ -84,8 +84,6 @@ pub enum DaemonEvent {
         code: Option<String>,
         message: String,
     },
-    /// Pushed status document when `status_follow` is active.
-    Status(serde_json::Value),
     /// Requested daemon upgrade failed; previous brain continues serving.
     UpgradeFailed { message: String },
 }
@@ -220,98 +218,9 @@ impl Drop for PendingSubscribeGuard<'_> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StatusWakeSig {
-    daemon_exiting: bool,
-    daemon_version: Option<String>,
-    daemon_instance: Option<String>,
-    errors: Vec<String>,
-    terminals: Vec<TerminalStatusSig>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct TerminalStatusSig {
-    id: String,
-    exited: bool,
-    scrollback_rows: u64,
-    title: String,
-    pwd: String,
-    cwd: String,
-    alt: bool,
-}
-
-fn status_wake_sig(doc: &serde_json::Value) -> StatusWakeSig {
-    let daemon = doc.get("daemon");
-    let daemon_exiting = daemon
-        .and_then(|d| d.get("exiting"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let daemon_version = daemon
-        .and_then(|d| d.get("version"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let daemon_instance = daemon
-        .and_then(|d| d.get("instance"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let errors = doc
-        .get("errors")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| arr.iter().map(serde_json::Value::to_string).collect())
-        .unwrap_or_default();
-    let mut terminals: Vec<TerminalStatusSig> = doc
-        .get("terminals")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|t| TerminalStatusSig {
-                    id: t
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    exited: t.get("exit").is_some_and(|e| !e.is_null()),
-                    scrollback_rows: t
-                        .get("scrollback_rows")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0),
-                    title: t
-                        .get("title")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    pwd: t
-                        .get("pwd")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    cwd: t
-                        .get("cwd")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    alt: t
-                        .get("alt")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    terminals.sort();
-    StatusWakeSig {
-        daemon_exiting,
-        daemon_version,
-        daemon_instance,
-        errors,
-        terminals,
-    }
-}
-
 struct DaemonTracking {
     state: DaemonState,
     events: VecDeque<DaemonEvent>,
-    last_status_sig: Option<StatusWakeSig>,
 }
 
 pub(crate) struct HubInner {
@@ -324,7 +233,6 @@ pub(crate) struct HubInner {
     #[cfg(all(test, target_os = "linux"))]
     router_tid: std::sync::atomic::AtomicU64,
     closing: AtomicBool,
-    status_wake_all: AtomicBool,
     theme: Mutex<Theme>,
     options: HubOptions,
     /// The `SubscribeMode::Auto` fallback to `raw` was already logged for this hub.
@@ -514,7 +422,6 @@ impl SessionHub {
                     restarted: false,
                 },
                 events: VecDeque::new(),
-                last_status_sig: None,
             }),
             async_queue,
             async_worker: Mutex::new(Some(async_worker)),
@@ -522,7 +429,6 @@ impl SessionHub {
             #[cfg(all(test, target_os = "linux"))]
             router_tid: std::sync::atomic::AtomicU64::new(0),
             closing: AtomicBool::new(false),
-            status_wake_all: AtomicBool::new(false),
             theme: Mutex::new(options.theme.clone()),
             options,
             cells_fallback_logged: AtomicBool::new(false),
@@ -559,11 +465,6 @@ impl SessionHub {
         self.inner.termd_handle.close();
     }
 
-    /// Current default [`Theme`] used for newly spawned or adopted terminals.
-    pub fn theme(&self) -> Theme {
-        self.inner.current_theme()
-    }
-
     /// Updates the default [`Theme`] applied to newly spawned or adopted terminals.
     pub fn set_theme(&self, theme: Theme) {
         self.inner.set_theme(theme);
@@ -584,7 +485,7 @@ impl SessionHub {
             .clone()
     }
 
-    /// Drains daemon-level events (`Reconnecting`, `Reconnected`, `Gone`, `Status`, `UpgradeFailed`).
+    /// Drains daemon-level events (`Reconnecting`, `Reconnected`, `Gone`, `UpgradeFailed`).
     pub fn poll_daemon_events(&self) -> Vec<DaemonEvent> {
         let mut guard = self.inner.daemon.lock().expect("daemon mutex poisoned");
         guard.events.drain(..).collect()
@@ -796,31 +697,9 @@ impl SessionHub {
         self.inner.termd_handle().status()
     }
 
-    /// Controls whether every pushed `Event::Status` wakes the host.
-    pub fn set_status_wake_all(&self, wake_all: bool) {
-        self.inner
-            .status_wake_all
-            .store(wake_all, Ordering::Release);
-    }
-
-    /// Enables pushed [`DaemonEvent::Status`] updates at `interval_ms`.
-    pub fn status_follow(&self, interval_ms: Option<u64>) -> Result<u64, Error> {
-        self.inner.termd_handle().status_follow(interval_ms)
-    }
-
-    /// Stops pushed [`DaemonEvent::Status`] updates.
-    pub fn status_unfollow(&self) -> Result<(), Error> {
-        self.inner.termd_handle().status_unfollow()
-    }
-
     /// Kills every terminal in the namespace and stops the daemon.
     pub fn stop(&self) -> Result<(), Error> {
         self.inner.termd_handle().stop()
-    }
-
-    /// Aborts any in-flight reconnect dial so the client immediately dials the socket fresh.
-    pub fn redial(&self) -> bool {
-        self.inner.termd_handle().redial()
     }
 }
 
@@ -999,29 +878,8 @@ fn dispatch_wire_event(inner: &HubInner, ev: Event) {
             (inner.wake)();
             return;
         }
-        Event::Status(doc) => {
-            let sig = status_wake_sig(doc);
-            let should_wake = {
-                let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
-                if let Some(existing) = guard
-                    .events
-                    .iter_mut()
-                    .rev()
-                    .find(|e| matches!(e, DaemonEvent::Status(_)))
-                {
-                    *existing = DaemonEvent::Status(doc.clone());
-                } else {
-                    guard.events.push_back(DaemonEvent::Status(doc.clone()));
-                }
-                let changed = guard.last_status_sig.as_ref() != Some(&sig);
-                guard.last_status_sig = Some(sig);
-                changed || inner.status_wake_all.load(Ordering::Acquire)
-            };
-            if should_wake {
-                (inner.wake)();
-            }
-            return;
-        }
+        // Hubs never follow the status document.
+        Event::Status(_) => return,
         Event::UpgradeFailed { message } => {
             {
                 let mut guard = inner.daemon.lock().expect("daemon mutex poisoned");
@@ -1096,38 +954,6 @@ mod tests {
             })
             .collect();
         assert_eq!(seqs, (0..16).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn status_wake_sig_ignores_volatile_telemetry_and_detects_structural_changes() {
-        let base = serde_json::json!({
-            "at": 1000,
-            "daemon": { "ns": "probe", "version": "1.10", "instance": "abc", "exiting": false, "brain": { "rss": 6_000_000 }, "snapshots": { "bytes": 0 } },
-            "errors": [],
-            "terminals": [
-                { "id": "t1", "scrollback_rows": 10, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false, "out_bps": 444, "saved_seq": 100 }
-            ]
-        });
-        let volatile_only = serde_json::json!({
-            "at": 2000,
-            "daemon": { "ns": "probe", "version": "1.10", "instance": "abc", "exiting": false, "brain": { "rss": 6_400_000 }, "snapshots": { "bytes": 16384 } },
-            "errors": [],
-            "terminals": [
-                { "id": "t1", "scrollback_rows": 10, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false, "out_bps": 0, "saved_seq": 425 }
-            ]
-        });
-        assert_eq!(status_wake_sig(&base), status_wake_sig(&volatile_only));
-
-        let with_new_term = serde_json::json!({
-            "at": 2000,
-            "daemon": { "ns": "probe", "version": "1.10", "instance": "abc", "exiting": false },
-            "errors": [],
-            "terminals": [
-                { "id": "t1", "scrollback_rows": 10, "title": "zsh", "pwd": "/tmp", "cwd": "/tmp", "alt": false },
-                { "id": "ext2", "scrollback_rows": 0, "title": "", "pwd": "", "cwd": "/tmp", "alt": false }
-            ]
-        });
-        assert_ne!(status_wake_sig(&base), status_wake_sig(&with_new_term));
     }
 
     #[cfg(unix)]

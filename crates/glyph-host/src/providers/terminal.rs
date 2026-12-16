@@ -1,14 +1,13 @@
-//! Live `g3d-termd` terminal [`SurfaceProvider`] backed by `term-session` + `termd-client`,
-//! with graceful offline fallback when `g3d-termd` is not running.
-//!
-//! Local terminals come from this host's namespace. Remote terminals (`<host>[/<ns>[/<id>]]`,
-//! [`parse_remote_tty_target`]) come from a per-`(host, ns)` [`SessionHub`] dialed through the
-//! local bus's `stream.sock` ([`Target::BusStream`]); there is no `ssh` fallback.
+//! The terminal window ([`TerminalProvider`]): a `term-session` terminal shown as a cell grid,
+//! which waits in place, keeping its last screen, while its namespace is down. Connections
+//! belong to the app's `TerminalDirectory`; this file also holds the pure helpers around them:
+//! key and mouse mapping, sizing, spawn options ([`TerminalSpawner`]), remote destinations
+//! ([`parse_remote_tty_target`], reached through the bus's `stream.sock`, never `ssh`) and the
+//! boot plan ([`select_boot_terminals`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use glyph_port::{
     CompositorMessage, ContentKind, Modifiers, MouseButton, SurfaceInput, SurfaceMessage,
@@ -17,11 +16,9 @@ use glyph_port::{
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
 use term_cells::{rgb, Cell, MouseTracking, Screen};
 use term_session::{
-    DaemonEvent, DaemonState, HubOptions, Key, KeyAction, Mouse, MouseAction,
-    MouseButton as WireMouseButton, OptionAsAlt, Role, SessionHub, SpawnOptions, Target, TermInfo,
-    TerminalSession, View,
+    Key, KeyAction, Mouse, MouseAction, MouseButton as WireMouseButton, OptionAsAlt,
+    PanelConnState, Role, SpawnOptions, Target, TerminalSession, View,
 };
-use termd_client::Error as TermdError;
 
 /// Default logical cell pitch `(width, height)` for discrete terminal sizing.
 pub const DEFAULT_CELL_SIZE: (f32, f32) = (9.0, 18.0);
@@ -230,16 +227,6 @@ pub struct BootAdoptPlan {
     pub spawn_initial: bool,
 }
 
-/// Result of [`TerminalHub::discover_or_spawn_initial_with_state`].
-pub struct BootTerminalDiscovery {
-    pub providers: Vec<TerminalProvider>,
-    /// Snapshot of live terminals reported by `g3d-termd` at boot (sorted by `id`).
-    pub listed_terminals: Vec<TermInfo>,
-    pub adopted_count: usize,
-    pub hidden_count: usize,
-    pub spawned_count: usize,
-}
-
 /// Decide which live `g3d-termd` terminals to open on boot given `listed_ids` and an optional set
 /// of `saved_termd_ids` from the persisted state file for this namespace.
 ///
@@ -298,600 +285,87 @@ pub fn select_boot_terminals(
     }
 }
 
-/// Manages a connection to a `g3d-termd` namespace, discovering live terminals and spawning new
-/// ones, plus remote namespaces reached through the bus's `stream.sock`.
-pub struct TerminalHub {
-    namespace: String,
-    hub: Option<SessionHub>,
-    next_spawn_idx: u64,
-    cell_size: (f32, f32),
-    spawn_env: BTreeMap<String, String>,
-    spawn_env_overrides: BTreeMap<String, Option<String>>,
-    /// Wakes the window thread on terminal output (`None` only in headless [`Self::offline`] tests).
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Remote namespaces dialed so far, by `(host, ns)`, storing `(stream_sock, hub)` so a
-    /// changed `stream.sock` path or a `DaemonState::Gone` hub redials cleanly.
-    remote_hubs: BTreeMap<(String, String), (PathBuf, SessionHub)>,
+/// Ids and spawn options for the terminals this Stage creates.
+#[derive(Debug, Default)]
+pub struct TerminalSpawner {
+    next_idx: u64,
+    /// Environment for local terminals: `Some(v)` sets a variable, `None` unsets it.
+    env: BTreeMap<String, Option<String>>,
 }
 
-const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn is_transport_error(err: &TermdError) -> bool {
-    matches!(
-        err,
-        TermdError::Io(_)
-            | TermdError::BusDial(_)
-            | TermdError::Timeout { .. }
-            | TermdError::Disconnected { .. }
-    )
-}
-
-fn is_role_conflict(err: &TermdError) -> bool {
-    matches!(
-        err,
-        TermdError::Wire(we) if matches!(we.code.as_str(), "owned" | "read_only")
-    )
-}
-
-impl TerminalHub {
-    /// Attempt to connect to `g3d-termd` namespace `namespace`.
-    ///
-    /// Never panics if `g3d-termd` is unavailable: logs an informational message and stays in
-    /// offline fallback mode so the host boots cleanly.
-    pub fn connect(namespace: impl Into<String>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let namespace = namespace.into();
-        let hub = match SessionHub::open_with(
-            &Target::Namespace(namespace.clone()),
-            Self::hub_options(),
-            Arc::clone(&wake),
-        ) {
-            Ok(hub) => {
-                log::info!("glyph-host: connected to g3d-termd namespace {namespace:?}");
-                Some(hub)
-            }
-            Err(err) => {
-                log::info!(
-                    "glyph-host: g3d-termd namespace {namespace:?} unavailable ({err}); \
-                     continuing with local fallback terminal screen"
-                );
-                None
-            }
-        };
-        Self {
-            namespace,
-            hub,
-            next_spawn_idx: 1,
-            cell_size: DEFAULT_CELL_SIZE,
-            spawn_env: BTreeMap::new(),
-            spawn_env_overrides: BTreeMap::new(),
-            wake: Some(wake),
-            remote_hubs: BTreeMap::new(),
-        }
-    }
-
-    fn hub_options() -> HubOptions {
-        HubOptions {
-            client_name: "glyph-host-stage".to_owned(),
-            ..HubOptions::default()
-        }
-    }
-
-    fn remote_hub_options() -> HubOptions {
-        let mut opts = Self::hub_options();
-        opts.connect.request_timeout = REMOTE_REQUEST_TIMEOUT;
-        opts
-    }
-
-    /// Create an explicitly disconnected hub (useful for tests and headless fallback).
-    #[must_use]
-    pub fn offline(namespace: impl Into<String>) -> Self {
-        Self {
-            namespace: namespace.into(),
-            hub: None,
-            next_spawn_idx: 1,
-            cell_size: DEFAULT_CELL_SIZE,
-            spawn_env: BTreeMap::new(),
-            spawn_env_overrides: BTreeMap::new(),
-            wake: None,
-            remote_hubs: BTreeMap::new(),
-        }
-    }
-
-    /// An offline hub that may still dial remote namespaces (tests of the remote path).
-    #[cfg(test)]
-    pub(crate) fn offline_with_wake(
-        namespace: impl Into<String>,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        Self {
-            wake: Some(wake),
-            ..Self::offline(namespace)
-        }
+impl TerminalSpawner {
+    /// Variables every local terminal spawned from now on gets (`None` unsets one), e.g. the
+    /// nested compositor's `WAYLAND_DISPLAY`, so GUI apps started there open in Stage.
+    pub fn set_env(&mut self, env: BTreeMap<String, Option<String>>) {
+        self.env = env;
     }
 
     #[must_use]
-    pub fn is_connected(&self) -> bool {
-        self.hub.is_some()
+    pub fn env(&self) -> &BTreeMap<String, Option<String>> {
+        &self.env
     }
 
+    /// A fresh terminal id, unique to this Stage process.
+    pub fn next_id(&mut self) -> String {
+        self.next_idx += 1;
+        format!("stage-{}-{}", std::process::id(), self.next_idx)
+    }
+
+    /// Options for a local terminal: `command` (or the login shell) in `cwd`, with the env.
     #[must_use]
-    pub fn namespace(&self) -> &str {
-        &self.namespace
-    }
-
-    /// Discover and adopt live terminals in `self.namespace`, or spawn one initial shell if the
-    /// namespace is empty. When `g3d-termd` is unavailable, returns one offline demo/status surface.
-    pub fn discover_or_spawn_initial(
-        &mut self,
-        alloc_surface: &mut impl FnMut() -> SurfaceId,
-    ) -> Vec<TerminalProvider> {
-        self.discover_or_spawn_initial_with_state(None, alloc_surface)
-            .providers
-    }
-
-    /// State-aware boot discovery: consults [`select_boot_terminals`] when `saved_termd_ids` is
-    /// provided so hidden/detached PTYs in `g3d-termd` stay hidden instead of resurrecting onto
-    /// Workspace 1 on restart.
-    pub fn discover_or_spawn_initial_with_state(
-        &mut self,
-        saved_termd_ids: Option<&HashSet<String>>,
-        alloc_surface: &mut impl FnMut() -> SurfaceId,
-    ) -> BootTerminalDiscovery {
-        let Some(hub) = self.hub.as_ref() else {
-            let sid = alloc_surface();
-            return BootTerminalDiscovery {
-                providers: vec![TerminalProvider::offline_demo(
-                    sid,
-                    format!("stage-demo ({})", self.namespace),
-                    &self.namespace,
-                    DEFAULT_COLS,
-                    DEFAULT_ROWS,
-                    self.cell_size,
-                )],
-                listed_terminals: Vec::new(),
-                adopted_count: 0,
-                hidden_count: 0,
-                spawned_count: 0,
-            };
-        };
-
-        let mut listed = match hub.list() {
-            Ok(list) => list,
-            Err(err) => {
-                log::warn!(
-                    "glyph-host: failed listing g3d-termd namespace {:?}: {err}",
-                    self.namespace
-                );
-                let sid = alloc_surface();
-                return BootTerminalDiscovery {
-                    providers: vec![TerminalProvider::offline_demo(
-                        sid,
-                        format!("stage-demo ({})", self.namespace),
-                        &self.namespace,
-                        DEFAULT_COLS,
-                        DEFAULT_ROWS,
-                        self.cell_size,
-                    )],
-                    listed_terminals: Vec::new(),
-                    adopted_count: 0,
-                    hidden_count: 0,
-                    spawned_count: 0,
-                };
-            }
-        };
-        listed.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let listed_ids: Vec<String> = listed.iter().map(|info| info.id.clone()).collect();
-        let plan = select_boot_terminals(&listed_ids, saved_termd_ids);
-        let mut providers = Vec::with_capacity(plan.adopt_ids.len().max(1));
-        let mut adopted_ids = Vec::with_capacity(plan.adopt_ids.len());
-        let mut spawned_count = 0usize;
-
-        for id in &plan.adopt_ids {
-            // Attach non-destructively (`Role::Attach`) first when another client may own the
-            // terminal, falling back cleanly to `Role::Watch` if ownership is contested.
-            let attach_res = match hub.attach_with_role(id, Role::Attach, None, 0) {
-                Ok(session) => Ok(session),
-                Err(err) if is_role_conflict(&err) => {
-                    hub.attach_with_role(id, Role::Watch, None, 0)
-                }
-                Err(err) => Err(err),
-            };
-            match attach_res {
-                Ok(session) => {
-                    let sid = alloc_surface();
-                    adopted_ids.push(id.clone());
-                    providers.push(TerminalProvider::from_session(
-                        sid,
-                        session,
-                        None,
-                        self.cell_size,
-                    ));
-                }
-                Err(err) => {
-                    log::warn!("glyph-host: skipping terminal {id:?}: {err}");
-                }
-            }
-        }
-
-        let need_spawn = plan.spawn_initial || (!plan.adopt_ids.is_empty() && providers.is_empty());
-        if need_spawn {
-            match self.spawn_terminal(alloc_surface, None, None) {
-                Ok(provider) => {
-                    providers.push(provider);
-                    spawned_count = 1;
-                }
-                Err(err) => {
-                    log::warn!("glyph-host: failed spawning initial terminal: {err}");
-                    let sid = alloc_surface();
-                    providers.push(TerminalProvider::offline_demo(
-                        sid,
-                        format!("stage-demo ({})", self.namespace),
-                        &self.namespace,
-                        DEFAULT_COLS,
-                        DEFAULT_ROWS,
-                        self.cell_size,
-                    ));
-                }
-            }
-        }
-
-        let adopted_count = adopted_ids.len();
-        let hidden_count = listed.len().saturating_sub(adopted_count);
-        tracing::info!(
-            target: "glyph_host::terminal",
-            namespace = %self.namespace,
-            has_saved_state = saved_termd_ids.is_some(),
-            listed = listed.len(),
-            adopted = adopted_count,
-            hidden = hidden_count,
-            spawned = spawned_count,
-            adopted_ids = ?adopted_ids,
-            "glyph-host: boot terminal discovery complete"
-        );
-
-        BootTerminalDiscovery {
-            providers,
-            listed_terminals: listed,
-            adopted_count,
-            hidden_count,
-            spawned_count,
-        }
-    }
-
-    /// Fetch the current list of live terminals in this host's `g3d-termd` namespace, sorted by
-    /// `id`. Returns an empty vector when offline or if listing fails.
-    #[must_use]
-    pub fn list_terminals(&self) -> Vec<TermInfo> {
-        let Some(hub) = self.hub.as_ref() else {
-            return Vec::new();
-        };
-        match hub.list() {
-            Ok(mut list) => {
-                list.sort_by(|a, b| a.id.cmp(&b.id));
-                list
-            }
-            Err(err) => {
-                tracing::warn!(
-                    target: "glyph_host::terminal",
-                    namespace = %self.namespace,
-                    error = %err,
-                    "glyph-host: failed listing g3d-termd terminals"
-                );
-                Vec::new()
-            }
-        }
-    }
-
-    /// Drain daemon-level events (`Reconnecting`, `Reconnected`, `Gone`, `Status`, `UpgradeFailed`)
-    /// from the local `g3d-termd` hub.
-    #[must_use]
-    pub fn poll_daemon_events(&self) -> Vec<DaemonEvent> {
-        self.hub
-            .as_ref()
-            .map(SessionHub::poll_daemon_events)
-            .unwrap_or_default()
-    }
-
-    /// Attach to an existing live terminal `termd_id` in this host's namespace non-destructively
-    /// (`Role::Attach`, falling back to `Role::Watch` on role conflict).
-    pub fn attach_existing(
-        &mut self,
-        termd_id: &str,
-        alloc_surface: &mut impl FnMut() -> SurfaceId,
-    ) -> Result<TerminalProvider, String> {
-        let id = termd_id.trim();
-        if id.is_empty() {
-            return Err("attach_existing: empty terminal id".to_owned());
-        }
-        let Some(hub) = self.hub.as_ref() else {
-            return Err(format!(
-                "g3d-termd namespace {:?} is offline; cannot attach {id:?}",
-                self.namespace
-            ));
-        };
-        let session = match hub.attach_with_role(id, Role::Attach, None, 0) {
-            Ok(session) => session,
-            Err(err) if is_role_conflict(&err) => hub
-                .attach_with_role(id, Role::Watch, None, 0)
-                .map_err(|e| format!("g3d-termd attach {id:?} failed: {e}"))?,
-            Err(err) => return Err(format!("g3d-termd attach {id:?} failed: {err}")),
-        };
-        let sid = alloc_surface();
-        Ok(TerminalProvider::from_session(
-            sid,
-            session,
-            None,
-            self.cell_size,
-        ))
-    }
-
-    /// Permanently kill terminal `termd_id` in this host's `g3d-termd` namespace (non-blocking:
-    /// queues the kill on the hub's background IO thread).
-    pub fn kill_terminal(&self, termd_id: &str) -> Result<(), String> {
-        let id = termd_id.trim();
-        if id.is_empty() {
-            return Err("kill_terminal: empty terminal id".to_owned());
-        }
-        let Some(hub) = self.hub.as_ref() else {
-            return Err(format!(
-                "g3d-termd namespace {:?} is offline; cannot kill {id:?}",
-                self.namespace
-            ));
-        };
-        if !hub.is_writable() {
-            return Err(format!(
-                "g3d-termd namespace {:?} connection is not writable; cannot kill {id:?}",
-                self.namespace
-            ));
-        }
-        hub.send_kill(id);
-        Ok(())
-    }
-
-    /// Variables set in every terminal this hub spawns from now on (e.g. `WAYLAND_DISPLAY`
-    /// of the nested compositor, so GUI apps started in a stage terminal open in the stage).
-    pub fn set_spawn_env(&mut self, env: BTreeMap<String, String>) {
-        self.spawn_env_overrides = env
-            .iter()
-            .map(|(k, v)| (k.clone(), Some(v.clone())))
-            .collect();
-        self.spawn_env = env;
-    }
-
-    /// Environment overrides applied to every terminal this hub spawns (`Some(v)` sets the
-    /// variable; `None` explicitly unsets it in `g3d-termd`).
-    pub fn set_spawn_env_overrides(&mut self, env: BTreeMap<String, Option<String>>) {
-        self.spawn_env = env
-            .iter()
-            .filter_map(|(k, v)| v.as_ref().map(|val| (k.clone(), val.clone())))
-            .collect();
-        self.spawn_env_overrides = env;
-    }
-
-    /// Explicitly unset `key` (`None` override) in every terminal this hub spawns.
-    pub fn unset_spawn_env(&mut self, key: impl Into<String>) {
-        let key = key.into();
-        self.spawn_env.remove(&key);
-        self.spawn_env_overrides.insert(key, None);
-    }
-
-    /// Variables currently set (`Some(v)`) for spawned terminals.
-    #[must_use]
-    pub fn spawn_env(&self) -> &BTreeMap<String, String> {
-        &self.spawn_env
-    }
-
-    /// Full environment override map (`Some(v)` sets, `None` unsets) for spawned terminals.
-    #[must_use]
-    pub fn spawn_env_overrides(&self) -> &BTreeMap<String, Option<String>> {
-        &self.spawn_env_overrides
-    }
-
-    /// Spawn options for a new terminal: `command` (or the login shell) plus the spawn env.
-    #[must_use]
-    pub fn spawn_options(&self, id: String, command: Option<Vec<String>>) -> SpawnOptions {
-        self.spawn_options_with_cwd(id, command, None)
-    }
-
-    /// Spawn options for a new terminal with an optional initial working directory (`cwd`).
-    #[must_use]
-    pub fn spawn_options_with_cwd(
+    pub fn local(
         &self,
         id: String,
         command: Option<Vec<String>>,
         cwd: Option<String>,
     ) -> SpawnOptions {
-        let mut opts = SpawnOptions::shell(id, DEFAULT_COLS, DEFAULT_ROWS);
-        opts.argv = command.filter(|argv| !argv.is_empty());
+        let mut opts = Self::remote(id, command);
         opts.cwd = cwd.and_then(|dir| {
             let trimmed = dir.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
-        if !self.spawn_env_overrides.is_empty() {
-            opts.env = Some(self.spawn_env_overrides.clone());
+        if !self.env.is_empty() {
+            opts.env = Some(self.env.clone());
         }
         opts
     }
 
-    /// Spawn a new terminal in `g3d-termd` (or a local demo terminal when offline).
-    pub fn spawn_terminal(
-        &mut self,
-        alloc_surface: &mut impl FnMut() -> SurfaceId,
-        title: Option<String>,
-        command: Option<Vec<String>>,
-    ) -> Result<TerminalProvider, String> {
-        self.spawn_terminal_with_cwd(alloc_surface, title, command, None)
-    }
-
-    /// Spawn a new terminal in `g3d-termd` starting in `cwd` when supplied (or a local demo
-    /// terminal when offline).
-    pub fn spawn_terminal_with_cwd(
-        &mut self,
-        alloc_surface: &mut impl FnMut() -> SurfaceId,
-        title: Option<String>,
-        command: Option<Vec<String>>,
-        cwd: Option<String>,
-    ) -> Result<TerminalProvider, String> {
-        let idx = self.next_spawn_idx;
-        self.next_spawn_idx += 1;
-        let term_id = format!("stage-{}-{idx}", std::process::id());
-        let sid = alloc_surface();
-
-        let Some(hub) = self.hub.as_ref() else {
-            let label = title.unwrap_or_else(|| format!("demo-{idx} (offline)"));
-            return Ok(TerminalProvider::offline_demo(
-                sid,
-                label,
-                &self.namespace,
-                DEFAULT_COLS,
-                DEFAULT_ROWS,
-                self.cell_size,
-            ));
-        };
-
-        let opts = self.spawn_options_with_cwd(term_id, command, cwd);
-        let session = hub
-            .spawn(&opts)
-            .map_err(|e| format!("g3d-termd spawn failed: {e}"))?;
-        Ok(TerminalProvider::from_session(
-            sid,
-            session,
-            title,
-            self.cell_size,
-        ))
-    }
-
-    /// Open a remote terminal at `dest` (`<host>`, `<host>/<ns>` or `<host>/<ns>/<id>`) through
-    /// the bus's `stream.sock` (`bus_stream_socket`): attach to `<id>` when given, else spawn
-    /// `command` (or the login shell) there. The `(host, ns)` hub is dialed once and kept; a
-    /// failure drops it so the next call dials afresh. Fails loud: never falls back to `ssh`.
-    pub fn spawn_remote(
-        &mut self,
-        alloc_surface: &mut impl FnMut() -> SurfaceId,
-        dest: &str,
-        command: Option<Vec<String>>,
-        title: Option<String>,
-        bus_stream_socket: Option<PathBuf>,
-    ) -> Result<TerminalProvider, String> {
-        let target = parse_remote_tty_target(dest)?;
-        if target.term_id.is_some() && command.as_ref().is_some_and(|c| !c.is_empty()) {
-            return Err(format!(
-                "remote tty: {} names an existing terminal; it takes no command",
-                target.label()
-            ));
-        }
-        let wake = self.wake.clone().ok_or_else(|| {
-            "remote tty: this stage has no terminal connection (g3d-termd offline)".to_owned()
-        })?;
-        let key = (target.host.clone(), target.ns.clone());
-        let needs_dial = match self.remote_hubs.get(&key) {
-            Some((cached_sock, hub)) => {
-                let gone = matches!(hub.daemon_state(), DaemonState::Gone { .. });
-                let sock_changed = bus_stream_socket
-                    .as_ref()
-                    .is_some_and(|next| next != cached_sock);
-                if gone || sock_changed {
-                    self.remote_hubs.remove(&key);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => true,
-        };
-        if needs_dial {
-            let sock = bus_stream_socket.ok_or_else(|| {
-                "remote tty: no local bus stream.sock found (is `agent bus run` up? \
-                 GLYPH_BUS_STREAM_SOCK names one)"
-                    .to_owned()
-            })?;
-            let bus_target = Target::bus_stream(&sock, &target.host, &target.ns);
-            let hub = SessionHub::connect_with(&bus_target, Self::remote_hub_options(), wake)
-                .map_err(|e| {
-                    format!(
-                        "remote tty: dialing {}/{} through {} failed: {e}",
-                        target.host,
-                        target.ns,
-                        sock.display()
-                    )
-                })?;
-            self.remote_hubs.insert(key.clone(), (sock, hub));
-        }
-        let hub = &self.remote_hubs[&key].1;
-        let opened: Result<TerminalSession, TermdError> = match &target.term_id {
-            Some(id) => match hub.attach_with_role(id, Role::Attach, None, 0) {
-                Ok(session) => Ok(session),
-                Err(err) if is_role_conflict(&err) => {
-                    hub.attach_with_role(id, Role::Watch, None, 0)
-                }
-                Err(err) => Err(err),
-            },
-            None => {
-                let idx = self.next_spawn_idx;
-                self.next_spawn_idx += 1;
-                let mut opts = SpawnOptions::shell(
-                    format!("stage-{}-{idx}", std::process::id()),
-                    DEFAULT_COLS,
-                    DEFAULT_ROWS,
-                );
-                // The local spawn env (the nested compositor's display) means nothing there.
-                opts.argv = command.filter(|argv| !argv.is_empty());
-                hub.spawn(&opts)
-            }
-        };
-        let session = match opened {
-            Ok(session) => session,
-            Err(err) => {
-                // Evict the cached hub only on transport/connection errors; keep healthy hubs
-                // alive when a wire error (e.g. `no_terminal`) rejects a single request.
-                if is_transport_error(&err) {
-                    self.remote_hubs.remove(&key);
-                }
-                let action = if target.term_id.is_some() {
-                    "attaching"
-                } else {
-                    "spawning in"
-                };
-                return Err(format!(
-                    "remote tty: {action} {} failed: {err}",
-                    target.label()
-                ));
-            }
-        };
-        let title = title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| format!("{}/{}/{}", target.host, target.ns, session.id()));
-        let remote = RemoteTtyTarget {
-            term_id: Some(session.id().to_owned()),
-            ..target
-        };
-        let sid = alloc_surface();
-        Ok(
-            TerminalProvider::from_session(sid, session, Some(title), self.cell_size)
-                .with_remote(remote),
-        )
+    /// Options for a terminal on another host: the local env (this display) means nothing there.
+    #[must_use]
+    pub fn remote(id: String, command: Option<Vec<String>>) -> SpawnOptions {
+        let mut opts = SpawnOptions::shell(id, DEFAULT_COLS, DEFAULT_ROWS);
+        opts.argv = command.filter(|argv| !argv.is_empty());
+        opts
     }
 }
 
 enum TerminalBackend {
     Live(Box<TerminalSession>),
-    OfflineDemo {
-        namespace: String,
-        screen: Box<Screen>,
-        input_line: String,
-        dirty: bool,
+    /// Not attached: its namespace is down, or an attach or spawn is under way. Keeps the last
+    /// screen, with why on its bottom row.
+    Waiting {
+        why: String,
     },
 }
 
-/// Terminal surface provider implementing [`glyph_port::SurfaceProvider`].
+/// Terminal surface provider implementing [`glyph_port::SurfaceProvider`]. One window, one
+/// terminal (`target` and `id`) for its whole life: it waits while its namespace is down and
+/// reattaches in place.
 pub struct TerminalProvider {
     surface_id: SurfaceId,
     meta: SurfaceMeta,
     cell_size: (f32, f32),
+    target: Target,
+    id: String,
+    /// How to spawn this terminal, until it has first attached: a window whose spawn could not
+    /// run yet (termd down or missing) spawns again when its namespace is live.
+    unborn: Option<Box<SpawnOptions>>,
     backend: TerminalBackend,
+    /// The last screen shown (a live screen, or the kept one while waiting).
     cached_screen: Arc<Screen>,
     last_screen_gen: u64,
+    /// A waiting screen changed and is not committed yet.
+    waiting_dirty: bool,
     commit_serial: u64,
     content_gen: u64,
     pending_ack: Option<ConfigureSerial>,
@@ -902,29 +376,23 @@ pub struct TerminalProvider {
     mouse_pressed: Option<MouseButton>,
     unregistered: bool,
     registered_emitted: bool,
-    /// Where a remote terminal lives (`None`: this host's namespace).
-    remote: Option<RemoteTtyTarget>,
 }
 
 impl TerminalProvider {
-    /// Wrap an already-attached live [`TerminalSession`].
+    /// A window for terminal `id` in `target` that is not attached yet, saying `why`.
     #[must_use]
-    pub fn from_session(
+    pub fn waiting(
         surface_id: SurfaceId,
-        session: TerminalSession,
-        explicit_title: Option<String>,
+        target: Target,
+        id: String,
+        title: Option<String>,
+        why: &str,
         cell_size: (f32, f32),
     ) -> Self {
-        let title = explicit_title
+        let title = title
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                let t = session.title();
-                (!t.trim().is_empty()).then(|| t.to_owned())
-            })
-            .unwrap_or_else(|| session.id().to_owned());
-        let snap = session.screen().clone();
-        let initial_cells = (snap.cols.max(MIN_COLS), snap.rows.max(MIN_ROWS));
-        let gen = snap.generation;
+            .unwrap_or_else(|| id.clone());
+        let screen = with_status_line(&Screen::new(DEFAULT_COLS, DEFAULT_ROWS), why);
         let meta = SurfaceMeta {
             title,
             app_id: "glyph.terminal".to_owned(),
@@ -937,71 +405,71 @@ impl TerminalProvider {
             surface_id,
             meta,
             cell_size,
-            backend: TerminalBackend::Live(Box::new(session)),
-            cached_screen: Arc::new(snap),
-            last_screen_gen: gen,
+            target,
+            id,
+            unborn: None,
+            backend: TerminalBackend::Waiting {
+                why: why.to_owned(),
+            },
+            last_screen_gen: screen.generation,
+            cached_screen: Arc::new(screen),
+            waiting_dirty: true,
             commit_serial: 0,
             content_gen: 1,
             pending_ack: None,
-            desired_cells: initial_cells,
-            last_sent_cells: initial_cells,
+            desired_cells: (DEFAULT_COLS, DEFAULT_ROWS),
+            last_sent_cells: (DEFAULT_COLS, DEFAULT_ROWS),
             scroll_accum: 0.0,
             focused: false,
             mouse_pressed: None,
             unregistered: false,
             registered_emitted: false,
-            remote: None,
         }
     }
 
-    /// Create a local fallback status/demo terminal when `g3d-termd` is not running.
+    /// A window for a terminal not spawned yet, which `opts` creates (its id is the window's).
     #[must_use]
-    pub fn offline_demo(
+    pub fn unborn(
         surface_id: SurfaceId,
-        title: impl Into<String>,
-        namespace: &str,
-        cols: u16,
-        rows: u16,
+        target: Target,
+        opts: SpawnOptions,
+        title: Option<String>,
+        why: &str,
         cell_size: (f32, f32),
     ) -> Self {
-        let cols = cols.max(MIN_COLS);
-        let rows = rows.max(MIN_ROWS);
-        let mut screen = Screen::new(cols, rows);
-        paint_offline_demo_screen(&mut screen, namespace, "");
-        let gen = screen.generation;
-        let cached = Arc::new(screen.clone());
-        let meta = SurfaceMeta {
-            title: title.into(),
-            app_id: "glyph.terminal.offline".to_owned(),
-            kind: ContentKind::CellGrid,
-            constraints: terminal_constraints(cell_size),
-            initial_depth: 0.0,
-            takes_key_focus: true,
-        };
-        Self {
-            surface_id,
-            meta,
-            cell_size,
-            backend: TerminalBackend::OfflineDemo {
-                namespace: namespace.to_owned(),
-                screen: Box::new(screen),
-                input_line: String::new(),
-                dirty: true,
-            },
-            cached_screen: cached,
-            last_screen_gen: gen,
-            commit_serial: 0,
-            content_gen: 1,
-            pending_ack: None,
-            desired_cells: (cols, rows),
-            last_sent_cells: (cols, rows),
-            scroll_accum: 0.0,
-            focused: false,
-            mouse_pressed: None,
-            unregistered: false,
-            registered_emitted: false,
-            remote: None,
+        let mut term = Self::waiting(surface_id, target, opts.id.clone(), title, why, cell_size);
+        term.unborn = Some(Box::new(opts));
+        term
+    }
+
+    /// How to spawn this terminal, while it has never attached.
+    #[must_use]
+    pub fn spawn_options(&self) -> Option<&SpawnOptions> {
+        self.unborn.as_deref()
+    }
+
+    /// Shows `session` in this window, in place, and asks for the window's size.
+    pub fn attach(&mut self, session: TerminalSession) {
+        self.unborn = None;
+        // The next poll commits the live screen and reports a title change.
+        self.backend = TerminalBackend::Live(Box::new(session));
+        self.waiting_dirty = false;
+        self.last_screen_gen = u64::MAX;
+        self.last_sent_cells = (0, 0);
+        self.send_size(self.focused);
+    }
+
+    /// Detaches (if attached) and waits, keeping the last screen and saying `why`.
+    pub fn wait(&mut self, why: &str) {
+        if matches!(&self.backend, TerminalBackend::Waiting { why: w } if w == why) {
+            return;
         }
+        self.backend = TerminalBackend::Waiting {
+            why: why.to_owned(),
+        };
+        self.cached_screen = Arc::new(with_status_line(&self.cached_screen, why));
+        self.waiting_dirty = true;
+        self.mouse_pressed = None;
     }
 
     #[must_use]
@@ -1014,38 +482,89 @@ impl TerminalProvider {
         matches!(self.backend, TerminalBackend::Live(_))
     }
 
-    /// Persistent `g3d-termd` session identifier when attached to a live session in this host's
-    /// namespace (`None` for remote terminals: their ids name another host's terminals, so they
-    /// neither restore as local terminals nor badge local agents).
+    /// Why it is waiting, while it is.
     #[must_use]
-    pub fn termd_id(&self) -> Option<&str> {
+    pub fn waiting_why(&self) -> Option<&str> {
         match &self.backend {
-            TerminalBackend::Live(session) if self.remote.is_none() => Some(session.id()),
-            TerminalBackend::Live(_) | TerminalBackend::OfflineDemo { .. } => None,
+            TerminalBackend::Waiting { why } => Some(why),
+            TerminalBackend::Live(_) => None,
         }
     }
 
-    /// Current working directory reported by a live local terminal (via OSC 7 / shell integration),
-    /// if non-empty. Always `None` for remote or offline demo terminals.
+    /// The namespace this terminal lives in.
+    #[must_use]
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// The terminal's id in its namespace.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The terminal's id when it lives in this host's namespace (`None` for remote terminals:
+    /// their ids name another host's terminals, so they neither restore nor badge local agents).
+    #[must_use]
+    pub fn termd_id(&self) -> Option<&str> {
+        (!self.is_remote()).then_some(self.id.as_str())
+    }
+
+    /// Current working directory reported by a live local terminal (via OSC 7 / shell
+    /// integration), if non-empty.
     #[must_use]
     pub fn pwd(&self) -> Option<&str> {
         match &self.backend {
-            TerminalBackend::Live(session) if self.remote.is_none() => {
+            TerminalBackend::Live(session) if !self.is_remote() => {
                 session.pwd().map(str::trim).filter(|dir| !dir.is_empty())
             }
-            TerminalBackend::Live(_) | TerminalBackend::OfflineDemo { .. } => None,
+            TerminalBackend::Live(_) | TerminalBackend::Waiting { .. } => None,
         }
     }
 
-    /// Where this terminal lives when it is remote (`host/ns/id`).
+    /// Whether this terminal lives on another host (through the bus's `stream.sock`).
     #[must_use]
-    pub fn remote(&self) -> Option<&RemoteTtyTarget> {
-        self.remote.as_ref()
+    pub fn is_remote(&self) -> bool {
+        self.target.bus_stream_target().is_some()
     }
 
-    pub(crate) fn with_remote(mut self, remote: RemoteTtyTarget) -> Self {
-        self.remote = Some(remote);
-        self
+    /// Sends the window's size to termd, per role: an owner resizes; an attacher takes a
+    /// transient lease only when focused or resizing, so passive adoption never steals another
+    /// client's size; a watcher never resizes.
+    fn send_size(&mut self, active: bool) {
+        let (cols, rows) = self.desired_cells;
+        if (cols, rows) == self.last_sent_cells {
+            return;
+        }
+        if let TerminalBackend::Live(session) = &mut self.backend {
+            match session.role() {
+                Role::Own => {
+                    session.send_resize(cols, rows);
+                    self.last_sent_cells = (cols, rows);
+                }
+                Role::Attach if active => {
+                    session.send_take_and_resize(cols, rows);
+                    self.last_sent_cells = (cols, rows);
+                }
+                Role::Attach | Role::Watch => {}
+            }
+        }
+    }
+
+    fn commit(&mut self, out: &mut Vec<SurfaceMessage>) {
+        let committed = (
+            f32::from(self.cached_screen.cols) * self.cell_size.0,
+            f32::from(self.cached_screen.rows) * self.cell_size.1,
+        );
+        self.commit_serial += 1;
+        self.content_gen += 1;
+        out.push(SurfaceMessage::Commit {
+            surface: self.surface_id,
+            serial: self.commit_serial,
+            ack_configure: self.pending_ack.take(),
+            committed_size: committed,
+            content_gen: self.content_gen,
+        });
     }
 
     fn px_to_cell(&self, x: f32, y: f32) -> (f64, f64) {
@@ -1174,46 +693,11 @@ impl TerminalProvider {
                     }
                 }
             },
-            TerminalBackend::OfflineDemo {
-                namespace,
-                screen,
-                input_line,
-                dirty,
-            } => match event {
-                SurfaceInput::Key {
-                    key,
-                    text,
-                    pressed: true,
-                    ..
-                } => {
-                    if key == "Backspace" {
-                        input_line.pop();
-                    } else if key == "Enter" {
-                        input_line.clear();
-                    } else if let Some(t) = text {
-                        for ch in t.chars() {
-                            if !ch.is_control() && input_line.len() < 120 {
-                                input_line.push(ch);
-                            }
-                        }
-                    }
-                    paint_offline_demo_screen(screen, namespace, input_line);
-                    *dirty = true;
-                }
-                SurfaceInput::Paste(text) => {
-                    for ch in text.chars() {
-                        if !ch.is_control() && input_line.len() < 120 {
-                            input_line.push(ch);
-                        }
-                    }
-                    paint_offline_demo_screen(screen, namespace, input_line);
-                    *dirty = true;
-                }
-                SurfaceInput::PointerLeave => {
+            TerminalBackend::Waiting { .. } => {
+                if matches!(event, SurfaceInput::PointerLeave) {
                     self.mouse_pressed = None;
                 }
-                _ => {}
-            },
+            }
         }
     }
 }
@@ -1237,6 +721,9 @@ impl SurfaceProvider for TerminalProvider {
             });
         }
 
+        let mut lost: Option<String> = None;
+        let mut commit_live = false;
+        let mut ended = false;
         match &mut self.backend {
             TerminalBackend::Live(session) => {
                 let _pumped = session.pump();
@@ -1263,59 +750,51 @@ impl SurfaceProvider for TerminalProvider {
                     });
                 }
 
-                let gen = session.screen().generation;
-                if gen != self.last_screen_gen || self.pending_ack.is_some() {
-                    let screen_clone = session.screen().clone();
-                    let committed = (
-                        f32::from(screen_clone.cols) * self.cell_size.0,
-                        f32::from(screen_clone.rows) * self.cell_size.1,
-                    );
-                    self.cached_screen = Arc::new(screen_clone);
-                    self.last_screen_gen = gen;
-                    self.commit_serial += 1;
-                    self.content_gen += 1;
-                    out.push(SurfaceMessage::Commit {
-                        surface: self.surface_id,
-                        serial: self.commit_serial,
-                        ack_configure: self.pending_ack.take(),
-                        committed_size: committed,
-                        content_gen: self.content_gen,
-                    });
+                // termd closed the terminal: its window goes. The connection ending instead
+                // (`Disconnected`: lost, or the namespace left) leaves the window waiting in
+                // place, showing the screen it had, until the namespace answers again.
+                if session.is_closed() {
+                    ended = true;
+                } else {
+                    match session.conn_state() {
+                        PanelConnState::Live { .. } | PanelConnState::Reconnecting { .. } => {}
+                        PanelConnState::Lost { detail, .. } if !detail.is_empty() => {
+                            lost = Some(detail.clone());
+                        }
+                        PanelConnState::Lost { .. } => {
+                            lost = Some("connection to g3d-termd lost".to_owned());
+                        }
+                        PanelConnState::Ended { .. } => {
+                            lost = Some("the namespace left".to_owned());
+                        }
+                    }
                 }
 
-                if session.is_closed() && !self.unregistered {
-                    self.unregistered = true;
-                    if let Some(remote) = &self.remote {
-                        log::warn!(
-                            "glyph-host: remote terminal {} closed (connection lost or exited)",
-                            remote.label()
-                        );
-                    }
-                    out.push(SurfaceMessage::Unregister {
-                        surface: self.surface_id,
-                    });
+                let gen = session.screen().generation;
+                if lost.is_none() && (gen != self.last_screen_gen || self.pending_ack.is_some()) {
+                    self.cached_screen = Arc::new(session.screen().clone());
+                    self.last_screen_gen = gen;
+                    commit_live = true;
                 }
             }
-            TerminalBackend::OfflineDemo { screen, dirty, .. } => {
-                if *dirty || self.pending_ack.is_some() {
-                    *dirty = false;
-                    let committed = (
-                        f32::from(screen.cols) * self.cell_size.0,
-                        f32::from(screen.rows) * self.cell_size.1,
-                    );
-                    self.cached_screen = Arc::new((**screen).clone());
-                    self.last_screen_gen = screen.generation;
-                    self.commit_serial += 1;
-                    self.content_gen += 1;
-                    out.push(SurfaceMessage::Commit {
-                        surface: self.surface_id,
-                        serial: self.commit_serial,
-                        ack_configure: self.pending_ack.take(),
-                        committed_size: committed,
-                        content_gen: self.content_gen,
-                    });
+            TerminalBackend::Waiting { .. } => {
+                if self.waiting_dirty || self.pending_ack.is_some() {
+                    self.waiting_dirty = false;
+                    self.commit(&mut out);
                 }
             }
+        }
+        if commit_live {
+            self.commit(&mut out);
+        }
+        if ended && !self.unregistered {
+            self.unregistered = true;
+            out.push(SurfaceMessage::Unregister {
+                surface: self.surface_id,
+            });
+        }
+        if let Some(why) = lost {
+            self.wait(&why);
         }
 
         out
@@ -1329,39 +808,7 @@ impl SurfaceProvider for TerminalProvider {
                 self.pending_ack = Some(configure.serial);
                 self.desired_cells = (cols, rows);
 
-                if (cols, rows) != self.last_sent_cells {
-                    match &mut self.backend {
-                        TerminalBackend::Live(session) => match session.role() {
-                            Role::Own => {
-                                session.send_resize(cols, rows);
-                                self.last_sent_cells = (cols, rows);
-                            }
-                            Role::Attach => {
-                                // Negotiate transient resize lease only when focused or actively
-                                // resizing so passive adoption never steals another client's size.
-                                if configure.flags.focused
-                                    || configure.flags.resizing
-                                    || self.focused
-                                {
-                                    session.send_take_and_resize(cols, rows);
-                                    self.last_sent_cells = (cols, rows);
-                                }
-                            }
-                            Role::Watch => {}
-                        },
-                        TerminalBackend::OfflineDemo {
-                            namespace,
-                            screen,
-                            input_line,
-                            dirty,
-                        } => {
-                            screen.resize(cols, rows);
-                            paint_offline_demo_screen(screen, namespace, input_line);
-                            *dirty = true;
-                            self.last_sent_cells = (cols, rows);
-                        }
-                    }
-                }
+                self.send_size(configure.flags.focused || configure.flags.resizing || self.focused);
             }
             CompositorMessage::Visibility { visible, .. } => {
                 if let TerminalBackend::Live(session) = &self.backend {
@@ -1370,14 +817,8 @@ impl SurfaceProvider for TerminalProvider {
             }
             CompositorMessage::Focus { focused, .. } => {
                 self.focused = focused;
-                if focused && self.desired_cells != self.last_sent_cells {
-                    if let TerminalBackend::Live(session) = &mut self.backend {
-                        if matches!(session.role(), Role::Attach) {
-                            let (cols, rows) = self.desired_cells;
-                            session.send_take_and_resize(cols, rows);
-                            self.last_sent_cells = (cols, rows);
-                        }
-                    }
+                if focused {
+                    self.send_size(true);
                 }
             }
             CompositorMessage::Input { event, .. } => {
@@ -1419,52 +860,13 @@ fn write_screen_line(screen: &mut Screen, row: u16, text: &str, fg: u32) {
     screen.touch_row(row);
 }
 
-fn paint_offline_demo_screen(screen: &mut Screen, namespace: &str, input_line: &str) {
-    let title_fg = rgb(0x7a, 0xc7, 0xff);
-    let body_fg = rgb(0xd8, 0xde, 0xe9);
-    let muted_fg = rgb(0x88, 0x94, 0xa8);
-
-    for r in 0..screen.rows {
-        write_screen_line(screen, r, "", body_fg);
-    }
-
-    let lines = [
-        (
-            0,
-            "glyph-host stage — local fallback terminal".to_owned(),
-            title_fg,
-        ),
-        (
-            1,
-            format!("g3d-termd namespace '{namespace}' not running (booted cleanly offline)"),
-            muted_fg,
-        ),
-        (
-            3,
-            "Bindings: Super+Arrow focus | Super+Shift+Arrow move | Super+O overview".to_owned(),
-            body_fg,
-        ),
-        (
-            4,
-            "          Super+P / Super+3 Ortho<->3D | Super+T terminal | Super+B dock | Super+Shift+B 3D Repo"
-                .to_owned(),
-            body_fg,
-        ),
-        (
-            5,
-            "          Alt+Drag orbit 3D | Super+0 reset camera | Super+W close".to_owned(),
-            body_fg,
-        ),
-        (7, format!("demo> {input_line}"), title_fg),
-    ];
-
-    for (row, text, fg) in lines {
-        write_screen_line(screen, row, &text, fg);
-    }
-    screen.cursor.col =
-        (6 + input_line.chars().count()).min(usize::from(screen.cols.saturating_sub(1))) as u16;
-    screen.cursor.row = 7.min(screen.rows.saturating_sub(1));
-    screen.cursor.visible = true;
+/// `screen` with `why` on its bottom row, dimmed, and the cursor hidden.
+fn with_status_line(screen: &Screen, why: &str) -> Screen {
+    let mut out = screen.clone();
+    let last = out.rows.saturating_sub(1);
+    write_screen_line(&mut out, last, &format!("[{why}]"), rgb(0x88, 0x94, 0xa8));
+    out.cursor.visible = false;
+    out
 }
 
 #[cfg(test)]
@@ -1484,137 +886,10 @@ mod tests {
     }
 
     #[test]
-    fn offline_terminal_provider_handles_configure_commit_and_input() {
-        let mut hub = TerminalHub::offline("nonexistent-stage-test-ns");
-        assert!(!hub.is_connected());
-
-        let mut next_id = 1u64;
-        let mut providers = hub.discover_or_spawn_initial(&mut || {
-            let id = SurfaceId(next_id);
-            next_id += 1;
-            id
-        });
-        assert_eq!(providers.len(), 1);
-        let p = &mut providers[0];
-        assert!(!p.is_live());
-        assert_eq!(p.meta().kind, ContentKind::CellGrid);
-        assert_eq!(p.meta().constraints.step_x, Some(DEFAULT_CELL_SIZE.0));
-        assert_eq!(p.meta().constraints.step_y, Some(DEFAULT_CELL_SIZE.1));
-
-        let initial_msgs = p.poll(0.016);
-        assert!(initial_msgs
-            .iter()
-            .any(|m| matches!(m, SurfaceMessage::Register { .. })));
-        assert!(initial_msgs
-            .iter()
-            .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
-
-        // Configure to 90x25 cells
-        p.handle_message(CompositorMessage::Configure {
-            surface: p.surface_id(),
-            configure: WindowConfigure {
-                serial: ConfigureSerial(4),
-                width: 90.0 * DEFAULT_CELL_SIZE.0,
-                height: 25.0 * DEFAULT_CELL_SIZE.1,
-                depth: 0.0,
-                flags: WindowStateFlags::default(),
-            },
-        });
-        let after_cfg = p.poll(0.016);
-        assert!(after_cfg.iter().any(|m| matches!(
-            m,
-            SurfaceMessage::Commit {
-                ack_configure: Some(ConfigureSerial(4)),
-                committed_size,
-                ..
-            } if (*committed_size == (90.0 * DEFAULT_CELL_SIZE.0, 25.0 * DEFAULT_CELL_SIZE.1))
-        )));
-
-        let screen = p.cell_screen().expect("cell screen");
-        assert_eq!((screen.cols, screen.rows), (90, 25));
-
-        // Typing into offline demo updates screen cleanly.
-        p.handle_message(CompositorMessage::Input {
-            surface: p.surface_id(),
-            event: SurfaceInput::Key {
-                key: "KeyH".to_owned(),
-                code: Some("KeyH".to_owned()),
-                text: Some("h".to_owned()),
-                pressed: true,
-                mods: Modifiers::default(),
-            },
-        });
-        let after_key = p.poll(0.016);
-        assert!(after_key
-            .iter()
-            .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
-    }
-
-    #[test]
     fn wire_key_code_prefers_physical_code() {
         assert_eq!(wire_key_code(Some("BracketLeft"), "["), "BracketLeft");
         assert_eq!(wire_key_code(None, "Enter"), "Enter");
         assert_eq!(wire_key_code(Some(""), "Tab"), "Tab");
-    }
-
-    #[test]
-    fn spawn_options_carry_spawn_env() {
-        let mut hub = TerminalHub::offline("ns");
-        let bare = hub.spawn_options("t1".to_owned(), None);
-        assert!(bare.env.is_none());
-        let mut env = BTreeMap::new();
-        env.insert("WAYLAND_DISPLAY".to_owned(), "glyph-stage-1".to_owned());
-        hub.set_spawn_env(env);
-        assert_eq!(
-            hub.spawn_env().get("WAYLAND_DISPLAY").map(String::as_str),
-            Some("glyph-stage-1")
-        );
-        let opts = hub.spawn_options("t2".to_owned(), Some(vec!["htop".to_owned()]));
-        assert_eq!(opts.argv, Some(vec!["htop".to_owned()]));
-        assert_eq!(
-            opts.env.expect("env")["WAYLAND_DISPLAY"],
-            Some("glyph-stage-1".to_owned())
-        );
-    }
-
-    #[test]
-    fn spawn_env_overrides_and_unset_propagate_none_into_spawn_options() {
-        let mut hub = TerminalHub::offline("ns");
-        let mut base = BTreeMap::new();
-        base.insert("WAYLAND_DISPLAY".to_owned(), "glyph-stage-9".to_owned());
-        base.insert("DISPLAY".to_owned(), ":0".to_owned());
-        hub.set_spawn_env(base);
-        hub.unset_spawn_env("DISPLAY");
-        hub.unset_spawn_env("WAYLAND_SOCKET");
-
-        assert!(!hub.spawn_env().contains_key("DISPLAY"));
-        assert_eq!(
-            hub.spawn_env_overrides().get("DISPLAY"),
-            Some(&None),
-            "unset key must stay in overrides as None"
-        );
-        assert_eq!(hub.spawn_env_overrides().get("WAYLAND_SOCKET"), Some(&None));
-        let opts = hub.spawn_options("t3".to_owned(), None);
-        let env = opts.env.expect("spawn env overrides");
-        assert_eq!(
-            env.get("WAYLAND_DISPLAY"),
-            Some(&Some("glyph-stage-9".to_owned()))
-        );
-        assert_eq!(env.get("DISPLAY"), Some(&None));
-        assert_eq!(env.get("WAYLAND_SOCKET"), Some(&None));
-
-        // Direct set_spawn_env_overrides replaces the entire map cleanly.
-        let overrides = nested_wayland_terminal_env("glyph-stage-2", None);
-        hub.set_spawn_env_overrides(overrides.clone());
-        assert_eq!(hub.spawn_env_overrides(), &overrides);
-        assert!(!hub.spawn_env().contains_key("DISPLAY"));
-        assert!(!hub.spawn_env().contains_key("WAYLAND_SOCKET"));
-        assert_eq!(
-            hub.spawn_env().get("WAYLAND_DISPLAY").map(String::as_str),
-            Some("glyph-stage-2")
-        );
-        let opts2 = hub.spawn_options("t4".to_owned(), None);
-        assert_eq!(opts2.env, Some(overrides));
     }
 
     #[test]
@@ -1683,176 +958,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_hub_error_classification_and_fake_stream_sock_reuse() {
-        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::net::UnixListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use termd_client::frame::{self, ty, FrameDecoder};
-        use termd_client::msg::WireError;
-
-        let wire_not_found = TermdError::Wire(WireError {
-            code: "no_terminal".to_owned(),
-            message: "missing".to_owned(),
-            owner: None,
-            ended: None,
-        });
-        assert!(!is_transport_error(&wire_not_found));
-        assert!(!is_role_conflict(&wire_not_found));
-
-        let wire_owned = TermdError::Wire(WireError {
-            code: "owned".to_owned(),
-            message: "taken".to_owned(),
-            owner: None,
-            ended: None,
-        });
-        assert!(!is_transport_error(&wire_owned));
-        assert!(is_role_conflict(&wire_owned));
-
-        assert!(is_transport_error(&TermdError::Timeout {
-            op: "subscribe",
-            timeout: Duration::from_secs(1),
-        }));
-        assert!(!is_role_conflict(&TermdError::Timeout {
-            op: "subscribe",
-            timeout: Duration::from_secs(1),
-        }));
-
-        // End-to-end fake stream.sock: first call dials once and hits wire `no_terminal`;
-        // cached hub MUST be kept (not evicted) so the second call reuses it with 0 extra dials.
-        let dir = PathBuf::from(format!("/tmp/ght-rstream-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        let sock = dir.join("stream.sock");
-        let listener = UnixListener::bind(&sock).expect("bind fake stream.sock");
-        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let accepts_srv = Arc::clone(&accepts);
-        let srv = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().expect("accept");
-            accepts_srv.fetch_add(1, Ordering::SeqCst);
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut r = BufReader::new(s.try_clone().unwrap());
-            let mut dial_line = String::new();
-            r.read_line(&mut dial_line).expect("read dial");
-            assert!(
-                dial_line.contains("\"service\":\"termd/default\""),
-                "{dial_line}"
-            );
-            s.write_all(b"{\"ok\":true}\n").expect("write ok");
-
-            let mut dec = FrameDecoder::new(1 << 20);
-            let mut raw_buf = [0u8; 4096];
-            let mut next_frame =
-                |r: &mut BufReader<std::os::unix::net::UnixStream>| -> Option<frame::Frame> {
-                    loop {
-                        if let Some(f) = dec.next_frame().expect("decode") {
-                            return Some(f);
-                        }
-                        let n = r.read(&mut raw_buf).ok()?;
-                        if n == 0 {
-                            return None;
-                        }
-                        dec.feed(&raw_buf[..n]);
-                    }
-                };
-
-            let hello = next_frame(&mut r).expect("HELLO");
-            assert_eq!(hello.ty, ty::HELLO);
-            let welcome = frame::encode_json(
-                ty::WELCOME,
-                0,
-                &serde_json::json!({
-                    "proto": [1, 11],
-                    "daemon": "fake-termd",
-                    "engine": "mock",
-                    "instance": "inst-1",
-                    "generation": 1,
-                    "conn": 1,
-                    "features": ["state_table", "suspend"],
-                    "max_frame": 16_777_216
-                }),
-            );
-            s.write_all(&welcome).expect("write welcome");
-
-            // Answer two subscribe requests with wire `no_terminal` on the SAME connection.
-            for _ in 0..2 {
-                let Some(req_frame) = next_frame(&mut r) else {
-                    break;
-                };
-                assert_eq!(req_frame.ty, ty::REQUEST);
-                let val: serde_json::Value =
-                    serde_json::from_slice(&req_frame.payload).expect("req json");
-                let req_id = val["req"].as_u64().expect("req id");
-                let rep = frame::encode_json(
-                    ty::REPLY,
-                    0,
-                    &serde_json::json!({
-                        "req": req_id,
-                        "ok": false,
-                        "error": { "code": "no_terminal", "message": "not found" }
-                    }),
-                );
-                s.write_all(&rep).expect("write reply");
-            }
-        });
-
-        let mut hub = TerminalHub::offline_with_wake("rs-stage", Arc::new(|| {}));
-        let mut next_sid = 1u64;
-        let mut alloc = || {
-            let id = SurfaceId(next_sid);
-            next_sid += 1;
-            id
-        };
-
-        let e1 = hub
-            .spawn_remote(
-                &mut alloc,
-                "box/default/missing-1",
-                None,
-                None,
-                Some(sock.clone()),
-            )
-            .err()
-            .expect("missing-1 must fail");
-        assert!(
-            e1.contains("no_terminal") || e1.contains("not found"),
-            "{e1}"
-        );
-        assert_eq!(
-            hub.remote_hubs.len(),
-            1,
-            "wire error must NOT evict healthy cached hub"
-        );
-
-        let e2 = hub
-            .spawn_remote(
-                &mut alloc,
-                "box/default/missing-2",
-                None,
-                None,
-                Some(sock.clone()),
-            )
-            .err()
-            .expect("missing-2 must fail");
-        assert!(
-            e2.contains("no_terminal") || e2.contains("not found"),
-            "{e2}"
-        );
-        assert_eq!(
-            accepts.load(Ordering::SeqCst),
-            1,
-            "second remote call must reuse the cached stream.sock hub"
-        );
-
-        drop(hub);
-        srv.join().expect("join fake stream server");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn select_boot_terminals_respects_saved_state_and_hidden_ptys() {
         let live: Vec<String> = ["t-c", "t-a", "t-b", "t-d"]
             .into_iter()
@@ -1908,32 +1013,86 @@ mod tests {
     }
 
     #[test]
-    fn offline_hub_list_attach_and_kill_fail_gracefully() {
-        let mut hub = TerminalHub::offline("rs-stage");
-        assert!(hub.list_terminals().is_empty());
-        assert!(hub.poll_daemon_events().is_empty());
-        let mut sid = 1u64;
-        let err = hub
-            .attach_existing("t1", &mut || {
-                let s = SurfaceId(sid);
-                sid += 1;
-                s
-            })
-            .err()
-            .expect("offline attach must error");
-        assert!(err.contains("offline"), "{err}");
-        assert_eq!(sid, 1, "failed attach must not allocate a surface id");
+    fn spawner_ids_are_unique_and_local_options_carry_the_env() {
+        let mut spawner = TerminalSpawner::default();
+        let (a, b) = (spawner.next_id(), spawner.next_id());
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("stage-{}-", std::process::id())));
+        let bare = spawner.local(a.clone(), Some(vec![]), Some("  ".into()));
+        assert!(bare.argv.is_none() && bare.cwd.is_none() && bare.env.is_none());
+        spawner.set_env(nested_wayland_terminal_env("glyph-stage-2", None));
+        let opts = spawner.local(b, Some(vec!["htop".into()]), Some(" /tmp ".into()));
+        assert_eq!(opts.argv, Some(vec!["htop".to_owned()]));
+        assert_eq!(opts.cwd.as_deref(), Some("/tmp"));
+        let env = opts.env.expect("local env");
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY"),
+            Some(&Some("glyph-stage-2".to_owned()))
+        );
+        assert_eq!(env.get("DISPLAY"), Some(&None));
+        assert!(TerminalSpawner::remote(a, None).env.is_none());
+    }
 
-        let kill_err = hub
-            .kill_terminal("t1")
-            .expect_err("offline kill must error");
-        assert!(kill_err.contains("offline"), "{kill_err}");
-        assert!(hub.kill_terminal("  ").is_err());
+    #[test]
+    fn a_waiting_terminal_says_why_acks_configures_and_ignores_input() {
+        let mut term = TerminalProvider::waiting(
+            SurfaceId(7),
+            Target::namespace("ns"),
+            "t1".into(),
+            None,
+            "g3d-termd is not running",
+            DEFAULT_CELL_SIZE,
+        );
+        assert_eq!(term.meta().title, "t1");
+        assert_eq!(term.termd_id(), Some("t1"));
+        assert_eq!(term.waiting_why(), Some("g3d-termd is not running"));
+        let msgs = term.poll(0.0);
+        assert!(matches!(msgs[0], SurfaceMessage::Register { .. }));
+        assert!(matches!(msgs[1], SurfaceMessage::Commit { .. }));
+        let screen = term.cell_screen().unwrap();
+        let last: String = screen
+            .row(screen.rows - 1)
+            .iter()
+            .filter_map(|c| char::from_u32(c.content))
+            .collect();
+        assert!(last.starts_with("[g3d-termd is not running]"), "{last:?}");
+        assert!(term.poll(0.0).is_empty(), "nothing new, nothing committed");
 
-        let with_cwd =
-            hub.spawn_options_with_cwd("t2".to_owned(), None, Some("  /tmp/work  ".to_owned()));
-        assert_eq!(with_cwd.cwd.as_deref(), Some("/tmp/work"));
-        let blank_cwd = hub.spawn_options_with_cwd("t3".to_owned(), None, Some("   ".to_owned()));
-        assert_eq!(blank_cwd.cwd, None);
+        term.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(7),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(3),
+                width: 900.0,
+                height: 540.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+        match &term.poll(0.0)[..] {
+            [SurfaceMessage::Commit { ack_configure, .. }] => {
+                assert_eq!(*ack_configure, Some(ConfigureSerial(3)));
+            }
+            other => panic!("a waiting window still acks its configure: {other:?}"),
+        }
+        term.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(7),
+            event: SurfaceInput::Paste("ignored".into()),
+        });
+        term.wait("namespace left");
+        assert!(matches!(
+            term.poll(0.0)[..],
+            [SurfaceMessage::Commit { .. }]
+        ));
+
+        let remote = TerminalProvider::waiting(
+            SurfaceId(8),
+            Target::bus_stream("/run/bus/stream.sock", "box", "agents"),
+            "lead".into(),
+            Some("box/agents/lead".into()),
+            "dialing",
+            DEFAULT_CELL_SIZE,
+        );
+        assert!(remote.is_remote());
+        assert_eq!(remote.termd_id(), None);
     }
 }
