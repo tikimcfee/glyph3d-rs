@@ -115,11 +115,6 @@ impl StageTerminals {
         let (group, id) = key.split_once('/')?;
         Some((self.group_target(group)?, id.to_owned()))
     }
-
-    /// The local namespace's terminals, empty unless it is live.
-    pub(super) fn local_terminals(&self) -> &[TermInfo] {
-        self.terminals_of(&self.local)
-    }
 }
 
 /// A group's name in the dock and its hit ids: the namespace, `ns@host` for a remote one.
@@ -154,7 +149,7 @@ impl StageApp {
              GLYPH_BUS_STREAM_SOCK names one)"
                 .to_owned()
         })?;
-        let target = term_session::Target::bus_stream(sock, &dest.host, &dest.ns);
+        let target = Target::bus_stream(sock, &dest.host, &dest.ns);
         let (id, spawn) = match &dest.term_id {
             Some(id) => (id.clone(), None),
             None => {
@@ -221,7 +216,7 @@ impl StageApp {
     /// attaches it. It takes keyboard focus only when `focus`.
     pub(super) fn open_terminal_window(
         &mut self,
-        target: term_session::Target,
+        target: Target,
         id: String,
         title: Option<String>,
         why: &str,
@@ -237,6 +232,29 @@ impl StageApp {
             focus,
         )
     }
+
+    /// Opens a window for terminal `id`, which `target` lists, and asks to attach it.
+    fn open_listed_terminal(
+        &mut self,
+        target: &Target,
+        id: &str,
+        focus: bool,
+    ) -> Option<(WindowId, SurfaceId)> {
+        let listed = self.terms.terminals_of(target).iter().find(|t| t.id == id);
+        let title = listed.map(|t| t.title.clone());
+        let opened = self.open_terminal_window(
+            target.clone(),
+            id.to_owned(),
+            title,
+            "attaching",
+            SplitPlacement::Default,
+            focus,
+        )?;
+        let ticket = self.terms.dir.attach(target, id);
+        self.terms.requests.insert(ticket, opened.1);
+        Some(opened)
+    }
+
     pub(super) fn register_provider_window(
         &mut self,
         provider: HostProvider,
@@ -573,8 +591,8 @@ impl StageApp {
                 self.terms.tried.insert(surface, version);
             }
             Step::Wait { surface, why } => {
-                if let Some(HostProvider::Terminal(t)) = self.providers.get_mut(&surface) {
-                    t.wait(&why);
+                if let Some(term) = self.terminal_mut(surface) {
+                    term.wait(&why);
                 }
             }
             Step::Drop { surface } => {
@@ -595,25 +613,10 @@ impl StageApp {
                 // focus only when it is the first. A new one is marked in the dock until focused.
                 let focus = self.wm.windows.is_empty();
                 let local = self.terms.local.clone();
-                let title = self
-                    .terms
-                    .local_terminals()
-                    .iter()
-                    .find(|t| t.id == id)
-                    .map(|t| t.title.clone());
-                if let Some((_, sid)) = self.open_terminal_window(
-                    local.clone(),
-                    id.clone(),
-                    title,
-                    "attaching",
-                    SplitPlacement::Default,
-                    focus,
-                ) {
+                if let Some((_, sid)) = self.open_listed_terminal(&local, &id, focus) {
                     if new && !focus {
                         self.terms.unseen.insert(sid);
                     }
-                    let ticket = self.terms.dir.attach(&local, &id);
-                    self.terms.requests.insert(ticket, sid);
                     self.terms.tried.insert(sid, version);
                 }
             }
@@ -682,15 +685,8 @@ impl StageApp {
         let Some((target, termd_id)) = self.terms.terminal_key(key) else {
             return;
         };
-        let termd_id = termd_id.as_str();
-        // If already open on Stage, simply focus/raise the existing window.
-        let existing_win = self.providers.iter().find_map(|(&sid, p)| match p {
-            HostProvider::Terminal(t) if *t.target() == target && t.id() == termd_id => {
-                self.wm.surface_window.get(&sid).copied()
-            }
-            _ => None,
-        });
-        if let Some(win_id) = existing_win {
+        let open = self.terminal_surface(&target, &termd_id);
+        if let Some(&win_id) = open.and_then(|sid| self.wm.surface_window.get(&sid)) {
             self.dispatch_wm_action(WmAction::FocusWindow(win_id));
             if self.wm.is_floating_window(win_id) {
                 self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
@@ -700,24 +696,8 @@ impl StageApp {
         }
         // A window keeps its group listed (down) if the daemon later ends.
         self.terms.dir.watch(&target);
-        let local = target;
-        let title = self
-            .terms
-            .terminals_of(&local)
-            .iter()
-            .find(|t| t.id == termd_id)
-            .map(|t| t.title.clone());
-        match self.open_terminal_window(
-            local.clone(),
-            termd_id.to_owned(),
-            title,
-            "attaching",
-            SplitPlacement::Default,
-            true,
-        ) {
+        match self.open_listed_terminal(&target, &termd_id, true) {
             Some((win_id, sid)) => {
-                let ticket = self.terms.dir.attach(&local, termd_id);
-                self.terms.requests.insert(ticket, sid);
                 tracing::info!(
                     target: "glyph_host::terminal",
                     termd_id = %termd_id,
@@ -736,8 +716,7 @@ impl StageApp {
         }
     }
     /// The two-step stop of a whole group: the first press arms it (the notice names the group
-    /// and its count), the second asks termd to stop it.
-    /// Arm, or confirm, stopping group `key`. Only the caller that armed it (`by`) confirms.
+    /// and its count), the second, from the same caller (`by`), asks termd to stop it.
     pub(super) fn trigger_stop_group(&mut self, key: &str, by: ArmedBy) -> Result<bool, String> {
         let Some(target) = self.terms.group_target(key) else {
             let _ = self.kill_arm.cancel();
