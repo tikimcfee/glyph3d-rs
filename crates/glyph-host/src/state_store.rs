@@ -357,10 +357,16 @@ pub fn match_restored_windows(
 
 /// Debounced dirty tracker for periodic autosaving without thrashing disk during drags,
 /// bounded by `max_wait` so sustained activity still persists regularly.
+///
+/// State stays dirty from the first [`Self::mark_dirty`] until [`Self::mark_saved`], so a save
+/// that fails is retried by the next mutation's save or the exit flush instead of being lost.
 #[derive(Clone, Debug)]
 pub struct StateAutosave {
     debounce: Duration,
     max_wait: Duration,
+    /// Unsaved mutations exist.
+    dirty: bool,
+    /// The pending save's schedule: first and latest mutation since the last due save.
     first_dirty: Option<Instant>,
     dirty_since: Option<Instant>,
 }
@@ -385,6 +391,7 @@ impl StateAutosave {
         Self {
             debounce,
             max_wait: DEFAULT_AUTOSAVE_MAX_WAIT.max(debounce),
+            dirty: false,
             first_dirty: None,
             dirty_since: None,
         }
@@ -392,20 +399,22 @@ impl StateAutosave {
 
     /// Record a state mutation at `now`, restarting the debounce timer (keeping `first_dirty`).
     pub fn mark_dirty(&mut self, now: Instant) {
+        self.dirty = true;
         if self.first_dirty.is_none() {
             self.first_dirty = Some(now);
         }
         self.dirty_since = Some(now);
     }
 
-    /// Whether unsaved mutations are currently pending.
+    /// Whether unsaved mutations are pending, including ones whose save came due and failed.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty_since.is_some()
+        self.dirty
     }
 
-    /// Clear the dirty flag (e.g. after an explicit save or clean shutdown save).
+    /// Record a successful save: nothing is pending any more.
     pub fn mark_saved(&mut self) {
+        self.dirty = false;
         self.first_dirty = None;
         self.dirty_since = None;
     }
@@ -421,8 +430,9 @@ impl StateAutosave {
         })
     }
 
-    /// Return `true` (and clear the dirty flag) once `now` is at least `debounce` past the last
-    /// [`Self::mark_dirty`] call, or `max_wait` past the first unsaved mutation.
+    /// Return `true` once `now` is at least `debounce` past the last [`Self::mark_dirty`] call,
+    /// or `max_wait` past the first one, and clear the schedule so it fires once. The state stays
+    /// dirty until the caller's save succeeds and calls [`Self::mark_saved`].
     pub fn take_if_due(&mut self, now: Instant) -> bool {
         let Some(since) = self.dirty_since else {
             return false;
@@ -679,6 +689,7 @@ mod tests {
         auto.mark_dirty(t0 + Duration::from_millis(700));
         assert!(!auto.take_if_due(t0 + Duration::from_millis(1200)));
         assert!(auto.take_if_due(t0 + Duration::from_millis(1700)));
+        auto.mark_saved();
         assert!(!auto.is_dirty());
         assert!(!auto.take_if_due(t0 + Duration::from_secs(5)));
 
@@ -701,6 +712,29 @@ mod tests {
             auto.take_if_due(t0 + Duration::from_secs(10)),
             "autosave must flush at max_wait even under continuous edits"
         );
+    }
+
+    #[test]
+    fn state_autosave_keeps_a_failed_save_pending_until_one_succeeds() {
+        let mut auto = StateAutosave::new();
+        let t0 = Instant::now();
+        auto.mark_dirty(t0);
+        let due = t0 + DEFAULT_AUTOSAVE_DEBOUNCE;
+        assert!(auto.take_if_due(due));
+
+        // The save failed (no mark_saved): still dirty, so the exit flush writes it, but not
+        // rescheduled, so a failing disk is not retried in a loop.
+        assert!(auto.is_dirty());
+        assert_eq!(auto.next_deadline(), None);
+        assert!(!auto.take_if_due(due + Duration::from_secs(60)));
+
+        // The next mutation schedules a fresh save that includes the lost one.
+        let t1 = due + Duration::from_secs(60);
+        auto.mark_dirty(t1);
+        assert_eq!(auto.next_deadline(), Some(t1 + DEFAULT_AUTOSAVE_DEBOUNCE));
+        assert!(auto.take_if_due(t1 + DEFAULT_AUTOSAVE_DEBOUNCE));
+        auto.mark_saved();
+        assert!(!auto.is_dirty());
     }
 
     #[test]
