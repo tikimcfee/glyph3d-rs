@@ -89,85 +89,11 @@ impl StageApp {
         for effect in effects {
             match effect {
                 WmEffect::ConfigureWindow {
-                    surface,
-                    mut configure,
-                    ..
-                } => {
-                    if !configure.flags.fullscreen {
-                        configure.height =
-                            (configure.height - self.live_config.theme.titlebar_height).max(1.0);
-                    }
-                    if let Some(provider) = self.providers.get_mut(&surface) {
-                        provider
-                            .as_provider_mut()
-                            .handle_message(CompositorMessage::Configure { surface, configure });
-                    }
-                }
-                WmEffect::CloseSurface { window, surface } => {
-                    let _ = self.kill_arm.cancel_if_window(window);
-                    self.pointer_router.clear_window(window);
-                    self.drag.clear_window(window);
-                    self.animator.forget(window);
-                    self.window_titlebars.remove(&window);
-                    self.mark_state_dirty();
-                    self.forget_port_surface(surface);
-                    if let Some(mut provider) = self.providers.remove(&surface) {
-                        provider
-                            .as_provider_mut()
-                            .handle_message(CompositorMessage::CloseRequested { surface });
-                        // Deliver the close (and anything queued before it) before dropping.
-                        provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
-                        self.pending_gpu_releases
-                            .extend(provider.take_retired_buffers());
-                        if let Some(comp) = self.compositor.as_mut() {
-                            provider.unregister_gpu(comp);
-                            comp.forget_window(window);
-                        }
-                        self.schedule_pending_gpu_releases();
-                    } else if let Some(comp) = self.compositor.as_mut() {
-                        comp.forget_window(window);
-                    }
-                    if let Some(ctrl) = &self.control_server {
-                        ctrl.broadcast_event(&WmEvent::WindowClosed { window });
-                    }
-                    self.screens.mark_redraw_all();
-                }
+                    surface, configure, ..
+                } => self.configure_window(surface, configure),
+                WmEffect::CloseSurface { window, surface } => self.close_surface(window, surface),
                 WmEffect::FocusChanged { previous, current } => {
-                    let _ = self.kill_arm.cancel_if_focus_changed(current);
-                    // A window opened in the background is seen once it has focus.
-                    if let Some(win) = current.and_then(|w| self.wm.windows.get(&w)) {
-                        self.terms.unseen.remove(&win.surface);
-                    }
-                    let ring = self.frame_ring.as_ref();
-                    if let Some(prev_win) = previous {
-                        if let Some(prev_sid) = self.wm.windows.get(&prev_win).map(|w| w.surface) {
-                            if let Some(p) = self.providers.get_mut(&prev_sid) {
-                                p.as_provider_mut()
-                                    .handle_message(CompositorMessage::Focus {
-                                        surface: prev_sid,
-                                        focused: false,
-                                    });
-                                // Flush leave before enter so focus handoff is strictly ordered.
-                                p.flush_outbox(&self.wayland, ring);
-                            }
-                        }
-                    }
-                    if let Some(cur_win) = current {
-                        if let Some(cur_sid) = self.wm.windows.get(&cur_win).map(|w| w.surface) {
-                            if let Some(p) = self.providers.get_mut(&cur_sid) {
-                                p.as_provider_mut()
-                                    .handle_message(CompositorMessage::Focus {
-                                        surface: cur_sid,
-                                        focused: true,
-                                    });
-                                p.flush_outbox(&self.wayland, ring);
-                            }
-                        }
-                    }
-                    if let Some(ctrl) = &self.control_server {
-                        ctrl.broadcast_event(&WmEvent::FocusChanged { window: current });
-                    }
-                    self.screens.mark_redraw_all();
+                    self.focus_changed(previous, current)
                 }
                 WmEffect::WorkspaceChanged { output, workspace } => {
                     if let Some(ctrl) = &self.control_server {
@@ -176,74 +102,158 @@ impl StageApp {
                     self.screens.mark_redraw(output);
                 }
                 WmEffect::ProjectionChanged { output, projection } => {
-                    let output_ids = self.screens.output_ids();
-                    match projection {
-                        CameraProjection::Perspective => {
-                            for out_id in &output_ids {
-                                if !self.user_orbited_3d(*out_id) {
-                                    if let Some(screen) = self.screens.get_mut(*out_id) {
-                                        if screen.camera.projection == CameraProjection::Ortho {
-                                            // Seed a straight-on perspective pose that matches
-                                            // the current ortho view 1:1 so `step_camera` swoops
-                                            // smoothly into the angled 3D landing view.
-                                            let vis_h = screen.logical_size.1
-                                                / screen.camera.zoom.max(0.08);
-                                            screen.camera.projection =
-                                                CameraProjection::Perspective;
-                                            screen.camera.yaw = 0.0;
-                                            screen.camera.pitch = 0.0;
-                                            screen.camera.zoom = 1.0;
-                                            screen.camera.distance =
-                                                perspective_ortho_equivalent_distance(
-                                                    vis_h,
-                                                    screen.camera.fov_y,
-                                                );
-                                        }
-                                    }
-                                }
-                                self.sync_output_camera_target(*out_id);
-                                if !self.live_config.anim.enabled {
-                                    if let Some(screen) = self.screens.get_mut(*out_id) {
-                                        screen.snap_camera();
-                                    }
-                                }
-                                self.screens.mark_redraw(*out_id);
-                            }
-                        }
-                        CameraProjection::Ortho => {
-                            self.clear_user_orbits();
-                            for out_id in &output_ids {
-                                self.sync_output_camera_target(*out_id);
-                                if !self.live_config.anim.enabled {
-                                    if let Some(screen) = self.screens.get_mut(*out_id) {
-                                        screen.snap_camera();
-                                    }
-                                }
-                                self.screens.mark_redraw(*out_id);
-                            }
-                        }
-                    }
-                    if let Some(ctrl) = &self.control_server {
-                        ctrl.broadcast_event(&WmEvent::ProjectionChanged { output, projection });
-                    }
+                    self.projection_changed(output, projection)
                 }
                 WmEffect::OverviewChanged { output, overview } => {
-                    self.sync_output_camera_target(output);
-                    if !self.live_config.anim.enabled {
-                        if let Some(screen) = self.screens.get_mut(output) {
-                            screen.snap_camera();
-                        }
-                    }
-                    if let Some(ctrl) = &self.control_server {
-                        ctrl.broadcast_event(&WmEvent::OverviewChanged { output, overview });
-                    }
-                    self.screens.mark_redraw(output);
+                    self.overview_changed(output, overview)
                 }
                 WmEffect::WorkingAreaChanged { output, .. } | WmEffect::Damage { output } => {
                     self.screens.mark_redraw(output);
                 }
             }
         }
+    }
+
+    fn configure_window(&mut self, surface: SurfaceId, mut configure: glyph_wm::WindowConfigure) {
+        if !configure.flags.fullscreen {
+            configure.height = (configure.height - self.live_config.theme.titlebar_height).max(1.0);
+        }
+        if let Some(provider) = self.providers.get_mut(&surface) {
+            provider
+                .as_provider_mut()
+                .handle_message(CompositorMessage::Configure { surface, configure });
+        }
+    }
+
+    fn close_surface(&mut self, window: WindowId, surface: SurfaceId) {
+        let _ = self.kill_arm.cancel_if_window(window);
+        self.pointer_router.clear_window(window);
+        self.drag.clear_window(window);
+        self.animator.forget(window);
+        self.window_titlebars.remove(&window);
+        self.mark_state_dirty();
+        self.forget_port_surface(surface);
+        if let Some(mut provider) = self.providers.remove(&surface) {
+            provider
+                .as_provider_mut()
+                .handle_message(CompositorMessage::CloseRequested { surface });
+            // Deliver the close (and anything queued before it) before dropping.
+            provider.flush_outbox(&self.wayland, self.frame_ring.as_ref());
+            self.pending_gpu_releases
+                .extend(provider.take_retired_buffers());
+            if let Some(comp) = self.compositor.as_mut() {
+                provider.unregister_gpu(comp);
+                comp.forget_window(window);
+            }
+            self.schedule_pending_gpu_releases();
+        } else if let Some(comp) = self.compositor.as_mut() {
+            comp.forget_window(window);
+        }
+        if let Some(ctrl) = &self.control_server {
+            ctrl.broadcast_event(&WmEvent::WindowClosed { window });
+        }
+        self.screens.mark_redraw_all();
+    }
+
+    fn focus_changed(&mut self, previous: Option<WindowId>, current: Option<WindowId>) {
+        let _ = self.kill_arm.cancel_if_focus_changed(current);
+        // A window opened in the background is seen once it has focus.
+        if let Some(win) = current.and_then(|w| self.wm.windows.get(&w)) {
+            self.terms.unseen.remove(&win.surface);
+        }
+        let ring = self.frame_ring.as_ref();
+        if let Some(prev_win) = previous {
+            if let Some(prev_sid) = self.wm.windows.get(&prev_win).map(|w| w.surface) {
+                if let Some(p) = self.providers.get_mut(&prev_sid) {
+                    p.as_provider_mut()
+                        .handle_message(CompositorMessage::Focus {
+                            surface: prev_sid,
+                            focused: false,
+                        });
+                    // Flush leave before enter so focus handoff is strictly ordered.
+                    p.flush_outbox(&self.wayland, ring);
+                }
+            }
+        }
+        if let Some(cur_win) = current {
+            if let Some(cur_sid) = self.wm.windows.get(&cur_win).map(|w| w.surface) {
+                if let Some(p) = self.providers.get_mut(&cur_sid) {
+                    p.as_provider_mut()
+                        .handle_message(CompositorMessage::Focus {
+                            surface: cur_sid,
+                            focused: true,
+                        });
+                    p.flush_outbox(&self.wayland, ring);
+                }
+            }
+        }
+        if let Some(ctrl) = &self.control_server {
+            ctrl.broadcast_event(&WmEvent::FocusChanged { window: current });
+        }
+        self.screens.mark_redraw_all();
+    }
+
+    fn projection_changed(&mut self, output: OutputId, projection: CameraProjection) {
+        let output_ids = self.screens.output_ids();
+        match projection {
+            CameraProjection::Perspective => {
+                for out_id in &output_ids {
+                    if !self.user_orbited_3d(*out_id) {
+                        if let Some(screen) = self.screens.get_mut(*out_id) {
+                            if screen.camera.projection == CameraProjection::Ortho {
+                                // Seed a straight-on perspective pose that matches
+                                // the current ortho view 1:1 so `step_camera` swoops
+                                // smoothly into the angled 3D landing view.
+                                let vis_h = screen.logical_size.1 / screen.camera.zoom.max(0.08);
+                                screen.camera.projection = CameraProjection::Perspective;
+                                screen.camera.yaw = 0.0;
+                                screen.camera.pitch = 0.0;
+                                screen.camera.zoom = 1.0;
+                                screen.camera.distance = perspective_ortho_equivalent_distance(
+                                    vis_h,
+                                    screen.camera.fov_y,
+                                );
+                            }
+                        }
+                    }
+                    self.sync_output_camera_target(*out_id);
+                    if !self.live_config.anim.enabled {
+                        if let Some(screen) = self.screens.get_mut(*out_id) {
+                            screen.snap_camera();
+                        }
+                    }
+                    self.screens.mark_redraw(*out_id);
+                }
+            }
+            CameraProjection::Ortho => {
+                self.clear_user_orbits();
+                for out_id in &output_ids {
+                    self.sync_output_camera_target(*out_id);
+                    if !self.live_config.anim.enabled {
+                        if let Some(screen) = self.screens.get_mut(*out_id) {
+                            screen.snap_camera();
+                        }
+                    }
+                    self.screens.mark_redraw(*out_id);
+                }
+            }
+        }
+        if let Some(ctrl) = &self.control_server {
+            ctrl.broadcast_event(&WmEvent::ProjectionChanged { output, projection });
+        }
+    }
+
+    fn overview_changed(&mut self, output: OutputId, overview: bool) {
+        self.sync_output_camera_target(output);
+        if !self.live_config.anim.enabled {
+            if let Some(screen) = self.screens.get_mut(output) {
+                screen.snap_camera();
+            }
+        }
+        if let Some(ctrl) = &self.control_server {
+            ctrl.broadcast_event(&WmEvent::OverviewChanged { output, overview });
+        }
+        self.screens.mark_redraw(output);
     }
 
     /// Compute and apply the framed `target_camera` for `out_id` based on current projection,
