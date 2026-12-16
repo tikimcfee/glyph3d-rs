@@ -117,13 +117,6 @@ impl FramePhases {
         self.cpu_work_ms() + self.acquire_ms
     }
 
-    /// Alias for [`Self::cpu_work_ms`] (sum of all non-acquire CPU work phases; use
-    /// [`Self::wall_ms`] when swapchain `acquire_ms` should be included).
-    #[cfg(test)]
-    pub(crate) fn total_ms(&self) -> f64 {
-        self.cpu_work_ms()
-    }
-
     /// Replace any non-finite or negative timing field with `0.0`.
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -340,18 +333,6 @@ impl StageDiagnostics {
     pub fn recent_events(&self) -> Vec<StageDiagnosticEvent> {
         self.events.iter().cloned().collect()
     }
-
-    /// Number of diagnostic events currently retained in the ring buffer (`0..=64`).
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.events.len()
-    }
-
-    /// Whether the diagnostic event ring buffer is empty.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.events.is_empty()
-    }
 }
 
 /// Additive M5 compositor, VRAM, GPU timestamp, and live-reload telemetry folded into
@@ -506,44 +487,6 @@ impl StageMetrics {
         self.render_len = (self.render_len + 1).min(FRAME_WINDOW_CAPACITY);
     }
 
-    /// Convenience wrapper recording a [`Duration`] in milliseconds into the render-time window.
-    #[cfg(test)]
-    pub(crate) fn record_frame(&mut self, frame_duration: Duration) {
-        self.record_render_ms(frame_duration.as_secs_f64() * 1000.0);
-    }
-
-    /// Record a frame presentation timestamp for total frame count and rolling 1-second FPS.
-    #[cfg(test)]
-    pub(crate) fn record_frame_tick(&mut self, now: Instant) {
-        self.total_frames = self.total_frames.saturating_add(1);
-        push_tick(&mut self.frame_ticks, now, MAX_FRAME_TICKS);
-    }
-
-    /// Record both a frame presentation tick and its CPU render duration in one call.
-    #[cfg(test)]
-    pub(crate) fn record_rendered_frame(&mut self, now: Instant, render_duration: Duration) {
-        self.record_frame(render_duration);
-        self.record_frame_tick(now);
-    }
-
-    /// Record a frame rendered on a specific output so multi-output setups report per-output
-    /// refresh FPS (the max across active outputs) instead of summing outputs together.
-    #[cfg(test)]
-    pub(crate) fn record_output_frame(
-        &mut self,
-        output_id: OutputId,
-        now: Instant,
-        render_duration: Duration,
-    ) {
-        self.record_frame(render_duration);
-        self.total_frames = self.total_frames.saturating_add(1);
-        let ticks = self
-            .output_ticks
-            .entry(output_id)
-            .or_insert_with(|| VecDeque::with_capacity(128));
-        push_tick(ticks, now, MAX_FRAME_TICKS);
-    }
-
     /// Record a 7-phase [`FramePhases`] sample into the rolling [`SAMPLE_CAPACITY`] ring,
     /// updating `jank20_count` and [`WorstFrame`] attribution.
     ///
@@ -610,36 +553,6 @@ impl StageMetrics {
     /// Drop tick history for a closed output.
     pub fn remove_output(&mut self, output_id: OutputId) {
         self.output_ticks.remove(&output_id);
-    }
-
-    /// Total frames rendered across all outputs since startup.
-    #[cfg(test)]
-    pub(crate) const fn total_frames(&self) -> u64 {
-        self.total_frames
-    }
-
-    /// Number of legacy render-time samples currently held in the rolling ring buffer (`0..=120`).
-    #[cfg(test)]
-    pub(crate) const fn sample_count(&self) -> usize {
-        self.render_len
-    }
-
-    /// Number of 7-phase samples currently held in the rolling ring buffer (`0..=512`).
-    #[cfg(test)]
-    pub(crate) fn phase_sample_count(&self) -> usize {
-        self.phase_samples.len()
-    }
-
-    /// Count of frames with `dt_ms > 20.0` since startup or last `sample_frames(reset=true)`.
-    #[cfg(test)]
-    pub(crate) const fn jank20_count(&self) -> u64 {
-        self.jank20_count
-    }
-
-    /// Worst-frame attribution (highest `cpu_work_ms`) since startup or last reset.
-    #[cfg(test)]
-    pub(crate) const fn worst_frame(&self) -> Option<WorstFrame> {
-        self.worst_frame
     }
 
     /// Elapsed host uptime in seconds as of `now`.
@@ -780,19 +693,6 @@ impl StageMetrics {
             self.jank20_count = 0;
         }
         payload
-    }
-
-    /// Build a complete [`InspectSnapshot`] as of `Instant::now()` with default M5 telemetry.
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self, inputs: InspectInputs) -> InspectSnapshot {
-        self.snapshot_with_telemetry(inputs, InspectTelemetry::default())
-    }
-
-    /// Build a complete [`InspectSnapshot`] evaluated at an explicit `now` instant with default
-    /// M5 telemetry.
-    #[cfg(test)]
-    pub(crate) fn snapshot_at(&self, now: Instant, inputs: InspectInputs) -> InspectSnapshot {
-        self.snapshot_at_with_telemetry(now, inputs, InspectTelemetry::default())
     }
 
     /// Build a complete [`InspectSnapshot`] as of `Instant::now()` with full M5 telemetry.
@@ -1195,6 +1095,98 @@ pub fn read_process_cpu_ms() -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl FramePhases {
+        /// Alias for [`Self::cpu_work_ms`] (sum of all non-acquire CPU work phases; use
+        /// [`Self::wall_ms`] when swapchain `acquire_ms` should be included).
+        pub(crate) fn total_ms(&self) -> f64 {
+            self.cpu_work_ms()
+        }
+    }
+
+    impl StageDiagnostics {
+        /// Number of diagnostic events currently retained in the ring buffer (`0..=64`).
+        pub(crate) fn len(&self) -> usize {
+            self.events.len()
+        }
+
+        /// Whether the diagnostic event ring buffer is empty.
+        pub(crate) fn is_empty(&self) -> bool {
+            self.events.is_empty()
+        }
+    }
+
+    impl StageMetrics {
+        /// Convenience wrapper recording a [`Duration`] in milliseconds into the render-time window.
+        pub(crate) fn record_frame(&mut self, frame_duration: Duration) {
+            self.record_render_ms(frame_duration.as_secs_f64() * 1000.0);
+        }
+
+        /// Record a frame presentation timestamp for total frame count and rolling 1-second FPS.
+        pub(crate) fn record_frame_tick(&mut self, now: Instant) {
+            self.total_frames = self.total_frames.saturating_add(1);
+            push_tick(&mut self.frame_ticks, now, MAX_FRAME_TICKS);
+        }
+
+        /// Record both a frame presentation tick and its CPU render duration in one call.
+        pub(crate) fn record_rendered_frame(&mut self, now: Instant, render_duration: Duration) {
+            self.record_frame(render_duration);
+            self.record_frame_tick(now);
+        }
+
+        /// Record a frame rendered on a specific output so multi-output setups report per-output
+        /// refresh FPS (the max across active outputs) instead of summing outputs together.
+        pub(crate) fn record_output_frame(
+            &mut self,
+            output_id: OutputId,
+            now: Instant,
+            render_duration: Duration,
+        ) {
+            self.record_frame(render_duration);
+            self.total_frames = self.total_frames.saturating_add(1);
+            let ticks = self
+                .output_ticks
+                .entry(output_id)
+                .or_insert_with(|| VecDeque::with_capacity(128));
+            push_tick(ticks, now, MAX_FRAME_TICKS);
+        }
+
+        /// Total frames rendered across all outputs since startup.
+        pub(crate) const fn total_frames(&self) -> u64 {
+            self.total_frames
+        }
+
+        /// Number of legacy render-time samples currently held in the rolling ring buffer (`0..=120`).
+        pub(crate) const fn sample_count(&self) -> usize {
+            self.render_len
+        }
+
+        /// Number of 7-phase samples currently held in the rolling ring buffer (`0..=512`).
+        pub(crate) fn phase_sample_count(&self) -> usize {
+            self.phase_samples.len()
+        }
+
+        /// Count of frames with `dt_ms > 20.0` since startup or last `sample_frames(reset=true)`.
+        pub(crate) const fn jank20_count(&self) -> u64 {
+            self.jank20_count
+        }
+
+        /// Worst-frame attribution (highest `cpu_work_ms`) since startup or last reset.
+        pub(crate) const fn worst_frame(&self) -> Option<WorstFrame> {
+            self.worst_frame
+        }
+
+        /// Build a complete [`InspectSnapshot`] as of `Instant::now()` with default M5 telemetry.
+        pub(crate) fn snapshot(&self, inputs: InspectInputs) -> InspectSnapshot {
+            self.snapshot_with_telemetry(inputs, InspectTelemetry::default())
+        }
+
+        /// Build a complete [`InspectSnapshot`] evaluated at an explicit `now` instant with default
+        /// M5 telemetry.
+        pub(crate) fn snapshot_at(&self, now: Instant, inputs: InspectInputs) -> InspectSnapshot {
+            self.snapshot_at_with_telemetry(now, inputs, InspectTelemetry::default())
+        }
+    }
 
     #[test]
     fn percentiles_empty_and_single_sample() {

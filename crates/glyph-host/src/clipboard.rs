@@ -185,24 +185,6 @@ impl HostClipboard {
         }
     }
 
-    /// An in-process synchronous clipboard with no OS behind it.
-    #[cfg(test)]
-    fn in_memory() -> Self {
-        Self {
-            backend: Backend::Memory(None),
-            last_synced: None,
-        }
-    }
-
-    /// Read the in-memory clipboard synchronously (returns `None` for the async worker backend).
-    #[cfg(test)]
-    fn get_text(&mut self) -> Option<String> {
-        match &mut self.backend {
-            Backend::Memory(t) => t.clone().and_then(clamp_clipboard_text),
-            Backend::Worker(_) => None,
-        }
-    }
-
     /// Write `text` to the host clipboard (empty or oversized text is ignored).
     pub fn set_text(&mut self, text: String) {
         let Some(text) = clamp_clipboard_text(text) else {
@@ -279,6 +261,24 @@ impl HostClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl HostClipboard {
+        /// An in-process synchronous clipboard with no OS behind it.
+        fn in_memory() -> Self {
+            Self {
+                backend: Backend::Memory(None),
+                last_synced: None,
+            }
+        }
+
+        /// Read the in-memory clipboard synchronously (returns `None` for the async worker backend).
+        fn get_text(&mut self) -> Option<String> {
+            match &mut self.backend {
+                Backend::Memory(t) => t.clone().and_then(clamp_clipboard_text),
+                Backend::Worker(_) => None,
+            }
+        }
+    }
 
     #[test]
     fn guest_selection_reaches_the_host_once_and_never_echoes_back() {

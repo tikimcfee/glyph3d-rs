@@ -280,15 +280,6 @@ pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, 
     Ok(Some(state))
 }
 
-/// Load a v1 [`StageStateFile`] from `path`.
-///
-/// Returns `Ok(None)` when the file does not exist, rejects unsupported schema versions cleanly,
-/// and returns a descriptive `Err` on malformed JSON without panicking.
-#[cfg(test)]
-pub(crate) fn load_stage_state(path: &Path) -> Result<Option<StageStateFile>, String> {
-    load_stage_state_detailed(path).map_err(|e| e.to_string())
-}
-
 /// Match saved [`WindowBinding`]s (`Terminal` by `termd_id` and `Repo3D` by `path`) to live
 /// windows strictly 1-to-1 (no duplicate live targets).
 ///
@@ -460,6 +451,14 @@ mod tests {
     use glyph_wm::{SurfaceId, WindowSpec, WmState};
 
     use super::*;
+
+    /// Load a v1 [`StageStateFile`] from `path`.
+    ///
+    /// Returns `Ok(None)` when the file does not exist, rejects unsupported schema versions cleanly,
+    /// and returns a descriptive `Err` on malformed JSON without panicking.
+    pub(crate) fn load_stage_state(path: &Path) -> Result<Option<StageStateFile>, String> {
+        load_stage_state_detailed(path).map_err(|e| e.to_string())
+    }
 
     fn sample_state() -> StageStateFile {
         let mut wm = WmState::new();

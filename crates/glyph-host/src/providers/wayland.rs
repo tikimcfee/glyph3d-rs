@@ -396,24 +396,6 @@ struct ChildView {
     src_crop: Option<(f64, f64, f64, f64)>,
 }
 
-/// Environment every nested Wayland child gets, so toolkits pick the nested display.
-#[cfg(test)]
-pub(crate) fn wayland_child_env(wayland_display: &str) -> BTreeMap<String, String> {
-    wayland_child_env_with_runtime(wayland_display, None)
-}
-
-/// Like [`wayland_child_env`], also exporting `XDG_RUNTIME_DIR` when `runtime_dir` is known.
-#[cfg(test)]
-pub(crate) fn wayland_child_env_with_runtime(
-    wayland_display: &str,
-    runtime_dir: Option<&Path>,
-) -> BTreeMap<String, String> {
-    crate::providers::terminal::nested_wayland_terminal_env(wayland_display, runtime_dir)
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|val| (k, val)))
-        .collect()
-}
-
 /// `mpv` argv for the nested compositor: `--vo=gpu` imports DMA-BUFs zero-copy when the server
 /// advertises `zwp_linux_dmabuf_v1`, `--vo=wlshm` copies through `wl_shm` otherwise.
 #[must_use]
@@ -560,17 +542,6 @@ impl WaylandManager {
         }
     }
 
-    /// Start the nested server unless `requested_display` is `Some("none")`, `wl_shm` only.
-    /// Never fails: an unavailable server is logged and the manager stays disabled.
-    #[cfg(test)]
-    pub(crate) fn start(
-        requested_display: Option<&str>,
-        output_size: (u32, u32),
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        Self::start_with_dmabuf(requested_display, output_size, None, wake)
-    }
-
     /// Starts the nested compositor (or a disabled manager), advertising `zwp_linux_dmabuf_v1` (and explicit sync) for
     /// the host GPU's capability table when `dmabuf` is `Some`.
     pub fn start_with_dmabuf(
@@ -700,11 +671,6 @@ impl WaylandManager {
         for root in roots {
             self.forget_children_of_root(root);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn surface_count(&self) -> usize {
-        self.surfaces.len()
     }
 
     /// Peer OS PID reported when `client` connected to the nested Wayland compositor, if known.
@@ -2340,6 +2306,38 @@ mod tests {
     use glyph_wm::{ConfigureSerial, WindowStateFlags};
 
     use super::*;
+
+    /// Environment every nested Wayland child gets, so toolkits pick the nested display.
+    pub(crate) fn wayland_child_env(wayland_display: &str) -> BTreeMap<String, String> {
+        wayland_child_env_with_runtime(wayland_display, None)
+    }
+
+    /// Like [`wayland_child_env`], also exporting `XDG_RUNTIME_DIR` when `runtime_dir` is known.
+    pub(crate) fn wayland_child_env_with_runtime(
+        wayland_display: &str,
+        runtime_dir: Option<&Path>,
+    ) -> BTreeMap<String, String> {
+        crate::providers::terminal::nested_wayland_terminal_env(wayland_display, runtime_dir)
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|val| (k, val)))
+            .collect()
+    }
+
+    impl WaylandManager {
+        /// Start the nested server unless `requested_display` is `Some("none")`, `wl_shm` only.
+        /// Never fails: an unavailable server is logged and the manager stays disabled.
+        pub(crate) fn start(
+            requested_display: Option<&str>,
+            output_size: (u32, u32),
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> Self {
+            Self::start_with_dmabuf(requested_display, output_size, None, wake)
+        }
+
+        pub(crate) fn surface_count(&self) -> usize {
+            self.surfaces.len()
+        }
+    }
 
     fn key(object_id: u32) -> SurfaceKey {
         SurfaceKey {

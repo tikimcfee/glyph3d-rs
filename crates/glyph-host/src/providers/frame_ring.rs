@@ -109,11 +109,6 @@ impl FrameRingManager {
         self.port_to_host.retain(|_, h| *h != host);
     }
 
-    #[cfg(test)]
-    pub(crate) fn surface_count(&self) -> usize {
-        self.port_to_host.len()
-    }
-
     pub fn route(&mut self, ev: ExternalSurfaceEvent) -> RingRoute {
         match ev {
             ExternalSurfaceEvent::Connected { surface, meta } => {
@@ -364,6 +359,12 @@ mod tests {
     use glyph_wm::{ConfigureSerial, WindowConfigure, WindowStateFlags};
 
     use super::*;
+
+    impl FrameRingManager {
+        pub(crate) fn surface_count(&self) -> usize {
+            self.port_to_host.len()
+        }
+    }
 
     fn ring_frame(w: u32, h: u32) -> PixelFrame {
         PixelFrame {

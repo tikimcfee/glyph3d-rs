@@ -124,13 +124,6 @@ impl StageLiveConfig {
         self.keybinds.validate()
     }
 
-    /// Parse a full or partial JSON config document layered over defaults, rejecting unknown
-    /// fields and validating the resulting [`StageLiveConfig`].
-    #[cfg(test)]
-    pub(crate) fn from_json_str(raw: &str) -> Result<Self, String> {
-        StageConfigPatch::from_json_str(raw)?.apply_to(&Self::default())
-    }
-
     /// Parses a config file's bytes: bytes that are not UTF-8 are rejected like
     /// any other bad file, never treated as missing.
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, String> {
@@ -283,14 +276,6 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     local_sock::read_bounded(path, MAX_WATCHED_FILE_BYTES)
 }
 
-/// Load and validate a live config file from `path` (accepts full or partial JSON config).
-#[cfg(test)]
-pub(crate) fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
-    let bytes = read_bounded_regular_file(path)
-        .map_err(|e| format!("failed reading stage config {}: {e}", path.display()))?;
-    StageLiveConfig::from_json_bytes(&bytes)
-}
-
 /// Refuse to replace a symlink or non-regular file at `path` ([`local_sock::check_replaceable`]).
 pub(crate) fn reject_symlink_leaf(path: &Path, label: &str) -> Result<(), String> {
     local_sock::check_replaceable(path).map_err(|e| format!("{label}: {e}"))
@@ -369,12 +354,6 @@ impl ShaderDirWatcher {
             _watch: watch,
             last_bytes,
         })
-    }
-
-    /// Whether the watcher thread has signaled a pending change.
-    #[cfg(test)]
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
     }
 
     /// Return any watched WGSL shaders that were already present when [`Self::start`] armed
@@ -468,12 +447,6 @@ impl ConfigFileWatcher {
         &self.path
     }
 
-    /// Whether the watcher thread has signaled a pending change.
-    #[cfg(test)]
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
-    }
-
     /// The file's bytes captured at watcher startup, if it existed.
     #[must_use]
     pub fn initial_contents(&self) -> Option<Vec<u8>> {
@@ -560,6 +533,35 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    impl StageLiveConfig {
+        /// Parse a full or partial JSON config document layered over defaults, rejecting unknown
+        /// fields and validating the resulting [`StageLiveConfig`].
+        pub(crate) fn from_json_str(raw: &str) -> Result<Self, String> {
+            StageConfigPatch::from_json_str(raw)?.apply_to(&Self::default())
+        }
+    }
+
+    /// Load and validate a live config file from `path` (accepts full or partial JSON config).
+    pub(crate) fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
+        let bytes = read_bounded_regular_file(path)
+            .map_err(|e| format!("failed reading stage config {}: {e}", path.display()))?;
+        StageLiveConfig::from_json_bytes(&bytes)
+    }
+
+    impl ShaderDirWatcher {
+        /// Whether the watcher thread has signaled a pending change.
+        pub(crate) fn is_dirty(&self) -> bool {
+            self.dirty.load(Ordering::Acquire)
+        }
+    }
+
+    impl ConfigFileWatcher {
+        /// Whether the watcher thread has signaled a pending change.
+        pub(crate) fn is_dirty(&self) -> bool {
+            self.dirty.load(Ordering::Acquire)
+        }
+    }
 
     struct ScratchDir(PathBuf);
 

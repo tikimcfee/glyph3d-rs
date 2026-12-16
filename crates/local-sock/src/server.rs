@@ -452,12 +452,6 @@ impl AcceptLoopHandle {
         self.accept_alive.load(Ordering::Acquire)
     }
 
-    /// Returns `true` while the accept loop has paused listener `POLLIN` due to resource pressure.
-    #[cfg(test)]
-    pub(crate) fn is_paused(&self) -> bool {
-        self.accept_paused.load(Ordering::Acquire)
-    }
-
     /// Current number of active accepted clients holding a [`ClientSlotGuard`].
     #[must_use]
     pub fn active_clients(&self) -> usize {
@@ -770,6 +764,13 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::atomic::AtomicU64;
+
+    impl AcceptLoopHandle {
+        /// Returns `true` while the accept loop has paused listener `POLLIN` due to resource pressure.
+        pub(crate) fn is_paused(&self) -> bool {
+            self.accept_paused.load(Ordering::Acquire)
+        }
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 

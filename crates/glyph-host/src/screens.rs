@@ -292,12 +292,6 @@ impl ScreenSet {
         }
     }
 
-    /// Current camera convergence rate applied to all outputs (and future outputs).
-    #[cfg(test)]
-    pub(crate) fn camera_lerp_rate(&self) -> f32 {
-        self.camera_lerp_rate
-    }
-
     /// Update the smooth camera convergence rate on every live output (and future outputs).
     pub fn set_camera_lerp_rate(&mut self, rate: f32) -> Result<(), String> {
         validate_camera_lerp_rate(rate)?;
@@ -306,14 +300,6 @@ impl ScreenSet {
             screen.camera_lerp_rate = rate;
         }
         Ok(())
-    }
-
-    /// Immediately snap every output's camera to its `target_camera`.
-    #[cfg(test)]
-    pub(crate) fn snap_all_cameras(&mut self) {
-        for screen in self.screens.values_mut() {
-            screen.snap_camera();
-        }
     }
 }
 
@@ -358,17 +344,6 @@ pub fn snap_camera_to_target(cur: &mut StageCamera, target: &StageCamera) -> boo
     }
     *cur = *target;
     true
-}
-
-/// Exponentially interpolate `cur` toward `target` over `dt_secs` using [`CAMERA_LERP_RATE`];
-/// returns `true` while moving.
-#[cfg(test)]
-pub(crate) fn smooth_step_camera(
-    cur: &mut StageCamera,
-    target: &StageCamera,
-    dt_secs: f32,
-) -> bool {
-    smooth_step_camera_with_rate(cur, target, dt_secs, CAMERA_LERP_RATE)
 }
 
 /// Exponentially interpolate `cur` toward `target` over `dt_secs` with an explicit convergence
@@ -444,6 +419,30 @@ mod tests {
     use glyph_wm::CameraProjection;
 
     use super::*;
+
+    impl ScreenSet {
+        /// Current camera convergence rate applied to all outputs (and future outputs).
+        pub(crate) fn camera_lerp_rate(&self) -> f32 {
+            self.camera_lerp_rate
+        }
+
+        /// Immediately snap every output's camera to its `target_camera`.
+        pub(crate) fn snap_all_cameras(&mut self) {
+            for screen in self.screens.values_mut() {
+                screen.snap_camera();
+            }
+        }
+    }
+
+    /// Exponentially interpolate `cur` toward `target` over `dt_secs` using [`CAMERA_LERP_RATE`];
+    /// returns `true` while moving.
+    pub(crate) fn smooth_step_camera(
+        cur: &mut StageCamera,
+        target: &StageCamera,
+        dt_secs: f32,
+    ) -> bool {
+        smooth_step_camera_with_rate(cur, target, dt_secs, CAMERA_LERP_RATE)
+    }
 
     #[test]
     fn physical_to_logical_handles_hidpi_and_clamps_scale() {

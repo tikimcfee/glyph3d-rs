@@ -179,20 +179,6 @@ impl ControlServer {
         })
     }
 
-    #[cfg(test)]
-    fn subscriber_count(&self) -> usize {
-        self.subscribers.lock().map(|g| g.len()).unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    fn install_sub_prune_notifier(&self) -> mpsc::Receiver<()> {
-        let (tx, rx) = mpsc::channel();
-        if let Ok(mut g) = self.sub_prune_tx.lock() {
-            *g = Some(tx);
-        }
-        rx
-    }
-
     /// Non-blockingly drain all pending control requests queued since the last drain.
     pub fn drain_requests(&self) -> Vec<PendingControlRequest> {
         self.accept_handle.rearm_if_paused();
@@ -203,16 +189,6 @@ impl ControlServer {
             }
         }
         out
-    }
-
-    /// Block for one pending request.
-    #[cfg(test)]
-    fn recv_request(&self) -> Result<PendingControlRequest, mpsc::RecvError> {
-        self.accept_handle.rearm_if_paused();
-        self.requests_rx
-            .as_ref()
-            .ok_or(mpsc::RecvError)
-            .and_then(mpsc::Receiver::recv)
     }
 
     /// Broadcast one [`WmEvent`] to all active `SubscribeEvents` clients, waking each client's
@@ -819,6 +795,29 @@ mod tests {
     use local_sock::lock_file_path;
 
     use super::*;
+
+    impl ControlServer {
+        fn subscriber_count(&self) -> usize {
+            self.subscribers.lock().map(|g| g.len()).unwrap_or(0)
+        }
+
+        fn install_sub_prune_notifier(&self) -> mpsc::Receiver<()> {
+            let (tx, rx) = mpsc::channel();
+            if let Ok(mut g) = self.sub_prune_tx.lock() {
+                *g = Some(tx);
+            }
+            rx
+        }
+
+        /// Block for one pending request.
+        fn recv_request(&self) -> Result<PendingControlRequest, mpsc::RecvError> {
+            self.accept_handle.rearm_if_paused();
+            self.requests_rx
+                .as_ref()
+                .ok_or(mpsc::RecvError)
+                .and_then(mpsc::Receiver::recv)
+        }
+    }
 
     struct TempDir {
         path: PathBuf,

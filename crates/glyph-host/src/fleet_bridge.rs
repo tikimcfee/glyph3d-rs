@@ -817,31 +817,6 @@ impl FleetBridge {
         }
     }
 
-    /// Create an enabled bridge backed by static agent data (no thread, no socket) for
-    /// deterministic unit tests.
-    #[cfg(test)]
-    pub(crate) fn from_static(agents: Vec<FleetAgent>) -> Self {
-        Self::from_static_with_host(agents, None)
-    }
-
-    /// Create an enabled static bridge scoped to an explicit `local_host` (deterministic tests).
-    #[cfg(test)]
-    pub(crate) fn from_static_with_host(
-        agents: Vec<FleetAgent>,
-        local_host: Option<String>,
-    ) -> Self {
-        Self {
-            enabled: true,
-            shared: Arc::new(Shared::new(SharedState {
-                agents,
-                local_host,
-                ..SharedState::default()
-            })),
-            bus: None,
-            worker: None,
-        }
-    }
-
     /// Whether this bridge is active (live worker or static test snapshot).
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
@@ -864,15 +839,6 @@ impl FleetBridge {
             return None;
         }
         self.shared.state().stream_socket.clone()
-    }
-
-    /// Snapshot clone of the latest known live fleet agents.
-    #[cfg(test)]
-    pub(crate) fn agents(&self) -> Vec<FleetAgent> {
-        if !self.enabled {
-            return Vec::new();
-        }
-        self.shared.state().agents.clone()
     }
 
     /// Snapshot clone of known live fleet agents while connected to `control.sock` (or backed by a
@@ -966,6 +932,39 @@ mod tests {
     use fleet_client::fake_bus::FakeBus;
 
     use super::*;
+
+    impl FleetBridge {
+        /// Create an enabled bridge backed by static agent data (no thread, no socket) for
+        /// deterministic unit tests.
+        pub(crate) fn from_static(agents: Vec<FleetAgent>) -> Self {
+            Self::from_static_with_host(agents, None)
+        }
+
+        /// Create an enabled static bridge scoped to an explicit `local_host` (deterministic tests).
+        pub(crate) fn from_static_with_host(
+            agents: Vec<FleetAgent>,
+            local_host: Option<String>,
+        ) -> Self {
+            Self {
+                enabled: true,
+                shared: Arc::new(Shared::new(SharedState {
+                    agents,
+                    local_host,
+                    ..SharedState::default()
+                })),
+                bus: None,
+                worker: None,
+            }
+        }
+
+        /// Snapshot clone of the latest known live fleet agents.
+        pub(crate) fn agents(&self) -> Vec<FleetAgent> {
+            if !self.enabled {
+                return Vec::new();
+            }
+            self.shared.state().agents.clone()
+        }
+    }
 
     fn sample_agent(name: &str, status: AgentStatus) -> FleetAgent {
         FleetAgent {
