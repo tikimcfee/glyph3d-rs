@@ -1,0 +1,632 @@
+//! [`Fleet`]: one [`agent_manager_core::Model`] driven from the local bus over [`ControlClient`].
+//!
+//! - One worker thread is the model's single writer. It blocks on a condvar until the client
+//!   reports a note or a caller asks for something: no timers, no polling.
+//! - Bus events queued past [`MAX_QUEUED_EVENTS`] are dropped and the wanted slices are read
+//!   afresh, as on a new subscription.
+//! - At most [`MAX_RPC_IN_FLIGHT`] `rpc`s are out on the connection; the rest wait, in order.
+//!   The model's reads, its actions and callers' own `rpc`s share that one path.
+//! - After each batch of work the worker publishes an immutable [`Snapshot`] and calls `wake`.
+//! - The client reconnects on its own (socket watcher); every `Up` resubscribes and the bus's
+//!   `connected` event reads the wanted slices again.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+
+use agent_manager_core::commands::{ActionRpc, Output};
+use agent_manager_core::follow::{BusLine, Ended, HostRead, ItemRead, ViewRead};
+use agent_manager_core::state::{Effect, Job};
+use agent_manager_core::{Model, Slice, TaskReply, View};
+use agent_wire::{
+    ControlEvent, ControlHelloData, ControlOp, ControlResponse, ManageRequest, ManageViewRequest,
+    OP_VIEW,
+};
+
+use crate::control::{ControlClient, ControlNote, ControlSink};
+
+/// Most `rpc`s in flight on the connection at once (the bus refuses the 17th concurrent one on a
+/// connection).
+pub const MAX_RPC_IN_FLIGHT: usize = 12;
+
+/// Bus events queued before the worker counts as too far behind to catch up one by one.
+pub const MAX_QUEUED_EVENTS: usize = 2048;
+
+/// Called after every published change, from the worker thread.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// A change to the model, run on the worker thread; the effect it returns is carried out.
+pub type Act = Box<dyn FnOnce(&mut Model) -> Effect + Send>;
+
+/// What a caller's [`Fleet::rpc`] got back: the bus's `data`, or why it failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub ticket: u64,
+    pub result: Result<String, String>,
+}
+
+/// A peer host the bus links to, with the terminal groups it serves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkedHost {
+    pub host: String,
+    pub reachable: bool,
+    pub groups: Vec<String>,
+}
+
+/// The model as the worker last published it. Readers never change it.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// Raised by every publish.
+    pub version: u64,
+    pub connected: bool,
+    /// The bus's own host, from `hello` (or its view).
+    pub local_host: Option<String>,
+    /// The bus's `stream.sock`, while connected.
+    pub stream_socket: Option<PathBuf>,
+    /// Why the bus is down, or why the last read failed.
+    pub last_error: Option<String>,
+    pub model: Model,
+}
+
+impl Snapshot {
+    /// Peer hosts in the view, in its order.
+    #[must_use]
+    pub fn linked_hosts(&self) -> Vec<LinkedHost> {
+        let local = self.local_host.as_deref();
+        self.model
+            .view
+            .hosts
+            .iter()
+            .filter(|h| Some(h.host.as_str()) != local)
+            .map(|h| LinkedHost {
+                host: h.host.clone(),
+                reachable: h.reachable,
+                // `h.termd_namespaces` once the pinned rmuxai rev carries it.
+                groups: Vec::new(),
+            })
+            .collect()
+    }
+}
+
+enum Item {
+    Note(ControlNote),
+    EventsDropped,
+    Act(Act),
+    Rpc {
+        ticket: u64,
+        target: String,
+        op: String,
+        payload: serde_json::Value,
+    },
+}
+
+#[derive(Default)]
+struct Inbox {
+    items: VecDeque<Item>,
+    /// `ControlNote::Event`s in `items` (bounded by [`MAX_QUEUED_EVENTS`]).
+    queued_events: usize,
+    refresh: bool,
+    stopped: bool,
+}
+
+/// Queues a client note. Events past [`MAX_QUEUED_EVENTS`] are all stripped and replaced with a
+/// single [`Item::EventsDropped`] at the back, keeping FIFO order with everything else.
+fn queue_note(inbox: &mut Inbox, note: ControlNote) {
+    if !matches!(note, ControlNote::Event(_)) {
+        inbox.items.push_back(Item::Note(note));
+        return;
+    }
+    if inbox.queued_events >= MAX_QUEUED_EVENTS {
+        inbox
+            .items
+            .retain(|n| !matches!(n, Item::Note(ControlNote::Event(_))));
+        inbox.queued_events = 0;
+        if !matches!(inbox.items.back(), Some(Item::EventsDropped)) {
+            inbox.items.push_back(Item::EventsDropped);
+        }
+        return;
+    }
+    inbox.queued_events += 1;
+    inbox.items.push_back(Item::Note(note));
+}
+
+struct Shared {
+    snapshot: Mutex<Arc<Snapshot>>,
+    replies: Mutex<Vec<Reply>>,
+    inbox: Mutex<Inbox>,
+    ready: Condvar,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn push(&self, f: impl FnOnce(&mut Inbox)) {
+        f(&mut lock(&self.inbox));
+        self.ready.notify_one();
+    }
+}
+
+/// What the worker needs of the bus: [`ControlClient`] in production, a scripted stand-in in
+/// tests that drive the model's ordering without a socket.
+pub(crate) trait BusPort {
+    fn request(&self, op: ControlOp) -> Result<u64, String>;
+    fn subscribe(&self, hosts: Vec<String>);
+}
+
+impl BusPort for Arc<ControlClient> {
+    fn request(&self, op: ControlOp) -> Result<u64, String> {
+        ControlClient::request(self, op)
+    }
+
+    fn subscribe(&self, hosts: Vec<String>) {
+        // `false` means already subscribed (or down: the next connection replays it).
+        let _ = ControlClient::subscribe(self, hosts);
+    }
+}
+
+/// An `rpc` in flight.
+enum Pending {
+    Full(ViewRead),
+    Host(HostRead),
+    Item(ItemRead),
+    Job(Job, std::time::Instant),
+    Caller(u64),
+}
+
+/// The `rpc view` payload for `slices` of `hosts` (empty: every host the bus follows).
+fn view_payload(slices: &[Slice], fresh: bool, hosts: Vec<String>) -> serde_json::Value {
+    let req = ManageViewRequest {
+        manage: ManageRequest {
+            only: slices.to_vec(),
+            fresh,
+            ..ManageRequest::default()
+        },
+        hosts,
+        local: false,
+    };
+    serde_json::to_value(req).unwrap_or(serde_json::Value::Null)
+}
+
+fn view_op(payload: serde_json::Value) -> ControlOp {
+    ControlOp::Rpc {
+        target: String::new(),
+        rpc: OP_VIEW.to_owned(),
+        payload: Some(payload),
+    }
+}
+
+/// The model's single writer.
+pub(crate) struct Worker<B: BusPort> {
+    bus: B,
+    model: Model,
+    pending: HashMap<u64, Pending>,
+    deferred: VecDeque<(ControlOp, Pending)>,
+    hello: Option<ControlHelloData>,
+    down_reason: Option<String>,
+    closing_reason: Option<String>,
+    version: u64,
+    shared: Arc<Shared>,
+}
+
+impl<B: BusPort> Worker<B> {
+    fn new(bus: B, slices: &[Slice], shared: Arc<Shared>) -> Self {
+        let mut model = Model::with_slices(slices.iter().copied());
+        // Follow from the start; the first read comes with the subscription's `connected` event.
+        let _ = model.start_follow();
+        Self {
+            bus,
+            model,
+            pending: HashMap::new(),
+            deferred: VecDeque::new(),
+            hello: None,
+            down_reason: None,
+            closing_reason: None,
+            version: 0,
+            shared,
+        }
+    }
+
+    fn handle(&mut self, item: Item) {
+        match item {
+            Item::Note(note) => self.handle_note(note),
+            Item::EventsDropped => {
+                log::warn!(
+                    "fleet-client: too many bus events queued; dropped them, reading afresh"
+                );
+                let eff = self.model.on_bus(&BusLine::Connected);
+                self.dispatch(eff);
+            }
+            Item::Act(f) => {
+                let eff = f(&mut self.model);
+                self.dispatch(eff);
+            }
+            Item::Rpc {
+                ticket,
+                target,
+                op,
+                payload,
+            } => {
+                let target = match self.local_host() {
+                    Some(local) if local == target => String::new(),
+                    _ => target,
+                };
+                let op = ControlOp::Rpc {
+                    target,
+                    rpc: op,
+                    payload: Some(payload),
+                };
+                self.request(op, Pending::Caller(ticket));
+            }
+        }
+    }
+
+    fn handle_note(&mut self, note: ControlNote) {
+        match note {
+            ControlNote::Up(hello) => {
+                self.model.bus_started();
+                self.hello = Some(hello);
+                self.down_reason = None;
+                self.closing_reason = None;
+                // The bus answers each subscription with a `connected` event, which reads.
+                self.bus.subscribe(self.model.follow_hosts());
+            }
+            ControlNote::Down(reason) => {
+                let was_up = self.hello.take().is_some();
+                let why = self.closing_reason.take().unwrap_or(reason);
+                let _ = self.model.bus_ended(&Ended {
+                    why: why.clone(),
+                    connected: was_up,
+                });
+                self.down_reason = Some(why);
+            }
+            ControlNote::Reply(resp) => self.handle_reply(resp),
+            ControlNote::Event(ev) => self.on_event(&ev),
+            ControlNote::Closing(c) => {
+                let msg = if c.message.is_empty() {
+                    format!("control.sock closing ({})", c.reason)
+                } else {
+                    format!("control.sock closing ({}): {}", c.reason, c.message)
+                };
+                log::warn!("fleet-client: {msg}");
+                self.closing_reason = Some(msg);
+            }
+            ControlNote::FocusAnswered => {}
+        }
+    }
+
+    fn on_event(&mut self, ev: &ControlEvent) {
+        let Some(line) = BusLine::from_kinded(&ev.event) else {
+            return;
+        };
+        let eff = self.model.on_bus_at(&line, &ev.bus_instance, ev.host_ver);
+        self.dispatch(eff);
+    }
+
+    /// A caller's refresh: the wanted slices from the bus's cached view (`fresh: false`).
+    fn refresh(&mut self) {
+        let slices = self.model.wanted_slices_vec();
+        self.dispatch(Effect::Refresh {
+            slices,
+            fresh: false,
+        });
+    }
+
+    fn dispatch(&mut self, eff: Effect) {
+        match eff {
+            Effect::None => {}
+            Effect::Run(job) => {
+                match job
+                    .command
+                    .action()
+                    .map(agent_manager_core::commands::Action::to_rpc)
+                {
+                    Some(Ok(rpc)) => {
+                        let op = ActionRpc::to_control_op(&rpc);
+                        self.request(op, Pending::Job(job, std::time::Instant::now()));
+                    }
+                    Some(Err(e)) => self.finish_job(job, Err(e.to_string()), 0),
+                    None => self.finish_job(job, Err("no bus rpc for this command".into()), 0),
+                }
+            }
+            Effect::Refresh { slices, fresh } => {
+                if let Some(read) = self.model.begin_refresh_with(&slices, fresh) {
+                    let op = view_op(view_payload(&read.slices, read.fresh, Vec::new()));
+                    self.request(op, Pending::Full(read));
+                }
+            }
+            Effect::ReadHosts(reads) => {
+                for read in reads {
+                    let payload = view_payload(&read.slices, read.fresh, vec![read.host.clone()]);
+                    self.request(view_op(payload), Pending::Host(read));
+                }
+            }
+            Effect::ReadItems(reads) => {
+                for read in reads {
+                    let op = read.to_rpc().to_control_op();
+                    self.request(op, Pending::Item(read));
+                }
+            }
+            Effect::RestartFollow { hosts } => self.bus.subscribe(hosts),
+            Effect::Batch(effects) => {
+                for e in effects {
+                    self.dispatch(e);
+                }
+            }
+        }
+    }
+
+    /// Sends one `rpc` (or queues it while [`MAX_RPC_IN_FLIGHT`] are out); an immediate failure
+    /// (bus down) completes it with that failure.
+    fn request(&mut self, op: ControlOp, pending: Pending) {
+        if self.pending.len() >= MAX_RPC_IN_FLIGHT {
+            self.deferred.push_back((op, pending));
+            return;
+        }
+        match self.bus.request(op) {
+            Ok(id) => {
+                self.pending.insert(id, pending);
+            }
+            Err(e) => self.complete(pending, Err(e)),
+        }
+    }
+
+    fn handle_reply(&mut self, resp: ControlResponse) {
+        let Some(pending) = self.pending.remove(&resp.id) else {
+            return;
+        };
+        let result = match (resp.ok, resp.data) {
+            (true, Some(raw)) => Ok(raw.get().to_owned()),
+            (true, None) => Ok(String::new()),
+            (false, _) => Err(resp.error),
+        };
+        self.complete(pending, result);
+        while self.pending.len() < MAX_RPC_IN_FLIGHT {
+            let Some((op, pending)) = self.deferred.pop_front() else {
+                break;
+            };
+            self.request(op, pending);
+        }
+    }
+
+    fn complete(&mut self, pending: Pending, result: Result<String, String>) {
+        let now = chrono::Utc::now();
+        let eff = match pending {
+            Pending::Full(read) => self.model.full_read_done(&read, parse_view(result), now),
+            Pending::Host(read) => self.model.host_read_done(&read, parse_view(result), now),
+            Pending::Item(read) => {
+                let answer = result.and_then(|raw| {
+                    let reply: TaskReply = serde_json::from_str(&raw)
+                        .map_err(|e| format!("the bus's task answer didn't parse: {e}"))?;
+                    read.answer(reply)
+                });
+                self.model.item_read_done(&read, answer, now)
+            }
+            Pending::Job(job, started) => {
+                let ms = started.elapsed().as_millis();
+                return self.finish_job(job, result, ms);
+            }
+            Pending::Caller(ticket) => {
+                lock(&self.shared.replies).push(Reply { ticket, result });
+                return;
+            }
+        };
+        self.dispatch(eff);
+    }
+
+    fn finish_job(&mut self, job: Job, result: Result<String, String>, elapsed_ms: u128) {
+        let (code, stdout, error) = match result {
+            Ok(out) => (Some(0), out, String::new()),
+            Err(e) => (None, String::new(), e),
+        };
+        let out = Output {
+            command: job.command.clone(),
+            code,
+            stdout,
+            stderr: String::new(),
+            elapsed_ms,
+            error,
+        };
+        let eff = self.model.finished(job, out);
+        self.dispatch(eff);
+    }
+
+    fn local_host(&self) -> Option<&str> {
+        self.hello
+            .as_ref()
+            .map(|h| h.local_host.as_str())
+            .filter(|h| !h.is_empty())
+            .or_else(|| Some(self.model.view.host.as_str()).filter(|h| !h.is_empty()))
+    }
+
+    /// Publishes the model for readers.
+    fn publish(&mut self) {
+        self.version += 1;
+        let hello = self.hello.as_ref();
+        let next = Snapshot {
+            version: self.version,
+            connected: hello.is_some(),
+            local_host: self.local_host().map(str::to_owned),
+            stream_socket: hello
+                .map(|h| h.stream_socket.as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            last_error: self
+                .down_reason
+                .clone()
+                .or_else(|| self.model.load_error.clone()),
+            model: self.model.clone(),
+        };
+        *lock(&self.shared.snapshot) = Arc::new(next);
+    }
+}
+
+fn parse_view(result: Result<String, String>) -> Result<View, String> {
+    let raw = result?;
+    if raw.is_empty() {
+        return Err("the bus answered `view` without data".to_owned());
+    }
+    serde_json::from_str::<View>(&raw)
+        .map_err(|e| format!("the bus's `view` answer didn't parse: {e}"))
+}
+
+enum Work {
+    Stop,
+    Item(Item),
+    Refresh,
+    Idle,
+}
+
+/// The next piece of work, or `Idle` when the inbox is empty (blocking only when `block`).
+fn next_work(shared: &Shared, block: bool) -> Work {
+    let mut inbox = lock(&shared.inbox);
+    loop {
+        if inbox.stopped {
+            return Work::Stop;
+        }
+        if let Some(item) = inbox.items.pop_front() {
+            if matches!(item, Item::Note(ControlNote::Event(_))) {
+                inbox.queued_events = inbox.queued_events.saturating_sub(1);
+            }
+            return Work::Item(item);
+        }
+        if std::mem::take(&mut inbox.refresh) {
+            return Work::Refresh;
+        }
+        if !block {
+            return Work::Idle;
+        }
+        inbox = shared.ready.wait(inbox).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Works until stopped, publishing and waking once per drained batch.
+fn run_worker<B: BusPort>(mut worker: Worker<B>, wake: &Wake) {
+    let shared = Arc::clone(&worker.shared);
+    let mut block = true;
+    loop {
+        match next_work(&shared, block) {
+            Work::Stop => break,
+            Work::Item(item) => worker.handle(item),
+            Work::Refresh => worker.refresh(),
+            Work::Idle => {
+                worker.publish();
+                wake();
+                block = true;
+                continue;
+            }
+        }
+        block = false;
+    }
+}
+
+/// The fleet as one live [`Model`]: start it, read [`Fleet::snapshot`] after `wake`, and change
+/// it with [`Fleet::act`], [`Fleet::rpc`] and [`Fleet::refresh`].
+pub struct Fleet {
+    shared: Arc<Shared>,
+    client: Arc<ControlClient>,
+    worker: Option<JoinHandle<()>>,
+    tickets: AtomicU64,
+}
+
+impl std::fmt::Debug for Fleet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fleet").finish_non_exhaustive()
+    }
+}
+
+impl Fleet {
+    /// Connects to `socket` as `client_name` (reconnecting on its own) and follows `slices`.
+    ///
+    /// # Errors
+    /// When the client or its worker thread cannot start.
+    pub fn start(
+        socket: PathBuf,
+        client_name: &str,
+        wake: Wake,
+        slices: &[Slice],
+    ) -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            snapshot: Mutex::new(Arc::new(Snapshot::default())),
+            replies: Mutex::new(Vec::new()),
+            inbox: Mutex::new(Inbox::default()),
+            ready: Condvar::new(),
+        });
+        let sink_shared = Arc::clone(&shared);
+        let sink: ControlSink = Arc::new(move |note| sink_shared.push(|i| queue_note(i, note)));
+        let client = Arc::new(
+            ControlClient::start_with_client_name(socket, client_name, sink)
+                .map_err(|e| format!("control.sock client failed: {e}"))?,
+        );
+        let worker = Worker::new(Arc::clone(&client), slices, Arc::clone(&shared));
+        let handle = thread::Builder::new()
+            .name("fleet-client".to_owned())
+            .spawn(move || run_worker(worker, &wake))
+            .map_err(|e| {
+                client.close();
+                format!("fleet worker failed to start: {e}")
+            })?;
+        Ok(Self {
+            shared,
+            client,
+            worker: Some(handle),
+            tickets: AtomicU64::new(0),
+        })
+    }
+
+    /// The model as last published.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&lock(&self.shared.snapshot))
+    }
+
+    /// Reads the wanted slices again (from the bus's cache).
+    pub fn refresh(&self) {
+        self.shared.push(|i| i.refresh = true);
+    }
+
+    /// Runs `f` on the model in the worker and carries out the effect it returns (reads, or an
+    /// action's `rpc`, whose result lands back in the model).
+    pub fn act(&self, f: impl FnOnce(&mut Model) -> Effect + Send + 'static) {
+        self.shared
+            .push(|i| i.items.push_back(Item::Act(Box::new(f))));
+    }
+
+    /// Sends `rpc op` to `host` (the local host's name and `""` both mean local; `"tasks"` the
+    /// task store). Its [`Reply`] comes from [`Fleet::take_replies`] after a wake.
+    pub fn rpc(&self, host: &str, op: &str, payload: serde_json::Value) -> u64 {
+        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed) + 1;
+        let item = Item::Rpc {
+            ticket,
+            target: host.to_owned(),
+            op: op.to_owned(),
+            payload,
+        };
+        self.shared.push(|i| i.items.push_back(item));
+        ticket
+    }
+
+    /// Replies to [`Fleet::rpc`] that arrived since the last call, in arrival order.
+    #[must_use]
+    pub fn take_replies(&self) -> Vec<Reply> {
+        std::mem::take(&mut lock(&self.shared.replies))
+    }
+}
+
+impl Drop for Fleet {
+    fn drop(&mut self) {
+        // Close first so a blocked write fails now instead of stalling teardown.
+        self.client.close();
+        self.shared.push(|i| i.stopped = true);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "fleet_tests.rs"]
+mod tests;
