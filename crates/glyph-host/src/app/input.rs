@@ -19,6 +19,7 @@ use winit::window::{CursorIcon, WindowId as WinitWindowId};
 use self::route::{route_key, KeyRoute, KeyView};
 use super::StageApp;
 use crate::input::{key_event_to_surface_input, mouse_button_from_winit, HostKeyCommand};
+use crate::kill_arm::ArmedBy;
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::repo_scene::resolve_default_repo_dir;
 use crate::providers::HostProvider;
@@ -121,7 +122,7 @@ impl StageApp {
             }
             HostKeyCommand::KillApp(pid) => self.kill_app_command(pid),
             HostKeyCommand::StopGroup(key) => {
-                let _ = self.trigger_stop_group(&key);
+                let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
             }
             HostKeyCommand::TogglePerfHud => {
                 let mut next = self.debug_overlay;

@@ -61,7 +61,7 @@ use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
 use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
 use crate::keybinds::{KeybindAction, KeybindRegistry};
-use crate::kill_arm::{ArmedKillState, ArmedKillTarget, KillArmOutcome};
+use crate::kill_arm::{ArmedBy, ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
     read_bounded_regular_file, save_live_config, ShaderFileChange, StageLiveConfig, StageWatchers,
