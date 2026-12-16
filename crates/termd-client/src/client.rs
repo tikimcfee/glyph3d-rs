@@ -603,6 +603,20 @@ struct PendingReq {
     effect: PendingEffect,
 }
 
+/// Requests that go out in one write, so nothing can land between them.
+#[derive(Default)]
+struct Burst {
+    bytes: Vec<u8>,
+    pending: Vec<(u64, PendingReq)>,
+}
+
+/// The caller's end of one sent request.
+struct AwaitedReply {
+    req: u64,
+    name: &'static str,
+    rx: mpsc::Receiver<Result<Vec<u8>, Error>>,
+}
+
 struct ConnState {
     pending: HashMap<u64, PendingReq>,
     reconnecting: bool,
@@ -741,121 +755,17 @@ impl TermdHandle {
         paths::validate_name("terminal id", &create_opts.id).map_err(Error::Start)?;
         paths::validate_name("terminal id", &sub_opts.id).map_err(Error::Start)?;
 
-        let timeout = self.shared.request_timeout();
-        let start = Instant::now();
+        let started = Instant::now();
         self.wait_until_writable()?;
-
-        let req_create = self.shared.next_req.fetch_add(2, Ordering::Relaxed);
-        let req_sub = req_create + 1;
-        let create_bytes = frame::encode_json(
-            ty::REQUEST,
-            0,
-            &Request {
-                req: req_create,
-                op: Op::Create(create_opts.clone()),
-            },
-        );
-        let sub_bytes = frame::encode_json(
-            ty::REQUEST,
-            0,
-            &Request {
-                req: req_sub,
-                op: Op::Subscribe(sub_opts.clone()),
-            },
-        );
-
-        let max_frame = self.shared.max_frame_bytes();
-        for (name, bytes) in [("create", &create_bytes), ("subscribe", &sub_bytes)] {
-            let payload_len = bytes.len() - frame::HEADER_LEN;
-            if payload_len > max_frame {
-                return Err(Error::Wire(WireError::new(
-                    code::TOO_LARGE,
-                    format!(
-                        "the `{name}` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
-                    ),
-                )));
-            }
-        }
-
-        let mut combined = Vec::with_capacity(create_bytes.len() + sub_bytes.len());
-        combined.extend_from_slice(&create_bytes);
-        combined.extend_from_slice(&sub_bytes);
-
-        let (create_tx, create_rx) = mpsc::sync_channel(1);
-        let (sub_tx, sub_rx) = mpsc::sync_channel(1);
-        let sub_effect = subscribe_pending_effect(sub_opts);
-        {
-            let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-            if let Some(ref fatal) = state.fatal {
-                return Err(fatal.to_error());
-            }
-            state.pending.insert(
-                req_create,
-                PendingReq {
-                    tx: create_tx,
-                    effect: PendingEffect::None,
-                },
-            );
-            state.pending.insert(
-                req_sub,
-                PendingReq {
-                    tx: sub_tx,
-                    effect: sub_effect,
-                },
-            );
-        }
-
-        let write_result = {
-            let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
-            match writer_guard.as_mut() {
-                Some(stream) => stream.write_all(&combined),
-                None => Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "socket reconnecting",
-                )),
-            }
-        };
-
-        if let Err(io_err) = write_result {
-            let fatal = {
-                let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                state.pending.remove(&req_create);
-                state.pending.remove(&req_sub);
-                state.fatal.clone()
-            };
-            if let Some(fatal) = fatal {
-                return Err(fatal.to_error());
-            }
-            return Err(Error::Io(io_err));
-        }
-
-        let recv_reply = |rx: mpsc::Receiver<Result<Vec<u8>, Error>>,
-                          req: u64,
-                          name: &'static str|
-         -> Result<Vec<u8>, Error> {
-            let remaining = timeout
-                .saturating_sub(start.elapsed())
-                .max(Duration::from_millis(1));
-            match rx.recv_timeout(remaining) {
-                Ok(Ok(payload)) => Ok(payload),
-                Ok(Err(err)) => Err(err),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                    state.pending.remove(&req);
-                    Err(Error::Timeout { op: name, timeout })
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnected_err()),
-            }
-        };
-
-        let create_res = recv_reply(create_rx, req_create, "create").and_then(|payload| {
-            serde_json::from_slice::<CreateReply>(&payload)
-                .map_err(|err| Error::Protocol(format!("create reply: {err}")))
-        });
-        let sub_res = recv_reply(sub_rx, req_sub, "subscribe").and_then(|payload| {
-            serde_json::from_slice::<Subscription>(&payload)
-                .map_err(|err| Error::Protocol(format!("subscribe reply: {err}")))
-        });
+        let mut burst = Burst::default();
+        let create = Op::Create(create_opts.clone());
+        let created = self.stage(&mut burst, create, PendingEffect::None)?;
+        let subscribe = Op::Subscribe(sub_opts.clone());
+        let effect = subscribe_pending_effect(sub_opts);
+        let subscribed = self.stage(&mut burst, subscribe, effect)?;
+        self.send(burst)?;
+        let create_res = self.wait::<CreateReply>(created, started);
+        let sub_res = self.wait::<Subscription>(subscribed, started);
 
         match (create_res, sub_res) {
             (Ok(created), Ok(sub)) => Ok((created, sub)),
@@ -891,192 +801,6 @@ impl TermdHandle {
     pub fn subscribe_with(&self, opts: &Subscribe) -> Result<Subscription, Error> {
         paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
         self.request_with_effect(Op::Subscribe(opts.clone()), subscribe_pending_effect(opts))
-    }
-
-    /// Subscribes to every request in `reqs` in one write burst (one result each), optionally
-    /// prepending `Op::Suspend { all: Some(true),
-    /// suspended: true }` as the first request in the same 1-RTT write burst when `conn_suspended`
-    /// is true and the daemon advertises `suspend`. Each `Subscribe` in `reqs` carries ONLY its
-    /// orthogonal per-handle `suspended` flag.
-    pub fn subscribe_batch_with_conn_suspend(
-        &self,
-        reqs: &[Subscribe],
-        conn_suspended: bool,
-    ) -> Result<Vec<Result<Subscription, Error>>, Error> {
-        let prepend_conn_suspend = conn_suspended && self.welcome().has_feature("suspend");
-        if reqs.is_empty() && !prepend_conn_suspend {
-            return Ok(Vec::new());
-        }
-        for opts in reqs {
-            paths::validate_name("terminal id", &opts.id).map_err(Error::Start)?;
-        }
-
-        let timeout = self.shared.request_timeout();
-        let start = Instant::now();
-        self.wait_until_writable()?;
-
-        let count = reqs.len() as u64 + u64::from(prepend_conn_suspend);
-        let mut next_req = self.shared.next_req.fetch_add(count, Ordering::Relaxed);
-        let max_frame = self.shared.max_frame_bytes();
-
-        type ReplyWaiter = (u64, mpsc::Receiver<Result<Vec<u8>, Error>>);
-        let mut combined = Vec::with_capacity(reqs.len() * 192 + 96);
-        let mut suspend_chan: Option<ReplyWaiter> = None;
-        let mut channels = Vec::with_capacity(reqs.len());
-        let mut pending_entries =
-            Vec::with_capacity(reqs.len() + usize::from(prepend_conn_suspend));
-
-        if prepend_conn_suspend {
-            let req = next_req;
-            next_req += 1;
-            let bytes = frame::encode_json(
-                ty::REQUEST,
-                0,
-                &Request {
-                    req,
-                    op: Op::Suspend(Suspend {
-                        handle: None,
-                        all: Some(true),
-                        suspended: true,
-                    }),
-                },
-            );
-            combined.extend_from_slice(&bytes);
-            let (tx, rx) = mpsc::sync_channel(1);
-            suspend_chan = Some((req, rx));
-            pending_entries.push((
-                req,
-                PendingReq {
-                    tx,
-                    effect: PendingEffect::Suspend {
-                        handle: None,
-                        all: true,
-                        suspended: true,
-                    },
-                },
-            ));
-        }
-
-        for opts in reqs {
-            let req = next_req;
-            next_req += 1;
-            let bytes = frame::encode_json(
-                ty::REQUEST,
-                0,
-                &Request {
-                    req,
-                    op: Op::Subscribe(opts.clone()),
-                },
-            );
-            let payload_len = bytes.len() - frame::HEADER_LEN;
-            if payload_len > max_frame {
-                return Err(Error::Wire(WireError::new(
-                    code::TOO_LARGE,
-                    format!(
-                        "the `subscribe` request is {payload_len} B as JSON; daemon max_frame is {max_frame} B"
-                    ),
-                )));
-            }
-            combined.extend_from_slice(&bytes);
-            let (tx, rx) = mpsc::sync_channel(1);
-            channels.push((req, rx));
-            pending_entries.push((
-                req,
-                PendingReq {
-                    tx,
-                    effect: subscribe_pending_effect(opts),
-                },
-            ));
-        }
-
-        {
-            let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-            if let Some(ref fatal) = state.fatal {
-                return Err(fatal.to_error());
-            }
-            for (req, entry) in pending_entries {
-                state.pending.insert(req, entry);
-            }
-        }
-
-        let write_result = {
-            let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
-            match writer_guard.as_mut() {
-                Some(stream) => stream.write_all(&combined),
-                None => Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "socket reconnecting",
-                )),
-            }
-        };
-
-        if let Err(io_err) = write_result {
-            let fatal = {
-                let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                if let Some((sreq, _)) = &suspend_chan {
-                    state.pending.remove(sreq);
-                }
-                for (req, _) in &channels {
-                    state.pending.remove(req);
-                }
-                state.fatal.clone()
-            };
-            if let Some(fatal) = fatal {
-                return Err(fatal.to_error());
-            }
-            return Err(Error::Io(io_err));
-        }
-
-        if let Some((sreq, srx)) = suspend_chan {
-            let remaining = timeout
-                .saturating_sub(start.elapsed())
-                .max(Duration::from_millis(1));
-            match srx.recv_timeout(remaining) {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    if matches!(err, Error::Disconnected { .. } | Error::Io(_)) {
-                        return Err(err);
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                    state.pending.remove(&sreq);
-                    return Err(Error::Timeout {
-                        op: "suspend",
-                        timeout,
-                    });
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.disconnected_err()),
-            }
-        }
-
-        let mut results = Vec::with_capacity(channels.len());
-        for (req, rx) in channels {
-            let remaining = timeout
-                .saturating_sub(start.elapsed())
-                .max(Duration::from_millis(1));
-            let item = match rx.recv_timeout(remaining) {
-                Ok(Ok(payload)) => serde_json::from_slice::<Subscription>(&payload)
-                    .map_err(|err| Error::Protocol(format!("subscribe reply: {err}"))),
-                Ok(Err(err)) => {
-                    if matches!(err, Error::Disconnected { .. } | Error::Io(_)) {
-                        return Err(err);
-                    }
-                    Err(err)
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                    state.pending.remove(&req);
-                    Err(Error::Timeout {
-                        op: "subscribe",
-                        timeout,
-                    })
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.disconnected_err()),
-            };
-            results.push(item);
-        }
-        Ok(results)
     }
 
     /// Ends this connection's subscription on `handle`.
@@ -1478,13 +1202,24 @@ impl TermdHandle {
         op: Op,
         effect: PendingEffect,
     ) -> Result<T, Error> {
-        let name = op_name(&op);
-        let timeout = self.shared.request_timeout();
-        let start = Instant::now();
+        let started = Instant::now();
         self.wait_until_writable()?;
+        let mut burst = Burst::default();
+        let reply = self.stage(&mut burst, op, effect)?;
+        self.send(burst)?;
+        self.wait(reply, started)
+    }
 
+    /// Adds `op` to `burst`, or refuses it if the daemon would.
+    fn stage(
+        &self,
+        burst: &mut Burst,
+        op: Op,
+        effect: PendingEffect,
+    ) -> Result<AwaitedReply, Error> {
+        let name = op_name(&op);
         let req = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
-        let wire_bytes = frame::encode_json(ty::REQUEST, 0, &Request { req, op });
+        let wire_bytes = encode_request(req, op);
         let payload_len = wire_bytes.len() - frame::HEADER_LEN;
         let max_frame = self.shared.max_frame_bytes();
         if payload_len > max_frame {
@@ -1495,57 +1230,58 @@ impl TermdHandle {
                 ),
             )));
         }
+        let (tx, rx) = mpsc::sync_channel(1);
+        burst.bytes.extend_from_slice(&wire_bytes);
+        burst.pending.push((req, PendingReq { tx, effect }));
+        Ok(AwaitedReply { req, name, rx })
+    }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    /// Registers every staged request, then writes them all in one go.
+    fn send(&self, burst: Burst) -> Result<(), Error> {
+        let reqs: Vec<u64> = burst.pending.iter().map(|(req, _)| *req).collect();
         {
             let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
             if let Some(ref fatal) = state.fatal {
                 return Err(fatal.to_error());
             }
-            state.pending.insert(
-                req,
-                PendingReq {
-                    tx: reply_tx,
-                    effect,
-                },
-            );
+            state.pending.extend(burst.pending);
         }
-
-        let write_result = {
+        let written = {
             let mut writer_guard = self.shared.writer.lock().expect("writer mutex poisoned");
             match writer_guard.as_mut() {
-                Some(stream) => stream.write_all(&wire_bytes),
+                Some(stream) => stream.write_all(&burst.bytes),
                 None => Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "socket reconnecting",
                 )),
             }
         };
-
-        if let Err(io_err) = write_result {
-            let (removed, fatal) = {
-                let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
-                let removed = state.pending.remove(&req).is_some();
-                (removed, state.fatal.clone())
-            };
-            if !removed {
-                if let Ok(reply) = reply_rx.try_recv() {
-                    return reply.and_then(|payload| {
-                        serde_json::from_slice(&payload)
-                            .map_err(|err| Error::Protocol(format!("{name} reply: {err}")))
-                    });
-                }
-            }
-            if let Some(fatal) = fatal {
-                return Err(fatal.to_error());
-            }
-            return Err(Error::Io(io_err));
+        let Err(io_err) = written else {
+            return Ok(());
+        };
+        let mut state = self.shared.conn.lock().expect("conn mutex poisoned");
+        let mut unanswered = false;
+        for req in &reqs {
+            unanswered |= state.pending.remove(req).is_some();
         }
+        if !unanswered {
+            // The reader saw the drop first and answered them all: that answer says why.
+            return Ok(());
+        }
+        Err(match state.fatal {
+            Some(ref fatal) => fatal.to_error(),
+            None => Error::Io(io_err),
+        })
+    }
 
+    /// Blocks until `reply` arrives, at most the request timeout after `started`.
+    fn wait<T: DeserializeOwned>(&self, reply: AwaitedReply, started: Instant) -> Result<T, Error> {
+        let AwaitedReply { req, name, rx } = reply;
+        let timeout = self.shared.request_timeout();
         let remaining = timeout
-            .saturating_sub(start.elapsed())
+            .saturating_sub(started.elapsed())
             .max(Duration::from_millis(1));
-        match reply_rx.recv_timeout(remaining) {
+        match rx.recv_timeout(remaining) {
             Ok(Ok(payload)) => serde_json::from_slice(&payload)
                 .map_err(|err| Error::Protocol(format!("{name} reply: {err}"))),
             Ok(Err(err)) => Err(err),
@@ -3302,15 +3038,6 @@ mod tests {
                 .request_timeout_ms
                 .store(millis, Ordering::Relaxed);
         }
-
-        /// Pipelines all `N` `subscribe` requests in ONE socket write burst (`1 RTT` total), returning
-        /// each subscription's individual reply in input order.
-        pub(crate) fn subscribe_batch(
-            &self,
-            reqs: &[Subscribe],
-        ) -> Result<Vec<Result<Subscription, Error>>, Error> {
-            self.subscribe_batch_with_conn_suspend(reqs, false)
-        }
     }
 
     struct ScratchDir(PathBuf);
@@ -4560,7 +4287,7 @@ mod tests {
     }
 
     #[test]
-    fn pipelined_subscribe_batch_and_reconnect_write_all_24_requests_before_first_reply() {
+    fn reconnect_writes_all_24_resubscribes_before_the_first_reply() {
         const N: usize = 24;
         let scratch = ScratchDir::new("pipe24");
         let listener = UnixListener::bind(scratch.socket()).unwrap();
@@ -4577,19 +4304,11 @@ mod tests {
             ))
             .unwrap();
 
-            // Read ALL N subscribes BEFORE replying to ANY of them — proves true pipelining (a
-            // serialized client would deadlock waiting for reply #1!).
-            let mut reqs1 = Vec::with_capacity(N);
-            for _ in 0..N {
+            for idx in 0..N {
                 let f = read_raw_frame(&mut s1, &mut dec1).unwrap();
                 let v: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
                 assert_eq!(v["op"], "subscribe");
-                reqs1.push((
-                    v["req"].as_u64().unwrap(),
-                    v["id"].as_str().unwrap().to_owned(),
-                ));
-            }
-            for (idx, (req, _id)) in reqs1.iter().enumerate() {
+                let req = v["req"].as_u64().unwrap();
                 let h = (idx + 1) as u32;
                 s1.write_all(&frame::encode_json(
                     ty::REPLY,
@@ -4618,7 +4337,8 @@ mod tests {
             .unwrap();
             drop(s1);
 
-            // Reconnect generation 2: again read ALL N subscribes BEFORE writing ANY reply!
+            // Reconnect generation 2: read ALL N subscribes BEFORE replying to ANY of them (a
+            // client that waited for reply #1 would deadlock here).
             let (mut s2, _) = listener.accept().unwrap();
             let mut dec2 = FrameDecoder::default();
             let _ = read_raw_frame(&mut s2, &mut dec2).unwrap();
@@ -4694,10 +4414,8 @@ mod tests {
                 ..subscribe_raw(format!("t{i}"), Role::Own)
             })
             .collect();
-        let replies = client.subscribe_batch(&reqs).unwrap();
-        assert_eq!(replies.len(), N);
-        for (i, r) in replies.into_iter().enumerate() {
-            let sub = r.expect("subscribe ok");
+        for (i, req) in reqs.iter().enumerate() {
+            let sub = client.subscribe_with(req).unwrap();
             assert_eq!(sub.handle, (i + 1) as u32);
             assert_eq!(sub.created_at, Some(1000 + i as u64));
         }
