@@ -172,6 +172,9 @@ fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
         .min(rect[3] * 0.5)
 }
 
+/// Height of the status bar [`build_status_bar`] draws, in logical px.
+const STATUS_BAR_HEIGHT: f32 = 28.0;
+
 /// Build the top/bottom status bar HUD surface.
 #[must_use]
 pub fn build_status_bar(model: &StatusBarModel, width: f32, theme: &ThemeTokens) -> UiDrawList {
@@ -187,7 +190,7 @@ pub fn build_status_bar_ext(
     theme: &ThemeTokens,
 ) -> UiDrawList {
     let w = clean_non_neg(width);
-    let h = clean_non_neg(theme.bar_height);
+    let h = STATUS_BAR_HEIGHT;
     let mut dl = UiDrawList::new(w, h);
     let Some(bar_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
         return dl;
@@ -591,7 +594,7 @@ enum PerfRow {
 /// Build the native `glyph-ui` floating performance & telemetry HUD card (`LayerZ::Overlay`).
 ///
 /// `bounds` is the whole HUD surface (the output, in logical px); the card floats in its
-/// top-right corner, below the status bar (`theme.bar_height`) with a 12 px margin, about
+/// top-right corner with a 12 px margin, about
 /// [`PERF_HUD_WIDTH`] wide and as tall as its rows (rows that do not fit are dropped). Rows:
 /// header (`STAGE PERF` and the `close_perf_hud` `[x]` button), FPS/jank/wake summary, frame
 /// time percentiles, one proportional bar per `phase_ms` entry, one per `gpu_passes_ms` entry
@@ -603,7 +606,7 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
     let bh = clean_non_neg(bounds.1);
     let mut dl = UiDrawList::new(bw, bh);
     let margin = 12.0_f32;
-    let top = clean_non_neg(theme.bar_height) + margin;
+    let top = margin;
     let card_w = PERF_HUD_WIDTH.min(bw - 2.0 * margin);
     let avail_h = bh - top - margin;
     if card_w < 48.0 || avail_h < 24.0 {
@@ -2458,10 +2461,7 @@ mod tests {
             (card[0] + card[2] - (bounds.0 - 12.0)).abs() < 1e-3,
             "{card:?}"
         );
-        assert!(
-            (card[1] - (theme.bar_height + 12.0)).abs() < 1e-3,
-            "{card:?}"
-        );
+        assert!((card[1] - 12.0).abs() < 1e-3, "{card:?}");
         assert!((card[2] - PERF_HUD_WIDTH).abs() < 1e-3, "{card:?}");
         for r in &dl.rects {
             let inside = r.rect[0] >= card[0] - 1e-3

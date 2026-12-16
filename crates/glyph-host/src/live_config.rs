@@ -33,7 +33,7 @@ pub const DEFAULT_FIT_ALL_MIN_ZOOM: f32 = 0.18;
 
 /// Upper bound on live config or shader files read from disk (1 MiB, matching `PathWatcher`).
 pub const MAX_WATCHED_FILE_BYTES: u64 = 1024 * 1024;
-/// Upper bound on theme dimensional tokens (`bar_height`, `titlebar_height`, radii, spacing, border).
+/// Upper bound on theme dimensional tokens (`titlebar_height`, radii, spacing, border).
 pub const MAX_THEME_DIM_PX: f32 = 1e4;
 /// Upper bound on theme font size (`font_px`).
 pub const MAX_THEME_FONT_PX: f32 = 1e3;
@@ -214,10 +214,7 @@ pub fn validate_theme_tokens(theme: &ThemeTokens) -> Result<(), String> {
             }
         }
     }
-    for (name, v) in [
-        ("bar_height", theme.bar_height),
-        ("titlebar_height", theme.titlebar_height),
-    ] {
+    for (name, v) in [("titlebar_height", theme.titlebar_height)] {
         if !v.is_finite() || v <= 0.0 || v > MAX_THEME_DIM_PX {
             return Err(format!(
                 "theme.{name} must be finite and in (0, {MAX_THEME_DIM_PX}] (got {v})"
@@ -828,10 +825,6 @@ mod tests {
         bad_pad.wm.pad = f32::NAN;
         assert!(bad_pad.validate().is_err());
 
-        let mut bad_bar = base.clone();
-        bad_bar.theme.bar_height = 0.0;
-        assert!(bad_bar.validate().is_err());
-
         let mut bad_title = base.clone();
         bad_title.theme.titlebar_height = -4.0;
         assert!(bad_title.validate().is_err());
@@ -848,9 +841,9 @@ mod tests {
         bad_font.theme.font_px = 0.0;
         assert!(bad_font.validate().is_err());
 
-        let mut huge_bar = base.clone();
-        huge_bar.theme.bar_height = MAX_THEME_DIM_PX + 1.0;
-        assert!(huge_bar.validate().is_err());
+        let mut huge_title = base.clone();
+        huge_title.theme.titlebar_height = MAX_THEME_DIM_PX + 1.0;
+        assert!(huge_title.validate().is_err());
 
         let mut huge_font = base.clone();
         huge_font.theme.font_px = MAX_THEME_FONT_PX + 1.0;
@@ -897,9 +890,10 @@ mod tests {
             .expect("parses as patch");
         assert!(invalid_preset.apply_to(&base).is_err());
 
-        let invalid_bar = StageConfigPatch::from_json_str(r#"{"theme": {"bar_height": 0.0}}"#)
-            .expect("parses as patch");
-        assert!(invalid_bar.apply_to(&base).is_err());
+        let invalid_title =
+            StageConfigPatch::from_json_str(r#"{"theme": {"titlebar_height": 0.0}}"#)
+                .expect("parses as patch");
+        assert!(invalid_title.apply_to(&base).is_err());
 
         let invalid_wm =
             StageConfigPatch::from_json_str(r#"{"wm": {"gap": -5.0}}"#).expect("parses as patch");
@@ -921,7 +915,7 @@ mod tests {
             "theme_preset": "warm",
             "theme": {
                 "accent": "#ff5500",
-                "bar_height": 32.0
+                "titlebar_height": 32.0
             },
             "wm": {
                 "gap": 14.0,
@@ -948,7 +942,7 @@ mod tests {
         assert_eq!(merged.theme_preset.as_deref(), Some("warm"));
         assert_eq!(merged.theme.bg_bar, ThemeTokens::warm().bg_bar);
         assert_eq!(merged.theme.accent, Color::parse_hex("#ff5500").unwrap());
-        assert_eq!(merged.theme.bar_height, 32.0);
+        assert_eq!(merged.theme.titlebar_height, 32.0);
         assert_eq!(merged.wm.gap, 14.0);
         assert_eq!(merged.wm.pad, 10.0);
         assert_eq!(merged.anim.pose_ease_rate, 24.0);

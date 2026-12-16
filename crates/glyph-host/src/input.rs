@@ -1434,9 +1434,10 @@ mod tests {
             viewport.0,
             &theme,
         );
+        let bar_height = bar_dl.size.1;
         let hud = vec![HudHitRegion {
             layer_id: LayerSurfaceId(99),
-            rect: Rect2D::new(0.0, 0.0, viewport.0, theme.bar_height),
+            rect: Rect2D::new(0.0, 0.0, viewport.0, bar_height),
             draw_list: bar_dl,
         }];
         let cam = default_camera_for_viewport(viewport);
