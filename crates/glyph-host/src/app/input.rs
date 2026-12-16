@@ -19,6 +19,7 @@ use winit::window::{CursorIcon, WindowId as WinitWindowId};
 use self::route::{route_key, KeyRoute, KeyView};
 use super::StageApp;
 use crate::input::{key_event_to_surface_input, mouse_button_from_winit, HostKeyCommand};
+use crate::kill_arm::ArmedBy;
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::repo_scene::resolve_default_repo_dir;
 use crate::providers::HostProvider;
@@ -121,7 +122,7 @@ impl StageApp {
             }
             HostKeyCommand::KillApp(pid) => self.kill_app_command(pid),
             HostKeyCommand::StopGroup(key) => {
-                let _ = self.trigger_stop_group(&key);
+                let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
             }
             HostKeyCommand::TogglePerfHud => {
                 let mut next = self.debug_overlay;
@@ -393,6 +394,7 @@ impl StageApp {
     fn on_focus_lost(&mut self, output_id: OutputId) {
         self.modifiers.clear();
         self.swallowed_keys.clear();
+        self.key_press_window.clear();
         self.left_mouse_down = false;
         self.perf_hud_pointer_captured = false;
         self.template_pointer_captured = false;
@@ -505,6 +507,9 @@ impl StageApp {
             dock_dragging: self.dock.is_dragging(),
             window_dragging: self.drag.is_active(),
             keybind: code.and_then(|c| self.keybinds.lookup_command(c, mods)),
+            focus_moved_since_press: code
+                .and_then(|c| self.key_press_window.get(&c))
+                .is_some_and(|w| self.wm.seat.keyboard_focus != Some(*w)),
         };
         let (route, dismiss_notice) = route_key(&view);
         if dismiss_notice {
@@ -559,7 +564,9 @@ impl StageApp {
                 self.wayland.release_all_keys();
                 self.dispatch_host_key_command(event_loop, output_id, cmd);
             }
-            KeyRoute::IgnoreKillRepeat | KeyRoute::IgnoreSwallowedRepeat => {}
+            KeyRoute::IgnoreCommandRepeat
+            | KeyRoute::IgnoreMovedRepeat
+            | KeyRoute::IgnoreSwallowedRepeat => {}
             KeyRoute::Palette => {
                 if pressed {
                     let input = key_event_to_surface_input(event, mods);
@@ -568,6 +575,21 @@ impl StageApp {
                 }
             }
             KeyRoute::Focused => {
+                // Remember which window got each press so its repeats never follow focus.
+                match (code, pressed, event.repeat) {
+                    (Some(c), true, false) => match self.wm.seat.keyboard_focus {
+                        Some(w) => {
+                            self.key_press_window.insert(c, w);
+                        }
+                        None => {
+                            self.key_press_window.remove(&c);
+                        }
+                    },
+                    (Some(c), false, _) => {
+                        self.key_press_window.remove(&c);
+                    }
+                    _ => {}
+                }
                 if let Some(win_id) = self.wm.seat.keyboard_focus {
                     if let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) {
                         let input = key_event_to_surface_input(event, mods);

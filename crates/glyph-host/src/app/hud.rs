@@ -279,7 +279,7 @@ impl StageApp {
                 }
                 DockAction::FoldGroup(key) => self.toggle_group_fold(&key),
                 DockAction::StopGroup(key) => {
-                    let _ = self.trigger_stop_group(&key);
+                    let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
                 }
                 DockAction::ToggleCollapse
                 | DockAction::FlipSide
@@ -322,7 +322,13 @@ impl StageApp {
     }
 
     pub(super) fn open_palette_with_prefix(&mut self, output_id: OutputId, prefix: Option<&str>) {
-        let _ = self.kill_arm.cancel();
+        // A group stop is confirmed from the palette itself, so opening it keeps that arm.
+        if !matches!(
+            self.kill_arm.armed_target(Instant::now()),
+            Some(ArmedKillTarget::Group { .. })
+        ) {
+            let _ = self.kill_arm.cancel();
+        }
         if self.drag.is_active() {
             self.drag.cancel();
             self.set_output_cursor(output_id, CursorIcon::Default);

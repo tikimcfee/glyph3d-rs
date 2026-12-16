@@ -20,8 +20,20 @@ pub enum ArmedKillTarget {
     /// A terminal row in the dock's group list: terminal `id` in group `target`.
     Terminal(Target, String),
     /// A whole group, as it was when armed: `live_since` is the snapshot version at which it
-    /// last went live, so a restart in between disarms.
-    Group { target: Target, live_since: u64 },
+    /// last went live, so a restart in between disarms. Only the caller that armed it (`by`)
+    /// can confirm it.
+    Group {
+        target: Target,
+        live_since: u64,
+        by: ArmedBy,
+    },
+}
+
+/// Who asked to stop a group: Stage's own UI (dock or palette) or a ControlPort client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmedBy {
+    Ui,
+    Control,
 }
 
 /// Result of triggering a two-step kill action on `target`.
@@ -215,6 +227,31 @@ impl ArmedEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A group stop armed by one caller is confirmed only by the same caller: a dock click and
+    /// a `stagectl stop-group` are two first steps, not one confirmation.
+    #[test]
+    fn only_the_caller_that_armed_a_group_stop_confirms_it() {
+        let group = |by| ArmedKillTarget::Group {
+            target: Target::namespace("g"),
+            live_since: 1,
+            by,
+        };
+        let now = Instant::now();
+        let mut arm = ArmedKillState::new();
+        assert!(matches!(
+            arm.trigger(group(ArmedBy::Ui), now),
+            KillArmOutcome::Armed(_)
+        ));
+        assert!(matches!(
+            arm.trigger(group(ArmedBy::Control), now),
+            KillArmOutcome::Armed(_)
+        ));
+        assert!(matches!(
+            arm.trigger(group(ArmedBy::Control), now),
+            KillArmOutcome::Confirmed(_)
+        ));
+    }
 
     #[test]
     fn arm_confirm_expiry_rearm_and_cancel_lifecycle() {

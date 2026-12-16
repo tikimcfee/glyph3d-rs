@@ -185,6 +185,7 @@ pub fn arm_holds(
         ArmedKillTarget::Group {
             target,
             live_since: armed_at,
+            ..
         } => {
             matches!(snapshot.namespaces.get(target), Some(NsState::Live(_)))
                 && live_since.get(target) == Some(armed_at)
@@ -744,6 +745,7 @@ mod tests {
         let arm = ArmedKillTarget::Group {
             target: g.clone(),
             live_since: 3,
+            by: crate::kill_arm::ArmedBy::Ui,
         };
         let since = HashMap::from([(g.clone(), 3)]);
         // Terminals keep coming and going: still armed.

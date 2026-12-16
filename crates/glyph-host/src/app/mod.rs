@@ -61,7 +61,7 @@ use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
 use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
 use crate::keybinds::{KeybindAction, KeybindRegistry};
-use crate::kill_arm::{ArmedKillState, ArmedKillTarget, KillArmOutcome};
+use crate::kill_arm::{ArmedBy, ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
     read_bounded_regular_file, save_live_config, ShaderFileChange, StageLiveConfig, StageWatchers,
@@ -170,6 +170,8 @@ pub struct StageApp {
     fleet_dirty: Arc<AtomicBool>,
     /// Keys whose press the host consumed (WM binding or palette): their release is consumed too.
     swallowed_keys: HashSet<KeyCode>,
+    /// The window each held key's press went to; its repeats go nowhere else.
+    key_press_window: HashMap<KeyCode, WindowId>,
     modifiers: ModifierTracker,
     cursor_pos: HashMap<WinitWindowId, Vec2>,
     pointer_output: Option<OutputId>,
@@ -267,6 +269,7 @@ impl StageApp {
             fleet: FleetBridge::disabled(),
             fleet_dirty: Arc::new(AtomicBool::new(false)),
             swallowed_keys: HashSet::new(),
+            key_press_window: HashMap::new(),
             modifiers: ModifierTracker::new(),
             cursor_pos: HashMap::new(),
             pointer_output: None,

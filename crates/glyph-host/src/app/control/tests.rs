@@ -412,3 +412,32 @@ fn read_only_commands_do_not_redraw() {
         assert!(!mutated, "{command:?}");
     }
 }
+
+/// Stopping a group is confirmed from the palette, so reopening the palette keeps a group arm;
+/// any other arm (a window kill) still ends when the palette opens.
+#[test]
+fn opening_the_palette_keeps_a_group_stop_armed() {
+    use std::time::Instant;
+
+    use crate::kill_arm::{ArmedBy, ArmedKillTarget};
+
+    let dir = private_dir("ctl-palette-arm");
+    let mut app = test_app(&dir.0);
+    let output = *app.wm.outputs.keys().next().expect("test output");
+    let now = Instant::now();
+    let group = ArmedKillTarget::Group {
+        target: Target::namespace("g"),
+        live_since: 1,
+        by: ArmedBy::Ui,
+    };
+    let _ = app.kill_arm.trigger(group.clone(), now);
+    app.open_palette_with_prefix(output, None);
+    assert_eq!(app.kill_arm.armed_target(Instant::now()), Some(&group));
+    assert!(app.palette.is_open());
+
+    app.palette.close();
+    let window = ArmedKillTarget::Window(glyph_wm::WindowId(9));
+    let _ = app.kill_arm.trigger(window, Instant::now());
+    app.open_palette_with_prefix(output, None);
+    assert_eq!(app.kill_arm.armed_target(Instant::now()), None);
+}

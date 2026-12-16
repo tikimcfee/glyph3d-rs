@@ -708,7 +708,8 @@ impl StageApp {
     }
     /// The two-step stop of a whole group: the first press arms it (the notice names the group
     /// and its count), the second asks termd to stop it.
-    pub(super) fn trigger_stop_group(&mut self, key: &str) -> Result<bool, String> {
+    /// Arm, or confirm, stopping group `key`. Only the caller that armed it (`by`) confirms.
+    pub(super) fn trigger_stop_group(&mut self, key: &str, by: ArmedBy) -> Result<bool, String> {
         let Some(target) = self.terms.group_target(key) else {
             let _ = self.kill_arm.cancel();
             return Err(format!("no group {key:?}"));
@@ -726,6 +727,7 @@ impl StageApp {
             ArmedKillTarget::Group {
                 target: target.clone(),
                 live_since,
+                by,
             },
             now,
         ) {

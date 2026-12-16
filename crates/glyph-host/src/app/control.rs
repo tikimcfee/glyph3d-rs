@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::StageApp;
 use crate::control_server::handle_wm_control;
+use crate::kill_arm::ArmedBy;
 use crate::live_config::StageConfigPatch;
 use crate::palette::expand_tilde_path;
 use crate::providers::repo_scene::resolve_default_repo_dir;
@@ -169,7 +170,7 @@ impl StageApp {
                 (resp, false)
             }
             ControlCommand::StopGroup { group } => {
-                let resp = match self.trigger_stop_group(&group) {
+                let resp = match self.trigger_stop_group(&group, ArmedBy::Control) {
                     Ok(armed) => ControlResponse::ok(
                         id,
                         serde_json::json!({ "group": group, "stopping": !armed }),

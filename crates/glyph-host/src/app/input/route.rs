@@ -9,6 +9,8 @@
 use glyph_port::Modifiers;
 use winit::keyboard::KeyCode;
 
+use glyph_wm::WmAction;
+
 use crate::input::HostKeyCommand;
 use crate::keybinds::is_modifier_keycode;
 
@@ -32,6 +34,8 @@ pub(super) struct KeyView {
     pub(super) window_dragging: bool,
     /// The host command bound to this chord.
     pub(super) keybind: Option<HostKeyCommand>,
+    /// Keyboard focus moved since this key's press reached a window.
+    pub(super) focus_moved_since_press: bool,
 }
 
 /// Where a key event goes.
@@ -53,8 +57,11 @@ pub(super) enum KeyRoute {
     SettingsEscape,
     /// A bound chord runs its host command.
     Keybind(HostKeyCommand),
-    /// An auto-repeat of the kill chord does nothing.
-    IgnoreKillRepeat,
+    /// An auto-repeat of a command that must run once per press (see [`command_repeats`]).
+    IgnoreCommandRepeat,
+    /// An auto-repeat after focus moved off the window that got the press: dropped until
+    /// the key is released, so a held key never carries on into the next window.
+    IgnoreMovedRepeat,
     /// Settings' fuzzy search takes the key.
     SettingsSearch,
     /// The command palette takes the press; a release goes nowhere.
@@ -81,6 +88,22 @@ impl KeyRoute {
                 | Self::Palette
         )
     }
+}
+
+/// Whether holding a chord repeats its command: only moving and resizing do. Anything else
+/// (a new terminal, a kill, a toggle) runs once per press.
+pub(super) fn command_repeats(cmd: &HostKeyCommand) -> bool {
+    matches!(
+        cmd,
+        HostKeyCommand::Wm(
+            WmAction::FocusDir(_)
+                | WmAction::MoveDir(_)
+                | WmAction::MoveFloating { .. }
+                | WmAction::ResizeFloating { .. }
+                | WmAction::CycleWidthPreset { .. }
+                | WmAction::CycleHeightPreset { .. }
+        )
+    )
 }
 
 /// Route a key event. `dismiss_notice` is whether the press also dismisses a transient notice.
@@ -111,8 +134,8 @@ pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
             return (KeyRoute::SettingsEscape, dismiss_notice);
         }
         if let (Some(_), Some(cmd)) = (v.code, &v.keybind) {
-            if v.repeat && matches!(cmd, HostKeyCommand::KillFocused) {
-                return (KeyRoute::IgnoreKillRepeat, dismiss_notice);
+            if v.repeat && !command_repeats(cmd) {
+                return (KeyRoute::IgnoreCommandRepeat, dismiss_notice);
             }
             return (KeyRoute::Keybind(cmd.clone()), dismiss_notice);
         }
@@ -122,6 +145,9 @@ pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
     }
     if v.palette_open {
         return (KeyRoute::Palette, dismiss_notice);
+    }
+    if v.pressed && v.repeat && v.focus_moved_since_press {
+        return (KeyRoute::IgnoreMovedRepeat, dismiss_notice);
     }
     if v.pressed && v.repeat && v.swallowed {
         return (KeyRoute::IgnoreSwallowedRepeat, dismiss_notice);

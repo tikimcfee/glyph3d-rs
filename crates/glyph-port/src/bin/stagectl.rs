@@ -63,6 +63,7 @@ Commands:
                                               Set compositor debug overlay flags
   apps [--refresh]                            List cached/running apps (or refresh cache)
   kill <PID>                                  Terminate one tracked launched child PID
+  stop-group <GROUP>                          Stop every terminal in a group (run twice within 3 s)
   adapter <NAME>                              Query a named host adapter
   plugin status                               Dev UI plugin state
   plugin reload [PATH]                        Load or reload a dev UI plugin library
