@@ -10,9 +10,9 @@ pub mod wayland;
 pub use frame_ring::{ExternalRingProvider, FrameRingManager};
 pub use pixels::PixelSurface;
 pub use remote::RemoteStreamProvider;
-pub use repo_scene::{Scene3DProvider, DEFAULT_SCENE_DEPTH};
-pub use terminal::{TerminalProvider, DEFAULT_CELL_SIZE};
-pub use wayland::{w3c_code_to_evdev, WaylandManager, WaylandSurfaceProvider};
+pub use repo_scene::Scene3DProvider;
+pub use terminal::TerminalProvider;
+pub use wayland::{WaylandManager, WaylandSurfaceProvider};
 
 use glyph_compose::{StageCompositor, SurfaceOverlay};
 use glyph_gpu::gpu::GpuContext;
@@ -166,15 +166,6 @@ impl HostProvider {
         }
     }
 
-    /// Import any pending zero-copy GPU surface handle (Linux DMA-BUF or macOS IOSurface) via
-    /// `import(texture_id, handle)`. Returns `true` when an import succeeded.
-    pub fn upload_gpu_with(
-        &mut self,
-        import: &mut dyn FnMut(u64, GpuSurfaceHandle) -> Result<(), String>,
-    ) -> bool {
-        self.upload_gpu_with_errors(import, None)
-    }
-
     /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame into
     /// `StageCompositor`, collecting any GPU import errors for Stage diagnostics.
     pub fn upload_pixels_with_errors(
@@ -190,13 +181,6 @@ impl HostProvider {
         let uploaded =
             self.upload_pixels_with(&mut |id, frame| compositor.upload_pixel_frame(gpu, id, frame));
         imported || uploaded
-    }
-
-    /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame into
-    /// `StageCompositor`.
-    pub fn upload_pixels(&mut self, gpu: &GpuContext, compositor: &mut StageCompositor) -> bool {
-        let mut ignored = Vec::new();
-        self.upload_pixels_with_errors(gpu, compositor, &mut ignored)
     }
 
     /// Synchronize child surfaces (Wayland `wl_subsurface` & `xdg_popup`) with `StageCompositor`:
@@ -260,18 +244,6 @@ impl HostProvider {
         changed
     }
 
-    /// Synchronize child surfaces (Wayland `wl_subsurface` & `xdg_popup`) with `StageCompositor`:
-    /// frees stale child textures and uploads/imports pending child buffers.
-    pub fn sync_child_surfaces(
-        &mut self,
-        gpu: &GpuContext,
-        compositor: &mut StageCompositor,
-        alloc_tex_id: &mut dyn FnMut() -> u64,
-    ) -> bool {
-        let mut ignored = Vec::new();
-        self.sync_child_surfaces_with_errors(gpu, compositor, alloc_tex_id, &mut ignored)
-    }
-
     /// Child textured overlays (`wl_subsurface` and `xdg_popup`) belonging to this surface.
     #[must_use]
     pub fn overlays(&self) -> Vec<SurfaceOverlay> {
@@ -296,15 +268,6 @@ impl HostProvider {
         match self {
             Self::Wayland(w) => w.shm_frames_presented(),
             _ => 0,
-        }
-    }
-
-    /// Underlying `g3d-termd` session identifier when this is a live terminal surface.
-    #[must_use]
-    pub fn termd_id(&self) -> Option<&str> {
-        match self {
-            Self::Terminal(t) => t.termd_id(),
-            _ => None,
         }
     }
 

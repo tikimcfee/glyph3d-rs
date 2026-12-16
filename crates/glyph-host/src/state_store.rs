@@ -284,7 +284,8 @@ pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, 
 ///
 /// Returns `Ok(None)` when the file does not exist, rejects unsupported schema versions cleanly,
 /// and returns a descriptive `Err` on malformed JSON without panicking.
-pub fn load_stage_state(path: &Path) -> Result<Option<StageStateFile>, String> {
+#[cfg(test)]
+pub(crate) fn load_stage_state(path: &Path) -> Result<Option<StageStateFile>, String> {
     load_stage_state_detailed(path).map_err(|e| e.to_string())
 }
 

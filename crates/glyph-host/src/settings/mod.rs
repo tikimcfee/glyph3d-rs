@@ -264,14 +264,14 @@ impl SettingsWindow {
     }
 
     /// Whether unsaved live edits exist since the last successful disk Save.
-    #[must_use]
-    pub const fn is_dirty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) const fn is_dirty(&self) -> bool {
         self.dirty
     }
 
     /// Current fuzzy search query text.
-    #[must_use]
-    pub fn search_query(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn search_query(&self) -> &str {
         &self.search_query
     }
 

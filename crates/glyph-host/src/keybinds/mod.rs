@@ -23,9 +23,7 @@ mod recorder;
 #[cfg(test)]
 mod tests;
 
-pub use chord::{
-    is_modifier_keycode, is_supported_keycode, keycode_display_name, parse_keycode_name, KeyChord,
-};
+pub use chord::{is_modifier_keycode, keycode_display_name, KeyChord};
 pub use recorder::{LiveKeyRecorder, RecorderStep};
 
 /// Stable bindable Stage action identifier.
@@ -570,8 +568,8 @@ impl KeybindRegistry {
     }
 
     /// Build a registry combining `wm_mod` defaults with persisted `config` overrides.
-    #[must_use]
-    pub fn new(wm_mod: StageModKey, config: KeybindConfig) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(wm_mod: StageModKey, config: KeybindConfig) -> Self {
         Self { wm_mod, config }
     }
 
@@ -579,22 +577,6 @@ impl KeybindRegistry {
     #[must_use]
     pub const fn wm_mod(&self) -> StageModKey {
         self.wm_mod
-    }
-
-    /// Current sparse override config.
-    #[must_use]
-    pub fn config(&self) -> &KeybindConfig {
-        &self.config
-    }
-
-    /// Replace the active keybinding override config.
-    pub fn set_config(&mut self, config: KeybindConfig) {
-        self.config = config;
-    }
-
-    /// Replace the active primary WM modifier live (re-evaluating all built-in defaults).
-    pub fn set_wm_mod(&mut self, wm_mod: StageModKey) {
-        self.wm_mod = wm_mod;
     }
 
     /// Atomically replace both the active primary WM modifier and sparse overrides.

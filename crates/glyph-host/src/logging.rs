@@ -92,12 +92,6 @@ pub fn crash_log_path_in(state_dir: &Path, ns: &str) -> PathBuf {
     state_dir.join(format!("last-crash-{}.log", sanitize_namespace(ns)))
 }
 
-/// Return the default atomic last-crash report path (`<stage_state_dir>/last-crash-<ns>.log`).
-#[must_use]
-pub fn crash_log_path(ns: &str) -> PathBuf {
-    crash_log_path_in(&stage_state_dir(), ns)
-}
-
 /// Compute the single-step rotated backup path (`<path>.1`).
 #[must_use]
 pub fn rotated_backup_path(path: &Path) -> PathBuf {

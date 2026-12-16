@@ -109,8 +109,8 @@ impl FrameRingManager {
         self.port_to_host.retain(|_, h| *h != host);
     }
 
-    #[must_use]
-    pub fn surface_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn surface_count(&self) -> usize {
         self.port_to_host.len()
     }
 
@@ -208,11 +208,6 @@ impl ExternalRingProvider {
     #[must_use]
     pub fn port_surface(&self) -> SurfaceId {
         self.port_surface
-    }
-
-    #[must_use]
-    pub fn pixels(&self) -> &PixelSurface {
-        &self.pixels
     }
 
     pub fn pixels_mut(&mut self) -> &mut PixelSurface {

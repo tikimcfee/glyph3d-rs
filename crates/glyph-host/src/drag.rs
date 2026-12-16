@@ -181,22 +181,6 @@ impl Default for DragController {
     }
 }
 
-/// Test whether `screen_px` on `output` lands within [`RESIZE_BORDER_PX`] of any edge or corner
-/// of a visible floating window (checking front-most floating windows first, with front windows
-/// occluding floating windows behind them).
-#[must_use]
-pub fn hit_floating_edge(
-    wm: &WmState,
-    output: OutputId,
-    screen_px: Vec2,
-    viewport: (f32, f32),
-    camera: &StageCamera,
-) -> Option<(WindowId, ResizeEdge)> {
-    let (win_id, local_pos, width, height) =
-        hit_topmost_floating(wm, output, screen_px, viewport, camera)?;
-    edge_at_local(local_pos, width, height).map(|edge| (win_id, edge))
-}
-
 fn hit_topmost_floating(
     wm: &WmState,
     output: OutputId,
@@ -496,23 +480,8 @@ impl DragController {
         }
     }
 
-    /// Live world-Y-down drop-target highlight rectangle for `ComposeFrame::drag_hint` while
-    /// actively reordering a tiled window.
-    #[must_use]
-    pub fn drag_hint(&self, wm: &WmState) -> Option<Rect2D> {
-        match self.state {
-            DragState::TileReorder {
-                window,
-                workspace,
-                strip_pt,
-                ..
-            } => wm.drag_hint_world(window, workspace, strip_pt),
-            _ => None,
-        }
-    }
-
-    /// Output-scoped variant of [`Self::drag_hint`] so multi-output setups draw the drop target
-    /// only on the output hosting the drag.
+    /// The drop-target rectangle (world, Y down) while a tiled window is being reordered, on the
+    /// output hosting the drag only.
     #[must_use]
     pub fn drag_hint_for_output(&self, output_id: OutputId, wm: &WmState) -> Option<Rect2D> {
         match self.state {
@@ -1231,12 +1200,12 @@ mod tests {
         assert!(ev_press.consumed);
         assert!(drag.is_active());
         assert_eq!(drag.active_window(), None, "still inside deadzone");
-        assert!(drag.drag_hint(&wm).is_none());
+        assert!(drag.drag_hint_for_output(out_id, &wm).is_none());
 
         // Move < DRAG_DEADZONE_PX: stays pending, no drag_hint yet.
         let ev_small = drag.on_mouse_move(out_id, start + Vec2::new(3.0, 0.0), VP, &cam, &wm);
         assert!(ev_small.consumed);
-        assert!(drag.drag_hint(&wm).is_none());
+        assert!(drag.drag_hint_for_output(out_id, &wm).is_none());
 
         // Move over w1's left edge (> DRAG_DEADZONE_PX): promotes to TileReorder with live drag_hint!
         let p1 = wm.windows[&w1].pose.translation;
@@ -1245,14 +1214,16 @@ mod tests {
         assert!(ev_move.consumed);
         assert_eq!(ev_move.cursor, DragCursorHint::Grabbing);
         assert_eq!(drag.active_window(), Some(w2));
-        let hint = drag.drag_hint(&wm).expect("live world drag hint");
+        let hint = drag
+            .drag_hint_for_output(out_id, &wm)
+            .expect("live world drag hint");
         assert!(hint.width > 0.0 && hint.height > 0.0);
 
         // Release emits DropWindow and moves w2 to the left of w1.
         let ev_rel = drag.on_mouse_release(out_id, drop_target, VP, &cam, &wm, MouseButton::Left);
         assert!(ev_rel.consumed);
         assert!(!drag.is_active());
-        assert!(drag.drag_hint(&wm).is_none());
+        assert!(drag.drag_hint_for_output(out_id, &wm).is_none());
         assert!(matches!(
             ev_rel.actions.as_slice(),
             [WmAction::DropWindow { window, workspace, .. }] if *window == w2 && *workspace == ws_id
@@ -1460,11 +1431,6 @@ mod tests {
                 width: base.width,
                 height: base.height,
             });
-            assert_eq!(
-                hit_floating_edge(&wm, out_id, grab_pt, VP, &cam),
-                Some((w2, edge)),
-                "edge {edge:?}"
-            );
 
             let mut drag = DragController::new();
             assert_eq!(
@@ -1751,7 +1717,9 @@ mod tests {
         );
         let ev_m = drag.on_mouse_move(out_id, dst_px, VP, &cam, &wm);
         assert!(ev_m.consumed);
-        let hint = drag.drag_hint(&wm).expect("hint at far column");
+        let hint = drag
+            .drag_hint_for_output(out_id, &wm)
+            .expect("hint at far column");
         assert!(
             hint.x > 1400.0,
             "CameraPan drag hint must sit at true world X (> 1400), got {:?}",

@@ -65,12 +65,6 @@ impl PixelSurface {
         self.expect_px
     }
 
-    /// Size of the most recently received frame, whether or not it has been uploaded yet.
-    #[must_use]
-    pub fn frame_size(&self) -> Option<(u32, u32)> {
-        self.frame_size
-    }
-
     /// Record a compositor configure: updates `expect_px` and, in [`AckMode::NextFrame`],
     /// arms the acknowledgement carried by the next commit.
     pub fn configure(&mut self, configure: &WindowConfigure) {

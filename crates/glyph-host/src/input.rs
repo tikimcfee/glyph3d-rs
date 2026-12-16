@@ -429,7 +429,8 @@ impl PointerRouter {
         clippy::too_many_arguments,
         reason = "pure pointer router takes immutable output/camera/wm/hud inputs for deterministic testing"
     )]
-    pub fn route_motion(
+    #[cfg(test)]
+    pub(crate) fn route_motion(
         &mut self,
         output_id: OutputId,
         screen_px: Vec2,
@@ -536,7 +537,8 @@ impl PointerRouter {
         clippy::too_many_arguments,
         reason = "pure pointer router takes immutable output/camera/wm/hud inputs for deterministic testing"
     )]
-    pub fn route_button(
+    #[cfg(test)]
+    pub(crate) fn route_button(
         &mut self,
         output_id: OutputId,
         screen_px: Vec2,
@@ -714,38 +716,8 @@ impl PointerRouter {
         }
     }
 
-    /// Route a scroll wheel delta at logical `screen_px` to the surface under the cursor.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pure scroll router takes immutable output/camera/wm/hud inputs for deterministic testing"
-    )]
-    pub fn route_scroll(
-        &mut self,
-        output_id: OutputId,
-        screen_px: Vec2,
-        viewport: (f32, f32),
-        camera: &StageCamera,
-        wm: &WmState,
-        hud_layers: &[HudHitRegion],
-        titlebar_height: f32,
-        dx: f32,
-        dy: f32,
-    ) -> Option<(SurfaceId, SurfaceInput)> {
-        self.route_scroll_with_popups(
-            output_id,
-            screen_px,
-            viewport,
-            camera,
-            wm,
-            hud_layers,
-            &[],
-            titlebar_height,
-            dx,
-            dy,
-        )
-    }
-
-    /// Like [`Self::route_scroll`], also hit-testing unclipped `popups` ahead of window slabs.
+    /// Route a scroll wheel delta at logical `screen_px` to the surface under the cursor,
+    /// hit-testing unclipped `popups` ahead of window slabs.
     #[expect(
         clippy::too_many_arguments,
         reason = "pure scroll router takes immutable output/camera/wm/hud/popup inputs for deterministic testing"

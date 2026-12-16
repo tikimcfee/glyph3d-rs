@@ -1,3 +1,4 @@
+use super::chord::is_supported_keycode;
 use super::*;
 
 #[test]
@@ -150,7 +151,7 @@ fn registry_defaults_overrides_conflicts_and_reset_work() {
     let custom = KeyChord::parse("Ctrl+Shift+D").unwrap();
     let mut cfg = KeybindConfig::default();
     cfg.set_for(KeybindAction::ToggleDock, custom, StageModKey::Super);
-    reg.set_config(cfg.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.clone());
     assert!(reg.is_customized(KeybindAction::ToggleDock));
     assert_eq!(reg.lookup(KeyCode::KeyB, super_only), None);
     assert_eq!(reg.lookup(KeyCode::Backslash, super_only), None);
@@ -161,7 +162,7 @@ fn registry_defaults_overrides_conflicts_and_reset_work() {
 
     // Bind ToggleMinimap to the same chord -> conflict detection reports both ways.
     cfg.set_for(KeybindAction::ToggleMinimap, custom, StageModKey::Super);
-    reg.set_config(cfg.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.clone());
     assert_eq!(
         reg.conflicts_for(KeybindAction::ToggleDock),
         vec![KeybindAction::ToggleMinimap]
@@ -174,7 +175,7 @@ fn registry_defaults_overrides_conflicts_and_reset_work() {
     // Explicit override on Mod+Space beats TogglePalette's secondary alias Mod+Space.
     let mod_space = KeyChord::with_wm_mod(KeyCode::Space, StageModKey::Super, false);
     cfg.set_for(KeybindAction::ToggleDock, mod_space, StageModKey::Super);
-    reg.set_config(cfg.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.clone());
     assert_eq!(
         reg.lookup(KeyCode::Space, super_only),
         Some(KeybindAction::ToggleDock)
@@ -183,7 +184,7 @@ fn registry_defaults_overrides_conflicts_and_reset_work() {
     // Reset restores default cleanly.
     cfg.reset_action(KeybindAction::ToggleDock);
     cfg.reset_action(KeybindAction::ToggleMinimap);
-    reg.set_config(cfg);
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg);
     assert!(!reg.is_customized(KeybindAction::ToggleDock));
     assert_eq!(
         reg.lookup(KeyCode::KeyB, super_only),

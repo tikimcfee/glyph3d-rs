@@ -16,7 +16,9 @@
 //! flushes through [`WaylandManager::send`] once per event-loop turn (and before a closed
 //! provider is dropped), so the provider stays a plain, testable value.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -395,14 +397,14 @@ struct ChildView {
 }
 
 /// Environment every nested Wayland child gets, so toolkits pick the nested display.
-#[must_use]
-pub fn wayland_child_env(wayland_display: &str) -> BTreeMap<String, String> {
+#[cfg(test)]
+pub(crate) fn wayland_child_env(wayland_display: &str) -> BTreeMap<String, String> {
     wayland_child_env_with_runtime(wayland_display, None)
 }
 
 /// Like [`wayland_child_env`], also exporting `XDG_RUNTIME_DIR` when `runtime_dir` is known.
-#[must_use]
-pub fn wayland_child_env_with_runtime(
+#[cfg(test)]
+pub(crate) fn wayland_child_env_with_runtime(
     wayland_display: &str,
     runtime_dir: Option<&Path>,
 ) -> BTreeMap<String, String> {
@@ -560,7 +562,8 @@ impl WaylandManager {
 
     /// Start the nested server unless `requested_display` is `Some("none")`, `wl_shm` only.
     /// Never fails: an unavailable server is logged and the manager stays disabled.
-    pub fn start(
+    #[cfg(test)]
+    pub(crate) fn start(
         requested_display: Option<&str>,
         output_size: (u32, u32),
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -699,8 +702,8 @@ impl WaylandManager {
         }
     }
 
-    #[must_use]
-    pub fn surface_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn surface_count(&self) -> usize {
         self.surfaces.len()
     }
 
@@ -907,8 +910,6 @@ pub enum ChildContent {
 pub struct ChildSurfaceUpload {
     pub texture_id: u64,
     pub surface_key: SurfaceKey,
-    /// The DMA-BUF's `wl_buffer` (`None` for pixels).
-    pub buffer_id: Option<u32>,
     pub content: ChildContent,
 }
 
@@ -1099,11 +1100,6 @@ impl WaylandSurfaceProvider {
     }
 
     #[must_use]
-    pub fn key(&self) -> SurfaceKey {
-        self.key
-    }
-
-    #[must_use]
     pub fn client_id(&self) -> ClientId {
         self.key.client
     }
@@ -1115,11 +1111,6 @@ impl WaylandSurfaceProvider {
 
     pub fn pixels_mut(&mut self) -> &mut PixelSurface {
         &mut self.pixels
-    }
-
-    #[must_use]
-    pub fn is_visible(&self) -> bool {
-        self.visible
     }
 
     #[must_use]
@@ -1426,7 +1417,6 @@ impl WaylandSurfaceProvider {
             out.push(ChildSurfaceUpload {
                 texture_id,
                 surface_key: *k,
-                buffer_id: token.map(|(id, _)| id),
                 content,
             });
         }
@@ -3407,7 +3397,6 @@ mod m3_tests {
             up.as_slice(),
             [ChildSurfaceUpload {
                 texture_id: 77,
-                buffer_id: Some(31),
                 content: ChildContent::Gpu(_),
                 ..
             }]

@@ -126,7 +126,8 @@ impl StageLiveConfig {
 
     /// Parse a full or partial JSON config document layered over defaults, rejecting unknown
     /// fields and validating the resulting [`StageLiveConfig`].
-    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+    #[cfg(test)]
+    pub(crate) fn from_json_str(raw: &str) -> Result<Self, String> {
         StageConfigPatch::from_json_str(raw)?.apply_to(&Self::default())
     }
 
@@ -283,7 +284,8 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Load and validate a live config file from `path` (accepts full or partial JSON config).
-pub fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
+#[cfg(test)]
+pub(crate) fn load_live_config(path: &Path) -> Result<StageLiveConfig, String> {
     let bytes = read_bounded_regular_file(path)
         .map_err(|e| format!("failed reading stage config {}: {e}", path.display()))?;
     StageLiveConfig::from_json_bytes(&bytes)
@@ -369,15 +371,9 @@ impl ShaderDirWatcher {
         })
     }
 
-    /// Directory being watched.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Whether the watcher thread has signaled a pending change.
-    #[must_use]
-    pub fn is_dirty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }
 
@@ -473,8 +469,8 @@ impl ConfigFileWatcher {
     }
 
     /// Whether the watcher thread has signaled a pending change.
-    #[must_use]
-    pub fn is_dirty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }
 
@@ -482,12 +478,6 @@ impl ConfigFileWatcher {
     #[must_use]
     pub fn initial_contents(&self) -> Option<Vec<u8>> {
         self.last_bytes.clone()
-    }
-
-    /// Update the baseline bytes after this process persists `self.path` itself (via
-    /// [`save_live_config`]) so the self-triggered filesystem notification does not double-apply.
-    pub fn record_written(&mut self, bytes: &[u8]) {
-        self.last_bytes = Some(bytes.to_vec());
     }
 
     /// Update the baseline bytes to match what [`save_live_config`] writes for `cfg`.
@@ -544,18 +534,6 @@ impl StageWatchers {
         let shaders = shader_dir.and_then(|dir| ShaderDirWatcher::start(dir, Arc::clone(&wake)));
         let config = config_path.and_then(|path| ConfigFileWatcher::start(path, wake));
         Self { shaders, config }
-    }
-
-    /// Whether either watcher has signaled a pending change.
-    #[must_use]
-    pub fn is_dirty(&self) -> bool {
-        self.shaders
-            .as_ref()
-            .is_some_and(ShaderDirWatcher::is_dirty)
-            || self
-                .config
-                .as_ref()
-                .is_some_and(ConfigFileWatcher::is_dirty)
     }
 
     /// Drain changed shaders from the shader directory watcher, if active.

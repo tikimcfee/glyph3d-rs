@@ -157,7 +157,7 @@ fn keybindings_recording_shows_live_keys_commits_and_resets_and_blur_cancels() {
     };
     assert!(!persist);
     cfg = *next;
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     assert!(!win.is_recording());
     assert_eq!(
         reg.display_for(KeybindAction::FocusLeft),
@@ -177,7 +177,7 @@ fn keybindings_recording_shows_live_keys_commits_and_resets_and_blur_cancels() {
         panic!("expected ApplyConfig on reset");
     };
     cfg = *next;
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     assert!(!reg.is_customized(KeybindAction::FocusLeft));
 
     // Blur cancels active recording cleanly.
@@ -1116,7 +1116,7 @@ fn fuzzy_search_across_keybindings_and_properties_ranks_scopes_and_edits_in_plac
         panic!("expected ApplyConfig committing keybind inside search results");
     };
     cfg = *next;
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     assert_eq!(reg.display_for(KeybindAction::ToggleMinimap), "Ctrl+Alt+M");
     assert_eq!(win.search_query(), "minimap");
 
@@ -1419,7 +1419,7 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
         KeyChord::parse("Ctrl+Alt+D").unwrap(),
         StageModKey::Super,
     );
-    reg.set_config(cfg.keybinds.clone());
+    reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
     let _ = click_hit(
         &mut win,
         "settings:prop:edit:dock.width",

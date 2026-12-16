@@ -78,14 +78,14 @@ pub enum PaletteOutcome {
 
 /// Platform-parameterized modifier label shown in shortcut hints
 /// (`"Cmd"` on macOS, `"Super"` elsewhere, or `"Ctrl+Alt"`).
-#[must_use]
-pub const fn mod_label_for(wm_mod: StageModKey, is_macos: bool) -> &'static str {
+#[cfg(test)]
+pub(crate) const fn mod_label_for(wm_mod: StageModKey, is_macos: bool) -> &'static str {
     wm_mod.display_label_for(is_macos)
 }
 
 /// Modifier label shown in shortcut hints for the current OS.
-#[must_use]
-pub const fn mod_label(wm_mod: StageModKey) -> &'static str {
+#[cfg(test)]
+pub(crate) const fn mod_label(wm_mod: StageModKey) -> &'static str {
     wm_mod.display_label()
 }
 
@@ -279,33 +279,24 @@ impl CommandPalette {
         self.open
     }
 
-    #[must_use]
-    pub fn query(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn query(&self) -> &str {
         &self.query
     }
 
-    #[must_use]
-    pub fn selected(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn selected(&self) -> usize {
         self.selected
     }
 
-    #[must_use]
-    pub fn commands(&self) -> &[PaletteCommand] {
+    #[cfg(test)]
+    pub(crate) fn commands(&self) -> &[PaletteCommand] {
         &self.commands
     }
 
-    #[must_use]
-    pub fn app_commands(&self) -> &[PaletteCommand] {
-        &self.app_commands
-    }
-
-    #[must_use]
-    pub fn dynamic_commands(&self) -> &[PaletteCommand] {
-        &self.dynamic_commands
-    }
-
     /// Replace the cached launcher application entries (e.g. `"App: Firefox"`).
-    pub fn set_app_commands(&mut self, apps: Vec<PaletteCommand>) {
+    #[cfg(test)]
+    pub(crate) fn set_app_commands(&mut self, apps: Vec<PaletteCommand>) {
         self.app_search_blobs = apps.iter().map(|c| c.label.to_lowercase()).collect();
         self.app_commands = apps;
         self.clamp_selected();
@@ -376,7 +367,8 @@ impl CommandPalette {
         self.selected = 0;
     }
 
-    pub fn toggle(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn toggle(&mut self) {
         if self.open {
             self.close();
         } else {
@@ -386,8 +378,8 @@ impl CommandPalette {
 
     /// Indices into [`Self::commands`] whose label contains every whitespace-separated query
     /// word, ignoring case, in command order.
-    #[must_use]
-    pub fn filtered(&self) -> Vec<usize> {
+    #[cfg(test)]
+    pub(crate) fn filtered(&self) -> Vec<usize> {
         let words: Vec<String> = self
             .query
             .split_whitespace()
@@ -582,7 +574,8 @@ impl CommandPalette {
     }
 
     /// Run visible row `row` directly (alias for [`Self::execute_row`]).
-    pub fn click_item(&mut self, row: usize) -> PaletteOutcome {
+    #[cfg(test)]
+    pub(crate) fn click_item(&mut self, row: usize) -> PaletteOutcome {
         self.execute_row(row)
     }
 

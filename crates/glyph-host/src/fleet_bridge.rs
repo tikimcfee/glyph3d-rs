@@ -817,22 +817,19 @@ impl FleetBridge {
         }
     }
 
-    /// Alias for [`Self::disabled`] (zero-overhead disabled bridge).
-    #[must_use]
-    pub fn start_disabled() -> Self {
-        Self::disabled()
-    }
-
     /// Create an enabled bridge backed by static agent data (no thread, no socket) for
     /// deterministic unit tests.
-    #[must_use]
-    pub fn from_static(agents: Vec<FleetAgent>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_static(agents: Vec<FleetAgent>) -> Self {
         Self::from_static_with_host(agents, None)
     }
 
     /// Create an enabled static bridge scoped to an explicit `local_host` (deterministic tests).
-    #[must_use]
-    pub fn from_static_with_host(agents: Vec<FleetAgent>, local_host: Option<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_static_with_host(
+        agents: Vec<FleetAgent>,
+        local_host: Option<String>,
+    ) -> Self {
         Self {
             enabled: true,
             shared: Arc::new(Shared::new(SharedState {
@@ -870,8 +867,8 @@ impl FleetBridge {
     }
 
     /// Snapshot clone of the latest known live fleet agents.
-    #[must_use]
-    pub fn agents(&self) -> Vec<FleetAgent> {
+    #[cfg(test)]
+    pub(crate) fn agents(&self) -> Vec<FleetAgent> {
         if !self.enabled {
             return Vec::new();
         }
@@ -1108,7 +1105,7 @@ mod tests {
         assert!(!clean_badge.chars().any(char::is_control));
         assert!(clean_badge.contains('…'), "{clean_badge}");
 
-        let disabled = FleetBridge::start_disabled();
+        let disabled = FleetBridge::disabled();
         assert!(!disabled.is_enabled());
         assert!(disabled.worker.is_none());
         assert!(disabled.agents().is_empty());

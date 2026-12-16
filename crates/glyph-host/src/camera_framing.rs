@@ -43,16 +43,6 @@ impl WorldBBox2D {
     pub fn height(&self) -> f32 {
         (self.max_y - self.min_y).max(1.0)
     }
-
-    #[must_use]
-    pub fn center_x(&self) -> f32 {
-        (self.min_x + self.max_x) * 0.5
-    }
-
-    #[must_use]
-    pub fn center_y(&self) -> f32 {
-        (self.min_y + self.max_y) * 0.5
-    }
 }
 
 /// Collect the world-space XY bounding box covering every visible window across all workspaces on

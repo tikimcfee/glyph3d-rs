@@ -19,8 +19,8 @@ pub const fn is_modifier_keycode(code: KeyCode) -> bool {
 }
 
 /// Whether `code` is a valid, round-trip-serializable non-modifier Stage keybinding trigger.
-#[must_use]
-pub fn is_supported_keycode(code: KeyCode) -> bool {
+#[cfg(test)]
+pub(crate) fn is_supported_keycode(code: KeyCode) -> bool {
     !is_modifier_keycode(code) && parse_keycode_name(&keycode_display_name(code)) == Some(code)
 }
 

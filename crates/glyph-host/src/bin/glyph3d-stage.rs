@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use glyph_host::{logging::init_stage_logging, run_stage, StageModKey, StageOptions};
+use glyph_host::{init_stage_logging, run_stage, StageModKey, StageOptions};
 
 /// Open Stage: terminals, 3D repos, Wayland apps and pixel streams as windows in a 3D strip.
 #[derive(Parser)]

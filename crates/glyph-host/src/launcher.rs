@@ -676,8 +676,8 @@ fn parse_desktop_entry_detailed_with_path(
 ///
 /// Returns `None` when `NoDisplay=true`, `Hidden=true`, `Type != Application`, or `Name`/`Exec`
 /// are missing or empty.
-#[must_use]
-pub fn parse_desktop_entry(
+#[cfg(test)]
+pub(crate) fn parse_desktop_entry(
     contents: &str,
     id: &str,
     source_path: Option<PathBuf>,
@@ -741,6 +741,7 @@ pub fn scan_linux_desktop_entries(scan_dirs: &[PathBuf]) -> Vec<AppEntry> {
     entries
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Lightweight XML `Info.plist` string value lookup for `CFBundleDisplayName` / `CFBundleName`.
 fn extract_xml_plist_string(plist: &str, key: &str) -> Option<String> {
     let key_tag = format!("<key>{key}</key>");
@@ -762,6 +763,7 @@ fn extract_xml_plist_string(plist: &str, key: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Scan `scan_dirs` for macOS `*.app` application bundles (earlier directory wins per bundle name).
 #[must_use]
 pub fn scan_macos_app_bundles(scan_dirs: &[PathBuf]) -> Vec<AppEntry> {
@@ -1262,7 +1264,8 @@ pub fn isolate_app_launch(argv: &[String], profile_root: &Path) -> Result<Isolat
 /// that would otherwise forward a window open request to an outer desktop session over DBus/IPC.
 ///
 /// Convenience wrapper around [`isolate_app_launch`] returning `(argv, isolated_profile)`.
-pub fn isolate_app_argv(
+#[cfg(test)]
+pub(crate) fn isolate_app_argv(
     argv: &[String],
     profile_root: &Path,
 ) -> Result<(Vec<String>, Option<PathBuf>), String> {
@@ -1677,7 +1680,8 @@ impl TrackedProcessRegistry {
 
     /// Spawn a native OS application command without a nested Wayland display (macOS `.app`
     /// bundles via `open -n -a ...`). Output and cwd as for [`Self::spawn_isolated_wayland_app`].
-    pub fn spawn_native_app(
+    #[cfg(test)]
+    pub(crate) fn spawn_native_app(
         &mut self,
         argv: &[String],
         app_log_dir: Option<&Path>,
@@ -1950,14 +1954,6 @@ pub struct AppLauncher {
 }
 
 impl AppLauncher {
-    /// Create a lazy [`AppLauncher`] using `cache_path` and OS-default scan directories.
-    /// Does NOT scan the filesystem until [`Self::ensure_loaded`], [`Self::entries`], or
-    /// [`Self::refresh`] is called.
-    #[must_use]
-    pub fn new(cache_path: PathBuf) -> Self {
-        Self::with_dirs(cache_path, default_scan_dirs())
-    }
-
     /// Create a lazy [`AppLauncher`] at [`default_cache_path`] with OS-default scan directories,
     /// isolated profiles in `<stage_state_dir>/profiles` and per-app logs in
     /// `<stage_state_dir>/apps` (out of reach of cache cleaners), pruning stale per-app logs beyond
@@ -2013,36 +2009,21 @@ impl AppLauncher {
         &self.cache_path
     }
 
-    #[must_use]
-    pub fn scan_dirs(&self) -> &[PathBuf] {
-        &self.scan_dirs
-    }
-
-    #[must_use]
-    pub fn profile_root(&self) -> &Path {
-        &self.profile_root
-    }
-
-    #[must_use]
-    pub fn app_log_dir(&self) -> &Path {
-        &self.app_log_dir
-    }
-
-    #[must_use]
-    pub fn is_loaded(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
         self.loaded
     }
 
     /// Whether the most recent load/refresh served entries directly from the JSON cache without
     /// traversing any scan directories.
-    #[must_use]
-    pub fn last_load_was_cache_hit(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn last_load_was_cache_hit(&self) -> bool {
         self.last_load_was_cache_hit
     }
 
     /// Number of full directory scans executed by this launcher instance.
-    #[must_use]
-    pub fn scan_count(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn scan_count(&self) -> u64 {
         self.scan_count
     }
 
@@ -2059,7 +2040,8 @@ impl AppLauncher {
     }
 
     /// Return the application catalog, lazy-loading from cache or scanning on first call.
-    pub fn entries(&mut self) -> &[AppEntry] {
+    #[cfg(test)]
+    pub(crate) fn entries(&mut self) -> &[AppEntry] {
         self.ensure_loaded()
     }
 
@@ -2125,14 +2107,6 @@ impl AppLauncher {
         )
     }
 
-    /// Spawn a native OS application (e.g. macOS `.app` bundle via `open -n -a ...`) and track
-    /// it in the host's process registry.
-    pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
-        let working_dir = self.working_dir_for_argv(argv);
-        self.registry
-            .spawn_native_app(argv, Some(&self.app_log_dir), working_dir.as_deref())
-    }
-
     /// Non-blockingly reap exited tracked child processes and return their diagnostic summaries.
     pub fn reap(&mut self) -> Vec<ExitedApp> {
         self.registry.reap()
@@ -2171,7 +2145,8 @@ impl AppLauncher {
         &self.registry
     }
 
-    pub fn registry_mut(&mut self) -> &mut TrackedProcessRegistry {
+    #[cfg(test)]
+    pub(crate) fn registry_mut(&mut self) -> &mut TrackedProcessRegistry {
         &mut self.registry
     }
 }

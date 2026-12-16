@@ -40,10 +40,12 @@ use std::time::Instant;
 
 use glyph_plugin_abi::{ByteSlicePlugin, UiPluginOp};
 use glyph_ui::{
-    build_minimap, build_palette, build_perf_hud, build_status_bar, build_title_bar,
-    build_window_frame, validate_draw_list, MinimapModel, PaletteModel, PerfHudModel,
-    StatusBarModel, ThemeTokens, TitleBarModel, UiDrawList,
+    build_minimap, build_palette, build_perf_hud, build_title_bar, validate_draw_list,
+    MinimapModel, PaletteModel, PerfHudModel, StatusBarModel, ThemeTokens, TitleBarModel,
+    UiDrawList,
 };
+#[cfg(test)]
+use glyph_ui::{build_status_bar, build_window_frame};
 use serde::{Deserialize, Serialize};
 use term_session::fs_watch::PathWatcher;
 
@@ -151,8 +153,8 @@ impl UiPluginHost {
     }
 
     /// Whether Tier-2 dev plugin loading is explicitly opted in.
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_enabled(&self) -> bool {
         self.config.enabled
     }
 
@@ -288,7 +290,8 @@ impl UiPluginHost {
 
     /// Smoke-test and install an in-process [`ByteSlicePlugin`] backend (used by tests and future
     /// Tier-3 WASM backends). `label` is reported as the plugin's path.
-    pub fn load_backend(
+    #[cfg(test)]
+    pub(crate) fn load_backend(
         &mut self,
         backend: Arc<dyn ByteSlicePlugin>,
         label: &str,
@@ -450,7 +453,8 @@ impl UiPluginHost {
     }
 
     /// Build the status bar via the active plugin (with automatic rollback) or built-in `glyph-ui`.
-    pub fn build_status_bar(
+    #[cfg(test)]
+    pub(crate) fn build_status_bar(
         &mut self,
         model: &StatusBarModel,
         width: f32,
@@ -527,7 +531,8 @@ impl UiPluginHost {
     }
 
     /// Build a decorative window frame via the active plugin (with automatic rollback) or built-in `glyph-ui`.
-    pub fn build_window_frame(
+    #[cfg(test)]
+    pub(crate) fn build_window_frame(
         &mut self,
         width: f32,
         height: f32,
@@ -600,6 +605,7 @@ mod wire {
         pub theme: &'a ThemeTokens,
     }
 
+    #[cfg(test)]
     #[derive(Serialize)]
     pub(super) struct WindowFrame<'a> {
         pub width: f32,

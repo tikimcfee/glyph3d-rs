@@ -29,7 +29,6 @@ pub fn validate_camera_lerp_rate(rate: f32) -> Result<(), String> {
 
 /// Per-output swapchain, depth target, and camera state owned by [`ScreenSet`].
 pub struct OutputScreen {
-    pub output_id: OutputId,
     pub window: Arc<Window>,
     pub surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
@@ -60,13 +59,6 @@ impl OutputScreen {
         self.depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, w, h);
         self.logical_size = physical_to_logical((w, h), self.scale_factor);
         self.needs_redraw = true;
-    }
-
-    /// Update this output's smooth camera convergence rate (must be finite and > 0).
-    pub fn set_camera_lerp_rate(&mut self, rate: f32) -> Result<(), String> {
-        validate_camera_lerp_rate(rate)?;
-        self.camera_lerp_rate = rate;
-        Ok(())
     }
 
     /// Advance `camera` smoothly toward `target_camera`; returns `true` if the camera moved.
@@ -208,7 +200,6 @@ impl ScreenSet {
         let win_id = window.id();
 
         let screen = OutputScreen {
-            output_id,
             window,
             surface,
             config,
@@ -283,21 +274,8 @@ impl ScreenSet {
         self.screens.get(&id)
     }
 
-    pub fn get_by_window_mut(&mut self, window_id: WinitWindowId) -> Option<&mut OutputScreen> {
-        let id = self.output_for_window(window_id)?;
-        self.screens.get_mut(&id)
-    }
-
     pub fn output_ids(&self) -> Vec<OutputId> {
         self.screens.keys().copied().collect()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&OutputId, &OutputScreen)> {
-        self.screens.iter()
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&OutputId, &mut OutputScreen)> {
-        self.screens.iter_mut()
     }
 
     pub fn mark_redraw(&mut self, output_id: OutputId) {
@@ -315,8 +293,8 @@ impl ScreenSet {
     }
 
     /// Current camera convergence rate applied to all outputs (and future outputs).
-    #[must_use]
-    pub fn camera_lerp_rate(&self) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn camera_lerp_rate(&self) -> f32 {
         self.camera_lerp_rate
     }
 
@@ -331,7 +309,8 @@ impl ScreenSet {
     }
 
     /// Immediately snap every output's camera to its `target_camera`.
-    pub fn snap_all_cameras(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn snap_all_cameras(&mut self) {
         for screen in self.screens.values_mut() {
             screen.snap_camera();
         }
@@ -383,7 +362,12 @@ pub fn snap_camera_to_target(cur: &mut StageCamera, target: &StageCamera) -> boo
 
 /// Exponentially interpolate `cur` toward `target` over `dt_secs` using [`CAMERA_LERP_RATE`];
 /// returns `true` while moving.
-pub fn smooth_step_camera(cur: &mut StageCamera, target: &StageCamera, dt_secs: f32) -> bool {
+#[cfg(test)]
+pub(crate) fn smooth_step_camera(
+    cur: &mut StageCamera,
+    target: &StageCamera,
+    dt_secs: f32,
+) -> bool {
     smooth_step_camera_with_rate(cur, target, dt_secs, CAMERA_LERP_RATE)
 }
 

@@ -91,7 +91,7 @@ pub struct ControlServer {
     accept_thread: Option<JoinHandle<()>>,
     /// Dropped last (after `Drop` joins `accept_thread`): unlinks `socket_path` iff `(dev, ino)`
     /// matches, then releases the advisory `<socket>.lock` `flock`.
-    bound: BoundSocket,
+    _bound: BoundSocket,
 }
 
 impl ControlServer {
@@ -175,19 +175,8 @@ impl ControlServer {
             #[cfg(test)]
             sub_prune_tx,
             accept_thread: Some(accept_thread),
-            bound,
+            _bound: bound,
         })
-    }
-
-    #[must_use]
-    pub fn socket_path(&self) -> &Path {
-        self.bound.path()
-    }
-
-    /// Whether the background accept thread is still running.
-    #[must_use]
-    pub fn is_accepting(&self) -> bool {
-        self.accept_handle.is_alive()
     }
 
     #[cfg(test)]
@@ -216,8 +205,9 @@ impl ControlServer {
         out
     }
 
-    /// Block for one pending request (useful for dedicated responders and unit tests).
-    pub fn recv_request(&self) -> Result<PendingControlRequest, mpsc::RecvError> {
+    /// Block for one pending request.
+    #[cfg(test)]
+    fn recv_request(&self) -> Result<PendingControlRequest, mpsc::RecvError> {
         self.accept_handle.rearm_if_paused();
         self.requests_rx
             .as_ref()

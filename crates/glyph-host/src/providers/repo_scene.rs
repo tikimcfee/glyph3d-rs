@@ -474,11 +474,6 @@ impl Scene3DProvider {
         &self.repo_dir
     }
 
-    #[must_use]
-    pub fn texture_id(&self) -> u64 {
-        self.texture_id
-    }
-
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
         self.scale_factor = scale_factor.max(0.25);
     }

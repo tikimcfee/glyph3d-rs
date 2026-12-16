@@ -30,7 +30,6 @@ const MAX_TRANSIENT_NOTICE_CHARS: usize = 28;
 /// Accent sRGB colors for event-driven transient HUD notice pills.
 pub const NOTICE_ACTION_ERROR_COLOR: [f32; 4] = [0.96, 0.34, 0.28, 1.0];
 pub const NOTICE_ACTION_WARN_COLOR: [f32; 4] = [0.96, 0.68, 0.24, 1.0];
-pub const NOTICE_ACTION_INFO_COLOR: [f32; 4] = [0.42, 0.74, 1.0, 1.0];
 
 /// Inter-frame delta threshold (milliseconds) above which a frame is counted as jank (`> 20 ms`).
 pub const JANK_THRESHOLD_MS: f64 = 20.0;
@@ -120,8 +119,8 @@ impl FramePhases {
 
     /// Alias for [`Self::cpu_work_ms`] (sum of all non-acquire CPU work phases; use
     /// [`Self::wall_ms`] when swapchain `acquire_ms` should be included).
-    #[must_use]
-    pub fn total_ms(&self) -> f64 {
+    #[cfg(test)]
+    pub(crate) fn total_ms(&self) -> f64 {
         self.cpu_work_ms()
     }
 
@@ -343,14 +342,14 @@ impl StageDiagnostics {
     }
 
     /// Number of diagnostic events currently retained in the ring buffer (`0..=64`).
-    #[must_use]
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.events.len()
     }
 
     /// Whether the diagnostic event ring buffer is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
 }
@@ -508,25 +507,29 @@ impl StageMetrics {
     }
 
     /// Convenience wrapper recording a [`Duration`] in milliseconds into the render-time window.
-    pub fn record_frame(&mut self, frame_duration: Duration) {
+    #[cfg(test)]
+    pub(crate) fn record_frame(&mut self, frame_duration: Duration) {
         self.record_render_ms(frame_duration.as_secs_f64() * 1000.0);
     }
 
     /// Record a frame presentation timestamp for total frame count and rolling 1-second FPS.
-    pub fn record_frame_tick(&mut self, now: Instant) {
+    #[cfg(test)]
+    pub(crate) fn record_frame_tick(&mut self, now: Instant) {
         self.total_frames = self.total_frames.saturating_add(1);
         push_tick(&mut self.frame_ticks, now, MAX_FRAME_TICKS);
     }
 
     /// Record both a frame presentation tick and its CPU render duration in one call.
-    pub fn record_rendered_frame(&mut self, now: Instant, render_duration: Duration) {
+    #[cfg(test)]
+    pub(crate) fn record_rendered_frame(&mut self, now: Instant, render_duration: Duration) {
         self.record_frame(render_duration);
         self.record_frame_tick(now);
     }
 
     /// Record a frame rendered on a specific output so multi-output setups report per-output
     /// refresh FPS (the max across active outputs) instead of summing outputs together.
-    pub fn record_output_frame(
+    #[cfg(test)]
+    pub(crate) fn record_output_frame(
         &mut self,
         output_id: OutputId,
         now: Instant,
@@ -610,32 +613,32 @@ impl StageMetrics {
     }
 
     /// Total frames rendered across all outputs since startup.
-    #[must_use]
-    pub const fn total_frames(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) const fn total_frames(&self) -> u64 {
         self.total_frames
     }
 
     /// Number of legacy render-time samples currently held in the rolling ring buffer (`0..=120`).
-    #[must_use]
-    pub const fn sample_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) const fn sample_count(&self) -> usize {
         self.render_len
     }
 
     /// Number of 7-phase samples currently held in the rolling ring buffer (`0..=512`).
-    #[must_use]
-    pub fn phase_sample_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn phase_sample_count(&self) -> usize {
         self.phase_samples.len()
     }
 
     /// Count of frames with `dt_ms > 20.0` since startup or last `sample_frames(reset=true)`.
-    #[must_use]
-    pub const fn jank20_count(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) const fn jank20_count(&self) -> u64 {
         self.jank20_count
     }
 
     /// Worst-frame attribution (highest `cpu_work_ms`) since startup or last reset.
-    #[must_use]
-    pub const fn worst_frame(&self) -> Option<WorstFrame> {
+    #[cfg(test)]
+    pub(crate) const fn worst_frame(&self) -> Option<WorstFrame> {
         self.worst_frame
     }
 
@@ -780,15 +783,15 @@ impl StageMetrics {
     }
 
     /// Build a complete [`InspectSnapshot`] as of `Instant::now()` with default M5 telemetry.
-    #[must_use]
-    pub fn snapshot(&self, inputs: InspectInputs) -> InspectSnapshot {
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self, inputs: InspectInputs) -> InspectSnapshot {
         self.snapshot_with_telemetry(inputs, InspectTelemetry::default())
     }
 
     /// Build a complete [`InspectSnapshot`] evaluated at an explicit `now` instant with default
     /// M5 telemetry.
-    #[must_use]
-    pub fn snapshot_at(&self, now: Instant, inputs: InspectInputs) -> InspectSnapshot {
+    #[cfg(test)]
+    pub(crate) fn snapshot_at(&self, now: Instant, inputs: InspectInputs) -> InspectSnapshot {
         self.snapshot_at_with_telemetry(now, inputs, InspectTelemetry::default())
     }
 

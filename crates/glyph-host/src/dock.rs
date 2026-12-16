@@ -482,12 +482,6 @@ impl DockController {
         self.config.minimap_visible
     }
 
-    /// Flip docked side (`Left <-> Right`).
-    pub fn flip_side(&mut self) -> DockSide {
-        self.config.side = self.config.side.flipped();
-        self.config.side
-    }
-
     /// Cancel an active resize/move drag (e.g. on `Escape`) and restore the pre-drag width/side.
     /// Returns `true` if a drag was active and cancelled.
     pub fn cancel_drag_revert(&mut self) -> bool {
@@ -804,29 +798,6 @@ impl DockController {
         }
     }
 
-    /// Handle mouse wheel over the dock surface: scrolls the open-surfaces list clamped to the
-    /// exact visible capacity (`max_visible`) and consumes scroll events over the dock so they
-    /// never leak to windows behind it.
-    pub fn on_mouse_wheel(
-        &mut self,
-        screen_px: Vec2,
-        dock_rect: Option<Rect2D>,
-        dy: f32,
-        total_surfaces: usize,
-        max_visible: usize,
-    ) -> bool {
-        self.on_mouse_wheel_in_dock(
-            screen_px,
-            dock_rect,
-            None,
-            dy,
-            total_surfaces,
-            max_visible,
-            0,
-            0,
-        )
-    }
-
     /// Hit-aware mouse wheel handler over the dock sidebar: scrolls `HIDDEN` when the pointer is
     /// over `dock:hidden_list` (or one of its rows), otherwise scrolls `OPEN SURFACES`. Consumes
     /// all scroll events inside `dock_rect` so they never leak to windows behind it.
@@ -1045,7 +1016,7 @@ mod tests {
         assert_eq!(ctrl.config().width, 240.0);
 
         // Right-docked resize: dragging LEFT widens the sidebar.
-        ctrl.flip_side();
+        ctrl.config.side = ctrl.config.side.flipped();
         let right_rect = Rect2D::new(1440.0 - 240.0, 0.0, 240.0, 900.0);
         let ev = ctrl.on_mouse_press(
             out,
@@ -1196,26 +1167,89 @@ mod tests {
         let rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
 
         // Outside dock -> not consumed.
-        assert!(!ctrl.on_mouse_wheel(Vec2::new(400.0, 400.0), Some(rect), -1.0, 12, 10));
+        assert!(!ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(400.0, 400.0),
+            Some(rect),
+            None,
+            -1.0,
+            12,
+            10,
+            0,
+            0
+        ));
 
         // 12 surfaces with 10 visible -> max scroll is strictly 2 (zero dead ticks).
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -4.0, 12, 10));
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(100.0, 400.0),
+            Some(rect),
+            None,
+            -4.0,
+            12,
+            10,
+            0,
+            0
+        ));
         assert_eq!(ctrl.surface_scroll(), 2);
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -4.0, 12, 10));
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(100.0, 400.0),
+            Some(rect),
+            None,
+            -4.0,
+            12,
+            10,
+            0,
+            0
+        ));
         assert_eq!(ctrl.surface_scroll(), 2);
 
         // Single upward tick immediately moves from 2 -> 1 (no dead-zone overshoot).
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 1.0, 12, 10));
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(100.0, 400.0),
+            Some(rect),
+            None,
+            1.0,
+            12,
+            10,
+            0,
+            0
+        ));
         assert_eq!(ctrl.surface_scroll(), 1);
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), 5.0, 12, 10));
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(100.0, 400.0),
+            Some(rect),
+            None,
+            5.0,
+            12,
+            10,
+            0,
+            0
+        ));
         assert_eq!(ctrl.surface_scroll(), 0);
 
         // When all surfaces fit (`total <= max_visible`), scrolling down stays pinned at 0.
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -3.0, 5, 10));
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(100.0, 400.0),
+            Some(rect),
+            None,
+            -3.0,
+            5,
+            10,
+            0,
+            0
+        ));
         assert_eq!(ctrl.surface_scroll(), 0);
 
         // Shrinking the list clamps existing scroll cleanly.
-        assert!(ctrl.on_mouse_wheel(Vec2::new(100.0, 400.0), Some(rect), -4.0, 20, 5));
+        assert!(ctrl.on_mouse_wheel_in_dock(
+            Vec2::new(100.0, 400.0),
+            Some(rect),
+            None,
+            -4.0,
+            20,
+            5,
+            0,
+            0
+        ));
         assert_eq!(ctrl.surface_scroll(), 4);
         ctrl.clamp_scroll(6, 5);
         assert_eq!(ctrl.surface_scroll(), 1);

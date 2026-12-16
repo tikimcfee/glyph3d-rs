@@ -54,8 +54,8 @@ impl LiveKeyRecorder {
     }
 
     /// Currently held physical non-modifier trigger key, if any.
-    #[must_use]
-    pub const fn held_key(&self) -> Option<KeyCode> {
+    #[cfg(test)]
+    pub(crate) const fn held_key(&self) -> Option<KeyCode> {
         self.held_key
     }
 
