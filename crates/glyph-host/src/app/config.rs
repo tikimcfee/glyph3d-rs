@@ -63,7 +63,6 @@ impl StageApp {
         }
         let titlebar_height_changed =
             (next.theme.titlebar_height - self.live_config.theme.titlebar_height).abs() > 1e-3;
-        let dock_changed = next.dock != self.live_config.dock;
         let compose_3d_changed = (next.compose.perspective_yaw_deg
             - self.live_config.compose.perspective_yaw_deg)
             .abs()
@@ -80,9 +79,6 @@ impl StageApp {
             .set_camera_lerp_rate(next.anim.camera_lerp_rate)?;
         self.dock.set_config(next.dock.clone());
         self.sync_dock_layers_all();
-        if dock_changed {
-            self.mark_state_dirty();
-        }
         if compose_3d_changed {
             self.clear_user_orbits();
         }

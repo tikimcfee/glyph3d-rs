@@ -1,6 +1,8 @@
 //! Boot, restore and shutdown: opening outputs, loading and saving the Stage layout.
 
+use super::config::{save_config_unless_rejected, ConfigSave};
 use super::*;
+use crate::dock::DockConfig;
 use crate::terminal_plan::BootPending;
 
 /// Split a `--stage-app` entry into argv (supports shell-style quotes and escapes).
@@ -141,12 +143,6 @@ impl StageApp {
             .as_ref()
             .and_then(|w| w.initial_contents())
         {
-            if StageConfigPatch::from_json_bytes(&initial_cfg)
-                .ok()
-                .is_some_and(|p| p.sets("dock"))
-            {
-                self.dock_config_from_explicit_config = true;
-            }
             self.apply_watched_config_text(&initial_cfg, true);
         }
         let initial_shaders = self
@@ -346,18 +342,64 @@ impl StageApp {
                 self.wm.workspaces.len()
             );
         }
-        if !self.dock_config_from_explicit_config {
-            if let Some(saved_dock) = saved.dock.clone() {
-                if saved_dock.validate().is_ok() {
-                    self.dock.set_config(saved_dock);
-                    self.sync_dock_layers_all();
-                } else {
-                    log::warn!(
-                        "glyph-host: ignoring invalid persisted dock config in {}",
-                        self.state_path.display()
-                    );
+        if let Some(dock) = saved.dock {
+            self.adopt_state_file_dock(dock);
+        }
+    }
+
+    /// A state file from an older Stage holds the dock: when stage.json has no dock of its own,
+    /// it becomes the live dock and moves into stage.json with the next autosave (state files
+    /// no longer carry it).
+    pub(super) fn adopt_state_file_dock(&mut self, dock: DockConfig) {
+        let config_sets_dock = self
+            .watchers
+            .config
+            .as_ref()
+            .and_then(|w| w.initial_contents())
+            .and_then(|bytes| StageConfigPatch::from_json_bytes(&bytes).ok())
+            .is_some_and(|p| p.sets("dock"));
+        if config_sets_dock {
+            return;
+        }
+        if let Err(err) = dock.validate() {
+            log::warn!(
+                "glyph-host: ignoring invalid dock config in {}: {err}",
+                self.state_path.display()
+            );
+            return;
+        }
+        self.dock.set_config(dock);
+        self.sync_dock_layers_all();
+        self.dock_changed();
+    }
+
+    /// The dock's config changed live: stage.json gets it with the next autosave.
+    pub(super) fn dock_changed(&mut self) {
+        self.dock_unsaved = true;
+        self.mark_state_dirty();
+    }
+
+    /// Writes the live config (with the dock) to stage.json; a failure leaves it pending.
+    fn save_dock_to_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        match save_config_unless_rejected(
+            &path,
+            &self.live_config,
+            self.config_file_rejected.as_deref(),
+        ) {
+            Ok(ConfigSave::Saved) => {
+                self.dock_unsaved = false;
+                if let Some(watch) = self.watchers.config.as_mut().filter(|w| w.path() == path) {
+                    watch.record_written_config(&self.live_config);
                 }
             }
+            Ok(ConfigSave::Refused(why)) => {
+                self.dock_unsaved = false;
+                log::warn!("glyph-host: dock not saved: {why}");
+            }
+            Err(err) => log::warn!("glyph-host: failed saving the dock to stage.json: {err}"),
         }
     }
 
@@ -390,7 +432,6 @@ impl StageApp {
             bindings.push(WindowBinding { window_id, kind });
         }
         StageStateFile::new(&self.opts.termd_ns, self.wm.snapshot(), bindings)
-            .with_dock(self.dock.config().clone())
     }
 
     pub(super) fn save_state_now(&mut self) {
@@ -410,6 +451,9 @@ impl StageApp {
     }
 
     pub(super) fn write_stage_state(&mut self) -> bool {
+        if self.dock_unsaved {
+            self.save_dock_to_config();
+        }
         let state = self.build_stage_state();
         match save_stage_state(&self.state_path, &state) {
             Ok(()) => {
@@ -509,4 +553,55 @@ pub(super) fn take_instance_lock(namespace: &str) -> Result<local_sock::SocketLo
         ),
         other => format!("cannot take the Stage lock for namespace {namespace:?}: {other}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use glyph_ui::DockSide;
+
+    use super::*;
+    use crate::app::control::tests::{private_dir, test_app};
+    use crate::live_config::ConfigFileWatcher;
+
+    fn moved_dock() -> DockConfig {
+        DockConfig {
+            side: DockSide::Right,
+            width: 300.0,
+            collapsed: true,
+            minimap_visible: false,
+        }
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).expect("written")).expect("json")
+    }
+
+    #[test]
+    fn an_older_state_files_dock_moves_into_stage_json_on_the_next_save() {
+        let dir = private_dir("dock-adopt");
+        let mut app = test_app(&dir.0);
+        app.booted = true;
+        app.adopt_state_file_dock(moved_dock());
+        assert_eq!(app.dock.config(), &moved_dock());
+        assert_eq!(app.live_config.dock, moved_dock());
+
+        assert!(app.write_stage_state());
+        let config = read_json(&dir.0.join("stage.json"));
+        assert_eq!(config["dock"], serde_json::to_value(moved_dock()).unwrap());
+        assert!(read_json(&dir.0.join("state.json")).get("dock").is_none());
+        assert!(!app.dock_unsaved);
+    }
+
+    #[test]
+    fn a_dock_in_stage_json_wins_over_the_state_files() {
+        let dir = private_dir("dock-config-wins");
+        let config = dir.0.join("stage.json");
+        std::fs::write(&config, br#"{"dock":{"side":"left","width":260.0}}"#).unwrap();
+        let mut app = test_app(&dir.0);
+        app.watchers.config = ConfigFileWatcher::start(config, Arc::new(|| {}));
+        let before = app.dock.config().clone();
+        app.adopt_state_file_dock(moved_dock());
+        assert_eq!(app.dock.config(), &before);
+        assert!(!app.dock_unsaved);
+    }
 }

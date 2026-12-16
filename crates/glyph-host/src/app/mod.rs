@@ -113,7 +113,8 @@ pub struct StageApp {
     animator: WindowAnimator,
     drag: DragController,
     dock: DockController,
-    dock_config_from_explicit_config: bool,
+    /// The user changed the dock since stage.json was last written; the next autosave writes it.
+    dock_unsaved: bool,
     kill_arm: ArmedKillState,
     /// Local `termd_id`s currently being permanently killed so `WmEffect::CloseSurface` does not
     /// log a hide or flash them in `HIDDEN` before the async `send_kill` finishes in `g3d-termd`.
@@ -222,7 +223,7 @@ impl StageApp {
             animator: WindowAnimator::new(),
             drag: DragController::new(),
             dock: DockController::default(),
-            dock_config_from_explicit_config: false,
+            dock_unsaved: false,
             kill_arm: ArmedKillState::new(),
             pending_kill_termd_ids: HashSet::new(),
             autosave: StateAutosave::new(),

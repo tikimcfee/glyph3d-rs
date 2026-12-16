@@ -133,7 +133,7 @@ impl StageApp {
         let ev = self.dock.on_mouse_move(output_id, pt, viewport);
         if ev.config_mutated {
             self.sync_dock_layers_all();
-            self.mark_state_dirty();
+            self.dock_changed();
         }
         if let Some(icon) = ev.cursor {
             self.set_output_cursor(output_id, icon);

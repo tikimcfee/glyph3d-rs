@@ -230,7 +230,7 @@ impl StageApp {
     ) {
         if config_mutated {
             self.sync_dock_layers_all();
-            self.mark_state_dirty();
+            self.dock_changed();
         }
         for action in actions {
             if !matches!(action, DockAction::KillHidden(_))

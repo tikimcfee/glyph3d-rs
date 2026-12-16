@@ -63,8 +63,9 @@ pub struct StageStateFile {
     pub namespace: String,
     pub wm: WmSnapshot,
     pub bindings: Vec<WindowBinding>,
-    /// Optional persisted dock sidebar & minimap state (explicit `--stage-config` takes priority).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read only: older Stages saved the dock here. Boot moves it into stage.json, which owns
+    /// the dock now; it is never written.
+    #[serde(default, skip_serializing)]
     pub dock: Option<DockConfig>,
 }
 
@@ -79,13 +80,6 @@ impl StageStateFile {
             bindings,
             dock: None,
         }
-    }
-
-    /// Attach persisted [`DockConfig`] to this state document.
-    #[must_use]
-    pub fn with_dock(mut self, dock: DockConfig) -> Self {
-        self.dock = Some(dock);
-        self
     }
 }
 
@@ -587,23 +581,30 @@ mod tests {
         // Missing file -> Ok(None).
         assert_eq!(load_stage_state(&path).unwrap(), None);
 
-        let state = sample_state().with_dock(crate::dock::DockConfig {
-            side: glyph_ui::DockSide::Right,
-            width: 300.0,
-            collapsed: true,
-            minimap_visible: false,
-        });
+        let state = sample_state();
         save_stage_state(&path, &state).expect("save");
         let loaded = load_stage_state(&path).expect("load").expect("some");
         assert_eq!(loaded, state);
 
-        // Legacy v1 state JSON without a `dock` key still deserializes cleanly with `dock: None`.
-        let mut legacy = serde_json::to_value(&state).unwrap();
-        legacy.as_object_mut().unwrap().remove("dock");
-        fs::write(&path, legacy.to_string()).unwrap();
-        let loaded_legacy = load_stage_state(&path).expect("load legacy").expect("some");
-        assert_eq!(loaded_legacy.dock, None);
-        save_stage_state(&path, &state).expect("resave");
+        // A state file from an older Stage with a `dock` section still loads, dock included; it
+        // is never written back.
+        let dock = crate::dock::DockConfig {
+            side: glyph_ui::DockSide::Right,
+            width: 300.0,
+            collapsed: true,
+            minimap_visible: false,
+        };
+        let mut older = serde_json::to_value(&state).unwrap();
+        older["dock"] = serde_json::to_value(&dock).unwrap();
+        fs::write(&path, older.to_string()).unwrap();
+        let loaded_older = load_stage_state(&path).expect("load older").expect("some");
+        assert_eq!(loaded_older.dock, Some(dock));
+        save_stage_state(&path, &loaded_older).expect("resave");
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            written.get("dock").is_none(),
+            "the state file no longer carries the dock"
+        );
 
         // No stray temp files remain beside the state file.
         let siblings: Vec<_> = fs::read_dir(path.parent().unwrap())
