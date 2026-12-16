@@ -1883,22 +1883,7 @@ fn reader_loop(
                     return;
                 }
 
-                let verdict = match classify_drop(&drop_err) {
-                    v if v.recoverable && shared.namespace_exiting.load(Ordering::Acquire) => {
-                        let why = shared
-                            .namespace_exit_reason
-                            .lock()
-                            .map(|r| r.clone())
-                            .unwrap_or_default();
-                        DropVerdict {
-                            planned: false,
-                            recoverable: false,
-                            code: Some(code::EXITING.to_owned()),
-                            reason: namespace_left(why.as_deref()),
-                        }
-                    }
-                    verdict => verdict,
-                };
+                let verdict = drop_verdict(&shared, &drop_err);
                 if let Ok(mut writer_guard) = shared.writer.lock() {
                     *writer_guard = None;
                 }
@@ -1914,22 +1899,12 @@ fn reader_loop(
                         && !table.terminals_follow
                 };
                 if !verdict.recoverable || bus_stream_nothing_to_restore {
-                    fail_all_pending(
-                        &shared,
-                        verdict.planned,
-                        verdict.code.as_deref(),
-                        &verdict.reason,
-                        true,
-                    );
-                    let _ = push_event(
-                        &events_tx,
-                        wake.as_ref(),
-                        Event::Disconnected {
-                            restart: verdict.planned,
-                            code: verdict.code,
-                            message: verdict.reason,
-                        },
-                    );
+                    let fatal = DisconnectFatal {
+                        restart: verdict.planned,
+                        code: verdict.code,
+                        message: verdict.reason,
+                    };
+                    end_connection(&shared, &events_tx, wake.as_ref(), fatal);
                     return;
                 }
 
@@ -2011,22 +1986,7 @@ fn reader_loop(
                             fail_all_pending(&shared, false, None, "client closed", true);
                             return;
                         }
-                        fail_all_pending(
-                            &shared,
-                            fatal.restart,
-                            fatal.code.as_deref(),
-                            &fatal.message,
-                            true,
-                        );
-                        let _ = push_event(
-                            &events_tx,
-                            wake.as_ref(),
-                            Event::Disconnected {
-                                restart: fatal.restart,
-                                code: fatal.code,
-                                message: fatal.message,
-                            },
-                        );
+                        end_connection(&shared, &events_tx, wake.as_ref(), fatal);
                         return;
                     }
                 }
@@ -2036,6 +1996,49 @@ fn reader_loop(
         if !route_frame(&shared, frame, &events_tx, wake.as_ref()) {
             return;
         }
+    }
+}
+
+/// Ends the connection for good: every waiting caller and the event stream learn why.
+fn end_connection(
+    shared: &Shared,
+    events_tx: &mpsc::Sender<Event>,
+    wake: &(dyn Fn() + Send),
+    fatal: DisconnectFatal,
+) {
+    let DisconnectFatal {
+        restart,
+        code,
+        message,
+    } = fatal;
+    fail_all_pending(shared, restart, code.as_deref(), &message, true);
+    let _ = push_event(
+        events_tx,
+        wake,
+        Event::Disconnected {
+            restart,
+            code,
+            message,
+        },
+    );
+}
+
+/// [`classify_drop`], except that a namespace that announced its exit is not redialed.
+fn drop_verdict(shared: &Shared, drop_err: &Error) -> DropVerdict {
+    let verdict = classify_drop(drop_err);
+    if !verdict.recoverable || !shared.namespace_exiting.load(Ordering::Acquire) {
+        return verdict;
+    }
+    let why = shared
+        .namespace_exit_reason
+        .lock()
+        .map(|reason| reason.clone())
+        .unwrap_or_default();
+    DropVerdict {
+        planned: false,
+        recoverable: false,
+        code: Some(code::EXITING.to_owned()),
+        reason: namespace_left(why.as_deref()),
     }
 }
 
