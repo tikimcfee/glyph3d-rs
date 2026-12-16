@@ -1655,51 +1655,39 @@ fn perform_bus_stream_dial(sock: &mut UnixStream, host: &str, ns: &str) -> Resul
     }))
 }
 
-/// Connects to `socket_path`, verifies directory ownership/mode and peer UID, runs the optional
-/// `Target::BusStream` `dial` line, and completes the `HELLO` / `WELCOME` handshake.
-fn dial_once(target: &Target, socket_path: &Path, client_name: &str) -> Result<Dialed, Error> {
+/// Connects to `socket_path` after checking who owns its directory, and then who answered.
+fn connect_checked(socket_path: &Path) -> Result<UnixStream, Error> {
     let uid = paths::current_uid();
     paths::check_socket_parent(socket_path, uid)?;
-    let mut sock = UnixStream::connect(socket_path)?;
+    let sock = UnixStream::connect(socket_path)?;
     if let Err(err) = paths::verify_peer_uid(&sock, uid) {
         let _ = sock.shutdown(Shutdown::Both);
         return Err(Error::Io(err));
     }
+    Ok(sock)
+}
 
-    let is_bus = target.bus_stream_target().is_some();
-    let handshake_limit = Some(if is_bus {
-        BUS_DIAL_HANDSHAKE_TIMEOUT
-    } else {
-        Duration::from_secs(5)
-    });
-    let _ = sock.set_read_timeout(handshake_limit);
-    let _ = sock.set_write_timeout(handshake_limit);
-
-    if let Some((_, host, ns)) = target.bus_stream_target() {
-        if let Err(err) = perform_bus_stream_dial(&mut sock, host, ns) {
-            let _ = sock.shutdown(Shutdown::Both);
-            return Err(err);
-        }
-    }
-
+/// Sends `HELLO` and returns the daemon's first frame. A refusal it sent before hanging up wins
+/// over our failed write.
+fn say_hello(
+    sock: &mut UnixStream,
+    decoder: &mut FrameDecoder,
+    client_name: &str,
+) -> Result<Frame, Error> {
     let hello = Hello {
         proto: PROTO,
         client: client_name.to_owned(),
     };
-    let write_res = sock.write_all(&frame::encode_json(ty::HELLO, 0, &hello));
-    let mut decoder = FrameDecoder::default();
-    let read_res = read_next_frame(&mut sock, &mut decoder);
+    let written = sock.write_all(&frame::encode_json(ty::HELLO, 0, &hello));
+    match (read_next_frame(sock, decoder), written) {
+        (Err(err @ Error::Wire(_)), _) => Err(err),
+        (_, Err(write_err)) => Err(Error::Io(write_err)),
+        (first_frame, Ok(())) => first_frame,
+    }
+}
 
-    let _ = sock.set_read_timeout(None);
-    let _ = sock.set_write_timeout(None);
-
-    let first_frame = match (read_res, write_res) {
-        (Ok(frame), Ok(())) => frame,
-        (Err(err @ Error::Wire(_)), _) => return Err(err),
-        (Err(err), Ok(())) => return Err(err),
-        (_, Err(write_err)) => return Err(Error::Io(write_err)),
-    };
-
+/// Checks that `first_frame` is a `WELCOME` this client can talk to, and takes its frame limit.
+fn accept_welcome(first_frame: &Frame, decoder: &mut FrameDecoder) -> Result<Welcome, Error> {
     if first_frame.ty != ty::WELCOME {
         return Err(Error::Protocol(format!(
             "expected WELCOME (0x81), got frame type {:#04x}",
@@ -1717,6 +1705,32 @@ fn dial_once(target: &Target, socket_path: &Path, client_name: &str) -> Result<D
     if welcome.max_frame > 0 {
         decoder.set_max_frame(welcome.max_frame as usize);
     }
+    Ok(welcome)
+}
+
+/// First connection to `target`: the optional `Target::BusStream` `dial` line, then the
+/// `HELLO` / `WELCOME` handshake, all within one time limit.
+fn dial_once(target: &Target, socket_path: &Path, client_name: &str) -> Result<Dialed, Error> {
+    let mut sock = connect_checked(socket_path)?;
+    let bus = target.bus_stream_target();
+    let handshake_limit = Some(if bus.is_some() {
+        BUS_DIAL_HANDSHAKE_TIMEOUT
+    } else {
+        Duration::from_secs(5)
+    });
+    let _ = sock.set_read_timeout(handshake_limit);
+    let _ = sock.set_write_timeout(handshake_limit);
+    if let Some((_, host, ns)) = bus {
+        if let Err(err) = perform_bus_stream_dial(&mut sock, host, ns) {
+            let _ = sock.shutdown(Shutdown::Both);
+            return Err(err);
+        }
+    }
+    let mut decoder = FrameDecoder::default();
+    let first_frame = say_hello(&mut sock, &mut decoder, client_name);
+    let _ = sock.set_read_timeout(None);
+    let _ = sock.set_write_timeout(None);
+    let welcome = accept_welcome(&first_frame?, &mut decoder)?;
     Ok((sock, decoder, welcome))
 }
 
@@ -1735,14 +1749,7 @@ fn dial_for_reconnect(
     if shared.closed_by_client.load(Ordering::Acquire) {
         return Ok(DialOutcome::Closed);
     }
-    let uid = paths::current_uid();
-    paths::check_socket_parent(socket_path, uid)?;
-    let mut sock = UnixStream::connect(socket_path)?;
-    if let Err(err) = paths::verify_peer_uid(&sock, uid) {
-        let _ = sock.shutdown(Shutdown::Both);
-        return Err(Error::Io(err));
-    }
-
+    let mut sock = connect_checked(socket_path)?;
     let ctl = sock.try_clone()?;
     {
         let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
@@ -1766,19 +1773,8 @@ fn dial_for_reconnect(
         Ok(())
     };
 
-    let (write_res, read_res, mut decoder) = match dial_res {
-        Ok(()) => {
-            let hello = Hello {
-                proto: PROTO,
-                client: client_name.to_owned(),
-            };
-            let write_res = sock.write_all(&frame::encode_json(ty::HELLO, 0, &hello));
-            let mut decoder = FrameDecoder::default();
-            let read_res = read_next_frame(&mut sock, &mut decoder);
-            (write_res, read_res, decoder)
-        }
-        Err(dial_err) => (Ok(()), Err(dial_err), FrameDecoder::default()),
-    };
+    let mut decoder = FrameDecoder::default();
+    let first_frame = dial_res.and_then(|()| say_hello(&mut sock, &mut decoder, client_name));
 
     let (closed, redial) = {
         let mut guard = shared.reader_ctl.lock().expect("reader_ctl mutex poisoned");
@@ -1791,58 +1787,23 @@ fn dial_for_reconnect(
         (closed, redial)
     };
 
-    let first_frame = match decide_dial_frame(closed, redial, read_res, write_res)? {
-        Ok(frame) => frame,
-        Err(outcome) => {
-            let _ = sock.shutdown(Shutdown::Both);
-            return Ok(outcome);
-        }
-    };
-
-    if first_frame.ty != ty::WELCOME {
-        return Err(Error::Protocol(format!(
-            "expected WELCOME (0x81), got frame type {:#04x}",
-            first_frame.ty
-        )));
+    if let Some(interrupted) = interrupted_dial(closed, redial) {
+        let _ = sock.shutdown(Shutdown::Both);
+        return Ok(interrupted);
     }
-    let welcome: Welcome = serde_json::from_slice(&first_frame.payload)
-        .map_err(|err| Error::Protocol(format!("WELCOME JSON: {err}")))?;
-    if welcome.proto[0] != PROTO[0] {
-        return Err(Error::Protocol(format!(
-            "unsupported daemon protocol major {}.{}",
-            welcome.proto[0], welcome.proto[1]
-        )));
-    }
-    if welcome.max_frame > 0 {
-        decoder.set_max_frame(welcome.max_frame as usize);
-    }
+    let welcome = accept_welcome(&first_frame?, &mut decoder)?;
     Ok(DialOutcome::Connected(Box::new((sock, decoder, welcome))))
 }
 
-fn decide_dial_frame(
-    closed: bool,
-    redial: bool,
-    read_res: Result<Frame, Error>,
-    write_res: io::Result<()>,
-) -> Result<Result<Frame, DialOutcome>, Error> {
+/// A close or redial that came during the dial wins over whatever the daemon answered: our side
+/// of that socket is already shut down.
+fn interrupted_dial(closed: bool, redial: bool) -> Option<DialOutcome> {
     if closed {
-        return Ok(Err(DialOutcome::Closed));
-    }
-    if redial {
-        return Ok(Err(DialOutcome::Redial));
-    }
-    extract_dial_frame(read_res, write_res).map(Ok)
-}
-
-fn extract_dial_frame(
-    read_res: Result<Frame, Error>,
-    write_res: io::Result<()>,
-) -> Result<Frame, Error> {
-    match (read_res, write_res) {
-        (Ok(frame), Ok(())) => Ok(frame),
-        (Err(err @ (Error::Wire(_) | Error::BusDial(_))), _) => Err(err),
-        (Err(err), Ok(())) => Err(err),
-        (_, Err(write_err)) => Err(Error::Io(write_err)),
+        Some(DialOutcome::Closed)
+    } else if redial {
+        Some(DialOutcome::Redial)
+    } else {
+        None
     }
 }
 
@@ -4151,27 +4112,16 @@ mod tests {
     }
 
     #[test]
-    fn dial_for_reconnect_redial_wins_over_late_welcome_on_shut_down_socket() {
-        let welcome_frame = Frame {
-            ty: ty::WELCOME,
-            flags: 0,
-            stream: 0,
-            payload: serde_json::to_vec(&mock_welcome("inst-race", 2, 0)).unwrap(),
-        };
-        let decision = decide_dial_frame(false, true, Ok(welcome_frame), Ok(())).unwrap();
-        assert!(matches!(decision, Err(DialOutcome::Redial)));
-
-        let closed_decision = decide_dial_frame(
-            true,
-            true,
-            Err(Error::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "eof",
-            ))),
-            Ok(()),
-        )
-        .unwrap();
-        assert!(matches!(closed_decision, Err(DialOutcome::Closed)));
+    fn a_close_wins_over_a_redial_and_both_over_the_daemons_answer() {
+        assert!(matches!(
+            interrupted_dial(true, true),
+            Some(DialOutcome::Closed)
+        ));
+        assert!(matches!(
+            interrupted_dial(false, true),
+            Some(DialOutcome::Redial)
+        ));
+        assert!(interrupted_dial(false, false).is_none());
     }
 
     #[test]
