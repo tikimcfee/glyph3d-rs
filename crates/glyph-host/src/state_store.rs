@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glyph_wm::{WindowId, WmSnapshot, STORE_VERSION};
@@ -56,8 +55,6 @@ impl std::fmt::Display for LoadStateError {
 }
 
 impl std::error::Error for LoadStateError {}
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent Stage WM + provider session state written to disk as v1 JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,8 +173,8 @@ pub fn resolve_state_path(explicit: Option<&Path>, namespace: &str) -> PathBuf {
     }
 }
 
-/// Atomically write `state` to `path` via a unique sibling `.tmp.<pid>` file with `0o600`
-/// permissions (and `0o700` newly created parent directories on Unix), `sync_all()`, and `rename()`.
+/// Write `state` to `path` with [`local_sock::write_atomic`] (`0o600`), creating a missing
+/// parent directory `0o700` and refusing an untrusted one.
 pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), String> {
     if state.version != STAGE_STATE_VERSION {
         return Err(format!(
@@ -188,57 +185,10 @@ pub fn save_stage_state(path: &Path, state: &StageStateFile) -> Result<(), Strin
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         local_sock::ensure_private_dir(parent, "stage state parent")?;
     }
-
-    let payload = serde_json::to_string_pretty(state)
+    let mut payload = serde_json::to_vec_pretty(state)
         .map_err(|e| format!("failed serializing stage state: {e}"))?;
-
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid stage state path {}", path.display()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res: io::Result<()> = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(payload.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed writing temporary stage state {}: {err}",
-            tmp_path.display()
-        ));
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed committing stage state {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-    // Sync the parent directory so the rename is durable across sudden power loss.
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+    payload.push(b'\n');
+    local_sock::write_atomic(path, &payload).map_err(|e| format!("failed saving stage state: {e}"))
 }
 
 /// Rename a malformed state file aside to `<path>.corrupt.<unix_secs>` so a bad edit or crash
@@ -265,20 +215,19 @@ pub fn quarantine_corrupt_state(path: &Path) -> Result<PathBuf, String> {
 
 /// Load a v1 [`StageStateFile`] from `path` with structured error classification.
 ///
-/// Opens non-blockingly without following symlinks, refuses non-regular files and files over
-/// [`MAX_STATE_FILE_BYTES`], and opportunistically sweeps stale sibling `.tmp.*` files.
+/// Reads with [`local_sock::read_bounded`] (regular files up to [`MAX_STATE_FILE_BYTES`], never
+/// blocking on a FIFO) and opportunistically sweeps stale sibling `.tmp.*` files.
 pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, LoadStateError> {
     local_sock::sweep_stale_tmp_files(path, STALE_TMP_AGE);
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
+    let bytes = match local_sock::read_bounded(path, MAX_STATE_FILE_BYTES) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Err(LoadStateError::Corrupt {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            })
+        }
         Err(e) => {
             return Err(LoadStateError::Io {
                 path: path.to_path_buf(),
@@ -286,38 +235,6 @@ pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, 
             })
         }
     };
-    let meta = file.metadata().map_err(|e| LoadStateError::Io {
-        path: path.to_path_buf(),
-        detail: e.to_string(),
-    })?;
-    if !meta.is_file() {
-        return Err(LoadStateError::Io {
-            path: path.to_path_buf(),
-            detail: "state path is not a regular file".to_owned(),
-        });
-    }
-    if meta.len() > MAX_STATE_FILE_BYTES {
-        return Err(LoadStateError::Corrupt {
-            path: path.to_path_buf(),
-            detail: format!(
-                "state file size {} exceeds {MAX_STATE_FILE_BYTES} bytes",
-                meta.len()
-            ),
-        });
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take(MAX_STATE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| LoadStateError::Io {
-            path: path.to_path_buf(),
-            detail: e.to_string(),
-        })?;
-    if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
-        return Err(LoadStateError::Corrupt {
-            path: path.to_path_buf(),
-            detail: format!("state file exceeded {MAX_STATE_FILE_BYTES} bytes during read"),
-        });
-    }
     let text = String::from_utf8(bytes).map_err(|e| LoadStateError::Corrupt {
         path: path.to_path_buf(),
         detail: format!("non-UTF-8 state JSON: {e}"),
@@ -564,7 +481,9 @@ mod tests {
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "glyph-host-state-store-test-{}-{tag}-{seq}",
             std::process::id()

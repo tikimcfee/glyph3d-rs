@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +38,6 @@ const EARLY_EXIT_THRESHOLD_MS: u64 = 5_000;
 /// Cap on buffered `ExitedApp` records waiting for the host to drain via [`AppLauncher::reap`].
 const MAX_PENDING_EXITS: usize = 64;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static APP_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One launchable desktop application discovered from OS application directories.
@@ -775,25 +774,7 @@ pub fn parse_desktop_entry(
 }
 
 fn read_small_text_file(path: &Path, max_bytes: u64) -> Option<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Avoid ever blocking the UI thread on a FIFO named `*.desktop` or `Info.plist`.
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(16 * 1024));
-    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > max_bytes {
-        return None;
-    }
-    String::from_utf8(buf).ok()
+    String::from_utf8(local_sock::read_bounded(path, max_bytes).ok()?).ok()
 }
 
 /// Scan `scan_dirs` for freedesktop `.desktop` application entries (earlier directory wins
@@ -969,15 +950,8 @@ fn stat_scan_dir_mtimes(scan_dirs: &[PathBuf]) -> BTreeMap<String, u64> {
     mtimes
 }
 
-#[cfg(unix)]
-fn dir_dev_ino(dir: &Path) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = fs::symlink_metadata(dir)?;
-    Ok((m.dev(), m.ino()))
-}
-
-/// Read a v1 [`LauncherCacheFile`] from `path` safely (validated private parent, `euid`-owned
-/// regular file, `O_NOFOLLOW | O_NONBLOCK`, bounded size).
+/// Read a v1 [`LauncherCacheFile`] from `path` with [`local_sock::read_bounded`], after
+/// verifying its parent is a private directory (so no other user can place or swap the file).
 pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if matches!(fs::symlink_metadata(parent), Err(ref e) if e.kind() == io::ErrorKind::NotFound)
@@ -987,69 +961,11 @@ pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, Str
         local_sock::verify_existing_private_dir(parent, "launcher cache parent")?;
     }
     local_sock::sweep_stale_tmp_files(path, STALE_TMP_AGE);
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
+    let bytes = match local_sock::read_bounded(path, MAX_CACHE_FILE_BYTES) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "failed opening launcher cache {}: {e}",
-                path.display()
-            ))
-        }
+        Err(e) => return Err(format!("failed reading launcher cache: {e}")),
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed inspecting launcher cache {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "launcher cache {} is not a regular file",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let euid = local_sock::current_euid();
-        if meta.uid() != euid {
-            return Err(format!(
-                "launcher cache {} is owned by uid {} (expected {euid})",
-                path.display(),
-                meta.uid()
-            ));
-        }
-        let mode = meta.permissions().mode();
-        if (mode & 0o022) != 0 {
-            return Err(format!(
-                "launcher cache {} is group/world-writable (mode {:04o})",
-                path.display(),
-                mode & 0o7777
-            ));
-        }
-    }
-    if meta.len() > MAX_CACHE_FILE_BYTES {
-        return Err(format!(
-            "launcher cache {} size {} exceeds {MAX_CACHE_FILE_BYTES} bytes",
-            path.display(),
-            meta.len()
-        ));
-    }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take(MAX_CACHE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed reading launcher cache {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
-        return Err(format!(
-            "launcher cache {} exceeded {MAX_CACHE_FILE_BYTES} bytes during read",
-            path.display()
-        ));
-    }
     let text = String::from_utf8(bytes)
         .map_err(|e| format!("non-UTF-8 launcher cache {}: {e}", path.display()))?;
     let parsed: LauncherCacheFile = serde_json::from_str(&text)
@@ -1064,8 +980,8 @@ pub fn load_launcher_cache(path: &Path) -> Result<Option<LauncherCacheFile>, Str
     Ok(Some(parsed))
 }
 
-/// Atomically write `cache` to `path` via a unique sibling `.tmp.<pid>.<seq>` file created with
-/// `0o600` (`O_CREAT | O_EXCL | O_NOFOLLOW`), `sync_all()`, and `rename()`.
+/// Write `cache` to `path` with [`local_sock::write_atomic`] (`0o600`), creating a missing
+/// parent directory `0o700` and refusing an untrusted one.
 pub fn save_launcher_cache(path: &Path, cache: &LauncherCacheFile) -> Result<(), String> {
     if cache.version != LAUNCHER_CACHE_VERSION {
         return Err(format!(
@@ -1073,88 +989,14 @@ pub fn save_launcher_cache(path: &Path, cache: &LauncherCacheFile) -> Result<(),
             cache.version
         ));
     }
-    let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent_dir {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         local_sock::ensure_private_dir(parent, "launcher cache parent")?;
     }
-    #[cfg(unix)]
-    let expected_parent_id = parent_dir.map(dir_dev_ino).transpose().map_err(|e| {
-        format!(
-            "failed inspecting launcher cache parent {}: {e}",
-            path.display()
-        )
-    })?;
-
-    let payload = serde_json::to_string_pretty(cache)
+    let mut payload = serde_json::to_vec_pretty(cache)
         .map_err(|e| format!("failed serializing launcher cache: {e}"))?;
-
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid launcher cache path {}", path.display()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res: io::Result<()> = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(payload.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed writing temporary launcher cache {}: {err}",
-            tmp_path.display()
-        ));
-    }
-
-    #[cfg(unix)]
-    if let (Some(parent), Some(expected_id)) = (parent_dir, expected_parent_id) {
-        let now_id = dir_dev_ino(parent).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!(
-                "failed re-verifying launcher cache parent {}: {e}",
-                parent.display()
-            )
-        })?;
-        if now_id != expected_id
-            || local_sock::verify_existing_private_dir(parent, "launcher cache parent").is_err()
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "launcher cache parent {} changed during write",
-                parent.display()
-            ));
-        }
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed committing launcher cache {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+    payload.push(b'\n');
+    local_sock::write_atomic(path, &payload)
+        .map_err(|e| format!("failed saving launcher cache: {e}"))
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -2536,7 +2378,8 @@ mod tests {
     use super::*;
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "glyph-host-launcher-test-{}-{tag}-{seq}",
             std::process::id()
@@ -2950,7 +2793,7 @@ NoDisplay=true
             "isolate_app_argv must reject ancestor symlink to world-writable target"
         );
 
-        // 4. Group-writable leaf directory and group-writable cache file MUST be rejected.
+        // 4. Group-writable leaf directory MUST be rejected on save and on load.
         let gw_leaf = root.join("gw-leaf");
         fs::create_dir_all(&gw_leaf).unwrap();
         fs::set_permissions(&gw_leaf, fs::Permissions::from_mode(0o720)).unwrap();
@@ -2959,12 +2802,12 @@ NoDisplay=true
             "group-writable leaf directory must be rejected"
         );
         let private_leaf = root.join("private-leaf");
-        let gw_cache = private_leaf.join("apps-v1.json");
-        save_launcher_cache(&gw_cache, &cache).expect("save in private leaf");
-        fs::set_permissions(&gw_cache, fs::Permissions::from_mode(0o620)).unwrap();
+        let private_cache = private_leaf.join("apps-v1.json");
+        save_launcher_cache(&private_cache, &cache).expect("save in private leaf");
+        fs::set_permissions(&private_leaf, fs::Permissions::from_mode(0o770)).unwrap();
         assert!(
-            load_launcher_cache(&gw_cache).is_err(),
-            "group-writable cache file must be rejected"
+            load_launcher_cache(&private_cache).is_err(),
+            "cache under a group-writable parent must be rejected"
         );
 
         // 5. Fail-closed profile isolation: a symlink or regular file at `<profile_root>/firefox`

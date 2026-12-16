@@ -15,7 +15,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -32,8 +31,6 @@ glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,wgpu=inf
 
 /// Single-step boot rotation threshold (`5 MiB`) for persistent Stage session logs.
 pub const MAX_STAGE_LOG_BYTES: u64 = 5 * 1024 * 1024;
-
-static CRASH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Active Stage logging paths initialized at startup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,60 +354,15 @@ fn panic_payload_str<'a>(info: &'a PanicHookInfo<'_>) -> Option<&'a str> {
     }
 }
 
-/// Write `report` atomically to `crash_path` (`0o600`, `O_NOFOLLOW`, tmp-file + rename).
+/// Write `report` to `crash_path` with [`local_sock::write_atomic`] (`0o600`, never through a
+/// symlink).
 pub fn write_crash_report_atomic(
     crash_path: &Path,
     report: &str,
     private_state_dir: Option<&Path>,
 ) -> io::Result<()> {
     ensure_parent_dir_for_log(crash_path, private_state_dir)?;
-    if let Ok(meta) = std::fs::symlink_metadata(crash_path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing symlink crash report path: {}",
-                    crash_path.display()
-                ),
-            ));
-        }
-    }
-    let base_name = crash_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid crash report path"))?;
-    let seq = CRASH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path =
-        crash_path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res: io::Result<()> = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(report.as_bytes())?;
-        f.flush()?;
-        let _ = f.sync_data();
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, crash_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    local_sock::write_atomic(crash_path, report.as_bytes())
 }
 
 fn append_crash_report(session_log: &Path, report: &str) {
@@ -567,6 +519,7 @@ mod tests {
 
     impl TempDir {
         fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
             static SEQ: AtomicU64 = AtomicU64::new(1);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
