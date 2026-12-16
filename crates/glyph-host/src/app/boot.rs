@@ -2,6 +2,8 @@
 
 use super::config::{save_config_unless_rejected, ConfigSave};
 use super::*;
+use term_session::Target;
+
 use crate::dock::DockConfig;
 use crate::terminal_plan::BootPending;
 
@@ -158,14 +160,20 @@ impl StageApp {
         self.load_initial_ui_plugin();
 
         // Persisted state decides which terminals reopen; detached ones stay under HIDDEN.
-        let preloaded_state = self.load_persisted_state_for_boot();
+        let mut preloaded_state = self.load_persisted_state_for_boot();
+        if let Some(saved) = preloaded_state.as_mut() {
+            saved.read_groups_as(&self.opts.termd_ns);
+        }
+        let start_group = Some(self.opts.termd_ns.clone());
         let saved_termd_ids: Option<HashSet<String>> = preloaded_state.as_ref().and_then(|saved| {
             (saved.namespace == self.opts.termd_ns).then(|| {
                 saved
                     .bindings
                     .iter()
                     .filter_map(|b| match &b.kind {
-                        WindowBindingKind::Terminal { termd_id, .. } => Some(termd_id.clone()),
+                        WindowBindingKind::Terminal { termd_id, ns, .. } if *ns == start_group => {
+                            Some(termd_id.clone())
+                        }
                         _ => None,
                     })
                     .collect()
@@ -190,9 +198,21 @@ impl StageApp {
                 .as_ref()
                 .map(|ids| ids.iter().cloned().collect());
             for binding in &saved.bindings {
-                if let WindowBindingKind::Terminal { termd_id, title } = &binding.kind {
+                if let WindowBindingKind::Terminal {
+                    termd_id,
+                    title,
+                    ns: Some(ns),
+                } = &binding.kind
+                {
+                    let target = if *ns == self.opts.termd_ns {
+                        local.clone()
+                    } else {
+                        let target = Target::namespace(ns.as_str());
+                        self.terms.dir.watch(&target);
+                        target
+                    };
                     let _ = self.open_terminal_window(
-                        local.clone(),
+                        target,
                         termd_id.clone(),
                         Some(title.clone()),
                         "connecting to g3d-termd",
@@ -318,8 +338,8 @@ impl StageApp {
         for (&win_id, win) in &self.wm.windows {
             match self.providers.get(&win.surface) {
                 Some(HostProvider::Terminal(t)) => {
-                    if let Some(tid) = t.termd_id() {
-                        live_terminals.push((win_id, tid.to_owned()));
+                    if let (Some(ns), Some(tid)) = (local_group(t.target()), t.termd_id()) {
+                        live_terminals.push((win_id, ns.to_owned(), tid.to_owned()));
                     }
                 }
                 Some(HostProvider::Scene3D(s)) => {
@@ -413,10 +433,11 @@ impl StageApp {
         for (&window_id, win) in &self.wm.windows {
             let kind = match self.providers.get(&win.surface) {
                 Some(HostProvider::Terminal(t)) => {
-                    if let Some(termd_id) = t.termd_id() {
+                    if let (Some(ns), Some(termd_id)) = (local_group(t.target()), t.termd_id()) {
                         WindowBindingKind::Terminal {
                             termd_id: termd_id.to_owned(),
                             title: win.title.clone(),
+                            ns: Some(ns.to_owned()),
                         }
                     } else {
                         WindowBindingKind::Ephemeral {
@@ -547,6 +568,14 @@ impl StageApp {
             screen.snap_camera();
         }
         Ok(out_id)
+    }
+}
+
+/// The local group (termd namespace) a terminal window's target names; `None` for a remote one.
+fn local_group(target: &Target) -> Option<&str> {
+    match target {
+        Target::Namespace(ns) | Target::NamespaceIn { ns, .. } => Some(ns),
+        Target::Socket(_) | Target::BusStream { .. } => None,
     }
 }
 

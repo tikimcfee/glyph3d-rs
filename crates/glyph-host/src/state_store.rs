@@ -87,6 +87,15 @@ impl StageStateFile {
             known_terminals: None,
         }
     }
+
+    /// Gives every terminal entry without a group the group Stage started in, `start`.
+    pub fn read_groups_as(&mut self, start: &str) {
+        for binding in &mut self.bindings {
+            if let WindowBindingKind::Terminal { ns: ns @ None, .. } = &mut binding.kind {
+                *ns = Some(start.to_owned());
+            }
+        }
+    }
 }
 
 /// Mapping from a saved WM [`WindowId`] to the session/resource it displayed.
@@ -99,9 +108,22 @@ pub struct WindowBinding {
 /// Persistent identity of a window's backing provider across restarts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowBindingKind {
-    Terminal { termd_id: String, title: String },
-    Repo3D { path: PathBuf, title: String },
-    Ephemeral { app_id: String, title: String },
+    Terminal {
+        termd_id: String,
+        title: String,
+        /// The group (termd namespace) the terminal lives in. An entry from an older Stage has
+        /// none; [`StageStateFile::read_groups_as`] reads it as the group Stage started in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ns: Option<String>,
+    },
+    Repo3D {
+        path: PathBuf,
+        title: String,
+    },
+    Ephemeral {
+        app_id: String,
+        title: String,
+    },
 }
 
 /// Sanitize a namespace into a file-name component: `[A-Za-z0-9._-]`, no `..`, no leading or
@@ -288,7 +310,7 @@ pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, 
 #[must_use]
 pub fn match_restored_windows(
     saved: &StageStateFile,
-    live_terminals: &[(WindowId, String)],
+    live_terminals: &[(WindowId, String, String)],
     live_repos: &[(WindowId, PathBuf)],
 ) -> BTreeMap<WindowId, WindowId> {
     let mut remap: BTreeMap<WindowId, WindowId> = BTreeMap::new();
@@ -300,11 +322,10 @@ pub fn match_restored_windows(
             continue;
         }
         match &binding.kind {
-            WindowBindingKind::Terminal { termd_id, .. } => {
-                if let Some(&(live_id, _)) = live_terminals
-                    .iter()
-                    .find(|(lid, tid)| tid == termd_id && !claimed_live.contains(lid))
-                {
+            WindowBindingKind::Terminal { termd_id, ns, .. } => {
+                if let Some(&(live_id, _, _)) = live_terminals.iter().find(|(lid, lns, tid)| {
+                    tid == termd_id && ns.as_ref() == Some(lns) && !claimed_live.contains(lid)
+                }) {
                     claimed_live.insert(live_id);
                     remap.insert(binding.window_id, live_id);
                 }
@@ -481,6 +502,7 @@ mod tests {
                     kind: WindowBindingKind::Terminal {
                         termd_id: "term-alpha".to_owned(),
                         title: "shell".to_owned(),
+                        ns: None,
                     },
                 },
                 WindowBinding {
@@ -660,12 +682,18 @@ mod tests {
             kind: WindowBindingKind::Terminal {
                 termd_id: "term-alpha".to_owned(),
                 title: "dup".to_owned(),
+                ns: Some("rs-stage".to_owned()),
             },
         });
+        // The first entry is from an older Stage, without a group: it is in the start group.
+        state.read_groups_as("rs-stage");
 
+        let group = |g: &str| g.to_owned();
         let live_terms = vec![
-            (WindowId(100), "term-other".to_owned()),
-            (WindowId(101), "term-alpha".to_owned()),
+            (WindowId(100), group("rs-stage"), "term-other".to_owned()),
+            // The same id in another group is another terminal.
+            (WindowId(102), group("elsewhere"), "term-alpha".to_owned()),
+            (WindowId(101), group("rs-stage"), "term-alpha".to_owned()),
         ];
         let live_repos = vec![(WindowId(202), PathBuf::from("/workspace/demo"))];
 
