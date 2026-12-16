@@ -6,12 +6,11 @@ description = "The local bus's control.sock client and the Fleet driver (one age
 
 [features]
 # `fake_bus`: an in-process control.sock/stream.sock stand-in for host and integration tests.
-test-support = ["dep:libc"]
+test-support = []
 
 [dependencies]
 agent-manager-core = { workspace = true }
 agent-wire = { workspace = true }
-libc = { version = "0.2", optional = true }
 local-sock = { path = "../local-sock" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 log = "0.4"

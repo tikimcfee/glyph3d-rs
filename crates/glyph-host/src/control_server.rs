@@ -787,7 +787,6 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
 mod tests {
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
@@ -1009,6 +1008,28 @@ mod tests {
         );
     }
 
+    /// Leaves a socket file at `path` as a dead server does: bound, closed, never listening.
+    fn bind_without_listening(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: plain socket calls on a descriptor this function owns and closes; the address
+        // is zeroed and `bytes` (checked shorter than `sun_path`) is copied into it.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket");
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            assert!(bytes.len() < addr.sun_path.len(), "socket path too long");
+            for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
+                *d = *b as libc::c_char;
+            }
+            let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            let rc = libc::bind(fd, std::ptr::addr_of!(addr).cast(), len);
+            libc::close(fd);
+            assert_eq!(rc, 0, "bind {}", path.display());
+        }
+    }
+
     #[test]
     fn bind_refuses_regular_file_and_active_socket_and_enforces_0600_mode_and_stale_takeover() {
         let tmp = TempDir::new("bind");
@@ -1046,13 +1067,16 @@ mod tests {
         drop(s1);
         assert!(!sock.exists());
 
-        // Stale socket left on disk with no active listener is replaced cleanly under flock.
-        let stale_listener = UnixListener::bind(&sock).expect("create stale socket");
-        drop(stale_listener);
-        assert!(sock.exists());
-        let s2 = ControlServer::bind(&sock, Arc::clone(&wake)).expect("take over stale socket");
+        // A stale socket left on disk with no listener is replaced cleanly under flock. It is
+        // made at a path this process never locked, bound but never listening: a child another
+        // test forks holds copies of this process's descriptors until it execs, and a copy of a
+        // dropped listener (or of `s1`'s lock) would make the socket look live.
+        let stale = tmp.join("stale.sock");
+        bind_without_listening(&stale);
+        assert!(stale.exists());
+        let s2 = ControlServer::bind(&stale, Arc::clone(&wake)).expect("take over stale socket");
         drop(s2);
-        assert!(!sock.exists());
+        assert!(!stale.exists());
     }
 
     #[test]
