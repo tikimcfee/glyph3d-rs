@@ -2,7 +2,7 @@
 //!
 //! Tracks `(atlas_slot, width_px, height_px)` entries packed into a single 2D coverage texture
 //! (`R8Unorm` on GPU) with a transparent gutter around every tile so linear filtering never bleeds
-//! across neighboring glyphs. Renderers (`glyph-compose`, and optionally `wall-render`) drain
+//! across neighboring glyphs. Renderers such as `glyph-compose` drain
 //! [`GlyphCacheAtlas::take_bakes`] each frame and rasterize only the newly missed tiles using the
 //! analytic Slug shader as the single source of truth for coverage.
 
@@ -198,9 +198,15 @@ impl GlyphCacheAtlas {
         {
             return false;
         }
-        let pad = self.gutter.saturating_mul(2);
-        let padded_w = key.width_px.saturating_add(pad);
-        let padded_h = key.height_px.saturating_add(pad);
+        let Some(pad) = self.gutter.checked_mul(2) else {
+            return false;
+        };
+        let (Some(padded_w), Some(padded_h)) = (
+            key.width_px.checked_add(pad),
+            key.height_px.checked_add(pad),
+        ) else {
+            return false;
+        };
         padded_w <= self.width && padded_h <= self.height
     }
 
@@ -448,5 +454,33 @@ mod tests {
         assert_eq!(atlas.epoch(), e0);
         assert!(atlas.is_empty());
         assert!(!atlas.take_bakes().has_work());
+    }
+
+    #[test]
+    fn rejects_u16_overflow_without_clearing_existing_entries() {
+        let mut atlas = GlyphCacheAtlas::with_caps(u16::MAX, u16::MAX, 1, u16::MAX, u16::MAX);
+        let good = GlyphCacheKey {
+            slot: 1,
+            width_px: 10,
+            height_px: 20,
+        };
+        assert!(atlas.get_or_insert(good).is_some());
+        let _ = atlas.take_bakes();
+        let e0 = atlas.epoch();
+
+        let overflow_w = GlyphCacheKey {
+            slot: 2,
+            width_px: u16::MAX,
+            height_px: 20,
+        };
+        assert!(!atlas.accepts(overflow_w));
+        assert_eq!(atlas.get_or_insert(overflow_w), None);
+        assert_eq!(
+            atlas.epoch(),
+            e0,
+            "overflowing key must not wrap/clear the atlas"
+        );
+        assert_eq!(atlas.len(), 1);
+        assert!(atlas.get(good).is_some());
     }
 }

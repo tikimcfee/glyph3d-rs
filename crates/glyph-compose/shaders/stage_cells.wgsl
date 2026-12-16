@@ -14,8 +14,7 @@
 //                   as u16-in-u32 normalised to the glyph's cell (x over one advance, y from
 //                   descender 0 to ascender 1, Y UP, `assets/atlas/FORMAT.md`), sorted by
 //                   descending `max_x` (H-bands) or `max_y` (V-bands) for early-out.
-// Coverage is the analytic two-axis Slug evaluation (`wall_cells.wgsl`), non-zero winding
-// via abs(coverage).
+// Coverage is the analytic two-axis Slug evaluation, non-zero winding via abs(coverage).
 //
 // Instance rects are in "grid units" scaled by `draw.aux.xy` and offset by `draw.rect.xy`
 // (terminals: one unit = one cell; UI text: one unit = one logical px), so a terminal's
@@ -120,7 +119,7 @@ fn rot90(v: vec2<f32>) -> vec2<f32> {
 }
 
 // Analytic quadratic Bezier coverage along the +X ray over pixel window [lo, lo + 1/inv_w]
-// (identical to wall_cells.wgsl's compute_coverage).
+// Analytic two-axis Slug horizontal ray-crossing coverage for one quadratic Bezier curve.
 fn compute_coverage(lo: f32, inv_w: f32, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
     let all_above = p0.y > 0.0 && p1.y > 0.0 && p2.y > 0.0;
     let all_below = p0.y < 0.0 && p1.y < 0.0 && p2.y < 0.0;

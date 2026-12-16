@@ -1,4 +1,4 @@
-//! 4×4 banded Slug curve encoder and CPU backing buffers shared by `wall-render` and `glyph-compose`.
+//! 4×4 banded Slug curve encoder and CPU backing buffers for `glyph-compose`.
 //!
 //! Re-encodes un-banded `FontAtlas` quadratic Bezier curves (2 `RGBA32Uint` texels per curve)
 //! into a 1-texel-per-curve (16 B) 4-horizontal / 4-vertical banded layout with tight outward-rounded
@@ -47,8 +47,8 @@ impl BandedDirty {
 
 /// CPU-side backing buffers for the 4×4 banded Slug `curves` and `glyphmap` `RGBA32Uint` textures.
 ///
-/// Both `wall-render` and `glyph-compose` sync newly encoded [`FontAtlas`] slots into this buffer
-/// and upload only the returned [`BandedDirty`] spans to their own GPU textures.
+/// Renderers such as `glyph-compose` sync newly encoded [`FontAtlas`] slots into this buffer
+/// and upload only the returned [`BandedDirty`] spans to their GPU textures.
 pub struct BandedSlugBuffer {
     curve_data: Vec<u32>,
     curve_rows: u32,
