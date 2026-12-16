@@ -4,8 +4,8 @@
 use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
 use crate::terminal_plan::{
-    arm_holds, group_rows, note_known_local, note_live, plan, route_done, settle_asked, skip_asked,
-    BootPending, GroupRow, GroupState, Step, WindowView,
+    arm_holds, group_rows, groups_let_go, note_known_local, note_live, plan, route_done,
+    settle_asked, skip_asked, BootPending, GroupRow, GroupState, Step, WindowView,
 };
 use term_session::{HubOptions, NsState, Target};
 
@@ -56,6 +56,8 @@ pub(super) struct StageTerminals {
     live_since: HashMap<Target, u64>,
     /// Windows opened without focus and not focused since: marked `new` in the dock.
     pub(super) unseen: HashSet<SurfaceId>,
+    /// Groups a window of this Stage holds a terminal in: the directory keeps them until let go.
+    held: HashSet<Target>,
     /// Whether the user last left each group folded, by [`group_key`]; the state file keeps it.
     /// A group never touched is open when it is the start group, folded otherwise.
     pub(super) folds: BTreeMap<String, bool>,
@@ -83,6 +85,7 @@ impl StageTerminals {
             live_since: HashMap::new(),
             folds: BTreeMap::new(),
             unseen: HashSet::new(),
+            held: HashSet::new(),
             instance_lock: None,
         }
     }
@@ -584,6 +587,17 @@ impl StageApp {
         // A window closed before it was ever focused is no longer new.
         let providers = &self.providers;
         self.terms.unseen.retain(|sid| providers.contains_key(sid));
+        let held: HashSet<Target> = providers
+            .values()
+            .filter_map(|p| match p {
+                HostProvider::Terminal(t) => Some(t.target().clone()),
+                _ => None,
+            })
+            .collect();
+        for target in groups_let_go(&self.terms.held, &held, &self.terms.local) {
+            self.terms.dir.release(target);
+        }
+        self.terms.held = held;
         changed
     }
 

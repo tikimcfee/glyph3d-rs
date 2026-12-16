@@ -346,9 +346,33 @@ pub fn group_rows(
     rows
 }
 
+/// The groups to let go of: held by a window before, by none now, and not the start group (the
+/// directory follows that one for Stage's whole life).
+pub fn groups_let_go<'a>(
+    before: &'a HashSet<Target>,
+    now: &'a HashSet<Target>,
+    local: &'a Target,
+) -> impl Iterator<Item = &'a Target> + 'a {
+    before
+        .iter()
+        .filter(move |t| !now.contains(*t) && *t != local)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_is_let_go_when_its_last_window_closes_but_never_the_start_group() {
+        let local = Target::namespace("default");
+        let other = Target::namespace("try");
+        let before: HashSet<Target> = [local.clone(), other.clone()].into();
+        let now: HashSet<Target> = HashSet::new();
+        let gone: Vec<&Target> = groups_let_go(&before, &now, &local).collect();
+        assert_eq!(gone, vec![&other]);
+        let still: HashSet<Target> = [other.clone()].into();
+        assert_eq!(groups_let_go(&before, &still, &local).count(), 0);
+    }
     use std::collections::BTreeMap;
     use term_session::TermInfo;
 
