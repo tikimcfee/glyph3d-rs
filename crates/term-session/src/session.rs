@@ -748,24 +748,8 @@ impl TerminalSession {
         self.meta.last_writer.as_ref()
     }
 
-    pub fn state_cursor(&self) -> Option<&StateCursor> {
-        self.meta.state_cursor.as_ref()
-    }
-
-    pub fn state_event(&self) -> Option<&StateEvent> {
-        self.meta.state_event.as_ref()
-    }
-
     pub fn created_at(&self) -> Option<u64> {
         self.meta.created_at
-    }
-
-    pub fn cached_lease(&self) -> Option<&CachedLease> {
-        self.meta.cached_lease.as_ref()
-    }
-
-    pub fn was_durable_owner(&self) -> bool {
-        self.meta.was_durable_owner
     }
 
     pub fn is_awaiting_unsuspend_state(&self) -> bool {
@@ -1034,12 +1018,6 @@ impl TerminalSession {
 
     pub fn paste(&self, text: &str) -> Result<(), Error> {
         self.hub.termd_handle().paste(self.handle, text)
-    }
-
-    pub fn paste_checked(&self, text: &str, allow_unsafe: bool) -> Result<(), Error> {
-        self.hub
-            .termd_handle()
-            .paste_checked(self.handle, text, allow_unsafe)
     }
 
     pub fn mouse(&self, mouse: &Mouse) -> Result<(), Error> {
@@ -1595,7 +1573,6 @@ fn session_worker_loop(
         batch.clear();
         let alive = inbox.drain_batch(&mut batch, policy.feed_quantum_bytes);
         if shared.resize_asked.swap(false, Ordering::AcqRel) {
-            crate::trace::note(&session_id, || "ask resize".to_string());
             coalescer.note_resize(Instant::now());
             text_at_resize = current_text_weight(cells_active, &working_screen, &vt_mutex);
             output_since_resize_ask = false;
@@ -1777,7 +1754,6 @@ fn session_worker_loop(
                             cells_state.reset();
                             cells_fill.take();
                         }
-                        crate::trace::note(&session_id, || crate::trace::describe_output(&bytes));
                         parsed_this_batch += bytes.len() as u64;
                         let in_frame_before = vt_mutex
                             .lock()
@@ -1809,9 +1785,6 @@ fn session_worker_loop(
                         if !may_paint {
                             continue;
                         }
-                        crate::trace::note(&session_id, || {
-                            format!("repaint {cols}x{rows} view={view} {}B", bytes.len())
-                        });
                         if cells_active {
                             // A downgrade reconnect resubscribed this handle raw.
                             cells_active = false;
@@ -1898,16 +1871,6 @@ fn session_worker_loop(
                         if !full && !conn_state.is_live() {
                             continue;
                         }
-                        crate::trace::note(&session_id, || {
-                            format!(
-                                "cells {}x{} full={full} view={} rows={} {}B",
-                                frame.header.cols,
-                                frame.header.rows,
-                                frame.header.is_view(),
-                                frame.rows.len(),
-                                payload.len()
-                            )
-                        });
                         // A FULL is a lifecycle boundary (published at once, like a `REPAINT`)
                         // when it ends a reconnect, a resync or the first subscribe, enters,
                         // moves or leaves scrollback, or changes the size. A daemon also sends
@@ -2032,7 +1995,6 @@ fn session_worker_loop(
                         if state_events_active {
                             continue;
                         }
-                        crate::trace::note(&session_id, || format!("size {cols}x{rows}"));
                         let (grew_primary, on_alt) = {
                             let mut vt = vt_mutex.lock().expect("vt mutex poisoned");
                             let prev_cols = vt.cols();
@@ -2162,7 +2124,6 @@ fn session_worker_loop(
                         coalescer.mark_dirty();
                     }
                     Event::Lagged { .. } => {
-                        crate::trace::note(&session_id, || "lagged".to_string());
                         if cells_active {
                             cells_state.on_lagged();
                         }

@@ -185,7 +185,7 @@ impl TerminalDirectory {
 
     /// Starts following `target` (idempotent). Never starts a daemon.
     pub fn watch(&self, target: &Target) {
-        let key = key(target);
+        let key = target.clone();
         watch(&self.shared, &key);
         if let Some(place) = self.shared.lock().places.get_mut(&key) {
             place.pinned = true;
@@ -255,7 +255,7 @@ impl TerminalDirectory {
     pub fn set_remote_groups(&self, socket: &Path, host: &str, groups: &[String]) {
         let found: BTreeSet<Target> = groups
             .iter()
-            .map(|ns| key(&Target::bus_stream(socket, host, ns)))
+            .map(|ns| Target::bus_stream(socket, host, ns))
             .collect();
         for target in &found {
             watch(&self.shared, target);
@@ -271,7 +271,7 @@ impl TerminalDirectory {
     /// then the daemon. Off the caller's thread; the snapshot changes as the daemon goes.
     /// `Err` when the group is not live.
     pub fn stop(&self, target: &Target) -> Result<(), String> {
-        let key = key(target);
+        let key = target.clone();
         let hub = {
             let st = self.shared.lock();
             st.places.get(&key).and_then(|p| p.hub.clone())
@@ -317,7 +317,7 @@ impl TerminalDirectory {
 
     /// Queues a kill of terminal `id`; the list changes when termd reports it closed.
     pub fn kill(&self, target: &Target, id: &str) -> Result<(), String> {
-        let key = key(target);
+        let key = target.clone();
         let hub = (self.shared.lock().places.get(&key)).and_then(|p| p.hub.clone());
         match hub {
             Some(hub) if hub.is_writable() => {
@@ -392,7 +392,7 @@ impl TerminalDirectory {
     }
 
     fn request(&self, target: &Target, job: Job) -> Ticket {
-        let key = key(target);
+        let key = target.clone();
         watch(&self.shared, &key);
         let ticket = {
             let mut st = self.shared.lock();
@@ -442,22 +442,6 @@ impl Drop for TerminalDirectory {
         // Without a wake handle each controller's watcher reports `Closed`.
         drop(nudges);
         drop(links);
-    }
-}
-
-/// The map key for `target`: host names are case-insensitive.
-fn key(target: &Target) -> Target {
-    match target {
-        Target::BusStream {
-            socket_path,
-            host,
-            ns,
-        } => Target::BusStream {
-            socket_path: socket_path.clone(),
-            host: host.to_ascii_lowercase(),
-            ns: ns.clone(),
-        },
-        other => other.clone(),
     }
 }
 
