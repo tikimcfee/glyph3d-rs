@@ -48,14 +48,52 @@ pub enum Kind {
     },
 }
 
-/// The accepted values of a float setting, which both validation and the Settings window use.
+/// The values a float setting takes. stage.json may hold anything in `min..=max` (above `min`
+/// when `min_exclusive`); the Settings editor steps and takes typed values within the narrower
+/// `edit_min..=edit_max`, and shows a value outside it as it is.
 #[derive(Clone, Copy, Debug)]
 pub struct Range {
     pub min: f32,
     pub max: f32,
+    pub min_exclusive: bool,
+    pub edit_min: f32,
+    pub edit_max: f32,
     /// One stepper click.
     pub step: f32,
     pub unit: &'static str,
+}
+
+impl Range {
+    /// Accept `min..=max` in stage.json, beyond what the editor offers.
+    const fn accept(self, min: f32, max: f32) -> Self {
+        Self {
+            min,
+            max,
+            min_exclusive: false,
+            ..self
+        }
+    }
+
+    /// Accept anything above `min` up to `max` in stage.json.
+    const fn above(self, min: f32, max: f32) -> Self {
+        Self {
+            min,
+            max,
+            min_exclusive: true,
+            ..self
+        }
+    }
+
+    /// Whether stage.json may hold `v`.
+    #[must_use]
+    pub fn accepts(&self, v: f32) -> bool {
+        let above_min = if self.min_exclusive {
+            v > self.min
+        } else {
+            v >= self.min
+        };
+        v.is_finite() && above_min && v <= self.max
+    }
 }
 
 /// One value of an enum setting.
@@ -72,10 +110,15 @@ pub const WM_MOD_KEY: &str = "keybinds.wm_mod";
 const THEME_PRESETS: [&str; 3] = ["dark", "high_contrast", "warm"];
 const CENTERINGS: [Centering; 3] = [Centering::Never, Centering::OnOverflow, Centering::Always];
 
+/// A range the editor and stage.json share; widen what stage.json accepts with
+/// [`Range::accept`] or [`Range::above`].
 const fn range(min: f32, max: f32, step: f32, unit: &'static str) -> Range {
     Range {
         min,
         max,
+        min_exclusive: false,
+        edit_min: min,
+        edit_max: max,
         step,
         unit,
     }
@@ -248,7 +291,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Spacing between neighboring columns and stacked panes",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 200.0, 2.0, "px"),
+            range: range(0.0, 200.0, 2.0, "px").accept(0.0, 1e5),
             get: |c| c.wm.gap,
             set: |c, v| c.wm.gap = v,
         },
@@ -259,7 +302,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Outer margin around the workspace tiled strip",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 200.0, 2.0, "px"),
+            range: range(0.0, 200.0, 2.0, "px").accept(0.0, 1e5),
             get: |c| c.wm.pad,
             set: |c, v| c.wm.pad = v,
         },
@@ -270,7 +313,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Vertical gap between stacked workspaces in 3D/overview",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 2000.0, 10.0, "px"),
+            range: range(0.0, 2000.0, 10.0, "px").accept(0.0, 1e5),
             get: |c| c.wm.workspace_y_spacing,
             set: |c, v| c.wm.workspace_y_spacing = v,
         },
@@ -281,7 +324,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Depth offset stepping back each workspace row in 3D",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 2000.0, 10.0, "u"),
+            range: range(0.0, 2000.0, 10.0, "u").accept(0.0, 1e5),
             get: |c| c.wm.workspace_z_spacing,
             set: |c, v| c.wm.workspace_z_spacing = v,
         },
@@ -292,7 +335,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Forward Z lift applied to presented fullscreen slabs",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 500.0, 1.0, "u"),
+            range: range(0.0, 500.0, 1.0, "u").accept(0.0, 1e5),
             get: |c| c.wm.fullscreen_z_lift,
             set: |c, v| c.wm.fullscreen_z_lift = v,
         },
@@ -303,7 +346,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Base forward Z lift for floating windows over the strip",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 500.0, 1.0, "u"),
+            range: range(0.0, 500.0, 1.0, "u").accept(0.0, 1e5),
             get: |c| c.wm.floating_z_lift,
             set: |c, v| c.wm.floating_z_lift = v,
         },
@@ -314,7 +357,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Z separation between each stacked floating window",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 100.0, 0.5, "u"),
+            range: range(0.0, 100.0, 0.5, "u").accept(0.0, 1e5),
             get: |c| c.wm.floating_z_step,
             set: |c, v| c.wm.floating_z_step = v,
         },
@@ -325,7 +368,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Base font size for HUD bars, titlebars, and panels",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(8.0, 36.0, 1.0, "px"),
+            range: range(8.0, 36.0, 1.0, "px").above(0.0, 1e3),
             get: |c| c.theme.font_px,
             set: |c, v| c.theme.font_px = v,
         },
@@ -336,7 +379,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Height of each window's native Stage titlebar",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(16.0, 56.0, 2.0, "px"),
+            range: range(16.0, 56.0, 2.0, "px").above(0.0, 1e4),
             get: |c| c.theme.titlebar_height,
             set: |c, v| c.theme.titlebar_height = v,
         },
@@ -347,7 +390,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Standard interior spacing between native UI elements",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 32.0, 1.0, "px"),
+            range: range(0.0, 32.0, 1.0, "px").accept(0.0, 1e4),
             get: |c| c.theme.spacing,
             set: |c, v| c.theme.spacing = v,
         },
@@ -358,7 +401,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Corner rounding radius for pills, badges, and buttons",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 24.0, 1.0, "px"),
+            range: range(0.0, 24.0, 1.0, "px").accept(0.0, 1e4),
             get: |c| c.theme.radius_sm,
             set: |c, v| c.theme.radius_sm = v,
         },
@@ -369,7 +412,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Corner rounding radius for floating panels and cards",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 32.0, 1.0, "px"),
+            range: range(0.0, 32.0, 1.0, "px").accept(0.0, 1e4),
             get: |c| c.theme.radius_md,
             set: |c, v| c.theme.radius_md = v,
         },
@@ -380,7 +423,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Stroke thickness for window and panel borders",
         tab: Geometry,
         kind: Kind::Float {
-            range: range(0.0, 8.0, 0.5, "px"),
+            range: range(0.0, 8.0, 0.5, "px").accept(0.0, 1e4),
             get: |c| c.theme.border_width,
             set: |c, v| c.theme.border_width = v,
         },
@@ -596,7 +639,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Exponential rate (1/s) for workspace strip scrolling",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s"),
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
             get: |c| c.wm.view_ease_rate,
             set: |c, v| c.wm.view_ease_rate = v,
         },
@@ -607,7 +650,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Distance (px) at which strip scroll snaps to target",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(0.05, 20.0, 0.25, "px"),
+            range: range(0.05, 20.0, 0.25, "px").above(0.0, 1e4),
             get: |c| c.wm.view_snap,
             set: |c, v| c.wm.view_snap = v,
         },
@@ -618,7 +661,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Exponential rate (1/s) for window pose/size transitions",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s"),
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
             get: |c| c.anim.pose_ease_rate,
             set: |c, v| c.anim.pose_ease_rate = v,
         },
@@ -629,7 +672,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Exponential rate (1/s) for window opacity fades",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s"),
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
             get: |c| c.anim.opacity_ease_rate,
             set: |c, v| c.anim.opacity_ease_rate = v,
         },
@@ -640,7 +683,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Exponential rate (1/s) for 3D camera smoothing",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(1.0, 100.0, 1.0, "/s"),
+            range: range(1.0, 100.0, 1.0, "/s").above(0.0, 1e4),
             get: |c| c.anim.camera_lerp_rate,
             set: |c, v| c.anim.camera_lerp_rate = v,
         },
@@ -651,7 +694,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Snap distance (px) ending window pose animations",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(0.05, 20.0, 0.25, "px"),
+            range: range(0.05, 20.0, 0.25, "px").above(0.0, 1e5),
             get: |c| c.anim.geom_snap_px,
             set: |c, v| c.anim.geom_snap_px = v,
         },
@@ -662,7 +705,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Starting Z offset for newly opened window fly-in",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(-200.0, 200.0, 2.0, "u"),
+            range: range(-200.0, 200.0, 2.0, "u").accept(-1e5, 1e5),
             get: |c| c.anim.spawn_z_offset,
             set: |c, v| c.anim.spawn_z_offset = v,
         },
@@ -673,7 +716,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "Starting Y offset for newly opened window fly-in",
         tab: Behavior,
         kind: Kind::Float {
-            range: range(-200.0, 200.0, 2.0, "px"),
+            range: range(-200.0, 200.0, 2.0, "px").accept(-1e5, 1e5),
             get: |c| c.anim.spawn_y_offset,
             set: |c, v| c.anim.spawn_y_offset = v,
         },
@@ -774,11 +817,12 @@ impl Setting {
         match self.kind {
             Kind::Float { range, get, .. } => {
                 let v = get(cfg);
-                if v.is_finite() && (range.min..=range.max).contains(&v) {
+                if range.accepts(v) {
                     Ok(())
                 } else {
+                    let open = if range.min_exclusive { '(' } else { '[' };
                     Err(format!(
-                        "{} must be in [{}, {}] (got {v})",
+                        "{} must be in {open}{}, {}] (got {v})",
                         self.key, range.min, range.max
                     ))
                 }
@@ -864,9 +908,9 @@ impl Setting {
             return Ok(false);
         };
         let cur = get(cfg);
-        let next =
-            ((cur + range.step * direction).clamp(range.min, range.max) * 100.0).round() / 100.0;
-        let next = next.clamp(range.min, range.max);
+        let (lo, hi) = (range.edit_min, range.edit_max);
+        let next = ((cur + range.step * direction).clamp(lo, hi) * 100.0).round() / 100.0;
+        let next = next.clamp(lo, hi);
         if (next - cur).abs() < 1e-4 {
             return Ok(false);
         }
@@ -912,12 +956,12 @@ impl Setting {
                 let v: f32 = number
                     .parse()
                     .map_err(|_| format!("invalid number '{raw}' for {}", self.label))?;
-                if !v.is_finite() || v < range.min || v > range.max {
+                if !v.is_finite() || v < range.edit_min || v > range.edit_max {
                     return Err(format!(
                         "{} must be between {} and {}",
                         self.label,
-                        format_compact_f32(range.min),
-                        format_compact_f32(range.max)
+                        format_compact_f32(range.edit_min),
+                        format_compact_f32(range.edit_max)
                     ));
                 }
                 set(cfg, v);
@@ -1033,27 +1077,53 @@ mod tests {
         assert_eq!(keys, leaves);
     }
 
-    /// Validation and the Settings editor accept exactly the same floats.
+    /// stage.json accepts at least what the editor offers; the editor offers only its range.
     #[test]
-    fn validation_and_editor_share_each_float_range() {
+    fn editor_range_sits_inside_what_validation_accepts() {
         for s in SETTINGS {
             let Kind::Float { range, .. } = s.kind else {
                 continue;
             };
-            let over = range.max + range.step;
-            for (v, ok) in [(range.min, true), (range.max, true), (over, false)] {
+            assert!(
+                range.accepts(range.edit_min) && range.accepts(range.edit_max),
+                "{}",
+                s.key
+            );
+            let over = range.edit_max + range.step;
+            for (v, ok) in [
+                (range.edit_min, true),
+                (range.edit_max, true),
+                (over, false),
+            ] {
                 let mut cfg = Cfg::default();
                 let typed = s.apply_text(&mut cfg, &v.to_string());
                 assert_eq!(typed.is_ok(), ok, "{} typed {v}: {typed:?}", s.key);
-                let mut direct = Cfg::default();
-                s.set_value(&mut direct, Value::Float(v));
-                let checked = direct.validate();
-                assert_eq!(checked.is_ok(), ok, "{} = {v}: {checked:?}", s.key);
-                if let Err(e) = checked {
-                    assert!(e.contains(s.key), "{e}");
-                }
             }
+            let mut beyond = Cfg::default();
+            s.set_value(&mut beyond, Value::Float(range.max * 2.0 + 1.0));
+            let err = beyond.validate().expect_err(s.key);
+            assert!(err.contains(s.key), "{err}");
         }
+    }
+
+    /// A value stage.json accepts but the editor would not offer is shown as it is, and only
+    /// the user's own edit of that row changes it.
+    #[test]
+    fn a_value_outside_the_editor_range_is_shown_untouched() {
+        let gap = Setting::find("wm.gap").unwrap();
+        let mut cfg = Cfg::default();
+        cfg.wm.gap = 2500.0;
+        cfg.validate().unwrap();
+        let shown = gap.view_value(&cfg, None);
+        assert!(
+            matches!(&shown, SettingsPropertyValue::Float { display, .. } if display == "2500"),
+            "{shown:?}"
+        );
+        assert!(gap.is_modified(&cfg, &Cfg::default()));
+        assert_eq!(cfg.wm.gap, 2500.0);
+        // Stepping is an edit: it moves into the editor's range.
+        assert!(gap.step(&mut cfg, -1.0).unwrap());
+        assert_eq!(cfg.wm.gap, 200.0);
     }
 
     #[test]

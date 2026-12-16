@@ -348,3 +348,166 @@ fn defaults_and_every_preset_are_valid() {
         cfg.validate().unwrap();
     }
 }
+
+/// What 6a827fc5 accepted for every numeric key: `(key, min, max, min_exclusive)`.
+const ACCEPTED: &[(&str, f32, f32, bool)] = &[
+    ("theme.titlebar_height", 0.0, 1e4, true),
+    ("theme.font_px", 0.0, 1e3, true),
+    ("theme.radius_sm", 0.0, 1e4, false),
+    ("theme.radius_md", 0.0, 1e4, false),
+    ("theme.spacing", 0.0, 1e4, false),
+    ("theme.border_width", 0.0, 1e4, false),
+    ("wm.gap", 0.0, 1e5, false),
+    ("wm.pad", 0.0, 1e5, false),
+    ("wm.workspace_z_spacing", 0.0, 1e5, false),
+    ("wm.workspace_y_spacing", 0.0, 1e5, false),
+    ("wm.fullscreen_z_lift", 0.0, 1e5, false),
+    ("wm.floating_z_lift", 0.0, 1e5, false),
+    ("wm.floating_z_step", 0.0, 1e5, false),
+    ("wm.view_ease_rate", 0.0, 1e4, true),
+    ("wm.view_snap", 0.0, 1e4, true),
+    ("anim.pose_ease_rate", 0.0, 1e4, true),
+    ("anim.opacity_ease_rate", 0.0, 1e4, true),
+    ("anim.camera_lerp_rate", 0.0, 1e4, true),
+    ("anim.geom_snap_px", 0.0, 1e5, true),
+    ("anim.spawn_z_offset", -1e5, 1e5, false),
+    ("anim.spawn_y_offset", -1e5, 1e5, false),
+    ("anim.tab_reveal_opacity", 0.0, 1.0, false),
+    ("compose.perspective_yaw_deg", -75.0, 75.0, false),
+    ("compose.perspective_pitch_deg", -75.0, 75.0, false),
+    ("compose.perspective_rows", 1.0, 8.0, false),
+    ("compose.overview_zoom", 0.15, 1.0, false),
+    ("compose.fit_all_min_zoom", 0.08, 0.8, false),
+    ("dock.width", 180.0, 480.0, false),
+];
+
+const COLORS: &[&str] = &[
+    "compose.clear_color",
+    "theme.bg_bar",
+    "theme.bg_panel",
+    "theme.bg_raised",
+    "theme.bg_selected",
+    "theme.bg_scrim",
+    "theme.border_subtle",
+    "theme.border_focused",
+    "theme.border_urgent",
+    "theme.text_primary",
+    "theme.text_muted",
+    "theme.accent",
+];
+
+fn one_key(key: &str, value: Value) -> Value {
+    let (section, field) = key.split_once('.').unwrap();
+    json!({ section: { field: value } })
+}
+
+fn float_field<'a>(c: &'a mut StageLiveConfig, key: &str) -> &'a mut f32 {
+    match key {
+        "theme.titlebar_height" => &mut c.theme.titlebar_height,
+        "theme.font_px" => &mut c.theme.font_px,
+        "theme.radius_sm" => &mut c.theme.radius_sm,
+        "theme.radius_md" => &mut c.theme.radius_md,
+        "theme.spacing" => &mut c.theme.spacing,
+        "theme.border_width" => &mut c.theme.border_width,
+        "wm.gap" => &mut c.wm.gap,
+        "wm.pad" => &mut c.wm.pad,
+        "wm.workspace_z_spacing" => &mut c.wm.workspace_z_spacing,
+        "wm.workspace_y_spacing" => &mut c.wm.workspace_y_spacing,
+        "wm.fullscreen_z_lift" => &mut c.wm.fullscreen_z_lift,
+        "wm.floating_z_lift" => &mut c.wm.floating_z_lift,
+        "wm.floating_z_step" => &mut c.wm.floating_z_step,
+        "wm.view_ease_rate" => &mut c.wm.view_ease_rate,
+        "wm.view_snap" => &mut c.wm.view_snap,
+        "anim.pose_ease_rate" => &mut c.anim.pose_ease_rate,
+        "anim.opacity_ease_rate" => &mut c.anim.opacity_ease_rate,
+        "anim.camera_lerp_rate" => &mut c.anim.camera_lerp_rate,
+        "anim.geom_snap_px" => &mut c.anim.geom_snap_px,
+        "anim.spawn_z_offset" => &mut c.anim.spawn_z_offset,
+        "anim.spawn_y_offset" => &mut c.anim.spawn_y_offset,
+        "anim.tab_reveal_opacity" => &mut c.anim.tab_reveal_opacity,
+        "compose.perspective_yaw_deg" => &mut c.compose.perspective_yaw_deg,
+        "compose.perspective_pitch_deg" => &mut c.compose.perspective_pitch_deg,
+        "compose.perspective_rows" => &mut c.compose.perspective_rows,
+        "compose.overview_zoom" => &mut c.compose.overview_zoom,
+        "compose.fit_all_min_zoom" => &mut c.compose.fit_all_min_zoom,
+        "dock.width" => &mut c.dock.width,
+        other => panic!("no float {other}"),
+    }
+}
+
+fn color_field<'a>(c: &'a mut StageLiveConfig, key: &str) -> &'a mut [f32; 4] {
+    let t = &mut c.theme;
+    match key {
+        "compose.clear_color" => &mut c.compose.clear_color,
+        "theme.bg_bar" => &mut t.bg_bar.0,
+        "theme.bg_panel" => &mut t.bg_panel.0,
+        "theme.bg_raised" => &mut t.bg_raised.0,
+        "theme.bg_selected" => &mut t.bg_selected.0,
+        "theme.bg_scrim" => &mut t.bg_scrim.0,
+        "theme.border_subtle" => &mut t.border_subtle.0,
+        "theme.border_focused" => &mut t.border_focused.0,
+        "theme.border_urgent" => &mut t.border_urgent.0,
+        "theme.text_primary" => &mut t.text_primary.0,
+        "theme.text_muted" => &mut t.text_muted.0,
+        "theme.accent" => &mut t.accent.0,
+        other => panic!("no color {other}"),
+    }
+}
+
+/// Every numeric key loads unchanged at the limits 6a827fc5 accepted, and is refused, naming
+/// the key, just past them: a file that loaded then loads now.
+#[test]
+fn numeric_keys_keep_the_accepted_limits() {
+    for &(key, min, max, min_exclusive) in ACCEPTED {
+        let leaf = key.split_once('.').unwrap().1;
+        let lowest = if min_exclusive { min + 1e-3 } else { min };
+        for v in [lowest, max] {
+            let cfg = load(&one_key(key, json!(v)))
+                .unwrap_or_else(|e| panic!("{key} = {v} refused: {e}"));
+            let mut c = cfg.clone();
+            assert_eq!(*float_field(&mut c, key), v, "{key} kept as given");
+        }
+        let past_max = max + (max.abs() * 0.01).max(0.01);
+        let past_min = if min_exclusive {
+            min
+        } else {
+            min - (min.abs() * 0.01).max(0.01)
+        };
+        // 1e39 overflows f32 to infinity.
+        for v in [f64::from(past_max), f64::from(past_min), 1e39, -1e39] {
+            let err = load(&one_key(key, json!(v))).expect_err(&format!("{key} = {v}"));
+            assert!(err.contains(leaf), "{key} = {v}: {err}");
+        }
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut c = StageLiveConfig::default();
+            *float_field(&mut c, key) = v;
+            assert!(c.validate().is_err(), "{key} = {v} validated");
+        }
+    }
+}
+
+/// Colours: every channel in `0..=1` loads; outside it, or not finite, is refused.
+#[test]
+fn colour_channels_keep_the_accepted_limits() {
+    for &key in COLORS {
+        let leaf = key.split_once('.').unwrap().1;
+        for ok in [[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]] {
+            let cfg = load(&one_key(key, json!(ok))).unwrap_or_else(|e| panic!("{key}: {e}"));
+            let mut c = cfg.clone();
+            assert_eq!(*color_field(&mut c, key), ok);
+        }
+        for bad in [
+            json!([-0.01, 0.0, 0.0, 1.0]),
+            json!([0.0, 1.01, 0.0, 1.0]),
+            json!([0.0, 0.0, 0.0, 1e39]),
+        ] {
+            let err = load(&one_key(key, bad)).expect_err(key);
+            assert!(err.contains(leaf), "{key}: {err}");
+        }
+        for v in [f32::NAN, f32::INFINITY] {
+            let mut c = StageLiveConfig::default();
+            color_field(&mut c, key)[2] = v;
+            assert!(c.validate().is_err(), "{key} channel {v} validated");
+        }
+    }
+}
