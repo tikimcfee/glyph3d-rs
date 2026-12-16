@@ -103,7 +103,13 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   the window is as it was and a notice says why.
 - Waits are on sockets, channels and file watches. Nothing polls.
 
-Not wired yet: groups on other hosts (`host_groups_changed` in `app/terminals.rs` has no caller).
+- Groups on other hosts are in the same list, as `group@host`: on each fleet change, every
+  reachable peer host's `termd_namespaces` goes to `TerminalDirectory::set_remote_groups`
+  (`fleet_bridge::host_group_changes`, `app/frame.rs`). A host that leaves the fleet takes its
+  groups with it, except a group with an open window, which stays and says it is down.
+
+Not done yet: remote windows are not restored after a restart (the state file keeps local
+terminal windows only), and remote groups have no per-host header or "host away" line.
 
 ## How a terminal reaches the screen
 

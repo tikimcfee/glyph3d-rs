@@ -432,6 +432,17 @@ impl StageApp {
 
         self.reap_tracked_apps();
         let fleet_dirty = self.fleet_dirty.swap(false, Ordering::AcqRel);
+        if fleet_dirty {
+            // Peer hosts' groups follow the fleet: a host that left takes its groups along,
+            // except one with an open window, which stays and says it is down.
+            let next = self.fleet.host_groups();
+            for (host, groups, up) in
+                crate::fleet_bridge::host_group_changes(&self.remote_hosts, &next)
+            {
+                self.host_groups_changed(&host, &groups, up);
+            }
+            self.remote_hosts = next.into_iter().map(|(h, _)| h).collect();
+        }
         if fleet_dirty && self.palette.is_open() {
             self.hydrate_palette_dynamic();
         }
