@@ -6,8 +6,6 @@ use crate::linux::shm::{copy_rows, ShmError};
 pub(crate) struct Pending {
     /// `Some(None)` detaches, `Some(Some(id))` attaches the wl_buffer.
     attach: Option<Option<u32>>,
-    damage: Vec<Rect>,
-    buffer_damage: Vec<Rect>,
     frames: Vec<u32>,
     /// `Some(None)` resets to infinite; `Some(Some(ops))` is the region as it stood when
     /// `set_input_region` was sent (the region object may be destroyed before the commit).
@@ -68,8 +66,6 @@ impl Pending {
                 self.sync.release = n.sync.release;
             }
         }
-        self.damage.extend(n.damage);
-        self.buffer_damage.extend(n.buffer_damage);
         self.frames.extend(n.frames);
         if n.input.is_some() {
             self.input = n.input;
@@ -139,10 +135,6 @@ impl Surface {
             pending_sync: super::syncobj::SurfaceSync::default(),
         }
     }
-}
-
-fn rect_args(a: &[Value]) -> Rect {
-    Rect::new(a[0].as_int(), a[1].as_int(), a[2].as_int(), a[3].as_int())
 }
 
 impl Compositor {
@@ -267,18 +259,8 @@ impl Compositor {
                     s.pending.attach = Some((b != 0).then_some(b));
                 }
             }
-            wl_surface::REQ_DAMAGE => {
-                let r = rect_args(&a[0..4]);
-                if let Some(s) = self.surface(k) {
-                    s.pending.damage.push(r);
-                }
-            }
-            wl_surface::REQ_DAMAGE_BUFFER => {
-                let r = rect_args(&a[0..4]);
-                if let Some(s) = self.surface(k) {
-                    s.pending.buffer_damage.push(r);
-                }
-            }
+            // Every commit delivers the whole buffer, so damage rectangles are not kept.
+            wl_surface::REQ_DAMAGE | wl_surface::REQ_DAMAGE_BUFFER => {}
             wl_surface::REQ_FRAME => {
                 let cb = a[0].as_uint();
                 if let Some(s) = self.surface(k) {
