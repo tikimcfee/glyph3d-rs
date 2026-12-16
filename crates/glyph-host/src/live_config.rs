@@ -658,6 +658,10 @@ impl StageWatchers {
 }
 
 #[cfg(test)]
+#[path = "live_config_pin_tests.rs"]
+mod pin_tests;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
 
