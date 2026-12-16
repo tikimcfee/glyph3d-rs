@@ -359,8 +359,10 @@ pub struct TerminalProvider {
     /// The last screen shown (a live screen, or the kept one while waiting).
     cached_screen: Arc<Screen>,
     last_screen_gen: u64,
-    /// A waiting screen changed and is not committed yet.
-    waiting_dirty: bool,
+    /// A kill is under way: the window keeps its last screen and says so.
+    closing: bool,
+    /// A kept screen (waiting or closing) changed and is not committed yet.
+    kept_dirty: bool,
     commit_serial: u64,
     content_gen: u64,
     pending_ack: Option<ConfigureSerial>,
@@ -408,7 +410,8 @@ impl TerminalProvider {
             },
             last_screen_gen: screen.generation,
             cached_screen: Arc::new(screen),
-            waiting_dirty: true,
+            closing: false,
+            kept_dirty: true,
             commit_serial: 0,
             content_gen: 1,
             pending_ack: None,
@@ -448,7 +451,8 @@ impl TerminalProvider {
         self.unborn = None;
         // The next poll commits the live screen and reports a title change.
         self.backend = TerminalBackend::Live(Box::new(session));
-        self.waiting_dirty = false;
+        self.closing = false;
+        self.kept_dirty = false;
         self.last_screen_gen = u64::MAX;
         self.last_sent_cells = (0, 0);
         self.send_size(self.focused);
@@ -463,9 +467,25 @@ impl TerminalProvider {
         self.backend = TerminalBackend::Waiting {
             why: why.to_owned(),
         };
-        self.cached_screen = Arc::new(with_status_line(&self.cached_screen, why));
-        self.waiting_dirty = true;
+        self.closing = false;
+        self.label_kept_screen(why);
         self.mouse_pressed = None;
+    }
+
+    /// Termd was asked to kill this terminal (`true`): the last screen stays and says so. It
+    /// refused (`false`): the window is as it was.
+    pub fn set_closing(&mut self, closing: bool) {
+        self.closing = closing;
+        match &self.backend {
+            _ if closing => self.label_kept_screen("Closing."),
+            TerminalBackend::Waiting { why } => self.label_kept_screen(&why.clone()),
+            TerminalBackend::Live(_) => self.last_screen_gen = u64::MAX,
+        }
+    }
+
+    fn label_kept_screen(&mut self, why: &str) {
+        self.cached_screen = Arc::new(with_status_line(&self.cached_screen, why));
+        self.kept_dirty = true;
     }
 
     #[must_use]
@@ -718,7 +738,9 @@ impl SurfaceProvider for TerminalProvider {
         }
 
         let mut lost: Option<String> = None;
-        let mut commit_live = false;
+        // A waiting or closing window commits the screen it kept; a live one, each new screen.
+        let mut kept = true;
+        let mut fresh = false;
         let mut ended = false;
         match &mut self.backend {
             TerminalBackend::Live(session) => {
@@ -766,21 +788,22 @@ impl SurfaceProvider for TerminalProvider {
                     }
                 }
 
+                kept = self.closing;
                 let gen = session.screen().generation;
-                if lost.is_none() && (gen != self.last_screen_gen || self.pending_ack.is_some()) {
+                if !kept && lost.is_none() && gen != self.last_screen_gen {
                     self.cached_screen = Arc::new(session.screen().clone());
                     self.last_screen_gen = gen;
-                    commit_live = true;
+                    fresh = true;
                 }
             }
-            TerminalBackend::Waiting { .. } => {
-                if self.waiting_dirty || self.pending_ack.is_some() {
-                    self.waiting_dirty = false;
-                    self.commit(&mut out);
-                }
-            }
+            TerminalBackend::Waiting { .. } => {}
         }
-        if commit_live {
+        let dirty = if kept {
+            std::mem::take(&mut self.kept_dirty)
+        } else {
+            fresh
+        };
+        if lost.is_none() && (dirty || self.pending_ack.is_some()) {
             self.commit(&mut out);
         }
         if ended && !self.unregistered {

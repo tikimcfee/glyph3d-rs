@@ -38,6 +38,8 @@ pub(super) struct StageTerminals {
     pub(super) spawner: TerminalSpawner,
     /// Spawns and attaches in flight, by the window that asked.
     pub(super) requests: HashMap<Ticket, SurfaceId>,
+    /// Kills termd has not answered, by the window that says it is closing.
+    kills: HashMap<Ticket, SurfaceId>,
     /// The snapshot version each waiting window last asked to attach at.
     tried: HashMap<SurfaceId, u64>,
     /// The boot decision, until the local namespace first answers.
@@ -69,6 +71,7 @@ impl StageTerminals {
             local: Target::namespace(namespace),
             spawner: TerminalSpawner::default(),
             requests: HashMap::new(),
+            kills: HashMap::new(),
             tried: HashMap::new(),
             boot: None,
             known_local: None,
@@ -457,11 +460,15 @@ impl StageApp {
         self.terms.snapshot = Arc::clone(&snapshot);
         let mut changed = moved;
 
-        // A refused kill or stop leaves its windows and says why; an accepted one changes the
-        // list when termd reports the terminals closed.
+        // A refused kill or stop leaves its windows as they were and says why; an accepted one
+        // changes the list when termd reports the terminals closed.
         for acked in self.terms.dir.take_acked() {
+            let window = self.terms.kills.remove(&acked.ticket);
             if let Err(err) = acked.result {
                 changed = true;
+                if let Some(term) = window.and_then(|sid| self.terminal_mut(sid)) {
+                    term.set_closing(false);
+                }
                 self.record_diagnostic_error("terminal", "KILL ERR", err);
             }
         }
@@ -769,6 +776,44 @@ impl StageApp {
         }
     }
 
+    fn terminal_mut(&mut self, surface: SurfaceId) -> Option<&mut TerminalProvider> {
+        match self.providers.get_mut(&surface) {
+            Some(HostProvider::Terminal(term)) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// The window showing terminal `id` of `target`, if one is open.
+    fn terminal_surface(&self, target: &Target, id: &str) -> Option<SurfaceId> {
+        self.providers.iter().find_map(|(&sid, p)| match p {
+            HostProvider::Terminal(t) if t.target() == target && t.id() == id => Some(sid),
+            _ => None,
+        })
+    }
+
+    /// Asks termd to kill terminal `id` of `target`. Its window, if it has one, says it is
+    /// closing until termd lists the terminal closed; a refusal puts it back and shows why.
+    fn kill_terminal(&mut self, target: &Target, id: &str) {
+        match self.terms.dir.kill(target, id) {
+            Ok(ticket) => {
+                if let Some(sid) = self.terminal_surface(target, id) {
+                    self.terms.kills.insert(ticket, sid);
+                    if let Some(term) = self.terminal_mut(sid) {
+                        term.set_closing(true);
+                    }
+                }
+                let group = group_key(target);
+                self.diagnostics.record(
+                    "info",
+                    "terminal",
+                    format!("closing terminal '{group}/{id}'"),
+                );
+            }
+            Err(err) => self.record_diagnostic_error("terminal", "KILL ERR", err),
+        }
+        self.screens.mark_redraw_all();
+    }
+
     /// The two-step kill of dock terminal `termd_id` (`<group>/<id>`).
     pub(super) fn trigger_kill_hidden_terminal(&mut self, termd_id: &str) {
         let now = Instant::now();
@@ -788,21 +833,7 @@ impl StageApp {
                 );
                 self.screens.mark_redraw_all();
             }
-            KillArmOutcome::Confirmed(_) => {
-                match self.terms.dir.kill(&target, &id) {
-                    Ok(_) => {
-                        self.diagnostics.record(
-                            "info",
-                            "terminal",
-                            format!("closing hidden terminal '{termd_id}'"),
-                        );
-                    }
-                    Err(err) => {
-                        self.record_diagnostic_error("terminal", "KILL ERR", err);
-                    }
-                }
-                self.screens.mark_redraw_all();
-            }
+            KillArmOutcome::Confirmed(_) => self.kill_terminal(&target, &id),
         }
     }
 
@@ -849,22 +880,7 @@ impl StageApp {
         };
 
         match target {
-            KillTarget::Terminal(target, termd_id) => {
-                // The window closes when termd lists the terminal closed; a refusal keeps it
-                // and shows why.
-                match self.terms.dir.kill(&target, &termd_id) {
-                    Ok(_) => {
-                        self.diagnostics.record(
-                            "info",
-                            "terminal",
-                            format!("closing terminal '{termd_id}' (window {})", win_id.0),
-                        );
-                    }
-                    Err(err) => {
-                        self.record_diagnostic_error("terminal", "KILL ERR", err);
-                    }
-                }
-            }
+            KillTarget::Terminal(target, id) => self.kill_terminal(&target, &id),
             KillTarget::WaylandClient(client_id) => {
                 let peer_pid = self.wayland.client_pid(client_id);
                 let tracked_pid = peer_pid.and_then(|p| self.launcher.resolve_tracked_pid(p));
@@ -1106,8 +1122,15 @@ pub(super) fn group_entries(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    use serde_json::json;
+    use termd_client::frame::{self, ty, FrameDecoder, RepaintHead};
+
     use super::*;
-    use crate::app::control::tests::{private_dir, test_app};
+    use crate::app::control::tests::{private_dir, test_app, test_app_waking};
     use crate::app::tests::ScratchDir;
 
     #[test]
@@ -1132,6 +1155,128 @@ mod tests {
         assert!(app.wm.windows.contains_key(&win));
         let err = app.diagnostics.last_error().unwrap_or_default().to_owned();
         assert!(err.contains("nowhere/agents"), "{err}");
+    }
+
+    /// A scripted termd with one terminal, `t1`, showing `still here`. It answers each kill with
+    /// a refusal, once `refuse` says so.
+    fn termd_that_refuses_kills(socket: &Path, refuse: mpsc::Receiver<()>) {
+        let listener = UnixListener::bind(socket).expect("bind the scripted termd");
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("Stage connects");
+            let mut frames = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = sock.read(&mut buf) {
+                frames.feed(&buf[..n]);
+                while let Some(got) = frames.next_frame().expect("a whole frame") {
+                    let reply = if got.ty == ty::REQUEST {
+                        scripted_reply(&got.payload, &refuse)
+                    } else {
+                        let welcome = json!({
+                            "proto": [1, 6], "daemon": "g3d-termd/scripted", "engine": "none",
+                            "ns": "scripted", "features": ["raw", "view", "terminals_follow"], "max_frame": 16 << 20,
+                            "instance": "scripted", "generation": 1,
+                        });
+                        frame::encode_json(ty::WELCOME, 0, &welcome)
+                    };
+                    if sock.write_all(&reply).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn scripted_reply(request: &[u8], refuse: &mpsc::Receiver<()>) -> Vec<u8> {
+        let request: serde_json::Value = serde_json::from_slice(request).expect("a request");
+        let req = &request["req"];
+        let body = match request["op"].as_str() {
+            Some("terminals_follow") => json!({"req": req, "ok": true, "terminals": [{
+                "id": "t1", "handle": 1, "pid": 1, "argv": ["sh"], "cwd": "/", "cols": 80,
+                "rows": 24, "title": "t1", "alt": false, "seq": 0, "created_at": 1,
+                "subscribers": {"own": 0, "attach": 0, "watch": 0},
+            }]}),
+            Some("subscribe") => json!({"req": req, "ok": true, "handle": 1, "role": "attach",
+                "seq": 0, "cols": 80, "rows": 24}),
+            Some("kill") => {
+                refuse.recv().expect("the test says when to refuse");
+                json!({"req": req, "ok": false,
+                    "error": {"code": "busy", "message": "the program is being saved"}})
+            }
+            _ => json!({"req": req, "ok": true}),
+        };
+        let mut out = frame::encode_json(ty::REPLY, 0, &body);
+        if request["op"] == "subscribe" {
+            let head = RepaintHead {
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            };
+            out.extend(frame::encode_repaint(1, head, b"still here"));
+        }
+        out
+    }
+
+    fn shown_text(app: &StageApp, sid: SurfaceId) -> String {
+        let screen = app.providers[&sid].as_provider().cell_screen();
+        let screen = screen.expect("a terminal has a screen");
+        (0..screen.rows)
+            .flat_map(|row| screen.row(row).iter())
+            .filter_map(|cell| char::from_u32(cell.content))
+            .filter(|c| *c != '\0')
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_kill_puts_the_window_back_and_says_why() {
+        let dir = private_dir("kill-refused");
+        let (refuse, refused) = mpsc::channel();
+        let group = Target::Socket(dir.0.join("termd.sock"));
+        termd_that_refuses_kills(&dir.0.join("termd.sock"), refused);
+        let (wake, woken) = mpsc::channel();
+        let mut app = test_app_waking(&dir.0, Arc::new(move || _ = wake.send(())));
+        app.terms.local = group.clone();
+        app.terms.dir.watch(&group);
+        let (win, sid) = app
+            .open_terminal_window(
+                group,
+                "t1".into(),
+                None,
+                "attaching",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("a window");
+        let until = |app: &mut StageApp, what: &str, done: &dyn Fn(&StageApp) -> bool| loop {
+            app.sync_terminals();
+            app.poll_providers(0.0);
+            if done(app) {
+                break;
+            }
+            let news = woken.recv_timeout(Duration::from_secs(20));
+            news.unwrap_or_else(|_| panic!("{what}: never; shown: {}", shown_text(app, sid)));
+        };
+        until(&mut app, "the terminal shows", &|app| {
+            shown_text(app, sid).contains("still here")
+        });
+
+        app.permanently_kill_window(win);
+        app.poll_providers(0.0);
+        assert!(shown_text(&app, sid).contains("Closing."));
+        assert_eq!(app.diagnostics.last_error(), None, "nothing is wrong yet");
+
+        refuse.send(()).expect("termd is waiting to refuse");
+        until(&mut app, "the refusal", &|app| {
+            app.diagnostics.last_error().is_some()
+        });
+        let why = app.diagnostics.last_error().unwrap_or_default();
+        assert!(why.contains("the program is being saved"), "{why}");
+        let (notice, _) = app.diagnostics.notice().expect("a notice");
+        assert_eq!(notice, "KILL ERR");
+        let shown = shown_text(&app, sid);
+        assert!(shown.contains("still here"), "{shown}");
+        assert!(!shown.contains("Closing."), "{shown}");
+        assert!(app.wm.windows.contains_key(&win), "the window stays");
     }
 
     #[test]

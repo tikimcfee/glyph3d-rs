@@ -97,7 +97,9 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 - SIGTERM, SIGINT and SIGHUP end Stage through its normal exit, so the layout is saved
   (`glyph-host/src/signals.rs`).
 - `fleet_client::Fleet` is the one fleet model for Stage and tinytab (another repository). Stage reads it in `fleet_bridge.rs`.
-- Kills and group stops name their group as well as the terminal.
+- Kills and group stops name their group as well as the terminal. A window being killed keeps
+  its last screen and says "Closing." until termd lists the terminal closed; if termd refuses,
+  the window is as it was and a notice says why.
 - Waits are on sockets, channels and file watches. Nothing polls.
 
 Not wired yet: groups on other hosts (`host_groups_changed` in `app/terminals.rs` has no caller).

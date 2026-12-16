@@ -35,6 +35,11 @@ pub(in crate::app) fn private_dir(tag: &str) -> ScratchDir {
 /// have a workspace. Its terminals live behind a bus socket that does not exist: a spawn there can
 /// neither reach nor start a `g3d-termd`.
 pub(in crate::app) fn test_app(dir: &Path) -> StageApp {
+    test_app_waking(dir, Arc::new(|| {}))
+}
+
+/// [`test_app`] with `wake` called whenever its terminals have news.
+pub(in crate::app) fn test_app_waking(dir: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> StageApp {
     let opts = StageOptions {
         termd_ns: "control-test".to_owned(),
         state_path: Some(dir.join("state.json")),
@@ -42,7 +47,7 @@ pub(in crate::app) fn test_app(dir: &Path) -> StageApp {
         ..StageOptions::default()
     };
     let launcher = AppLauncher::with_dirs(dir.join("apps.json"), Vec::<PathBuf>::new());
-    let mut app = StageApp::new(opts, Arc::new(|| {}), launcher);
+    let mut app = StageApp::new(opts, wake, launcher);
     app.terms.local = Target::bus_stream(dir.join("no-bus.sock"), "nowhere", "control-test");
     app.wm.add_output("test", (1280.0, 800.0), 1.0);
     app
