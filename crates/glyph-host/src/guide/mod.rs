@@ -145,13 +145,6 @@ impl GuideWindow {
     }
 
     /// Open or close the Guide window (optionally jumping to `section`), ready for `ControlPort`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "ready hook for ControlCommand::SetGuideWindow once wt/ctlx merges"
-        )
-    )]
     pub fn set_open(
         &mut self,
         open: bool,

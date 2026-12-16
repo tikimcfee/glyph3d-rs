@@ -705,17 +705,24 @@ impl StageApp {
         open: bool,
         section: Option<String>,
     ) -> ControlResponse {
-        if open {
-            self.palette.close();
+        if !open {
+            let _ = self.guide.set_open(false, None);
+            return ControlResponse::ok(id, serde_json::json!({ "open": false }));
         }
-        // Merge hook for `wt/guid`: wire directly to `self.guide.set_open(open, section.as_deref())`.
-        ControlResponse::ok(
-            id,
-            serde_json::json!({
-                "open": open,
-                "section": section,
-            }),
-        )
+        match self.guide.set_open(true, section.as_deref()) {
+            Ok(active_section) => {
+                self.palette.close();
+                self.settings.on_blur();
+                ControlResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "open": true,
+                        "section": active_section,
+                    }),
+                )
+            }
+            Err(err) => ControlResponse::err(id, err),
+        }
     }
 }
 

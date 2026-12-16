@@ -47,7 +47,7 @@ Stage creates its runtime, state, and config files inside private user directori
 | Live config (`stage.json`) | `--stage-config`, `GLYPH_STAGE_CONFIG` | `$XDG_CONFIG_HOME/glyph3d/stage.json` (`~/.config/glyph3d/stage.json` on Linux; `~/Library/Application Support/glyph3d/stage.json` on macOS) |
 | Layout & fold state | `--stage-state` | `$XDG_STATE_HOME/glyph-stage/state-<ns>.json` (default `~/.local/state/glyph-stage/...`) |
 | Session log | `--stage-log`, `GLYPH_STAGE_LOG` (`none` disables) | `$XDG_STATE_HOME/glyph-stage/logs/stage-<ns>-<pid>.log` |
-| `ControlPort` socket (`stagectl`) | `--stage-socket`, `GLYPH_STAGE_SOCKET` | `$XDG_RUNTIME_DIR/glyph-stage/control-<ns>.sock` (fallback `$XDG_STATE_HOME/glyph-stage/...`) |
+| `ControlPort` socket (`stagectl`) | `--stage-socket` (`none` disables), `GLYPH_STAGE_SOCKET` | `$XDG_RUNTIME_DIR/glyph-stage/control-<ns>.sock` (bound automatically and exported as `GLYPH_STAGE_SOCKET` to Stage-spawned terminals and apps) |
 | `FrameRing` surface socket | `--stage-surface-socket` | `$XDG_RUNTIME_DIR/glyph-stage/surface-<ns>.sock` |
 | App launcher cache & logs | — | `$XDG_CACHE_HOME/glyph-stage/apps.json` and `logs/<app>-<pid>.log` |
 | GPU pipeline cache | — | `$XDG_CACHE_HOME/glyph-stage/wgpu-pipeline-cache.bin` |
@@ -146,19 +146,35 @@ Because `g3d-termd` owns every terminal process independently of Stage, hiding a
 ### Perf HUD & In-App User Guide
 
 - **Perf HUD** (`Mod+F1`): Floating card displaying FPS, frame timings, draw counts, and live diagnostics.
-- **In-App User Guide**: Open **Open User Guide** from the Command Palette (`Mod+K`) to browse this document natively inside Stage with section tabs, search filtering, mouse-wheel scrolling, and keyboard navigation (`Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End`, `Esc`).
+- **In-App User Guide**: Open **Open User Guide** from the Command Palette (`Mod+K`) or run `stagectl guide open [SECTION]` to browse this document natively inside Stage with section tabs, search filtering, mouse-wheel scrolling, and keyboard navigation (`Up`/`Down`, `PgUp`/`PgDn`, `Home`/`End`, `Tab`/`Shift+Tab`, `Esc`).
 
 ## CLI, Agents & Tour
 
 ### Controlling Stage with `stagectl`
 
-`stagectl` speaks newline-delimited JSON over Stage's Unix `ControlPort` socket (`--socket PATH` or `GLYPH_STAGE_SOCKET`). Add `--json` to print raw `ControlResponse` JSON for scripting:
+Stage automatically binds its per-group Unix `ControlPort` socket (`control-<ns>.sock`) and exports `GLYPH_STAGE_SOCKET` into every Stage-spawned terminal and app, so `stagectl` works out of the box inside Stage terminals with zero flags. From outside Stage, target a specific instance via `--socket PATH` or `--group NAME` (resolution order: `--socket` > `--group` > `GLYPH_STAGE_SOCKET` > `default`). Add `--json` to print raw `ControlResponse` JSON for scripting:
 
 ```sh
-# Health check, telemetry summary, and window geometry tree
+# Health check, active sockets/ports, telemetry summary, and window geometry tree
 stagectl ping
+stagectl ports
 stagectl --json inspect
 stagectl --json tree
+
+# Drive focus, splits, workspaces, overview, 3D camera, and overlays
+stagectl wm focus right
+stagectl wm overview
+stagectl wm projection 3d
+stagectl wm reset-camera
+stagectl spawn term --split v --cwd .
+stagectl attach <ID>
+stagectl guide open keybindings
+stagectl settings open colors
+stagectl save
+
+# Toggle individual debug overlays without disturbing other flags
+stagectl debug --perf-hud on
+stagectl debug --off
 
 # Capture an offscreen GPU PNG screenshot of the active output
 stagectl shot ./stage-frame.png
@@ -175,7 +191,8 @@ stagectl shader reset shapes
 stagectl watch
 ```
 
-- **Templates & probes**: Attach custom declarative JSON HUD cards with `stagectl template set <FILE|->` and live telemetry alert rules with `stagectl probe set ...` (evaluating expressions over `inspect` fields).
+- **Interactive Tour (`stagectl tour`)**: Run `stagectl tour` (or `stagectl tour --step N`) to display a live, non-destructive HUD walkthrough card anchored in the top-right corner (`[Try It]`, `[Back]`, `[Next]`/`[Finish]`, `[Close]`). The tour reacts live as you try actions and removes its overlay cleanly on `[Close]`, `[Finish]`, or `Ctrl+C`.
+- **Templates & probes**: Attach custom declarative JSON HUD cards with `stagectl template set <FILE|->` (clicks on custom hit boxes emit `WmEvent::TemplateClicked`) and live telemetry alert rules with `stagectl probe set ...` (evaluating expressions over `inspect` fields).
 - **Live shaders & config safety**: Both `stage.json` and WGSL shaders are validated before taking effect; an invalid edit reports an error notice in the status bar while leaving the running compositor intact.
 
 ### Fleet & Multi-Host Terminals
@@ -332,37 +349,37 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 
 ## stagectl Reference
 
-Usage: `stagectl [--socket PATH] [--json] <command> [args...]` (exit codes: `0` ok, `1` server or I/O error, `2` CLI usage error).
+Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (socket precedence: `--socket` > `--group` > `GLYPH_STAGE_SOCKET` > `default`; exit codes: `0` ok, `1` server or I/O error, `2` CLI usage error).
 
 <!-- BEGIN:stagectl-verbs -->
-| Command | Description |
-|---|---|
-| `ping` | Health check |
-| `inspect` | Runtime metrics & telemetry summary |
-| `frames [--reset] [--raw]` | 7-phase per-frame timing breakdown |
-| `tree` | Output/workspace/window/HUD geometry tree |
-| `scene [--output ID]` | CPU render-plan & draw-slot summary |
-| `shot <PATH> [--output ID]` | Offscreen GPU PNG capture of one output |
-| `config get` | Fetch live Stage configuration |
-| `config patch <JSON> [--persist]` | Apply partial JSON config patch |
-| `shader reload <shapes\|quad\|cells> <FILE> [--inline]` | Live-reload a Stage WGSL shader (`FILE='-'` reads stdin) |
-| `shader reset <shapes\|quad\|cells>` | Restore built-in embedded WGSL shader |
-| `debug [--perf-hud on\|off] [--wireframe on\|off] [--clip-boxes on\|off] [--hit-boxes on\|off] [--overdraw on\|off] [--gpu-timestamps on\|off] [--off]` | Set compositor debug overlay flags |
-| `apps [--refresh]` | List cached/running apps (or refresh cache) |
-| `kill <PID>` | Terminate one tracked launched child PID |
-| `stop-group <GROUP>` | Stop every terminal in a group (run twice within 3 s) |
-| `adapter <NAME>` | Query a named host adapter |
-| `plugin status` | Dev UI plugin state |
-| `plugin reload [PATH]` | Load or reload a dev UI plugin library |
-| `plugin reset` | Revert to the compiled-in UI |
-| `template set <FILE\|->` | Install or update a HUD template from JSON |
-| `template remove <ID>` | Remove a HUD template |
-| `template list` | List installed HUD templates |
-| `probe set <FILE\|->` | Install or update a telemetry probe from JSON |
-| `probe set --id ID --expr EXPR --label LABEL [--severity info\|warn\|error] [--color SPEC]` | Install or update a probe from flags |
-| `probe remove <ID>` | Remove a telemetry probe |
-| `probe list` | List telemetry probes and their status |
-| `settings open [TAB]` | Open native Stage Settings (`keybindings\|colors\|geometry\|behavior`) |
-| `settings close` | Close native Stage Settings |
-| `watch` | Stream `WmEvent` NDJSON lines until EOF |
+| Command | Purpose |
+| --- | --- |
+| `stagectl ping` | Health check |
+| `stagectl ports` | List active ControlPort, SurfacePort, Wayland, and provider counts |
+| `stagectl snapshot` | Dump raw WM state snapshot JSON |
+| `stagectl inspect` | Runtime metrics & telemetry summary |
+| `stagectl frames [--reset] [--raw]` | 7-phase per-frame timing breakdown |
+| `stagectl tree` | Output/workspace/window/HUD geometry & terminal group tree |
+| `stagectl scene [--output ID]` | CPU render-plan & draw-slot summary |
+| `stagectl shot <PATH> [--output ID]` | Offscreen GPU PNG capture of one output |
+| `stagectl wm <focus\|move\|close\|overview\|fit-all\|projection\|fullscreen\|float\|tabbed\|width\|height\|full-width\|consume\|expel\|ws\|reset-camera> [args...]` | Drive window focus, layout, workspaces, overview, and 3D camera |
+| `stagectl dispatch <JSON>` | Send a raw WmAction JSON object directly to the WM |
+| `stagectl spawn <term [--split v\|h] [--cwd DIR] \| repo [PATH] \| app <CMD...> \| remote <HOST> \| stream <ADDR>>` | Open a terminal, 3D repo, Wayland app, remote TTY, or pixel stream |
+| `stagectl attach <ID> [--group GROUP] [--host HOST]` | Focus an open terminal or re-open a hidden terminal from a live group |
+| `stagectl save` | Persist the current Stage layout and window bindings immediately |
+| `stagectl palette [PREFIX]` | Toggle the Command Palette, or open it prefilled with PREFIX |
+| `stagectl config <get \| patch <JSON> [--persist]>` | Fetch or live-patch Stage configuration (dock, theme, wm, keybinds) |
+| `stagectl shader <reload <shapes\|quad\|cells> <FILE\|-> [--inline] \| reset <shapes\|quad\|cells>>` | Live-reload or reset a Stage WGSL shader |
+| `stagectl debug [--perf-hud on\|off] [--wireframe on\|off] [--clip-boxes on\|off] [--hit-boxes on\|off] [--overdraw on\|off] [--gpu-timestamps on\|off] [--off]` | Partially update (or clear with --off) compositor debug overlays |
+| `stagectl apps [--refresh]` | List cached/running apps (or refresh the launcher cache) |
+| `stagectl kill <PID>` | Terminate one tracked launched child PID |
+| `stagectl stop-group <GROUP>` | Stop every terminal in a group (run twice within 3 s) |
+| `stagectl adapter <NAME>` | Query a named host adapter (e.g. fleet) |
+| `stagectl plugin <status \| reload [PATH] \| reset>` | Inspect, reload, or reset dev UI plugins |
+| `stagectl template <set <FILE\|-> \| remove <ID> \| list>` | Manage declarative Tier-3a HUD overlay cards |
+| `stagectl probe <set <FILE\|-> \| --id ID --expr EXPR --label LABEL [...] \| remove <ID> \| list>` | Manage live telemetry alert probes |
+| `stagectl settings <open [TAB] \| close>` | Open or close Stage Settings (keybindings\|colors\|geometry\|behavior) |
+| `stagectl guide <open [SECTION] \| close>` | Open or close the floating in-app Stage User Guide |
+| `stagectl tour [--step N]` | Run the interactive live HUD walkthrough (steps 1-6) |
+| `stagectl watch` | Stream WmEvent NDJSON lines until EOF |
 <!-- END:stagectl-verbs -->

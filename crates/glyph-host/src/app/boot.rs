@@ -233,6 +233,7 @@ impl StageApp {
         self.palette_layer = self.alloc_layer_id();
         self.perf_hud_layer = self.alloc_layer_id();
         self.settings_layer = self.alloc_layer_id();
+        self.guide_layer = self.alloc_layer_id();
     }
 
     /// Zero-timer file watchers for `--stage-shader-dir` and live config. The config path

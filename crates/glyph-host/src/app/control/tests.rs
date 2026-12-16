@@ -732,7 +732,7 @@ fn reset_camera_save_state_palette_and_guide_window_commands_work() {
     let (r_pal2, _) = send(&mut app, ControlCommand::TogglePalette { prefix: None });
     assert_eq!(ok(&r_pal2)["open"], false);
 
-    // Guide window open closes palette and replies cleanly.
+    // Guide window open closes palette, updates GuideWindow + SurfaceTree, rejects unknown sections, and closes cleanly.
     let _ = send(
         &mut app,
         ControlCommand::TogglePalette {
@@ -747,8 +747,66 @@ fn reset_camera_save_state_palette_and_guide_window_commands_work() {
             section: Some("CLI, Agents & Tour".to_owned()),
         },
     );
-    assert!(m_guide && ok(&r_guide)["open"] == true);
+    assert!(m_guide);
+    assert_eq!(ok(&r_guide)["open"], true);
+    assert_eq!(ok(&r_guide)["section"], "cli-agents-tour");
+    assert!(app.guide.is_open());
+    assert_eq!(app.guide.active_section_id(), Some("cli-agents-tour"));
     assert!(!app.palette.is_open());
+
+    let (r_tree, _) = send(&mut app, ControlCommand::SurfaceTree);
+    let layers = ok(&r_tree)["outputs"][0]["hud_layers"]
+        .as_array()
+        .expect("hud_layers array");
+    let guide_layer = layers
+        .iter()
+        .find(|l| l["kind"] == "guide")
+        .expect("guide layer present in SurfaceTree");
+    assert_eq!(guide_layer["section"], "cli-agents-tour");
+
+    // Re-opening without a section keeps the current section and requests redraw.
+    let (r_guide_no_sec, m_no_sec) = send(
+        &mut app,
+        ControlCommand::SetGuideWindow {
+            open: true,
+            section: None,
+        },
+    );
+    assert!(m_no_sec);
+    assert_eq!(ok(&r_guide_no_sec)["open"], true);
+    assert_eq!(ok(&r_guide_no_sec)["section"], "cli-agents-tour");
+
+    // Unknown section returns an error without mutating or closing the open guide.
+    let (r_bad, m_bad) = send(
+        &mut app,
+        ControlCommand::SetGuideWindow {
+            open: true,
+            section: Some("does-not-exist".to_owned()),
+        },
+    );
+    assert!(!r_bad.ok && !m_bad);
+    assert!(r_bad
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("unknown guide section")));
+    assert!(app.guide.is_open());
+    assert_eq!(app.guide.active_section_id(), Some("cli-agents-tour"));
+
+    // Closing hides the guide, requests redraw, and removes it from SurfaceTree.
+    let (r_close, m_close) = send(
+        &mut app,
+        ControlCommand::SetGuideWindow {
+            open: false,
+            section: None,
+        },
+    );
+    assert!(m_close && ok(&r_close)["open"] == false);
+    assert!(!app.guide.is_open());
+    let (r_tree2, _) = send(&mut app, ControlCommand::SurfaceTree);
+    let layers2 = ok(&r_tree2)["outputs"][0]["hud_layers"]
+        .as_array()
+        .expect("hud_layers array");
+    assert!(!layers2.iter().any(|l| l["kind"] == "guide"));
 }
 
 #[cfg(unix)]
