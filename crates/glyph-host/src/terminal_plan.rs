@@ -229,14 +229,24 @@ pub fn route_done(
     pending.remove(&ticket).filter(|&sid| is_open(sid))
 }
 
+/// What a group's header says about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupState {
+    /// Running, with this many terminals.
+    Live(usize),
+    /// Not answered yet.
+    Connecting,
+    /// Down, and why.
+    Down(String),
+}
+
 /// One row of the dock's group list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupRow {
-    /// A group's header: its terminal count, or why it is down.
+    /// A group's header.
     Group {
         target: Target,
-        count: usize,
-        down: Option<String>,
+        state: GroupState,
         folded: bool,
     },
     /// One terminal of the group above; `open` when it has a window.
@@ -271,15 +281,14 @@ pub fn group_rows(
             continue;
         }
         let is_folded = folded.contains(target);
-        let (terms, down): (&[TermInfo], Option<String>) = match snapshot.namespaces.get(target) {
-            Some(NsState::Live(terms)) => (terms, None),
-            Some(NsState::Down(why)) => (&[], Some(why.clone())),
-            Some(NsState::Connecting) | None => (&[], Some("connecting".to_owned())),
+        let (terms, state): (&[TermInfo], GroupState) = match snapshot.namespaces.get(target) {
+            Some(NsState::Live(terms)) => (terms, GroupState::Live(terms.len())),
+            Some(NsState::Down(why)) => (&[], GroupState::Down(why.clone())),
+            Some(NsState::Connecting) | None => (&[], GroupState::Connecting),
         };
         rows.push(GroupRow::Group {
             target: target.clone(),
-            count: terms.len(),
-            down,
+            state,
             folded: is_folded,
         });
         if is_folded {
@@ -683,15 +692,14 @@ mod tests {
         assert!(boot.is_none());
     }
 
-    fn headers(rows: &[GroupRow]) -> Vec<(String, usize, Option<String>)> {
+    fn headers(rows: &[GroupRow]) -> Vec<(String, GroupState)> {
         rows.iter()
             .filter_map(|r| match r {
                 GroupRow::Group {
                     target: Target::Namespace(ns),
-                    count,
-                    down,
+                    state,
                     ..
-                } => Some((ns.clone(), *count, down.clone())),
+                } => Some((ns.clone(), state.clone())),
                 _ => None,
             })
             .collect()
@@ -718,9 +726,9 @@ mod tests {
         assert_eq!(
             headers(&rows),
             vec![
-                ("default".into(), 2, None),
-                ("a-tests".into(), 1, None),
-                ("b-agents".into(), 0, Some("daemon gone".into())),
+                ("default".into(), GroupState::Live(2)),
+                ("a-tests".into(), GroupState::Live(1)),
+                ("b-agents".into(), GroupState::Down("daemon gone".into())),
             ]
         );
         let terms: Vec<(&str, bool)> = rows
@@ -743,7 +751,7 @@ mod tests {
         assert!(matches!(
             &rows[2],
             GroupRow::Group {
-                count: 2,
+                state: GroupState::Live(2),
                 folded: true,
                 ..
             }
@@ -761,7 +769,7 @@ mod tests {
         let rows = group_rows(&s, &start, &open, &HashSet::new());
         assert_eq!(
             headers(&rows)[1],
-            ("ended".into(), 0, Some("no daemon".into()))
+            ("ended".into(), GroupState::Down("no daemon".into()))
         );
     }
 
@@ -843,8 +851,8 @@ mod tests {
         assert_eq!(
             headers(&rows),
             vec![
-                ("default".into(), 0, Some("connecting".into())),
-                ("other".into(), 0, Some("connecting".into())),
+                ("default".into(), GroupState::Connecting),
+                ("other".into(), GroupState::Connecting),
             ]
         );
     }

@@ -5,7 +5,7 @@ use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
 use crate::terminal_plan::{
     arm_holds, group_rows, note_live, plan, route_done, settle_asked, skip_asked, BootPending,
-    GroupRow, Step, WindowView,
+    GroupRow, GroupState, Step, WindowView,
 };
 use term_session::{HubOptions, NsState, Target};
 
@@ -1056,18 +1056,18 @@ pub(super) fn group_entries(
         .map(|row| match row {
             GroupRow::Group {
                 target,
-                count,
-                down,
+                state,
                 folded,
             } => DockHiddenTerminalEntry {
                 termd_id: group_key(target),
                 title: group_key(target),
-                subtitle: match (down, target) {
-                    (None, _) => format!("{count}"),
-                    (Some(_), Target::BusStream { .. }) => "not reachable".to_owned(),
-                    (Some(_), _) => "not running".to_owned(),
+                subtitle: match (state, target) {
+                    (GroupState::Live(count), _) => format!("{count}"),
+                    (GroupState::Connecting, _) => "connecting".to_owned(),
+                    (GroupState::Down(_), Target::BusStream { .. }) => "not reachable".to_owned(),
+                    (GroupState::Down(_), _) => "not running".to_owned(),
                 },
-                open: down.is_none(),
+                open: matches!(state, GroupState::Live(_)),
                 group: Some(*folded),
                 kill_armed_progress: kill_arm.group_progress(target, now),
                 ..DockHiddenTerminalEntry::default()
@@ -1542,6 +1542,31 @@ mod tests {
         assert!(!rows[2].open);
         assert!((rows[2].kill_armed_progress - 0.75).abs() < 1e-3);
         assert!(rows[3].open);
+    }
+
+    #[test]
+    fn a_group_not_answered_yet_says_connecting() {
+        let start = Target::namespace("g");
+        let remote = Target::bus_stream("/run/bus/stream.sock", "box", "agents");
+        let snapshot = Snapshot {
+            version: 1,
+            namespaces: [(remote, NsState::Connecting)].into_iter().collect(),
+        };
+        let rows = group_rows(&snapshot, &start, &HashSet::new(), &HashSet::new());
+        let arm = ArmedKillState::new();
+        let fleet = FleetBridge::disabled();
+        let entries = group_entries(&rows, &fleet, &arm, Instant::now(), None);
+        let said: Vec<(&str, &str, bool)> = entries
+            .iter()
+            .map(|e| (e.title.as_str(), e.subtitle.as_str(), e.open))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("g", "connecting", false),
+                ("agents@box", "connecting", false)
+            ]
+        );
     }
 
     #[test]
