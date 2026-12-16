@@ -46,8 +46,8 @@ pub(super) struct StageTerminals {
     snapshot: Arc<Snapshot>,
     /// The snapshot version at which each group last went live.
     live_since: HashMap<Target, u64>,
-    /// Groups folded in the dock list.
-    pub(super) folded: HashSet<Target>,
+    /// Groups whose fold the user flipped: the start group starts open, the others folded.
+    pub(super) flipped: HashSet<Target>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
 }
@@ -68,7 +68,7 @@ impl StageTerminals {
             known_local: None,
             snapshot: Arc::default(),
             live_since: HashMap::new(),
-            folded: HashSet::new(),
+            flipped: HashSet::new(),
             instance_lock: None,
         }
     }
@@ -600,12 +600,16 @@ impl StageApp {
                 _ => None,
             })
             .collect();
-        let rows = group_rows(
-            &self.terms.snapshot,
-            &self.terms.local,
-            &open,
-            &self.terms.folded,
-        );
+        let folded: HashSet<Target> = self
+            .terms
+            .snapshot
+            .namespaces
+            .keys()
+            .chain(std::iter::once(&self.terms.local))
+            .filter(|t| (**t != self.terms.local) != self.terms.flipped.contains(*t))
+            .cloned()
+            .collect();
+        let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open, &folded);
         let home = std::env::var("HOME").ok();
         group_entries(&rows, &self.fleet, &self.kill_arm, now, home.as_deref())
     }
@@ -613,8 +617,8 @@ impl StageApp {
     /// Folds or unfolds a group in the dock list.
     pub(super) fn toggle_group_fold(&mut self, key: &str) {
         if let Some(target) = self.terms.group_target(key) {
-            if !self.terms.folded.remove(&target) {
-                self.terms.folded.insert(target);
+            if !self.terms.flipped.remove(&target) {
+                self.terms.flipped.insert(target);
             }
             self.screens.mark_redraw_all();
         }
@@ -991,23 +995,39 @@ pub(super) fn resolve_split_cwd_from_candidates(
     None
 }
 
+/// A cwd as the dock shows it: `~` for home, then at most the last two folders
+/// (`~/dev/glyph`, `…/proj/src`).
 pub(super) fn shorten_cwd_for_dock(cwd: &str, home: Option<&str>) -> String {
-    let trimmed = cwd.trim();
+    let trimmed = cwd.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return String::new();
+        return if cwd.trim().is_empty() {
+            String::new()
+        } else {
+            "/".to_owned()
+        };
     }
-    if let Some(h) = home
+    let (prefix, rest) = match home
         .map(|s| s.trim_end_matches('/'))
         .filter(|s| !s.is_empty())
-    {
-        if trimmed == h {
-            return "~".to_owned();
-        }
-        if let Some(rest) = trimmed.strip_prefix(h).and_then(|r| r.strip_prefix('/')) {
-            return format!("~/{rest}");
-        }
+        .and_then(|h| {
+            if trimmed == h {
+                Some("")
+            } else {
+                trimmed.strip_prefix(h).and_then(|r| r.strip_prefix('/'))
+            }
+        }) {
+        Some(rest) => ("~", rest),
+        None => ("", trimmed.trim_start_matches('/')),
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    let tail = parts[parts.len().saturating_sub(2)..].join("/");
+    match (prefix, parts.len()) {
+        ("~", 0) => "~".to_owned(),
+        ("~", 1 | 2) => format!("~/{tail}"),
+        (_, 0) => "/".to_owned(),
+        ("", 1 | 2) => format!("/{tail}"),
+        _ => format!("…/{tail}"),
     }
-    trimmed.to_owned()
 }
 
 pub(super) fn group_entries(
@@ -1032,6 +1052,7 @@ pub(super) fn group_entries(
                     None => format!("{count}"),
                 },
                 group: Some(*folded),
+                kill_armed_progress: kill_arm.hidden_progress(&group_key(target), now),
                 ..DockHiddenTerminalEntry::default()
             },
             GroupRow::Terminal { target, info, open } => {
@@ -1240,8 +1261,16 @@ mod tests {
         );
         assert_eq!(
             shorten_cwd_for_dock("/var/example-user2/x", Some("/var/example-user")),
-            "/var/example-user2/x"
+            "…/example-user2/x"
         );
+        assert_eq!(
+            shorten_cwd_for_dock(
+                "/var/example-user/dev/glyph/crates/ui",
+                Some("/var/example-user")
+            ),
+            "…/crates/ui"
+        );
+        assert_eq!(shorten_cwd_for_dock("/srv/a/b/c", None), "…/b/c");
         assert_eq!(shorten_cwd_for_dock("  ", Some("/var/example-user")), "");
 
         let mk_info = |id: &str, title: &str, cwd: &str| TermInfo {
