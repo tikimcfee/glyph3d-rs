@@ -346,7 +346,11 @@ mod tests {
         assert_eq!(idle_wakeups(&watcher), 0, "absent socket: no idle wakeups");
 
         // 2. The socket appears: the watcher connects without a timer.
-        let listener = UnixListener::bind(&sock_path).unwrap();
+        // Bound and listening before it appears, as rmuxai publishes it: a watcher refused
+        // between bind and listen would have no later change to wait for.
+        let unpublished = dir.join("stream.sock~");
+        let listener = UnixListener::bind(&unpublished).unwrap();
+        std::fs::rename(&unpublished, &sock_path).unwrap();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();

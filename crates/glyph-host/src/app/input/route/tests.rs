@@ -1,0 +1,437 @@
+//! Precedence tables for keyboard and pointer routing, including the odd cases: a swallowed
+//! key's release, an event after focus loss cleared a drag, and overlays that overlap.
+
+use glyph_port::Modifiers;
+use glyph_wm::WmAction;
+use winit::keyboard::KeyCode;
+
+use super::*;
+use crate::input::HostKeyCommand;
+
+fn press(code: KeyCode) -> KeyView {
+    KeyView {
+        pressed: true,
+        code: Some(code),
+        ..KeyView::default()
+    }
+}
+
+fn release(code: KeyCode) -> KeyView {
+    KeyView {
+        pressed: false,
+        code: Some(code),
+        ..KeyView::default()
+    }
+}
+
+fn bind(v: KeyView) -> KeyView {
+    KeyView {
+        keybind: Some(HostKeyCommand::Wm(WmAction::FocusFirst)),
+        ..v
+    }
+}
+
+#[test]
+fn key_precedence_table() {
+    use KeyRoute as R;
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let esc = press(KeyCode::Escape);
+    let cases: Vec<(&str, KeyView, KeyRoute)> = vec![
+        ("plain typing reaches the window", press(KeyCode::KeyA), R::Focused),
+        ("a plain release reaches the window", release(KeyCode::KeyA), R::Focused),
+        (
+            "recording takes the press before any keybind",
+            KeyView { settings_recording: true, ..bind(press(KeyCode::KeyH)) },
+            R::SettingsRecord,
+        ),
+        (
+            "recording takes a swallowed key's release too",
+            KeyView { settings_recording: true, swallowed: true, ..release(KeyCode::KeyH) },
+            R::SettingsRecord,
+        ),
+        (
+            "the palette outranks recording",
+            KeyView { settings_recording: true, palette_open: true, ..press(KeyCode::KeyH) },
+            R::Palette,
+        ),
+        (
+            "a swallowed key's release goes nowhere, even with the palette open",
+            KeyView { swallowed: true, palette_open: true, ..release(KeyCode::KeyH) },
+            R::ReleaseSwallowed,
+        ),
+        (
+            "the inline editor takes presses before keybinds",
+            KeyView { settings_editing_text: true, ..bind(press(KeyCode::KeyH)) },
+            R::SettingsEdit,
+        ),
+        (
+            "the inline editor drops releases",
+            KeyView { settings_editing_text: true, ..release(KeyCode::KeyH) },
+            R::SettingsEdit,
+        ),
+        ("Escape disarms a kill first", KeyView { kill_armed: true, dock_dragging: true, window_dragging: true, settings_open: true, ..esc.clone() }, R::CancelKillArm),
+        ("then cancels a dock drag", KeyView { dock_dragging: true, window_dragging: true, ..esc.clone() }, R::CancelDockDrag),
+        ("then a window drag", KeyView { window_dragging: true, settings_open: true, ..esc.clone() }, R::CancelWindowDrag),
+        ("then backs out of Settings", KeyView { settings_open: true, ..bind(esc.clone()) }, R::SettingsEscape),
+        (
+            "Ctrl+Escape in Settings is a chord, not a back-out",
+            KeyView { settings_open: true, mods: ctrl, ..bind(esc.clone()) },
+            R::Keybind(HostKeyCommand::Wm(WmAction::FocusFirst)),
+        ),
+        (
+            "Escape with the palette open goes to the palette",
+            KeyView { settings_open: true, palette_open: true, ..esc.clone() },
+            R::Palette,
+        ),
+        (
+            "a keybind outranks the palette",
+            KeyView { palette_open: true, ..bind(press(KeyCode::KeyH)) },
+            R::Keybind(HostKeyCommand::Wm(WmAction::FocusFirst)),
+        ),
+        (
+            "a keybind outranks Settings search",
+            KeyView { settings_search_key: true, ..bind(press(KeyCode::KeyH)) },
+            R::Keybind(HostKeyCommand::Wm(WmAction::FocusFirst)),
+        ),
+        (
+            "a repeat of the kill chord does nothing",
+            KeyView { repeat: true, keybind: Some(HostKeyCommand::KillFocused), ..press(KeyCode::KeyQ) },
+            R::IgnoreKillRepeat,
+        ),
+        (
+            "Settings search takes unbound typing",
+            KeyView { settings_search_key: true, ..press(KeyCode::KeyA) },
+            R::SettingsSearch,
+        ),
+        (
+            "the palette takes unbound typing over Settings search",
+            KeyView { settings_search_key: true, palette_open: true, ..press(KeyCode::KeyA) },
+            R::Palette,
+        ),
+        (
+            "the palette swallows releases it never saw pressed",
+            KeyView { palette_open: true, ..release(KeyCode::KeyA) },
+            R::Palette,
+        ),
+        (
+            "a repeat of a swallowed key does not leak",
+            KeyView { repeat: true, swallowed: true, ..press(KeyCode::KeyA) },
+            R::IgnoreSwallowedRepeat,
+        ),
+        (
+            "after focus loss cleared the swallowed set, the chord key's release reaches the window",
+            release(KeyCode::KeyH),
+            R::Focused,
+        ),
+    ];
+    for (what, view, want) in cases {
+        assert_eq!(route_key(&view).0, want, "{what}");
+    }
+}
+
+#[test]
+fn only_non_modifier_presses_outside_the_palette_dismiss_a_notice() {
+    assert!(route_key(&press(KeyCode::KeyA)).1);
+    assert!(route_key(&bind(press(KeyCode::KeyH))).1);
+    assert!(!route_key(&press(KeyCode::ShiftLeft)).1);
+    assert!(!route_key(&release(KeyCode::KeyA)).1);
+    let palette = KeyView {
+        palette_open: true,
+        ..press(KeyCode::KeyA)
+    };
+    assert!(!route_key(&palette).1);
+    let recording = KeyView {
+        settings_recording: true,
+        ..press(KeyCode::KeyA)
+    };
+    assert!(
+        !route_key(&recording).1,
+        "recording returns before the dismiss"
+    );
+}
+
+fn left_press() -> ButtonView {
+    ButtonView {
+        pressed: true,
+        left: true,
+        has_screen: true,
+        ..ButtonView::default()
+    }
+}
+
+fn left_release() -> ButtonView {
+    ButtonView {
+        pressed: false,
+        ..left_press()
+    }
+}
+
+#[test]
+fn button_precedence_table() {
+    use ButtonStage as S;
+    let cases: Vec<(&str, ButtonView, Vec<ButtonStage>)> = vec![
+        (
+            "a click on the canvas",
+            left_press(),
+            vec![S::DockPress, S::DragPress, S::Router],
+        ),
+        (
+            "a plain release",
+            left_release(),
+            vec![S::SettingsRelease, S::Router],
+        ),
+        (
+            "the palette is modal",
+            ButtonView {
+                palette_open: true,
+                settings_here: true,
+                over_template: true,
+                ..left_press()
+            },
+            vec![S::Palette],
+        ),
+        (
+            "Settings is offered the press before the overlays beneath it",
+            ButtonView {
+                settings_here: true,
+                over_template: true,
+                over_perf_hud: true,
+                ..left_press()
+            },
+            vec![S::SettingsPress, S::Template],
+        ),
+        (
+            "a template card is above the PerfHud",
+            ButtonView {
+                over_template: true,
+                over_perf_hud: true,
+                ..left_press()
+            },
+            vec![S::Template],
+        ),
+        (
+            "the PerfHud is above the dock",
+            ButtonView {
+                over_perf_hud: true,
+                ..left_press()
+            },
+            vec![S::PerfHud],
+        ),
+        (
+            "a release over a card still goes to the card",
+            ButtonView {
+                over_template: true,
+                ..left_release()
+            },
+            vec![S::SettingsRelease, S::Template],
+        ),
+        (
+            "a captured card takes its release wherever the pointer is",
+            ButtonView {
+                overlay_captured: true,
+                dock_pointer_active: true,
+                window_dragging: true,
+                ..left_release()
+            },
+            vec![S::SettingsRelease, S::OverlayCaptureRelease],
+        ),
+        (
+            "a right release does not end a card capture",
+            ButtonView {
+                overlay_captured: true,
+                left: false,
+                ..left_release()
+            },
+            vec![S::SettingsRelease, S::Router],
+        ),
+        (
+            "the dock ends its drag on release before a window drag does",
+            ButtonView {
+                dock_pointer_active: true,
+                window_dragging: true,
+                ..left_release()
+            },
+            vec![
+                S::SettingsRelease,
+                S::DockRelease,
+                S::DragRelease,
+                S::Router,
+            ],
+        ),
+        (
+            "Alt+press starts an orbit after the dock declines",
+            ButtonView {
+                alt: true,
+                ..left_press()
+            },
+            vec![S::DockPress, S::OrbitStart],
+        ),
+        (
+            "the orbit's release ends it, Alt held or not",
+            ButtonView {
+                orbiting: true,
+                ..left_release()
+            },
+            vec![S::SettingsRelease, S::OrbitEnd],
+        ),
+        (
+            "Alt+release without an orbit falls through",
+            ButtonView {
+                alt: true,
+                ..left_release()
+            },
+            vec![S::SettingsRelease, S::Router],
+        ),
+        (
+            "a press on a popup is not a window drag",
+            ButtonView {
+                over_popup: true,
+                ..left_press()
+            },
+            vec![S::DockPress, S::Router],
+        ),
+        (
+            "a closed output takes no window input",
+            ButtonView {
+                has_screen: false,
+                ..left_press()
+            },
+            vec![S::DockPress],
+        ),
+        (
+            "after focus loss cleared the drags and captures, a release reaches the windows",
+            left_release(),
+            vec![S::SettingsRelease, S::Router],
+        ),
+    ];
+    for (what, view, want) in cases {
+        assert_eq!(route_button(&view), want, "{what}");
+    }
+}
+
+#[test]
+fn motion_precedence_table() {
+    use MotionStage as S;
+    let base = MotionView::default();
+    let cases: Vec<(&str, MotionView, Vec<MotionStage>)> = vec![
+        ("plain hover", base, vec![S::Hover]),
+        (
+            "the palette freezes hover",
+            MotionView {
+                palette_open: true,
+                window_dragging: true,
+                ..base
+            },
+            vec![S::Palette],
+        ),
+        (
+            "a Settings capture is offered the move before every drag",
+            MotionView {
+                settings_here: true,
+                settings_captured: true,
+                settings_open: true,
+                orbiting_here: true,
+                ..base
+            },
+            vec![S::SettingsCapture, S::Orbit],
+        ),
+        (
+            "a Settings capture on another output is not",
+            MotionView {
+                settings_captured: true,
+                settings_open: true,
+                ..base
+            },
+            vec![S::Hover],
+        ),
+        (
+            "an orbit outranks a dock drag",
+            MotionView {
+                orbiting_here: true,
+                dock_pointer_active: true,
+                ..base
+            },
+            vec![S::Orbit],
+        ),
+        (
+            "a dock drag outranks a window drag",
+            MotionView {
+                dock_pointer_active: true,
+                window_dragging: true,
+                ..base
+            },
+            vec![S::DockDrag],
+        ),
+        (
+            "a window drag crossing Settings keeps the pointer",
+            MotionView {
+                window_dragging: true,
+                settings_here: true,
+                settings_open: true,
+                ..base
+            },
+            vec![S::WindowDrag],
+        ),
+        (
+            "hovering Settings comes before window hover",
+            MotionView {
+                settings_here: true,
+                settings_open: true,
+                ..base
+            },
+            vec![S::SettingsHover, S::Hover],
+        ),
+    ];
+    for (what, view, want) in cases {
+        assert_eq!(route_motion(&view), want, "{what}");
+    }
+}
+
+#[test]
+fn wheel_precedence_table() {
+    use WheelStage as S;
+    let base = WheelView {
+        has_screen: true,
+        ..WheelView::default()
+    };
+    let cases: Vec<(&str, WheelView, Vec<WheelStage>)> = vec![
+        ("plain scroll", base, vec![S::Dock, S::Router]),
+        (
+            "the palette ignores the wheel",
+            WheelView {
+                palette_open: true,
+                settings_here: true,
+                ..base
+            },
+            vec![],
+        ),
+        (
+            "Settings scrolls first",
+            WheelView {
+                settings_here: true,
+                alt: true,
+                ..base
+            },
+            vec![S::Settings, S::Dock, S::AltZoom],
+        ),
+        (
+            "the dock scrolls before Alt zooms",
+            WheelView { alt: true, ..base },
+            vec![S::Dock, S::AltZoom],
+        ),
+        (
+            "no window, no router",
+            WheelView {
+                has_screen: false,
+                ..base
+            },
+            vec![S::Dock],
+        ),
+    ];
+    for (what, view, want) in cases {
+        assert_eq!(route_wheel(&view), want, "{what}");
+    }
+}

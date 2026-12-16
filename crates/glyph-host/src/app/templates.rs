@@ -1,7 +1,17 @@
-//! Live HUD templates and telemetry probes (Tier 3a): their registry types, evaluation
-//! and redraw gate.
+//! Live HUD templates and telemetry probes (Tier 3a): their registry types, the ControlPort
+//! commands that install and list them, rendering the cards, hit-testing them for the
+//! pointer, evaluating probes, and the probe redraw gate.
 
-use super::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use glam::Vec2;
+use glyph_port::{ControlResponse, WmEvent};
+use glyph_ui::{
+    CompiledProbe, ProbeRule, ProbeSeverity, ProbeStatus, ThemeTokens, UiDrawList, UiTemplate,
+};
+use glyph_wm::{LayerSurfaceId, OutputId, Rect2D};
+
+use super::StageApp;
 
 /// Maximum simultaneously installed declarative [`UiTemplate`] HUD cards.
 pub(super) const MAX_LIVE_TEMPLATES: usize = 16;
@@ -88,6 +98,19 @@ impl RegisteredProbe {
     }
 }
 
+/// Remember the template `cards` drawn on `output_id` for pointer hit-testing.
+pub(super) fn keep_template_cards(
+    draws: &mut HashMap<OutputId, Vec<RenderedTemplate>>,
+    output_id: OutputId,
+    cards: Vec<RenderedTemplate>,
+) {
+    if cards.is_empty() {
+        draws.remove(&output_id);
+    } else {
+        draws.insert(output_id, cards);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RenderedTemplate {
     pub(super) id: String,
@@ -131,6 +154,267 @@ impl StageApp {
             }
         }
         removed
+    }
+
+    /// Lay out the visible template cards for an output of `output_size`. Cards draw only on
+    /// the active overlay output (`on_active_output`).
+    pub(super) fn render_live_templates(
+        &self,
+        output_size: (f32, f32),
+        on_active_output: bool,
+    ) -> Vec<RenderedTemplate> {
+        if self.templates.is_empty() || !on_active_output {
+            return Vec::new();
+        }
+        let inspect_json = self.build_inspect_json(true);
+        let mut rendered = Vec::with_capacity(self.templates.len());
+        for (id, (layer_id, tpl)) in &self.templates {
+            match tpl.render(&inspect_json, output_size, &self.theme) {
+                Ok(Some((rect, dl))) => rendered.push(RenderedTemplate {
+                    id: id.clone(),
+                    layer_id: *layer_id,
+                    rect: Rect2D::new(rect[0], rect[1], rect[2], rect[3]),
+                    draw_list: dl,
+                }),
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!("glyph-host: template '{id}' render failed: {err}");
+                }
+            }
+        }
+        rendered
+    }
+
+    /// The topmost template card under `pt` on `output_id`: `(template id, hit id)`, where the
+    /// hit id is empty over the card's background.
+    pub(super) fn template_hit(&self, output_id: OutputId, pt: Vec2) -> Option<(String, String)> {
+        self.template_draws
+            .get(&output_id)?
+            .iter()
+            .rev()
+            .find_map(|rt| {
+                let lx = pt.x - rt.rect.x;
+                let ly = pt.y - rt.rect.y;
+                if lx < 0.0 || ly < 0.0 || lx > rt.rect.width || ly > rt.rect.height {
+                    return None;
+                }
+                rt.draw_list
+                    .hit_test(lx, ly)
+                    .map(|hid| (rt.id.clone(), hid.to_owned()))
+            })
+    }
+
+    /// A left press on a template card captures the pointer; on its close button it also
+    /// removes the template.
+    pub(super) fn press_template(&mut self, tpl_id: &str, hit_id: &str) {
+        self.template_pointer_captured = true;
+        if hit_id == format!("close_template:{tpl_id}") || hit_id == "close_template" {
+            self.remove_template_by_id(tpl_id);
+            self.screens.mark_redraw_all();
+        }
+    }
+
+    /// The most severe active probe with a label, as a status-bar notice.
+    pub(super) fn probe_notice(&self) -> Option<(String, [f32; 4])> {
+        let p = self
+            .probes
+            .values()
+            .filter(|p| p.active && !p.label.trim().is_empty())
+            .max_by_key(|p| match p.compiled.rule().severity {
+                ProbeSeverity::Error => 3u8,
+                ProbeSeverity::Warn => 2u8,
+                ProbeSeverity::Info => 1u8,
+            })?;
+        let mut text = p.label.trim().to_owned();
+        if text.chars().count() > 24 {
+            text = text.chars().take(23).collect::<String>() + "…";
+        }
+        Some((text, p.color))
+    }
+
+    /// `UpsertTemplate { template }`.
+    pub(super) fn upsert_template(
+        &mut self,
+        id: u64,
+        template: serde_json::Value,
+    ) -> ControlResponse {
+        let tpl = match serde_json::from_value::<UiTemplate>(template) {
+            Ok(tpl) => tpl,
+            Err(e) => return ControlResponse::err(id, format!("invalid template JSON: {e}")),
+        };
+        if let Err(e) = tpl.validate() {
+            return ControlResponse::err(id, format!("invalid template: {e}"));
+        }
+        let tpl_id = tpl.id.clone();
+        if !self.templates.contains_key(&tpl_id) && self.templates.len() >= MAX_LIVE_TEMPLATES {
+            return ControlResponse::err(
+                id,
+                format!(
+                    "template limit reached ({MAX_LIVE_TEMPLATES}); remove one before adding '{tpl_id}'"
+                ),
+            );
+        }
+        let layer_id = self
+            .templates
+            .get(&tpl_id)
+            .map(|(lid, _)| *lid)
+            .unwrap_or_else(|| self.alloc_layer_id());
+        let inspect_json = self.build_inspect_json(true);
+        let visible = tpl.is_visible(&inspect_json);
+        self.templates.insert(tpl_id.clone(), (layer_id, tpl));
+        if let Some(srv) = self.control_server.as_ref() {
+            srv.broadcast_event(&WmEvent::TemplateUpdated {
+                id: tpl_id.clone(),
+                active: visible,
+            });
+        }
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "id": tpl_id,
+                "visible": visible,
+                "active": visible,
+                "count": self.templates.len(),
+            }),
+        )
+    }
+
+    /// `RemoveTemplate { id }`.
+    pub(super) fn remove_template(&mut self, id: u64, tpl_id: String) -> ControlResponse {
+        let removed = self.remove_template_by_id(&tpl_id);
+        if self.templates.is_empty() {
+            self.template_pointer_captured = false;
+        }
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "id": tpl_id,
+                "removed": removed,
+                "count": self.templates.len(),
+            }),
+        )
+    }
+
+    /// `ListTemplates`.
+    pub(super) fn list_templates(&self, id: u64) -> ControlResponse {
+        let inspect_json = if self.templates.is_empty() {
+            serde_json::Value::Null
+        } else {
+            self.build_inspect_json(true)
+        };
+        let items: Vec<serde_json::Value> = self
+            .templates
+            .values()
+            .map(|(_, tpl)| {
+                let visible = tpl.is_visible(&inspect_json);
+                serde_json::json!({
+                    "id": tpl.id,
+                    "title": tpl.title,
+                    "anchor": tpl.anchor,
+                    "visible": visible,
+                    "active": visible,
+                })
+            })
+            .collect();
+        ControlResponse::ok(id, serde_json::json!({ "templates": items }))
+    }
+
+    /// `UpsertProbe { probe }`.
+    pub(super) fn upsert_probe(&mut self, id: u64, probe: serde_json::Value) -> ControlResponse {
+        let rule = match serde_json::from_value::<ProbeRule>(probe) {
+            Ok(rule) => rule,
+            Err(e) => return ControlResponse::err(id, format!("invalid probe JSON: {e}")),
+        };
+        let compiled = match rule.compile() {
+            Ok(compiled) => compiled,
+            Err(e) => return ControlResponse::err(id, format!("invalid probe: {e}")),
+        };
+        let probe_id = compiled.rule().id.clone();
+        if !self.probes.contains_key(&probe_id) && self.probes.len() >= MAX_LIVE_PROBES {
+            return ControlResponse::err(
+                id,
+                format!(
+                    "probe limit reached ({MAX_LIVE_PROBES}); remove one before adding '{probe_id}'"
+                ),
+            );
+        }
+        let inspect_json = self.build_inspect_json(false);
+        let eval = compiled.evaluate(&inspect_json, &self.theme);
+        let prev = self.probes.get(&probe_id);
+        let was_active = prev.is_some_and(|p| p.active);
+        let mut trigger_count = prev.map_or(0, |p| p.trigger_count);
+        if eval.active && !was_active {
+            trigger_count = trigger_count.saturating_add(1);
+        }
+        let severity = compiled.rule().severity;
+        let active = eval.active;
+        let label = eval.label.clone();
+        let entry = RegisteredProbe {
+            compiled,
+            active,
+            label: eval.label,
+            color: eval.color,
+            trigger_count,
+            last_error: eval.error,
+        };
+        self.probes.insert(probe_id.clone(), entry);
+        if active != was_active {
+            if let Some(srv) = self.control_server.as_ref() {
+                srv.broadcast_event(&WmEvent::ProbeTriggered {
+                    id: probe_id.clone(),
+                    active,
+                    label: label.clone(),
+                    severity: severity.as_str().to_owned(),
+                });
+            }
+        }
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "id": probe_id,
+                "active": active,
+                "label": label,
+                "severity": severity,
+                "trigger_count": trigger_count,
+                "count": self.probes.len(),
+            }),
+        )
+    }
+
+    /// `RemoveProbe { id }`.
+    pub(super) fn remove_probe(&mut self, id: u64, probe_id: String) -> ControlResponse {
+        let removed_entry = self.probes.remove(&probe_id);
+        let removed = removed_entry.is_some();
+        if let Some(entry) = removed_entry {
+            if entry.active {
+                if let Some(srv) = self.control_server.as_ref() {
+                    srv.broadcast_event(&WmEvent::ProbeTriggered {
+                        id: probe_id.clone(),
+                        active: false,
+                        label: entry.label,
+                        severity: entry.compiled.rule().severity.as_str().to_owned(),
+                    });
+                }
+            }
+        }
+        ControlResponse::ok(
+            id,
+            serde_json::json!({
+                "id": probe_id,
+                "removed": removed,
+                "count": self.probes.len(),
+            }),
+        )
+    }
+
+    /// `ListProbes` re-evaluates the probes first; the flag is whether any of them changed.
+    pub(super) fn list_probes(&mut self, id: u64) -> (ControlResponse, bool) {
+        let changed = self.evaluate_probes();
+        let items: Vec<ProbeStatus> = self.probes.values().map(RegisteredProbe::status).collect();
+        (
+            ControlResponse::ok(id, serde_json::json!({ "probes": items })),
+            changed,
+        )
     }
 }
 

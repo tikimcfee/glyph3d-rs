@@ -18,38 +18,32 @@ mod terminals;
 mod wayland;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::Vec2;
-use glyph_compose::{
-    ComposeFrame, HudLayerDraw, SceneDump, StageCompositor, StageTarget, SurfaceOverlay,
-    WindowContent, WindowDraw,
-};
+use glyph_compose::{SceneDump, StageCompositor};
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{
-    CompositorMessage, ControlCommand, ControlResponse, DebugOverlayFlags, ShaderSource,
-    StageShaderKind, SurfaceInput, SurfaceMessage, WmEvent,
+    CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, CompiledProbe,
-    DockHiddenTerminalEntry, DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace,
-    ProbeRule, ProbeSeverity, ProbeStatus, ThemeTokens, TitleBarModel, UiDrawList, UiTemplate,
+    build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
+    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, ThemeTokens, UiDrawList,
+    UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
-    NavigationMode, OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction,
-    WmEffect, WmState, WorkspaceId,
+    OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState,
+    WorkspaceId,
 };
-use term_cells::Screen;
 use term_session::{Snapshot, TermInfo, TerminalDirectory, Ticket};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
 use crate::anim::WindowAnimator;
@@ -58,46 +52,38 @@ use crate::camera_framing::{
     compute_perspective_landing, compute_perspective_target, perspective_ortho_equivalent_distance,
 };
 use crate::clipboard::HostClipboard;
-use crate::control_server::{handle_wm_control, ControlServer};
+use crate::control_server::ControlServer;
 use crate::dock::{
     collect_dock_surfaces, dock_layer_layout, provider_kind_badge,
     sync_output_dock_and_minimap_layers, DockAction, DockController,
 };
-use crate::drag::{DragController, DragCursorHint};
+use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
 use crate::input::{
-    apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, mouse_button_from_winit,
     HostKeyCommand, HoverOwner, HudHitRegion, ModifierTracker, PointerRouter, PopupHitRegion,
 };
 use crate::keybinds::{KeybindAction, KeybindRegistry};
 use crate::kill_arm::{ArmedKillState, ArmedKillTarget, KillArmOutcome};
 use crate::launcher::{parse_command_line, AppLauncher, ExitedApp, TrackedAppInfo};
 use crate::live_config::{
-    read_bounded_regular_file, reject_symlink_leaf, save_live_config, ShaderFileChange,
-    StageConfigPatch, StageLiveConfig, StageWatchers,
+    read_bounded_regular_file, save_live_config, ShaderFileChange, StageConfigPatch,
+    StageLiveConfig, StageWatchers,
 };
-use crate::metrics::{
-    FramePhases, InspectInputs, InspectTelemetry, StageDiagnostics, StageMetrics,
-    NOTICE_ACTION_WARN_COLOR,
-};
-use crate::palette::{
-    expand_tilde_path, parse_palette_hit, running_app_command, CommandPalette, PaletteCommand,
-    PaletteOutcome,
-};
-use crate::plugin::{PluginConfig, PluginFileWatcher, PluginReloadOutcome, UiPluginHost};
+use crate::metrics::{StageDiagnostics, StageMetrics};
+use crate::palette::{running_app_command, CommandPalette, PaletteCommand, PaletteOutcome};
+use crate::plugin::{PluginConfig, PluginFileWatcher, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
-use crate::providers::repo_scene::resolve_default_repo_dir;
 use crate::providers::terminal::{
     nested_wayland_terminal_env, parse_remote_tty_target, resolve_bus_stream_socket,
     TerminalProvider, TerminalSpawner,
 };
 use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
 use crate::providers::{
-    ExternalRingProvider, FrameRingManager, HostProvider, ProviderCounts, RemoteStreamProvider,
-    Scene3DProvider, WaylandManager, WaylandSurfaceProvider,
+    ExternalRingProvider, FrameRingManager, HostProvider, Scene3DProvider, WaylandManager,
+    WaylandSurfaceProvider,
 };
 use crate::screens::{default_camera_for_viewport, ScreenSet};
-use crate::settings::{SettingsOutcome, SettingsTab, SettingsWindow};
+use crate::settings::{SettingsOutcome, SettingsWindow};
 use crate::state_store::{
     load_stage_state_detailed, match_restored_windows, quarantine_corrupt_state,
     resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
@@ -107,10 +93,7 @@ use crate::{StageModKey, StageOptions};
 
 use self::config::default_live_config_path;
 use self::hud::OutputHudIds;
-use self::templates::{
-    consume_probe_redraw_gate, RegisteredProbe, RenderedTemplate, MAX_LIVE_PROBES,
-    MAX_LIVE_TEMPLATES,
-};
+use self::templates::{keep_template_cards, RegisteredProbe, RenderedTemplate};
 use self::terminals::{collect_local_agent_palette_jumps, local_terminal_badge};
 
 /// User events waking the `winit` event loop from background threads (zero polling).
@@ -122,7 +105,8 @@ pub enum HostUserEvent {
 /// Top-level `glyph-host` multi-output compositor application.
 pub struct StageApp {
     opts: StageOptions,
-    proxy: EventLoopProxy<HostUserEvent>,
+    /// Wakes the event loop from another thread (`HostUserEvent::Wake` in `run_stage_app`).
+    wake: Arc<dyn Fn() + Send + Sync>,
     gpu: Option<GpuContext>,
     compositor: Option<StageCompositor>,
     // Declared before `screens` so any Wayland clipboard drops before its display window.
@@ -224,7 +208,11 @@ pub struct StageApp {
 
 impl StageApp {
     #[must_use]
-    pub fn new(opts: StageOptions, proxy: EventLoopProxy<HostUserEvent>) -> Self {
+    pub fn new(
+        opts: StageOptions,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        launcher: AppLauncher,
+    ) -> Self {
         let now = Instant::now();
         let palette = CommandPalette::new(opts.wm_mod);
         let wm_mod_cli_override = opts.wm_mod_explicit.then_some(opts.wm_mod);
@@ -238,10 +226,10 @@ impl StageApp {
             allow_dir: opts.plugin_dir.clone(),
             initial_plugin: opts.ui_plugin.clone(),
         });
-        let terms = terminals::StageTerminals::new(&opts.termd_ns, &proxy);
+        let terms = terminals::StageTerminals::new(&opts.termd_ns, Arc::clone(&wake));
         Self {
             opts,
-            proxy,
+            wake,
             gpu: None,
             compositor: None,
             clipboard: None,
@@ -305,7 +293,7 @@ impl StageApp {
             keybinds,
             settings: SettingsWindow::new(),
             settings_layer: LayerSurfaceId(u64::MAX - 2),
-            launcher: AppLauncher::with_default_path(),
+            launcher,
             metrics: StageMetrics::with_start(now),
             diagnostics,
             fleet: FleetBridge::disabled(),
@@ -350,10 +338,7 @@ impl StageApp {
     }
 
     fn make_wake_fn(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let proxy = self.proxy.clone();
-        Arc::new(move || {
-            let _ = proxy.send_event(HostUserEvent::Wake);
-        })
+        Arc::clone(&self.wake)
     }
 }
 
@@ -433,7 +418,10 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
         .build()
         .map_err(|e| format!("failed creating winit event loop: {e}"))?;
     let proxy = event_loop.create_proxy();
-    let mut app = StageApp::new(opts, proxy);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = proxy.send_event(HostUserEvent::Wake);
+    });
+    let mut app = StageApp::new(opts, wake, AppLauncher::with_default_path());
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("winit event loop error: {e}"))?;
@@ -445,7 +433,7 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::render::CAPTURE_TMP_SEQ;
+    use std::sync::atomic::AtomicU64;
 
     use super::*;
 
@@ -453,7 +441,8 @@ mod tests {
 
     impl ScratchDir {
         pub(super) fn new(tag: &str) -> Self {
-            let seq = CAPTURE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir =
                 std::env::temp_dir().join(format!("glyph-app-{tag}-{}-{seq}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);

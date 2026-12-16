@@ -1,0 +1,345 @@
+//! Who gets a keyboard or pointer event, decided from a read-only view of Stage's state.
+//!
+//! Each `route_*` function is pure: it takes a small view and returns where the event goes,
+//! in precedence order. `input.rs` builds the view and applies the result. A pointer route is
+//! a list because several receivers (Settings, the dock, window drags) decide for themselves
+//! whether they consume the event; `apply` offers it to each in turn and stops at the first that
+//! takes it. A stage that always consumes ends the list.
+
+use glyph_port::Modifiers;
+use winit::keyboard::KeyCode;
+
+use crate::input::HostKeyCommand;
+use crate::keybinds::is_modifier_keycode;
+
+/// What a key event's routing depends on.
+#[derive(Clone, Debug, Default)]
+pub(super) struct KeyView {
+    pub(super) pressed: bool,
+    pub(super) repeat: bool,
+    pub(super) code: Option<KeyCode>,
+    pub(super) mods: Modifiers,
+    /// The key's press was taken by Stage, so its release (and repeats) must not leak.
+    pub(super) swallowed: bool,
+    pub(super) palette_open: bool,
+    pub(super) settings_open: bool,
+    pub(super) settings_recording: bool,
+    pub(super) settings_editing_text: bool,
+    /// Settings' fuzzy search takes this key.
+    pub(super) settings_search_key: bool,
+    pub(super) kill_armed: bool,
+    pub(super) dock_dragging: bool,
+    pub(super) window_dragging: bool,
+    /// The host command bound to this chord.
+    pub(super) keybind: Option<HostKeyCommand>,
+}
+
+/// Where a key event goes.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum KeyRoute {
+    /// Settings is recording a keybind: every press and release goes there.
+    SettingsRecord,
+    /// The release of a key whose press Stage took.
+    ReleaseSwallowed,
+    /// Settings' inline editor takes the press; a release goes nowhere.
+    SettingsEdit,
+    /// Escape disarms a pending kill.
+    CancelKillArm,
+    /// Escape cancels a dock resize or move.
+    CancelDockDrag,
+    /// Escape cancels a window drag.
+    CancelWindowDrag,
+    /// A bare Escape closes or backs out of Settings.
+    SettingsEscape,
+    /// A bound chord runs its host command.
+    Keybind(HostKeyCommand),
+    /// An auto-repeat of the kill chord does nothing.
+    IgnoreKillRepeat,
+    /// Settings' fuzzy search takes the key.
+    SettingsSearch,
+    /// The command palette takes the press; a release goes nowhere.
+    Palette,
+    /// An auto-repeat of a key whose press Stage took.
+    IgnoreSwallowedRepeat,
+    /// The focused window gets the key.
+    Focused,
+}
+
+impl KeyRoute {
+    /// Whether Stage takes the key's press, so its release and repeats must not leak.
+    pub(super) fn swallows_press(&self) -> bool {
+        matches!(
+            self,
+            Self::SettingsRecord
+                | Self::SettingsEdit
+                | Self::CancelKillArm
+                | Self::CancelDockDrag
+                | Self::CancelWindowDrag
+                | Self::SettingsEscape
+                | Self::Keybind(_)
+                | Self::SettingsSearch
+                | Self::Palette
+        )
+    }
+}
+
+/// Route a key event. `dismiss_notice` is whether the press also dismisses a transient notice.
+pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
+    let dismiss_notice = v.pressed && !v.palette_open && !v.code.is_some_and(is_modifier_keycode);
+    if v.settings_recording && !v.palette_open {
+        return (KeyRoute::SettingsRecord, false);
+    }
+    if !v.pressed && v.swallowed {
+        return (KeyRoute::ReleaseSwallowed, false);
+    }
+    if v.settings_editing_text && !v.palette_open {
+        return (KeyRoute::SettingsEdit, false);
+    }
+    if v.pressed {
+        let escape = v.code == Some(KeyCode::Escape);
+        if escape && v.kill_armed {
+            return (KeyRoute::CancelKillArm, dismiss_notice);
+        }
+        if escape && v.dock_dragging {
+            return (KeyRoute::CancelDockDrag, dismiss_notice);
+        }
+        if escape && v.window_dragging {
+            return (KeyRoute::CancelWindowDrag, dismiss_notice);
+        }
+        let bare = !(v.mods.ctrl || v.mods.alt || v.mods.shift || v.mods.super_key);
+        if escape && !v.palette_open && v.settings_open && bare {
+            return (KeyRoute::SettingsEscape, dismiss_notice);
+        }
+        if let (Some(_), Some(cmd)) = (v.code, &v.keybind) {
+            if v.repeat && matches!(cmd, HostKeyCommand::KillFocused) {
+                return (KeyRoute::IgnoreKillRepeat, dismiss_notice);
+            }
+            return (KeyRoute::Keybind(cmd.clone()), dismiss_notice);
+        }
+        if !v.palette_open && v.settings_search_key {
+            return (KeyRoute::SettingsSearch, dismiss_notice);
+        }
+    }
+    if v.palette_open {
+        return (KeyRoute::Palette, dismiss_notice);
+    }
+    if v.pressed && v.repeat && v.swallowed {
+        return (KeyRoute::IgnoreSwallowedRepeat, dismiss_notice);
+    }
+    (KeyRoute::Focused, dismiss_notice)
+}
+
+/// What a mouse button event's routing depends on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ButtonView {
+    pub(super) pressed: bool,
+    /// The left button.
+    pub(super) left: bool,
+    pub(super) alt: bool,
+    pub(super) palette_open: bool,
+    /// Settings is open and drawn on this output.
+    pub(super) settings_here: bool,
+    /// A template card or the PerfHud took the last left press.
+    pub(super) overlay_captured: bool,
+    /// The dock is mid resize, move or press.
+    pub(super) dock_pointer_active: bool,
+    /// A template card is under the pointer.
+    pub(super) over_template: bool,
+    /// The PerfHud card (or its close button) is under the pointer.
+    pub(super) over_perf_hud: bool,
+    /// An Alt+drag orbit is under way.
+    pub(super) orbiting: bool,
+    pub(super) window_dragging: bool,
+    /// A Wayland popup is under the pointer.
+    pub(super) over_popup: bool,
+    /// The output still has a window.
+    pub(super) has_screen: bool,
+}
+
+/// A receiver offered a mouse button event, in precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ButtonStage {
+    /// The command palette is modal: it takes every button event.
+    Palette,
+    /// Settings ends its own drag or capture on release, if it has one.
+    SettingsRelease,
+    /// The release that ends a template or PerfHud capture.
+    OverlayCaptureRelease,
+    /// The dock ends its resize, move or press on release, if it has one.
+    DockRelease,
+    /// A press inside the Settings window.
+    SettingsPress,
+    /// A template card under the pointer.
+    Template,
+    /// The PerfHud card under the pointer.
+    PerfHud,
+    /// A press on the dock.
+    DockPress,
+    /// Alt+left press starts an orbit.
+    OrbitStart,
+    /// The left release that ends an orbit.
+    OrbitEnd,
+    /// A press that may start a window move or resize.
+    DragPress,
+    /// The release that ends a window move or resize.
+    DragRelease,
+    /// Popups, windows, title bars and the canvas.
+    Router,
+}
+
+pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
+    use ButtonStage as S;
+    if v.palette_open {
+        return vec![S::Palette];
+    }
+    let mut stages = Vec::new();
+    if !v.pressed {
+        stages.push(S::SettingsRelease);
+        if v.left && v.overlay_captured {
+            stages.push(S::OverlayCaptureRelease);
+            return stages;
+        }
+        if v.dock_pointer_active {
+            stages.push(S::DockRelease);
+        }
+    }
+    if v.pressed && v.settings_here {
+        stages.push(S::SettingsPress);
+    }
+    if v.over_template {
+        stages.push(S::Template);
+        return stages;
+    }
+    if v.over_perf_hud {
+        stages.push(S::PerfHud);
+        return stages;
+    }
+    if v.pressed {
+        stages.push(S::DockPress);
+    }
+    if v.left && v.alt && v.pressed {
+        stages.push(S::OrbitStart);
+        return stages;
+    }
+    if v.left && !v.pressed && v.orbiting {
+        stages.push(S::OrbitEnd);
+        return stages;
+    }
+    if !v.has_screen {
+        return stages;
+    }
+    if v.pressed && !v.over_popup {
+        stages.push(S::DragPress);
+    } else if !v.pressed && v.window_dragging {
+        stages.push(S::DragRelease);
+    }
+    stages.push(S::Router);
+    stages
+}
+
+/// What a pointer move's routing depends on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MotionView {
+    pub(super) palette_open: bool,
+    pub(super) settings_here: bool,
+    pub(super) settings_open: bool,
+    /// Settings is dragging its window or holds the pointer.
+    pub(super) settings_captured: bool,
+    /// An Alt+drag orbit started on this output.
+    pub(super) orbiting_here: bool,
+    pub(super) dock_pointer_active: bool,
+    pub(super) window_dragging: bool,
+}
+
+/// A receiver offered a pointer move, in precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MotionStage {
+    /// The palette is open: the move only updates the pointer position.
+    Palette,
+    /// Settings' own drag or capture.
+    SettingsCapture,
+    /// The orbit follows the pointer.
+    Orbit,
+    /// The dock's resize or move follows the pointer.
+    DockDrag,
+    /// The window move or resize follows the pointer.
+    WindowDrag,
+    /// Hovering the Settings window.
+    SettingsHover,
+    /// Hover cursors and pointer focus for popups, windows, the dock and the canvas.
+    Hover,
+}
+
+pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
+    use MotionStage as S;
+    if v.palette_open {
+        return vec![S::Palette];
+    }
+    let mut stages = Vec::new();
+    if v.settings_here && v.settings_captured {
+        stages.push(S::SettingsCapture);
+    }
+    if v.orbiting_here {
+        stages.push(S::Orbit);
+        return stages;
+    }
+    if v.dock_pointer_active {
+        stages.push(S::DockDrag);
+        return stages;
+    }
+    if v.window_dragging {
+        stages.push(S::WindowDrag);
+        return stages;
+    }
+    if v.settings_here && v.settings_open {
+        stages.push(S::SettingsHover);
+    }
+    stages.push(S::Hover);
+    stages
+}
+
+/// What a wheel event's routing depends on.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct WheelView {
+    pub(super) palette_open: bool,
+    /// Settings is open and drawn on this output.
+    pub(super) settings_here: bool,
+    pub(super) alt: bool,
+    pub(super) has_screen: bool,
+}
+
+/// A receiver offered a wheel event, in precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WheelStage {
+    /// The settings window scrolls when the pointer is over it.
+    Settings,
+    /// The dock's lists scroll when the pointer is over them.
+    Dock,
+    /// Alt+wheel zooms the 3D camera.
+    AltZoom,
+    /// Popups and windows under the pointer.
+    Router,
+}
+
+pub(super) fn route_wheel(v: &WheelView) -> Vec<WheelStage> {
+    use WheelStage as S;
+    if v.palette_open {
+        return Vec::new();
+    }
+    let mut stages = Vec::new();
+    if v.settings_here {
+        stages.push(S::Settings);
+    }
+    stages.push(S::Dock);
+    if v.alt {
+        stages.push(S::AltZoom);
+        return stages;
+    }
+    if v.has_screen {
+        stages.push(S::Router);
+    }
+    stages
+}
+
+#[cfg(test)]
+mod tests;

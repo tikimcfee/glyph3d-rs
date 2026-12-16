@@ -1,9 +1,25 @@
 //! Drawing a frame: provider pixel uploads, per-output window preparation, render and
 //! capture.
 
-use super::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
-pub(super) static CAPTURE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use glyph_compose::{
+    ComposeFrame, HudLayerDraw, StageTarget, SurfaceOverlay, WindowContent, WindowDraw,
+};
+use glyph_ui::{TitleBarModel, UiDrawList};
+use glyph_wm::{CameraProjection, OutputId, WindowId, WorkspaceId};
+use term_cells::Screen;
+
+use super::templates::consume_probe_redraw_gate;
+use super::terminals::local_terminal_badge;
+use super::StageApp;
+use crate::input::HudHitRegion;
+use crate::live_config::reject_symlink_leaf;
+use crate::metrics::FramePhases;
+use crate::providers::HostProvider;
+use crate::screens::default_camera_for_viewport;
 
 pub(super) fn verify_capture_target_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
@@ -34,44 +50,8 @@ pub(super) fn write_png_atomic(
     img.write_to(&mut encoded, image::ImageFormat::Png)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     let bytes = encoded.into_inner();
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("invalid capture filename {}", path.display()))?;
-    let seq = CAPTURE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
-    let write_res: io::Result<()> = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed writing temp capture {}: {err}",
-            tmp_path.display()
-        ));
-    }
-    if let Err(err) = verify_capture_target_path(path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed committing capture {} -> {}: {err}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
+    local_sock::write_atomic(path, &bytes)
+        .map_err(|e| format!("failed writing capture {}: {e}", path.display()))?;
     Ok(bytes.len() as u64)
 }
 
@@ -530,33 +510,13 @@ impl StageApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::config::read_bounded_shader_file;
     use crate::app::tests::ScratchDir;
 
     #[test]
-    fn read_bounded_shader_file_and_capture_guards_reject_symlinks_fifos_and_oversize() {
+    fn capture_guards_reject_symlinks_and_permissive_parents() {
         let dir = ScratchDir::new("guards");
 
-        // 1. Valid shader read + oversize & non-UTF-8 rejection.
-        let good = dir.0.join("ok.wgsl");
-        std::fs::write(&good, "@vertex fn vs() {}\n").unwrap();
-        assert_eq!(
-            read_bounded_shader_file(&good).expect("read good wgsl"),
-            "@vertex fn vs() {}\n"
-        );
-        let bad_utf8 = dir.0.join("bad.wgsl");
-        std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
-        assert!(read_bounded_shader_file(&bad_utf8).is_err());
-
-        let huge = dir.0.join("huge.wgsl");
-        std::fs::write(
-            &huge,
-            vec![b'a'; (crate::live_config::MAX_WATCHED_FILE_BYTES + 8) as usize],
-        )
-        .unwrap();
-        assert!(read_bounded_shader_file(&huge).is_err());
-
-        // 2. Atomic PNG write creates valid 0o600 PNG with no leftover temp files.
+        // Atomic PNG write creates valid 0o600 PNG with no leftover temp files.
         let png_path = dir.0.join("shots").join("out.png");
         let rgba = vec![
             255u8, 0, 128, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
@@ -580,13 +540,6 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
-
-            // FIFO must be rejected immediately without blocking.
-            let fifo = dir.0.join("shader.fifo");
-            let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-            // SAFETY: valid nul-terminated C path pointer for `mkfifo`.
-            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-            assert!(read_bounded_shader_file(&fifo).is_err());
 
             // Symlink leaf and user-owned symlinked parent dir must be rejected.
             let target = dir.0.join("untouched.png");

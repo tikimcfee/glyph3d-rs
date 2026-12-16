@@ -1,6 +1,14 @@
 //! Introspection: `ListPorts`, `Inspect` inputs and JSON, and the surface tree.
 
-use super::*;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use glyph_compose::StageCompositor;
+
+use super::templates::RegisteredProbe;
+use super::StageApp;
+use crate::metrics::{InspectInputs, InspectTelemetry};
+use crate::providers::{HostProvider, ProviderCounts};
 
 impl StageApp {
     pub(super) fn list_ports(&self) -> serde_json::Value {

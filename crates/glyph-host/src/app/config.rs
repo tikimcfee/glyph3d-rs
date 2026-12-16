@@ -32,13 +32,6 @@ pub(super) fn default_live_config_path() -> Option<PathBuf> {
     )
 }
 
-pub(super) fn read_bounded_shader_file(path: &Path) -> Result<String, String> {
-    let bytes = read_bounded_regular_file(path)
-        .map_err(|e| format!("failed reading shader {}: {e}", path.display()))?;
-    String::from_utf8(bytes)
-        .map_err(|e| format!("shader {} is not valid UTF-8: {e}", path.display()))
-}
-
 impl StageApp {
     pub(super) fn apply_live_config_inner(
         &mut self,
@@ -172,10 +165,17 @@ impl StageApp {
             .ok_or_else(|| "StageCompositor not initialized".to_owned())?;
         let res = match source {
             ShaderSource::Inline(src) => comp.reload_shader(&gpu.device, shader, &src),
-            ShaderSource::Path(path_str) => match read_bounded_shader_file(Path::new(&path_str)) {
-                Ok(src) => comp.reload_shader(&gpu.device, shader, &src),
-                Err(err) => Err(err),
-            },
+            ShaderSource::Path(path_str) => {
+                let path = Path::new(&path_str);
+                read_bounded_regular_file(path)
+                    .map_err(|e| format!("failed reading shader {}: {e}", path.display()))
+                    .and_then(|bytes| {
+                        String::from_utf8(bytes).map_err(|e| {
+                            format!("shader {} is not valid UTF-8: {e}", path.display())
+                        })
+                    })
+                    .and_then(|src| comp.reload_shader(&gpu.device, shader, &src))
+            }
             ShaderSource::ResetBuiltin => comp.reset_shader(&gpu.device, shader),
         };
         match res {
@@ -257,16 +257,7 @@ impl StageApp {
             changed = true;
             self.apply_watched_config_text(&raw_cfg, false);
         }
-        if self
-            .plugin_watcher
-            .as_ref()
-            .is_some_and(PluginFileWatcher::take_changed)
-        {
-            changed = true;
-            if let Err(err) = self.reload_ui_plugin(None) {
-                log::warn!("glyph-host: watched UI plugin reload failed: {err}");
-            }
-        }
+        changed |= self.poll_plugin_watcher();
         changed
     }
 }
