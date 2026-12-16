@@ -1,0 +1,361 @@
+//! Bringing a saved [`WmSnapshot`] back onto the live state, in three steps: **validate** what
+//! is saved against what is live, **rebuild** every workspace from it, and **normalise** the
+//! result (focus, dynamic workspaces, views) so it is a state the manager could have reached on
+//! its own. Every live window ends up on exactly one workspace, whatever the snapshot says.
+
+use super::*;
+
+/// One restore under way: the snapshot, how its ids map to live ones, and what is done so far.
+pub(super) struct Restore<'a> {
+    wm: &'a mut WmState,
+    snap: &'a WmSnapshot,
+    /// Saved window to the live window standing in for it.
+    windows: BTreeMap<WindowId, WindowId>,
+    /// Saved output to the live output its workspaces go to.
+    outputs: BTreeMap<OutputId, OutputId>,
+    /// The saved output each live output takes its active workspace and overview from.
+    shown: BTreeMap<OutputId, &'a OutputSnapshot>,
+    /// The live output that takes whatever has no output of its own.
+    primary: OutputId,
+    /// Saved workspace to the one rebuilt from it.
+    rebuilt: BTreeMap<WorkspaceId, WorkspaceId>,
+    /// Live windows that already have their place.
+    claimed: BTreeSet<WindowId>,
+    /// The projection and outputs before the restore, to announce what it changed.
+    before: (CameraProjection, BTreeMap<OutputId, Output>),
+}
+
+impl<'a> Restore<'a> {
+    // --- validate ---
+
+    /// Match `snap` to the live outputs and windows, changing nothing. `None` when the snapshot
+    /// is of another version or there is no output to restore onto.
+    pub(super) fn validate(
+        wm: &'a mut WmState,
+        snap: &'a WmSnapshot,
+        window_remap: &BTreeMap<WindowId, WindowId>,
+    ) -> Option<Self> {
+        if snap.version != STORE_VERSION {
+            return None;
+        }
+        let primary = wm
+            .seat
+            .active_output
+            .filter(|o| wm.outputs.contains_key(o))
+            .or_else(|| wm.outputs.keys().next().copied())?;
+        let windows = window_remap
+            .iter()
+            .filter(|(_, live)| wm.windows.contains_key(live))
+            .map(|(&saved, &live)| (saved, live))
+            .collect();
+
+        // An output is the same one when it has the same name; the rest share the primary.
+        let mut outputs = BTreeMap::new();
+        let mut taken = BTreeSet::new();
+        for saved in &snap.outputs {
+            let same = |o: &&Output| o.name == saved.name && !taken.contains(&o.id);
+            if let Some(live) = wm.outputs.values().find(same).map(|o| o.id) {
+                outputs.insert(saved.id, live);
+                taken.insert(live);
+            }
+        }
+        let mut shown = BTreeMap::new();
+        for saved in &snap.outputs {
+            let live = *outputs.entry(saved.id).or_insert(primary);
+            shown.entry(live).or_insert(saved);
+        }
+        Some(Self {
+            before: (wm.projection, wm.outputs.clone()),
+            wm,
+            snap,
+            windows,
+            outputs,
+            shown,
+            primary,
+            rebuilt: BTreeMap::new(),
+            claimed: BTreeSet::new(),
+        })
+    }
+
+    /// The saved workspaces, in the order their outputs list them, then any no output lists.
+    fn saved_workspaces(&self) -> Vec<&'a WorkspaceSnapshot> {
+        let by_id: BTreeMap<WorkspaceId, &WorkspaceSnapshot> =
+            self.snap.workspaces.iter().map(|ws| (ws.id, ws)).collect();
+        let listed = self.snap.outputs.iter().flat_map(|o| &o.workspaces);
+        let mut seen = BTreeSet::new();
+        listed
+            .chain(self.snap.workspaces.iter().map(|ws| &ws.id))
+            .filter(|&&id| seen.insert(id))
+            .filter_map(|id| by_id.get(id).copied())
+            .collect()
+    }
+
+    /// The live window for `saved`, if it has one that is not placed yet; it is placed now.
+    fn claim(&mut self, saved: WindowId) -> Option<WindowId> {
+        let live = *self.windows.get(&saved)?;
+        self.claimed.insert(live).then_some(live)
+    }
+
+    // --- rebuild ---
+
+    /// Replace every workspace with what the snapshot describes, then give each live output an
+    /// active workspace and each live window the snapshot does not place a home.
+    pub(super) fn rebuild(&mut self) {
+        self.wm.workspaces.clear();
+        self.wm.window_workspace.clear();
+        for out in self.wm.outputs.values_mut() {
+            out.workspaces.clear();
+        }
+        for win in self.wm.windows.values_mut() {
+            win.flags.floating = false;
+            win.flags.fullscreen = false;
+        }
+        for saved in self.saved_workspaces() {
+            self.rebuild_workspace(saved);
+        }
+        for output in self.live_outputs() {
+            self.rebuild_active(output);
+        }
+        self.house_the_rest();
+    }
+
+    /// Rebuild one saved workspace, unless it is one nobody would miss (unnamed, empty, unseen).
+    fn rebuild_workspace(&mut self, saved: &WorkspaceSnapshot) {
+        let mut strip = self.rebuild_strip(saved);
+        let floating: Vec<(WindowId, WindowId)> = saved
+            .floating
+            .iter()
+            .filter_map(|&id| Some((id, self.claim(id)?)))
+            .collect();
+        let was_active = || {
+            let mut outputs = self.snap.outputs.iter();
+            outputs.any(|o| o.active_workspace == saved.id)
+        };
+        if !saved.named && strip.is_empty() && floating.is_empty() && !was_active() {
+            return;
+        }
+
+        let output = *self.outputs.get(&saved.output).unwrap_or(&self.primary);
+        let fullscreen = saved
+            .fullscreen_window
+            .and_then(|id| self.windows.get(&id).copied())
+            .filter(|&live| strip.find(live).is_some());
+        if let Some(id) = fullscreen {
+            strip.isolate_window(id);
+            strip.focus_window(id);
+        }
+        let view_offset = if saved.view_offset.is_finite() {
+            saved.view_offset.max(0.0)
+        } else {
+            0.0
+        };
+
+        let id = WorkspaceId(self.wm.alloc_id());
+        self.rebuilt.insert(saved.id, id);
+        for live in strip.windows() {
+            self.wm.window_workspace.insert(live, id);
+        }
+        let Some(out) = self.wm.outputs.get_mut(&output) else {
+            return;
+        };
+        out.workspaces.push(id);
+        let name = if saved.name.is_empty() {
+            out.workspaces.len().to_string()
+        } else {
+            saved.name.clone()
+        };
+        let mut ws = Workspace::new(id, name, output, Vec3::ZERO, Box::new(strip));
+        ws.named = saved.named;
+        ws.tags = saved.tags.clone();
+        ws.view_offset = view_offset;
+        ws.target_view_offset = view_offset;
+        ws.fullscreen_window = fullscreen;
+        ws.saved_view_offset = fullscreen.map(|_| view_offset);
+        ws.floating = floating.iter().map(|&(_, live)| live).collect();
+        self.wm.workspaces.insert(id, ws);
+
+        for (saved_id, live) in floating {
+            self.wm.window_workspace.insert(live, id);
+            self.rebuild_floating(saved_id, live, output);
+        }
+    }
+
+    /// The strip as its layout saved it, plus a column for each window it should hold and
+    /// does not (all of them, in order, when the saved layout cannot be read).
+    fn rebuild_strip(&mut self, saved: &WorkspaceSnapshot) -> StripLayout {
+        let mut strip = StripLayout::new();
+        if let Some(state) = &saved.layout_state {
+            strip.load_state_remapped(state, &self.windows, &mut self.claimed);
+        }
+        for &id in &saved.windows {
+            if let Some(live) = self.claim(id) {
+                strip.add_column(live, strip.default_width, Some(strip.columns.len()), true);
+            }
+        }
+        strip
+    }
+
+    /// Float `live` where `saved` was, else where it already floated, else centred.
+    fn rebuild_floating(&mut self, saved: WindowId, live: WindowId, output: OutputId) {
+        let area = self.wm.working_area(output);
+        let out_size = self
+            .wm
+            .outputs
+            .get(&output)
+            .map_or((1280.0, 800.0), |o| o.logical_size);
+        let saved_rect = self
+            .snap
+            .windows
+            .iter()
+            .rfind(|w| w.id == saved)
+            .map(|w| w.local_rect)
+            .filter(|r| {
+                [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
+                    && r.width > 0.0
+                    && r.height > 0.0
+            });
+        let Some(win) = self.wm.windows.get_mut(&live) else {
+            return;
+        };
+        win.flags.floating = true;
+        let wanted = saved_rect.or(win.floating_rect);
+        let (w, h) = wanted.map_or_else(
+            || {
+                let most = (area.width * FLOAT_MAX_SHARE, area.height * FLOAT_MAX_SHARE);
+                (win.bounds.width.min(most.0), win.bounds.height.min(most.1))
+            },
+            |r| (r.width, r.height),
+        );
+        let (w, h) = WmState::fit_floating_size(win.constraints, w, h, out_size);
+        let (x, y) = wanted.map_or_else(
+            || {
+                let c = area.center();
+                (c.x - w / 2.0, c.y - h / 2.0)
+            },
+            |r| (r.x, r.y),
+        );
+        let (x, y) = WmState::clamp_floating_origin(x, y, w, h, area);
+        win.floating_rect = Some(Rect2D::new(x, y, w, h));
+    }
+
+    /// Show on `output` the workspace it showed when saved, else its first (a fresh one when the
+    /// snapshot left it none).
+    fn rebuild_active(&mut self, output: OutputId) {
+        let saved = self.shown.get(&output).copied();
+        let wanted = saved.and_then(|o| self.rebuilt.get(&o.active_workspace).copied());
+        let none = |o: &Output| o.workspaces.is_empty();
+        let fresh = self
+            .wm
+            .outputs
+            .get(&output)
+            .is_some_and(none)
+            .then(|| self.wm.new_workspace(output, "1".to_owned(), false));
+        let Some(out) = self.wm.outputs.get_mut(&output) else {
+            return;
+        };
+        out.workspaces.extend(fresh);
+        out.active_workspace = wanted
+            .filter(|ws| out.workspaces.contains(ws))
+            .unwrap_or(out.workspaces[0]);
+        if let Some(saved) = saved {
+            out.overview = saved.overview;
+            out.overview_fit_all = false;
+        }
+    }
+
+    /// Put every live window the snapshot did not place on the primary output's active strip.
+    fn house_the_rest(&mut self) {
+        let home = self.wm.outputs[&self.primary].active_workspace;
+        let Some(ws) = self.wm.workspaces.get_mut(&home) else {
+            return;
+        };
+        for &id in self.wm.windows.keys() {
+            if self.claimed.insert(id) {
+                let near = ws.layout.active_window();
+                let activate = ws.layout.is_empty();
+                ws.layout.insert_window(id, near, activate);
+                self.wm.window_workspace.insert(id, home);
+            }
+        }
+    }
+
+    // --- normalise ---
+
+    /// Settle the rebuilt state: focus, what changed for the host, dynamic workspaces, and views
+    /// refitted so no surviving window is left scrolled off-screen.
+    pub(super) fn normalise(mut self) {
+        let focus = self.restore_focus();
+        self.wm.projection = self.snap.projection;
+        self.announce();
+        self.wm.set_focus(focus);
+        for output in self.live_outputs() {
+            self.wm.normalize_workspaces(output);
+        }
+        let workspaces: Vec<WorkspaceId> = self.wm.workspaces.keys().copied().collect();
+        for id in workspaces {
+            self.wm.update_view_target(id);
+            if let Some(ws) = self.wm.workspaces.get_mut(&id) {
+                ws.view_offset = ws.target_view_offset;
+            }
+        }
+        self.wm.relayout_all();
+    }
+
+    /// The window to focus, its workspace made active: the saved one when it is still here, else
+    /// what the primary output's active workspace would focus.
+    fn restore_focus(&mut self) -> Option<WindowId> {
+        let saved = self.snap.focused_window;
+        let focus = saved.and_then(|id| self.windows.get(&id).copied());
+        let home = focus.and_then(|id| self.wm.window_workspace.get(&id).copied());
+        let target = home.unwrap_or(self.wm.outputs[&self.primary].active_workspace);
+        let ws = self.wm.workspaces.get_mut(&target)?;
+        self.wm.seat.active_output = Some(ws.output);
+        let Some(id) = focus.filter(|_| home.is_some()) else {
+            let tiled = ws.layout.active_window();
+            return tiled.or_else(|| ws.floating.last().copied());
+        };
+        if !ws.floating.contains(&id) {
+            ws.layout.focus_window(id);
+        }
+        if let Some(out) = self.wm.outputs.get_mut(&ws.output) {
+            out.active_workspace = target;
+        }
+        Some(id)
+    }
+
+    /// Tell the host which outputs now show another projection, overview or workspace.
+    fn announce(&mut self) {
+        let (projection, outputs) = &self.before;
+        let (wm, effects) = (&*self.wm, &mut Vec::new());
+        if wm.projection != *projection {
+            effects.extend(
+                wm.outputs
+                    .keys()
+                    .map(|&output| WmEffect::ProjectionChanged {
+                        output,
+                        projection: wm.projection,
+                    }),
+            );
+        }
+        for (&output, out) in &wm.outputs {
+            let was = outputs.get(&output);
+            if was.map(|o| o.overview) != Some(out.overview) {
+                effects.push(WmEffect::OverviewChanged {
+                    output,
+                    overview: out.overview,
+                });
+            }
+            if was.map(|o| o.active_workspace) != Some(out.active_workspace) {
+                effects.push(WmEffect::WorkspaceChanged {
+                    output,
+                    workspace: out.active_workspace,
+                });
+            }
+        }
+        self.wm.effects.append(effects);
+    }
+
+    fn live_outputs(&self) -> Vec<OutputId> {
+        self.wm.outputs.keys().copied().collect()
+    }
+}

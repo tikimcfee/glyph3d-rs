@@ -1,0 +1,287 @@
+//! Damaged snapshots: whatever a saved layout says, a restore keeps every live window on exactly
+//! one workspace and leaves a state the manager could have reached on its own.
+
+use super::*;
+use crate::layout::Side;
+
+const SIZE: (f32, f32) = (1000.0, 600.0);
+
+/// What must hold of any [`WmState`] between actions.
+fn assert_consistent(s: &WmState, case: &str) {
+    let mut placed: Vec<WindowId> = Vec::new();
+    for (id, ws) in &s.workspaces {
+        assert_eq!(*id, ws.id, "{case}: workspace key");
+        let hosts = s.outputs.values().filter(|o| o.workspaces.contains(id));
+        let hosts: Vec<OutputId> = hosts.map(|o| o.id).collect();
+        assert_eq!(
+            hosts,
+            [ws.output],
+            "{case}: {id:?} is on one output, its own"
+        );
+        let tiled = ws.layout.windows();
+        for w in tiled.iter().chain(&ws.floating) {
+            assert_eq!(s.window_workspace.get(w), Some(id), "{case}: home of {w:?}");
+            assert_eq!(
+                s.windows[w].flags.floating,
+                ws.floating.contains(w),
+                "{case}"
+            );
+        }
+        assert!(
+            ws.fullscreen_window.is_none_or(|f| tiled.contains(&f)),
+            "{case}: fullscreen window is on its strip"
+        );
+        assert_eq!(
+            ws.layout.is_empty(),
+            ws.layout.active_window().is_none(),
+            "{case}"
+        );
+        for v in [
+            Some(ws.view_offset),
+            Some(ws.target_view_offset),
+            ws.saved_view_offset,
+        ] {
+            assert!(v.is_none_or(f32::is_finite), "{case}: view offset {v:?}");
+        }
+        placed.extend(tiled);
+        placed.extend(&ws.floating);
+    }
+    placed.sort();
+    let live: Vec<WindowId> = s.windows.keys().copied().collect();
+    assert_eq!(placed, live, "{case}: every window is placed exactly once");
+    assert_eq!(s.window_workspace.len(), live.len(), "{case}");
+    for out in s.outputs.values() {
+        assert!(
+            out.workspaces.contains(&out.active_workspace),
+            "{case}: active"
+        );
+        let mut ids = out.workspaces.clone();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), out.workspaces.len(), "{case}: listed twice");
+        let last = &s.workspaces[out.workspaces.last().expect("a workspace")];
+        assert!(
+            last.is_empty() && !last.named,
+            "{case}: a trailing empty one"
+        );
+    }
+    assert!(
+        s.seat
+            .active_output
+            .is_some_and(|o| s.outputs.contains_key(&o)),
+        "{case}"
+    );
+    if let Some(f) = s.focused_window() {
+        assert!(
+            s.is_active_workspace(s.window_workspace[&f]),
+            "{case}: focus is shown"
+        );
+    }
+    for (id, w) in &s.windows {
+        let (b, r) = (w.bounds, w.local_rect);
+        assert!(b.width > 0.0 && b.height > 0.0, "{case}: {id:?} has a size");
+        for v in [b.width, b.height, r.x, r.y, r.width, r.height] {
+            assert!(v.is_finite(), "{case}: {id:?} is placed at {r:?}");
+        }
+        assert!(w.pose.translation.is_finite(), "{case}: {id:?} pose");
+        assert!(
+            !w.flags.floating || w.floating_rect.is_some(),
+            "{case}: {id:?} floats"
+        );
+    }
+}
+
+/// Two outputs; tabs, a split, a floating and a fullscreen window over three workspaces.
+fn saved() -> (WmSnapshot, Vec<WindowId>) {
+    let mut s = WmState::new();
+    let (main, _) = s.add_output("main", SIZE, 1.0);
+    let (_, side_ws) = s.add_output("side", SIZE, 1.0);
+    let docs = s.create_workspace(main, "docs").expect("main is there");
+    let mut ids = Vec::new();
+    for (n, ws) in [None, None, None, Some(docs), Some(docs), Some(side_ws)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut spec = WindowSpec::new(SurfaceId(n as u64), "w", "test");
+        spec.workspace = ws;
+        ids.push(s.open_window(spec).expect("opens"));
+    }
+    s.dispatch(WmAction::FocusWindow(ids[1]));
+    s.dispatch(WmAction::ConsumeOrExpel(Side::Left));
+    s.dispatch(WmAction::ToggleTabbed);
+    s.dispatch(WmAction::FocusWindow(ids[2]));
+    s.dispatch(WmAction::ToggleFloating);
+    s.set_window_fullscreen(ids[4], true);
+    s.dispatch(WmAction::FocusWindow(ids[0]));
+    (s.snapshot(), ids)
+}
+
+/// A live state with `outputs`, one window per saved one, and one the snapshot never saw.
+fn live(outputs: &[&str], ids: &[WindowId]) -> (WmState, BTreeMap<WindowId, WindowId>) {
+    let mut s = WmState::new();
+    for name in outputs {
+        s.add_output(*name, SIZE, 1.0);
+    }
+    let mut open = |n: u64| {
+        s.open_window(WindowSpec::new(SurfaceId(n), "w", "test"))
+            .expect("opens")
+    };
+    let remap = ids.iter().map(|&id| (id, open(100 + id.0))).collect();
+    open(999);
+    s.drain_effects();
+    (s, remap)
+}
+
+type Damage = (&'static str, fn(&mut WmSnapshot));
+
+const BAD: [f32; 6] = [
+    f32::NAN,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    0.0,
+    -5.0,
+    f32::MAX,
+];
+
+const DAMAGE: &[Damage] = &[
+    ("untouched", |_| {}),
+    ("a window in two workspaces", |s| {
+        let w = s.windows[0].id;
+        for ws in &mut s.workspaces {
+            ws.windows.push(w);
+            ws.floating.push(w);
+        }
+    }),
+    ("one layout in every workspace", |s| {
+        let state = s.workspaces.first().and_then(|ws| ws.layout_state.clone());
+        for ws in &mut s.workspaces {
+            ws.layout_state.clone_from(&state);
+        }
+    }),
+    ("a missing workspace", |s| {
+        s.workspaces.drain(..1.min(s.workspaces.len()));
+    }),
+    ("no workspaces", |s| s.workspaces.clear()),
+    ("unlisted workspaces", |s| {
+        for o in &mut s.outputs {
+            o.workspaces.clear();
+        }
+    }),
+    ("a focus on a window that is gone", |s| {
+        s.focused_window = Some(WindowId(u64::MAX));
+    }),
+    ("a fullscreen window that is elsewhere", |s| {
+        let w = s.windows.first().map(|w| w.id);
+        for ws in &mut s.workspaces {
+            ws.fullscreen_window = w;
+        }
+    }),
+    ("duplicate workspace ids", |s| {
+        let id = s
+            .outputs
+            .first()
+            .map_or(WorkspaceId(7), |o| o.active_workspace);
+        for ws in &mut s.workspaces {
+            ws.id = id;
+        }
+    }),
+    ("duplicate window ids", |s| {
+        let id = s.windows[0].id;
+        for w in &mut s.windows {
+            w.id = id;
+        }
+    }),
+    ("duplicate output ids", |s| {
+        for o in &mut s.outputs {
+            o.id = OutputId(7);
+        }
+    }),
+    ("outputs of one name", |s| {
+        for o in &mut s.outputs {
+            o.name = "main".to_owned();
+        }
+    }),
+    ("outputs that no longer exist", |s| {
+        for o in &mut s.outputs {
+            o.name.push_str(" (gone)");
+        }
+    }),
+    ("no outputs", |s| s.outputs.clear()),
+    ("an active workspace that is not there", |s| {
+        for o in &mut s.outputs {
+            o.active_workspace = WorkspaceId(u64::MAX);
+        }
+    }),
+    ("no readable layout", |s| {
+        for ws in &mut s.workspaces {
+            ws.layout_state = Some(serde_json::json!({"columns": [{"panes": 3}]}));
+        }
+    }),
+    ("columns and panes out of range", |s| {
+        for ws in &mut s.workspaces {
+            if let Some(state) = &mut ws.layout_state {
+                state["active"] = serde_json::json!(99);
+                state["came_from"] = serde_json::json!(98);
+                state["prev_on_removal"] = serde_json::json!(97);
+                for c in state["columns"].as_array_mut().into_iter().flatten() {
+                    c["active"] = serde_json::json!(96);
+                    c["preset"] = serde_json::json!(95);
+                }
+            }
+        }
+    }),
+];
+
+/// Every way to damage a snapshot above, alone and in pairs, then with each bad number.
+fn damaged() -> Vec<(String, WmSnapshot, Vec<WindowId>)> {
+    let (clean, ids) = saved();
+    let mut all = Vec::new();
+    for (a, hurt_a) in DAMAGE {
+        for (b, hurt_b) in DAMAGE {
+            let mut snap = clean.clone();
+            hurt_a(&mut snap);
+            if a != b {
+                hurt_b(&mut snap);
+            }
+            all.push((format!("{a} + {b}"), snap, ids.clone()));
+        }
+    }
+    for v in BAD {
+        for field in 0..5 {
+            let mut snap = clean.clone();
+            for w in &mut snap.windows {
+                let r = &mut w.local_rect;
+                *[
+                    &mut r.x,
+                    &mut r.y,
+                    &mut r.width,
+                    &mut r.height,
+                    &mut w.depth,
+                ][field] = v;
+            }
+            for ws in &mut snap.workspaces {
+                ws.view_offset = v;
+            }
+            all.push((format!("{v} in field {field}"), snap, ids.clone()));
+        }
+    }
+    all
+}
+
+#[test]
+fn a_damaged_snapshot_never_loses_a_window_or_leaves_a_state_that_does_not_hold() {
+    for (case, snap, ids) in damaged() {
+        for outputs in [&["main"][..], &["side", "main"], &["other"]] {
+            let case = format!("{case} onto {outputs:?}");
+            let (mut s, remap) = live(outputs, &ids);
+            let windows: Vec<WindowId> = s.windows.keys().copied().collect();
+            assert!(s.restore_snapshot(&snap, &remap), "{case}");
+            assert_eq!(
+                s.windows.keys().copied().collect::<Vec<_>>(),
+                windows,
+                "{case}"
+            );
+            assert_consistent(&s, &case);
+        }
+    }
+}
