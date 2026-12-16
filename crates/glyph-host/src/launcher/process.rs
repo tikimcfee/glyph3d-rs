@@ -379,6 +379,10 @@ impl TrackedProcessRegistry {
     /// profile under `profile_root`), exporting Wayland toolkit vars and unsetting the outer
     /// session's display and activation vars. Output goes to a private log under `app_log_dir`
     /// (else `/dev/null`); the child runs in `working_dir` when that is a directory.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one part of the child's environment; one caller, AppLauncher"
+    )]
     pub fn spawn_isolated_wayland_app(
         &mut self,
         argv: &[String],
@@ -387,6 +391,7 @@ impl TrackedProcessRegistry {
         profile_root: &Path,
         app_log_dir: Option<&Path>,
         working_dir: Option<&Path>,
+        stage_socket: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
         check_argv(argv)?;
         if wayland_display.trim().is_empty() {
@@ -394,13 +399,17 @@ impl TrackedProcessRegistry {
         }
         let isolated = isolate_app_launch(argv, profile_root)?;
         check_argv(&isolated.argv)?;
-        let cmd = build_isolated_wayland_command(
+        let mut cmd = build_isolated_wayland_command(
             &isolated.argv[0],
             &isolated.argv[1..],
             wayland_display,
             runtime_dir,
             &isolated.extra_env,
         );
+        // The app can ask the Stage that launched it for things (stagectl reads this too).
+        if let Some(sock) = stage_socket {
+            cmd.env("GLYPH_STAGE_SOCKET", sock);
+        }
         self.spawn_tracked(
             cmd,
             isolated.argv,

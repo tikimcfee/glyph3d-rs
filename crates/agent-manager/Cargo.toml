@@ -12,6 +12,8 @@ path = "src/main.rs"
 agent-manager-core.workspace = true
 agent-wire.workspace = true
 fleet-client = { path = "../fleet-client" }
+glyph-port = { path = "../glyph-port" }
+local-sock = { path = "../local-sock" }
 glyph-compose = { path = "../glyph-compose" }
 glyph-gpu = { path = "../glyph-gpu" }
 glyph-ui = { path = "../glyph-ui" }

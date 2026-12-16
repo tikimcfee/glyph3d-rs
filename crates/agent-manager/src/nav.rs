@@ -43,6 +43,11 @@ pub enum Outcome {
     Redraw,
     /// A person confirmed this command.
     Run(Command),
+    /// Show this agent's terminal.
+    Open {
+        host: usize,
+        agent: usize,
+    },
     Quit,
 }
 
@@ -213,6 +218,12 @@ impl Nav {
             Key::Char('h') => {
                 let hosts: Vec<String> = view.hosts.iter().map(|h| h.host.clone()).collect();
                 self.next_host(&hosts);
+            }
+            Key::Enter => {
+                return match self.selected(rows).and_then(|i| rows[i].item()) {
+                    Some(Item::Agent { host, agent }) => Outcome::Open { host, agent },
+                    _ => Outcome::Same,
+                }
             }
             Key::Char('a') => return self.ask(rows, view, RESPONSE_APPROVE),
             Key::Char('d') => return self.ask(rows, view, RESPONSE_DENY),
