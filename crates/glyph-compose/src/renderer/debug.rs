@@ -21,8 +21,8 @@ use crate::batch::{hud_view_proj, slab_model, z, DrawUniform, ShapeInstance, FLA
 use crate::frame::{ComposeFrame, WindowContent};
 
 use super::{
-    Cmd, ComposeStats, GpuMemoryStats, Plan, SceneDrawSlot, SceneDump, StageCompositor,
-    BYTES_PER_TEXEL,
+    Cmd, ComposeStats, GlyphCacheGpu, GpuMemoryStats, Plan, SceneDrawSlot, SceneDump,
+    StageCompositor, BYTES_PER_TEXEL,
 };
 
 const BOUNDS_COLOR: [f32; 4] = [0.15, 0.95, 1.0, 1.0];
@@ -230,6 +230,9 @@ impl StageCompositor {
                 let (kind, draw, texture_id, instance_count) = match cmd {
                     Cmd::Shapes { draw, range } => ("shapes", *draw, None, range.len() as u32),
                     Cmd::Cells { draw, range } => ("cells", *draw, None, range.len() as u32),
+                    Cmd::CellsCached { draw, range } => {
+                        ("cells_cached", *draw, None, range.len() as u32)
+                    }
                     Cmd::Overlay { draw, range } => {
                         ("debug_overlay", *draw, None, range.len() as u32)
                     }
@@ -238,6 +241,18 @@ impl StageCompositor {
                         *draw,
                         None,
                         self.terminals.get(window).map_or(0, |t| t.count),
+                    ),
+                    Cmd::TerminalCached { draw, window } => (
+                        "terminal_cached",
+                        *draw,
+                        None,
+                        self.terminals.get(window).map_or(0, |t| t.count),
+                    ),
+                    Cmd::TerminalOverflow { draw, window } => (
+                        "terminal_overflow",
+                        *draw,
+                        None,
+                        self.terminals.get(window).map_or(0, |t| t.overflow_count),
                     ),
                     Cmd::Quad { draw, texture } => ("quad", *draw, Some(*texture), 1),
                     Cmd::PopupQuad { draw, texture } => ("popup_quad", *draw, Some(*texture), 1),
@@ -281,13 +296,29 @@ impl StageCompositor {
             .filter(|id| !self.owned_textures.contains_key(id))
             .count();
         s.terminal_cache_count = self.terminals.len();
-        s.terminal_buffer_bytes = self.terminals.values().map(|t| t.buf.cap).sum();
-        s.frame_buffer_bytes = self.draw_buf.cap + self.shape_buf.cap + self.cell_buf.cap;
+        s.terminal_buffer_bytes = self
+            .terminals
+            .values()
+            .map(|t| t.buf.cap + t.overflow_buf.as_ref().map_or(0, |b| b.cap))
+            .sum();
+        s.frame_buffer_bytes = self.draw_buf.cap
+            + self.shape_buf.cap
+            + self.cell_buf.cap
+            + self.cached_cell_buf.cap
+            + self
+                .glyph_cache
+                .as_ref()
+                .map_or(0, |c| c.bake_instances.cap);
         let texels = |t: &wgpu::Texture| {
             let e = t.size();
             u64::from(e.width) * u64::from(e.height) * u64::from(BYTES_PER_TEXEL)
         };
-        s.atlas_texture_bytes = texels(&self.glyphs.curves) + texels(&self.glyphs.glyphmap);
+        s.atlas_texture_bytes = texels(&self.glyphs.curves)
+            + texels(&self.glyphs.glyphmap)
+            + self
+                .glyph_cache
+                .as_ref()
+                .map_or(0, GlyphCacheGpu::texture_bytes);
         s.total_tracked_bytes = s.owned_texture_bytes
             + s.terminal_buffer_bytes
             + s.frame_buffer_bytes

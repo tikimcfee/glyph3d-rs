@@ -33,36 +33,66 @@ pub(super) enum PipeMode {
     Overlay,
 }
 
+/// Internal pipeline shader kind (superset of [`StageShaderKind`] adding `CellsCached`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PipeKind {
+    Shapes,
+    Cells,
+    CellsCached,
+    Quad,
+}
+
+impl PipeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shapes => "shapes",
+            Self::Cells => "cells",
+            Self::CellsCached => "cells_cached",
+            Self::Quad => "quad",
+        }
+    }
+
+    pub const fn from_stage(kind: StageShaderKind) -> Self {
+        match kind {
+            StageShaderKind::Shapes => Self::Shapes,
+            StageShaderKind::Cells => Self::Cells,
+            StageShaderKind::Quad => Self::Quad,
+        }
+    }
+}
+
 /// One pipeline's identity inside a colour format's [`Pipelines`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PipeKey {
-    pub kind: StageShaderKind,
+    pub kind: PipeKind,
     pub mode: PipeMode,
 }
 
 impl PipeKey {
-    pub const fn new(kind: StageShaderKind, mode: PipeMode) -> Self {
+    pub const fn new(kind: PipeKind, mode: PipeMode) -> Self {
         Self { kind, mode }
     }
 }
 
 /// The normal set every rendered format needs.
-pub(super) const NORMAL_SET: [PipeKey; 4] = [
-    PipeKey::new(StageShaderKind::Shapes, PipeMode::Normal),
-    PipeKey::new(StageShaderKind::Cells, PipeMode::Normal),
-    PipeKey::new(StageShaderKind::Quad, PipeMode::Normal),
-    PipeKey::new(StageShaderKind::Quad, PipeMode::NoDepthWrite),
+pub(super) const NORMAL_SET: [PipeKey; 5] = [
+    PipeKey::new(PipeKind::Shapes, PipeMode::Normal),
+    PipeKey::new(PipeKind::Cells, PipeMode::Normal),
+    PipeKey::new(PipeKind::CellsCached, PipeMode::Normal),
+    PipeKey::new(PipeKind::Quad, PipeMode::Normal),
+    PipeKey::new(PipeKind::Quad, PipeMode::NoDepthWrite),
 ];
 
 /// The additive overdraw variants (popups share the quad one).
-pub(super) const OVERDRAW_SET: [PipeKey; 3] = [
-    PipeKey::new(StageShaderKind::Shapes, PipeMode::Overdraw),
-    PipeKey::new(StageShaderKind::Cells, PipeMode::Overdraw),
-    PipeKey::new(StageShaderKind::Quad, PipeMode::Overdraw),
+pub(super) const OVERDRAW_SET: [PipeKey; 4] = [
+    PipeKey::new(PipeKind::Shapes, PipeMode::Overdraw),
+    PipeKey::new(PipeKind::Cells, PipeMode::Overdraw),
+    PipeKey::new(PipeKind::CellsCached, PipeMode::Overdraw),
+    PipeKey::new(PipeKind::Quad, PipeMode::Overdraw),
 ];
 
 /// The always-on-top outline pipeline for debug overlays.
-pub(super) const OVERLAY_KEY: PipeKey = PipeKey::new(StageShaderKind::Shapes, PipeMode::Overlay);
+pub(super) const OVERLAY_KEY: PipeKey = PipeKey::new(PipeKind::Shapes, PipeMode::Overlay);
 
 /// One colour format's pipelines.
 #[derive(Default)]
@@ -74,7 +104,7 @@ impl Pipelines {
     /// # Panics
     /// When `key` was never built for this format (`StageCompositor::ensure_pipelines` builds
     /// every key a frame's flags need before encoding).
-    pub fn get(&self, kind: StageShaderKind, mode: PipeMode) -> &wgpu::RenderPipeline {
+    pub fn get(&self, kind: PipeKind, mode: PipeMode) -> &wgpu::RenderPipeline {
         let key = PipeKey::new(kind, mode);
         self.0
             .get(&key)
@@ -106,9 +136,14 @@ impl PipelineFactory<'_> {
         module: &wgpu::ShaderModule,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        let (vs, fs) = super::reload::entry_points(key.kind);
+        let (vs, fs) = match key.kind {
+            PipeKind::Shapes => super::reload::entry_points(StageShaderKind::Shapes),
+            PipeKind::Cells => super::reload::entry_points(StageShaderKind::Cells),
+            PipeKind::CellsCached => ("vs_cell_cached", "fs_cell_cached"),
+            PipeKind::Quad => super::reload::entry_points(StageShaderKind::Quad),
+        };
         let (layout, instance) = match key.kind {
-            StageShaderKind::Shapes => (
+            PipeKind::Shapes => (
                 self.shapes_layout,
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<ShapeInstance>() as u64,
@@ -116,7 +151,7 @@ impl PipelineFactory<'_> {
                     attributes: &SHAPE_ATTRS,
                 }),
             ),
-            StageShaderKind::Cells => (
+            PipeKind::Cells => (
                 self.cells_layout,
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<CellInstance>() as u64,
@@ -124,7 +159,15 @@ impl PipelineFactory<'_> {
                     attributes: &CELL_ATTRS,
                 }),
             ),
-            StageShaderKind::Quad => (self.quad_layout, None),
+            PipeKind::CellsCached => (
+                self.quad_layout,
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<CellInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &CELL_ATTRS,
+                }),
+            ),
+            PipeKind::Quad => (self.quad_layout, None),
         };
         let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> =
             instance.into_iter().map(Some).collect();
@@ -193,6 +236,51 @@ impl PipelineFactory<'_> {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: self.cache,
+            })
+    }
+
+    /// Build the depth-free, blend-free pipeline that bakes analytic Slug coverage from
+    /// `stage_cells.wgsl` (`cells_module`) into the `R8Unorm` (or `Rgba8Unorm`) glyph cache atlas.
+    pub fn build_glyph_bake(
+        &self,
+        cells_module: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let (vs, fs) = super::reload::entry_points(StageShaderKind::Cells);
+        let instance = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<CellInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &CELL_ATTRS,
+        };
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("glyph-compose glyph cache bake"),
+                layout: Some(self.cells_layout),
+                vertex: wgpu::VertexState {
+                    module: cells_module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(instance)],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: cells_module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: self.cache,
