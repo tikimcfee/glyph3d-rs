@@ -99,7 +99,7 @@ fn key_precedence_table() {
         (
             "a repeat of the kill chord does nothing",
             KeyView { repeat: true, keybind: Some(HostKeyCommand::KillFocused), ..press(KeyCode::KeyQ) },
-            R::IgnoreKillRepeat,
+            R::IgnoreCommandRepeat,
         ),
         (
             "Settings search takes unbound typing",
@@ -129,6 +129,70 @@ fn key_precedence_table() {
     ];
     for (what, view, want) in cases {
         assert_eq!(route_key(&view).0, want, "{what}");
+    }
+}
+
+#[test]
+fn a_held_key_repeats_only_into_the_window_that_got_the_press() {
+    use KeyRoute as R;
+    let repeat = |moved: bool| KeyView {
+        repeat: true,
+        focus_moved_since_press: moved,
+        ..press(KeyCode::KeyD)
+    };
+    assert_eq!(route_key(&repeat(false)).0, R::Focused);
+    assert_eq!(route_key(&repeat(true)).0, R::IgnoreMovedRepeat);
+    let first_press = KeyView {
+        focus_moved_since_press: true,
+        ..press(KeyCode::KeyD)
+    };
+    assert_eq!(
+        route_key(&first_press).0,
+        R::Focused,
+        "a fresh press goes to the new window"
+    );
+    let release = KeyView {
+        focus_moved_since_press: true,
+        ..release(KeyCode::KeyD)
+    };
+    assert_eq!(route_key(&release).0, R::Focused);
+}
+
+#[test]
+fn only_moving_and_resizing_repeat_their_command() {
+    use glyph_wm::Direction;
+    let cases = [
+        (
+            HostKeyCommand::Wm(WmAction::FocusDir(Direction::Left)),
+            true,
+        ),
+        (
+            HostKeyCommand::Wm(WmAction::MoveDir(Direction::Right)),
+            true,
+        ),
+        (
+            HostKeyCommand::Wm(WmAction::CycleWidthPreset { forward: true }),
+            true,
+        ),
+        (HostKeyCommand::SpawnTerminal, false),
+        (HostKeyCommand::KillFocused, false),
+        (HostKeyCommand::TogglePalette, false),
+        (HostKeyCommand::Wm(WmAction::CloseFocused), false),
+        (HostKeyCommand::Wm(WmAction::ToggleFullscreen), false),
+    ];
+    for (cmd, repeats) in cases {
+        assert_eq!(command_repeats(&cmd), repeats, "{cmd:?}");
+        let held = KeyView {
+            repeat: true,
+            keybind: Some(cmd.clone()),
+            ..press(KeyCode::KeyN)
+        };
+        let want = if repeats {
+            KeyRoute::Keybind(cmd.clone())
+        } else {
+            KeyRoute::IgnoreCommandRepeat
+        };
+        assert_eq!(route_key(&held).0, want, "{cmd:?}");
     }
 }
 

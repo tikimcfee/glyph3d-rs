@@ -170,6 +170,8 @@ pub struct StageApp {
     fleet_dirty: Arc<AtomicBool>,
     /// Keys whose press the host consumed (WM binding or palette): their release is consumed too.
     swallowed_keys: HashSet<KeyCode>,
+    /// The window each held key's press went to; its repeats go nowhere else.
+    key_press_window: HashMap<KeyCode, WindowId>,
     modifiers: ModifierTracker,
     cursor_pos: HashMap<WinitWindowId, Vec2>,
     pointer_output: Option<OutputId>,
@@ -267,6 +269,7 @@ impl StageApp {
             fleet: FleetBridge::disabled(),
             fleet_dirty: Arc::new(AtomicBool::new(false)),
             swallowed_keys: HashSet::new(),
+            key_press_window: HashMap::new(),
             modifiers: ModifierTracker::new(),
             cursor_pos: HashMap::new(),
             pointer_output: None,
