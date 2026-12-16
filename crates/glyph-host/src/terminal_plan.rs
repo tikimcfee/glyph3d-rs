@@ -69,6 +69,8 @@ pub struct BootPending {
     pub saved: Option<HashSet<String>>,
     /// The initial shell was asked for because the namespace was down; it also starts termd.
     pub asked_daemon: bool,
+    /// The saved layout reopened windows from other groups: no initial shell is needed.
+    pub saved_elsewhere: bool,
 }
 
 /// The steps for this snapshot. `boot` is taken once the local namespace has answered.
@@ -98,10 +100,13 @@ pub fn plan(
             let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
             let picked = select_boot_terminals(&ids, pending.saved.as_ref());
             opens.extend(picked.adopt_ids);
-            spawn_initial = picked.spawn_initial && !pending.asked_daemon;
+            spawn_initial =
+                picked.spawn_initial && !pending.asked_daemon && !pending.saved_elsewhere;
             *boot = None;
         }
-        (Some(pending), Some(NsState::Down(_))) if !pending.asked_daemon => {
+        (Some(pending), Some(NsState::Down(_)))
+            if !pending.asked_daemon && !pending.saved_elsewhere =>
+        {
             spawn_initial = true;
             pending.asked_daemon = true;
         }
@@ -334,6 +339,7 @@ mod tests {
         Some(BootPending {
             saved: Some(ids.iter().map(|s| (*s).to_owned()).collect()),
             asked_daemon: false,
+            saved_elsewhere: false,
         })
     }
 
@@ -793,6 +799,19 @@ mod tests {
         // Once listed it is known, and no longer asked.
         settle_asked(&mut asked, &[info("mine")]);
         assert!(asked.is_empty());
+    }
+
+    #[test]
+    fn a_layout_from_another_group_needs_no_initial_shell() {
+        let local = Target::namespace("default");
+        let mut boot = Some(BootPending {
+            saved: Some(HashSet::new()),
+            saved_elsewhere: true,
+            ..BootPending::default()
+        });
+        let s = snap(2, vec![(&local, live(&[]))]);
+        assert!(plan(&s, &local, &[], &mut boot, None).is_empty());
+        assert!(boot.is_none());
     }
 
     #[test]
