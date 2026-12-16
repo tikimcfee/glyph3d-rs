@@ -1268,19 +1268,16 @@ impl TermdHandle {
         Ok(())
     }
 
-    /// Reports whether the transport currently has an active writable socket (not reconnecting,
-    /// not fatally disconnected, and not closed by the client).
+    /// Reports whether the connection is up (not reconnecting, not fatally disconnected, and not
+    /// closed by the client) from its state alone: never waits on the writer, which a stalled
+    /// daemon can hold for as long as it stops reading.
     pub fn is_writable(&self) -> bool {
-        if self.shared.closed_by_client.load(Ordering::Acquire) {
-            return false;
-        }
-        let conn_ok = {
-            let Ok(state) = self.shared.conn.lock() else {
-                return false;
-            };
-            !state.reconnecting && state.fatal.is_none()
-        };
-        conn_ok && self.shared.writer.lock().is_ok_and(|guard| guard.is_some())
+        !self.shared.closed_by_client.load(Ordering::Acquire)
+            && self
+                .shared
+                .conn
+                .lock()
+                .is_ok_and(|state| !state.reconnecting && state.fatal.is_none())
     }
 
     /// Kills terminal `id` by the daemon's process-tree close rule.
@@ -3794,6 +3791,49 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
+    }
+
+    /// A daemon that stopped reading leaves a writer blocked in `write_all` holding the writer
+    /// mutex; `is_writable` (what a UI thread asks before queueing a kill) must still answer.
+    #[test]
+    fn is_writable_never_waits_on_a_writer_stalled_by_a_daemon_that_stopped_reading() {
+        let scratch = ScratchDir::new("stalled");
+        let listener = UnixListener::bind(scratch.socket()).unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut dec = FrameDecoder::default();
+            let _ = read_raw_frame(&mut stream, &mut dec).unwrap();
+            stream
+                .write_all(&frame::encode_json(
+                    ty::WELCOME,
+                    0,
+                    &mock_welcome("inst-1", 1, 1084),
+                ))
+                .unwrap();
+            // Stops reading until the test is done, then hangs up.
+            let _ = release_rx.recv();
+        });
+
+        let client =
+            Termd::connect(&Target::socket(scratch.socket()), "ut", Box::new(|| {})).unwrap();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let stalled = {
+            let shared = Arc::clone(&client.shared);
+            thread::spawn(move || {
+                let mut guard = shared.writer.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                // Far past any socket buffer: blocks until the daemon hangs up.
+                let _ = guard.as_mut().unwrap().write_all(&vec![0u8; 64 << 20]);
+            })
+        };
+        locked_rx.recv().unwrap();
+        // Before the fix this waited on the writer mutex until the daemon hung up.
+        assert!(client.is_writable());
+
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        stalled.join().unwrap();
     }
 
     #[test]

@@ -124,9 +124,10 @@ enum Refresh {
 /// How a connection attempt failed.
 enum Failure {
     Error(Error),
-    /// A daemon is starting (ours, or another starter's that holds the namespace lock) but has
-    /// not bound its socket yet: `g3d-termd --daemon` can return first. The socket's appearance
-    /// is the next attempt's cue, and that attempt keeps the start request.
+    /// `g3d-termd --daemon` exited 0 but its socket is not there yet (a systemd user service can
+    /// return before binding). The socket's appearance is the next attempt's cue, and that
+    /// attempt keeps the start request. A non-zero exit (another starter holding the namespace
+    /// lock included: it exits 1) is an [`Failure::Error`] at once.
     StartPending,
 }
 
@@ -204,8 +205,8 @@ impl TerminalDirectory {
     /// Queues a kill of terminal `id`; the list changes when termd reports it closed.
     pub fn kill(&self, target: &Target, id: &str) -> Result<(), String> {
         let key = key(target);
-        let st = self.shared.lock();
-        match st.places.get(&key).and_then(|p| p.hub.as_ref()) {
+        let hub = (self.shared.lock().places.get(&key)).and_then(|p| p.hub.clone());
+        match hub {
             Some(hub) if hub.is_writable() => {
                 hub.send_kill(id);
                 Ok(())
@@ -724,7 +725,9 @@ fn connect(
                 Termd::start_daemon(key, &shared.options.connect).map_err(Failure::Error)?;
             match dial() {
                 Ok(hub) => hub,
-                Err(err) if err.is_not_running() => return Err(Failure::StartPending),
+                Err(err) if out.status.success() && err.is_not_running() => {
+                    return Err(Failure::StartPending)
+                }
                 Err(err) => {
                     return Err(Failure::Error(Error::Start(format!(
                         "{} --daemon exited {}{}; then: {err}",
@@ -732,8 +735,8 @@ fn connect(
                         out.status,
                         String::from_utf8_lossy(&out.stderr)
                             .lines()
-                            .next()
-                            .map(|l| format!(" ({l})"))
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| format!(" ({})", l.trim()))
                             .unwrap_or_default(),
                     ))))
                 }
