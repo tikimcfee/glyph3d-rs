@@ -12,7 +12,7 @@ use glam::{Mat4, Vec3};
 use glyph_font::{FamilyId, FontAtlas, BLANK_SLOT};
 use glyph_ui::{UiDrawList, UiRect};
 use glyph_wm::{ClipBox, Transform3D};
-use term_cells::{attrs, CursorShape, Screen};
+use term_cells::{attrs, Screen};
 
 /// Shader flag bit: the draw's oriented clip box is active.
 pub const FLAG_CLIP: u32 = 1;
@@ -508,53 +508,6 @@ impl StageFont {
                     z::TERM_INK,
                 ));
             }
-        }
-    }
-
-    /// Build a terminal's instances in grid units (one unit = one cell): panel, cell fills,
-    /// cursor, underline/strike lines and Slug ink. Depends only on `screen` and
-    /// `cursor_visible`, so a caller can cache it on `screen.generation`.
-    pub fn build_terminal(
-        &mut self,
-        screen: &Screen,
-        cursor_visible: bool,
-        out: &mut Vec<CellInstance>,
-    ) {
-        let cols = usize::from(screen.cols);
-        let rows = usize::from(screen.rows);
-        let default_bg_opaque = screen.default_bg | 0xFF00_0000;
-        out.push(CellInstance::fill(
-            [0.0, 0.0, cols as f32, rows as f32],
-            default_bg_opaque,
-            z::TERM_PANEL,
-        ));
-
-        let cursor = screen.cursor;
-        let show_cursor = cursor_visible
-            && cursor.visible
-            && usize::from(cursor.col) < cols
-            && usize::from(cursor.row) < rows;
-        let cursor_color = if screen.cursor_color >> 24 != 0 {
-            screen.cursor_color
-        } else {
-            screen.default_fg | 0xFF00_0000
-        };
-        if show_cursor {
-            let (cx, cy) = (f32::from(cursor.col), f32::from(cursor.row));
-            let rect = match cursor.shape {
-                CursorShape::Block => [cx, cy, 1.0, 1.0],
-                CursorShape::Bar => [cx, cy, 0.12, 1.0],
-                CursorShape::Underline => [cx, cy + 0.88, 1.0, 0.12],
-            };
-            out.push(CellInstance::fill(rect, cursor_color, z::TERM_CURSOR));
-        }
-
-        for row in 0..rows {
-            let block_cursor_col = (show_cursor
-                && cursor.shape == CursorShape::Block
-                && usize::from(cursor.row) == row)
-                .then_some(usize::from(cursor.col));
-            self.build_terminal_row(screen, row, block_cursor_col, out);
         }
     }
 }
