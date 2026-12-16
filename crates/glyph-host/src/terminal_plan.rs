@@ -69,7 +69,8 @@ pub struct BootPending {
     pub saved: Option<HashSet<String>>,
     /// The initial shell was asked for because the namespace was down; it also starts termd.
     pub asked_daemon: bool,
-    /// The saved layout reopened windows from other groups: no initial shell is needed.
+    /// The saved layout reopened windows from other groups: the initial shell waits until
+    /// Stage has no terminal window left to show.
     pub saved_elsewhere: bool,
 }
 
@@ -94,18 +95,25 @@ pub fn plan(
     let mut opens: Vec<String> = Vec::new();
     let mut spawn_initial = false;
     // The boot decision waits for a live list: a down namespace only asks for the daemon,
-    // through the initial shell, once.
+    // through the initial shell, once. The initial shell is only for a Stage with nothing to
+    // show: while windows restored from other groups remain, it waits for them all to go.
+    let nothing_to_show = windows.is_empty();
     match (boot.as_mut(), local_state) {
         (Some(pending), Some(NsState::Live(terms))) => {
             let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
             let picked = select_boot_terminals(&ids, pending.saved.as_ref());
             opens.extend(picked.adopt_ids);
-            spawn_initial =
-                picked.spawn_initial && !pending.asked_daemon && !pending.saved_elsewhere;
-            *boot = None;
+            let wants_shell = picked.spawn_initial && !pending.asked_daemon;
+            if wants_shell && pending.saved_elsewhere && !nothing_to_show {
+                // Adopted once; later passes only watch for the restored windows to go.
+                pending.saved = Some(HashSet::new());
+            } else {
+                spawn_initial = wants_shell;
+                *boot = None;
+            }
         }
         (Some(pending), Some(NsState::Down(_)))
-            if !pending.asked_daemon && !pending.saved_elsewhere =>
+            if !pending.asked_daemon && (!pending.saved_elsewhere || nothing_to_show) =>
         {
             spawn_initial = true;
             pending.asked_daemon = true;
@@ -810,7 +818,18 @@ mod tests {
             ..BootPending::default()
         });
         let s = snap(2, vec![(&local, live(&[]))]);
-        assert!(plan(&s, &local, &[], &mut boot, None).is_empty());
+        let other = Target::namespace("rs-stage");
+        let restored = [waiting(1, &other, "t1", None)];
+        // A window came back from another group: no shell in the empty start group.
+        assert!(plan(&s, &local, &restored, &mut boot, None).is_empty());
+        assert!(boot.is_some());
+        let again = snap(3, vec![(&local, live(&[]))]);
+        assert!(plan(&again, &local, &restored, &mut boot, None).is_empty());
+        // All of them turned out to be gone: now Stage has nothing to show, so one opens.
+        assert_eq!(
+            plan(&again, &local, &[], &mut boot, None),
+            vec![Step::SpawnInitial]
+        );
         assert!(boot.is_none());
     }
 
