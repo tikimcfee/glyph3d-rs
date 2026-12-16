@@ -83,6 +83,19 @@ impl Workspace {
         self.layout.mode()
     }
 
+    /// The window that takes the focus when this workspace does: the strip's active one, else the
+    /// front-most floating one.
+    pub(crate) fn focus_target(&self) -> Option<WindowId> {
+        let tiled = self.layout.active_window();
+        tiled.or_else(|| self.floating.last().copied())
+    }
+
+    /// The fullscreen window, while it is the strip's active one and so covers the output.
+    pub(crate) fn presented(&self) -> Option<WindowId> {
+        self.fullscreen_window
+            .filter(|&f| self.layout.active_window() == Some(f))
+    }
+
     /// No tiled and no floating windows.
     #[must_use]
     pub fn is_empty(&self) -> bool {
