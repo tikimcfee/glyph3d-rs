@@ -106,10 +106,11 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 - Groups on other hosts are in the same list, as `group@host`: on each fleet change, every
   reachable peer host's `termd_namespaces` goes to `TerminalDirectory::set_remote_groups`
   (`fleet_bridge::host_group_changes`, `app/frame.rs`). A host that leaves the fleet takes its
-  groups with it, except a group with an open window, which stays and says it is down.
+  groups with it, except a group with an open window: it stays as "not reachable", the window
+  keeps its last screen and says why, and it attaches again by itself when the host returns.
 
 Not done yet: remote windows are not restored after a restart (the state file keeps local
-terminal windows only), and remote groups have no per-host header or "host away" line.
+terminal windows only).
 
 ## How a terminal reaches the screen
 
