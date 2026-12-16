@@ -223,7 +223,7 @@ TinyTab is a lightweight companion terminal-tab and fleet client maintained in i
 |---|---|---|---|
 | `--stage-ns` | `NAME` | `default` | `g3d-termd` namespace for Stage's terminals |
 | `--stage-repo` | `DIR` | — | Repository directory to open as a live 3D Repo window |
-| `--stage-socket` | `PATH` | — | Unix socket path for the ControlPort JSON server (`stagectl`) |
+| `--stage-socket` | `PATH` | — | Unix socket path for the ControlPort JSON server (`stagectl`; defaults to per-group socket, `none` disables) |
 | `--stage-surface-socket` | `PATH` | — | Unix socket path for the out-of-process SurfacePort (`FrameRing`) server |
 | `--stage-wayland` | `NAME` | — | Nested Linux Wayland display socket name (`none` disables) |
 | `--stage-app` | `CMD` (repeatable) | — | Wayland app command to launch at start (repeatable) |

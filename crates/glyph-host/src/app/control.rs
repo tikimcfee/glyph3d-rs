@@ -712,7 +712,7 @@ impl StageApp {
         match self.guide.set_open(true, section.as_deref()) {
             Ok(active_section) => {
                 self.palette.close();
-                self.settings.on_blur();
+                let _ = self.settings.yield_to_overlay();
                 ControlResponse::ok(
                     id,
                     serde_json::json!({

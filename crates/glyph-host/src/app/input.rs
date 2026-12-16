@@ -311,7 +311,7 @@ impl StageApp {
             if self.palette.is_open() {
                 self.palette.close();
             }
-            self.settings.on_blur();
+            let _ = self.settings.yield_to_overlay();
         }
         self.guide.toggle();
     }

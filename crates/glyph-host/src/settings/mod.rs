@@ -397,6 +397,17 @@ impl SettingsWindow {
         changed
     }
 
+    /// Yield focus to a higher-priority overlay (such as the floating User Guide): clears drag,
+    /// pointer capture, search focus, live key recording, and any active inline text editor.
+    pub fn yield_to_overlay(&mut self) -> bool {
+        let mut changed = self.on_blur();
+        if self.editing.take().is_some() {
+            self.set_status("Edit cancelled", SettingsStatusTone::Muted);
+            changed = true;
+        }
+        changed
+    }
+
     /// Record the outcome of an explicit Save (`apply_live_config(next, true)`).
     pub fn on_save_result(&mut self, result: Result<u64, String>, path: Option<&Path>) {
         match result {

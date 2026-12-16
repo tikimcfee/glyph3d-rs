@@ -334,12 +334,39 @@ fn is_table_separator(trimmed: &str) -> bool {
     saw_dash
 }
 
+fn has_top_level_h2(markdown: &str) -> bool {
+    let mut in_code = false;
+    let mut in_comment = false;
+    for raw_line in markdown.lines() {
+        let trimmed_raw = raw_line.trim();
+        if in_code {
+            if trimmed_raw.starts_with("```") {
+                in_code = false;
+            }
+            continue;
+        }
+        let Some(cleaned) = strip_html_comments_from_line(raw_line, &mut in_comment) else {
+            continue;
+        };
+        let trimmed = cleaned.trim();
+        if trimmed.starts_with("```") {
+            in_code = true;
+            continue;
+        }
+        if trimmed.starts_with("## ") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse a Markdown document into ordered top-level (`## `) [`GuideSection`]s.
 ///
 /// HTML comments (`<!-- ... -->`) outside code blocks are stripped cleanly. If a document has no
 /// `## ` headings, any body content is collected into a single `"overview"` section.
 #[must_use]
 pub fn parse_guide_markdown(markdown: &str) -> Vec<GuideSection> {
+    let has_h2 = has_top_level_h2(markdown);
     let mut sections: Vec<GuideSection> = Vec::new();
     let mut current: Option<GuideSection> = None;
     let mut paragraph_buf: Vec<String> = Vec::new();
@@ -523,7 +550,11 @@ pub fn parse_guide_markdown(markdown: &str) -> Vec<GuideSection> {
             continue;
         }
 
-        // Default: accumulate into a prose paragraph (only once inside a section).
+        // Default: accumulate into a prose paragraph (collecting body prose into an implicit
+        // `"overview"` section when the document has no `## ` headings at all).
+        if current.is_none() && !has_h2 {
+            ensure_section(&mut current);
+        }
         if current.is_some() {
             paragraph_buf.push(trimmed.to_owned());
         }
@@ -1669,6 +1700,22 @@ echo <!-- kept inside code -->
                 assert!(line.chars().count() <= width, "width={width}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn prose_only_markdown_without_h2_collects_into_overview_section() {
+        let md = "# Standalone Guide\n\nFirst paragraph.\n\nSecond paragraph.\n";
+        let sections = parse_guide_markdown(md);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].id, "overview");
+        assert_eq!(sections[0].title, "Overview");
+        assert_eq!(
+            sections[0].blocks,
+            vec![
+                GuideBlock::Paragraph("First paragraph.".to_owned()),
+                GuideBlock::Paragraph("Second paragraph.".to_owned()),
+            ]
+        );
     }
 
     #[test]

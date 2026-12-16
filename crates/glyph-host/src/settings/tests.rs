@@ -1594,3 +1594,44 @@ fn settings_search_finds_split_keybinds_fit_all_and_3d_camera_props() {
     }
     assert_eq!(cfg.wm.navigation_mode, NavigationMode::RowSlide);
 }
+
+#[test]
+fn yield_to_overlay_clears_recording_inline_edit_and_search_focus() {
+    let cfg = StageLiveConfig::default();
+    let reg = KeybindRegistry::default_for(StageModKey::Super);
+    let theme = ThemeTokens::dark();
+    let viewport = (1440.0, 900.0);
+
+    // 1. Active keybind recorder + search focus cleared cleanly.
+    let mut win = SettingsWindow::new();
+    win.open();
+    assert!(win.is_search_focused());
+    let _ = click_hit(
+        &mut win,
+        "settings:kb:rec:focus_left",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    assert!(win.is_recording());
+    assert!(win.yield_to_overlay());
+    assert!(!win.is_recording());
+    assert!(!win.is_search_focused());
+    assert!(win.is_open(), "Settings stays open while yielding focus");
+
+    // 2. Active inline property text editor cleared cleanly.
+    win.open_tab(SettingsTab::Geometry);
+    let _ = click_hit(
+        &mut win,
+        "settings:prop:edit:wm.gap",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    assert!(win.is_editing_text());
+    assert!(win.yield_to_overlay());
+    assert!(!win.is_editing_text());
+    assert!(!win.is_search_focused());
+}

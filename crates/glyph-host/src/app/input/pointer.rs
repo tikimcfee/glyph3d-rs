@@ -489,6 +489,9 @@ impl StageApp {
         if consumed {
             self.dismiss_grabbing_popups_except(None);
             self.leave_hover();
+            if self.settings.yield_to_overlay() {
+                self.screens.mark_redraw_all();
+            }
             if self.guide.is_dragging() {
                 self.set_output_cursor(output_id, CursorIcon::Grabbing);
             }

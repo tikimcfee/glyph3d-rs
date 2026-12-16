@@ -16,7 +16,7 @@ struct Args {
     /// Repository directory to open as a live 3D Repo window
     #[arg(long, value_name = "DIR")]
     stage_repo: Option<PathBuf>,
-    /// Unix socket path for the ControlPort JSON server (`stagectl`)
+    /// Unix socket path for the ControlPort JSON server (`stagectl`; defaults to per-group socket, `none` disables)
     #[arg(long, value_name = "PATH")]
     stage_socket: Option<PathBuf>,
     /// Unix socket path for the out-of-process SurfacePort (`FrameRing`) server
