@@ -74,7 +74,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Peer hosts in the view, in its order.
+    /// Peer hosts in the view, in its order, each with the groups it serves while reachable.
     #[must_use]
     pub fn linked_hosts(&self) -> Vec<LinkedHost> {
         let local = self.local_host.as_deref();
@@ -86,8 +86,11 @@ impl Snapshot {
             .map(|h| LinkedHost {
                 host: h.host.clone(),
                 reachable: h.reachable,
-                // `h.termd_namespaces` once the pinned rmuxai rev carries it.
-                groups: Vec::new(),
+                groups: if h.reachable {
+                    h.termd_namespaces.clone()
+                } else {
+                    Vec::new()
+                },
             })
             .collect()
     }

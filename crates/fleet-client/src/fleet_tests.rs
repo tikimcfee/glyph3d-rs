@@ -445,16 +445,31 @@ fn closing_reason_surfaces_in_last_error_and_peers_are_linked_hosts() {
     mixed.hosts.push(HostView {
         host: "peer-dead".to_owned(),
         reachable: false,
+        termd_namespaces: vec!["stale".to_owned()],
+        ..HostView::default()
+    });
+    mixed.hosts.push(HostView {
+        host: "peer-up".to_owned(),
+        reachable: true,
+        termd_namespaces: vec!["default".to_owned(), "ci".to_owned()],
         ..HostView::default()
     });
     w.handle_note(reply(id, &mixed));
     assert_eq!(
         snap(&mut w).linked_hosts(),
-        vec![LinkedHost {
-            host: "peer-dead".to_owned(),
-            reachable: false,
-            groups: Vec::new(),
-        }]
+        vec![
+            LinkedHost {
+                host: "peer-dead".to_owned(),
+                reachable: false,
+                groups: Vec::new(),
+            },
+            LinkedHost {
+                host: "peer-up".to_owned(),
+                reachable: true,
+                groups: vec!["default".to_owned(), "ci".to_owned()],
+            },
+        ],
+        "a reachable peer carries the groups it serves; an unreachable one serves none"
     );
     w.handle_note(ControlNote::Closing(ControlClosingEvent {
         ev: "closing".to_owned(),

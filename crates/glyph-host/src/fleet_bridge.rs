@@ -324,15 +324,6 @@ struct Seen {
     host_groups: Vec<(String, Vec<String>)>,
 }
 
-/// Reachable peer hosts (not `local`) and the termd groups each serves.
-fn project_host_groups(view: &View, local_host: Option<&str>) -> Vec<(String, Vec<String>)> {
-    view.hosts
-        .iter()
-        .filter(|hv| hv.reachable && Some(hv.host.as_str()) != local_host)
-        .map(|hv| (hv.host.clone(), hv.termd_namespaces.clone()))
-        .collect()
-}
-
 /// What to tell the directory when the fleet's hosts move from `prev` to `next`: every host in
 /// `next` with its groups (`true`), and every host that left (`false`, no groups).
 pub fn host_group_changes(
@@ -370,7 +361,12 @@ fn reproject(seen: &Mutex<Arc<Seen>>, snap: &fleet_client::Snapshot) -> bool {
         connected: snap.connected,
         last_error: snap.last_error.clone(),
         stream_socket: snap.stream_socket.clone(),
-        host_groups: project_host_groups(&snap.model.view, snap.local_host.as_deref()),
+        host_groups: snap
+            .linked_hosts()
+            .into_iter()
+            .filter(|h| h.reachable)
+            .map(|h| (h.host, h.groups))
+            .collect(),
     };
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     if **seen == next {
@@ -923,6 +919,33 @@ mod tests {
         snap.model.view.hosts[0].agents[0].status = "waiting".to_owned();
         assert!(reproject(&seen, &snap));
         assert_eq!(seen.lock().unwrap().agents[0].status, AgentStatus::Waiting);
+    }
+
+    /// The groups Stage shows are each reachable peer's, as the fleet's linked hosts report
+    /// them; the local host and unreachable peers add none.
+    #[test]
+    fn host_groups_are_the_reachable_linked_hosts_groups() {
+        let seen = Mutex::new(Arc::default());
+        let mut snap = fleet_client::Snapshot {
+            connected: true,
+            local_host: Some("node-1".to_owned()),
+            ..fleet_client::Snapshot::default()
+        };
+        snap.model.view = fake_view(Vec::new());
+        snap.model.view.hosts[0].termd_namespaces = vec!["mine".to_owned()];
+        for (host, reachable) in [("peer-a", true), ("peer-b", false)] {
+            snap.model.view.hosts.push(HostView {
+                host: host.to_owned(),
+                reachable,
+                termd_namespaces: vec!["default".to_owned()],
+                ..HostView::default()
+            });
+        }
+        assert!(reproject(&seen, &snap));
+        assert_eq!(
+            seen.lock().unwrap().host_groups,
+            vec![("peer-a".to_owned(), vec!["default".to_owned()])]
+        );
     }
 
     #[test]
