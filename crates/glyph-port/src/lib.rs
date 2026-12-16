@@ -1,7 +1,8 @@
 //! `glyph-port` — versioned SurfacePort & ControlPort protocol contracts.
 //!
-//! Decouples `glyph-wm` and `glyph-compose` from any concrete content producer (terminals,
-//! `glyph-engine` 3D scenes, future `frame_ring` / Wayland / remote TTY / `rex` streams).
+//! Decouples `glyph-wm` and `glyph-compose` from what fills a window: terminals, `glyph-engine`
+//! 3D scenes, nested Wayland apps, `FrameRing` producers and the remote pixel stream
+//! ([`remote`]). The `stagectl` binary speaks [`control`]. Guide: `docs/stage.md`.
 
 pub mod control;
 pub mod frame_ring;

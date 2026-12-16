@@ -1,6 +1,6 @@
 //! Frame-aware screen publication coalescing and mode-2026 synchronized-output gating.
 //!
-//! Matches the leading-edge coalescing behaviour of `glyph3d-js/cli/attach_unix.go`:
+//! Leading-edge coalescing:
 //! - Output arriving after a quiet spell (`>= interval` since the previous publish, or on the
 //!   very first update) publishes **immediately** so a keystroke's echo never waits on a timer.
 //! - While output continues within `interval` (default `16 ms`, ~62.5 Hz), bytes feed into `Vt`
@@ -11,10 +11,10 @@
 //!   so a program killed mid-frame cannot freeze its display.
 //! - After a resize, a program that redraws on `SIGWINCH` by clearing the screen in one write
 //!   and repainting in a later one would show its cleared screen until the repaint lands (the
-//!   wall's text "flashes"). For `resize_redraw_max` after a resize, output is published only
+//!   text "flashes"). For `resize_redraw_max` after a resize, output is published only
 //!   once it has been quiet for `resize_redraw_quiet`, and (the session's half,
 //!   [`Coalescer::resize_hold_until`]) never while the screen is blank when it was not before
-//!   the resize, so the last whole screen stays up until the redraw is done (2026-11-29).
+//!   the resize, so the last whole screen stays up until the redraw is done.
 
 use std::time::{Duration, Instant};
 

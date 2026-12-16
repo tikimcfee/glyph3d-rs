@@ -1,7 +1,7 @@
 //! An in-process stand-in for `agent bus run`'s `control.sock` and `stream.sock`, for tests of
-//! this crate and of the wall's host (`test-support` feature). It speaks the real `agent-wire`
+//! this crate and of its users (`test-support` feature). It speaks the real `agent-wire`
 //! envelopes and records every request; tests drive it synchronously (no sleeps): set what the
-//! bus would answer, push events, and wait on what the wall asked.
+//! bus would answer, push events, and wait on what the client asked.
 //!
 //! What it serves:
 //! - `hello`, `events_subscribe` (answered, then a `connected` event), `focus_set`/`focus_clear`;

@@ -1,151 +1,195 @@
 # Stage
 
-Stage is the 3D window host (`glyph3d-stage`, `glyph_host::run_stage`): a
-`winit` + `wgpu` window that lays out terminals, 3D repo scenes, nested Wayland
-apps and pixel streams as windows in a 3D strip WM. This page is the canonical
-description of its crates, invariants, control plane, surface providers and known
-boundaries. Crate contracts in `AGENTS.md` § Layout point here.
+Stage (`glyph3d-stage`) is a desktop window that shows terminals, 3D repo scenes, nested
+Wayland apps and pixel streams as windows on a 3D scrolling strip. It holds no terminal
+state of its own: `g3d-termd` owns the terminals and the rmuxai bus owns the fleet; Stage
+shows them.
+
+This is the one guide to Stage. Module headers (`//!`) hold the details of each file.
+
+## Run and install
+
+```sh
+cargo run --release -p glyph-host --bin glyph3d-stage -- --help
+cargo run --release -p glyph-host --bin glyph3d-stage            # open Stage
+cargo run --release -p glyph-port --bin stagectl -- --socket S ping   # talk to it
+tools/stage-install.sh            # build and install glyph3d-stage, stagectl, g3d-stage
+tools/stage-install.sh --uninstall
+```
+
+The installer writes to `~/.local` (`G3D_PREFIX` overrides) and swaps each file in atomically,
+so a running Stage keeps its binary. `g3d-stage` launches the installed Stage; `--fg` runs it
+in the foreground, `--installed` prints what is installed. `g3d-termd` and `g3d` come from
+their own repository and must be on `PATH`.
+
+Main flags: `--stage-ns` (the group Stage starts in), `--stage-socket` (the ControlPort socket
+for `stagectl`), `--stage-config` (stage.json), `--stage-state` (the layout file),
+`--stage-wayland NAME|none`, `--stage-mod super|ctrl-alt`, `--stage-perspective`.
+The socket's parent directory must be private (`0700`, yours). Files Stage writes live in a
+private directory, never `/tmp`.
 
 ## Crates
 
 ```
-glyph-wm ──────────┐
-glyph-port ────────┼──> glyph-compose ──┐
-  (+ stagectl)     │                    │
-glyph-ui ──────────┘                    ├──> glyph-host (glyph3d-stage)
-  ^ (opt-in dev cdylib: glyph-ui-live)  │
-glyph-plugin-abi ───────────────────────┤
-glyph-wayland ──────────────────────────┤
-local-sock ──> fleet-client ────────────┤
-term-session / termd-client ────────────┘
+term-cells ──> glyph-vt ──> term-session <── termd-client <── local-sock
+                                │                                 │
+glyph-wm ──> glyph-port ──┐     │            fleet-client <───────┘
+glyph-ui ─────────────────┼──> glyph-compose      │
+                          │         │             │
+                          └──> glyph-host <───────┘   (binary: glyph3d-stage)
+glyph-plugin-abi, glyph-wayland ──> glyph-host
+glyph-ui, glyph-compose ──> agent-manager (binary: agent-manager)
 ```
 
-| Crate | Owns | Must not depend on |
+An arrow means "is used by". Each line ends with what the crate must not depend on.
+
+- `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. No dependencies at all.
+- `glyph-vt`: a VT emulator: terminal bytes in, a `Screen` out. `term-cells` only.
+- `termd-client`: the socket client for `g3d-termd`, local or through the bus's `stream.sock`.
+  No emulator, window, GPU or async runtime.
+- `term-session`: live terminals; `TerminalDirectory` owns every termd connection of an app.
+  No window or GPU.
+- `local-sock`: hardened Unix sockets, private directories, atomic writes, file watches.
+  `libc` only: no domain types, serialization or async runtime.
+- `fleet-client`: the one client of the bus's `control.sock`; `Fleet` keeps the fleet model.
+  No terminal, window, GPU or `egui`.
+- `glyph-wm`: the window manager as pure data (`WmState`: outputs, workspaces, strips, slabs).
+  `glam` and serde only.
+- `glyph-port`: the protocols between Stage and the outside (`SurfacePort`, `ControlPort`,
+  `FrameRing`, the remote pixel stream) and the `stagectl` binary. No GPU, window or agents.
+- `glyph-ui`: draw lists for chrome, dock, palette, settings, templates. No GPU or window.
+- `glyph-compose`: the `wgpu` compositor: cameras, slabs, Slug text cells, HUD layers.
+  No window, termd or agents.
+- `glyph-wayland`: a pure-Rust nested Wayland server (Linux; a stub elsewhere). No
+  `libwayland`, `libxkbcommon` or agents.
+- `glyph-plugin-abi`, `glyph-ui-live`: the C ABI for hot-reloaded UI plugins, and one plugin.
+  The ABI has no dependencies; the plugin is outside `glyph3d-stage`'s dependency tree.
+- `glyph-host`: the Stage app. Event loop, providers, control server, dock, settings.
+- `agent-manager`: the fleet's agents, tasks, friction, usage and sessions in their own window.
+
+No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-compose` and
+`glyph-wayland` know nothing of agents or the bus. Fleet facts enter Stage only through
+`glyph-host/src/fleet_bridge.rs`.
+
+## Who owns what
+
+| State | Owner | Stage's copy |
 |---|---|---|
-| `glyph-wm` | `WmState`: outputs, workspaces, strips, 3D slabs, `ClipBox`, layer surfaces, ray hits. `glam` + serde only. | GPU, window, egui, sockets, terminals, agents |
-| `glyph-port` | `SurfacePort` (`SurfaceProvider`, `SurfaceMessage`, `CompositorMessage`), the JSON-lines `ControlPort` (`ControlRequest`/`ControlResponse`/`WmEvent`), the SHM `FrameRing`, GPU handle descriptors, the `remote` pixel-stream codec and client, and the `stagectl` binary. Deps: `glyph-wm`, `local-sock`, `term-cells`, `memmap2`, serde, `serde_json`, `libc`. | GPU, window, egui, agents |
-| `glyph-ui` | Zero-egui UI toolkit: box/flex layout, theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation, and zero-dep declarative `UiTemplate` + step-bounded `ProbeExpr`/`ProbeRule` engine. | GPU, winit, egui |
-| `glyph-plugin-abi` | Zero-dep C-ABI (`PluginDescriptor`, `HostWriteFn`, `PluginInvokeFn`) and unified `ByteSlicePlugin` `(op, &[u8]) -> Result<Vec<u8>, PluginCallError>` trait shared by Tier-2 `cdylib` and future Tier-3 WASM plugins. | GPU, window, egui, serde, external crates |
-| `glyph-ui-live` | Opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome builders behind `glyph-plugin-abi` (outside `glyph3d-stage`'s dep tree; built with `--profile hotreload`). | GPU, winit, egui, agents |
-| `glyph-compose` | Multi-output `wgpu` compositor: ortho/perspective camera, Slug cells, quads, HUD pass, GPU handle import, WGSL pipeline cache. | `glyph-engine`, winit, egui, termd, agents |
-| `glyph-wayland` | Pure-Rust nested Wayland server and XKB keymap generator (Linux; stub elsewhere). Sits behind `glyph-port` in `glyph-host`. | libwayland, libxkbcommon, agents |
-| `local-sock` | Hardened local Unix-socket and `inotify`/`kqueue` filesystem watch primitives (`fs_watch`): peer-UID checks, private-directory checks, locks, guarded bind/unlink, self-pipes, EMFILE-safe accept loops. `libc` only. | domain types, serialization, async |
-| `fleet-client` | The one client of the local bus's `<bus_dir>/control.sock` (`ControlClient`, `ControlNote`); `fake_bus` under `test-support`. | terminal/VT, window, GPU, egui |
-| `glyph-host` | The Stage app: event loop, `ScreenSet`, providers, `ControlServer`, launcher, live config, state store, palette, `fleet_bridge`. | egui |
+| Terminals and their screens | `g3d-termd`, one daemon per group | `TerminalDirectory` snapshot (read-only) |
+| Groups (namespaces) | each `g3d-termd`; the bus for which hosts serve which groups | the same snapshot |
+| Windows and layout | `glyph-host` (`WmState`), saved by `state_store.rs` | the state file |
+| Dock | `glyph-host/src/dock.rs`, saved in the state file | none |
+| Settings | `glyph-host/src/live_config.rs`, saved in stage.json | none |
+| Fleet (agents, tasks) | the rmuxai bus | `fleet_client::Fleet` snapshot (read-only) |
 
-## Invariants
+- A group is one `g3d-termd` and its terminals. A window is named by (host or local, group,
+  terminal id) everywhere, the saved layout included. A hidden terminal is one with no window.
+- One Stage runs per group: a lock beside the group's state file; a second Stage exits.
+- The state file is `<state dir>/glyph-stage/state-<group>.json` (`state_store::default_state_path`).
+  stage.json is `$XDG_CONFIG_HOME/glyph3d/stage.json` by default.
+- stage.json changes only when a person saves Settings, or on `stagectl config patch --persist`.
+  An unknown key is reported by name and skipped; a file that cannot be read blocks saving.
+- Every wait is on a socket, channel or file watch. Nothing polls or sleeps.
 
-- **Zero `egui`** anywhere in Stage's dependency tree (`glyph-host` and all transitive dependencies).
-- **Agent-agnostic core:** `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-compose` and
-  `glyph-wayland` have no direct dependency on `rmuxai`, `fleet-client`, or the bus
-  (`glyph-compose` pulls `agent-scene` only transitively through `glyph-engine`).
-  Live agent facts enter only through `glyph-host/src/fleet_bridge.rs`, as an adapter
-  (`QueryAdapter { name: "fleet" }`) and titlebar pills.
-- **Local handles stay local; hosts meet over `stream.sock`:** DMA-BUF/IOSurface
-  handles, SHM `FrameRing`s and Wayland fds never cross a host. Remote terminals go
-  through the local bus's `stream.sock`. The `remote` pixel stream accepts loopback
-  TCP and Unix sockets only.
-- **Events, not timers:** waits block on sockets, condvars or kernel file watches
-  (`local_sock::fs_watch`): no polling loops, sleeps or grace periods in new code.
-- **One owner per fact:** the bus owns agent facts, `g3d-termd` owns terminal state,
-  `glyph-host` owns the Stage layout (`WmState`, persisted by `state_store`).
+Decided and still landing (check the code before relying on these):
+- The dock lists every group, live, with its terminals; click one to open it. A whole group
+  can be stopped from the list (`stagectl stop-group`), with the same two-step confirm as
+  killing a terminal. Groups on other hosts are listed under their host.
+- New terminals go in group `default`; Stage starts in `default`.
+- The dock is saved in the state file only, never in stage.json. Today boot still moves it
+  into stage.json (`app/boot.rs`).
+- SIGTERM and SIGINT end Stage the same way closing its window does.
 
-## Control plane
+## How a terminal reaches the screen
 
-- **`ControlPort`** (`glyph-port/src/control.rs`): newline-delimited JSON over a
-  Unix socket served by `glyph-host/src/control_server.rs` (both `--stage-socket`
-  and `--stage-surface-socket` require a private `0700` parent directory owned by
-  the current user — bare relative socket paths check CWD under the same rule;
-  `stagectl` verifies the parent directory and peer UID before sending).
-  `--stage-config` and `--stage-state` saves require a private non-group/world-writable
-  leaf directory (not `/tmp`), while `stagectl shot` accepts `/tmp` and `0775`
-  user-private-group directories. Commands cover WM
-  dispatch and snapshots, spawning terminals, repo scenes, apps, remote terminals
-  and remote streams, introspection (`Inspect`, `SurfaceTree`, `DumpScene`,
-  `SampleFrames`, `CaptureOutput`), adapters (`QueryAdapter`), live reload
-  (`ReloadShader`, `GetConfig`, `PatchConfig`, `SetDebugOverlay`), Tier-2 dev
-  plugins (`PluginStatus`, `ReloadPlugin`, `ResetPlugin`), live Tier-3a HUD
-  templates & telemetry probes (`UpsertTemplate`, `RemoveTemplate`,
-  `ListTemplates`, `UpsertProbe`, `RemoveProbe`, `ListProbes`), and an event
-  subscription (`SubscribeEvents` → `WmEvent`s).
-- **`stagectl`** (`glyph-port/src/bin/stagectl.rs`): a zero-GUI client for that
-  socket (`--socket` or `GLYPH_STAGE_SOCKET`), including `plugin`, `template`,
-  and `probe` verbs.
-- **Live reload (Tiers 1–3a):**
-  - *Tier 1 (shaders & config):* `live_config.rs` watches `--stage-shader-dir` and
-    `--stage-config` with `PathWatcher`; WGSL passes `naga` validation and the
-    stage ABI check (`glyph-compose/src/renderer/reload.rs`) before it reaches the
-    GPU, so a bad edit leaves the live pipelines as they were.
-  - *Tier 2 (opt-in dev `cdylib`):* `plugin.rs` (`UiPluginHost`, disabled by default;
-    opt in with `--stage-dev-plugins` + `--stage-plugin-dir` / `--stage-ui-plugin`;
-    no environment variable turns it on, so apps Stage launches cannot inherit it) verifies allowlisted directory ownership (with
-    private-group checks on `g+w` and pre-canonicalization symlink validation) and
-    `O_NOFOLLOW` regular-file metadata, copies bytes from the open fd into a private
-    `0700` per-PID staging dir with a post-copy `fstat` race check, bounds-checks the
-    ELF64/Mach-O 64 image before `dlopen`, opens with `RTLD_NOW | RTLD_LOCAL`
-    (unlinking the staged file after map and intentionally never calling `dlclose`),
-    runs a 3-op smoke test + `validate_draw_list` before swapping, and auto-rolls
-    back to the previous plugin or compiled-in `glyph-ui` on any runtime error/panic.
-    Auto-watching `--stage-ui-plugin` reloads only on `(dev, ino)` identity changes
-    (atomic publication). Use either `--stage-plugin-dir` + `tools/stage-live-watch.sh`
-    (push reload) OR `--stage-ui-plugin` (auto-watch) — not both on the same path, to
-    avoid mapping two generations per edit.
-  - *Tier 3a (declarative live HUD & probes):* `glyph-ui::template` renders
-    `<1 ms` JSON `UiTemplate` overlay cards (`Box`/`Text`/`Bar`/`Spacer`,
-    `$theme.*` / hex / conditional colors, `{{expr}}` interpolation) and evaluates
-    step-bounded `ProbeRule` alert predicates over live `Inspect` snapshots with
-    `WmEvent::ProbeTriggered` transitions and status-bar / `PerfHud` pills.
-- **`PerfHud`**: the on-screen frame-phase HUD (`metrics.rs`, drawn with
-  `glyph-ui`), toggled by `F1` or `SetDebugOverlay`'s `perf_hud`.
-- **`tools/stage-perf.sh`**: runs an isolated Stage under `/tmp` and measures
-  `Inspect` latency, shader reload, config patching, capture and idle wake rate.
+1. `g3d-termd` runs the program and parses its output into cells.
+2. `termd-client` (`crates/termd-client/src/lib.rs`) holds the socket and reads frames on its
+   own thread.
+3. `term-session`: `directory.rs` keeps one `SessionHub` (`hub.rs`) per group and follows its
+   terminal list. Each terminal has a worker in `session.rs`, which applies `CELLS` frames
+   (`cells.rs`) or, on a `raw` subscription, feeds bytes to `glyph-vt`. `coalesce.rs` bounds how
+   often a screen is published. The result is an `Arc<Screen>`.
+4. `glyph-host/src/terminal_plan.rs` decides, from the directory snapshot, which windows open,
+   wait, reattach or close. `app/terminals.rs` applies those steps.
+5. `providers/terminal.rs` (`TerminalProvider`) is the terminal window; `cell_screen()` hands
+   its latest `Screen` to the frame.
+6. `app/render.rs` (`prepare_output_windows`) collects window screens; `glyph-compose`'s
+   `batch.rs` turns them into cell instances, and `renderer.rs` draws them with
+   `stage_cells.wgsl`.
 
-## Surface providers (`glyph-host/src/providers/`)
+Keys go the other way: `app/input/route.rs` decides who gets a key; a terminal's key is
+encoded in `providers/terminal.rs` and written to termd. Remote terminals take the same path
+through the bus's `stream.sock` (`Target::BusStream`); there is no `ssh` fallback.
 
-| Provider | Source |
-|---|---|
-| `terminal.rs` `TerminalProvider`, `terminal_plan.rs` | Every termd connection belongs to one `term_session::TerminalDirectory` (`app/terminals.rs` `StageTerminals`); nothing dials, lists, attaches or spawns on the window thread. A terminal window is one terminal (`Target`, id) for life: it opens at once and waits, saying why, until its spawn or attach finishes; while its namespace is down it keeps its last screen and says why, and it reattaches in place when the namespace returns. It closes when the user closes it, or when its namespace is live and the terminal is gone. `terminal_plan.rs` decides these steps from the directory snapshot (pure, tested). At boot, saved terminals reopen as waiting windows and the local namespace's first answer decides: live, adopt what `select_boot_terminals` picks; down, spawn the initial shell, which starts termd. A `stage-<n>` terminal that `agent stage` makes after boot opens a window; others stay under HIDDEN, read from the snapshot. One Stage runs per namespace (a lock beside the namespace's state file; a second one exits naming `--stage-ns`). Remote terminals: `SpawnRemoteTty { host }` takes `<host>`, `<host>/<ns>` or `<host>/<ns>/<terminal_id>` (bare host: namespace `default`), reached through the bus's `stream.sock` (`Target::BusStream`): `GLYPH_BUS_STREAM_SOCK`, else what the bus's `hello` names, else beside `control.sock`. No `ssh` fallback. Remote terminals report no local `termd_id`, so they neither restore nor badge local agents. |
-| `repo_scene.rs` | A `glyph-engine` 3D repo scene. |
-| `wayland.rs` | Nested Wayland clients (`glyph-wayland`), with SHM and DMA-BUF buffers; terminals spawned from Stage get its `WAYLAND_DISPLAY`. |
-| `frame_ring.rs` | Local producers writing an SHM `FrameRing` (`glyph-port`), or handing GPU handles. |
-| `remote.rs` `RemoteStreamProvider` | A `glyph_port::remote` pixel stream (loopback TCP or Unix socket); codec, address rules and RLE4 decoding are `glyph_port::remote`'s alone. |
+## Where to add things
 
-## Fleet bridge
+- **A setting:** a field in `StageLiveConfig` (`glyph-host/src/live_config.rs`) and one entry
+  in `SETTINGS` (`glyph-host/src/settings/table.rs`). The Settings window, validation and
+  stage.json all read that table.
+- **A control command:** a `ControlCommand` variant (`glyph-port/src/control.rs`), one method
+  in `glyph-host/src/app/control.rs`, and a verb in `glyph-port/src/bin/stagectl.rs`.
+- **A key:** a `KeybindAction` (`glyph-host/src/keybinds/mod.rs`: add it to `ALL` and
+  `to_host_command`). If it needs a new `HostKeyCommand` (`glyph-host/src/input.rs`), handle
+  it in `dispatch_host_key_command` (`glyph-host/src/app/input.rs`).
+- **A palette entry:** `builtin_commands` in `glyph-host/src/palette.rs`.
+- **A page in Agent Manager:** a `Tab` in `crates/agent-manager/src/pages.rs` (and `Tab::ALL`),
+  its rows there, its keys in `nav.rs`, its drawing in `draw.rs`. The data is
+  `agent_manager_core::Model`'s. Today the app runs on the core's fixture only (`--fixture`);
+  driving it from the bus through `fleet_client::Fleet` is landing.
 
-`fleet_bridge.rs` holds `fleet_client::ControlClient` (client name `stage`) and one
-worker thread that is the single writer of an `agent_manager_core::Model` wanting
-`Slice::Agents`:
+## Three features kept on purpose
 
-- On `hello` it subscribes to events; the bus's `connected` event makes the model
-  read `rpc view` (`only: [agents]`, every host). Reconnects ride the client's
-  `SocketWatcher`; the client replays the subscription.
-- Pushed events go to `Model::on_bus_at` with their `(bus_instance, host_ver)`;
-  the follow-up reads the model asks for are sent as `rpc view`. Ordering between
-  reads and events is the model's alone.
-- After each change the worker publishes live agents (`FleetAgent`, reachable peers
-  plus the local host), the local host, the bus's `stream.sock`, `connected` and
-  `last_error`, and wakes the window. While `connected == false`, titlebar pills
-  and palette jumps suppress live badges so disconnected snapshots never show stale
-  `RUN`/`WAIT` status.
-- Events queued past `MAX_QUEUED_EVENTS` are dropped and replaced by one fresh read.
-- `GLYPH_NO_FLEET=1` / `GLYPH_STAGE_NO_FLEET=1`, or no bus installation, makes it a
-  zero-thread no-op. `GLYPH_BUS_CONTROL_SOCKET` names the socket explicitly.
+- **Hot-reload UI plugins.** A `cdylib` built against `glyph-plugin-abi` replaces Stage's chrome
+  drawing while Stage runs, and rolls back on any error. Loader: `glyph-host/src/plugin/`;
+  app side: `app/plugins.rs`; the plugin: `crates/glyph-ui-live`; the loop:
+  `tools/stage-live-watch.sh`. Off unless Stage gets `--stage-dev-plugins` with
+  `--stage-plugin-dir` or `--stage-ui-plugin`; no environment variable turns it on.
+- **Templates and probes.** JSON cards drawn over Stage (`UiTemplate`) and alert rules over live
+  `Inspect` data (`ProbeRule`), both in `crates/glyph-ui/src/template.rs`. App side:
+  `app/templates.rs`. Driven with `stagectl template ...` and `stagectl probe ...`.
+- **The remote pixel stream.** A window that shows frames from another process: codec, RLE4 and
+  address rules in `crates/glyph-port/src/remote.rs`; window in `providers/remote.rs`; opened by
+  the `ConnectRemoteStream` command (`app/remote_stream.rs`). Loopback TCP and Unix sockets
+  only. No producer ships in this repo.
 
-## Boundaries and tracked deferrals
+Shaders and stage.json also reload live (`live_config.rs`): a WGSL edit is validated before it
+reaches the GPU, so a bad edit leaves the running pipelines alone.
 
-- **macOS IOSurface by global id (M3-L2):** IOSurfaces are looked up by global id
-  (`glyph-port/src/gpu_handle.rs`, `glyph-compose/src/gpu_import.rs`); a Mach-port
-  transport is not built.
-- **`SurfaceInput::Key` is one variant** with `pressed: bool`
-  (`glyph-port/src/surface.rs`), not separate press and release events.
-- **A slow event subscriber is dropped without a closing frame**
-  (`glyph-host/src/control_server.rs`).
-- **Cross-host pixel streams are not built.** `stream.sock` is window-bound (a
-  fixed 256 KiB per round trip: about 6 fps of raw 1080p at 5 ms RTT, by
-  arithmetic). Nothing streams pixels over the bus until a real producer exists and
-  the Stage 1.5 load test (throughput, plus terminal latency beside a bulk stream)
-  has run.
-- **Remote dials and open RPCs are synchronous:** `SpawnRemoteTty` runs `stream.sock`
-  dial (`15 s` handshake timeout per read) and remote `spawn`/`attach` (`10 s`
-  request timeout) on the window thread; moving remote open off the window thread
-  is deferred.
+## Test
+
+```sh
+cargo nextest run -p glyph-host -p term-session -p fleet-client -p agent-manager
+cargo run -p agent-manager -- --fixture --shot DIR   # every page as PNGs, no bus
+tools/stage-perf.sh                                  # a private Stage, timed through stagectl
+```
+
+- Tests that start `g3d-termd` use a private `G3D_TERMD_DIR` under `/tmp` and stop it by PID.
+- Bus tests use `fleet_client::fake_bus::FakeBus` (feature `test-support`), never the live bus.
+- `term-session` decides from data; `terminal_plan.rs`, `app/input/route.rs` and
+  `settings/table.rs` are pure and table-tested. Test there first.
+
+**On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
+with every path private, then read pixels with `stagectl shot`:
+
+```sh
+timeout 150 dbus-run-session kwin_wayland --virtual --width 1600 --height 1000 \
+  --no-lockscreen --socket hidden-1 --exit-with-session ./my-scenario.sh
+```
+
+Inside the scenario: make a `0700` scratch directory `D`; set `G3D_TERMD_DIR`, `HOME`,
+`XDG_STATE_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` under it and `GLYPH_NO_FLEET=1`;
+start `target/debug/glyph3d-stage --stage-ns <unique> --stage-socket $D/c.sock
+--stage-wayland none` in the background; wait for `stagectl --socket $D/c.sock ping`; then
+`stagectl shot out.png`, `stagectl --json tree` and `stagectl --json inspect`. Stop Stage by
+its PID, then `g3d --ns <unique> stop` with the same `G3D_TERMD_DIR`. Judge the PNG, not logs.
+
+## Known limits
+
+- macOS IOSurfaces are found by global id (`glyph-port/src/gpu_handle.rs`); no Mach-port
+  transport.
+- `SurfaceInput::Key` is one event with `pressed: bool`, not separate press and release.
+- A slow event subscriber is dropped without a closing frame (`control_server.rs`).
+- Pixels do not cross hosts. `stream.sock` carries terminals only; the remote pixel stream is
+  local-only.
+- Fleet badges are hidden while the bus is disconnected; `GLYPH_NO_FLEET=1` turns the bridge
+  off.

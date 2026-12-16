@@ -1,4 +1,4 @@
-//! M1 native chrome surface builders (status bar, window titlebar, minimap, command palette,
+//! Native chrome surface builders (status bar, window titlebar, minimap, command palette,
 //! and window frame).
 //!
 //! Every surface uses [`crate::layout::solve_layout`] to compute deterministic, non-overlapping

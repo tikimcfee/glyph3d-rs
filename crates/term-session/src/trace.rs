@@ -1,6 +1,6 @@
-//! An opt-in trace of what each terminal's session saw and published (2026-11-29), for
-//! a flash or tear that only a person's own session shows: `wallctl app.trace <dir>` turns
-//! it on in a running wall, `app.trace off` turns it off. Each terminal appends lines to
+//! An opt-in trace of what each terminal's session saw and published, for a flash or tear
+//! that only a person's own session shows. No app has a switch for it, so [`on`] is always
+//! false and the sessions' `note` calls cost nothing. When on, each terminal appends lines to
 //! `<dir>/<id>.trace`, `<seconds> <what>`: every `out` payload (its length, the DEC 2026
 //! frame begins and ends, the clears and erases in it, and its printable bytes), `size`,
 //! `repaint`, `lagged`, the window's `ask` for a resize, and every `publish` with the text

@@ -1,8 +1,7 @@
 //! Clean-room niri scrolling-strip layout engine implementing [`crate::layout::LayoutEngine`].
 //!
-//! Generalized from our own clean-room `wall-core` desktop (`origin/wt/colm-d`), which was
-//! reimplemented from the paraphrased rules in `research/niri-layout-semantics-2026-12-11.md`
-//! (on `origin/wt/desk`). niri is GPL-3.0: no niri code is copied here.
+//! Written from the paraphrased rules in `research/niri-layout-semantics-2026-12-11.md`.
+//! niri is GPL-3.0: no niri code is copied here.
 //!
 //! A [`StripLayout`] is an ordered strip of [`Column`]s; each column a stack of [`Pane`]s shown
 //! [`Display::Normal`] (stacked) or [`Display::Tabbed`]. A pane names its window by

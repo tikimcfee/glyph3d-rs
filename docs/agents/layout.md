@@ -210,38 +210,19 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `{word: text}`, e.g. Webster's 1913 from glyph3d-js, linked in, not
   vendored) answer a selected word at once, before any agent
   (`definition_engine::dictionary`).
-- **The terminal crates** (2026-11-26), what Stage's terminals are built from:
-  - `crates/term-cells` — plain-data `Screen`, `Cell` (final sRGB RGBA8 with
-    inverse, conceal, and `boldIsBright` already resolved), `Cursor`, `Modes`,
-    and SGR `attrs` bits. Zero dependencies: must not depend on an emulator,
-    socket, window, or GPU.
-  - `crates/termd-client` — Unix-socket client for the protocol `msg::PROTO` names (`Termd`,
-    `TermdHandle`, `Target`, `Event`), frame codec, same-UID peer check
-    (`getpeereid` / `SO_PEERCRED`), `connect_or_start`, and brain-restart
-    reconnect. Depends on `std` and `serde`/`serde_json` alone: must not depend
-    on an emulator, window, GPU, or async runtime.
-  - `crates/glyph-vt` — passive terminal viewer (`Vt`, `VtEvent`, scrollback,
-    `fill`, `text`), vendoring Makepad's pure-Rust port of Ghostty's VT core and
-    UAX #29 `cell_width` with attributions and local diff notes in
-    `crates/glyph-vt/NOTICE` (MIT + Unicode-3.0). Depends on `term-cells` alone:
-    must not depend on a socket, window, or GPU.
+- **Stage and its terminals** (`term-cells`, `glyph-vt`, `termd-client`,
+  `term-session`, `local-sock`, `fleet-client`, `glyph-wm`, `glyph-port`,
+  `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
+  `glyph-ui-live`, `glyph-host`, `agent-manager`): `docs/stage.md` has the
+  crate map, what each owns and must not depend on, and how a terminal
+  reaches the screen. `crates/glyph-vt/NOTICE` holds the vendored VT core's
+  attributions (MIT + Unicode-3.0). Shared with the renderer:
   - `crates/glyph-font` — runtime TrueType / variable-TTF / OpenType-CFF font
     loader, Slug quadratic-curve encoder (`assets/atlas/FORMAT.md`), procedural
     cell sprites (box drawing, blocks, braille, legacy computing, powerline),
     combining-mark clusters, `G3ES` sparse emoji index, system monospace lookup,
     and growable `FontAtlas` with dirty-texel spans. Depends on `term-cells`,
     `ttf-parser`, and `icu_normalizer`: must not depend on wgpu or a window.
-  - `crates/term-session` — background per-terminal `Vt` worker threads, 16 ms /
-    16 KiB leading-edge coalescer (with DECSET 2026 sync hold, outbound
-    resize coalescing, and a post-resize redraw hold, 2026-11-29: for 300 ms
-    after a resize a program's redraw is published once quiet, and a screen that
-    has lost most of its text is held until it paints again; and for a program
-    that uses synchronized output, a clear outside a frame is held until its
-    next frame ends: agy's resize redraw), an opt-in per-terminal trace of what
-    each session saw and published (`term_session::trace`), lock-free
-    window-owned `front_screen` swapped on `Sessions::pump()`, and non-blocking
-    IO writer. Depends on `termd-client`, `glyph-vt`, `term-cells`, `log`, and
-    `serde_json`: must not depend on winit or wgpu.
   - **Scratch daemons:** tests that spawn, resize and kill terminals start a
     daemon of their own in a short private `G3D_TERMD_DIR` under `/tmp` (Unix
     socket paths cap at ~100 bytes on macOS, so `$TMPDIR` under
