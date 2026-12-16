@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use term_session::{
-    HubOptions, NsState, Snapshot, SpawnOptions, Target, TerminalDirectory, Ticket,
+    Capture, CaptureFormat, HubOptions, NsState, Snapshot, SpawnOptions, Target,
+    TerminalDirectory, Ticket,
 };
 use termd_client::{find_termd, subscribe_raw, ConnectOptions, Create, Event, Role, Termd};
 
@@ -598,4 +599,64 @@ fn reattaching_a_terminal_just_detached_is_never_refused() {
         let ticket = dir.attach(&t, "a1");
         session = done(&dir, &wakes, ticket).unwrap_or_else(|err| panic!("round {round}: {err}"));
     }
+}
+
+#[test]
+fn capture_answers_through_take_captured_and_never_dials() {
+    let Some(scratch) = Scratch::new("capture") else {
+        return;
+    };
+    let t = scratch.target("capture");
+    let (dir, wakes) = directory();
+    let plain = |id: &str| Capture {
+        id: id.into(),
+        format: Some(CaptureFormat::Plain),
+        history_rows: Some(24),
+        unwrap: None,
+    };
+    let captured = |ticket: Ticket| loop {
+        if let Some(c) = dir.take_captured().into_iter().find(|c| c.ticket == ticket) {
+            return c.result;
+        }
+        wakes.recv().expect("directory gone waiting for a capture");
+    };
+
+    // Down: refused at once, and no daemon is started for it.
+    dir.watch(&t);
+    until(&dir, &wakes, "down", |s| is_down(s, &t));
+    assert!(captured(dir.capture(&t, plain("c1"))).is_err());
+    assert!(scratch.holder_pids().is_empty());
+
+    scratch.start("capture");
+    until(&dir, &wakes, "live", |s| ids(s, &t).is_some());
+    let other = scratch.client("capture");
+    let fifo = scratch.dir.join("go");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo(3) on a NUL-terminated path in our private scratch directory.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let script = format!(
+        "read x < '{}'; printf 'marker-42\\033]2;printed\\007'; exec cat",
+        fifo.display()
+    );
+    create(&other, "c1", &["/bin/sh", "-c", &script]);
+    let watch = other
+        .subscribe_with(&subscribe_raw("c1", Role::Watch))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .unwrap()
+        .write_all(b"go\n")
+        .unwrap();
+    // The title follows the marker in the same output, so termd's screen holds the marker.
+    loop {
+        match other.events().recv().unwrap() {
+            Event::Title { handle, title } if handle == watch.handle && title == "printed" => break,
+            _ => {}
+        }
+    }
+    let reply = captured(dir.capture(&t, plain("c1"))).expect("capture");
+    assert!(reply.text.contains("marker-42"));
+    assert!(captured(dir.capture(&t, plain("nope"))).is_err());
+    assert!(dir.take_done().is_empty(), "captures never land in take_done");
 }
