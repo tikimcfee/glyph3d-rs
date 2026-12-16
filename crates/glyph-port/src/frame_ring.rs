@@ -60,7 +60,6 @@ pub const MAX_SURFACE_PORT_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_CONCURRENT_PRODUCERS: usize = 32;
 
 const DEFAULT_SURFACE_ID_START: u64 = 1_000_000;
-const CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(50);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_QUEUE_CAP: usize = 256;
 const MAX_QUEUED_CONTROL_EVENTS: usize = 4096;
@@ -1326,11 +1325,35 @@ fn read_line_persistent<R: BufRead>(
     }
 }
 
+/// Every accepted producer stream, keyed by connection, so [`SurfacePortServer`]'s `Drop` can
+/// shut each one down and so wake its reader, which blocks without a timeout. `None` once the
+/// server is shutting down: a stream accepted after that is shut down at once.
+type ProducerStreams = Arc<Mutex<Option<HashMap<u64, UnixStream>>>>;
+
+/// Removes one connection from [`ProducerStreams`] when its producer thread ends.
+struct ProducerRegistration {
+    streams: ProducerStreams,
+    conn: u64,
+}
+
+impl Drop for ProducerRegistration {
+    fn drop(&mut self) {
+        let mut guard = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(map) = guard.as_mut() {
+            map.remove(&self.conn);
+        }
+    }
+}
+
 /// Unix-socket + SHM ring listener hosted by `glyph-host` (`--stage-surface-socket`).
 pub struct SurfacePortServer {
     accept_handle: AcceptLoopHandle,
     events: Arc<(Mutex<SurfaceEventQueue>, Condvar)>,
     clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>>,
+    streams: ProducerStreams,
     client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     accept_thread: Option<JoinHandle<()>>,
     /// Dropped last (after `Drop` joins `accept_thread` and `client_threads`): unlinks the
@@ -1370,10 +1393,12 @@ impl SurfacePortServer {
         let clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let client_threads: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let streams: ProducerStreams = Arc::new(Mutex::new(Some(HashMap::new())));
 
         let events_bg = Arc::clone(&events);
         let clients_bg = Arc::clone(&clients);
         let threads_bg = Arc::clone(&client_threads);
+        let streams_bg = Arc::clone(&streams);
         let accept_thread = thread::Builder::new()
             .name("glyph-port-surface-accept".to_owned())
             .spawn(move || {
@@ -1383,6 +1408,8 @@ impl SurfacePortServer {
                     events: events_bg,
                     clients: clients_bg,
                     client_threads: threads_bg,
+                    streams: streams_bg,
+                    next_conn: 0,
                     wake,
                 };
                 run_accept_loop(
@@ -1402,6 +1429,7 @@ impl SurfacePortServer {
             accept_handle,
             events,
             clients,
+            streams,
             client_threads,
             accept_thread: Some(accept_thread),
             bound,
@@ -1480,10 +1508,13 @@ impl SurfacePortServer {
 impl Drop for SurfacePortServer {
     fn drop(&mut self) {
         self.accept_handle.signal_shutdown();
-        if let Ok(mut clients) = self.clients.lock() {
-            for (_, outbox) in clients.drain() {
-                outbox.close();
-            }
+        let streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        for stream in streams.into_iter().flat_map(HashMap::into_values) {
+            let _ = stream.shutdown(Shutdown::Both);
         }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
@@ -1521,6 +1552,8 @@ struct SurfaceAcceptHandler {
     events: Arc<(Mutex<SurfaceEventQueue>, Condvar)>,
     clients: Arc<Mutex<HashMap<SurfaceId, Arc<ClientOutbox>>>>,
     client_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    streams: ProducerStreams,
+    next_conn: u64,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -1528,8 +1561,30 @@ impl AcceptHandler for SurfaceAcceptHandler {
     fn on_accept(&mut self, stream: UnixStream, slot: ClientSlotGuard) {
         // On macOS/BSD, accepted streams can inherit O_NONBLOCK from the non-blocking listener.
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+        let Ok(registered) = stream.try_clone() else {
+            return;
+        };
+        let conn = self.next_conn;
+        self.next_conn += 1;
+        let accepted = {
+            let mut guard = self
+                .streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_mut()
+                .map(|map| map.insert(conn, registered))
+                .is_some()
+        };
+        if !accepted {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let registration = ProducerRegistration {
+            streams: Arc::clone(&self.streams),
+            conn,
+        };
         let shutdown_c = Arc::clone(&self.shutdown);
         let id_alloc_c = Arc::clone(&self.next_surface_id);
         let events_c = Arc::clone(&self.events);
@@ -1539,6 +1594,7 @@ impl AcceptHandler for SurfaceAcceptHandler {
             .name("glyph-port-surface-client".to_owned())
             .spawn(move || {
                 let _slot = slot;
+                let _registration = registration;
                 handle_producer(stream, shutdown_c, id_alloc_c, events_c, clients_c, wake_c);
             })
         {
@@ -1650,11 +1706,19 @@ fn handle_producer(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        if surface_id.is_none() && Instant::now() >= handshake_deadline {
-            outbox.push(SurfacePortResponse::Error {
-                message: "SurfacePort Hello handshake timed out".to_owned(),
-            });
-            break;
+        if surface_id.is_none() {
+            // Until Hello, a read waits at most until the handshake deadline; after it, reads
+            // block until the producer sends, closes, or `Drop` shuts the stream down.
+            let Some(left) = handshake_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                outbox.push(SurfacePortResponse::Error {
+                    message: "SurfacePort Hello handshake timed out".to_owned(),
+                });
+                break;
+            };
+            let _ = reader.get_ref().set_read_timeout(Some(left));
         }
         let line =
             match read_line_persistent(&mut reader, &mut line_buf, MAX_SURFACE_PORT_LINE_BYTES) {
@@ -1719,6 +1783,7 @@ fn handle_producer(
                             map.insert(id, Arc::clone(&outbox));
                         }
                         surface_id = Some(id);
+                        let _ = reader.get_ref().set_read_timeout(None);
                         ring_reader = Some(opened);
                         premultiplied = premul;
                         last_delivered_serial = 0;
@@ -2054,9 +2119,8 @@ impl SurfacePortClient {
                 }
             };
 
-            let _ = buf_reader
-                .get_ref()
-                .set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+            // The reader blocks until a response, EOF, or `Drop`'s `shutdown`.
+            let _ = buf_reader.get_ref().set_read_timeout(None);
             let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
             let (responses_tx, responses_rx) = mpsc::channel::<SurfacePortResponse>();
@@ -2079,8 +2143,10 @@ impl SurfacePortClient {
                             MAX_SURFACE_PORT_LINE_BYTES,
                         ) {
                             LineRead::Line(s) => s,
-                            LineRead::Eof | LineRead::TooLong | LineRead::Err(_) => break,
-                            LineRead::Timeout => continue,
+                            LineRead::Eof
+                            | LineRead::Timeout
+                            | LineRead::TooLong
+                            | LineRead::Err(_) => break,
                         };
                         let trimmed = resp_line.trim();
                         if trimmed.is_empty() {
@@ -2450,10 +2516,10 @@ mod tests {
         let _ = std::fs::remove_file(&real);
     }
 
-    struct PrivateTestDir(PathBuf);
+    pub(super) struct PrivateTestDir(PathBuf);
 
     impl PrivateTestDir {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(1);
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = PathBuf::from(format!("/tmp/gp-fr-{label}-{}-{n}", std::process::id()));
@@ -2464,7 +2530,7 @@ mod tests {
             Self(dir)
         }
 
-        fn join(&self, name: &str) -> PathBuf {
+        pub(super) fn join(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
     }
@@ -3188,5 +3254,158 @@ mod gpu_frame_tests {
             Some(ExternalSurfaceEvent::Disconnected { .. })
         ));
         let _ = std::fs::remove_file(&ring);
+    }
+}
+
+/// SurfacePort teardown with no read-timeout polling: `Drop` must end every producer
+/// thread through socket shutdown, whatever state the producer is in.
+#[cfg(test)]
+mod surface_port_teardown_tests {
+    use std::sync::mpsc;
+
+    use super::tests::PrivateTestDir;
+    use super::*;
+
+    /// Shutdown must end a reader, not the Hello deadline: half of it tells the two apart.
+    const HANG_BOUND: Duration = Duration::from_millis(HANDSHAKE_TIMEOUT.as_millis() as u64 / 2);
+
+    struct Rig {
+        _dir: PrivateTestDir,
+        server: SurfacePortServer,
+        ring: PathBuf,
+        _writer: FrameRingWriter,
+        raw: UnixStream,
+        responses: BufReader<UnixStream>,
+    }
+
+    impl Rig {
+        fn connect(label: &str) -> Self {
+            let dir = PrivateTestDir::new(label);
+            let sock = dir.join("s.sock");
+            let server = SurfacePortServer::bind(&sock, Arc::new(|| {})).expect("bind");
+            let ring = dir.join("ring.shm");
+            let writer = FrameRingWriter::create(&ring, 4, 4, PixelFormat::Bgra8).expect("ring");
+            let raw = UnixStream::connect(&sock).expect("connect");
+            let responses = BufReader::new(raw.try_clone().expect("clone"));
+            Self {
+                _dir: dir,
+                server,
+                ring,
+                _writer: writer,
+                raw,
+                responses,
+            }
+        }
+
+        fn next_response(&mut self) -> SurfacePortResponse {
+            let mut line = String::new();
+            self.responses.read_line(&mut line).expect("read response");
+            serde_json::from_str(line.trim()).expect("parse response")
+        }
+
+        /// Complete Hello and wait for the server's `Connected`.
+        fn hello(&mut self) {
+            let hello = SurfacePortRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                meta: SurfaceMeta::default(),
+                ring_path: self.ring.to_string_lossy().into_owned(),
+                width: 4,
+                height: 4,
+                format: PixelFormat::Bgra8,
+                premultiplied: true,
+            };
+            write_json_line(&mut self.raw, &hello).expect("send Hello");
+            assert!(matches!(
+                self.next_response(),
+                SurfacePortResponse::Welcome { .. }
+            ));
+            assert!(matches!(
+                self.server.recv_event_timeout(HANG_BOUND),
+                Some(ExternalSurfaceEvent::Connected { .. })
+            ));
+        }
+
+        /// Drop the server on another thread; it must return, and the producer must see
+        /// its stream end.
+        fn drop_server_and_expect_eof(self) {
+            let Self {
+                _dir,
+                server,
+                mut responses,
+                ..
+            } = self;
+            let (done_tx, done_rx) = mpsc::channel();
+            let dropper = thread::spawn(move || {
+                drop(server);
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(HANG_BOUND)
+                .expect("SurfacePortServer::drop hung on a producer");
+            dropper.join().expect("join dropper");
+            let mut rest = String::new();
+            assert_eq!(responses.read_line(&mut rest).expect("read after drop"), 0);
+        }
+    }
+
+    #[test]
+    fn drop_ends_a_producer_idle_before_hello() {
+        let mut rig = Rig::connect("idle-pre");
+        // An answered bad line proves the producer thread is reading.
+        rig.raw.write_all(b"not json\n").expect("send");
+        assert!(matches!(
+            rig.next_response(),
+            SurfacePortResponse::Error { .. }
+        ));
+        rig.drop_server_and_expect_eof();
+    }
+
+    #[test]
+    fn drop_ends_a_producer_idle_after_hello() {
+        let mut rig = Rig::connect("idle-post");
+        rig.hello();
+        rig.drop_server_and_expect_eof();
+    }
+
+    #[test]
+    fn drop_ends_a_producer_stuck_mid_line() {
+        let mut rig = Rig::connect("stuck");
+        rig.hello();
+        rig.raw
+            .write_all(br#"{"type":"Fra"#)
+            .expect("send partial line");
+        rig.drop_server_and_expect_eof();
+    }
+
+    #[test]
+    fn drop_after_a_producer_half_closes() {
+        let mut rig = Rig::connect("half");
+        rig.hello();
+        rig.raw.shutdown(Shutdown::Write).expect("half-close");
+        assert!(matches!(
+            rig.server.recv_event_timeout(HANG_BOUND),
+            Some(ExternalSurfaceEvent::Disconnected { .. })
+        ));
+        rig.drop_server_and_expect_eof();
+    }
+
+    /// The client's reader blocks without a timeout; the server going away ends it.
+    #[test]
+    fn client_reader_ends_when_the_server_goes_away() {
+        let dir = PrivateTestDir::new("client");
+        let sock = dir.join("s.sock");
+        let server = SurfacePortServer::bind(&sock, Arc::new(|| {})).expect("bind");
+        let mut client = SurfacePortClient::connect(
+            &sock,
+            SurfaceMeta::default(),
+            4,
+            4,
+            PixelFormat::Bgra8,
+            true,
+        )
+        .expect("client");
+        drop(server);
+        assert_eq!(client.recv_response_timeout(HANG_BOUND), None);
+        assert!(client.is_disconnected());
     }
 }
