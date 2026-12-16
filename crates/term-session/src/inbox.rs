@@ -11,7 +11,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use termd_client::Event;
 
-/// Out-of-band control directives processed exclusively by `session_worker_loop` so the worker
+/// Out-of-band control directives processed exclusively by `SessionWorker::run` so the worker
 /// stays the single writer of `TerminalView` and ownership recovery state.
 #[derive(Clone, Debug)]
 pub(crate) enum WorkerControl {
@@ -40,7 +40,7 @@ pub(crate) enum WorkerControl {
         take_first: bool,
     },
     /// Scrollback view reply (`AsyncCmd::View` / `TerminalSession::view`) routed to the worker so
-    /// `session_worker_loop` remains the sole writer of `PublishedMeta.scrollback`.
+    /// `SessionWorker::run` remains the sole writer of `PublishedMeta.scrollback`.
     ViewReply { offset: u64, max: u64 },
     /// An async `Op::Repaint` request failed (timeout or refusal), routed back to the worker so
     /// `CellsState` clears `awaiting_resync` and can retry instead of latching frozen.
@@ -156,7 +156,7 @@ impl SessionInbox {
         guard.pending_theme.take()
     }
 
-    /// Queues a [`WorkerControl`] directive for `session_worker_loop` and wakes it immediately.
+    /// Queues a [`WorkerControl`] directive for `SessionWorker::run` and wakes it immediately.
     pub(crate) fn push_control(&self, ctrl: WorkerControl) {
         let mut guard = self.state.lock().expect("inbox mutex poisoned");
         if guard.closed {
