@@ -765,3 +765,26 @@ fn a_hosts_groups_follow_what_it_serves_and_go_with_its_link() {
     dir.set_remote_groups(&sock, "box", &[]);
     until(&dir, &wakes, "all gone", |s| s.namespaces.is_empty());
 }
+
+#[test]
+fn killing_an_id_kills_it_only_in_its_own_group() {
+    let Some(scratch) = Scratch::new("same-id") else {
+        return;
+    };
+    let (a, b) = (scratch.target("ga"), scratch.target("gb"));
+    scratch.start("ga");
+    scratch.start("gb");
+    create(&scratch.client("ga"), "t1", &["/bin/sh", "-c", "exec cat"]);
+    create(&scratch.client("gb"), "t1", &["/bin/sh", "-c", "exec cat"]);
+    let (dir, wakes) = directory();
+    dir.watch(&a);
+    dir.watch(&b);
+    until(&dir, &wakes, "both list t1", |s| {
+        ids(s, &a) == Some(vec!["t1".into()]) && ids(s, &b) == Some(vec!["t1".into()])
+    });
+    dir.kill(&b, "t1").unwrap();
+    until(&dir, &wakes, "t1 gone from gb", |s| {
+        ids(s, &b) == Some(Vec::new())
+    });
+    assert_eq!(ids(&dir.snapshot(), &a), Some(vec!["t1".into()]));
+}

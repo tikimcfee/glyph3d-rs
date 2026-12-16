@@ -4,7 +4,7 @@
 use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
 use crate::terminal_plan::{
-    group_rows, note_live, plan, route_done, BootPending, GroupRow, Step, WindowView,
+    arm_holds, group_rows, note_live, plan, route_done, BootPending, GroupRow, Step, WindowView,
 };
 use term_session::{HubOptions, NsState, Target};
 
@@ -265,9 +265,10 @@ impl StageApp {
         match self.providers.get(&win.surface)? {
             HostProvider::Terminal(term) => {
                 let live_pwd = term.pwd();
+                // A remote terminal's cwd is on its host: no local fallback.
                 let cached_cwd = term.termd_id().and_then(|id| {
                     self.terms
-                        .local_terminals()
+                        .terminals_of(term.target())
                         .iter()
                         .find(|info| info.id == id)
                         .map(|info| info.cwd.as_str())
@@ -501,15 +502,12 @@ impl StageApp {
             if let Some(NsState::Live(terms)) = snapshot.namespaces.get(&self.terms.local) {
                 self.terms.known_local = Some(terms.iter().map(|t| t.id.clone()).collect());
             }
-            if let Some(ArmedKillTarget::HiddenTerminal(armed)) =
-                self.kill_arm.armed_target(Instant::now()).cloned()
-            {
-                let still_there = self.terms.terminal_key(&armed).is_some_and(|(target, id)| {
-                    self.terms.terminals_of(&target).iter().any(|t| t.id == id)
-                });
-                if !still_there {
-                    let _ = self.kill_arm.cancel();
-                }
+            let still_armed = self
+                .kill_arm
+                .armed_target(Instant::now())
+                .is_none_or(|arm| arm_holds(arm, &snapshot, &self.terms.live_since));
+            if !still_armed {
+                let _ = self.kill_arm.cancel();
             }
             let providers = &self.providers;
             self.terms
@@ -552,10 +550,6 @@ impl StageApp {
                         termd_id = %t.id(),
                         "terminal gone from its live namespace; closing its window"
                     );
-                    if let Some(id) = t.termd_id() {
-                        // Not a hide: nothing is left to show under HIDDEN.
-                        self.pending_kill_termd_ids.insert(id.to_owned());
-                    }
                 }
                 if let Some(&win_id) = self.wm.surface_window.get(&surface) {
                     self.wm.dispatch(WmAction::CloseWindow(win_id));
@@ -716,10 +710,20 @@ impl StageApp {
         };
         let now = Instant::now();
         self.screens.mark_redraw_all();
-        match self
-            .kill_arm
-            .trigger(ArmedKillTarget::HiddenTerminal(key.to_owned()), now)
-        {
+        let live_since = match self.terms.snapshot.namespaces.get(&target) {
+            Some(NsState::Live(_)) => self.terms.live_since.get(&target).copied().unwrap_or(0),
+            _ => {
+                let _ = self.kill_arm.cancel();
+                return Err(format!("group {key:?} is not live"));
+            }
+        };
+        match self.kill_arm.trigger(
+            ArmedKillTarget::Group {
+                target: target.clone(),
+                live_since,
+            },
+            now,
+        ) {
             KillArmOutcome::Armed(_) => Ok(true),
             KillArmOutcome::Confirmed(_) => {
                 let count = self.terms.terminals_of(&target).len();
@@ -739,9 +743,13 @@ impl StageApp {
     /// The two-step kill of dock terminal `termd_id` (`<group>/<id>`).
     pub(super) fn trigger_kill_hidden_terminal(&mut self, termd_id: &str) {
         let now = Instant::now();
+        let Some((target, id)) = self.terms.terminal_key(termd_id) else {
+            let _ = self.kill_arm.cancel();
+            return;
+        };
         match self
             .kill_arm
-            .trigger(ArmedKillTarget::HiddenTerminal(termd_id.to_owned()), now)
+            .trigger(ArmedKillTarget::Terminal(target.clone(), id.clone()), now)
         {
             KillArmOutcome::Armed(_) => {
                 tracing::info!(
@@ -751,40 +759,34 @@ impl StageApp {
                 );
                 self.screens.mark_redraw_all();
             }
-            KillArmOutcome::Confirmed(_) => {
-                let killed = match self.terms.terminal_key(termd_id) {
-                    Some((target, id)) => self.terms.dir.kill(&target, &id),
-                    None => Err("its group is gone".to_owned()),
-                };
-                match killed {
-                    Ok(()) => {
-                        tracing::info!(
-                            target: "glyph_host::terminal",
-                            termd_id = %termd_id,
-                            "permanently killed hidden terminal in g3d-termd"
-                        );
-                        self.diagnostics.record(
-                            "info",
-                            "terminal",
-                            format!("permanently killed hidden terminal '{termd_id}'"),
-                        );
-                        self.screens.mark_redraw_all();
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "glyph_host::terminal",
-                            termd_id = %termd_id,
-                            error = %err,
-                            "permanent kill of hidden terminal failed"
-                        );
-                        self.record_diagnostic_error(
-                            "terminal",
-                            "KILL ERR",
-                            format!("kill hidden terminal '{termd_id}': {err}"),
-                        );
-                    }
+            KillArmOutcome::Confirmed(_) => match self.terms.dir.kill(&target, &id) {
+                Ok(()) => {
+                    tracing::info!(
+                        target: "glyph_host::terminal",
+                        termd_id = %termd_id,
+                        "permanently killed hidden terminal in g3d-termd"
+                    );
+                    self.diagnostics.record(
+                        "info",
+                        "terminal",
+                        format!("permanently killed hidden terminal '{termd_id}'"),
+                    );
+                    self.screens.mark_redraw_all();
                 }
-            }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "glyph_host::terminal",
+                        termd_id = %termd_id,
+                        error = %err,
+                        "permanent kill of hidden terminal failed"
+                    );
+                    self.record_diagnostic_error(
+                        "terminal",
+                        "KILL ERR",
+                        format!("kill hidden terminal '{termd_id}': {err}"),
+                    );
+                }
+            },
         }
     }
 
@@ -815,15 +817,14 @@ impl StageApp {
             return;
         };
         enum KillTarget {
-            LocalTerminal(String),
+            Terminal(Target, String),
             WaylandClient(glyph_wayland::ClientId),
             SurfaceOnly(&'static str),
         }
         let target = match self.providers.get(&sid) {
-            Some(HostProvider::Terminal(t)) => match t.termd_id() {
-                Some(tid) => KillTarget::LocalTerminal(tid.to_owned()),
-                None => KillTarget::SurfaceOnly("remote terminal"),
-            },
+            Some(HostProvider::Terminal(t)) => {
+                KillTarget::Terminal(t.target().clone(), t.id().to_owned())
+            }
             Some(HostProvider::Wayland(w)) => KillTarget::WaylandClient(w.client_id()),
             Some(HostProvider::Scene3D(_)) => KillTarget::SurfaceOnly("3D repo scene"),
             Some(HostProvider::ExternalRing(_)) => KillTarget::SurfaceOnly("external frame ring"),
@@ -832,11 +833,9 @@ impl StageApp {
         };
 
         match target {
-            KillTarget::LocalTerminal(termd_id) => {
-                let local = self.terms.local.clone();
-                match self.terms.dir.kill(&local, &termd_id) {
+            KillTarget::Terminal(target, termd_id) => {
+                match self.terms.dir.kill(&target, &termd_id) {
                     Ok(()) => {
-                        self.pending_kill_termd_ids.insert(termd_id.clone());
                         tracing::info!(
                             target: "glyph_host::terminal",
                             window_id = win_id.0,
@@ -1076,7 +1075,7 @@ pub(super) fn group_entries(
                     None => format!("{count}"),
                 },
                 group: Some(*folded),
-                kill_armed_progress: kill_arm.hidden_progress(&group_key(target), now),
+                kill_armed_progress: kill_arm.group_progress(target, now),
                 ..DockHiddenTerminalEntry::default()
             },
             GroupRow::Terminal { target, info, open } => {
@@ -1087,8 +1086,14 @@ pub(super) fn group_entries(
                     info.title.trim().to_owned()
                 };
                 DockHiddenTerminalEntry {
-                    status_badge: fleet.badge_for_terminal(Some(&info.id), &title),
-                    kill_armed_progress: kill_arm.hidden_progress(&key, now),
+                    // Local agents only: a remote terminal with the same id is another one.
+                    status_badge: matches!(
+                        target,
+                        Target::Namespace(_) | Target::NamespaceIn { .. }
+                    )
+                    .then(|| fleet.badge_for_terminal(Some(&info.id), &title))
+                    .flatten(),
+                    kill_armed_progress: kill_arm.terminal_progress(target, &info.id, now),
                     termd_id: key,
                     title,
                     subtitle: shorten_cwd_for_dock(&info.cwd, home),
@@ -1106,6 +1111,30 @@ mod tests {
     use super::*;
     use crate::app::control::tests::{private_dir, test_app};
     use crate::app::tests::ScratchDir;
+
+    #[test]
+    fn a_terminal_window_is_killed_in_its_own_group() {
+        let dir = private_dir("kill-own-group");
+        let mut app = test_app(&dir.0);
+        let other = Target::bus_stream(dir.0.join("no-bus.sock"), "nowhere", "agents");
+        let (win, _) = app
+            .open_terminal_window(
+                other.clone(),
+                "stage-1".into(),
+                None,
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("a window");
+        // The group is not live, so the kill is refused for that group, not sent to the start
+        // group's terminal of the same id, and the window stays.
+        app.permanently_kill_window(win);
+        app.drain_wm_effects();
+        assert!(app.wm.windows.contains_key(&win));
+        let err = app.diagnostics.last_error().unwrap_or_default().to_owned();
+        assert!(err.contains("nowhere/agents"), "{err}");
+    }
 
     #[test]
     fn a_terminal_made_outside_stage_opens_in_the_background_unless_it_is_the_first() {
@@ -1339,7 +1368,10 @@ mod tests {
         let fleet = FleetBridge::disabled();
         let mut arm = ArmedKillState::new();
         let t0 = Instant::now();
-        arm.trigger(ArmedKillTarget::HiddenTerminal("g/t-hid-b".to_owned()), t0);
+        arm.trigger(
+            ArmedKillTarget::Terminal(ns.clone(), "t-hid-b".to_owned()),
+            t0,
+        );
 
         let rows = group_entries(
             &rows,
