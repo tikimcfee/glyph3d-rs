@@ -158,11 +158,11 @@ fn focus_moves_across_columns_and_the_view_eases_after_it() {
     // Switching to `RowSlide` slides `c` left by `view_offset` (`1000.0 - 495.0`).
     let mut rs_cfg = s.config();
     rs_cfg.navigation_mode = NavigationMode::RowSlide;
-    s.apply_config(rs_cfg).expect("RowSlide");
+    s.apply_config(rs_cfg);
     close(s.windows[&c].pose.translation.x, 1000.0 - 495.0);
     let mut cp_cfg = s.config();
     cp_cfg.navigation_mode = NavigationMode::CameraPan;
-    s.apply_config(cp_cfg).expect("CameraPan");
+    s.apply_config(cp_cfg);
     s.drain_effects();
     s.dispatch(WmAction::FocusFirst);
     assert_eq!(s.focused_window(), Some(a));
@@ -1084,7 +1084,7 @@ fn drag_hint_world_matches_window_pose_across_bar_scroll_and_rows() {
     // Switching to `RowSlide` slides tiled windows left by `-view_offset` and keeps drag_hint parity.
     let mut rs_cfg = s.config();
     rs_cfg.navigation_mode = NavigationMode::RowSlide;
-    s.apply_config(rs_cfg).expect("apply RowSlide");
+    s.apply_config(rs_cfg);
     let ws1_rs = &s.workspaces[&w1];
     let win_a_rs = &s.windows[&a];
     close(
@@ -1098,7 +1098,7 @@ fn drag_hint_world_matches_window_pose_across_bar_scroll_and_rows() {
     // Restore default `CameraPan` and verify on a second workspace row (non-zero row_y offset).
     let mut cp_cfg = s.config();
     cp_cfg.navigation_mode = NavigationMode::CameraPan;
-    s.apply_config(cp_cfg).expect("restore CameraPan");
+    s.apply_config(cp_cfg);
     s.dispatch(WmAction::FocusWindow(b));
     s.dispatch(WmAction::MoveDir(Direction::Down));
     let w2 = ws_of(&s, b);
@@ -1352,7 +1352,7 @@ fn set_window_fullscreen_and_maximized_are_idempotent_and_update_configure_flags
 }
 
 #[test]
-fn apply_config_relayouts_strip_and_rejects_out_of_bounds_values() {
+fn apply_config_relayouts_strip() {
     let (mut s, _, _) = wm();
     let a = open(&mut s, 10);
     let b = open(&mut s, 11);
@@ -1365,47 +1365,12 @@ fn apply_config_relayouts_strip_and_rejects_out_of_bounds_values() {
         pad: 24.0,
         ..s.config()
     };
-    s.apply_config(updated.clone()).expect("valid WmConfig");
+    s.apply_config(updated.clone());
     assert_eq!(s.config(), updated);
     assert_ne!(s.windows[&b].pose.translation.x, old_b_x);
     let fx = s.drain_effects();
     let cfgs = configures(&fx);
     assert!(cfgs.contains(&a) && cfgs.contains(&b));
-
-    // Reject negative, non-finite, and absurdly large values without mutating live config.
-    for bad in [
-        WmConfig {
-            gap: -1.0,
-            ..updated.clone()
-        },
-        WmConfig {
-            gap: 3.0e38,
-            ..updated.clone()
-        },
-        WmConfig {
-            pad: 2.0e5,
-            ..updated.clone()
-        },
-        WmConfig {
-            workspace_y_spacing: 2.0e5,
-            ..updated.clone()
-        },
-        WmConfig {
-            view_ease_rate: 0.0,
-            ..updated.clone()
-        },
-        WmConfig {
-            view_ease_rate: 1.0e5,
-            ..updated.clone()
-        },
-        WmConfig {
-            pad: f32::NAN,
-            ..updated.clone()
-        },
-    ] {
-        assert!(s.apply_config(bad).is_err());
-        assert_eq!(s.config(), updated);
-    }
 }
 
 #[test]

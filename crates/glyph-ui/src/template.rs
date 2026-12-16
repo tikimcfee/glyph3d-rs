@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::draw::{UiDrawList, UiHitBox, UiRect, UiText};
+use crate::draw::{approx_text_width, UiDrawList, UiHitBox, UiRect, UiText};
 use crate::layout::{
     clean_non_neg, find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, Walk,
 };
@@ -266,15 +266,10 @@ impl ColorSpec {
 /// Line-height factor applied to `font_px` when sizing text rows.
 const TEXT_LINE_HEIGHT: f32 = 1.3;
 /// Approximate advance per character as a fraction of `font_px` (monospace-ish estimate).
-const TEXT_ADVANCE: f32 = 0.6;
 /// Default [`TemplateNode::Bar`] track width and height (px).
 const DEFAULT_BAR_SIZE: (f32, f32) = (120.0, 8.0);
 /// Gap between a bar track and its label (px).
 const BAR_LABEL_GAP: f32 = 6.0;
-
-fn approx_text_width(text: &str, font_px: f32) -> f32 {
-    text.chars().count() as f32 * clean_non_neg(font_px) * TEXT_ADVANCE
-}
 
 fn check_non_neg(what: &str, v: f32) -> Result<(), String> {
     if v.is_finite() && v >= 0.0 {

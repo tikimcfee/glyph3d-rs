@@ -822,7 +822,7 @@ mod tests {
         let (mut wm, out) = wm_with_dock(240.0);
         let mut rs_cfg = wm.config();
         rs_cfg.navigation_mode = NavigationMode::RowSlide;
-        wm.apply_config(rs_cfg).expect("enable RowSlide");
+        wm.apply_config(rs_cfg);
         let mut sid = 1u64;
         // Build 3 rows x 3 columns (each 50% width so each row overflows and scrolls horizontally).
         let mut rows_wins: Vec<Vec<glyph_wm::WindowId>> = Vec::new();

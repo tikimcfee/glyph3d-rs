@@ -141,9 +141,9 @@ impl StageApp {
             .as_ref()
             .and_then(|w| w.initial_contents())
         {
-            if StageConfigPatch::from_json_str(&initial_cfg)
+            if StageConfigPatch::from_json_bytes(&initial_cfg)
                 .ok()
-                .is_some_and(|p| p.dock.is_some())
+                .is_some_and(|p| p.sets("dock"))
             {
                 self.dock_config_from_explicit_config = true;
             }
