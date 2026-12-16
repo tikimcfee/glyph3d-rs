@@ -51,8 +51,9 @@ pub(super) struct StageTerminals {
     live_since: HashMap<Target, u64>,
     /// Windows opened without focus and not focused since: marked `new` in the dock.
     pub(super) unseen: HashSet<SurfaceId>,
-    /// Groups whose fold the user flipped: the start group starts open, the others folded.
-    pub(super) flipped: HashSet<Target>,
+    /// Whether the user last left each group folded, by [`group_key`]; the state file keeps it.
+    /// A group never touched is open when it is the start group, folded otherwise.
+    pub(super) folds: BTreeMap<String, bool>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
 }
@@ -74,7 +75,7 @@ impl StageTerminals {
             asked: HashSet::new(),
             snapshot: Arc::default(),
             live_since: HashMap::new(),
-            flipped: HashSet::new(),
+            folds: BTreeMap::new(),
             unseen: HashSet::new(),
             instance_lock: None,
         }
@@ -86,6 +87,11 @@ impl StageTerminals {
             .chain(self.snapshot.namespaces.keys())
             .find(|t| group_key(t) == key)
             .cloned()
+    }
+
+    fn is_folded(&self, target: &Target) -> bool {
+        let touched = self.folds.get(&group_key(target)).copied();
+        touched.unwrap_or(*target != self.local)
     }
 
     /// The directory's view as Stage last read it.
@@ -639,7 +645,7 @@ impl StageApp {
             .namespaces
             .keys()
             .chain(std::iter::once(&self.terms.local))
-            .filter(|t| (**t != self.terms.local) != self.terms.flipped.contains(*t))
+            .filter(|t| self.terms.is_folded(t))
             .cloned()
             .collect();
         let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open, &folded);
@@ -656,9 +662,9 @@ impl StageApp {
     /// Folds or unfolds a group in the dock list.
     pub(super) fn toggle_group_fold(&mut self, key: &str) {
         if let Some(target) = self.terms.group_target(key) {
-            if !self.terms.flipped.remove(&target) {
-                self.terms.flipped.insert(target);
-            }
+            let folded = self.terms.is_folded(&target);
+            self.terms.folds.insert(key.to_owned(), !folded);
+            self.dock_changed();
             self.screens.mark_redraw_all();
         }
     }

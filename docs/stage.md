@@ -88,9 +88,10 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   without focus and carries a `new` mark until focused.
 - One Stage runs per group: a lock beside the group's state file; a second Stage exits.
 - The state file is `<state dir>/glyph-stage/state-<group>.json` (`state_store::default_state_path`).
-  It holds the layout and the dock. stage.json (`$XDG_CONFIG_HOME/glyph3d/stage.json` by
-  default) changes only when a person saves Settings or on `stagectl config patch --persist`;
-  its dock is only where a Stage with no saved dock starts.
+  It holds the layout, the dock and the groups folded in it. stage.json
+  (`$XDG_CONFIG_HOME/glyph3d/stage.json` by default) changes only when a person saves Settings
+  or on `stagectl config patch --persist`; its dock is only where a Stage with no saved dock
+  starts.
 - A stage.json key Stage does not know is skipped and named in a notice; every other setting
   loads. A file that cannot be read or parsed blocks saving.
 - SIGTERM, SIGINT and SIGHUP end Stage through its normal exit, so the layout is saved

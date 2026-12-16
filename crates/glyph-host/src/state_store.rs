@@ -67,6 +67,10 @@ pub struct StageStateFile {
     /// Stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dock: Option<DockConfig>,
+    /// The dock's groups the user folded (`true`) or opened (`false`), by the name the dock
+    /// shows. A group not in it starts as it always has.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dock_folds: BTreeMap<String, bool>,
     /// The local terminal ids Stage last saw listed. At boot a listed id outside this set is new
     /// and opens; one in it without a window was hidden by the user and stays hidden. `None` in
     /// a file from an older Stage: unknown ids stay hidden that once.
@@ -84,6 +88,7 @@ impl StageStateFile {
             wm,
             bindings,
             dock: None,
+            dock_folds: BTreeMap::new(),
             known_terminals: None,
         }
     }
