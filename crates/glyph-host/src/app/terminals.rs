@@ -585,6 +585,10 @@ impl StageApp {
                 let Some(opts) = t.spawn_options().cloned() else {
                     return;
                 };
+                if *t.target() == self.terms.local {
+                    // Asked for again: if its window closes before termd lists it, it stays closed.
+                    self.terms.asked.insert(t.id().to_owned());
+                }
                 let ticket = self.terms.dir.spawn(t.target(), opts);
                 self.terms.requests.insert(ticket, surface);
                 self.terms.tried.insert(surface, version);
@@ -1131,6 +1135,31 @@ mod tests {
         assert!(app.wm.windows.contains_key(&win));
         let err = app.diagnostics.last_error().unwrap_or_default().to_owned();
         assert!(err.contains("nowhere/agents"), "{err}");
+    }
+
+    fn terminal_id(app: &StageApp, sid: SurfaceId) -> String {
+        match &app.providers[&sid] {
+            HostProvider::Terminal(t) => t.id().to_owned(),
+            _ => panic!("not a terminal"),
+        }
+    }
+
+    #[test]
+    fn a_spawn_asked_again_is_never_taken_for_one_made_outside_stage() {
+        let dir = private_dir("respawn-asked");
+        let (wake, woken) = mpsc::channel();
+        let mut app = test_app_waking(&dir.0, Arc::new(move || _ = wake.send(())));
+        let (_, sid) = app.spawn_terminal(None, None).expect("a window");
+        let id = terminal_id(&app, sid);
+        // Its group is unreachable: the spawn fails and is no longer asked for.
+        while app.terms.asked.contains(&id) {
+            woken
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the spawn fails");
+            app.sync_terminals();
+        }
+        app.apply_terminal_step(Step::Respawn { surface: sid }, 2);
+        assert!(app.terms.asked.contains(&id), "asked for again");
     }
 
     /// A scripted termd with one terminal, `t1`, showing `still here`. It answers each kill with
