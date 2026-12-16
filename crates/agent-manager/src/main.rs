@@ -2,11 +2,14 @@
 //! their own. The model is `agent-manager-core`'s; this binary only draws it and turns
 //! keys and clicks into its calls. An ordinary Wayland client, so Stage can host it.
 //!
-//! `--fixture` shows the core's realistic fixture instead of the bus. `--shot DIR` draws
-//! every page offscreen into DIR as PNGs and exits.
+//! `--bus PATH` follows the bus at PATH (`<bus_dir>/control.sock`) through
+//! `fleet_client::Fleet`; `--fixture` shows the core's realistic fixture instead. `--shot DIR`
+//! draws every page offscreen into DIR as PNGs and exits.
 
 mod draw;
 mod gfx;
+#[cfg(test)]
+mod live_tests;
 mod nav;
 mod pages;
 #[cfg(test)]
@@ -15,8 +18,9 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_manager_core::{fixture, Model};
+use agent_manager_core::{fixture, Model, Slice};
 use chrono::Utc;
+use fleet_client::Fleet;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -26,12 +30,25 @@ use winit::window::{Window, WindowId};
 use crate::nav::{Key, Nav, Outcome};
 use crate::pages::{Filter, Row, Tab};
 
-const USAGE: &str = "usage: agent-manager --fixture [--shot DIR]";
+const USAGE: &str = "usage: agent-manager (--bus <control.sock> | --fixture) [--shot DIR]";
+
+/// The pages it follows on the bus.
+const SLICES: [Slice; 5] = [
+    Slice::Agents,
+    Slice::Tasks,
+    Slice::Friction,
+    Slice::Usage,
+    Slice::Sessions,
+];
 
 /// The model, where a person is in it, and what they see.
 pub struct App {
+    /// The fleet's last published model (or the fixture's).
     pub model: Model,
     pub nav: Nav,
+    /// The bus driver; `None` shows the fixture and runs nothing.
+    fleet: Option<Fleet>,
+    version: u64,
 }
 
 impl App {
@@ -42,7 +59,55 @@ impl App {
         App {
             model,
             nav: Nav::default(),
+            fleet: None,
+            version: 0,
         }
+    }
+
+    /// Follows the bus at `socket`; `wake` runs on the driver's thread after each change.
+    pub fn live(socket: PathBuf, wake: fleet_client::Wake) -> Result<App, String> {
+        let fleet = Fleet::start(socket, "agent-manager", wake, &SLICES)?;
+        let mut app = App {
+            model: Model::new(),
+            nav: Nav::default(),
+            fleet: Some(fleet),
+            version: 0,
+        };
+        app.sync();
+        Ok(app)
+    }
+
+    /// Takes the driver's latest model and the answers to what this app sent.
+    pub fn sync(&mut self) {
+        let Some(fleet) = &self.fleet else { return };
+        let snap = fleet.snapshot();
+        if snap.version != self.version {
+            self.version = snap.version;
+            self.model = snap.model.clone();
+            if let Some(e) = snap.last_error.as_ref().filter(|_| !snap.connected) {
+                self.nav.status = format!("bus down: {e}");
+            }
+        }
+        for reply in fleet.take_replies() {
+            self.nav.status = match reply.result {
+                Ok(_) => "done".to_string(),
+                Err(e) => format!("failed: {e}"),
+            };
+        }
+    }
+
+    /// Sends a confirmed command to the bus, or says what it would send.
+    fn run(&mut self, command: &agent_manager_core::commands::Command) {
+        let rpc = command.action().map(|a| a.to_rpc());
+        self.nav.status = match (&self.fleet, rpc) {
+            (None, _) => format!("not run (fixture): {}", command.line()),
+            (Some(fleet), Some(Ok(rpc))) => {
+                fleet.rpc(rpc.target.as_str(), rpc.op, rpc.payload);
+                format!("sent: {}", command.line())
+            }
+            (Some(_), Some(Err(e))) => format!("can't send: {e}"),
+            (Some(_), None) => format!("can't send: {}", command.line()),
+        };
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -62,8 +127,7 @@ impl App {
         let rows = self.rows();
         match self.nav.key(key, &rows, &self.model.view) {
             Outcome::Run(command) => {
-                // Fixture mode runs nothing: it says what it would have run.
-                self.nav.status = format!("not run (fixture): {}", command.line());
+                self.run(&command);
                 false
             }
             Outcome::Quit => true,
@@ -119,6 +183,14 @@ struct Windowed {
 }
 
 impl ApplicationHandler for Windowed {
+    /// The bus driver published a change.
+    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+        self.app.sync();
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -227,25 +299,44 @@ fn main() {
         println!("{USAGE}");
         return;
     }
-    if !fixture {
-        eprintln!(
-            "agent-manager: only --fixture is wired so far (the bus driver lands next)\n{USAGE}"
-        );
-        std::process::exit(2);
-    }
-    let app = App::fixture();
-    if let Some(dir) = shot {
-        if let Err(e) = gfx::shots(app, &dir) {
+    let bus = args
+        .iter()
+        .position(|a| a == "--bus")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+    if let (true, Some(dir)) = (fixture, &shot) {
+        if let Err(e) = gfx::shots(App::fixture(), dir) {
             eprintln!("agent-manager: {e}");
             std::process::exit(1);
         }
         return;
     }
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<()>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("agent-manager: no display: {e}");
             std::process::exit(1);
+        }
+    };
+    let app = match (fixture, bus) {
+        (true, _) => App::fixture(),
+        (false, Some(socket)) => {
+            let proxy = event_loop.create_proxy();
+            let wake: fleet_client::Wake = Arc::new(move || {
+                // The window is gone when this fails; nothing is left to wake.
+                let _ = proxy.send_event(());
+            });
+            match App::live(socket, wake) {
+                Ok(app) => app,
+                Err(e) => {
+                    eprintln!("agent-manager: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        (false, None) => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
         }
     };
     let mut w = Windowed {

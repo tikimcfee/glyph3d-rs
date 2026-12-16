@@ -64,6 +64,7 @@ dependencies = [
  "agent-manager-core",
  "agent-wire",
  "chrono",
+ "fleet-client",
  "glam",
  "glyph-compose",
  "glyph-gpu",
@@ -71,6 +72,7 @@ dependencies = [
  "glyph-wm",
  "image",
  "pollster",
+ "serde_json",
  "wgpu",
  "winit",
 ]
