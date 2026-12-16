@@ -674,3 +674,35 @@ fn an_rpc_in_flight_when_the_bus_drops_gets_one_error_reply() {
         "no second reply for {t}: {got:?}"
     );
 }
+
+/// A reply that frees a slot sends the oldest waiting rpc first: a read its completion starts
+/// queues behind it instead of jumping ahead.
+#[test]
+fn a_follow_up_read_waits_behind_deferred_rpcs() {
+    let mut w = scripted();
+    connected_with(&mut w, vec![row("builder", "processing")]);
+    w.refresh();
+    let read = w.bus.views().last().expect("the whole read").0;
+    for ticket in 1..=(MAX_RPC_IN_FLIGHT as u64) {
+        w.handle(Item::Rpc {
+            ticket,
+            target: String::new(),
+            op: "transcript".to_owned(),
+            payload: serde_json::json!({"n": ticket}),
+        });
+    }
+    assert_eq!(w.deferred.len(), 1, "the 12th caller rpc waits");
+    // The read lands while a Stop arrived during it: its completion starts a host read.
+    w.handle_note(event("i1", 3, stop("node-1", "builder")));
+    w.handle_note(reply(
+        read,
+        &view("node-1", "i1", 2, vec![row("builder", "processing")]),
+    ));
+    let sent = w.bus.sent.borrow().clone();
+    let ControlOp::Rpc { rpc, .. } = &sent.last().expect("sent").1 else {
+        panic!("an rpc");
+    };
+    assert_eq!(rpc, "transcript", "the waiting rpc went first");
+    assert_eq!(w.deferred.len(), 1, "the follow-up read waits its turn");
+    assert!(matches!(&w.deferred[0].1, Pending::Host(_)));
+}

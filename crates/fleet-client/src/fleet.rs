@@ -411,10 +411,15 @@ impl<B: BusPort> Worker<B> {
     /// Sends one `rpc` (or queues it while [`MAX_RPC_IN_FLIGHT`] are out); an immediate failure
     /// (bus down) completes it with that failure.
     fn request(&mut self, op: ControlOp, pending: Pending) {
-        if self.pending.len() >= MAX_RPC_IN_FLIGHT {
+        // Behind anything already waiting, so the queue keeps its order.
+        if self.pending.len() >= MAX_RPC_IN_FLIGHT || !self.deferred.is_empty() {
             self.deferred.push_back((op, pending));
             return;
         }
+        self.send(op, pending);
+    }
+
+    fn send(&mut self, op: ControlOp, pending: Pending) {
         match self.bus.request(op) {
             Ok(id) => {
                 self.pending.insert(id, pending);
@@ -437,7 +442,7 @@ impl<B: BusPort> Worker<B> {
             let Some((op, pending)) = self.deferred.pop_front() else {
                 break;
             };
-            self.request(op, pending);
+            self.send(op, pending);
         }
     }
 
