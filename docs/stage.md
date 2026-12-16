@@ -88,15 +88,18 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   without focus and carries a `new` mark until focused.
 - One Stage runs per group: a lock beside the group's state file; a second Stage exits.
 - The state file is `<state dir>/glyph-stage/state-<group>.json` (`state_store::default_state_path`).
-  It holds the layout and the dock. stage.json (`$XDG_CONFIG_HOME/glyph3d/stage.json` by
-  default) changes only when a person saves Settings or on `stagectl config patch --persist`;
-  its dock is only where a Stage with no saved dock starts.
+  It holds the layout, the dock and the groups folded in it. stage.json
+  (`$XDG_CONFIG_HOME/glyph3d/stage.json` by default) changes only when a person saves Settings
+  or on `stagectl config patch --persist`; its dock is only where a Stage with no saved dock
+  starts.
 - A stage.json key Stage does not know is skipped and named in a notice; every other setting
   loads. A file that cannot be read or parsed blocks saving.
 - SIGTERM, SIGINT and SIGHUP end Stage through its normal exit, so the layout is saved
   (`glyph-host/src/signals.rs`).
 - `fleet_client::Fleet` is the one fleet model for Stage and tinytab (another repository). Stage reads it in `fleet_bridge.rs`.
-- Kills and group stops name their group as well as the terminal.
+- Kills and group stops name their group as well as the terminal. A window being killed keeps
+  its last screen and says "Closing." until termd lists the terminal closed; if termd refuses,
+  the window is as it was and a notice says why.
 - Waits are on sockets, channels and file watches. Nothing polls.
 
 Not wired yet: groups on other hosts (`host_groups_changed` in `app/terminals.rs` has no caller).

@@ -430,6 +430,7 @@ impl StageApp {
                 self.wm.workspaces.len()
             );
         }
+        self.terms.folds = saved.dock_folds;
         match saved.dock.map(|dock| dock.validate().map(|()| dock)) {
             Some(Ok(dock)) => {
                 self.dock.set_config(dock);
@@ -486,6 +487,7 @@ impl StageApp {
             .as_ref()
             .map(|ids| ids.iter().cloned().collect());
         state.dock = Some(self.dock.config().clone());
+        state.dock_folds = self.terms.folds.clone();
         state
     }
 
@@ -712,5 +714,33 @@ mod tests {
         assert_eq!(app.dock.config(), &moved_dock());
         assert_eq!(app.live_config.dock, moved_dock());
         assert_eq!(app.live_config.wm.gap, 5.0);
+    }
+
+    /// A group folded in the dock's list is still folded after a restart. A state file from
+    /// before folds were saved starts with the usual ones.
+    #[test]
+    fn a_groups_fold_survives_a_restart() {
+        let dir = private_dir("dock-folds");
+        let header = |app: &StageApp| app.build_hidden_terminal_entries(Instant::now())[0].clone();
+        let restarted = || {
+            let mut app = test_app(&dir.0);
+            let saved = app.load_persisted_state_for_boot().expect("a saved state");
+            app.apply_persisted_state(OutputId(1), saved);
+            app
+        };
+        let mut app = test_app(&dir.0);
+        app.booted = true;
+        let start = header(&app);
+        assert_eq!(start.group, Some(false), "the start group starts open");
+        app.toggle_group_fold(&start.termd_id);
+        assert!(app.autosave.is_dirty());
+        assert!(app.write_stage_state());
+        assert_eq!(header(&restarted()).group, Some(true));
+
+        let mut older = read_json(&app.state_path);
+        let folds = older.as_object_mut().unwrap().remove("dock_folds");
+        assert!(folds.is_some(), "the folds are in the state file");
+        std::fs::write(&app.state_path, older.to_string()).unwrap();
+        assert_eq!(header(&restarted()).group, Some(false));
     }
 }

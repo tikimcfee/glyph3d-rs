@@ -38,6 +38,8 @@ pub(super) struct StageTerminals {
     pub(super) spawner: TerminalSpawner,
     /// Spawns and attaches in flight, by the window that asked.
     pub(super) requests: HashMap<Ticket, SurfaceId>,
+    /// Kills termd has not answered, by the window that says it is closing.
+    kills: HashMap<Ticket, SurfaceId>,
     /// The snapshot version each waiting window last asked to attach at.
     tried: HashMap<SurfaceId, u64>,
     /// The boot decision, until the local namespace first answers.
@@ -51,8 +53,9 @@ pub(super) struct StageTerminals {
     live_since: HashMap<Target, u64>,
     /// Windows opened without focus and not focused since: marked `new` in the dock.
     pub(super) unseen: HashSet<SurfaceId>,
-    /// Groups whose fold the user flipped: the start group starts open, the others folded.
-    pub(super) flipped: HashSet<Target>,
+    /// Whether the user last left each group folded, by [`group_key`]; the state file keeps it.
+    /// A group never touched is open when it is the start group, folded otherwise.
+    pub(super) folds: BTreeMap<String, bool>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
 }
@@ -68,13 +71,14 @@ impl StageTerminals {
             local: Target::namespace(namespace),
             spawner: TerminalSpawner::default(),
             requests: HashMap::new(),
+            kills: HashMap::new(),
             tried: HashMap::new(),
             boot: None,
             known_local: None,
             asked: HashSet::new(),
             snapshot: Arc::default(),
             live_since: HashMap::new(),
-            flipped: HashSet::new(),
+            folds: BTreeMap::new(),
             unseen: HashSet::new(),
             instance_lock: None,
         }
@@ -86,6 +90,11 @@ impl StageTerminals {
             .chain(self.snapshot.namespaces.keys())
             .find(|t| group_key(t) == key)
             .cloned()
+    }
+
+    fn is_folded(&self, target: &Target) -> bool {
+        let touched = self.folds.get(&group_key(target)).copied();
+        touched.unwrap_or(*target != self.local)
     }
 
     /// The directory's view as Stage last read it.
@@ -105,11 +114,6 @@ impl StageTerminals {
     pub(super) fn terminal_key(&self, key: &str) -> Option<(Target, String)> {
         let (group, id) = key.split_once('/')?;
         Some((self.group_target(group)?, id.to_owned()))
-    }
-
-    /// The local namespace's terminals, empty unless it is live.
-    pub(super) fn local_terminals(&self) -> &[TermInfo] {
-        self.terminals_of(&self.local)
     }
 }
 
@@ -145,7 +149,7 @@ impl StageApp {
              GLYPH_BUS_STREAM_SOCK names one)"
                 .to_owned()
         })?;
-        let target = term_session::Target::bus_stream(sock, &dest.host, &dest.ns);
+        let target = Target::bus_stream(sock, &dest.host, &dest.ns);
         let (id, spawn) = match &dest.term_id {
             Some(id) => (id.clone(), None),
             None => {
@@ -212,7 +216,7 @@ impl StageApp {
     /// attaches it. It takes keyboard focus only when `focus`.
     pub(super) fn open_terminal_window(
         &mut self,
-        target: term_session::Target,
+        target: Target,
         id: String,
         title: Option<String>,
         why: &str,
@@ -228,6 +232,29 @@ impl StageApp {
             focus,
         )
     }
+
+    /// Opens a window for terminal `id`, which `target` lists, and asks to attach it.
+    fn open_listed_terminal(
+        &mut self,
+        target: &Target,
+        id: &str,
+        focus: bool,
+    ) -> Option<(WindowId, SurfaceId)> {
+        let listed = self.terms.terminals_of(target).iter().find(|t| t.id == id);
+        let title = listed.map(|t| t.title.clone());
+        let opened = self.open_terminal_window(
+            target.clone(),
+            id.to_owned(),
+            title,
+            "attaching",
+            SplitPlacement::Default,
+            focus,
+        )?;
+        let ticket = self.terms.dir.attach(target, id);
+        self.terms.requests.insert(ticket, opened.1);
+        Some(opened)
+    }
+
     pub(super) fn register_provider_window(
         &mut self,
         provider: HostProvider,
@@ -451,11 +478,15 @@ impl StageApp {
         self.terms.snapshot = Arc::clone(&snapshot);
         let mut changed = moved;
 
-        // A refused kill or stop leaves its windows and says why; an accepted one changes the
-        // list when termd reports the terminals closed.
+        // A refused kill or stop leaves its windows as they were and says why; an accepted one
+        // changes the list when termd reports the terminals closed.
         for acked in self.terms.dir.take_acked() {
+            let window = self.terms.kills.remove(&acked.ticket);
             if let Err(err) = acked.result {
                 changed = true;
+                if let Some(term) = window.and_then(|sid| self.terminal_mut(sid)) {
+                    term.set_closing(false);
+                }
                 self.record_diagnostic_error("terminal", "KILL ERR", err);
             }
         }
@@ -560,8 +591,8 @@ impl StageApp {
                 self.terms.tried.insert(surface, version);
             }
             Step::Wait { surface, why } => {
-                if let Some(HostProvider::Terminal(t)) = self.providers.get_mut(&surface) {
-                    t.wait(&why);
+                if let Some(term) = self.terminal_mut(surface) {
+                    term.wait(&why);
                 }
             }
             Step::Drop { surface } => {
@@ -582,25 +613,10 @@ impl StageApp {
                 // focus only when it is the first. A new one is marked in the dock until focused.
                 let focus = self.wm.windows.is_empty();
                 let local = self.terms.local.clone();
-                let title = self
-                    .terms
-                    .local_terminals()
-                    .iter()
-                    .find(|t| t.id == id)
-                    .map(|t| t.title.clone());
-                if let Some((_, sid)) = self.open_terminal_window(
-                    local.clone(),
-                    id.clone(),
-                    title,
-                    "attaching",
-                    SplitPlacement::Default,
-                    focus,
-                ) {
+                if let Some((_, sid)) = self.open_listed_terminal(&local, &id, focus) {
                     if new && !focus {
                         self.terms.unseen.insert(sid);
                     }
-                    let ticket = self.terms.dir.attach(&local, &id);
-                    self.terms.requests.insert(ticket, sid);
                     self.terms.tried.insert(sid, version);
                 }
             }
@@ -639,7 +655,7 @@ impl StageApp {
             .namespaces
             .keys()
             .chain(std::iter::once(&self.terms.local))
-            .filter(|t| (**t != self.terms.local) != self.terms.flipped.contains(*t))
+            .filter(|t| self.terms.is_folded(t))
             .cloned()
             .collect();
         let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open, &folded);
@@ -656,9 +672,9 @@ impl StageApp {
     /// Folds or unfolds a group in the dock list.
     pub(super) fn toggle_group_fold(&mut self, key: &str) {
         if let Some(target) = self.terms.group_target(key) {
-            if !self.terms.flipped.remove(&target) {
-                self.terms.flipped.insert(target);
-            }
+            let folded = self.terms.is_folded(&target);
+            self.terms.folds.insert(key.to_owned(), !folded);
+            self.dock_changed();
             self.screens.mark_redraw_all();
         }
     }
@@ -669,15 +685,8 @@ impl StageApp {
         let Some((target, termd_id)) = self.terms.terminal_key(key) else {
             return;
         };
-        let termd_id = termd_id.as_str();
-        // If already open on Stage, simply focus/raise the existing window.
-        let existing_win = self.providers.iter().find_map(|(&sid, p)| match p {
-            HostProvider::Terminal(t) if *t.target() == target && t.id() == termd_id => {
-                self.wm.surface_window.get(&sid).copied()
-            }
-            _ => None,
-        });
-        if let Some(win_id) = existing_win {
+        let open = self.terminal_surface(&target, &termd_id);
+        if let Some(&win_id) = open.and_then(|sid| self.wm.surface_window.get(&sid)) {
             self.dispatch_wm_action(WmAction::FocusWindow(win_id));
             if self.wm.is_floating_window(win_id) {
                 self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
@@ -687,24 +696,8 @@ impl StageApp {
         }
         // A window keeps its group listed (down) if the daemon later ends.
         self.terms.dir.watch(&target);
-        let local = target;
-        let title = self
-            .terms
-            .terminals_of(&local)
-            .iter()
-            .find(|t| t.id == termd_id)
-            .map(|t| t.title.clone());
-        match self.open_terminal_window(
-            local.clone(),
-            termd_id.to_owned(),
-            title,
-            "attaching",
-            SplitPlacement::Default,
-            true,
-        ) {
+        match self.open_listed_terminal(&target, &termd_id, true) {
             Some((win_id, sid)) => {
-                let ticket = self.terms.dir.attach(&local, termd_id);
-                self.terms.requests.insert(ticket, sid);
                 tracing::info!(
                     target: "glyph_host::terminal",
                     termd_id = %termd_id,
@@ -723,8 +716,7 @@ impl StageApp {
         }
     }
     /// The two-step stop of a whole group: the first press arms it (the notice names the group
-    /// and its count), the second asks termd to stop it.
-    /// Arm, or confirm, stopping group `key`. Only the caller that armed it (`by`) confirms.
+    /// and its count), the second, from the same caller (`by`), asks termd to stop it.
     pub(super) fn trigger_stop_group(&mut self, key: &str, by: ArmedBy) -> Result<bool, String> {
         let Some(target) = self.terms.group_target(key) else {
             let _ = self.kill_arm.cancel();
@@ -763,6 +755,44 @@ impl StageApp {
         }
     }
 
+    fn terminal_mut(&mut self, surface: SurfaceId) -> Option<&mut TerminalProvider> {
+        match self.providers.get_mut(&surface) {
+            Some(HostProvider::Terminal(term)) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// The window showing terminal `id` of `target`, if one is open.
+    fn terminal_surface(&self, target: &Target, id: &str) -> Option<SurfaceId> {
+        self.providers.iter().find_map(|(&sid, p)| match p {
+            HostProvider::Terminal(t) if t.target() == target && t.id() == id => Some(sid),
+            _ => None,
+        })
+    }
+
+    /// Asks termd to kill terminal `id` of `target`. Its window, if it has one, says it is
+    /// closing until termd lists the terminal closed; a refusal puts it back and shows why.
+    fn kill_terminal(&mut self, target: &Target, id: &str) {
+        match self.terms.dir.kill(target, id) {
+            Ok(ticket) => {
+                if let Some(sid) = self.terminal_surface(target, id) {
+                    self.terms.kills.insert(ticket, sid);
+                    if let Some(term) = self.terminal_mut(sid) {
+                        term.set_closing(true);
+                    }
+                }
+                let group = group_key(target);
+                self.diagnostics.record(
+                    "info",
+                    "terminal",
+                    format!("closing terminal '{group}/{id}'"),
+                );
+            }
+            Err(err) => self.record_diagnostic_error("terminal", "KILL ERR", err),
+        }
+        self.screens.mark_redraw_all();
+    }
+
     /// The two-step kill of dock terminal `termd_id` (`<group>/<id>`).
     pub(super) fn trigger_kill_hidden_terminal(&mut self, termd_id: &str) {
         let now = Instant::now();
@@ -782,21 +812,7 @@ impl StageApp {
                 );
                 self.screens.mark_redraw_all();
             }
-            KillArmOutcome::Confirmed(_) => {
-                match self.terms.dir.kill(&target, &id) {
-                    Ok(_) => {
-                        self.diagnostics.record(
-                            "info",
-                            "terminal",
-                            format!("closing hidden terminal '{termd_id}'"),
-                        );
-                    }
-                    Err(err) => {
-                        self.record_diagnostic_error("terminal", "KILL ERR", err);
-                    }
-                }
-                self.screens.mark_redraw_all();
-            }
+            KillArmOutcome::Confirmed(_) => self.kill_terminal(&target, &id),
         }
     }
 
@@ -843,22 +859,7 @@ impl StageApp {
         };
 
         match target {
-            KillTarget::Terminal(target, termd_id) => {
-                // The window closes when termd lists the terminal closed; a refusal keeps it
-                // and shows why.
-                match self.terms.dir.kill(&target, &termd_id) {
-                    Ok(_) => {
-                        self.diagnostics.record(
-                            "info",
-                            "terminal",
-                            format!("closing terminal '{termd_id}' (window {})", win_id.0),
-                        );
-                    }
-                    Err(err) => {
-                        self.record_diagnostic_error("terminal", "KILL ERR", err);
-                    }
-                }
-            }
+            KillTarget::Terminal(target, id) => self.kill_terminal(&target, &id),
             KillTarget::WaylandClient(client_id) => {
                 let peer_pid = self.wayland.client_pid(client_id);
                 let tracked_pid = peer_pid.and_then(|p| self.launcher.resolve_tracked_pid(p));
@@ -1100,8 +1101,15 @@ pub(super) fn group_entries(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    use serde_json::json;
+    use termd_client::frame::{self, ty, FrameDecoder, RepaintHead};
+
     use super::*;
-    use crate::app::control::tests::{private_dir, test_app};
+    use crate::app::control::tests::{private_dir, test_app, test_app_waking};
     use crate::app::tests::ScratchDir;
 
     #[test]
@@ -1126,6 +1134,128 @@ mod tests {
         assert!(app.wm.windows.contains_key(&win));
         let err = app.diagnostics.last_error().unwrap_or_default().to_owned();
         assert!(err.contains("nowhere/agents"), "{err}");
+    }
+
+    /// A scripted termd with one terminal, `t1`, showing `still here`. It answers each kill with
+    /// a refusal, once `refuse` says so.
+    fn termd_that_refuses_kills(socket: &Path, refuse: mpsc::Receiver<()>) {
+        let listener = UnixListener::bind(socket).expect("bind the scripted termd");
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("Stage connects");
+            let mut frames = FrameDecoder::default();
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = sock.read(&mut buf) {
+                frames.feed(&buf[..n]);
+                while let Some(got) = frames.next_frame().expect("a whole frame") {
+                    let reply = if got.ty == ty::REQUEST {
+                        scripted_reply(&got.payload, &refuse)
+                    } else {
+                        let welcome = json!({
+                            "proto": [1, 6], "daemon": "g3d-termd/scripted", "engine": "none",
+                            "ns": "scripted", "features": ["raw", "view", "terminals_follow"], "max_frame": 16 << 20,
+                            "instance": "scripted", "generation": 1,
+                        });
+                        frame::encode_json(ty::WELCOME, 0, &welcome)
+                    };
+                    if sock.write_all(&reply).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn scripted_reply(request: &[u8], refuse: &mpsc::Receiver<()>) -> Vec<u8> {
+        let request: serde_json::Value = serde_json::from_slice(request).expect("a request");
+        let req = &request["req"];
+        let body = match request["op"].as_str() {
+            Some("terminals_follow") => json!({"req": req, "ok": true, "terminals": [{
+                "id": "t1", "handle": 1, "pid": 1, "argv": ["sh"], "cwd": "/", "cols": 80,
+                "rows": 24, "title": "t1", "alt": false, "seq": 0, "created_at": 1,
+                "subscribers": {"own": 0, "attach": 0, "watch": 0},
+            }]}),
+            Some("subscribe") => json!({"req": req, "ok": true, "handle": 1, "role": "attach",
+                "seq": 0, "cols": 80, "rows": 24}),
+            Some("kill") => {
+                refuse.recv().expect("the test says when to refuse");
+                json!({"req": req, "ok": false,
+                    "error": {"code": "busy", "message": "the program is being saved"}})
+            }
+            _ => json!({"req": req, "ok": true}),
+        };
+        let mut out = frame::encode_json(ty::REPLY, 0, &body);
+        if request["op"] == "subscribe" {
+            let head = RepaintHead {
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            };
+            out.extend(frame::encode_repaint(1, head, b"still here"));
+        }
+        out
+    }
+
+    fn shown_text(app: &StageApp, sid: SurfaceId) -> String {
+        let screen = app.providers[&sid].as_provider().cell_screen();
+        let screen = screen.expect("a terminal has a screen");
+        (0..screen.rows)
+            .flat_map(|row| screen.row(row).iter())
+            .filter_map(|cell| char::from_u32(cell.content))
+            .filter(|c| *c != '\0')
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_kill_puts_the_window_back_and_says_why() {
+        let dir = private_dir("kill-refused");
+        let (refuse, refused) = mpsc::channel();
+        let group = Target::Socket(dir.0.join("termd.sock"));
+        termd_that_refuses_kills(&dir.0.join("termd.sock"), refused);
+        let (wake, woken) = mpsc::channel();
+        let mut app = test_app_waking(&dir.0, Arc::new(move || _ = wake.send(())));
+        app.terms.local = group.clone();
+        app.terms.dir.watch(&group);
+        let (win, sid) = app
+            .open_terminal_window(
+                group,
+                "t1".into(),
+                None,
+                "attaching",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("a window");
+        let until = |app: &mut StageApp, what: &str, done: &dyn Fn(&StageApp) -> bool| loop {
+            app.sync_terminals();
+            app.poll_providers(0.0);
+            if done(app) {
+                break;
+            }
+            let news = woken.recv_timeout(Duration::from_secs(20));
+            news.unwrap_or_else(|_| panic!("{what}: never; shown: {}", shown_text(app, sid)));
+        };
+        until(&mut app, "the terminal shows", &|app| {
+            shown_text(app, sid).contains("still here")
+        });
+
+        app.permanently_kill_window(win);
+        app.poll_providers(0.0);
+        assert!(shown_text(&app, sid).contains("Closing."));
+        assert_eq!(app.diagnostics.last_error(), None, "nothing is wrong yet");
+
+        refuse.send(()).expect("termd is waiting to refuse");
+        until(&mut app, "the refusal", &|app| {
+            app.diagnostics.last_error().is_some()
+        });
+        let why = app.diagnostics.last_error().unwrap_or_default();
+        assert!(why.contains("the program is being saved"), "{why}");
+        let (notice, _) = app.diagnostics.notice().expect("a notice");
+        assert_eq!(notice, "KILL ERR");
+        let shown = shown_text(&app, sid);
+        assert!(shown.contains("still here"), "{shown}");
+        assert!(!shown.contains("Closing."), "{shown}");
+        assert!(app.wm.windows.contains_key(&win), "the window stays");
     }
 
     #[test]
