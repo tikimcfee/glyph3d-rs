@@ -4,7 +4,8 @@
 use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
 use crate::terminal_plan::{
-    arm_holds, group_rows, note_live, plan, route_done, BootPending, GroupRow, Step, WindowView,
+    arm_holds, group_rows, note_live, plan, route_done, settle_asked, skip_asked, BootPending,
+    GroupRow, Step, WindowView,
 };
 use term_session::{HubOptions, NsState, Target};
 
@@ -43,6 +44,8 @@ pub(super) struct StageTerminals {
     pub(super) boot: Option<BootPending>,
     /// Local ids in the last live list, or kept by the state file (`None`: neither yet).
     pub(super) known_local: Option<HashSet<String>>,
+    /// Local ids this Stage spawned that termd has not listed yet: never "new from outside".
+    pub(super) asked: HashSet<String>,
     snapshot: Arc<Snapshot>,
     /// The snapshot version at which each group last went live.
     live_since: HashMap<Target, u64>,
@@ -68,6 +71,7 @@ impl StageTerminals {
             tried: HashMap::new(),
             boot: None,
             known_local: None,
+            asked: HashSet::new(),
             snapshot: Arc::default(),
             live_since: HashMap::new(),
             flipped: HashSet::new(),
@@ -332,9 +336,7 @@ impl StageApp {
         let ticket = self.terms.dir.spawn(&local, opts);
         self.terms.requests.insert(ticket, sid);
         // Asked for here: if its window closes before termd lists it, it stays closed.
-        if let Some(known) = self.terms.known_local.as_mut() {
-            known.insert(id);
-        }
+        self.terms.asked.insert(id);
         tracing::info!(
             target: "glyph_host::terminal",
             window_id = win_id.0,
@@ -463,6 +465,9 @@ impl StageApp {
             match done.result {
                 Ok(session) => term.attach(session),
                 Err(err) => {
+                    if term.spawn_options().is_some() {
+                        self.terms.asked.remove(term.id());
+                    }
                     term.wait(&err);
                     self.terms.tried.insert(sid, snapshot.version);
                     tracing::warn!(target: "glyph_host::terminal", error = %err, "terminal request failed");
@@ -490,7 +495,7 @@ impl StageApp {
                 _ => None,
             })
             .collect();
-        let steps = plan(
+        let mut steps = plan(
             &snapshot,
             &self.terms.local,
             &views,
@@ -498,6 +503,7 @@ impl StageApp {
             self.terms.known_local.as_ref(),
         );
         drop(views);
+        skip_asked(&mut steps, &self.terms.asked);
         for step in steps {
             changed = true;
             self.apply_terminal_step(step, snapshot.version);
@@ -506,6 +512,7 @@ impl StageApp {
         if moved {
             if let Some(NsState::Live(terms)) = snapshot.namespaces.get(&self.terms.local) {
                 self.terms.known_local = Some(terms.iter().map(|t| t.id.clone()).collect());
+                settle_asked(&mut self.terms.asked, terms);
             }
             let still_armed = self
                 .kill_arm

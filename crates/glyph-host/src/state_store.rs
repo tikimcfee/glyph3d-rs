@@ -89,10 +89,12 @@ impl StageStateFile {
     }
 
     /// Gives every terminal entry without a group the group Stage started in, `start`.
-    pub fn read_groups_as(&mut self, start: &str) {
+    /// A terminal window saved without its group belongs to the file's own namespace (the
+    /// group the Stage that wrote it ran in), never to whichever group reads it.
+    pub fn read_groups(&mut self) {
         for binding in &mut self.bindings {
             if let WindowBindingKind::Terminal { ns: ns @ None, .. } = &mut binding.kind {
-                *ns = Some(start.to_owned());
+                *ns = Some(self.namespace.clone());
             }
         }
     }
@@ -112,7 +114,7 @@ pub enum WindowBindingKind {
         termd_id: String,
         title: String,
         /// The group (termd namespace) the terminal lives in. An entry from an older Stage has
-        /// none; [`StageStateFile::read_groups_as`] reads it as the group Stage started in.
+        /// none; [`StageStateFile::read_groups`] reads it as the file's own namespace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ns: Option<String>,
     },
@@ -668,6 +670,32 @@ mod tests {
     }
 
     #[test]
+    fn windows_saved_without_a_group_belong_to_the_files_namespace_not_the_reader() {
+        // Shaped like main's: namespace "rs-stage", no `ns` on any window.
+        let mut state = sample_state();
+        for b in &mut state.bindings {
+            if let WindowBindingKind::Terminal { ns, .. } = &mut b.kind {
+                *ns = None;
+            }
+        }
+        // Read by a Stage started in `default`.
+        state.read_groups();
+        let groups: Vec<Option<String>> = state
+            .bindings
+            .iter()
+            .filter_map(|b| match &b.kind {
+                WindowBindingKind::Terminal { ns, .. } => Some(ns.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!groups.is_empty());
+        assert!(
+            groups.iter().all(|g| g.as_deref() == Some("rs-stage")),
+            "{groups:?}"
+        );
+    }
+
+    #[test]
     fn match_restored_windows_is_strictly_one_to_one() {
         let mut state = sample_state();
         let s1 = state.bindings[0].window_id;
@@ -683,8 +711,8 @@ mod tests {
                 ns: Some("rs-stage".to_owned()),
             },
         });
-        // The first entry is from an older Stage, without a group: it is in the start group.
-        state.read_groups_as("rs-stage");
+        // The first entry is from an older Stage, without a group: it is in the file's own.
+        state.read_groups();
 
         let group = |g: &str| g.to_owned();
         let live_terms = vec![

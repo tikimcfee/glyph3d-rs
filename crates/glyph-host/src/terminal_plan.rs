@@ -194,6 +194,17 @@ pub fn arm_holds(
     }
 }
 
+/// Leaves out opening a window for a terminal this Stage spawned itself: if its window was
+/// closed before termd listed it, it stays closed.
+pub fn skip_asked(steps: &mut Vec<Step>, asked: &HashSet<String>) {
+    steps.retain(|s| !matches!(s, Step::Open { id, .. } if asked.contains(id)));
+}
+
+/// Forgets the asked ids termd now lists: from here on the live list knows them.
+pub fn settle_asked(asked: &mut HashSet<String>, listed: &[TermInfo]) {
+    asked.retain(|id| !listed.iter().any(|t| &t.id == id));
+}
+
 /// Where a finished request goes: the window that asked, if it is still open. A request whose
 /// window was closed meanwhile is discarded.
 pub fn route_done(
@@ -766,6 +777,22 @@ mod tests {
         let t = ArmedKillTarget::Terminal(g.clone(), "a".into());
         let s = snap(9, vec![(&g, live(&[])), (&other, live(&["a"]))]);
         assert!(!arm_holds(&t, &s, &since));
+    }
+
+    #[test]
+    fn a_window_closed_while_its_terminal_starts_stays_closed_even_at_first_boot() {
+        let local = Target::namespace("ns");
+        // First boot, no layout: the boot adopts every live terminal, the one Stage asked
+        // for (whose window was closed meanwhile) included, unless it is skipped.
+        let mut boot = Some(BootPending::default());
+        let s = snap(2, vec![(&local, live(&["mine", "theirs"]))]);
+        let mut steps = plan(&s, &local, &[], &mut boot, None);
+        let mut asked = HashSet::from(["mine".to_owned()]);
+        skip_asked(&mut steps, &asked);
+        assert_eq!(opens(&steps), vec!["theirs"]);
+        // Once listed it is known, and no longer asked.
+        settle_asked(&mut asked, &[info("mine")]);
+        assert!(asked.is_empty());
     }
 
     #[test]
