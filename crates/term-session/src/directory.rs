@@ -96,8 +96,11 @@ struct Place {
     /// Wakes the namespace's controller (`None`: it has none, its target cannot be watched).
     nudge: Option<WatchWake>,
     start_wanted: bool,
-    /// Finished connection attempts that started a daemon.
-    starts_done: u64,
+    /// Connection attempts are numbered as they begin; `attempt_done` is the number of the
+    /// last one that finished (went live or down). A start still waiting for its daemon to bind
+    /// has not finished.
+    attempts_begun: u64,
+    attempt_done: u64,
 }
 
 /// Refreshes in flight for one namespace: calls during one cause at most one more.
@@ -187,16 +190,22 @@ impl TerminalDirectory {
         }
     }
 
-    /// Asks every live namespace for a fresh list, off the caller's thread. The fresh list
-    /// replaces the current one in order with the namespace's other events; a refresh that fails
-    /// leaves the list as it is.
+    /// Asks every live namespace for a fresh list, off the caller's thread, and every down one
+    /// for one fresh connection attempt. The fresh list replaces the current one in order with
+    /// the namespace's other events; a refresh that fails leaves the list as it is.
     pub fn refresh(&self) {
         let runs: Vec<(Target, SessionHub, u64)> = {
             let mut st = self.shared.lock();
             st.places
                 .iter_mut()
                 .filter_map(|(key, place)| {
-                    let hub = place.hub.as_ref()?;
+                    let Some(hub) = place.hub.as_ref() else {
+                        // Down: one fresh attempt instead.
+                        if let Some(nudge) = &place.nudge {
+                            nudge.trigger();
+                        }
+                        return None;
+                    };
                     match place.refresh {
                         Refresh::Idle => {
                             place.refresh = Refresh::Running;
@@ -329,18 +338,23 @@ impl Shared {
         }
     }
 
-    /// Takes the start request for the attempt about to begin; `None` once closed.
-    fn begin_attempt(&self, key: &Target) -> Option<bool> {
+    /// Numbers the attempt about to begin and takes the start request for it; `None` once
+    /// closed.
+    fn begin_attempt(&self, key: &Target) -> Option<(u64, bool)> {
         let mut st = self.lock();
         if st.closed {
             return None;
         }
         let place = st.places.get_mut(key)?;
-        Some(std::mem::take(&mut place.start_wanted))
+        place.attempts_begun += 1;
+        Some((
+            place.attempts_begun,
+            std::mem::take(&mut place.start_wanted),
+        ))
     }
 
     /// The namespace is live on `hub`; `false` once closed (the caller drops `hub`).
-    fn go_live(&self, key: &Target, hub: &SessionHub, terms: Vec<TermInfo>, started: bool) -> bool {
+    fn go_live(&self, key: &Target, hub: &SessionHub, terms: Vec<TermInfo>, attempt: u64) -> bool {
         let changed = {
             let mut st = self.lock();
             if st.closed {
@@ -354,7 +368,7 @@ impl Shared {
             };
             place.hub = Some(hub.clone());
             place.conn += 1;
-            place.starts_done += u64::from(started);
+            place.attempt_done = attempt;
             Self::publish(&mut st, key, NsState::Live(sorted(terms)))
         };
         self.after_change(changed);
@@ -363,7 +377,7 @@ impl Shared {
 
     /// The namespace is down. A "not running" failure keeps an earlier `Down` reason, which says
     /// more. `false` once closed.
-    fn go_down(&self, key: &Target, err: &Error, started: bool) -> bool {
+    fn go_down(&self, key: &Target, err: &Error, attempt: Option<u64>) -> bool {
         let changed = {
             let mut st = self.lock();
             if st.closed {
@@ -373,7 +387,9 @@ impl Shared {
                 return false;
             };
             place.hub = None;
-            place.starts_done += u64::from(started);
+            if let Some(attempt) = attempt {
+                place.attempt_done = attempt;
+            }
             let keep = err.is_not_running()
                 && matches!(st.snapshot.namespaces.get(key), Some(NsState::Down(_)));
             !keep && Self::publish(&mut st, key, NsState::Down(err.to_string()))
@@ -444,8 +460,9 @@ impl Shared {
         }
     }
 
-    /// Waits until `key` is live and returns its hub. A spawn into a down local namespace asks
-    /// its controller to start the daemon and waits for that attempt.
+    /// Waits until `key` is live and returns its hub. A request on a down namespace asks its
+    /// controller for one fresh attempt (a spawn into a local one also starts its daemon) and
+    /// waits for it; concurrent requests share an attempt.
     fn wait_for_hub(&self, key: &Target, start: bool) -> Result<SessionHub, String> {
         let mut st = self.lock();
         let mut asked: Option<u64> = None;
@@ -465,14 +482,15 @@ impl Shared {
             }
             if let Some(reason) = down {
                 match (asked, &place.nudge) {
-                    (None, Some(nudge)) if start => {
-                        asked = Some(place.starts_done);
-                        place.start_wanted = true;
+                    (None, Some(nudge)) => {
+                        // Every attempt numbered after this one begins after this request.
+                        asked = Some(place.attempts_begun);
+                        place.start_wanted |= start;
                         nudge.trigger();
                     }
-                    (Some(seen), _) if place.starts_done > seen => return Err(reason),
-                    (None, _) => return Err(reason),
-                    _ => {}
+                    (Some(begun), _) if place.attempt_done > begun => return Err(reason),
+                    (None, None) => return Err(reason),
+                    (Some(_), _) => {}
                 }
             }
             st = self
@@ -599,24 +617,24 @@ fn run_controller(shared: &Arc<Shared>, key: &Target, socket: &Path, mut watcher
         // Armed before connecting, so a daemon binding during the attempt stays queued.
         watcher.arm();
         let sig = path_signature(socket);
-        let Some(start) = shared.begin_attempt(key) else {
+        let Some((attempt, start)) = shared.begin_attempt(key) else {
             return;
         };
         match connect(shared, key, start) {
             Ok((hub, mut follow)) => {
-                if !shared.go_live(key, &hub, follow.take_initial(), start) {
+                if !shared.go_live(key, &hub, follow.take_initial(), attempt) {
                     hub.shutdown();
                     return;
                 }
                 let Some(err) = follow_until_down(shared, key, &hub, follow) else {
                     return;
                 };
-                if !shared.go_down(key, &err, false) {
+                if !shared.go_down(key, &err, None) {
                     return;
                 }
             }
             Err(Failure::Error(err)) => {
-                if !shared.go_down(key, &err, start) {
+                if !shared.go_down(key, &err, Some(attempt)) {
                     return;
                 }
             }
