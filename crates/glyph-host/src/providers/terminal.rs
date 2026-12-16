@@ -358,6 +358,8 @@ pub struct TerminalProvider {
     backend: TerminalBackend,
     /// The last screen shown (a live screen, or the kept one while waiting).
     cached_screen: Arc<Screen>,
+    /// The last live screen (blank before one), which a kept screen's status line goes over.
+    kept_base: Arc<Screen>,
     last_screen_gen: u64,
     /// A kill is under way: the window keeps its last screen and says so.
     closing: bool,
@@ -389,7 +391,8 @@ impl TerminalProvider {
         let title = title
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| id.clone());
-        let screen = with_status_line(&Screen::new(DEFAULT_COLS, DEFAULT_ROWS), why);
+        let base = Screen::new(DEFAULT_COLS, DEFAULT_ROWS);
+        let screen = with_status_line(&base, why);
         let meta = SurfaceMeta {
             title,
             app_id: "glyph.terminal".to_owned(),
@@ -410,6 +413,7 @@ impl TerminalProvider {
             },
             last_screen_gen: screen.generation,
             cached_screen: Arc::new(screen),
+            kept_base: Arc::new(base),
             closing: false,
             kept_dirty: true,
             commit_serial: 0,
@@ -484,7 +488,7 @@ impl TerminalProvider {
     }
 
     fn label_kept_screen(&mut self, why: &str) {
-        self.cached_screen = Arc::new(with_status_line(&self.cached_screen, why));
+        self.cached_screen = Arc::new(with_status_line(&self.kept_base, why));
         self.kept_dirty = true;
     }
 
@@ -793,18 +797,23 @@ impl SurfaceProvider for TerminalProvider {
                 let gen = session.screen().generation;
                 if !kept && lost.is_none() && gen != self.last_screen_gen {
                     self.cached_screen = Arc::new(session.screen().clone());
+                    self.kept_base = Arc::clone(&self.cached_screen);
                     self.last_screen_gen = gen;
                     fresh = true;
                 }
             }
             TerminalBackend::Waiting { .. } => {}
         }
-        let dirty = if kept {
+        // A lost connection shows its kept screen, saying why, on this same tick.
+        if let Some(why) = &lost {
+            self.wait(why);
+        }
+        let dirty = if kept || lost.is_some() {
             std::mem::take(&mut self.kept_dirty)
         } else {
             fresh
         };
-        if lost.is_none() && (dirty || self.pending_ack.is_some()) {
+        if dirty || self.pending_ack.is_some() {
             self.commit(&mut out);
         }
         if ended && !self.unregistered {
@@ -812,9 +821,6 @@ impl SurfaceProvider for TerminalProvider {
             out.push(SurfaceMessage::Unregister {
                 surface: self.surface_id,
             });
-        }
-        if let Some(why) = lost {
-            self.wait(&why);
         }
 
         out
@@ -1162,6 +1168,46 @@ mod tests {
         );
         assert_eq!(env.get("DISPLAY"), Some(&None));
         assert!(TerminalSpawner::remote(a, None).env.is_none());
+    }
+
+    /// A shorter reason replaces a longer one whole: no rows of the old one stay behind.
+    #[test]
+    fn a_new_reason_replaces_the_old_status_lines() {
+        let long = "word ".repeat(usize::from(DEFAULT_COLS) / 2);
+        let mut term = TerminalProvider::waiting(
+            SurfaceId(9),
+            Target::namespace("ns"),
+            "t1".into(),
+            None,
+            &long,
+            DEFAULT_CELL_SIZE,
+        );
+        let text = |term: &TerminalProvider| -> Vec<String> {
+            let screen = term.cell_screen().unwrap();
+            (0..screen.rows)
+                .map(|r| {
+                    screen
+                        .row(r)
+                        .iter()
+                        .filter_map(|c| char::from_u32(c.content).filter(|&ch| ch != '\0'))
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect()
+        };
+        let rows = text(&term);
+        assert!(
+            rows.iter().filter(|r| !r.is_empty()).count() > 1,
+            "{rows:?}"
+        );
+        term.wait("attaching");
+        let rows = text(&term);
+        assert_eq!(rows.last().map(String::as_str), Some("attaching"));
+        assert!(
+            rows[..rows.len() - 1].iter().all(String::is_empty),
+            "the old reason's rows are gone: {rows:?}"
+        );
     }
 
     #[test]
