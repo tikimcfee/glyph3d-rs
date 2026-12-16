@@ -2,16 +2,21 @@
 # Atomically install Stage.
 #
 # Usage:
-#   tools/stage-install.sh [--no-build] [--uninstall]
+#   tools/stage-install.sh [--no-build] [--uninstall] [--sign <ID|auto|->] [--termd-bin PATH | --without-termd]
 #
-# What it installs (default prefix: ~/.local):
-#   $G3D_PREFIX/bin/glyph3d-stage   Stage
-#   $G3D_PREFIX/bin/stagectl        Control a running Stage from a shell
-#   $G3D_PREFIX/bin/g3d-stage       Start Stage detached (--fg, --installed)
-#   $G3D_PREFIX/share/glyph3d/      Glyph atlas, fonts, user guide, and BUILD stamp
-#   Linux: a desktop entry
+# What it installs:
+#   Linux (default prefix: ~/.local):
+#     $G3D_PREFIX/bin/glyph3d-stage   Stage
+#     $G3D_PREFIX/bin/stagectl        Control a running Stage from a shell
+#     $G3D_PREFIX/bin/g3d-stage       Start Stage detached (--fg, --installed)
+#     $G3D_PREFIX/share/glyph3d/      Glyph atlas, fonts, user guide, and BUILD stamp
+#     $G3D_PREFIX/share/applications/ Desktop entry
+#   macOS (default app dir: ~/Applications, CLI shims in ~/.local/bin):
+#     ${G3D_APP_DIR:-~/Applications}/Glyph3D Stage.app   Self-contained signed app bundle
+#     $G3D_BIN_DIR/g3d-stage                             Launch via `open -a` (--fg, --installed)
+#     $G3D_BIN_DIR/stagectl                              Symlink to bundled stagectl
 #
-# Every file is written beside its destination and atomically renamed into place so any
+# Every target is staged beside its destination and atomically swapped into place so any
 # currently running Stage instance keeps using the binary it started with untouched.
 
 set -euo pipefail
@@ -21,13 +26,48 @@ DO_BUILD=1
 BINS=(glyph3d-stage stagectl)
 DESKTOP_APPS=(glyph3d-stage)
 UNINSTALL=0
+SIGN_ARG=""
+TERMD_BIN_ARG=""
+WITHOUT_TERMD=0
+
+print_help() {
+    awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "${BASH_SOURCE[0]}"
+}
+
+require_value() {
+    if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: $1 requires a value (see --help)" >&2
+        exit 1
+    fi
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build) DO_BUILD=0; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
+        --sign)
+            require_value "$@"
+            SIGN_ARG="$2"
+            shift 2
+            ;;
+        --sign=*)
+            SIGN_ARG="${1#*=}"
+            require_value "--sign" "$SIGN_ARG"
+            shift
+            ;;
+        --termd-bin)
+            require_value "$@"
+            TERMD_BIN_ARG="$2"
+            shift 2
+            ;;
+        --termd-bin=*)
+            TERMD_BIN_ARG="${1#*=}"
+            require_value "--termd-bin" "$TERMD_BIN_ARG"
+            shift
+            ;;
+        --without-termd) WITHOUT_TERMD=1; shift ;;
         -h|--help)
-            sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            print_help
             exit 0
             ;;
         *)
@@ -44,6 +84,10 @@ case "$OS" in
         BIN_DIR="${G3D_BIN_DIR:-$PREFIX/bin}"
         SHARE_DIR="$PREFIX/share/glyph3d"
         DESKTOP_DIR="$PREFIX/share/applications"
+        APP_DIR="${G3D_APP_DIR:-$HOME/Applications}"
+        APP_NAME="Glyph3D Stage"
+        APP="$APP_DIR/$APP_NAME.app"
+        LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         ;;
     *)
         echo "error: tools/stage-install.sh supports macOS and Linux, not $OS" >&2
@@ -54,10 +98,16 @@ esac
 if [[ "$UNINSTALL" -eq 1 ]]; then
     rm -f "$BIN_DIR/g3d-stage" "${BINS[@]/#/$BIN_DIR/}"
     rm -rf "$SHARE_DIR"
-    if [[ "$OS" == Linux ]]; then
+    if [[ "$OS" == Darwin ]]; then
+        if [[ -d "$APP" && -x "$LSREG" ]]; then
+            "$LSREG" -u "$APP" >/dev/null 2>&1 || true
+        fi
+        rm -rf "$APP"
+        echo "==> Uninstalled $APP and Stage CLI shims from $BIN_DIR. Saved state and running daemons left untouched."
+    else
         for app in "${DESKTOP_APPS[@]}"; do rm -f "$DESKTOP_DIR/$app.desktop"; done
+        echo "==> Uninstalled Stage binaries and $SHARE_DIR. Saved state and running daemons left untouched."
     fi
-    echo "==> Uninstalled Stage binaries and $SHARE_DIR. Saved state and running daemons left untouched."
     exit 0
 fi
 
@@ -80,6 +130,91 @@ write_over() {
     chmod "$mode" "$dst.new"
     mv -f "$dst.new" "$dst"
 }
+
+if [[ "$OS" == Darwin ]]; then
+    bundle_args=()
+    if [[ "$DO_BUILD" -eq 0 ]]; then
+        bundle_args+=(--no-build)
+    fi
+    if [[ -n "$SIGN_ARG" ]]; then
+        bundle_args+=(--sign "$SIGN_ARG")
+    elif [[ -n "${G3D_CODESIGN_IDENTITY:-}" ]]; then
+        bundle_args+=(--sign "$G3D_CODESIGN_IDENTITY")
+    fi
+    if [[ -n "$TERMD_BIN_ARG" ]]; then
+        bundle_args+=(--termd-bin "$TERMD_BIN_ARG")
+    fi
+    if [[ "$WITHOUT_TERMD" -eq 1 ]]; then
+        bundle_args+=(--without-termd)
+    fi
+
+    "$REPO_ROOT/tools/stage-macos-bundle.sh" ${bundle_args[@]+"${bundle_args[@]}"}
+
+    BUILT="$REPO_ROOT/target/bundle/$APP_NAME.app"
+    if [[ ! -d "$BUILT" ]]; then
+        echo "error: expected built bundle at $BUILT" >&2
+        exit 1
+    fi
+
+    echo "==> Installing $APP..."
+    mkdir -p "$APP_DIR" "$BIN_DIR"
+    STAGE_NEW="$APP_DIR/.$APP_NAME.app.new"
+    STAGE_OLD="$APP_DIR/.$APP_NAME.app.old"
+    rm -rf "$STAGE_NEW" "$STAGE_OLD"
+    /usr/bin/ditto "$BUILT" "$STAGE_NEW"
+    if [[ -e "$APP" ]]; then
+        mv "$APP" "$STAGE_OLD"
+    fi
+    if mv "$STAGE_NEW" "$APP"; then
+        rm -rf "$STAGE_OLD"
+    else
+        if [[ -e "$STAGE_OLD" ]]; then
+            mv "$STAGE_OLD" "$APP" || true
+        fi
+        exit 1
+    fi
+
+    # Tell LaunchServices immediately so Spotlight and `open -a` see this copy.
+    if [[ -x "$LSREG" ]]; then
+        "$LSREG" -f "$APP" >/dev/null 2>&1 || true
+    fi
+
+    write_over 0755 "$BIN_DIR/g3d-stage" <<EOF
+#!/bin/sh
+# g3d-stage: open Glyph3D Stage. Written by tools/stage-install.sh.
+APP="$APP"
+case "\${1:-}" in
+    --installed) echo "\$APP"; cat "\$APP/Contents/Resources/BUILD"; exit 0 ;;
+    --fg) shift; exec "\$APP/Contents/MacOS/glyph3d-stage" "\$@" ;;
+    -h|--help) exec "\$APP/Contents/MacOS/glyph3d-stage" --help ;;
+    "") exec /usr/bin/open -a "\$APP" ;;
+    *) exec /usr/bin/open -n -a "\$APP" --args "\$@" ;;
+esac
+EOF
+    ln -sfn "$APP/Contents/MacOS/stagectl" "$BIN_DIR/stagectl"
+
+    echo "==> Installed Stage: $STAMP"
+    echo "    app:      $APP"
+    echo "    commands: $BIN_DIR/g3d-stage, $BIN_DIR/stagectl"
+    if [[ -e "$BIN_DIR/glyph3d-native" ]]; then
+        echo "note: $BIN_DIR/glyph3d-native is an older build (it ran the wall); Stage doesn't use it. Remove it once nothing starts it."
+    fi
+    if [[ -e "$BIN_DIR/glyph3d-stage" ]]; then
+        echo "note: $BIN_DIR/glyph3d-stage is an older loose binary from before the .app bundle install; use g3d-stage or remove it."
+    fi
+
+    case ":$PATH:" in
+        *":$BIN_DIR:"*) ;;
+        *) echo "    note: $BIN_DIR is not on this shell's PATH" ;;
+    esac
+
+    if [[ -x "$APP/Contents/MacOS/g3d-termd" ]]; then
+        echo "    g3d-termd: $APP/Contents/MacOS/g3d-termd (bundled)"
+    else
+        echo "    WARNING: g3d-termd was not bundled (--without-termd); Stage terminals require g3d-termd on PATH or G3D_TERMD_BIN"
+    fi
+    exit 0
+fi
 
 if [[ "$DO_BUILD" -eq 1 ]]; then
     echo "==> Building release binaries (${BINS[*]})..."
@@ -115,14 +250,12 @@ fi
 
 printf '%s\n' "$BUILD_TEXT" | write_over 0644 "$SHARE_DIR/BUILD"
 
-if [[ "$OS" == Linux ]]; then
-    for app in "${DESKTOP_APPS[@]}"; do
-        sed -E "s#^((Try)?Exec)=$app\$#\\1=$BIN_DIR/$app#" "$REPO_ROOT/tools/linux/$app.desktop" \
-            | write_over 0644 "$DESKTOP_DIR/$app.desktop"
-    done
-    command -v update-desktop-database >/dev/null 2>&1 \
-        && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-fi
+for app in "${DESKTOP_APPS[@]}"; do
+    sed -E "s#^((Try)?Exec)=$app\$#\\1=$BIN_DIR/$app#" "$REPO_ROOT/tools/linux/$app.desktop" \
+        | write_over 0644 "$DESKTOP_DIR/$app.desktop"
+done
+command -v update-desktop-database >/dev/null 2>&1 \
+    && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 
 write_over 0755 "$BIN_DIR/g3d-stage" <<EOF
 #!/bin/sh

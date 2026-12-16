@@ -34,8 +34,9 @@ cargo run --release -p glyph-host --bin glyph3d-stage
 tools/stage-install.sh --uninstall
 ```
 
-- `tools/stage-install.sh` installs under `$G3D_PREFIX` (default `~/.local`): binaries in `bin/` and atlas, fonts, `BUILD`, and `stage-guide.md` in `share/glyph3d/`.
-- Stage terminals require `g3d-termd` on `PATH` (or pointed to by `G3D_TERMD_BIN`).
+- On **Linux**, `tools/stage-install.sh` installs under `$G3D_PREFIX` (default `~/.local`): binaries in `bin/`, atlas, fonts, `BUILD`, and `stage-guide.md` in `share/glyph3d/`, and a desktop entry in `share/applications/`.
+- On **macOS**, `tools/stage-install.sh` builds and atomically installs a self-contained `~/Applications/Glyph3D Stage.app` bundle (override target directory with `G3D_APP_DIR`) containing `glyph3d-stage`, `stagectl`, bundled `g3d-termd` (and sibling `g3d` if present), atlas, fonts, icon, and this guide, registers it with LaunchServices, and installs `g3d-stage` and a `stagectl` symlink in `$G3D_BIN_DIR` (default `~/.local/bin`). To build a portable Apple Silicon `.dmg` for distribution, run `tools/stage-macos-bundle.sh --portable --dmg` (pass `--notarize <keychain-profile>` to notarize and staple both `.app` and `.dmg`).
+- Stage terminals require `g3d-termd` (bundled inside `Glyph3D Stage.app` on macOS, or on `PATH` / `G3D_TERMD_BIN` on Linux).
 - **Primary modifier (`Mod`)**: Defaults to `Super` on Linux and `Cmd` on macOS. Pass `--stage-mod ctrl-alt` (or switch **Primary Modifier** in Settings) on desktop environments that intercept `Super` shortcuts.
 
 ### Runtime Files & Environment

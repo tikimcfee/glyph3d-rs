@@ -1,5 +1,6 @@
 //! `glyph3d-stage`: the Stage window host. Flags and environment in, [`run_stage`] out.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -84,8 +85,30 @@ impl Args {
     }
 }
 
+/// Strip macOS LaunchServices process serial number flags (`-psn_*`) injected when launched
+/// from Finder, Spotlight, or `open -a`, preserving `argv[0]` and every other argument.
+fn filter_launch_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let mut out = Vec::new();
+    if let Some(program) = iter.next() {
+        out.push(program);
+    }
+    for arg in iter {
+        if arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
 fn main() -> ExitCode {
-    let mut opts = Args::parse().into_options(|key| std::env::var(key).ok());
+    let args = filter_launch_args(std::env::args_os());
+    let mut opts = Args::parse_from(args).into_options(|key| std::env::var(key).ok());
     opts.log_path = init_stage_logging(&opts.termd_ns, opts.log_path.as_deref()).log_path;
     match run_stage(opts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -103,7 +126,7 @@ mod tests {
     use super::*;
 
     fn options(args: &[&str], env: &[(&str, &str)]) -> StageOptions {
-        let args = std::iter::once("glyph3d-stage").chain(args.iter().copied());
+        let args = filter_launch_args(std::iter::once("glyph3d-stage").chain(args.iter().copied()));
         Args::try_parse_from(args).unwrap().into_options(|key| {
             env.iter()
                 .find(|(k, _)| *k == key)
@@ -157,6 +180,35 @@ mod tests {
         let o = options(&["--stage-mod", "ctrl-alt"], &[]);
         assert_eq!(o.wm_mod, StageModKey::CtrlAlt);
         assert!(Args::try_parse_from(["glyph3d-stage", "--stage-mod", "hyper"]).is_err());
+    }
+
+    #[test]
+    fn macos_launch_services_psn_args_are_ignored() {
+        let bare = options(&["-psn_0_123456"], &[]);
+        assert_eq!(
+            format!("{bare:?}"),
+            format!("{:?}", StageOptions::default())
+        );
+
+        let combined = options(
+            &[
+                "-psn_0_123456",
+                "--stage-ns",
+                "work",
+                "--stage-perspective",
+                "--stage-mod",
+                "ctrl-alt",
+                "-psn_0_999999",
+            ],
+            &[],
+        );
+        assert_eq!(combined.termd_ns, "work");
+        assert!(combined.initial_perspective);
+        assert_eq!(combined.wm_mod, StageModKey::CtrlAlt);
+        assert!(combined.wm_mod_explicit);
+
+        // Unrelated invalid short flags (including bare `-psn`) still fail clap parsing.
+        assert!(Args::try_parse_from(filter_launch_args(["glyph3d-stage", "-psn"])).is_err());
     }
 
     fn render_stage_cli_table() -> String {
