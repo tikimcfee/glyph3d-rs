@@ -30,8 +30,7 @@ use glyph_compose::{
 };
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{
-    CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceInput,
-    SurfaceMessage, WmEvent,
+    CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
     build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
@@ -40,15 +39,15 @@ use glyph_ui::{
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
-    NavigationMode, OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction,
-    WmEffect, WmState, WorkspaceId,
+    OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState,
+    WorkspaceId,
 };
 use term_cells::Screen;
 use term_session::{DaemonEvent, TermInfo};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
 use crate::anim::WindowAnimator;
@@ -62,10 +61,9 @@ use crate::dock::{
     collect_dock_surfaces, dock_layer_layout, provider_kind_badge,
     sync_output_dock_and_minimap_layers, DockAction, DockController,
 };
-use crate::drag::{DragController, DragCursorHint};
+use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
 use crate::input::{
-    apply_alt_orbit_drag, hit_popup_region, key_event_to_surface_input, mouse_button_from_winit,
     HostKeyCommand, HoverOwner, HudHitRegion, ModifierTracker, PointerRouter, PopupHitRegion,
 };
 use crate::keybinds::{KeybindAction, KeybindRegistry};
@@ -77,14 +75,10 @@ use crate::live_config::{
 };
 use crate::metrics::{
     FramePhases, InspectInputs, InspectTelemetry, StageDiagnostics, StageMetrics,
-    NOTICE_ACTION_WARN_COLOR,
 };
-use crate::palette::{
-    parse_palette_hit, running_app_command, CommandPalette, PaletteCommand, PaletteOutcome,
-};
+use crate::palette::{running_app_command, CommandPalette, PaletteCommand, PaletteOutcome};
 use crate::plugin::{PluginConfig, PluginFileWatcher, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
-use crate::providers::repo_scene::resolve_default_repo_dir;
 use crate::providers::terminal::{nested_wayland_terminal_env, resolve_bus_stream_socket};
 use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
 use crate::providers::{

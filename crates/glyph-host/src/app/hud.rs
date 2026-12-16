@@ -220,15 +220,6 @@ impl StageApp {
         }
     }
 
-    pub(super) fn dock_hit_region_for(&self, output_id: OutputId) -> Option<(Rect2D, UiDrawList)> {
-        let ids = self.output_huds.get(&output_id)?;
-        let regions = self.hud_hit_regions.get(&output_id)?;
-        regions
-            .iter()
-            .find(|r| r.layer_id == ids.dock)
-            .map(|r| (r.rect, r.draw_list.clone()))
-    }
-
     pub(super) fn apply_dock_actions(
         &mut self,
         event_loop: &ActiveEventLoop,

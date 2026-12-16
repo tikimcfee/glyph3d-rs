@@ -765,9 +765,9 @@ pub(super) fn collect_hidden_terminal_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::input::is_modifier_key_code;
     use crate::app::tests::ScratchDir;
     use crate::app::wayland::format_exited_app_detail;
+    use crate::keybinds::is_modifier_keycode;
 
     #[test]
     fn remote_terminal_with_matching_title_receives_no_local_agent_badge_or_palette_jump() {
@@ -857,8 +857,8 @@ mod tests {
             "REPO ERR: no atlas"
         );
         assert_eq!(repo_error_notice_label("unexpected failure"), "REPO ERR");
-        assert!(is_modifier_key_code(Some(KeyCode::SuperLeft)));
-        assert!(!is_modifier_key_code(Some(KeyCode::KeyB)));
+        assert!(is_modifier_keycode(KeyCode::SuperLeft));
+        assert!(!is_modifier_keycode(KeyCode::KeyB));
 
         let exited = ExitedApp {
             pid: 9999,
