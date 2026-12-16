@@ -206,7 +206,8 @@ impl TerminalDirectory {
 
     /// Lists every local group (idempotent): scans the termd socket directory now, then follows
     /// it, watching each group as its daemon's socket appears. A group found this way whose
-    /// socket goes leaves the snapshot; one asked for by [`Self::watch`] stays, `Down`. Works
+    /// socket goes leaves the snapshot; one asked for by [`Self::watch`], [`Self::spawn`] or
+    /// [`Self::attach`] stays, `Down`. Works
     /// when the socket directory does not exist yet. `dir` names the socket directory, as in
     /// `scan_local_namespaces` (`None`: the standard one).
     pub fn watch_local_groups(&self, dir: Option<&Path>) {
@@ -392,7 +393,11 @@ impl TerminalDirectory {
 
     fn request(&self, target: &Target, job: Job) -> Ticket {
         let key = target.clone();
-        watch(&self.shared, &key);
+        match job {
+            // Whoever holds a terminal there is told when its group goes, and gets it back.
+            Job::Session(_) => self.watch(&key),
+            _ => watch(&self.shared, &key),
+        }
         let ticket = {
             let mut st = self.shared.lock();
             st.next_ticket += 1;

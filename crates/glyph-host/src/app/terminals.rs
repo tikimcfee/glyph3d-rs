@@ -693,8 +693,6 @@ impl StageApp {
             self.screens.mark_redraw_all();
             return;
         }
-        // A window keeps its group listed (down) if the daemon later ends.
-        self.terms.dir.watch(&target);
         match self.open_listed_terminal(&target, &termd_id, true) {
             Some((win_id, sid)) => {
                 tracing::info!(

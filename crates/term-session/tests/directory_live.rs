@@ -764,6 +764,14 @@ fn a_hosts_groups_follow_what_it_serves_and_go_with_its_link() {
     // Link down: the host serves nothing.
     dir.set_remote_groups(&sock, "box", &[]);
     until(&dir, &wakes, "all gone", |s| s.namespaces.is_empty());
+
+    // A group someone holds a terminal of stays, down, when its host goes; the other leaves.
+    dir.set_remote_groups(&sock, "box", &["agents".into(), "tests".into()]);
+    dir.attach(&a, "t1");
+    dir.set_remote_groups(&sock, "box", &[]);
+    until(&dir, &wakes, "agents down, tests gone", |s| {
+        is_down(s, &a) && state(s, &b).is_none()
+    });
 }
 
 #[test]
