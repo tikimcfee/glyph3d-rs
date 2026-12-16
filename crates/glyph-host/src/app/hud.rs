@@ -125,95 +125,39 @@ impl StageApp {
             .map_or(1600.0, |o| o.logical_size.0);
         let (dock_anchor, dock_size, dock_excl) = dock_layer_layout(self.dock.config(), viewport_w);
 
-        let before = self.wm.layers.len();
-        self.wm.dispatch(WmAction::AddLayerSurface {
-            output: output_id,
-            surface: dock_surface,
-            layer: LayerZ::Top,
-            anchor: dock_anchor,
-            size: dock_size,
-            margin: [0.0; 4],
-            exclusive_zone: dock_excl,
-            keyboard: KeyboardInteractivity::None,
-        });
-        self.wm.dispatch(WmAction::AddLayerSurface {
-            output: output_id,
-            surface: minimap_surface,
-            layer: LayerZ::Overlay,
-            anchor: LayerAnchor {
+        let dock = self.wm.add_layer_surface(
+            output_id,
+            dock_surface,
+            LayerZ::Top,
+            dock_anchor,
+            dock_size,
+            [0.0; 4],
+            dock_excl,
+            KeyboardInteractivity::None,
+        );
+        let minimap = self.wm.add_layer_surface(
+            output_id,
+            minimap_surface,
+            LayerZ::Overlay,
+            LayerAnchor {
                 top: false,
                 bottom: true,
                 left: false,
                 right: true,
             },
-            size: (240.0, 128.0),
-            margin: [0.0, 12.0, 12.0, 0.0],
-            exclusive_zone: 0.0,
-            keyboard: KeyboardInteractivity::None,
-        });
-
-        // Locate layer IDs created by `WmState::dispatch`, or register directly on Stage 0 where
-        // `WmAction::AddLayerSurface` is still a stub.
-        let mut dock_id = self
-            .wm
-            .layers
-            .values()
-            .find(|l| l.output == output_id && l.surface == dock_surface)
-            .map(|l| l.id);
-        let mut minimap_id = self
-            .wm
-            .layers
-            .values()
-            .find(|l| l.output == output_id && l.surface == minimap_surface)
-            .map(|l| l.id);
-
-        if self.wm.layers.len() == before || dock_id.is_none() || minimap_id.is_none() {
-            let d_id = dock_id.unwrap_or_else(|| self.alloc_layer_id());
-            let map_id = minimap_id.unwrap_or_else(|| self.alloc_layer_id());
-            self.wm.layers.insert(
-                d_id,
-                LayerSurface {
-                    id: d_id,
-                    surface: dock_surface,
-                    output: output_id,
-                    layer: LayerZ::Top,
-                    anchor: dock_anchor,
-                    size: dock_size,
-                    margin: [0.0; 4],
-                    exclusive_zone: dock_excl,
-                    keyboard: KeyboardInteractivity::None,
-                    visible: true,
-                },
+            (240.0, 128.0),
+            [0.0, 12.0, 12.0, 0.0],
+            0.0,
+            KeyboardInteractivity::None,
+        );
+        let (Some(dock), Some(minimap)) = (dock, minimap) else {
+            tracing::error!(
+                ?output_id,
+                "no dock for an output the window manager doesn't have"
             );
-            self.wm.layers.insert(
-                map_id,
-                LayerSurface {
-                    id: map_id,
-                    surface: minimap_surface,
-                    output: output_id,
-                    layer: LayerZ::Overlay,
-                    anchor: LayerAnchor {
-                        top: false,
-                        bottom: true,
-                        left: false,
-                        right: true,
-                    },
-                    size: (240.0, 128.0),
-                    margin: [0.0, 12.0, 12.0, 0.0],
-                    exclusive_zone: 0.0,
-                    keyboard: KeyboardInteractivity::None,
-                    visible: self.dock.config().minimap_visible,
-                },
-            );
-            self.wm.relayout_all();
-            dock_id = Some(d_id);
-            minimap_id = Some(map_id);
-        }
-
-        let ids = OutputHudIds {
-            dock: dock_id.expect("dock layer id"),
-            minimap: minimap_id.expect("minimap layer id"),
+            return;
         };
+        let ids = OutputHudIds { dock, minimap };
         sync_output_dock_and_minimap_layers(
             &mut self.wm,
             ids.dock,

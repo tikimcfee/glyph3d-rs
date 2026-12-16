@@ -35,9 +35,8 @@ use glyph_ui::{
     DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
-    CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
-    OutputId, Rect2D, SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState,
-    WorkspaceId,
+    CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurfaceId, LayerZ, OutputId, Rect2D,
+    SplitPlacement, SurfaceId, WindowId, WindowSpec, WmAction, WmEffect, WmState, WorkspaceId,
 };
 use term_session::{Snapshot, TermInfo, TerminalDirectory, Ticket};
 use winit::application::ApplicationHandler;
