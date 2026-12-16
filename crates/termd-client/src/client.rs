@@ -651,6 +651,25 @@ struct Shared {
 }
 
 impl Shared {
+    /// Marks the connection closed by this client and shuts its sockets, which ends the reader and
+    /// wakes callers waiting out a reconnect. The flag is set under the `reader_ctl` lock, so a
+    /// dial in progress either sees it or has its socket shut here.
+    fn shut_down(&self) {
+        let ctl = self.reader_ctl.lock();
+        self.closed_by_client.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = ctl {
+            if let Some(stream) = guard.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        self.conn_cv.notify_all();
+        if let Ok(mut guard) = self.writer.lock() {
+            if let Some(stream) = guard.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
     fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms.load(Ordering::Relaxed).max(1))
     }
@@ -1107,20 +1126,7 @@ impl TermdHandle {
 
     /// Immediately closes this client connection without waiting for [`Termd`] to drop.
     pub fn close(&self) {
-        if let Ok(mut guard) = self.shared.reader_ctl.lock() {
-            self.shared.closed_by_client.store(true, Ordering::SeqCst);
-            if let Some(stream) = guard.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        } else {
-            self.shared.closed_by_client.store(true, Ordering::SeqCst);
-        }
-        self.shared.conn_cv.notify_all();
-        if let Ok(mut guard) = self.shared.writer.lock() {
-            if let Some(stream) = guard.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
+        self.shared.shut_down();
         fail_all_pending(&self.shared, false, None, "client closed", true);
     }
 
@@ -1326,26 +1332,7 @@ impl std::ops::Deref for Termd {
 
 impl Drop for Termd {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.handle.shared.reader_ctl.lock() {
-            self.handle
-                .shared
-                .closed_by_client
-                .store(true, Ordering::SeqCst);
-            if let Some(stream) = guard.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        } else {
-            self.handle
-                .shared
-                .closed_by_client
-                .store(true, Ordering::SeqCst);
-        }
-        self.handle.shared.conn_cv.notify_all();
-        if let Ok(mut guard) = self.handle.shared.writer.lock() {
-            if let Some(stream) = guard.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
+        self.handle.shared.shut_down();
         if let Some(join) = self.reader_thread.take() {
             let _ = join.join();
         }
