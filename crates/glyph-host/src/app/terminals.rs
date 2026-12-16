@@ -1060,7 +1060,7 @@ pub(super) fn group_entries(
                 title: group_key(target),
                 subtitle: match (down, target) {
                     (None, _) => format!("{count}"),
-                    (Some(why), Target::BusStream { .. }) => format!("down: {why}"),
+                    (Some(_), Target::BusStream { .. }) => "not reachable".to_owned(),
                     (Some(_), _) => "not running".to_owned(),
                 },
                 open: down.is_none(),

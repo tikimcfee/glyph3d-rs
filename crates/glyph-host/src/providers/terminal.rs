@@ -788,7 +788,8 @@ impl SurfaceProvider for TerminalProvider {
                     }
                 }
 
-                kept = self.closing;
+                // The session blanks its screen while it reconnects; the window keeps the last one.
+                kept = self.closing || matches!(session.conn_state(), PanelConnState::Reconnecting);
                 let gen = session.screen().generation;
                 if !kept && lost.is_none() && gen != self.last_screen_gen {
                     self.cached_screen = Arc::new(session.screen().clone());
