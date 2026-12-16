@@ -32,6 +32,18 @@ pub(crate) const HIT_NEXT: &str = "tour:next";
 pub(crate) const HIT_CLOSE: &str = "close_template:stage-tour";
 /// Total number of walkthrough steps.
 pub(crate) const TOUR_STEP_COUNT: usize = 6;
+/// Fixed width of the anchored HUD tour card (logical px).
+const TOUR_CARD_WIDTH: f32 = 480.0;
+/// Horizontal padding inside the tour card (logical px).
+const TOUR_CARD_PAD_X: f32 = 14.0;
+/// Usable inner width inside the tour card (logical px).
+const TOUR_CARD_INNER_W: f32 = TOUR_CARD_WIDTH - 2.0 * TOUR_CARD_PAD_X;
+const TOUR_HEADER_FONT_PX: f32 = 13.0;
+const TOUR_BODY_FONT_PX: f32 = 12.0;
+const TOUR_STATUS_FONT_PX: f32 = 11.0;
+const TOUR_BTN_FONT_PX: f32 = 11.0;
+const TOUR_BTN_PAD_X: f32 = 8.0;
+const TOUR_BTN_GAP: f32 = 6.0;
 
 /// Definition of one interactive tour step.
 #[derive(Clone, Copy, Debug)]
@@ -47,10 +59,10 @@ pub(crate) const TOUR_STEPS: [TourStep; TOUR_STEP_COUNT] = [
         number: 1,
         title: "Groups & Fleet",
         lines: &[
-            "Live g3d-termd namespaces appear as Groups in the Dock (Mod+B),",
-            "across local and linked fleet hosts.",
-            "Click any terminal to jump or re-open; offline groups keep",
-            "their last screen until they reconnect.",
+            "Live g3d-termd namespaces appear as Groups in the Dock",
+            "(Mod+B), across local and linked fleet hosts.",
+            "Click any terminal to jump or re-open; offline groups",
+            "keep their last screen until they reconnect.",
         ],
         try_label: "Show Dock",
     },
@@ -58,20 +70,20 @@ pub(crate) const TOUR_STEPS: [TourStep; TOUR_STEP_COUNT] = [
         number: 2,
         title: "Splits & CWD",
         lines: &[
-            "Mod+T opens a new terminal; Mod+D splits right and",
+            "Mod+T opens a terminal; Mod+D splits right and",
             "Mod+Shift+D splits down inside the current viewport.",
-            "Splits inherit the focused terminal's CWD and revert the",
-            "column cleanly when closed.",
+            "Splits inherit the focused terminal's CWD and revert",
+            "the column cleanly when closed.",
         ],
-        try_label: "Show Split Commands",
+        try_label: "Split Commands",
     },
     TourStep {
         number: 3,
         title: "Fit-All & 3D Camera",
         lines: &[
-            "Mod+O opens Overview, Mod+G fits all columns at once, and",
-            "Mod+3 tilts into 3D Perspective (Alt+Drag orbits, Alt+Wheel zooms).",
-            "Mod+0 resets the camera. Try pressing Mod+G or Mod+3 now!",
+            "Mod+O opens Overview, Mod+G fits all columns at once,",
+            "and Mod+3 tilts into 3D Perspective (Alt+Drag orbits,",
+            "Alt+Wheel zooms, Mod+0 resets). Try Mod+G or Mod+3!",
         ],
         try_label: "Toggle Fit-All",
     },
@@ -79,10 +91,10 @@ pub(crate) const TOUR_STEPS: [TourStep; TOUR_STEP_COUNT] = [
         number: 4,
         title: "Hide vs 2-Step Kill",
         lines: &[
-            "Mod+W hides a terminal window while keeping its PTY alive",
-            "under GROUPS in the Dock so nothing is lost.",
-            "Mod+X twice within 3 s arms hazard stripes and permanently",
-            "kills it; group stop also requires 2 steps.",
+            "Mod+W hides a terminal window while keeping its PTY",
+            "alive under GROUPS in the Dock so nothing is lost.",
+            "Mod+X twice in 3 s arms hazard stripes to permanently",
+            "kill it; group stop also requires 2 steps.",
         ],
         try_label: "Show Minimap",
     },
@@ -90,8 +102,8 @@ pub(crate) const TOUR_STEPS: [TourStep; TOUR_STEP_COUNT] = [
         number: 5,
         title: "Fuzzy Settings & In-App Guide",
         lines: &[
-            "Mod+, opens floating Settings with fuzzy search across all",
-            "4 tabs and a live 4-modifier keybind recorder.",
+            "Mod+, opens floating Settings with fuzzy search across",
+            "all 4 tabs and a live 4-modifier keybind recorder.",
             "Esc steps back cleanly (recorder -> search -> Settings).",
             "Open the full Markdown Guide anytime from Mod+K.",
         ],
@@ -102,9 +114,9 @@ pub(crate) const TOUR_STEPS: [TourStep; TOUR_STEP_COUNT] = [
         title: "CLI & Agent Driving",
         lines: &[
             "Stage auto-binds control-<group>.sock and exports",
-            "GLYPH_STAGE_SOCKET into every terminal and app it spawns.",
-            "Drive Stage cleanly from any shell or agent with:",
-            "stagectl tree | wm | spawn term --split v | attach | agent stage",
+            "GLYPH_STAGE_SOCKET into spawned terminals and apps.",
+            "Drive Stage from any shell or agent with stagectl:",
+            "tree | wm | spawn term --split v | attach | agent stage",
         ],
         try_label: "Open Guide",
     },
@@ -141,8 +153,6 @@ pub(crate) struct TourState {
     overview_toggled_by_tour: bool,
     /// Tracks whether `[Try It]` on step 5 opened Settings so leaving can close it cleanly.
     settings_opened_by_tour: bool,
-    /// Tracks whether `[Try It]` on step 2 opened the Command Palette.
-    palette_opened_by_tour: bool,
 }
 
 impl TourState {
@@ -156,7 +166,6 @@ impl TourState {
             tried_current: false,
             overview_toggled_by_tour: false,
             settings_opened_by_tour: false,
-            palette_opened_by_tour: false,
         }
     }
 
@@ -200,7 +209,7 @@ impl TourState {
                     "kind": "text",
                     "text": format!("STEP {}/{}  {}", step.number, TOUR_STEP_COUNT, step.title),
                     "color": "$theme.accent",
-                    "font_px": 13.0,
+                    "font_px": TOUR_HEADER_FONT_PX,
                 },
                 {
                     "kind": "spacer",
@@ -220,7 +229,7 @@ impl TourState {
                             "kind": "text",
                             "text": "x",
                             "color": "$theme.text_muted",
-                            "font_px": 11.0,
+                            "font_px": TOUR_BTN_FONT_PX,
                         }
                     ]
                 }
@@ -233,7 +242,7 @@ impl TourState {
             "id": "tour_progress",
             "value": step.number.to_string(),
             "max": TOUR_STEP_COUNT.to_string(),
-            "width": 392.0,
+            "width": TOUR_CARD_INNER_W,
             "height": 4.0,
             "fill": "$theme.accent",
             "track": "$theme.bg_raised",
@@ -247,8 +256,8 @@ impl TourState {
                 "kind": "text",
                 "text": line,
                 "color": "$theme.text_primary",
-                "font_px": 12.0,
-                "max_width": 392.0,
+                "font_px": TOUR_BODY_FONT_PX,
+                "max_width": TOUR_CARD_INNER_W,
             }));
         }
         children.push(serde_json::json!({
@@ -265,8 +274,8 @@ impl TourState {
             "id": "tour_status",
             "text": self.status,
             "color": if self.tried_current { "$theme.ok" } else { "$theme.text_muted" },
-            "font_px": 11.0,
-            "max_width": 392.0,
+            "font_px": TOUR_STATUS_FONT_PX,
+            "max_width": TOUR_CARD_INNER_W,
         }));
 
         // Action buttons row.
@@ -314,7 +323,7 @@ impl TourState {
             "id": "tour_actions",
             "flow": "Row",
             "align": "Center",
-            "gap": 6.0,
+            "gap": TOUR_BTN_GAP,
             "children": buttons,
         }));
 
@@ -323,13 +332,18 @@ impl TourState {
             "title": "Stage Interactive Tour",
             "anchor": "top_right",
             "offset": [16.0, 48.0],
-            "width": { "Fixed": 424.0 },
+            "width": { "Fixed": TOUR_CARD_WIDTH },
             "root": {
                 "kind": "box",
                 "id": "tour_card",
                 "flow": "Column",
-                "width": { "Fixed": 424.0 },
-                "padding": { "top": 12.0, "right": 14.0, "bottom": 12.0, "left": 14.0 },
+                "width": { "Fixed": TOUR_CARD_WIDTH },
+                "padding": {
+                    "top": 12.0,
+                    "right": TOUR_CARD_PAD_X,
+                    "bottom": 12.0,
+                    "left": TOUR_CARD_PAD_X,
+                },
                 "gap": 8.0,
                 "bg": "$theme.bg_panel",
                 "border": "$theme.border_focused",
@@ -356,10 +370,6 @@ impl TourState {
                 open: false,
                 tab: None,
             });
-        }
-        if self.palette_opened_by_tour {
-            self.palette_opened_by_tour = false;
-            cmds.push(ControlCommand::TogglePalette { prefix: None });
         }
         cmds
     }
@@ -501,7 +511,6 @@ impl TourState {
                 }]
             }
             2 => {
-                self.palette_opened_by_tour = true;
                 self.status = "Palette filtered to Split commands (press Esc to close).".to_owned();
                 vec![ControlCommand::TogglePalette {
                     prefix: Some("Split Terminal".to_owned()),
@@ -510,7 +519,7 @@ impl TourState {
             3 => {
                 self.overview_toggled_by_tour = !self.overview_toggled_by_tour;
                 self.status = if self.overview_toggled_by_tour {
-                    "Fit-All Overview toggled! Click Try It again or Next to restore.".to_owned()
+                    "Fit-All active! Click Try It again or Next to restore.".to_owned()
                 } else {
                     "Returned from Fit-All Overview.".to_owned()
                 };
@@ -519,8 +528,7 @@ impl TourState {
                 }]
             }
             4 => {
-                self.status =
-                    "Minimap shown — live workspace overview without disturbing PTYs.".to_owned();
+                self.status = "Minimap shown — workspace strip visible, PTYs untouched.".to_owned();
                 vec![ControlCommand::PatchConfig {
                     patch: serde_json::json!({ "dock": { "minimap_visible": true } }),
                     persist: false,
@@ -529,7 +537,7 @@ impl TourState {
             5 => {
                 self.settings_opened_by_tour = !self.settings_opened_by_tour;
                 self.status = if self.settings_opened_by_tour {
-                    "Settings open — try typing to fuzzy-search all 4 tabs!".to_owned()
+                    "Settings open — type to fuzzy-search all 4 tabs!".to_owned()
                 } else {
                     "Settings closed.".to_owned()
                 };
@@ -539,9 +547,7 @@ impl TourState {
                 }]
             }
             6 => {
-                self.status =
-                    "Opened the User Guide to CLI, Agents & Tour. Click Finish when ready!"
-                        .to_owned();
+                self.status = "Guide opened to CLI, Agents & Tour. Click Finish!".to_owned();
                 vec![ControlCommand::SetGuideWindow {
                     open: true,
                     section: Some("CLI, Agents & Tour".to_owned()),
@@ -568,7 +574,7 @@ fn tour_button(
     serde_json::json!({
         "kind": "box",
         "id": id,
-        "padding": { "top": 4.0, "right": 8.0, "bottom": 4.0, "left": 8.0 },
+        "padding": { "top": 4.0, "right": TOUR_BTN_PAD_X, "bottom": 4.0, "left": TOUR_BTN_PAD_X },
         "bg": bg,
         "border": border,
         "border_width": 1.0,
@@ -579,7 +585,7 @@ fn tour_button(
                 "kind": "text",
                 "text": label,
                 "color": fg,
-                "font_px": 11.0,
+                "font_px": TOUR_BTN_FONT_PX,
             }
         ]
     })
@@ -970,6 +976,129 @@ mod tests {
                 "step {step} template JSON should stay compact ({} bytes)",
                 text.len()
             );
+        }
+    }
+
+    #[test]
+    fn leaving_step_2_after_try_it_does_not_reopen_command_palette() {
+        let mut t = TourState::new(2);
+        let try_eff = t.handle_event(&WmEvent::TemplateClicked {
+            id: TOUR_TEMPLATE_ID.to_owned(),
+            hit_id: HIT_TRY.to_owned(),
+        });
+        assert!(matches!(
+            try_eff.commands.as_slice(),
+            [ControlCommand::TogglePalette { prefix: Some(_) }]
+        ));
+
+        // User presses Esc to dismiss palette before clicking Next/Close — leaving Step 2 must
+        // NOT send `TogglePalette { prefix: None }`, which would re-open the dismissed palette.
+        let next_eff = t.handle_event(&WmEvent::TemplateClicked {
+            id: TOUR_TEMPLATE_ID.to_owned(),
+            hit_id: HIT_NEXT.to_owned(),
+        });
+        assert!(
+            !next_eff
+                .commands
+                .iter()
+                .any(|c| matches!(c, ControlCommand::TogglePalette { .. })),
+            "leaving step 2 must never toggle palette back open: {:?}",
+            next_eff.commands
+        );
+
+        let mut t2 = TourState::new(2);
+        let _ = t2.handle_event(&WmEvent::TemplateClicked {
+            id: TOUR_TEMPLATE_ID.to_owned(),
+            hit_id: HIT_TRY.to_owned(),
+        });
+        let shutdown = t2.shutdown_commands();
+        assert!(
+            !shutdown
+                .iter()
+                .any(|c| matches!(c, ControlCommand::TogglePalette { .. })),
+            "shutting down from step 2 must never toggle palette back open: {shutdown:?}"
+        );
+    }
+
+    #[test]
+    fn every_tour_step_fits_within_card_inner_width() {
+        // Matches `glyph_ui::draw::approx_text_width` (`TEXT_ADVANCE = 0.6`).
+        let text_w = |s: &str, px: f32| (s.chars().count() as f32) * px * 0.6;
+        let btn_w = |label: &str| text_w(label, TOUR_BTN_FONT_PX) + 2.0 * TOUR_BTN_PAD_X;
+
+        for step_num in 1..=TOUR_STEP_COUNT {
+            let mut t = TourState::new(step_num);
+            let step = t.step();
+
+            // Header row: badge + gap + [x] chip.
+            let header = format!("STEP {}/{}  {}", step.number, TOUR_STEP_COUNT, step.title);
+            let header_row_w =
+                text_w(&header, TOUR_HEADER_FONT_PX) + 8.0 + text_w("x", TOUR_BTN_FONT_PX) + 14.0;
+            assert!(
+                header_row_w <= TOUR_CARD_INNER_W,
+                "step {step_num} header overflows: {header_row_w:.1} > {TOUR_CARD_INNER_W}"
+            );
+
+            // Body lines.
+            for (idx, line) in step.lines.iter().enumerate() {
+                let w = text_w(line, TOUR_BODY_FONT_PX);
+                assert!(
+                    w <= TOUR_CARD_INNER_W,
+                    "step {step_num} body line {idx} overflows ({w:.1} > {TOUR_CARD_INNER_W}): {line:?}"
+                );
+            }
+
+            // Button row.
+            let mut button_labels = vec![format!("[Try It: {}]", step.try_label)];
+            if step_num > 1 {
+                button_labels.push("[Back]".to_owned());
+            }
+            button_labels.push(if t.is_last_step() {
+                "[Finish]".to_owned()
+            } else {
+                "[Next]".to_owned()
+            });
+            button_labels.push("[Close]".to_owned());
+            let buttons_w: f32 = button_labels.iter().map(|l| btn_w(l)).sum::<f32>()
+                + TOUR_BTN_GAP * (button_labels.len().saturating_sub(1) as f32);
+            assert!(
+                buttons_w <= TOUR_CARD_INNER_W,
+                "step {step_num} button row overflows ({buttons_w:.1} > {TOUR_CARD_INNER_W}): {button_labels:?}"
+            );
+
+            // Initial, Try-It, and live-event status strings.
+            let check_status = |label: &str, status: &str| {
+                let w = text_w(status, TOUR_STATUS_FONT_PX);
+                assert!(
+                    w <= TOUR_CARD_INNER_W,
+                    "step {step_num} {label} status overflows ({w:.1} > {TOUR_CARD_INNER_W}): {status:?}"
+                );
+            };
+            check_status("initial", t.status());
+            let _ = t.handle_event(&WmEvent::TemplateClicked {
+                id: TOUR_TEMPLATE_ID.to_owned(),
+                hit_id: HIT_TRY.to_owned(),
+            });
+            check_status("try_it", t.status());
+            let _ = t.handle_event(&WmEvent::OverviewChanged {
+                output: OutputId(1),
+                overview: true,
+            });
+            check_status("overview_on", t.status());
+            let _ = t.handle_event(&WmEvent::OverviewChanged {
+                output: OutputId(1),
+                overview: false,
+            });
+            check_status("overview_off", t.status());
+            let _ = t.handle_event(&WmEvent::ProjectionChanged {
+                output: OutputId(1),
+                projection: CameraProjection::Perspective,
+            });
+            check_status("perspective", t.status());
+            let _ = t.handle_event(&WmEvent::FocusChanged {
+                window: Some(WindowId(999)),
+            });
+            check_status("focus", t.status());
         }
     }
 }
