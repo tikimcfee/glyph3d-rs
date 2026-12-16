@@ -578,3 +578,24 @@ fn a_killed_holder_ends_the_namespace_and_its_sessions() {
         ids(s, &t) == Some(Vec::new())
     });
 }
+
+#[test]
+fn reattaching_a_terminal_just_detached_is_never_refused() {
+    let Some(scratch) = Scratch::new("reattach") else {
+        return;
+    };
+    let t = scratch.target("reattach");
+    let (dir, wakes) = directory();
+    let ticket = dir.spawn(&t, SpawnOptions::shell("a1", 80, 24));
+    let mut session = done(&dir, &wakes, ticket).expect("spawn");
+    // Hide then reopen at once. Input queued ahead of the drop's unsubscribe keeps it waiting
+    // while the attach runs on its own thread.
+    for round in 0..200 {
+        for _ in 0..16 {
+            session.input(b"\n").unwrap();
+        }
+        drop(session);
+        let ticket = dir.attach(&t, "a1");
+        session = done(&dir, &wakes, ticket).unwrap_or_else(|err| panic!("round {round}: {err}"));
+    }
+}

@@ -406,6 +406,10 @@ pub(crate) enum AsyncCmd {
     Unsubscribe {
         handle: u32,
     },
+    /// Answered once every command queued before it has been sent and replied to.
+    Barrier {
+        done: std::sync::mpsc::SyncSender<()>,
+    },
 }
 
 struct AsyncQueueState {
@@ -3663,6 +3667,9 @@ pub(crate) fn run_async_cmd_worker(termd: TermdHandle, queue: Arc<AsyncCmdQueue>
             AsyncCmd::Unsubscribe { handle } => {
                 active_pastes.remove(&handle);
                 let _ = termd.unsubscribe(handle);
+            }
+            AsyncCmd::Barrier { done } => {
+                let _ = done.try_send(());
             }
         }
     }
