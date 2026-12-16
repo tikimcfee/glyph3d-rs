@@ -49,7 +49,7 @@ pub(super) struct StageTerminals {
 impl StageTerminals {
     pub(super) fn new(namespace: &str, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let options = HubOptions {
-            client_name: "glyph-host-stage".to_owned(),
+            client_name: crate::TERMD_CLIENT_NAME.to_owned(),
             ..HubOptions::default()
         };
         Self {

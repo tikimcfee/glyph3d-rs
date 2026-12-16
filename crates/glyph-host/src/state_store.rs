@@ -131,9 +131,9 @@ pub fn sanitize_namespace(namespace: &str) -> String {
 }
 
 /// Stage's state directory, shared by layout state, session logs, crash reports, per-app logs
-/// and isolated browser profiles: `$XDG_STATE_HOME/glyph-stage`, else
-/// `$HOME/Library/Application Support/glyph-stage` (macOS) or `$HOME/.local/state/glyph-stage`,
-/// else `<temp_dir>/glyph-stage-uid-<euid>`.
+/// and isolated browser profiles: `$XDG_STATE_HOME/<APP_NAME>`, else
+/// `$HOME/Library/Application Support/<APP_NAME>` (macOS) or `$HOME/.local/state/<APP_NAME>`,
+/// else `<temp_dir>/<APP_NAME>-uid-<euid>` ([`crate::APP_NAME`]).
 #[must_use]
 pub fn stage_state_dir() -> PathBuf {
     stage_state_dir_from(
@@ -151,20 +151,21 @@ pub fn stage_state_dir_from(
     is_macos: bool,
 ) -> PathBuf {
     if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("glyph-stage");
+        return PathBuf::from(xdg).join(crate::APP_NAME);
     }
     if let Some(home) = home.filter(|v| !v.is_empty()) {
         let home = PathBuf::from(home);
         return if is_macos {
-            home.join("Library/Application Support/glyph-stage")
+            home.join("Library/Application Support")
+                .join(crate::APP_NAME)
         } else {
-            home.join(".local/state/glyph-stage")
+            home.join(".local/state").join(crate::APP_NAME)
         };
     }
     #[cfg(unix)]
-    let fallback = format!("glyph-stage-uid-{}", local_sock::current_euid());
+    let fallback = format!("{}-uid-{}", crate::APP_NAME, local_sock::current_euid());
     #[cfg(not(unix))]
-    let fallback = "glyph-stage".to_owned();
+    let fallback = crate::APP_NAME.to_owned();
     std::env::temp_dir().join(fallback)
 }
 

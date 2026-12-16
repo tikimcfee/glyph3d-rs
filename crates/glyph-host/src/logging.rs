@@ -3,7 +3,7 @@
 //!
 //! Zero background threads, zero polling timers:
 //! - Tees `tracing_subscriber` output to `stderr` (preserving terminal formatting) and a plain
-//!   non-ANSI log file (`$XDG_STATE_HOME/glyph-stage/stage-<ns>.log` by default, `0o700` dir,
+//!   non-ANSI log file (`$XDG_STATE_HOME/<APP_NAME>/stage-<ns>.log` by default, `0o700` dir,
 //!   `0o600` file, single-step boot rotation `> 5 MiB` -> `.log.1`, opt-out via
 //!   `--stage-log none` or `GLYPH_STAGE_LOG=none`).
 //! - Installs a panic hook that preserves `"Broken pipe"` suppression, captures
@@ -317,7 +317,7 @@ impl<'a> MakeWriter<'a> for FileMakeWriter {
 /// Initialize Stage's persistent session logger + crash hook.
 ///
 /// Tees `tracing_subscriber` output to `stderr` and the resolved plain non-ANSI log file
-/// (`--stage-log <PATH>` > `GLYPH_STAGE_LOG` > `$XDG_STATE_HOME/glyph-stage/stage-<ns>.log`).
+/// (`--stage-log <PATH>` > `GLYPH_STAGE_LOG` > `$XDG_STATE_HOME/<APP_NAME>/stage-<ns>.log`).
 /// Safe to call once at Stage startup; falls back gracefully to `stderr`-only if file opening fails.
 pub fn init_stage_logging(ns: &str, explicit_path: Option<&Path>) -> StageLogSession {
     let state_dir = stage_state_dir();

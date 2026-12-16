@@ -115,7 +115,7 @@ pub struct HubOptions {
 impl Default for HubOptions {
     fn default() -> Self {
         Self {
-            client_name: "glyph-stage".into(),
+            client_name: "term-session".into(),
             connect: ConnectOptions::default(),
             theme: Theme::default(),
             coalesce: CoalescePolicy::default(),

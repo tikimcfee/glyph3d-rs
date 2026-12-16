@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use term_session::{
-    Capture, CaptureFormat, HubOptions, NsState, Snapshot, SpawnOptions, Target,
-    TerminalDirectory, Ticket,
+    Capture, CaptureFormat, HubOptions, NsState, Snapshot, SpawnOptions, Target, TerminalDirectory,
+    Ticket,
 };
 use termd_client::{find_termd, subscribe_raw, ConnectOptions, Create, Event, Role, Termd};
 
@@ -658,5 +658,8 @@ fn capture_answers_through_take_captured_and_never_dials() {
     let reply = captured(dir.capture(&t, plain("c1"))).expect("capture");
     assert!(reply.text.contains("marker-42"));
     assert!(captured(dir.capture(&t, plain("nope"))).is_err());
-    assert!(dir.take_done().is_empty(), "captures never land in take_done");
+    assert!(
+        dir.take_done().is_empty(),
+        "captures never land in take_done"
+    );
 }

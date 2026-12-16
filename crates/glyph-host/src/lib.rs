@@ -28,6 +28,13 @@ pub mod terminal_plan;
 
 use std::path::PathBuf;
 
+/// Stage's name on disk: its folder under the state, cache and runtime directories and the
+/// prefix of its per-process files. Renaming Stage starts here and at [`TERMD_CLIENT_NAME`].
+pub const APP_NAME: &str = "glyph-stage";
+
+/// The client name Stage gives g3d-termd; `agent stage` (rmuxai `display_clients`) looks for it.
+pub const TERMD_CLIENT_NAME: &str = "glyph-host-stage";
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Primary modifier chord for WM keybindings (`--stage-mod`).

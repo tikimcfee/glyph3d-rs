@@ -19,12 +19,12 @@ use glyph_wm::SurfaceId;
 use super::pixels::{validate_frame, AckMode, PixelSurface, MAX_PIXEL_DIM};
 
 /// Default per-process SurfacePort socket inside the user's private `0o700` runtime directory
-/// (`$XDG_RUNTIME_DIR/glyph-stage/glyph-stage-<pid>-surface.sock` or `/tmp/glyph-stage-uid-<uid>/...`).
+/// (`<runtime dir>/<APP_NAME>-<pid>-surface.sock`, see `glyph_port::frame_ring::private_runtime_dir`).
 ///
 /// Fails explicitly if the private runtime directory cannot be verified or created rather than
 /// falling back to a shared world-writable `/tmp` path (which `SurfacePortServer::bind` refuses).
 pub fn default_surface_socket_path() -> Result<PathBuf, String> {
-    let file = format!("glyph-stage-{}-surface.sock", std::process::id());
+    let file = format!("{}-{}-surface.sock", crate::APP_NAME, std::process::id());
     glyph_port::frame_ring::private_runtime_dir().map(|dir| dir.join(file))
 }
 

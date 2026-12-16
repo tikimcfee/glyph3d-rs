@@ -582,7 +582,10 @@ impl WaylandManager {
             return Self::disabled();
         }
         let config = WaylandConfig {
-            socket_name: requested.map(str::to_owned),
+            socket_name: Some(requested.map_or_else(
+                || format!("{}-{}", crate::APP_NAME, std::process::id()),
+                str::to_owned,
+            )),
             output_size: (output_size.0.max(1), output_size.1.max(1)),
             output_scale: 1,
             advertise_dmabuf: dmabuf.is_some(),

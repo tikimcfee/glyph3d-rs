@@ -17,7 +17,7 @@
 //! 4. validates the staged ELF64/Mach-O 64 image bounds (plus a post-copy `fstat` race check)
 //!    before `dlopen`ing it with `RTLD_NOW | RTLD_LOCAL` and unlinks the staged file at once
 //!    (the mapping keeps the inode alive; the staged file is gone immediately even on `SIGKILL`,
-//!    while the empty `glyph-stage-plugins-<pid>` directory in `$TMPDIR` is removed on clean Drop);
+//!    while the empty `<APP_NAME>-plugins-<pid>` directory in `$TMPDIR` is removed on clean Drop);
 //! 5. validates the descriptor and runs three smoke invocations whose draw lists must pass
 //!    [`glyph_ui::validate_draw_list`] before the candidate replaces the active plugin.
 //!
@@ -920,7 +920,11 @@ mod unix_loader {
     }
 
     fn staging_dir() -> PathBuf {
-        std::env::temp_dir().join(format!("glyph-stage-plugins-{}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "{}-plugins-{}",
+            crate::APP_NAME,
+            std::process::id()
+        ))
     }
 
     /// Entries in the staging directory, read while no load is in flight.

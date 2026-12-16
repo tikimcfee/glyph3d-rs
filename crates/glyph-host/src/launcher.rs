@@ -171,7 +171,9 @@ fn default_cache_path_with_env(
     is_macos: bool,
 ) -> PathBuf {
     if let Some(xdg) = xdg_cache_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("glyph-stage").join("apps-v1.json");
+        return PathBuf::from(xdg)
+            .join(crate::APP_NAME)
+            .join("apps-v1.json");
     }
     if let Some(home) = home.filter(|v| !v.is_empty()) {
         let base = PathBuf::from(home);
@@ -179,25 +181,28 @@ fn default_cache_path_with_env(
             return base
                 .join("Library")
                 .join("Caches")
-                .join("glyph-stage")
+                .join(crate::APP_NAME)
                 .join("apps-v1.json");
         }
-        return base.join(".cache").join("glyph-stage").join("apps-v1.json");
+        return base
+            .join(".cache")
+            .join(crate::APP_NAME)
+            .join("apps-v1.json");
     }
     #[cfg(unix)]
     let fallback_dir = {
         let uid = local_sock::current_euid();
-        PathBuf::from("/tmp").join(format!("glyph-stage-uid-{uid}"))
+        PathBuf::from("/tmp").join(format!("{}-uid-{uid}", crate::APP_NAME))
     };
     #[cfg(not(unix))]
-    let fallback_dir = std::env::temp_dir().join("glyph-stage");
+    let fallback_dir = std::env::temp_dir().join(crate::APP_NAME);
     fallback_dir.join("apps-v1.json")
 }
 
 /// Resolve the default launcher cache path:
-/// `$XDG_CACHE_HOME/glyph-stage/apps-v1.json`, else `$HOME/.cache/glyph-stage/apps-v1.json`
-/// (Linux) / `$HOME/Library/Caches/glyph-stage/apps-v1.json` (macOS), else
-/// `/tmp/glyph-stage-uid-<euid>/apps-v1.json`.
+/// `$XDG_CACHE_HOME/<APP_NAME>/apps-v1.json`, else `$HOME/.cache/<APP_NAME>/apps-v1.json`
+/// (Linux) / `$HOME/Library/Caches/<APP_NAME>/apps-v1.json` (macOS), else
+/// `/tmp/<APP_NAME>-uid-<euid>/apps-v1.json` ([`crate::APP_NAME`]).
 #[must_use]
 pub fn default_cache_path() -> PathBuf {
     let xdg = std::env::var_os("XDG_CACHE_HOME");
