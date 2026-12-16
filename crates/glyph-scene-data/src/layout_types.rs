@@ -554,11 +554,6 @@ impl GlyphArena {
         &self.instances
     }
 
-    /// The committed instances, contiguous.
-    pub fn instances_cow(&self) -> std::borrow::Cow<'_, [GlyphInstance]> {
-        std::borrow::Cow::Borrowed(self.instances())
-    }
-
     pub fn into_instances(self) -> Vec<GlyphInstance> {
         assert!(
             self.emitted.is_none(),

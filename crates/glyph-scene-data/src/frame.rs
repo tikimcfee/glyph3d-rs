@@ -129,11 +129,6 @@ impl ChunkRanges {
         }
     }
 
-    /// Every chunk's ranges, in chunk order (`G3FrameInputs::chunk_ranges`).
-    pub fn per_chunk(&self) -> Vec<&[Range<u32>]> {
-        (0..self.chunk_count()).map(|k| self.chunk(k)).collect()
-    }
-
     /// (chunk, range) pairs in record order (the wgpu glyph pass's form).
     pub fn pairs(&self) -> Vec<(u32, Range<u32>)> {
         (0..self.chunk_count())
@@ -263,7 +258,6 @@ mod tests {
         assert_eq!(c.chunk(2), std::slice::from_ref(&(1..2)));
         assert!(c.chunk(7).is_empty());
         assert_eq!(c.pairs(), pairs);
-        assert_eq!(c.per_chunk().len(), 3);
         assert_eq!((c.range_count(), c.slot_count()), (3, 8));
         assert_eq!(ChunkRanges::from_pairs(&[], 0).chunk_count(), 0);
     }

@@ -174,12 +174,6 @@ impl Views {
         (v.buffer, v.bytes.clone())
     }
 
-    /// View `view`'s local extent, `(min, max)`.
-    pub fn local_extent(&self, view: u32) -> ([f32; 3], [f32; 3]) {
-        let v = self.row(view);
-        (v.local_min, v.local_max)
-    }
-
     /// The views drawn with group row `group_row`, ascending (none for a row
     /// no view draws with: a spare, or one a glyph verb allocated).
     pub fn views_drawn_with(&self, group_row: u32) -> &[u32] {
