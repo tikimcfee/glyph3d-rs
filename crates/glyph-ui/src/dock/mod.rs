@@ -112,6 +112,11 @@ pub struct DockHiddenTerminalEntry {
     /// count or why it is down), not a terminal.
     #[serde(default)]
     pub group: Option<bool>,
+    /// The terminal's window on this output, as `OTHER WINDOWS` would list it: the row shows
+    /// its focus, urgency and workspace, and its `×` hides the window (`dock:close:<id>`)
+    /// instead of killing the terminal.
+    #[serde(default)]
+    pub window: Option<DockSurfaceEntry>,
 }
 
 /// Visible row capacities reported by [`build_dock_sidebar_with_capacities`].

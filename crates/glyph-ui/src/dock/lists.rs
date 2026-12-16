@@ -357,15 +357,21 @@ impl Painter<'_> {
         self.text_in(title, row.left, row.rect, w, style);
     }
 
-    /// A group's header (a click folds it) or one of its terminals (a click opens it).
+    /// A group's header (a click folds it) or one of its terminals (a click opens it, or
+    /// focuses its window).
     fn group_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry) {
         let t = self.theme;
         let armed = armed_progress(entry.kill_armed_progress);
         let header = entry.group.is_some();
+        let window = entry.window.as_ref();
         let look = if armed > 0.0 {
             (Color([0.95, 0.22, 0.12, 0.30]), HAZARD, 1.75)
         } else if header {
             (t.bg_bar.with_alpha(0.95), t.accent.with_alpha(0.45), 1.0)
+        } else if window.is_some_and(|w| w.urgent) {
+            (t.border_urgent.with_alpha(0.24), t.border_urgent, 1.5)
+        } else if window.is_some_and(|w| w.focused) {
+            (t.bg_selected, t.border_focused, 1.5)
         } else {
             let border = t.border_subtle.with_alpha(0.55);
             (t.bg_panel.with_alpha(0.75), border, 1.0)
@@ -379,6 +385,8 @@ impl Painter<'_> {
         if !header && r[2] > 12.0 {
             let color = if armed > 0.0 {
                 HAZARD_BAR
+            } else if window.is_some_and(|w| w.urgent) {
+                t.border_urgent
             } else if entry.open {
                 t.accent
             } else {
@@ -393,15 +401,20 @@ impl Painter<'_> {
             right: r[0] + r[2] - 4.0,
             tag_h: (r[3] - 12.0).max(12.0),
         };
-        // A group that isn't running has nothing to stop.
-        if !header || entry.open {
-            self.kill_button(&mut row, entry, armed > 0.0);
+        // An open window's × hides it, as in `OTHER WINDOWS`; a terminal without one is killed,
+        // and a group stopped (one that isn't running has nothing to stop).
+        match (window, armed > 0.0) {
+            (Some(w), false) => self.close_button(&mut row, w),
+            (_, armed) if !header || entry.open => self.kill_button(&mut row, entry, armed),
+            _ => {}
         }
         let new = entry.new.then(|| ("new".to_owned(), t.accent.0));
         if let Some((label, color)) = entry.status_badge.as_ref().or(new.as_ref()) {
             if !label.trim().is_empty() {
                 self.status_tag(&mut row, label, *color, 52.0, 36.0);
             }
+        } else if let Some(w) = window {
+            self.window_tag(&mut row, w);
         }
         self.group_title(&row, entry, armed > 0.0);
     }
@@ -427,8 +440,8 @@ impl Painter<'_> {
             // Stopping a group is bigger than closing one terminal.
             ("stop", self.caption_px, quiet(HAZARD.with_alpha(0.55)))
         } else {
-            let border = t.border_subtle.with_alpha(0.75);
-            ("×", self.small_px, quiet(border))
+            // Ending a terminal, unlike hiding a window: the hazard border.
+            ("×", self.small_px, quiet(HAZARD.with_alpha(0.55)))
         };
         let action = if header { "stop_group" } else { "kill_hidden" };
         let button = EndButton {
@@ -458,6 +471,11 @@ impl Painter<'_> {
             entry.termd_id.clone()
         } else {
             entry.title.clone()
+        };
+        let title = match entry.window.as_ref() {
+            Some(w) if w.floating => format!("[F] {title}"),
+            Some(w) if w.inactive_tab => format!("[T] {title}"),
+            _ => title,
         };
         if entry.group.is_none() {
             let room = w - approx_text_width(&title, self.small_px) - 10.0;

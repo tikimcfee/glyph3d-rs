@@ -15,9 +15,9 @@ pub const KILL_ARM_DURATION: Duration = Duration::from_secs(3);
 /// What a two-step permanent-kill confirmation is armed against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArmedKillTarget {
-    /// An open Stage window (focused via `Mod+X`).
+    /// An open Stage window that shows no terminal (focused via `Mod+X`).
     Window(WindowId),
-    /// A terminal row in the dock's group list: terminal `id` in group `target`.
+    /// Terminal `id` in group `target`, armed from its window (`Mod+X`) or its dock row alike.
     Terminal(Target, String),
     /// A whole group, as it was when armed: `live_since` is the snapshot version at which it
     /// last went live, so a restart in between disarms. Only the caller that armed it (`by`)
@@ -143,12 +143,17 @@ impl ArmedKillState {
         self.armed.as_ref().is_some_and(|e| now < e.expires_at)
     }
 
-    /// Whether an open window is currently armed (drives the 3D hazard-stripe shader animation).
+    /// Whether an open window, or a terminal (whose window, when open, shows it too), is
+    /// currently armed (drives the 3D hazard-stripe shader animation).
     #[must_use]
     pub fn is_window_armed(&self, now: Instant) -> bool {
-        self.armed
-            .as_ref()
-            .is_some_and(|e| now < e.expires_at && matches!(e.target, ArmedKillTarget::Window(_)))
+        self.armed.as_ref().is_some_and(|e| {
+            now < e.expires_at
+                && matches!(
+                    e.target,
+                    ArmedKillTarget::Window(_) | ArmedKillTarget::Terminal(..)
+                )
+        })
     }
 
     /// Currently armed target at `now`, if unexpired.
@@ -164,8 +169,15 @@ impl ArmedKillState {
     /// matching `glyph_compose::WindowDraw::kill_arm_progress`. Returns `0.0` when unarmed.
     #[must_use]
     pub fn window_progress(&self, window_id: WindowId, now: Instant) -> f32 {
+        self.progress(&ArmedKillTarget::Window(window_id), now)
+    }
+
+    /// Remaining fraction in `0.0..=1.0` for exactly `target` (`0.0` when something else, or
+    /// nothing, is armed).
+    #[must_use]
+    pub fn progress(&self, target: &ArmedKillTarget, now: Instant) -> f32 {
         match self.armed.as_ref() {
-            Some(e) if e.target == ArmedKillTarget::Window(window_id) => e.remaining_fraction(now),
+            Some(e) if e.target == *target => e.remaining_fraction(now),
             _ => 0.0,
         }
     }
@@ -322,7 +334,8 @@ mod tests {
             state.trigger(row.clone(), t_expired),
             KillArmOutcome::Armed(row)
         );
-        assert!(!state.is_window_armed(t_expired));
+        // Its window, when open, shows the arm too.
+        assert!(state.is_window_armed(t_expired));
         assert!((state.terminal_progress(&a, "term-1", t_expired) - 1.0).abs() < 1e-4);
         // The same id in another group is a different terminal.
         assert_eq!(state.terminal_progress(&b, "term-1", t_expired), 0.0);

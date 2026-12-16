@@ -12,13 +12,15 @@
 //!   snapshot change, when its namespace is live; once attached it is like any other.
 //! - At boot, the first answer about the local namespace decides: live, it adopts what
 //!   [`select_boot_terminals`] picks; down, it spawns the initial shell, which starts termd.
+//!   When the saved layout reopened windows from other groups, the boot also waits for those
+//!   groups to answer, and wants no initial shell if one of the windows shows its terminal.
 //! - A local terminal Stage has not seen before (not in the last live list, nor in the one the
 //!   state file kept) opens a window, whoever made it and whatever its id. One Stage has seen
 //!   and that has no window was hidden by the user: it stays in the group list without one.
 //! - The dock lists groups: the one Stage started in first, then every other group whose daemon
 //!   is running, each with its terminals. A group whose daemon ended leaves the list.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use glyph_wm::SurfaceId;
 use term_session::{NsState, Snapshot, Target, TermInfo, Ticket};
@@ -68,10 +70,11 @@ pub enum Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BootPending {
     pub saved: Option<HashSet<String>>,
-    /// The initial shell was asked for because the namespace was down; it also starts termd.
-    pub asked_daemon: bool,
-    /// The saved layout reopened windows from other groups: the initial shell waits until
-    /// Stage has no terminal window left to show.
+    /// The initial shell is decided: asked for because the namespace was down (it also starts
+    /// termd), or not wanted because windows restored from other groups show their terminals.
+    pub shell_decided: bool,
+    /// The saved layout reopened windows from other groups, not all of whose groups have
+    /// answered yet: the initial shell waits for them.
     pub saved_elsewhere: bool,
 }
 
@@ -95,29 +98,41 @@ pub fn plan(
 
     let mut opens: Vec<String> = Vec::new();
     let mut spawn_initial = false;
+    // Windows restored from other groups decide once every group shown has answered: when one
+    // of them shows its terminal, Stage has something to show and wants no initial shell.
+    if let Some(pending) = boot.as_mut().filter(|p| p.saved_elsewhere) {
+        let state = |w: &WindowView<'_>| snapshot.namespaces.get(w.target);
+        let answered =
+            |w: &WindowView<'_>| matches!(state(w), Some(NsState::Live(_) | NsState::Down(_)));
+        if windows.iter().all(answered) {
+            pending.saved_elsewhere = false;
+            pending.shell_decided |= windows.iter().any(|w| {
+                w.live
+                    || w.in_flight
+                    || matches!(state(w), Some(NsState::Live(terms)) if terms.iter().any(|t| t.id == w.id))
+            });
+        }
+    }
     // The boot decision waits for a live list: a down namespace only asks for the daemon,
-    // through the initial shell, once. The initial shell is only for a Stage with nothing to
-    // show: while windows restored from other groups remain, it waits for them all to go.
-    let nothing_to_show = windows.is_empty();
+    // through the initial shell, once.
     match (boot.as_mut(), local_state) {
         (Some(pending), Some(NsState::Live(terms))) => {
             let ids: Vec<String> = terms.iter().map(|t| t.id.clone()).collect();
             let picked = select_boot_terminals(&ids, pending.saved.as_ref());
             opens.extend(picked.adopt_ids);
-            let wants_shell = picked.spawn_initial && !pending.asked_daemon;
-            if wants_shell && pending.saved_elsewhere && !nothing_to_show {
-                // Adopted once; later passes only watch for the restored windows to go.
+            if pending.saved_elsewhere {
+                // Adopted once; later passes wait for the other groups to answer.
                 pending.saved = Some(HashSet::new());
             } else {
-                spawn_initial = wants_shell;
+                spawn_initial = picked.spawn_initial && !pending.shell_decided;
                 *boot = None;
             }
         }
         (Some(pending), Some(NsState::Down(_)))
-            if !pending.asked_daemon && (!pending.saved_elsewhere || nothing_to_show) =>
+            if !pending.shell_decided && !pending.saved_elsewhere =>
         {
             spawn_initial = true;
-            pending.asked_daemon = true;
+            pending.shell_decided = true;
         }
         _ => {}
     }
@@ -170,6 +185,18 @@ pub fn plan(
         }
     }
     steps
+}
+
+/// Updates the local ids Stage has seen from the local group's state: a live list replaces
+/// them; a group that answered down has none, so whatever it lists later is new.
+pub fn note_known_local(known: &mut Option<HashSet<String>>, local: Option<&NsState>) {
+    match local {
+        Some(NsState::Live(terms)) => *known = Some(terms.iter().map(|t| t.id.clone()).collect()),
+        Some(NsState::Down(_)) => {
+            known.get_or_insert_default();
+        }
+        Some(NsState::Connecting) | None => {}
+    }
 }
 
 /// Records, for each group live in `next` but not in `prev`, that it went live at
@@ -229,26 +256,40 @@ pub fn route_done(
     pending.remove(&ticket).filter(|&sid| is_open(sid))
 }
 
+/// What a group's header says about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupState {
+    /// Running, with this many terminals.
+    Live(usize),
+    /// Not answered yet.
+    Connecting,
+    /// Down, and why.
+    Down(String),
+}
+
 /// One row of the dock's group list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupRow {
-    /// A group's header: its terminal count, or why it is down.
+    /// A group's header.
     Group {
         target: Target,
-        count: usize,
-        down: Option<String>,
+        state: GroupState,
         folded: bool,
     },
-    /// One terminal of the group above; `open` when it has a window.
+    /// One terminal of the group above, by `id`; `info` when its group lists it, `open` when it
+    /// has a window.
     Terminal {
         target: Target,
-        info: TermInfo,
+        id: String,
+        info: Option<TermInfo>,
         open: bool,
     },
 }
 
-/// The dock's group list: `start` first, then every other group in the snapshot, each header
-/// followed by its terminals by id unless folded. A group not yet answered says connecting;
+/// The dock's group list: `start` first, then every other group in the snapshot or with a
+/// window open, each header followed by its terminals by id: the ones its group lists and the
+/// ones with a window (listed or not: its group may be down, connecting, or not list it yet).
+/// A folded group shows only those with a window. A group not yet answered says connecting;
 /// one down says why in its header, and is left out unless it is `start` or a window is open
 /// in it (a group that ended leaves the list).
 #[must_use]
@@ -260,7 +301,11 @@ pub fn group_rows(
 ) -> Vec<GroupRow> {
     let mut rows = Vec::new();
     let mut seen: HashSet<&Target> = HashSet::new();
-    for target in std::iter::once(start).chain(snapshot.namespaces.keys()) {
+    let open_groups: BTreeSet<&Target> = open.iter().map(|(t, _)| t).collect();
+    let groups = std::iter::once(start)
+        .chain(snapshot.namespaces.keys())
+        .chain(open_groups);
+    for target in groups {
         if !seen.insert(target) {
             continue;
         }
@@ -271,27 +316,32 @@ pub fn group_rows(
             continue;
         }
         let is_folded = folded.contains(target);
-        let (terms, down): (&[TermInfo], Option<String>) = match snapshot.namespaces.get(target) {
-            Some(NsState::Live(terms)) => (terms, None),
-            Some(NsState::Down(why)) => (&[], Some(why.clone())),
-            Some(NsState::Connecting) | None => (&[], Some("connecting".to_owned())),
+        let (terms, state): (&[TermInfo], GroupState) = match snapshot.namespaces.get(target) {
+            Some(NsState::Live(terms)) => (terms, GroupState::Live(terms.len())),
+            Some(NsState::Down(why)) => (&[], GroupState::Down(why.clone())),
+            Some(NsState::Connecting) | None => (&[], GroupState::Connecting),
         };
         rows.push(GroupRow::Group {
             target: target.clone(),
-            count: terms.len(),
-            down,
+            state,
             folded: is_folded,
         });
-        if is_folded {
-            continue;
+        let mut ids: BTreeMap<&str, Option<&TermInfo>> =
+            terms.iter().map(|t| (t.id.as_str(), Some(t))).collect();
+        for (_, id) in open.iter().filter(|(t, _)| t == target) {
+            ids.entry(id.as_str()).or_insert(None);
         }
-        let mut sorted: Vec<&TermInfo> = terms.iter().collect();
-        sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        rows.extend(sorted.into_iter().map(|info| GroupRow::Terminal {
-            target: target.clone(),
-            open: open.contains(&(target.clone(), info.id.clone())),
-            info: info.clone(),
-        }));
+        for (id, info) in ids {
+            let is_open = open.contains(&(target.clone(), id.to_owned()));
+            if is_open || !is_folded {
+                rows.push(GroupRow::Terminal {
+                    target: target.clone(),
+                    id: id.to_owned(),
+                    info: info.cloned(),
+                    open: is_open,
+                });
+            }
+        }
     }
     rows
 }
@@ -347,7 +397,7 @@ mod tests {
     fn saved(ids: &[&str]) -> Option<BootPending> {
         Some(BootPending {
             saved: Some(ids.iter().map(|s| (*s).to_owned()).collect()),
-            asked_daemon: false,
+            shell_decided: false,
             saved_elsewhere: false,
         })
     }
@@ -375,7 +425,7 @@ mod tests {
             ]
         );
         assert!(
-            boot.as_ref().is_some_and(|b| b.asked_daemon),
+            boot.as_ref().is_some_and(|b| b.shell_decided),
             "the daemon is asked for once; adopting waits for a live list"
         );
         let again = plan(&s, &local, &windows, &mut boot, None);
@@ -683,15 +733,14 @@ mod tests {
         assert!(boot.is_none());
     }
 
-    fn headers(rows: &[GroupRow]) -> Vec<(String, usize, Option<String>)> {
+    fn headers(rows: &[GroupRow]) -> Vec<(String, GroupState)> {
         rows.iter()
             .filter_map(|r| match r {
                 GroupRow::Group {
                     target: Target::Namespace(ns),
-                    count,
-                    down,
+                    state,
                     ..
-                } => Some((ns.clone(), *count, down.clone())),
+                } => Some((ns.clone(), state.clone())),
                 _ => None,
             })
             .collect()
@@ -718,19 +767,62 @@ mod tests {
         assert_eq!(
             headers(&rows),
             vec![
-                ("default".into(), 2, None),
-                ("a-tests".into(), 1, None),
-                ("b-agents".into(), 0, Some("daemon gone".into())),
+                ("default".into(), GroupState::Live(2)),
+                ("a-tests".into(), GroupState::Live(1)),
+                ("b-agents".into(), GroupState::Down("daemon gone".into())),
             ]
         );
         let terms: Vec<(&str, bool)> = rows
             .iter()
             .filter_map(|r| match r {
-                GroupRow::Terminal { info, open, .. } => Some((info.id.as_str(), *open)),
+                GroupRow::Terminal { id, open, .. } => Some((id.as_str(), *open)),
                 _ => None,
             })
             .collect();
-        assert_eq!(terms, vec![("s1", false), ("s2", true), ("x", false)]);
+        assert_eq!(
+            terms,
+            vec![("s1", false), ("s2", true), ("x", false), ("w", true)]
+        );
+    }
+
+    #[test]
+    fn every_open_window_is_listed_under_its_group_whatever_its_state() {
+        let start = Target::namespace("default");
+        let down = Target::namespace("down");
+        let unseen = Target::bus_stream("/run/bus/stream.sock", "box", "agents");
+        let s = snap(
+            2,
+            vec![
+                (&start, live(&["s1"])),
+                (&down, NsState::Down("not running".into())),
+            ],
+        );
+        let open = HashSet::from([
+            (start.clone(), "starting".to_owned()),
+            (down.clone(), "d1".to_owned()),
+            (unseen.clone(), "r1".to_owned()),
+        ]);
+        // Folded or not, a group shows its open terminals.
+        let folded = HashSet::from([down.clone(), unseen.clone()]);
+        let rows = group_rows(&s, &start, &open, &folded);
+        let terms: Vec<(&str, bool, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                GroupRow::Terminal { id, info, open, .. } => {
+                    Some((id.as_str(), info.is_some(), *open))
+                }
+                GroupRow::Group { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            terms,
+            vec![
+                ("s1", true, false),
+                ("starting", false, true),
+                ("d1", false, true),
+                ("r1", false, true)
+            ]
+        );
     }
 
     #[test]
@@ -743,7 +835,7 @@ mod tests {
         assert!(matches!(
             &rows[2],
             GroupRow::Group {
-                count: 2,
+                state: GroupState::Live(2),
                 folded: true,
                 ..
             }
@@ -761,7 +853,7 @@ mod tests {
         let rows = group_rows(&s, &start, &open, &HashSet::new());
         assert_eq!(
             headers(&rows)[1],
-            ("ended".into(), 0, Some("no daemon".into()))
+            ("ended".into(), GroupState::Down("no daemon".into()))
         );
     }
 
@@ -810,26 +902,89 @@ mod tests {
         assert!(asked.is_empty());
     }
 
-    #[test]
-    fn a_layout_from_another_group_needs_no_initial_shell() {
-        let local = Target::namespace("default");
-        let mut boot = Some(BootPending {
+    fn from_elsewhere() -> Option<BootPending> {
+        Some(BootPending {
             saved: Some(HashSet::new()),
             saved_elsewhere: true,
             ..BootPending::default()
-        });
-        let s = snap(2, vec![(&local, live(&[]))]);
+        })
+    }
+
+    #[test]
+    fn a_layout_from_another_group_waits_for_it_and_needs_no_shell_when_it_shows() {
+        let local = Target::namespace("default");
         let other = Target::namespace("rs-stage");
         let restored = [waiting(1, &other, "t1", None)];
-        // A window came back from another group: no shell in the empty start group.
+        let mut boot = from_elsewhere();
+        // The other group has not answered: no shell in the empty start group yet.
+        let s = snap(2, vec![(&local, live(&[])), (&other, NsState::Connecting)]);
         assert!(plan(&s, &local, &restored, &mut boot, None).is_empty());
         assert!(boot.is_some());
-        let again = snap(3, vec![(&local, live(&[]))]);
-        assert!(plan(&again, &local, &restored, &mut boot, None).is_empty());
-        // All of them turned out to be gone: now Stage has nothing to show, so one opens.
+        // It answers with the window's terminal: the window attaches, no shell, the boot ends.
+        let s = snap(3, vec![(&local, live(&[])), (&other, live(&["t1"]))]);
         assert_eq!(
-            plan(&again, &local, &[], &mut boot, None),
+            plan(&s, &local, &restored, &mut boot, None),
+            vec![Step::Attach {
+                surface: SurfaceId(1)
+            }]
+        );
+        assert!(boot.is_none(), "nothing is left to decide");
+        // Hours later the last window closes: no shell comes out of nowhere.
+        assert!(plan(&s, &local, &[], &mut boot, None).is_empty());
+        // Nothing to wait for: one opens.
+        let mut boot = from_elsewhere();
+        let s = snap(4, vec![(&local, live(&[]))]);
+        assert_eq!(
+            plan(&s, &local, &[], &mut boot, None),
             vec![Step::SpawnInitial]
+        );
+    }
+
+    #[test]
+    fn a_layout_from_another_group_with_both_groups_down_still_gets_a_shell() {
+        let local = Target::namespace("default");
+        let other = Target::namespace("rs-stage");
+        let restored = [waiting(1, &other, "t1", None)];
+        let mut boot = from_elsewhere();
+        let s = snap(
+            2,
+            vec![
+                (&local, NsState::Down("not running".into())),
+                (&other, NsState::Down("not running".into())),
+            ],
+        );
+        let steps = plan(&s, &local, &restored, &mut boot, None);
+        assert_eq!(steps[0], Step::SpawnInitial, "{steps:?}");
+    }
+
+    #[test]
+    fn with_the_start_group_down_its_first_terminal_later_is_new() {
+        let local = Target::namespace("default");
+        let other = Target::namespace("rs-stage");
+        let restored = [WindowView {
+            live: true,
+            ..waiting(1, &other, "t1", None)
+        }];
+        let mut boot = from_elsewhere();
+        let mut known = None;
+        // The restored window shows; the start group is down: no shell.
+        let down = snap(
+            2,
+            vec![
+                (&local, NsState::Down("not running".into())),
+                (&other, live(&["t1"])),
+            ],
+        );
+        assert!(plan(&down, &local, &restored, &mut boot, known.as_ref()).is_empty());
+        note_known_local(&mut known, down.namespaces.get(&local));
+        // Something starts the group with a terminal of its own: it opens.
+        let up = snap(
+            3,
+            vec![(&local, live(&["stage-1"])), (&other, live(&["t1"]))],
+        );
+        assert_eq!(
+            opens(&plan(&up, &local, &restored, &mut boot, known.as_ref())),
+            vec!["stage-1"]
         );
         assert!(boot.is_none());
     }
@@ -843,8 +998,8 @@ mod tests {
         assert_eq!(
             headers(&rows),
             vec![
-                ("default".into(), 0, Some("connecting".into())),
-                ("other".into(), 0, Some("connecting".into())),
+                ("default".into(), GroupState::Connecting),
+                ("other".into(), GroupState::Connecting),
             ]
         );
     }

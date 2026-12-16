@@ -4,8 +4,8 @@
 use super::*;
 use crate::providers::terminal::DEFAULT_CELL_SIZE;
 use crate::terminal_plan::{
-    arm_holds, group_rows, note_live, plan, route_done, settle_asked, skip_asked, BootPending,
-    GroupRow, Step, WindowView,
+    arm_holds, group_rows, note_known_local, note_live, plan, route_done, settle_asked, skip_asked,
+    BootPending, GroupRow, GroupState, Step, WindowView,
 };
 use term_session::{HubOptions, NsState, Target};
 
@@ -29,6 +29,9 @@ pub(super) fn repo_error_notice_label(err: &str) -> &'static str {
         "REPO ERR"
     }
 }
+
+/// The notice a failed terminal spawn or attach shows; the local group coming back clears it.
+const TERM_ERR: &str = "TERM ERR";
 
 /// Stage's side of its terminals: the directory that owns every termd connection, the local
 /// namespace, ids and spawn options, and the requests in flight.
@@ -356,7 +359,7 @@ impl StageApp {
         ) else {
             let err = "no active workspace available to host terminal window".to_owned();
             tracing::error!(target: "glyph_host::terminal", error = %err, "spawn terminal failed");
-            self.record_diagnostic_error("terminal", "TERM ERR", &err);
+            self.record_diagnostic_error("terminal", TERM_ERR, &err);
             return Err(err);
         };
         let ticket = self.terms.dir.spawn(&local, opts);
@@ -473,6 +476,18 @@ impl StageApp {
     pub(super) fn sync_terminals(&mut self) -> bool {
         let snapshot = self.terms.dir.snapshot();
         let moved = snapshot.version != self.terms.snapshot.version;
+        let live =
+            |s: &Snapshot| matches!(s.namespaces.get(&self.terms.local), Some(NsState::Live(_)));
+        if live(&snapshot)
+            && !live(&self.terms.snapshot)
+            && self
+                .diagnostics
+                .notice()
+                .is_some_and(|(label, _)| label == TERM_ERR)
+        {
+            // What failed while the local group was away is retried now; the notice is stale.
+            self.diagnostics.clear_notice();
+        }
         note_live(&self.terms.snapshot, &snapshot, &mut self.terms.live_since);
         self.terms.snapshot = Arc::clone(&snapshot);
         let mut changed = moved;
@@ -510,7 +525,7 @@ impl StageApp {
                     term.wait(&err);
                     self.terms.tried.insert(sid, snapshot.version);
                     tracing::warn!(target: "glyph_host::terminal", error = %err, "terminal request failed");
-                    self.record_diagnostic_error("terminal", "TERM ERR", err);
+                    self.record_diagnostic_error("terminal", TERM_ERR, err);
                 }
             }
         }
@@ -549,8 +564,9 @@ impl StageApp {
         }
 
         if moved {
-            if let Some(NsState::Live(terms)) = snapshot.namespaces.get(&self.terms.local) {
-                self.terms.known_local = Some(terms.iter().map(|t| t.id.clone()).collect());
+            let local_state = snapshot.namespaces.get(&self.terms.local);
+            note_known_local(&mut self.terms.known_local, local_state);
+            if let Some(NsState::Live(terms)) = local_state {
                 settle_asked(&mut self.terms.asked, terms);
             }
             let still_armed = self
@@ -565,6 +581,9 @@ impl StageApp {
                 .tried
                 .retain(|sid, _| providers.contains_key(sid));
         }
+        // A window closed before it was ever focused is no longer new.
+        let providers = &self.providers;
+        self.terms.unseen.retain(|sid| providers.contains_key(sid));
         changed
     }
 
@@ -585,6 +604,10 @@ impl StageApp {
                 let Some(opts) = t.spawn_options().cloned() else {
                     return;
                 };
+                if *t.target() == self.terms.local {
+                    // Asked for again: if its window closes before termd lists it, it stays closed.
+                    self.terms.asked.insert(t.id().to_owned());
+                }
                 let ticket = self.terms.dir.spawn(t.target(), opts);
                 self.terms.requests.insert(ticket, surface);
                 self.terms.tried.insert(surface, version);
@@ -626,26 +649,21 @@ impl StageApp {
     }
 
     /// Asks the directory for fresh lists (titles change without a follow event) and for one
-    /// connection attempt where a namespace is down. Results arrive through the snapshot, so
-    /// this returns `false`: nothing changed yet.
-    pub(super) fn refresh_hidden_terminals(&mut self) -> bool {
+    /// connection attempt where a namespace is down. Results arrive through the snapshot.
+    pub(super) fn refresh_groups(&self) {
         self.terms.dir.refresh();
-        false
     }
-    /// The dock's group list: each group's header, then its terminals.
+    /// The dock's group list: each group's header, then its terminals. A terminal with a window
+    /// among `windows` (the dock's entries for this output) carries that entry.
     pub(super) fn build_hidden_terminal_entries(
         &self,
         now: Instant,
+        windows: &[glyph_ui::DockSurfaceEntry],
     ) -> Vec<DockHiddenTerminalEntry> {
-        let mut open: HashSet<(Target, String)> = HashSet::new();
-        let mut unseen: HashSet<(Target, String)> = HashSet::new();
-        for (sid, p) in &self.providers {
+        let mut open: HashMap<(Target, String), SurfaceId> = HashMap::new();
+        for (&sid, p) in &self.providers {
             if let HostProvider::Terminal(t) = p {
-                let key = (t.target().clone(), t.id().to_owned());
-                if self.terms.unseen.contains(sid) {
-                    unseen.insert(key.clone());
-                }
-                open.insert(key);
+                open.insert((t.target().clone(), t.id().to_owned()), sid);
             }
         }
         let folded: HashSet<Target> = self
@@ -654,15 +672,33 @@ impl StageApp {
             .namespaces
             .keys()
             .chain(std::iter::once(&self.terms.local))
+            .chain(open.keys().map(|(t, _)| t))
             .filter(|t| self.terms.is_folded(t))
             .cloned()
             .collect();
-        let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open, &folded);
+        let open_keys: HashSet<(Target, String)> = open.keys().cloned().collect();
+        let rows = group_rows(&self.terms.snapshot, &self.terms.local, &open_keys, &folded);
         let home = std::env::var("HOME").ok();
         let mut entries = group_entries(&rows, &self.fleet, &self.kill_arm, now, home.as_deref());
         for (row, entry) in rows.iter().zip(&mut entries) {
-            if let GroupRow::Terminal { target, info, .. } = row {
-                entry.new = unseen.contains(&(target.clone(), info.id.clone()));
+            let GroupRow::Terminal {
+                target, id, info, ..
+            } = row
+            else {
+                continue;
+            };
+            let Some(&sid) = open.get(&(target.clone(), id.clone())) else {
+                continue;
+            };
+            entry.new = self.terms.unseen.contains(&sid);
+            let win = self.wm.surface_window.get(&sid);
+            entry.window = windows
+                .iter()
+                .find(|w| win.is_some_and(|win| win.0 == w.window_id))
+                .cloned();
+            // Not listed (yet): the window knows its title.
+            if let Some(w) = entry.window.as_ref().filter(|_| info.is_none()) {
+                entry.title.clone_from(&w.title);
             }
         }
         entries
@@ -686,10 +722,7 @@ impl StageApp {
         };
         let open = self.terminal_surface(&target, &termd_id);
         if let Some(&win_id) = open.and_then(|sid| self.wm.surface_window.get(&sid)) {
-            self.dispatch_wm_action(WmAction::FocusWindow(win_id));
-            if self.wm.is_floating_window(win_id) {
-                self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
-            }
+            self.focus_and_raise(win_id);
             self.screens.mark_redraw_all();
             return;
         }
@@ -813,12 +846,24 @@ impl StageApp {
         }
     }
 
+    /// What a two-step kill of window `win_id` arms: its terminal when it shows one, so `Mod+X`
+    /// on the window and the terminal's dock row arm and confirm the same kill.
+    pub(super) fn window_kill_target(&self, win_id: WindowId) -> ArmedKillTarget {
+        let surface = self.wm.windows.get(&win_id).map(|w| w.surface);
+        match surface.and_then(|sid| self.providers.get(&sid)) {
+            Some(HostProvider::Terminal(t)) => {
+                ArmedKillTarget::Terminal(t.target().clone(), t.id().to_owned())
+            }
+            _ => ArmedKillTarget::Window(win_id),
+        }
+    }
+
     pub(super) fn trigger_kill_focused_window(&mut self) {
         let Some(win_id) = self.wm.seat.keyboard_focus else {
             return;
         };
         let now = Instant::now();
-        match self.kill_arm.trigger(ArmedKillTarget::Window(win_id), now) {
+        match self.kill_arm.trigger(self.window_kill_target(win_id), now) {
             KillArmOutcome::Armed(_) => {
                 let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
                 tracing::info!(
@@ -1052,28 +1097,32 @@ pub(super) fn group_entries(
         .map(|row| match row {
             GroupRow::Group {
                 target,
-                count,
-                down,
+                state,
                 folded,
             } => DockHiddenTerminalEntry {
                 termd_id: group_key(target),
                 title: group_key(target),
-                subtitle: match (down, target) {
-                    (None, _) => format!("{count}"),
-                    (Some(_), Target::BusStream { .. }) => "not reachable".to_owned(),
-                    (Some(_), _) => "not running".to_owned(),
+                subtitle: match (state, target) {
+                    (GroupState::Live(count), _) => format!("{count}"),
+                    (GroupState::Connecting, _) => "connecting".to_owned(),
+                    (GroupState::Down(_), Target::BusStream { .. }) => "not reachable".to_owned(),
+                    (GroupState::Down(_), _) => "not running".to_owned(),
                 },
-                open: down.is_none(),
+                open: matches!(state, GroupState::Live(_)),
                 group: Some(*folded),
                 kill_armed_progress: kill_arm.group_progress(target, now),
                 ..DockHiddenTerminalEntry::default()
             },
-            GroupRow::Terminal { target, info, open } => {
-                let key = format!("{}/{}", group_key(target), info.id);
-                let title = if info.title.trim().is_empty() {
-                    info.id.clone()
-                } else {
-                    info.title.trim().to_owned()
+            GroupRow::Terminal {
+                target,
+                id,
+                info,
+                open,
+            } => {
+                let key = format!("{}/{id}", group_key(target));
+                let title = match info.as_ref().map(|i| i.title.trim()) {
+                    Some(title) if !title.is_empty() => title.to_owned(),
+                    _ => id.clone(),
                 };
                 DockHiddenTerminalEntry {
                     // Local agents only: a remote terminal with the same id is another one.
@@ -1081,15 +1130,17 @@ pub(super) fn group_entries(
                         target,
                         Target::Namespace(_) | Target::NamespaceIn { .. }
                     )
-                    .then(|| fleet.badge_for_terminal(Some(&info.id), &title))
+                    .then(|| fleet.badge_for_terminal(Some(id), &title))
                     .flatten(),
-                    kill_armed_progress: kill_arm.terminal_progress(target, &info.id, now),
+                    kill_armed_progress: kill_arm.terminal_progress(target, id, now),
                     termd_id: key,
                     title,
-                    subtitle: shorten_cwd_for_dock(&info.cwd, home),
+                    subtitle: info
+                        .as_ref()
+                        .map(|i| shorten_cwd_for_dock(&i.cwd, home))
+                        .unwrap_or_default(),
                     open: *open,
-                    new: false,
-                    group: None,
+                    ..DockHiddenTerminalEntry::default()
                 }
             }
         })
@@ -1131,6 +1182,138 @@ mod tests {
         assert!(app.wm.windows.contains_key(&win));
         let err = app.diagnostics.last_error().unwrap_or_default().to_owned();
         assert!(err.contains("nowhere/agents"), "{err}");
+    }
+
+    #[test]
+    fn mod_x_on_a_terminal_and_its_dock_row_arm_one_kill() {
+        let dir = private_dir("kill-arm-one");
+        let mut app = test_app(&dir.0);
+        let group = app.terms.local.clone();
+        let (win, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t1".into(),
+                None,
+                "waiting",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("a window");
+        assert_eq!(app.wm.seat.keyboard_focus, Some(win));
+        app.trigger_kill_focused_window();
+        let terminal = ArmedKillTarget::Terminal(group.clone(), "t1".into());
+        let now = Instant::now();
+        assert_eq!(app.kill_arm.armed_target(now), Some(&terminal));
+        // The window's slab shows the arm, and so does the terminal's dock row.
+        assert!(app.kill_arm.progress(&app.window_kill_target(win), now) > 0.0);
+        assert!(app.kill_arm.terminal_progress(&group, "t1", now) > 0.0);
+        // The dock row's × confirms it rather than arming a second kill.
+        app.trigger_kill_hidden_terminal(&format!("{}/t1", group_key(&group)));
+        assert_eq!(app.kill_arm.armed_target(Instant::now()), None);
+        let err = app.diagnostics.last_error().unwrap_or_default();
+        assert!(err.contains("nowhere"), "a kill was asked: {err}");
+    }
+
+    #[test]
+    fn a_waiting_window_is_in_the_dock_with_its_focus() {
+        let dir = private_dir("dock-waiting");
+        let mut app = test_app(&dir.0);
+        let group = app.terms.local.clone();
+        let (win, _) = app
+            .open_terminal_window(
+                group.clone(),
+                "t1".into(),
+                Some("saved shell".into()),
+                "connecting to g3d-termd",
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("a window");
+        let output = app.wm.seat.active_output.expect("an output");
+        let windows =
+            crate::dock::collect_dock_surfaces(&app.wm, output, |_| ("TERM".to_owned(), None));
+        let entries = app.build_hidden_terminal_entries(Instant::now(), &windows);
+        let row = entries
+            .iter()
+            .find(|e| e.termd_id == format!("{}/t1", group_key(&group)))
+            .expect("its group lists it while it waits");
+        assert!(row.open);
+        assert_eq!(row.title, "saved shell");
+        let window = row.window.as_ref().expect("with its window");
+        assert_eq!(window.window_id, win.0);
+        assert!(window.focused);
+    }
+
+    #[test]
+    fn a_terminal_error_notice_clears_when_the_local_group_comes_back() {
+        let dir = private_dir("term-err-clears");
+        let (_refuse, refused) = mpsc::channel();
+        let group = Target::Socket(dir.0.join("termd.sock"));
+        let (wake, woken) = mpsc::channel();
+        let mut app = test_app_waking(&dir.0, Arc::new(move || _ = wake.send(())));
+        app.terms.local = group.clone();
+        // A spawn failed while the group was away.
+        app.record_diagnostic_error("terminal", TERM_ERR, "g3d-termd not found");
+        termd_that_refuses_kills(&dir.0.join("termd.sock"), refused);
+        app.terms.dir.watch(&group);
+        while !matches!(
+            app.terms.snapshot().namespaces.get(&group),
+            Some(NsState::Live(_))
+        ) {
+            woken
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the group comes up");
+            app.sync_terminals();
+        }
+        assert_eq!(app.diagnostics.notice(), None);
+        // Other notices stay.
+        app.record_diagnostic_error("terminal", "KILL ERR", "refused");
+        app.sync_terminals();
+        assert!(app.diagnostics.notice().is_some());
+    }
+
+    #[test]
+    fn a_new_window_closed_unseen_is_forgotten() {
+        let dir = private_dir("unseen-closed");
+        let mut app = test_app(&dir.0);
+        for id in ["first", "away"] {
+            let new = Step::Open {
+                id: id.into(),
+                new: true,
+            };
+            app.apply_terminal_step(new, 1);
+        }
+        let &sid = app.terms.unseen.iter().next().expect("the second is new");
+        let win = app.wm.surface_window[&sid];
+        app.dispatch_wm_action(WmAction::CloseWindow(win));
+        app.drain_wm_effects();
+        app.sync_terminals();
+        assert!(app.terms.unseen.is_empty());
+    }
+
+    fn terminal_id(app: &StageApp, sid: SurfaceId) -> String {
+        match &app.providers[&sid] {
+            HostProvider::Terminal(t) => t.id().to_owned(),
+            _ => panic!("not a terminal"),
+        }
+    }
+
+    #[test]
+    fn a_spawn_asked_again_is_never_taken_for_one_made_outside_stage() {
+        let dir = private_dir("respawn-asked");
+        let (wake, woken) = mpsc::channel();
+        let mut app = test_app_waking(&dir.0, Arc::new(move || _ = wake.send(())));
+        let (_, sid) = app.spawn_terminal(None, None).expect("a window");
+        let id = terminal_id(&app, sid);
+        // Its group is unreachable: the spawn fails and is no longer asked for.
+        while app.terms.asked.contains(&id) {
+            woken
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the spawn fails");
+            app.sync_terminals();
+        }
+        app.apply_terminal_step(Step::Respawn { surface: sid }, 2);
+        assert!(app.terms.asked.contains(&id), "asked for again");
     }
 
     /// A scripted termd with one terminal, `t1`, showing `still here`. It answers each kill with
@@ -1513,6 +1696,31 @@ mod tests {
         assert!(!rows[2].open);
         assert!((rows[2].kill_armed_progress - 0.75).abs() < 1e-3);
         assert!(rows[3].open);
+    }
+
+    #[test]
+    fn a_group_not_answered_yet_says_connecting() {
+        let start = Target::namespace("g");
+        let remote = Target::bus_stream("/run/bus/stream.sock", "box", "agents");
+        let snapshot = Snapshot {
+            version: 1,
+            namespaces: [(remote, NsState::Connecting)].into_iter().collect(),
+        };
+        let rows = group_rows(&snapshot, &start, &HashSet::new(), &HashSet::new());
+        let arm = ArmedKillState::new();
+        let fleet = FleetBridge::disabled();
+        let entries = group_entries(&rows, &fleet, &arm, Instant::now(), None);
+        let said: Vec<(&str, &str, bool)> = entries
+            .iter()
+            .map(|e| (e.title.as_str(), e.subtitle.as_str(), e.open))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("g", "connecting", false),
+                ("agents@box", "connecting", false)
+            ]
+        );
     }
 
     #[test]

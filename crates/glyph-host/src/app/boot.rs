@@ -272,7 +272,7 @@ impl StageApp {
         });
         self.terms.boot = Some(BootPending {
             saved: saved_termd_ids,
-            asked_daemon: false,
+            shell_decided: false,
             saved_elsewhere,
         });
         self.terms.dir.watch(&local);
@@ -716,7 +716,8 @@ mod tests {
     #[test]
     fn a_groups_fold_survives_a_restart() {
         let dir = private_dir("dock-folds");
-        let header = |app: &StageApp| app.build_hidden_terminal_entries(Instant::now())[0].clone();
+        let header =
+            |app: &StageApp| app.build_hidden_terminal_entries(Instant::now(), &[])[0].clone();
         let restarted = || {
             let mut app = test_app(&dir.0);
             let saved = app.load_persisted_state_for_boot().expect("a saved state");

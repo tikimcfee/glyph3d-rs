@@ -240,7 +240,6 @@ impl StageApp {
         config_mutated: bool,
     ) {
         if config_mutated {
-            self.sync_dock_layers_all();
             self.dock_changed();
         }
         for action in actions {
@@ -262,12 +261,7 @@ impl StageApp {
                 DockAction::Wm(wm_action) => {
                     self.dispatch_wm_action(wm_action);
                 }
-                DockAction::FocusSurface(win_id) => {
-                    self.dispatch_wm_action(WmAction::FocusWindow(win_id));
-                    if self.wm.is_floating_window(win_id) {
-                        self.dispatch_wm_action(WmAction::RaiseFloating(win_id));
-                    }
-                }
+                DockAction::FocusSurface(win_id) => self.focus_and_raise(win_id),
                 DockAction::CloseSurface(win_id) => {
                     self.dispatch_wm_action(WmAction::CloseWindow(win_id));
                 }
@@ -480,20 +474,22 @@ impl StageApp {
             .collect();
 
         let now = Instant::now();
-        let mut surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
+        let surfaces = collect_dock_surfaces(&self.wm, output_id, |win| {
             let provider = self.providers.get(&win.surface);
             let kind = provider_kind_badge(provider, &win.app_id);
             let badge = local_terminal_badge(&self.fleet, provider, &win.title);
             (kind, badge)
         });
-        // Terminals are listed, open or not, in their group below.
-        surfaces.retain(|e| !matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
+        // Terminals are listed, open or not, in their group below, with their windows.
+        let (terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
+            .into_iter()
+            .partition(|e| matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
         for entry in &mut surfaces {
             entry.kill_armed_progress = self
                 .kill_arm
                 .window_progress(WindowId(entry.window_id), now);
         }
-        let hidden_terminals = self.build_hidden_terminal_entries(now);
+        let hidden_terminals = self.build_hidden_terminal_entries(now, &terminal_windows);
 
         DockSidebarModel {
             side: dock_cfg.side,
@@ -634,9 +630,16 @@ impl StageApp {
         if let Some(target) = self.kill_arm.armed_target(now) {
             let secs = self.kill_arm.remaining_secs_ceil(now).unwrap_or(1);
             let label = match target {
-                ArmedKillTarget::Window(_) => {
-                    let shortcut = self.keybinds.display_for(KeybindAction::KillFocused);
-                    format!("KILL: {shortcut} ({secs}s)")
+                ArmedKillTarget::Window(_) | ArmedKillTarget::Terminal(..) => {
+                    // The key confirms what the focused window arms; the dock's × the rest.
+                    let focused = self.wm.seat.keyboard_focus;
+                    let by_key = focused.is_some_and(|w| self.window_kill_target(w) == *target);
+                    let how = if by_key {
+                        self.keybinds.display_for(KeybindAction::KillFocused)
+                    } else {
+                        "×".to_owned()
+                    };
+                    format!("KILL: {how} ({secs}s)")
                 }
                 ArmedKillTarget::Group { target, .. } => {
                     let count = self.terms.terminals_of(target).len();
@@ -645,7 +648,6 @@ impl StageApp {
                         terminals::group_key(target)
                     )
                 }
-                ArmedKillTarget::Terminal(..) => format!("KILL: × ({secs}s)"),
             };
             return Some((label, [0.98, 0.42, 0.14, 1.0]));
         }

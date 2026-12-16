@@ -8,7 +8,7 @@ use glyph_port::{
     ControlCommand, ControlRequest, ControlResponse, DebugOverlayFlags, ShaderSource,
     StageShaderKind,
 };
-use glyph_wm::{OutputId, SurfaceId, WindowId, WmAction};
+use glyph_wm::{OutputId, SurfaceId, WindowId};
 use serde::Serialize;
 
 use super::StageApp;
@@ -17,7 +17,6 @@ use crate::kill_arm::ArmedBy;
 use crate::live_config::StageConfigPatch;
 use crate::palette::expand_tilde_path;
 use crate::providers::repo_scene::resolve_default_repo_dir;
-use crate::providers::HostProvider;
 use crate::settings::SettingsTab;
 
 /// Whether `command` can change Stage state, so a successful reply needs a redraw.
@@ -91,8 +90,9 @@ impl StageApp {
     ) -> (ControlResponse, bool) {
         let id = request.id;
         if let ControlCommand::Dispatch { action } = &request.command {
-            if let Some(resp) = self.request_graceful_close(id, action) {
-                return (resp, true);
+            if let Some(win_id) = self.request_graceful_close(action) {
+                let asked = serde_json::json!({ "close_requested": win_id.0 });
+                return (ControlResponse::ok(id, asked), true);
             }
         }
         if let Some(resp) = handle_wm_control(&mut self.wm, request) {
@@ -135,7 +135,6 @@ impl StageApp {
                 false,
             ),
             ControlCommand::SurfaceTree => {
-                let _ = self.refresh_hidden_terminals();
                 (ControlResponse::ok(id, self.build_surface_tree()), false)
             }
             ControlCommand::DumpScene { output_id } => {
@@ -206,29 +205,6 @@ impl StageApp {
         };
         let mutated = redraw || (command_mutates(&request.command) && resp.ok);
         (resp, mutated)
-    }
-
-    /// A user close of a live Wayland window asks the client to close instead of dropping the
-    /// window, so a client can still show its "Save changes?" prompt.
-    fn request_graceful_close(&mut self, id: u64, action: &WmAction) -> Option<ControlResponse> {
-        let win_id = match action {
-            WmAction::CloseFocused => self.wm.seat.keyboard_focus,
-            WmAction::CloseWindow(w) => Some(*w),
-            _ => None,
-        }?;
-        let sid = self.wm.windows.get(&win_id).map(|w| w.surface)?;
-        let Some(HostProvider::Wayland(w)) = self.providers.get_mut(&sid) else {
-            return None;
-        };
-        if w.is_closed() {
-            return None;
-        }
-        w.request_graceful_close();
-        self.flush_provider_outboxes();
-        Some(ControlResponse::ok(
-            id,
-            serde_json::json!({ "close_requested": win_id.0 }),
-        ))
     }
 
     fn spawn_repo_scene_reply(
@@ -308,7 +284,6 @@ impl StageApp {
 
     /// `Inspect` also re-evaluates probes; the flag is whether any of them changed.
     fn inspect_reply(&mut self, id: u64) -> (ControlResponse, bool) {
-        let _ = self.refresh_hidden_terminals();
         let probes_changed = self.evaluate_probes();
         let inputs = self.build_inspect_inputs();
         let telemetry = self.build_inspect_telemetry();

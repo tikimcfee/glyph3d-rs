@@ -272,7 +272,9 @@ impl StageApp {
                     }
                     None => (None, None, None, Vec::new()),
                 };
-                let kill_arm_progress = self.kill_arm.window_progress(win.id, now);
+                let kill_arm_progress = self
+                    .kill_arm
+                    .progress(&self.window_kill_target(win.id), now);
                 prepared.push(PreparedWindow {
                     id: win.id,
                     transform: anim.transform,
