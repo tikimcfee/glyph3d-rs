@@ -271,6 +271,54 @@ fn spawn_into_a_down_namespace_starts_it_and_attach_works() {
     assert_eq!(scratch.holder_pids().len(), 1);
 }
 
+/// A `g3d-termd --daemon` that fails ends the spawn at once, with its exit status and the first
+/// line of its stderr; the namespace stays down instead of waiting for a socket.
+#[test]
+fn a_daemon_that_fails_to_start_ends_the_spawn_with_its_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir_path = PathBuf::from(format!("/tmp/g3d-dir-faildaemon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_path);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir_path)
+        .unwrap();
+    let bin = dir_path.join("fake-termd");
+    std::fs::write(
+        &bin,
+        "#!/bin/sh\n\necho 'g3d-termd: the fake daemon broke' >&2\necho 'second line' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (tx, wakes) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let dir = TerminalDirectory::new(
+        HubOptions {
+            client_name: "directory-test".into(),
+            connect: ConnectOptions {
+                termd_bin: Some(bin),
+                ..ConnectOptions::default()
+            },
+            ..HubOptions::default()
+        },
+        Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        }),
+    );
+    let t = Target::namespace_in(&dir_path, "fail");
+    dir.watch(&t);
+    until(&dir, &wakes, "down", |s| is_down(s, &t));
+
+    let ticket = dir.spawn(&t, SpawnOptions::shell("f1", 80, 24));
+    let err = done(&dir, &wakes, ticket).err().expect("the spawn fails");
+    assert!(err.contains("exit status: 1"), "{err}");
+    assert!(err.contains("(g3d-termd: the fake daemon broke)"), "{err}");
+    assert!(!err.contains("second line"), "{err}");
+    drop(dir);
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
 #[test]
 fn two_directories_spawning_into_one_down_namespace_share_one_daemon() {
     let Some(scratch) = Scratch::new("race") else {
