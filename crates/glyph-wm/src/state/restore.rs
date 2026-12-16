@@ -51,15 +51,14 @@ impl<'a> Restore<'a> {
 
         // An output is the same one when it has the same name; the rest share the primary.
         let mut outputs = BTreeMap::new();
-        let mut taken = BTreeSet::new();
+        let mut shown = BTreeMap::new();
         for saved in &snap.outputs {
-            let same = |o: &&Output| o.name == saved.name && !taken.contains(&o.id);
+            let same = |o: &&Output| o.name == saved.name && !shown.contains_key(&o.id);
             if let Some(live) = wm.outputs.values().find(same).map(|o| o.id) {
                 outputs.insert(saved.id, live);
-                taken.insert(live);
+                shown.insert(live, saved);
             }
         }
-        let mut shown = BTreeMap::new();
         for saved in &snap.outputs {
             let live = *outputs.entry(saved.id).or_insert(primary);
             shown.entry(live).or_insert(saved);

@@ -285,3 +285,19 @@ fn a_damaged_snapshot_never_loses_a_window_or_leaves_a_state_that_does_not_hold(
         }
     }
 }
+
+#[test]
+fn an_output_that_is_gone_does_not_choose_what_the_surviving_one_shows() {
+    let (mut snap, ids) = saved();
+    // "side" was saved first, showing its own workspace; only "main" is still here.
+    snap.outputs.reverse();
+    snap.focused_window = None;
+    let main = snap.outputs.iter_mut().find(|o| o.name == "main");
+    let main = main.expect("main was saved");
+    let docs = snap.workspaces.iter().find(|ws| ws.name == "docs");
+    main.active_workspace = docs.expect("docs was saved").id;
+    let (mut s, remap) = live(&["main"], &ids);
+    assert!(s.restore_snapshot(&snap, &remap));
+    let active = s.active_workspace().expect("main shows one");
+    assert_eq!(s.workspaces[&active].name, "docs");
+}
