@@ -167,7 +167,7 @@ impl StageApp {
         let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
         let clear_color = self.live_config.compose.clear_color;
 
-        let window_draws = Self::build_window_draws(&prepared, self.theme.bg_panel.0);
+        let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
             .iter()
             .map(|(layer_id, rect, dl)| HudLayerDraw {
@@ -256,9 +256,11 @@ impl StageApp {
                     status_badge,
                 };
                 let anim = self.animator.visual_window(win);
-                let title_bar =
-                    self.ui_plugins
-                        .build_title_bar(&title_model, anim.bounds.width, &self.theme);
+                let title_bar = self.ui_plugins.build_title_bar(
+                    &title_model,
+                    anim.bounds.width,
+                    &self.live_config.theme,
+                );
                 self.window_titlebars.insert(win.id, title_bar.clone());
                 let (screen, texture, src_rect, overlays) = match self.providers.get(&win.surface) {
                     Some(slot) => {
@@ -378,7 +380,7 @@ impl StageApp {
             return;
         };
 
-        let window_draws = Self::build_window_draws(&prepared, self.theme.bg_panel.0);
+        let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
             .iter()
             .map(|(layer_id, rect, dl)| HudLayerDraw {

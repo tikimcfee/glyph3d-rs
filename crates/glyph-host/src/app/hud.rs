@@ -487,13 +487,13 @@ impl StageApp {
                         dock_cfg.side,
                         dock_model.notice.is_some(),
                         (placed.rect.width, placed.rect.height),
-                        &self.theme,
+                        &self.live_config.theme,
                     )
                 } else {
                     let (dl, caps) = build_dock_sidebar_with_capacities(
                         &dock_model,
                         (placed.rect.width, placed.rect.height),
-                        &self.theme,
+                        &self.live_config.theme,
                     );
                     if let Some(out) = self.outputs.get_mut(&output_id) {
                         out.dock_surface_bounds = (total_surfaces, caps.open_surfaces);
@@ -508,7 +508,7 @@ impl StageApp {
                 self.ui_plugins.build_minimap(
                     &minimap_model,
                     (placed.rect.width, placed.rect.height),
-                    &self.theme,
+                    &self.live_config.theme,
                 )
             } else {
                 UiDrawList::new(placed.rect.width, placed.rect.height)
@@ -525,9 +525,11 @@ impl StageApp {
             let inputs = self.build_inspect_inputs_readonly();
             let telemetry = self.build_inspect_telemetry();
             let perf_model = self.metrics.build_perf_hud_model(&inputs, &telemetry);
-            let dl = self
-                .ui_plugins
-                .build_perf_hud(&perf_model, out.logical_size, &self.theme);
+            let dl = self.ui_plugins.build_perf_hud(
+                &perf_model,
+                out.logical_size,
+                &self.live_config.theme,
+            );
             if let Some(out) = self.outputs.get_mut(&output_id) {
                 out.perf_hud = Some(dl.clone());
             }
@@ -559,7 +561,7 @@ impl StageApp {
                 out.logical_size,
                 &self.live_config,
                 &self.keybinds,
-                &self.theme,
+                &self.live_config.theme,
                 self.config_path.as_deref(),
             );
             built.push((self.settings_layer, rect, dl));
@@ -571,7 +573,7 @@ impl StageApp {
             let dl = self.ui_plugins.build_palette(
                 &self.palette.model(),
                 (rect.width, rect.height),
-                &self.theme,
+                &self.live_config.theme,
             );
             built.push((self.palette_layer, rect, dl));
         }

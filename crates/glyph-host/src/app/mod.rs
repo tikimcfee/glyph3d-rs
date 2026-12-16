@@ -32,8 +32,7 @@ use glyph_port::{
 };
 use glyph_ui::{
     build_dock_collapsed_tab, build_dock_sidebar_with_capacities, DockHiddenTerminalEntry,
-    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, ThemeTokens, UiDrawList,
-    UiTemplate,
+    DockSidebarModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurface, LayerSurfaceId, LayerZ,
@@ -138,7 +137,6 @@ pub struct StageApp {
     probes: BTreeMap<String, RegisteredProbe>,
     debug_overlay: DebugOverlayFlags,
     env_profile_enabled: bool,
-    theme: ThemeTokens,
     terms: terminals::StageTerminals,
     providers: HashMap<SurfaceId, HostProvider>,
     control_server: Option<ControlServer>,
@@ -244,7 +242,6 @@ impl StageApp {
             probes: BTreeMap::new(),
             debug_overlay: DebugOverlayFlags::default(),
             env_profile_enabled: false,
-            theme: ThemeTokens::default(),
             terms,
             providers: HashMap::new(),
             control_server: None,

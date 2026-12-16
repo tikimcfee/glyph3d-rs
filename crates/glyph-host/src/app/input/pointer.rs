@@ -173,7 +173,7 @@ impl StageApp {
         else {
             return;
         };
-        let titlebar_height = self.theme.titlebar_height;
+        let titlebar_height = self.live_config.theme.titlebar_height;
         let popups = self.active_popup_hit_regions(output_id);
         let hud = output::hit_regions(&self.outputs, output_id);
         let over_popup =
@@ -299,7 +299,7 @@ impl StageApp {
             &screen.camera,
             &self.wm,
             &popups,
-            self.theme.titlebar_height,
+            self.live_config.theme.titlebar_height,
         )
         .is_some()
     }
@@ -456,7 +456,7 @@ impl StageApp {
             mods,
             &self.live_config,
             &self.keybinds,
-            &self.theme,
+            &self.live_config.theme,
             self.config_path.as_deref(),
         );
         if consumed {
@@ -528,7 +528,7 @@ impl StageApp {
             &self.wm,
             hud,
             &self.window_titlebars,
-            self.theme.titlebar_height,
+            self.live_config.theme.titlebar_height,
             btn,
             mods,
             self.keybinds.wm_mod(),
@@ -591,7 +591,7 @@ impl StageApp {
             hud,
             &popups,
             &self.window_titlebars,
-            self.theme.titlebar_height,
+            self.live_config.theme.titlebar_height,
             btn,
             pressed,
         );
@@ -731,7 +731,7 @@ impl StageApp {
             &self.wm,
             hud,
             &popups,
-            self.theme.titlebar_height,
+            self.live_config.theme.titlebar_height,
             dx,
             dy,
         ) {

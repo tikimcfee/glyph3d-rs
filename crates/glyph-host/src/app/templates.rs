@@ -120,7 +120,7 @@ impl StageApp {
         }
         let inspect_json = self.build_inspect_json(false);
         let (events, active_transition) =
-            evaluate_probe_map(&mut self.probes, &inspect_json, &self.theme);
+            evaluate_probe_map(&mut self.probes, &inspect_json, &self.live_config.theme);
         if let Some(srv) = self.control_server.as_ref() {
             for ev in &events {
                 srv.broadcast_event(ev);
@@ -158,7 +158,7 @@ impl StageApp {
         let inspect_json = self.build_inspect_json(true);
         let mut rendered = Vec::with_capacity(self.templates.len());
         for (id, (layer_id, tpl)) in &self.templates {
-            match tpl.render(&inspect_json, output_size, &self.theme) {
+            match tpl.render(&inspect_json, output_size, &self.live_config.theme) {
                 Ok(Some((rect, dl))) => rendered.push(RenderedTemplate {
                     id: id.clone(),
                     layer_id: *layer_id,
@@ -329,7 +329,7 @@ impl StageApp {
             );
         }
         let inspect_json = self.build_inspect_json(false);
-        let eval = compiled.evaluate(&inspect_json, &self.theme);
+        let eval = compiled.evaluate(&inspect_json, &self.live_config.theme);
         let prev = self.probes.get(&probe_id);
         let was_active = prev.is_some_and(|p| p.active);
         let mut trigger_count = prev.map_or(0, |p| p.trigger_count);

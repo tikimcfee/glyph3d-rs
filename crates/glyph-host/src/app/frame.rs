@@ -99,7 +99,8 @@ impl StageApp {
                     ..
                 } => {
                     if !configure.flags.fullscreen {
-                        configure.height = (configure.height - self.theme.titlebar_height).max(1.0);
+                        configure.height =
+                            (configure.height - self.live_config.theme.titlebar_height).max(1.0);
                     }
                     if let Some(provider) = self.providers.get_mut(&surface) {
                         provider
