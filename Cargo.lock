@@ -1612,7 +1612,6 @@ dependencies = [
  "agent-manager-core",
  "agent-wire",
  "chrono",
- "libc",
  "local-sock",
  "log",
  "serde",
