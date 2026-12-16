@@ -18,9 +18,8 @@ mod terminals;
 mod wayland;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -446,7 +445,7 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::render::CAPTURE_TMP_SEQ;
+    use std::sync::atomic::AtomicU64;
 
     use super::*;
 
@@ -454,7 +453,8 @@ mod tests {
 
     impl ScratchDir {
         pub(super) fn new(tag: &str) -> Self {
-            let seq = CAPTURE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir =
                 std::env::temp_dir().join(format!("glyph-app-{tag}-{}-{seq}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
