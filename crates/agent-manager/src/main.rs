@@ -2,8 +2,9 @@
 //! their own. The model is `agent-manager-core`'s; this binary only draws it and turns
 //! keys and clicks into its calls. An ordinary Wayland client, so Stage can host it.
 //!
-//! `--bus PATH` follows the bus at PATH (`<bus_dir>/control.sock`) through
-//! `fleet_client::Fleet`; `--fixture` shows the core's realistic fixture instead. `--shot DIR`
+//! It follows the local bus through `fleet_client::Fleet` (`--bus PATH` names its
+//! `control.sock`; else the one beside `agent`); `--fixture` shows the core's realistic
+//! fixture instead. `--light` uses the light palette. `--shot DIR`
 //! draws every page offscreen into DIR as PNGs and exits.
 
 mod draw;
@@ -30,7 +31,8 @@ use winit::window::{Window, WindowId};
 use crate::nav::{Key, Nav, Outcome};
 use crate::pages::{Filter, Row, Tab};
 
-const USAGE: &str = "usage: agent-manager (--bus <control.sock> | --fixture) [--shot DIR]";
+const USAGE: &str =
+    "usage: agent-manager [--bus <control.sock> | --fixture] [--light] [--shot DIR]";
 
 /// The pages it follows on the bus.
 const SLICES: [Slice; 5] = [
@@ -49,6 +51,9 @@ pub struct App {
     /// The bus driver; `None` shows the fixture and runs nothing.
     fleet: Option<Fleet>,
     version: u64,
+    /// Whether the bus is connected, and why not.
+    down: Option<String>,
+    pub palette: draw::Palette,
 }
 
 impl App {
@@ -61,6 +66,8 @@ impl App {
             nav: Nav::default(),
             fleet: None,
             version: 0,
+            down: None,
+            palette: draw::Palette::dark(),
         }
     }
 
@@ -72,6 +79,8 @@ impl App {
             nav: Nav::default(),
             fleet: Some(fleet),
             version: 0,
+            down: Some("connecting".into()),
+            palette: draw::Palette::dark(),
         };
         app.sync();
         Ok(app)
@@ -84,9 +93,11 @@ impl App {
         if snap.version != self.version {
             self.version = snap.version;
             self.model = snap.model.clone();
-            if let Some(e) = snap.last_error.as_ref().filter(|_| !snap.connected) {
-                self.nav.status = format!("bus down: {e}");
-            }
+            self.down = (!snap.connected).then(|| {
+                snap.last_error
+                    .clone()
+                    .unwrap_or_else(|| "no answer yet".into())
+            });
         }
         for reply in fleet.take_replies() {
             self.nav.status = match reply.result {
@@ -162,15 +173,36 @@ impl App {
         }
     }
 
+    /// The footer's plain sentence about where the data comes from.
+    pub fn source(&self) -> String {
+        if self.fleet.is_none() {
+            return "Demo data (--fixture)".into();
+        }
+        if let Some(why) = &self.down {
+            return format!("Offline: {why}");
+        }
+        let mut s = "Live".to_string();
+        if let Some(t) = self.model.read_at {
+            s.push_str(&format!(" · updated {}", draw::ago(t, Utc::now())));
+        }
+        for h in self.model.view.hosts.iter().filter(|h| !h.reachable) {
+            s.push_str(&format!(" · {} unreachable", h.host));
+        }
+        s
+    }
+
     pub fn draw(&self, size: (f32, f32), aspect: f32) -> glyph_ui::UiDrawList {
-        draw::screen(
-            &self.model,
-            &self.nav,
-            &self.rows(),
-            size,
-            aspect,
-            self.now(),
-        )
+        let footer = self.source();
+        let source = draw::Source {
+            footer: &footer,
+            offline: self
+                .down
+                .is_some()
+                .then_some("Not connected to the bus. Is `agent` running on this host?"),
+        };
+        let rows = self.rows();
+        let (model, nav, now) = (&self.model, &self.nav, self.now());
+        draw::screen(model, nav, &rows, size, aspect, self.palette, &source, now)
     }
 }
 
@@ -226,7 +258,7 @@ impl ApplicationHandler for Windowed {
                 let s = window.inner_size();
                 let logical = (s.width as f32 / scale, s.height as f32 / scale);
                 let dl = self.app.draw(logical, gfx.aspect());
-                gfx.present(&dl, scale);
+                gfx.present(&dl, scale, self.app.palette.bg);
                 self.hits = dl.hit_boxes;
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -304,8 +336,16 @@ fn main() {
         .position(|a| a == "--bus")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
+    let light = args.iter().any(|a| a == "--light");
+    let palette = if light {
+        draw::Palette::light()
+    } else {
+        draw::Palette::dark()
+    };
     if let (true, Some(dir)) = (fixture, &shot) {
-        if let Err(e) = gfx::shots(App::fixture(), dir) {
+        let mut app = App::fixture();
+        app.palette = palette;
+        if let Err(e) = gfx::shots(app, dir) {
             eprintln!("agent-manager: {e}");
             std::process::exit(1);
         }
@@ -320,7 +360,12 @@ fn main() {
     };
     let app = match (fixture, bus) {
         (true, _) => App::fixture(),
-        (false, Some(socket)) => {
+        (false, bus) => {
+            let found = fleet_client::control_socket_for(&fleet_client::find_agent_binary());
+            let Some(socket) = bus.or(found) else {
+                eprintln!("agent-manager: no bus found; pass --bus <control.sock>\n{USAGE}");
+                std::process::exit(2);
+            };
             let proxy = event_loop.create_proxy();
             let wake: fleet_client::Wake = Arc::new(move || {
                 // The window is gone when this fails; nothing is left to wake.
@@ -334,11 +379,9 @@ fn main() {
                 }
             }
         }
-        (false, None) => {
-            eprintln!("{USAGE}");
-            std::process::exit(2);
-        }
     };
+    let mut app = app;
+    app.palette = palette;
     let mut w = Windowed {
         app,
         gfx: None,

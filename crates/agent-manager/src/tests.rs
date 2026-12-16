@@ -204,3 +204,25 @@ fn wide_windows_put_the_detail_beside_the_list_and_narrow_ones_under_it() {
     let usage = draw::Layout::new((1600.0, 1000.0), false);
     assert!(usage.detail.is_none() && usage.list[2] > wide.list[2]);
 }
+
+#[test]
+fn narrow_lists_drop_whole_columns_least_important_first() {
+    assert_eq!(draw::fitting_columns(Tab::Agents, 200), vec![0, 1, 2, 3, 4]);
+    // Too narrow for tokens: it goes first, then context, then model.
+    assert_eq!(draw::fitting_columns(Tab::Agents, 80), vec![0, 1, 2, 3]);
+    assert_eq!(draw::fitting_columns(Tab::Agents, 70), vec![0, 1, 2]);
+    assert_eq!(draw::fitting_columns(Tab::Agents, 50), vec![0, 1]);
+    // The flexible last column always keeps at least 12 characters, or nothing more drops.
+    assert_eq!(draw::fitting_columns(Tab::Tasks, 10), vec![0, 2, 4]);
+}
+
+#[test]
+fn dates_read_like_the_usage_page() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-20T06:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let line = draw::friendly_dates("since    2026-11-20T01:00:00Z", now);
+    assert!(line.starts_with("since    Nov "), "{line}");
+    assert!(line.ends_with("(5h ago)"), "{line}");
+    assert_eq!(draw::friendly_dates("no dates here", now), "no dates here");
+}

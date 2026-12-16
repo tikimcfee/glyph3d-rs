@@ -17,8 +17,6 @@ use crate::nav::Key;
 use crate::pages::Tab;
 use crate::App;
 
-const CLEAR: [f32; 4] = [0.965, 0.961, 0.945, 1.0];
-
 fn compositor(gpu: &GpuContext, format: wgpu::TextureFormat) -> (StageCompositor, f32) {
     let font = load_stage_font(None).expect("the stage font loads (DejaVu Sans Mono)");
     let aspect = font.aspect;
@@ -31,6 +29,7 @@ fn render(
     dl: &UiDrawList,
     target: StageTarget<'_>,
     scale: f32,
+    clear: [f32; 4],
 ) {
     let (w, h) = (target.width as f32 / scale, target.height as f32 / scale);
     let huds = [HudLayerDraw {
@@ -49,7 +48,7 @@ fn render(
             target: Vec3::new(w * 0.5, -h * 0.5, 0.0),
             ..StageCamera::default()
         },
-        clear_color: CLEAR,
+        clear_color: clear,
         windows: &[],
         hud_layers: &huds,
         drag_hint: None,
@@ -122,7 +121,7 @@ impl Window {
         );
     }
 
-    pub fn present(&mut self, dl: &UiDrawList, scale: f32) {
+    pub fn present(&mut self, dl: &UiDrawList, scale: f32, bg: [f32; 4]) {
         let tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -141,7 +140,7 @@ impl Window {
             height: self.config.height,
             scale_factor: scale,
         };
-        render(&mut self.comp, &self.gpu, dl, target, scale);
+        render(&mut self.comp, &self.gpu, dl, target, scale, bg);
         self.gpu.queue.present(tex);
     }
 }
@@ -187,7 +186,7 @@ pub fn shots(mut app: App, dir: &Path) -> Result<(), String> {
         }
         let dl = app.draw((size.0 as f32, size.1 as f32), aspect);
         let path = dir.join(format!("{name}.png"));
-        capture(&gpu, &mut comp, &dl, size, &path)?;
+        capture(&gpu, &mut comp, &dl, size, &path, app.palette.bg)?;
         println!("{}", path.display());
     }
     Ok(())
@@ -201,6 +200,7 @@ fn capture(
     dl: &UiDrawList,
     (w, h): (u32, u32),
     path: &Path,
+    bg: [f32; 4],
 ) -> Result<(), String> {
     let size = wgpu::Extent3d {
         width: w,
@@ -235,7 +235,7 @@ fn capture(
         height: h,
         scale_factor: 1.0,
     };
-    render(comp, gpu, dl, target, 1.0);
+    render(comp, gpu, dl, target, 1.0, bg);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         tex.as_image_copy(),

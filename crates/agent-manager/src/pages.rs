@@ -38,6 +38,16 @@ impl Tab {
             Tab::Sessions => "Sessions",
         }
     }
+    /// The columns to drop, in order, when the list is too narrow for all of them.
+    pub fn drop_order(self) -> &'static [usize] {
+        match self {
+            Tab::Agents => &[4, 3, 2],
+            Tab::Tasks => &[3, 1],
+            Tab::Friction => &[3, 1],
+            Tab::Usage => &[3, 2],
+            Tab::Sessions => &[3, 2],
+        }
+    }
     /// The column a row's tone colors; `None` colors every column but the first.
     pub fn status_column(self) -> Option<usize> {
         match self {
