@@ -115,11 +115,11 @@ The full map, with each crate's history and contracts, is
   engine's host side alone (no wgpu, winit or egui). A run names a scene
   (`--load-repo`, `--render-file`, `--agent-session`, `--demo`); `--launcher`
   opens the TUI launcher; a bare run prints help and exits 2. Terminals live in
-  Stage (`glyph3d-stage`, `crates/glyph-host`).
+  Stage (`glyph3d-stage`, `crates/glyph-host`, `docs/stage.md`).
 - `glyph/`: the build and verify tool behind `cargo glyph` (the gate runner).
 - `crates/`, with what each must NOT depend on (these lines are contracts):
   - `glyph-field` (the mode-neutral field contract) and `glyph-field-derived`
-    (the Derived mode, the one mode since 2026-10-31).
+    (the Derived mode, the one field mode).
   - `glyph-scene-graph`: the transform tree.
   - `glyph-text`: fold, trie, atlas, float tables, text metrics, asset paths.
     No scene, layout, window or egui; wgpu only behind its `wgpu` feature.
@@ -144,50 +144,14 @@ The full map, with each crate's history and contracts, is
   - `agent-scene`: Agent Carrel & 3D spatial scene (`revision`, `spatial_scene`, `agent_transcript` events/types and `AgentCli`); no wgpu, winit, egui, clap, layout, library, scene or cli.
   - `glyph-engine`: the glyph engine (`glyph_scene`, `scene`, `layout_stack`, `repo`, `relayout`, `text_scene`, `staging`, `ops`, `build_scene*`, `offscreen` under `wgpu`); no cli, launch_config, winit or egui.
   - `definition-engine`: the definition engine's UI-free core and its `defn` CLI.
-  - `term-cells`: plain-data `Screen`, `Cell`, `Cursor`, `Modes`. Zero
-    dependencies: no emulator, socket, window or GPU.
-  - `termd-client`: the Unix-socket client for `g3d-termd` (`g3d-wire`,
-    `local-sock`, serde): no emulator, window, GPU or async runtime.
-  - `glyph-vt`: the passive terminal viewer (vendored from Makepad's port of
-    Ghostty's VT core; `crates/glyph-vt/NOTICE`). `term-cells` only.
   - `glyph-font`: font loading, Slug curves, cell sprites, clusters, the emoji
     index, `FontAtlas`. No wgpu, no window.
-  - `term-session`: per-terminal `Vt` worker threads, `CELLS` consumer,
-    app-agnostic connection state (`conn`), and coalescer (`local-sock`,
-    `termd-client`, `glyph-vt`, `term-cells`). No winit or wgpu.
-  - `glyph-wm`: pure-data 3D-by-default window manager (`WmState`, `StripLayout`,
-    outputs, workspaces, 3D slabs + `ClipBox`, layer surfaces, ray-hit). `glam`
-    and serde only: no GPU, window, egui, sockets, terminals or agents.
-  - `glyph-port`: versioned `SurfacePort` and JSON-lines `ControlPort` protocol
-    contracts, SHM `FrameRing`, the `remote` stream codec and the `stagectl`
-    binary (`glyph-wm`, `local-sock`, `term-cells`, `memmap2`, serde,
-    `serde_json`, `libc` only). No GPU/window/egui/agents.
-  - `glyph-ui`: native zero-`egui` GPU UI toolkit (box/flex layout, deep-merge
-    theme tokens, SDF/Slug draw IR, chrome builders, `plugin_wire` validation,
-    declarative `UiTemplate` + `ProbeRule`). `serde`, `serde_json` only;
-    no GPU, winit or egui.
-  - `glyph-plugin-abi`: zero-dep C-ABI + unified `ByteSlicePlugin` contract
-    shared by Tier-2 `cdylib` and future Tier-3 WASM plugins.
-  - `glyph-ui-live`: opt-in dev-only leaf `cdylib` wrapping `glyph-ui` chrome
-    builders behind `glyph-plugin-abi` (outside `glyph3d-native`'s dep tree).
-  - `glyph-compose`: multi-output 3D `wgpu` compositor (ortho/perspective camera,
-    oriented `ClipBox`, Slug cells, `expect_px` quads, depth-isolated HUD pass;
-    `wgpu` behind its `wgpu` feature). No winit, egui, termd or agents.
-  - `glyph-wayland`: pure-Rust nested Linux Wayland compositor server and XKB v1
-    keymap generator (`WaylandHost`, zero `libwayland`/`libxkbcommon`, std only;
-    non-Linux stub). Sits strictly behind `glyph-port` in `glyph-host`.
-  - `glyph-host`: thin cross-platform `winit` + `wgpu` display host (`glyph3d-stage`,
-    `ScreenSet`, live `g3d-termd` terminal, `glyph-engine` 3D Repo, nested
-    Wayland, SHM `FrameRing` and remote providers, Unix-socket `ControlServer`,
-    native `glyph-ui` command palette). Under `windowed`; zero egui. The Stage
-    crates, invariants, control plane and deferrals: `docs/stage.md`.
-  - `local-sock`: hardened local Unix-socket and OS filesystem watch primitives
-    (peer UID, private dirs, locks, guarded bind/unlink, self-pipes, EMFILE-safe
-    accept, and `inotify`/`kqueue` `fs_watch`). `libc` only: no domain types,
-    serialization or async runtime.
-  - `fleet-client`: the one client of the bus's `control.sock` (`ControlClient`,
-    `fake_bus` under `test-support`), used by `glyph-host`.
-    `agent-wire`, `local-sock`: no terminal/VT, window, GPU or egui deps.
+  - Stage and its terminals: `term-cells`, `glyph-vt`, `termd-client`,
+    `term-session`, `local-sock`, `fleet-client`, `glyph-wm`, `glyph-port`,
+    `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
+    `glyph-ui-live`, `glyph-host` (`glyph3d-stage`) and `agent-manager`.
+    `docs/stage.md` is their one guide: what each owns, the arrows between
+    them, and what each must not depend on. None of them depends on `egui`.
 - `tools/`: check scripts, generators, the Stage installer (`stage-install.sh`)
   and the VT differential harness (`vt-diff.sh`).
 - `engine/`: the conformance corpus recorded from the JS oracle.

@@ -1,4 +1,4 @@
-//! Non-blocking client for `g3d-termd` wire protocol 1.11 (`out/WALL-PLAN-2026-11-26.md`).
+//! Non-blocking client for `g3d-termd` wire protocol 1.11.
 //!
 //! Protocol 1.11 adds `subscribe.mode = "cells"` (feature `cells`): the daemon pushes binary
 //! `CELLS` (`0x86`) frames, surfaced undecoded as [`Event::Cells`] and decoded by callers with

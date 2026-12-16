@@ -1,7 +1,7 @@
-//! Font discovery for `glyph-compose` (no `wgpu`, no `wall-render`).
+//! Font discovery for `glyph-compose` (no `wgpu`).
 //!
 //! The compositor draws text and terminals from one `glyph-font` [`FontAtlas`]. It prefers the
-//! fonts bundled with the wall (`assets/fonts`, or the installed copy next to the binary) and,
+//! bundled fonts (`assets/fonts`, or the installed copy next to the binary) and,
 //! when none are found, falls back to a monospace family installed on the system through
 //! `glyph-font`'s own discovery (`resolve_family_spec`).
 

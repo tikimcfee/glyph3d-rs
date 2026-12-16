@@ -1,7 +1,8 @@
-//! `glyph-host` — thin cross-platform OS display host (`winit` + `wgpu`) wiring
-//! `glyph-wm`, `glyph-port`, `glyph-ui`, and `glyph-compose` with live terminal
-//! (`term-session` + `g3d-termd`) and 3D Repo (`glyph-engine`) surface providers,
-//! a Unix-socket `ControlPort` server, and ray-plane input routing.
+//! `glyph-host`: Stage, the window host (`glyph3d-stage`). A `winit` + `wgpu` app that wires
+//! `glyph-wm`, `glyph-port`, `glyph-ui` and `glyph-compose` to its window providers (terminals
+//! through `term-session`, 3D repos, nested Wayland apps, pixel streams), serves the
+//! `ControlPort` socket and routes input. `app/` is the app, one file per subject;
+//! `docs/stage.md` is the guide.
 
 mod anim;
 mod app;

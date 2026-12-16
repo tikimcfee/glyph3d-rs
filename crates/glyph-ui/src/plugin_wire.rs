@@ -1,6 +1,5 @@
 //! Canonical serialized request envelopes and output validation for hot-reloaded `glyph-ui`
-//! chrome plugins (shared by `glyph-ui-live` Tier-2 `cdylib`, `glyph-host`, and future Tier-3
-//! WASM modules).
+//! chrome plugins, shared by the `glyph-ui-live` `cdylib` and `glyph-host`.
 
 use serde::{Deserialize, Serialize};
 
